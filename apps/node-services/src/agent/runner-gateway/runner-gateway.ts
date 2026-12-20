@@ -304,6 +304,8 @@ export class RunnerGateway
             ? connection.localModelsSnapshot
             : undefined,
           endpoint.model,
+          context.modelQueueConcurrency,
+          endpoint.runtimeType,
         );
       },
       options.now ?? Date.now,

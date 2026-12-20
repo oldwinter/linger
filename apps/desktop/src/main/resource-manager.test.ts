@@ -25,6 +25,10 @@ import { resolveDaemonControlSocketPathAsync } from "./local-vaults.js";
 import { executeRestartCoreService } from "./local-server-restart.js";
 import { LocalServerModule } from "./local-server.js";
 import {
+  DEFAULT_POLICY,
+  mapPolicyFromDaemon,
+} from "./resource-manager-wire.js";
+import {
   ResourceManagerBridge,
   asStartTimeNsString,
   isAllowlistedRestartService,
@@ -1413,5 +1417,15 @@ describe("ResourceManagerBridge", () => {
     } finally {
       await env.cleanup();
     }
+  });
+
+  it("defaults pressureStaggerEnabled to false in DEFAULT_POLICY and wire mapping", () => {
+    expect(DEFAULT_POLICY.pressureStaggerEnabled).toBe(false);
+    expect(mapPolicyFromDaemon(undefined).pressureStaggerEnabled).toBe(false);
+    expect(mapPolicyFromDaemon({}).pressureStaggerEnabled).toBe(false);
+    expect(
+      mapPolicyFromDaemon({ pressure_stagger_enabled: true })
+        .pressureStaggerEnabled,
+    ).toBe(true);
   });
 });

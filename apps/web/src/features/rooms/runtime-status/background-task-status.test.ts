@@ -512,18 +512,18 @@ describe("background-task-status", () => {
   it("formats status labels, badges, and pill summaries in English", () => {
     expect(
       backgroundTaskStatusLabel(translate, { status: "queued", queueAhead: 2 }),
-    ).toBe("Queued · 2 ahead");
+    ).toBe("Waiting for local model · 2 ahead");
     expect(
       backgroundTaskStatusLabel(translate, {
         status: "yielded",
         queueAhead: 1,
       }),
-    ).toBe("Queued · 1 ahead");
+    ).toBe("Waiting for local model · 1 ahead");
     expect(backgroundTaskStatusLabel(translate, { status: "yielded" })).toBe(
-      "Queued",
+      "Waiting for local model",
     );
     expect(backgroundTaskStatusLabel(translate, { status: "pending" })).toBe(
-      "Queued",
+      "Waiting for local model",
     );
     expect(
       backgroundTaskStatusLabel(translate, {
@@ -537,16 +537,16 @@ describe("background-task-status", () => {
         status: "queued",
         queueAhead: 2,
       }),
-    ).toBe("Queued · 2 ahead");
+    ).toBe("Waiting for local model · 2 ahead");
     expect(
       backgroundTaskPopoverStatusLabel(translate, {
         status: "yielded",
         queueAhead: 1,
       }),
-    ).toBe("Queued · 1 ahead");
+    ).toBe("Waiting for local model · 1 ahead");
     expect(
       backgroundTaskPopoverStatusLabel(translate, { status: "pending" }),
-    ).toBe("Queued");
+    ).toBe("Waiting for local model");
     expect(
       backgroundTaskPopoverStatusLabel(translate, {
         status: "loading_local_model",
@@ -574,13 +574,13 @@ describe("background-task-status", () => {
         status: "queued",
         queueAhead: 2,
       }),
-    ).toBe("Queued · 2 ahead");
+    ).toBe("Waiting for local model · 2 ahead");
     expect(
       backgroundTaskStatusBadgeLabel(translate, {
         status: "yielded",
         queueAhead: 1,
       }),
-    ).toBe("Queued · 1 ahead");
+    ).toBe("Waiting for local model · 1 ahead");
     expect(
       backgroundTaskStatusBadgeLabel(translate, {
         status: "loading_local_model",
@@ -599,7 +599,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "1 task",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [
@@ -608,7 +608,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "1 task",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [
@@ -627,7 +627,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "2 tasks",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [
@@ -636,7 +636,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "1 task",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [
@@ -655,7 +655,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "2 tasks",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [
@@ -706,7 +706,7 @@ describe("background-task-status", () => {
     ).toEqual({
       indicator: "clock",
       label: "2 tasks",
-      statusDescription: "Queued",
+      statusDescription: "Waiting for local model",
     });
     expect(
       backgroundTaskPillSummary(translate, [

@@ -186,6 +186,7 @@ export function LiveRunDetailsPanel({
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
         <LiveRunPhaseStepper
           activeStage={phaseState.stage}
+          showLocalWaitStage={phaseState.showLocalWaitStage}
           toolCount={phaseState.toolCount}
         />
         <LiveRunTelemetryBadges
@@ -379,7 +380,11 @@ function collectPresentationActivities(
 function resolveRunPhaseState(
   run: TeamHubRunStatus,
   presentation: ReturnType<typeof projectRuntimeChatPresentation> | undefined,
-): { readonly stage: RunPhaseStage; readonly toolCount: number } {
+): {
+  readonly stage: RunPhaseStage;
+  readonly toolCount: number;
+  readonly showLocalWaitStage: boolean;
+} {
   const activities = collectPresentationActivities(presentation);
   const toolActivities = activities.filter(
     (activity) => !NON_TOOL_ACTIVITY_KINDS.has(activity.kind),
@@ -405,17 +410,17 @@ function resolveRunPhaseState(
     ) ?? false;
 
   if (hasActiveResponding || (hasOutput && !hasActiveTool)) {
-    return { stage: 3, toolCount };
+    return { stage: 3, toolCount, showLocalWaitStage: false };
   }
   if (hasActiveTool) {
-    return { stage: 2, toolCount };
+    return { stage: 2, toolCount, showLocalWaitStage: false };
   }
   const queued =
     presentation?.currentStatus === "queued" ||
     (!presentation?.currentStatus &&
       (run.queued || (run.queue_ahead ?? 0) > 0));
   if (queued) {
-    return { stage: 0, toolCount };
+    return { stage: 0, toolCount, showLocalWaitStage: true };
   }
   if (
     presentation?.currentStatus === "thinking" ||
@@ -426,12 +431,12 @@ function resolveRunPhaseState(
         activity.outcome === undefined,
     )
   ) {
-    return { stage: 1, toolCount };
+    return { stage: 1, toolCount, showLocalWaitStage: false };
   }
   if (toolCount > 0) {
-    return { stage: 2, toolCount };
+    return { stage: 2, toolCount, showLocalWaitStage: false };
   }
-  return { stage: 1, toolCount };
+  return { stage: 1, toolCount, showLocalWaitStage: false };
 }
 
 function resolveRecoveryState(
@@ -462,9 +467,11 @@ function resolveRecoveryState(
 
 function LiveRunPhaseStepper({
   activeStage,
+  showLocalWaitStage = false,
   toolCount,
 }: {
   readonly activeStage: RunPhaseStage;
+  readonly showLocalWaitStage?: boolean;
   readonly toolCount: number;
 }) {
   const t = useT();
@@ -472,7 +479,9 @@ function LiveRunPhaseStepper({
     readonly id: RunPhaseStage;
     readonly label: string;
   }[] = [
-    { id: 0, label: t(m.phaseQueued) },
+    ...(showLocalWaitStage
+      ? [{ id: 0 as const, label: t(m.phaseQueued) }]
+      : []),
     { id: 1, label: t(m.phaseThinking) },
     {
       id: 2,

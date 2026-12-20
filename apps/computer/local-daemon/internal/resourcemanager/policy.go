@@ -32,12 +32,13 @@ const (
 // ErrInvalidPolicy reports an out-of-range or malformed ResourcePolicy update.
 var ErrInvalidPolicy = errors.New("invalid resource manager policy")
 
-// DefaultPolicy returns the Phase 2 baseline governance configuration matching
-// Phase 1 defaults.
+// DefaultPolicy returns the Phase 2 baseline governance configuration.
+// Pressure staggering defaults to off so memory pressure surfaces alerts and
+// recycles idle residents without queueing conversations.
 func DefaultPolicy() ResourcePolicy {
 	return ResourcePolicy{
 		ChildResourceGuard:     "balanced",
-		PressureStaggerEnabled: true,
+		PressureStaggerEnabled: false,
 		SwapWarningGB:          4,
 		SwapCriticalGB:         8,
 		RAMWarningAvailPct:     15,

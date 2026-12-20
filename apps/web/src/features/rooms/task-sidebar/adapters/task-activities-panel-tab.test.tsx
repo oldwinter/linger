@@ -295,20 +295,22 @@ describe("Task activity panel", () => {
     const mounted = render(test.view());
     const header = mounted.container.querySelector("header")!;
     await waitFor(() =>
-      expect(within(header).getByText("Queued · 2 ahead")).toBeVisible(),
-    );
-    expect(within(header).getByText("Queued · 2 ahead").className).toContain(
-      "text-app-warning",
+      expect(
+        within(header).getByText("Waiting for local model · 2 ahead"),
+      ).toBeVisible(),
     );
     expect(
+      within(header).getByText("Waiting for local model · 2 ahead").className,
+    ).toContain("text-app-warning");
+    expect(
       screen.getByRole("button", {
-        name: /queued-agent.*Queued · 2 ahead/,
+        name: /queued-agent.*Waiting for local model · 2 ahead/,
       }),
     ).toBeVisible();
     expect(screen.queryByRole("img", { name: "Agent working" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(
-      screen.getAllByText("Queued · 2 ahead").length,
+      screen.getAllByText("Waiting for local model · 2 ahead").length,
     ).toBeGreaterThanOrEqual(2);
     mounted.unmount();
 
@@ -362,28 +364,33 @@ describe("Task activity panel", () => {
     const yieldedMounted = render(yieldedTest.view());
     const yieldedHeader = yieldedMounted.container.querySelector("header")!;
     await waitFor(() =>
-      expect(within(yieldedHeader).getByText("Queued · 1 ahead")).toBeVisible(),
+      expect(
+        within(yieldedHeader).getByText("Waiting for local model · 1 ahead"),
+      ).toBeVisible(),
     );
     expect(
-      within(yieldedHeader).getByText("Queued · 1 ahead").className,
+      within(yieldedHeader).getByText("Waiting for local model · 1 ahead")
+        .className,
     ).toContain("text-app-warning");
     expect(
       screen.getByRole("button", {
-        name: /yielded-agent.*Queued · 1 ahead/,
+        name: /yielded-agent.*Waiting for local model · 1 ahead/,
       }),
     ).toBeVisible();
     yieldedMounted.unmount();
 
-    // Before the first Run exists, a successful empty read reports Queued.
+    // Before the first Run exists, a successful empty read reports Waiting for local model.
     const pendingTest = await setup({
       work_room_id: "room-all",
       active_items: [],
       history_items: [],
     });
     const pendingMounted = render(pendingTest.view());
-    expect(await screen.findByText("Queued")).toBeVisible();
+    expect(await screen.findByText("Waiting for local model")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
-    expect(screen.getAllByText("Queued").length).toBeGreaterThanOrEqual(2);
+    expect(
+      screen.getAllByText("Waiting for local model").length,
+    ).toBeGreaterThanOrEqual(2);
     pendingMounted.unmount();
   });
 });

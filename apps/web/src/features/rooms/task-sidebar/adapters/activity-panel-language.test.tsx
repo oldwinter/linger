@@ -331,13 +331,13 @@ describe("activity panels in the language on screen", () => {
     [
       "queued",
       { queued: true, queue_ahead: 2 },
-      "Queued · 2 ahead",
+      "Waiting for local model · 2 ahead",
       zhCN.runtimeStatus.queuedAhead.replace("{count}", "2"),
     ],
     [
       "queue count",
       { queue_ahead: 4 },
-      "Queued · 4 ahead",
+      "Waiting for local model · 4 ahead",
       zhCN.runtimeStatus.queuedAhead.replace("{count}", "4"),
     ],
     [

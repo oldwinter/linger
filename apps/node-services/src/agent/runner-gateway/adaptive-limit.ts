@@ -8,6 +8,8 @@ export type OverloadReason = "rate_limit" | "transient";
 export interface ConcurrencyRange {
   readonly initial: number;
   readonly max: number;
+  /** Unlimited passthrough lane (zero cross-conversation queueing) for cloud and proxy endpoints. */
+  readonly passthrough?: boolean;
   /** A BYOK override or trusted private server slot count. */
   readonly fixed?: boolean;
   /** A verified local library slot count. */
@@ -211,7 +213,11 @@ export class AdaptiveLimit {
   }
 
   get #isPinned(): boolean {
-    return this.range.fixed === true || this.range.pinned === true;
+    return (
+      this.range.fixed === true ||
+      this.range.pinned === true ||
+      this.range.passthrough === true
+    );
   }
 
   /** Whether a comparable baseline batch has been recorded at the current limit. */

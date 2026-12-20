@@ -6290,6 +6290,24 @@ func (e LocalAgentRuntimeStatusConnectionStatus) Valid() bool {
 	}
 }
 
+// Defines values for LocalAiModelQueueLaneHealthMode.
+const (
+	Passthrough LocalAiModelQueueLaneHealthMode = "passthrough"
+	Protected   LocalAiModelQueueLaneHealthMode = "protected"
+)
+
+// Valid indicates whether the value is a known member of the LocalAiModelQueueLaneHealthMode enum.
+func (e LocalAiModelQueueLaneHealthMode) Valid() bool {
+	switch e {
+	case Passthrough:
+		return true
+	case Protected:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalBenchmarkRunPhase.
 const (
 	LocalBenchmarkRunPhaseAgentProbe LocalBenchmarkRunPhase = "agent_probe"
@@ -24840,20 +24858,24 @@ type LocalAiModelQueueHealth struct {
 
 // LocalAiModelQueueLaneHealth defines model for LocalAiModelQueueLaneHealth.
 type LocalAiModelQueueLaneHealth struct {
-	ActiveLeases           int     `json:"active_leases"`
-	ComputerId             string  `json:"computer_id"`
-	ConcurrencyLimit       int     `json:"concurrency_limit"`
-	ConcurrencyMax         int     `json:"concurrency_max"`
-	CooldownRemainingMs    int     `json:"cooldown_remaining_ms"`
-	Model                  *string `json:"model,omitempty"`
-	OverloadCooldownActive bool    `json:"overload_cooldown_active"`
-	ProbingConcurrency     *int    `json:"probing_concurrency,omitempty"`
-	QueueDepth             int     `json:"queue_depth"`
-	QuietWindowActive      bool    `json:"quiet_window_active"`
-	QuietWindowRemainingMs int     `json:"quiet_window_remaining_ms"`
-	RuntimeType            string  `json:"runtime_type"`
-	SuspendedLeases        int     `json:"suspended_leases"`
+	ActiveLeases           int                              `json:"active_leases"`
+	ComputerId             string                           `json:"computer_id"`
+	ConcurrencyLimit       int                              `json:"concurrency_limit"`
+	ConcurrencyMax         int                              `json:"concurrency_max"`
+	CooldownRemainingMs    int                              `json:"cooldown_remaining_ms"`
+	Mode                   *LocalAiModelQueueLaneHealthMode `json:"mode,omitempty"`
+	Model                  *string                          `json:"model,omitempty"`
+	OverloadCooldownActive bool                             `json:"overload_cooldown_active"`
+	ProbingConcurrency     *int                             `json:"probing_concurrency,omitempty"`
+	QueueDepth             int                              `json:"queue_depth"`
+	QuietWindowActive      bool                             `json:"quiet_window_active"`
+	QuietWindowRemainingMs int                              `json:"quiet_window_remaining_ms"`
+	RuntimeType            string                           `json:"runtime_type"`
+	SuspendedLeases        int                              `json:"suspended_leases"`
 }
+
+// LocalAiModelQueueLaneHealthMode defines model for LocalAiModelQueueLaneHealth.Mode.
+type LocalAiModelQueueLaneHealthMode string
 
 // LocalBenchmarkAgentProbeCaseResult defines model for LocalBenchmarkAgentProbeCaseResult.
 type LocalBenchmarkAgentProbeCaseResult struct {

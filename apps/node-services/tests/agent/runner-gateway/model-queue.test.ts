@@ -1399,15 +1399,15 @@ describe("ModelQueue limit", () => {
     },
   );
 
-  it("keeps the tenth subscription place available for interactive work", async () => {
-    const queue = new ModelQueue(() =>
-      endpointConcurrency([{ link: "subscription" }]),
-    );
+  it("keeps the tenth protected place available for interactive work while subscription endpoints pass through", async () => {
+    const protectedQueue = new ModelQueue(() => ({ initial: 10, max: 10 }));
     const tasks = await Promise.all(
-      Array.from({ length: 9 }, () => queue.acquire(codex, task, signal)),
+      Array.from({ length: 9 }, () =>
+        protectedQueue.acquire(codex, task, signal),
+      ),
     );
-    const tenth = track(queue.acquire(codex, task, signal));
-    const chat = track(queue.acquire(codex, run(), signal));
+    const tenth = track(protectedQueue.acquire(codex, task, signal));
+    const chat = track(protectedQueue.acquire(codex, run(), signal));
     await flush();
     expect(tenth.value).toBeUndefined();
     expect(chat.value).toBeDefined();
@@ -1415,6 +1415,26 @@ describe("ModelQueue limit", () => {
     chat.value!.release(done);
     await flush();
     tenth.value!.release(done);
+
+    // Cloud subscription endpoints run in unlimited passthrough mode with zero waiting.
+    const passthroughQueue = new ModelQueue(() =>
+      endpointConcurrency(
+        [{ link: "subscription" }],
+        undefined,
+        undefined,
+        undefined,
+        "codex",
+      ),
+    );
+    const cloudLeases = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        passthroughQueue.acquire(codex, { ...task, key: `sub-${idx}` }, signal),
+      ),
+    );
+    for (const lease of cloudLeases) {
+      expect(lease.queuedMs).toBe(0);
+      lease.release(done);
+    }
   });
 
   it("retains the interactive reserve for tasks on an adaptive BYOK lane", async () => {
@@ -3273,22 +3293,40 @@ describe("endpointLocality.foregroundHoldMs", () => {
 });
 
 describe("endpointConcurrency", () => {
-  it("starts high only when every model is on the signed-in account", () => {
-    const subscription = { initial: 10, max: 10 };
-    const api = { initial: 1, max: 8 };
+  it("passes cloud, subscription, and non-Pi proxy endpoints through unconditionally", () => {
+    const passthrough = { initial: 0, max: 0, passthrough: true };
     expect(
       endpointConcurrency([{ link: "subscription" }, { link: "subscription" }]),
-    ).toEqual(subscription);
+    ).toEqual(passthrough);
     expect(
       endpointConcurrency([{ link: "subscription" }, { link: "api" }]),
-    ).toEqual(api);
-    expect(endpointConcurrency([{}])).toEqual(api);
-    expect(endpointConcurrency([])).toEqual(api);
-    expect(endpointConcurrency(undefined)).toEqual(api);
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency(
+        [{ id: "gpt-6.3-astra", link: "api", concurrency: 1 }],
+        undefined,
+        "gpt-6.3-astra",
+        1,
+        "codex",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency(
+        [{ id: "claude-sonnet-4", link: "api", concurrency: 1 }],
+        undefined,
+        "claude-sonnet-4",
+        1,
+        "claude",
+      ),
+    ).toEqual(passthrough);
+    expect(endpointConcurrency([{}])).toEqual(passthrough);
+    expect(endpointConcurrency([])).toEqual(passthrough);
+    expect(endpointConcurrency(undefined)).toEqual(passthrough);
   });
 
   it("pins verified local slots from the catalog or a loaded snapshot", () => {
     const piModel = "localmodels-library/qwen3/Qwen3-4B";
+    const passthrough = { initial: 0, max: 0, passthrough: true };
     expect(
       endpointConcurrency([{ id: piModel, link: "api", concurrency: 2 }]),
     ).toEqual({ initial: 2, max: 2, pinned: true });
@@ -3325,7 +3363,7 @@ describe("endpointConcurrency", () => {
         [{ id: "byok/gpt-4o", link: "api" }],
         probingSnapshot,
       ),
-    ).toEqual({ initial: 1, max: 8 });
+    ).toEqual(passthrough);
     expect(endpointConcurrency(undefined, probingSnapshot)).toEqual({
       initial: 1,
       max: 8,
@@ -3375,7 +3413,7 @@ describe("endpointConcurrency", () => {
     ).toEqual({ initial: 2, max: 2, pinned: true });
     expect(
       endpointConcurrency([{ id: "external", link: "api" }], loadedTwoSnapshot),
-    ).toEqual({ initial: 1, max: 8 });
+    ).toEqual(passthrough);
 
     const legacyLoadedSnapshot = localModelsSnapshot([
       baseModel({
@@ -3388,7 +3426,8 @@ describe("endpointConcurrency", () => {
     ).toEqual({ initial: 1, max: 8 });
   });
 
-  it("classifies BYOK endpoints into fixed and batch_tps buckets without hijacking coexisting local models", () => {
+  it("passes BYOK endpoints through without hijacking coexisting local models", () => {
+    const passthrough = { initial: 0, max: 0, passthrough: true };
     expect(
       endpointConcurrency([
         {
@@ -3399,13 +3438,13 @@ describe("endpointConcurrency", () => {
           concurrencyFixed: true,
         },
       ]),
-    ).toEqual({ initial: 4, max: 4, fixed: true });
+    ).toEqual(passthrough);
 
     expect(
       endpointConcurrency([
         { id: "localmodels-byok/demo", link: "api", isDefault: true },
       ]),
-    ).toEqual({ initial: 1, max: 8, strategy: "batch_tps" });
+    ).toEqual(passthrough);
 
     // Coexisting BYOK entry must never override a local default model's concurrency.
     expect(
@@ -3445,7 +3484,7 @@ describe("endpointConcurrency", () => {
       ]),
     ).toEqual({ initial: 1, max: 1, pinned: true });
 
-    // A pure-BYOK catalog without an explicit isDefault still resolves to BYOK concurrency.
+    // A pure-BYOK catalog without an explicit isDefault still passes through.
     expect(
       endpointConcurrency([
         {
@@ -3455,7 +3494,7 @@ describe("endpointConcurrency", () => {
           concurrencyFixed: true,
         },
       ]),
-    ).toEqual({ initial: 3, max: 3, fixed: true });
+    ).toEqual(passthrough);
   });
 });
 
@@ -3819,17 +3858,17 @@ describe("ModelQueue BYOK scheduling", () => {
       ],
     };
 
-    // Unspecified targetModel keeps existing BYOK default behavior.
+    // Unspecified targetModel under a BYOK default passes through with zero queueing.
     expect(endpointConcurrency(models, snapshot)).toEqual({
-      initial: 1,
-      max: 8,
-      strategy: "batch_tps",
+      initial: 0,
+      max: 0,
+      passthrough: true,
     });
-    // Explicit BYOK targetModel resolves BYOK concurrency.
+    // Explicit BYOK targetModel also passes through.
     expect(endpointConcurrency(models, snapshot, byokId)).toEqual({
-      initial: 1,
-      max: 8,
-      strategy: "batch_tps",
+      initial: 0,
+      max: 0,
+      passthrough: true,
     });
     // Explicit local targetModel bypasses BYOK defaultModel and stays pinned to 2 serving slots.
     expect(endpointConcurrency(models, snapshot, localId)).toEqual({
@@ -3943,24 +3982,17 @@ describe("ModelQueue BYOK scheduling", () => {
       max: 4,
       pinned: true,
     });
-    // BYOK lookup still finds configured concurrency when defaultModel is local and targetModel is legacy or stale.
-    expect(endpointConcurrency(models, snapshot, byokPrimary)).toEqual({
-      initial: 3,
-      max: 3,
-      fixed: true,
-    });
-    expect(endpointConcurrency(models, snapshot, byokStale)).toEqual({
-      initial: 3,
-      max: 3,
-      fixed: true,
-    });
+    // BYOK lookup passes through even when defaultModel is local and targetModel is legacy or stale.
+    const passthrough = { initial: 0, max: 0, passthrough: true };
+    expect(endpointConcurrency(models, snapshot, byokPrimary)).toEqual(
+      passthrough,
+    );
+    expect(endpointConcurrency(models, snapshot, byokStale)).toEqual(
+      passthrough,
+    );
     expect(
       endpointConcurrency(models, snapshot, "localmodels/localmodels-byok"),
-    ).toEqual({
-      initial: 3,
-      max: 3,
-      fixed: true,
-    });
+    ).toEqual(passthrough);
 
     // resolveQueueEndpoint maps pi-default and legacy local/BYOK aliases onto concrete lanes.
     const catalog = {

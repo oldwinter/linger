@@ -305,35 +305,37 @@ describe("ModelQueue with HostAdmissionController", () => {
       () => 0,
       admission,
     );
-    const codexEndpoint = {
+    const localPiA = {
       computerId: "comp-1",
-      runtimeType: "codex" as const,
+      runtimeType: "pi" as const,
+      model: "localmodels-lib-a/a",
     };
-    const claudeEndpoint = {
+    const localPiB = {
       computerId: "comp-1",
-      runtimeType: "claude" as const,
+      runtimeType: "pi" as const,
+      model: "localmodels-lib-b/b",
     };
     const ac = new AbortController();
 
     // Under normal memory, 4 concurrent tasks admit immediately without cap.
     const normalLeases = await Promise.all([
       queue.acquire(
-        codexEndpoint,
+        localPiA,
         { priority: runPriorities.task, kind: "task", key: "n1" },
         ac.signal,
       ),
       queue.acquire(
-        codexEndpoint,
+        localPiA,
         { priority: runPriorities.task, kind: "task", key: "n2" },
         ac.signal,
       ),
       queue.acquire(
-        claudeEndpoint,
+        localPiB,
         { priority: runPriorities.task, kind: "task", key: "n3" },
         ac.signal,
       ),
       queue.acquire(
-        claudeEndpoint,
+        localPiB,
         { priority: runPriorities.task, kind: "task", key: "n4" },
         ac.signal,
       ),
@@ -356,17 +358,17 @@ describe("ModelQueue with HostAdmissionController", () => {
 
     // Acquire 1 background task and suspend it (waiting_background).
     const task1 = await queue.acquire(
-      codexEndpoint,
+      localPiA,
       { priority: runPriorities.task, kind: "task", key: "bg-1" },
       ac.signal,
     );
     task1.suspend();
 
-    // A second background task on another runtime of the SAME computer must queue (suspend hole plugged!).
+    // A second background task on another local Pi lane of the SAME computer must queue (suspend hole plugged!).
     let task2Admitted = false;
     const task2Promise = queue
       .acquire(
-        claudeEndpoint,
+        localPiB,
         { priority: runPriorities.task, kind: "task", key: "bg-2" },
         ac.signal,
       )
@@ -379,7 +381,7 @@ describe("ModelQueue with HostAdmissionController", () => {
 
     // Foreground chat on the same computer passes immediately despite queued background task!
     const chatLease = await queue.acquire(
-      codexEndpoint,
+      localPiA,
       { priority: runPriorities.chat, kind: "chat", key: "chat-1" },
       ac.signal,
     );
@@ -421,6 +423,89 @@ describe("ModelQueue with HostAdmissionController", () => {
     const task2 = await task2Promise;
     expect(task2Admitted).toBe(true);
     task2.release({ outcome: "completed" });
+  });
+
+  it("always admits cloud and proxy runtimes immediately under warning and critical host pressure", async () => {
+    const now = 2_000;
+    const admission = new HostAdmissionController(() => now);
+    admission.observeHeartbeat(
+      "comp-cloud",
+      {
+        pressure: "critical",
+        swapUsedBytes: 12 * GIB,
+        ramTotalBytes: TOTAL_24G,
+        ramAvailableBytes: 1 * GIB,
+      },
+      now,
+    );
+    expect(admission.effectiveTier("comp-cloud", now)).toBe("critical");
+
+    // Cloud/proxy runtimes and passthrough lanes bypass host pressure gating unconditionally.
+    for (const runtimeType of ["codex", "claude", "antigravity", "gemini"]) {
+      expect(
+        admission.canAdmit(
+          "comp-cloud",
+          {
+            kind: "task",
+            priority: runPriorities.task,
+            isResume: false,
+            runtimeType,
+          },
+          { active: 4, suspended: 2, activeInteractive: 2 },
+          now,
+        ),
+      ).toEqual({ allowed: true });
+    }
+    expect(
+      admission.canAdmit(
+        "comp-cloud",
+        {
+          kind: "memory",
+          priority: 40,
+          isResume: false,
+          runtimeType: "pi",
+          passthrough: true,
+        },
+        { active: 4, suspended: 2, activeInteractive: 2 },
+        now,
+      ),
+    ).toEqual({ allowed: true });
+
+    const queue = new ModelQueue(
+      () => ({ initial: 0, max: 0, passthrough: true }),
+      () => now,
+      undefined,
+      undefined,
+      () => true,
+      () => 0,
+      admission,
+    );
+    const ac = new AbortController();
+    const leases = await Promise.all([
+      queue.acquire(
+        { computerId: "comp-cloud", runtimeType: "codex" },
+        { priority: runPriorities.task, kind: "task", key: "cloud-bg-1" },
+        ac.signal,
+      ),
+      queue.acquire(
+        { computerId: "comp-cloud", runtimeType: "claude" },
+        { priority: runPriorities.task, kind: "task", key: "cloud-bg-2" },
+        ac.signal,
+      ),
+      queue.acquire(
+        {
+          computerId: "comp-cloud",
+          runtimeType: "pi",
+          model: "localmodels-byok/grok-4",
+        },
+        { priority: 40, kind: "memory", key: "byok-bg-3" },
+        ac.signal,
+      ),
+    ]);
+    for (const lease of leases) {
+      expect(lease.queuedMs).toBe(0);
+      lease.release({ outcome: "completed" });
+    }
   });
 
   it("disables staggering immediately when heartbeat policy sets staggerEnabled=false even under high swap", () => {

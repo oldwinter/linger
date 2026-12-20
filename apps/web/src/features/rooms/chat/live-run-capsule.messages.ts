@@ -13,7 +13,7 @@ export const liveRunCapsuleMessages = defineMessages("liveRunCapsule", {
   steerSent: "Follow-up sent to {name}.",
   steerFailed: "Could not send follow-up. Try again.",
   phaseStepperAria: "Live execution phase",
-  phaseQueued: "Queued",
+  phaseQueued: "Local wait",
   phaseThinking: "Thinking",
   phaseTools: "Tools",
   phaseToolsCount: "Tools ({count})",

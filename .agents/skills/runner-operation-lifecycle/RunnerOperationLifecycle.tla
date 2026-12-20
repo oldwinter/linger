@@ -81,7 +81,7 @@ Init ==
   /\ gwOpEpoch = 0
   /\ gwOpPhase = "running"
   /\ opLeaseState = "none"
-  /\ qStrategy \in {"latency", "batch_tps", "pinned_local"}
+  /\ qStrategy \in {"latency", "batch_tps", "pinned_local", "passthrough"}
   /\ qActive = 0
   /\ qSuspended = 0
   /\ qActiveNonBg = 0
@@ -104,8 +104,9 @@ Init ==
 
 (* Helper: whether ModelQueue.#drain may admit one non-background waiter (op1 resuming or liveWaiter) *)
 CanAdmitNonBg(afterActive, gState, gHalfOpen) ==
-  /\ afterActive < 1
-  /\ (gState = "none" \/ (gState = "half_open" /\ gHalfOpen = "none"))
+  \/ qStrategy = "passthrough"
+  \/ /\ afterActive < 1
+     /\ (gState = "none" \/ (gState = "half_open" /\ gHalfOpen = "none"))
 
 (* Helper: whether any non-background waiter is queued in ModelQueue.waiting *)
 HasNonBgWaiter(opLease, waiter) ==
@@ -678,8 +679,7 @@ GatewayStartOp ==
   /\ gwOpState = "none"
   /\ opRecoveryPhase \in {"idle", "retry_ready"}
   /\ (opRecoveryPhase = "retry_ready" => connEpoch = opRecoveryEpoch)
-  /\ qActive < 1
-  /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
+  /\ CanAdmitNonBg(qActive, gateState, gateHalfOpen)
   /\ gwOpState' = "running"
   /\ gwOpAccepted' = FALSE
   /\ gwOpEpoch' = connEpoch
@@ -1112,17 +1112,19 @@ DeliverBgResumed ==
        liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
-(* Single non-probe background model_invoke admitted at confirmed=1 across all strategies (blocked during fgQuiet, non-bg waiters, and cooldown) *)
+(* Single non-probe background model_invoke admitted at confirmed=1 on protected lanes, or concurrently without waiting on passthrough lanes *)
 StartBackgroundCall ==
   /\ connPhase = "ready"
   /\ ~fgQuiet
   /\ ~qProbing
   /\ batchCohort = "none"
-  /\ qActive < 1
-  /\ ~HasNonBgWaiter(opLeaseState, liveWaiter)
-  /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
-  /\ bgProbeActive' = 1
-  /\ qActive' = 1
+  /\ IF qStrategy = "passthrough"
+       THEN bgProbeActive < 1
+       ELSE /\ qActive < 1
+            /\ ~HasNonBgWaiter(opLeaseState, liveWaiter)
+            /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
+  /\ bgProbeActive' = bgProbeActive + 1
+  /\ qActive' = qActive + 1
   /\ gateHalfOpen' = IF gateState = "half_open" THEN "bg" ELSE gateHalfOpen
   /\ chainKept' = FALSE
   /\ UNCHANGED <<
@@ -1364,6 +1366,7 @@ FinishBackgroundProbe ==
            /\ (afterActive > 0 \/ qSuspended > 0)
          (* #keepForChain runs after #release* and before #drain when single-slot, no probe/cohort/gate *)
          canKeepChain ==
+           /\ qStrategy /= "passthrough"
            /\ bgSucceeded
            /\ isChainCall
            /\ nextGateState = "none"
@@ -1629,7 +1632,7 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-(* ModelQueue counters always equal the exact sum of active and suspended leases, and non-background active work never exceeds confirmed=1 *)
+(* ModelQueue counters always equal the exact sum of active and suspended leases; single-slot protected lanes cap non-background work at 1, while passthrough lanes never block on acquire or resume *)
 LeaseCountersConsistent ==
   /\ qActive = (IF opLeaseState = "active" THEN 1 ELSE 0)
                + bgProbeActive
@@ -1638,7 +1641,8 @@ LeaseCountersConsistent ==
   /\ qActiveNonBg = (IF opLeaseState = "active" THEN 1 ELSE 0)
                     + (IF liveWaiter = "admitted" THEN 1 ELSE 0)
   /\ qActive >= 0 /\ qSuspended >= 0 /\ qActiveNonBg >= 0
-  /\ qActiveNonBg <= 1
+  /\ (qStrategy = "passthrough" => (opLeaseState /= "resuming" /\ liveWaiter /= "waiting"))
+  /\ (qStrategy /= "passthrough" => qActiveNonBg <= 1)
 
 (* Once Gateway has received operation.accepted, neither reconnect replay nor Daemon restart re-executes op1 *)
 NoExecutionAfterAcceptance ==
@@ -1682,6 +1686,11 @@ ProbeWaveConsistent ==
         /\ ~qProbing /\ probeWave = "none" /\ probeWaveLeases = 0
         /\ batchCohort = "none" /\ cohortLeases = 0
         /\ gateState = "none" /\ gateHalfOpen = "none")
+  /\ (qStrategy = "passthrough" =>
+        /\ ~qProbing /\ probeWave = "none" /\ probeWaveLeases = 0
+        /\ batchCohort = "none" /\ cohortLeases = 0
+        /\ gateState = "none" /\ gateHalfOpen = "none"
+        /\ ~fgQuiet /\ ~chainKept)
 
 (* Across cold-start preflight, prepareNextRun, and startOperation, one Run performs at most one bounded Antigravity catalog recovery wait, holding no ModelQueue lease and sending no wire start while recovering *)
 BoundedAntigravityRecovery ==

@@ -6,6 +6,11 @@ export const DEFAULT_API_MODEL_QUEUE_CONCURRENCY: ConcurrencyRange = {
   initial: 1,
   max: DEFAULT_API_MODEL_QUEUE_MAX,
 };
+export const PASSTHROUGH_MODEL_QUEUE_CONCURRENCY: ConcurrencyRange = {
+  initial: 0,
+  max: 0,
+  passthrough: true,
+};
 
 export function validateModelQueueConcurrency(value: number): number {
   if (

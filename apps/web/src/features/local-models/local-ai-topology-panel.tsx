@@ -257,14 +257,37 @@ export function LocalAiTopologyPanel({
         : "cloud_fallback";
 
   const queueHealth = companionQuery.data?.model_queue;
-  const maxQueueCap = (queueHealth?.lanes ?? []).reduce(
+  const queueLanes = queueHealth?.lanes ?? [];
+  const passthroughLanes = queueLanes.filter(
+    (lane) =>
+      lane.mode === "passthrough" ||
+      (lane.mode === undefined && lane.runtime_type !== "pi"),
+  );
+  const protectedLocalLanes = queueLanes.filter(
+    (lane) =>
+      lane.mode === "protected" ||
+      (lane.mode === undefined && lane.runtime_type === "pi"),
+  );
+  const passthroughActive = passthroughLanes.reduce(
+    (sum, lane) => sum + lane.active_leases,
+    0,
+  );
+  const protectedLocalActive = protectedLocalLanes.reduce(
+    (sum, lane) => sum + lane.active_leases,
+    0,
+  );
+  const protectedLocalQueued = protectedLocalLanes.reduce(
+    (sum, lane) => sum + lane.queue_depth,
+    0,
+  );
+  const protectedLocalCap = protectedLocalLanes.reduce(
     (sum, lane) => sum + (lane.concurrency_limit ?? 0),
     0,
   );
-  const hasOverloadCooldown = (queueHealth?.lanes ?? []).some(
+  const hasOverloadCooldown = protectedLocalLanes.some(
     (lane) => lane.overload_cooldown_active,
   );
-  const hasQuietWindow = (queueHealth?.lanes ?? []).some(
+  const hasQuietWindow = protectedLocalLanes.some(
     (lane) => lane.quiet_window_active,
   );
 
@@ -552,28 +575,46 @@ export function LocalAiTopologyPanel({
                   ) : null}
                   {queueHealth?.available ? (
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                      <span className="font-mono">
-                        {t(m.queueSummary, {
-                          active: formatInteger(
-                            queueHealth.total_active_leases,
-                            language,
-                          ),
-                          cap: formatInteger(maxQueueCap, language),
-                          queued: formatInteger(
-                            queueHealth.total_waiting,
-                            language,
-                          ),
-                        })}
-                      </span>
-                      {hasOverloadCooldown ? (
-                        <StatusPill tone="warning">
-                          {t(m.queueOverloadCooldown)}
-                        </StatusPill>
+                      {passthroughLanes.length > 0 ||
+                      protectedLocalLanes.length === 0 ? (
+                        <span
+                          className="font-mono"
+                          data-testid="topology-passthrough-summary"
+                        >
+                          {t(m.passthroughSummary, {
+                            active: formatInteger(passthroughActive, language),
+                          })}
+                        </span>
                       ) : null}
-                      {hasQuietWindow ? (
-                        <StatusPill tone="info">
-                          {t(m.queueQuietWindow)}
-                        </StatusPill>
+                      {protectedLocalLanes.length > 0 ? (
+                        <>
+                          <span
+                            className="font-mono"
+                            data-testid="topology-local-queue-summary"
+                          >
+                            {t(m.queueSummary, {
+                              active: formatInteger(
+                                protectedLocalActive,
+                                language,
+                              ),
+                              cap: formatInteger(protectedLocalCap, language),
+                              queued: formatInteger(
+                                protectedLocalQueued,
+                                language,
+                              ),
+                            })}
+                          </span>
+                          {hasOverloadCooldown ? (
+                            <StatusPill tone="warning">
+                              {t(m.queueOverloadCooldown)}
+                            </StatusPill>
+                          ) : null}
+                          {hasQuietWindow ? (
+                            <StatusPill tone="info">
+                              {t(m.queueQuietWindow)}
+                            </StatusPill>
+                          ) : null}
+                        </>
                       ) : null}
                     </div>
                   ) : null}

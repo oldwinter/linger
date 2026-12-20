@@ -910,6 +910,9 @@ components:
         model:
           type: string
           maxLength: 256
+        mode:
+          type: string
+          enum: [passthrough, protected]
         active_leases:
           type: integer
           minimum: 0

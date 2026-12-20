@@ -374,6 +374,9 @@ func TestPolicyPersistenceAndLiveHooks(t *testing.T) {
 	}
 
 	svc := makeSvc()
+	if svc.GetPolicy().PressureStaggerEnabled {
+		t.Fatal("expected DefaultPolicy().PressureStaggerEnabled to default to false")
+	}
 	handler := svc.HTTPHandler()
 
 	// Invalid policy returns 400.

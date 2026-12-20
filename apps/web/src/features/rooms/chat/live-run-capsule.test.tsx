@@ -284,7 +284,7 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     expect(screen.getByTestId("dock-elapsed-timer")).toHaveTextContent(
       /1m 1[4-9]s/u,
     );
-    expect(screen.getByTestId("dock-queue-pill")).toHaveTextContent("Queue #2");
+    expect(screen.getByTestId("dock-queue-pill")).toHaveTextContent("Local #2");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Expand live run details" }),
@@ -292,6 +292,7 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
 
     const stepper = await screen.findByTestId("live-run-phase-stepper");
     expect(stepper).toHaveAttribute("data-active-stage", "2");
+    expect(stepper).not.toHaveTextContent("Local wait");
     expect(stepper).toHaveTextContent("Tools (2)");
     expect(screen.getByTestId("live-run-retry-badge")).toHaveTextContent(
       "Retrying · attempt 2, HTTP 429",
@@ -299,5 +300,94 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     expect(screen.getByTestId("live-run-usage-pill")).toHaveTextContent(
       "22K tok · 3 steps · 2 tools",
     );
+  });
+
+  it("renders a 3-stage phase stepper without queue pills for cloud/proxy runs and shows Local wait only when genuinely waiting", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const cloudRun = makeRun({
+      id: "run-cloud",
+      queued: false,
+      queue_ahead: 0,
+      created_at: new Date(Date.now() - 8_000).toISOString(),
+    });
+    const events: TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          status: "thinking",
+          title: "Planning response",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg-cloud-1",
+      },
+    ];
+
+    const mounted = renderWithQuery(
+      <AgentStreamingStatusDock
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-cloud",
+          roomKind: "direct",
+          tenantId: "tenant-northstar",
+        }}
+        runStatuses={[cloudRun]}
+        runtimePresentationEventsByRunStatusId={{ [cloudRun.id]: events }}
+      />,
+    );
+
+    expect(screen.queryByTestId("dock-queue-pill")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand live run details" }),
+    );
+
+    const cloudStepper = await screen.findByTestId("live-run-phase-stepper");
+    expect(cloudStepper).toHaveAttribute("data-active-stage", "1");
+    expect(cloudStepper).not.toHaveTextContent("Local wait");
+    expect(cloudStepper).not.toHaveTextContent("Queued");
+    expect(cloudStepper).toHaveTextContent("Thinking");
+    expect(cloudStepper).toHaveTextContent("Tools");
+    expect(cloudStepper).toHaveTextContent("Writing");
+    mounted.unmount();
+
+    // Protected local Pi run genuinely waiting in local queue dynamically prepends stage 0.
+    const localWaitRun = makeRun({
+      id: "run-local-wait",
+      queued: true,
+      queue_ahead: 1,
+      created_at: new Date(Date.now() - 4_000).toISOString(),
+    });
+    renderWithQuery(
+      <AgentStreamingStatusDock
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-local-pi",
+          roomKind: "direct",
+          tenantId: "tenant-northstar",
+        }}
+        runStatuses={[localWaitRun]}
+        runtimePresentationEventsByRunStatusId={{
+          [localWaitRun.id]: [
+            {
+              event: {
+                status: "queued",
+                queue_ahead: 1,
+                type: "status.changed",
+              },
+              event_ordinal: "1",
+              segment_id: "seg-local-1",
+            },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByTestId("dock-queue-pill")).toHaveTextContent("Local #1");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand live run details" }),
+    );
+    const localStepper = await screen.findByTestId("live-run-phase-stepper");
+    expect(localStepper).toHaveAttribute("data-active-stage", "0");
+    expect(localStepper).toHaveTextContent("Local wait");
   });
 });

@@ -33,8 +33,8 @@ func TestMemoryPressurePolicyToWireMatchesDefaultsAndCustomSettings(t *testing.T
 	const gib = uint64(1 << 30)
 
 	defWire := DefaultMemoryPressurePolicy().ToWire()
-	if !defWire.StaggerEnabled {
-		t.Fatal("expected default stagger_enabled=true")
+	if defWire.StaggerEnabled {
+		t.Fatal("expected default stagger_enabled=false")
 	}
 	if defWire.SwapWarningBytes == nil || *defWire.SwapWarningBytes != 4*gib ||
 		defWire.SwapWarningExitBytes == nil || *defWire.SwapWarningExitBytes != 3*gib ||
@@ -49,16 +49,16 @@ func TestMemoryPressurePolicyToWireMatchesDefaultsAndCustomSettings(t *testing.T
 		t.Fatalf("unexpected default RAM thresholds: %+v", defWire)
 	}
 
-	disabled := MemoryPressurePolicy{
-		StaggerEnabled:      false,
+	optInStagger := MemoryPressurePolicy{
+		StaggerEnabled:      true,
 		SwapWarningBytes:    int64(6 * gib),
 		SwapCriticalBytes:   int64(12 * gib),
 		RAMWarningAvailPct:  20,
 		RAMCriticalAvailPct: 10,
 	}
-	customWire := disabled.ToWire()
-	if customWire.StaggerEnabled {
-		t.Fatal("expected custom stagger_enabled=false")
+	customWire := optInStagger.ToWire()
+	if !customWire.StaggerEnabled {
+		t.Fatal("expected custom stagger_enabled=true")
 	}
 	if *customWire.SwapWarningBytes != 6*gib || *customWire.SwapCriticalBytes != 12*gib {
 		t.Fatalf("unexpected custom swap bytes: warn=%d crit=%d", *customWire.SwapWarningBytes, *customWire.SwapCriticalBytes)
@@ -181,7 +181,8 @@ func TestSampleHostMemorySnapshotSeparatesNativeAndRatioPressure(t *testing.T) {
 	}
 
 	// 3. Native kernel pressure (e.g. macOS kern.memorystatus_vm_pressure_level)
-	// is respected when StaggerEnabled=true, and ignored when StaggerEnabled=false.
+	// continues to report effectivePressure even when StaggerEnabled=false so
+	// local idle resident eviction and speculative prewarm skipping keep working.
 	dNative := &Daemon{
 		sampleHostMemory: func() hosttelemetry.HostMemorySnapshot {
 			return hosttelemetry.HostMemorySnapshot{
@@ -210,8 +211,8 @@ func TestSampleHostMemorySnapshotSeparatesNativeAndRatioPressure(t *testing.T) {
 		RAMCriticalAvailPct: 2,
 	})
 	_, _, _, _, effective = dNative.sampleHostMemorySnapshot()
-	if effective != "normal" {
-		t.Fatalf("staggerEnabled=false must yield effectivePressure=normal, got %q", effective)
+	if effective != "warning" {
+		t.Fatalf("staggerEnabled=false must still report effectivePressure=warning for local alerts/eviction, got %q", effective)
 	}
 }
 
@@ -387,7 +388,8 @@ func TestBuildHeartbeatPayloadLegacyVsPolicyAwarePeer(t *testing.T) {
 		t.Fatalf("legacy warn payload must omit raw swap/avail, got %+v", warnPayload)
 	}
 
-	// Legacy peer with staggerEnabled=false sends "normal" and omits raw metrics even under native critical.
+	// Legacy peer with staggerEnabled=false sends "normal" on the wire (disabling peer staggering)
+	// while keeping local effectivePressure="critical" so idle resident eviction and prewarm skip remain active.
 	SetMemoryPressurePolicy(MemoryPressurePolicy{
 		StaggerEnabled:      false,
 		SwapWarningBytes:    4 * gib,
@@ -412,8 +414,8 @@ func TestBuildHeartbeatPayloadLegacyVsPolicyAwarePeer(t *testing.T) {
 	}
 	legacyDisabledDaemon.hostMemoryPressureFeature.Store(true)
 	disabledPayload, disabledEff := legacyDisabledDaemon.buildHeartbeatPayload()
-	if disabledEff != "normal" || disabledPayload.HostMemoryPressure != "normal" || disabledPayload.HostRAMAvailableBytes != nil || disabledPayload.HostSwapUsedBytes != nil {
-		t.Fatalf("legacy staggerEnabled=false payload = %+v (effective=%q), want normal with omitted raw fields", disabledPayload, disabledEff)
+	if disabledEff != "critical" || disabledPayload.HostMemoryPressure != "normal" || disabledPayload.HostRAMAvailableBytes != nil || disabledPayload.HostSwapUsedBytes != nil {
+		t.Fatalf("legacy staggerEnabled=false payload = %+v (effective=%q), want local effective=critical and wire normal with omitted raw fields", disabledPayload, disabledEff)
 	}
 
 	// 2. Policy-aware Agent Service (host_memory_pressure_policy negotiated):

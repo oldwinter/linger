@@ -2209,13 +2209,11 @@ function StatusLineText({
     return (
       <span className="flex min-w-0 items-center gap-1.5">
         <TypingDots className="text-app-subtle" />
-        {content.queueAhead && content.queueAhead > 0 ? (
-          <span className="min-w-0 truncate leading-4 text-app-subtle tabular-nums">
-            {runtimeQueueLabel(t, content.queueAhead)}
-          </span>
-        ) : (
-          <span className="sr-only">{t(m.starting)}</span>
-        )}
+        <span className="min-w-0 truncate leading-4 text-app-subtle tabular-nums">
+          {content.queueAhead && content.queueAhead > 0
+            ? runtimeQueueLabel(t, content.queueAhead)
+            : t(m.starting)}
+        </span>
       </span>
     );
   }

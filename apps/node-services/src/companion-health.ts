@@ -30,10 +30,13 @@ export interface MemoryCompanionHealth {
   readonly decision: CompanionDecisionHealth;
 }
 
+export type ModelQueueLaneMode = "passthrough" | "protected";
+
 export interface ModelQueueLaneHealth {
   readonly computer_id: string;
   readonly runtime_type: string;
   readonly model?: string;
+  readonly mode?: ModelQueueLaneMode;
   readonly active_leases: number;
   readonly suspended_leases: number;
   readonly queue_depth: number;

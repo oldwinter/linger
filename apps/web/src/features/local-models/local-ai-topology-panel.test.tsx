@@ -159,13 +159,31 @@ describe("LocalAiTopologyPanel", () => {
         },
         model_queue: {
           available: true,
-          total_active_leases: 2,
+          total_active_leases: 4,
           total_waiting: 1,
           lanes: [
             {
               computer_id: "comp-1",
+              runtime_type: "codex",
+              model: "gpt-6.3-astra",
+              mode: "passthrough",
+              active_leases: 2,
+              suspended_leases: 0,
+              queue_depth: 0,
+              concurrency_limit: 0,
+              concurrency_max: 0,
+              probing: false,
+              probing_concurrency: null,
+              overload_cooldown_active: false,
+              cooldown_remaining_ms: 0,
+              quiet_window_active: false,
+              quiet_window_remaining_ms: 0,
+            },
+            {
+              computer_id: "comp-1",
               runtime_type: "pi",
               model: "qwen3-14b-omlx",
+              mode: "protected",
               active_leases: 2,
               suspended_leases: 0,
               queue_depth: 1,
@@ -277,9 +295,14 @@ describe("LocalAiTopologyPanel", () => {
     expect(screen.getByText("Privacy Airlock")).toBeVisible();
     expect(screen.getByText("Compute Mesh Peers")).toBeVisible();
 
-    // Queue & companion circuit-breaker telemetry
+    // Cloud/proxy passthrough + local Pi protected telemetry + companion circuit-breaker health
     expect(
-      await screen.findByText("Queue: 2 active · 1 queued · cap 4"),
+      await screen.findByText(
+        "Cloud / proxy passthrough: 2 active · no queueing",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Local protection: 2 active · 1 waiting · cap 4"),
     ).toBeVisible();
     expect(screen.getByText("Overload cooldown")).toBeVisible();
     expect(screen.getByText("Quiet window")).toBeVisible();

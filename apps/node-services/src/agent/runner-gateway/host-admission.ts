@@ -34,6 +34,8 @@ export interface HostAdmissionWork {
   readonly kind: string;
   readonly priority: number;
   readonly isResume: boolean;
+  readonly runtimeType?: string;
+  readonly passthrough?: boolean;
 }
 
 export type HostAdmissionDecision =
@@ -474,6 +476,16 @@ export class HostAdmissionController implements HostAdmissionGate {
     load: HostLoadSnapshot,
     now: number = this.now(),
   ): HostAdmissionDecision {
+    // Cloud and proxy runtimes always pass through and are never staggered by
+    // host memory pressure; only protected local Pi work participates when
+    // pressure staggering is explicitly enabled.
+    if (
+      work.passthrough === true ||
+      (work.runtimeType !== undefined && work.runtimeType !== "pi")
+    ) {
+      return { allowed: true };
+    }
+
     const tier = this.effectiveTier(computerId, now);
     if (tier === "normal") {
       return { allowed: true };
@@ -650,7 +662,7 @@ export function shouldDeferForHostPressure(
   waiter: HostPressureWaiterView,
   now: number,
 ): boolean {
-  if (!gate) return false;
+  if (!gate || endpoint.runtimeType !== "pi") return false;
   let active = 0;
   let suspended = 0;
   let activeInteractive = 0;
@@ -666,6 +678,7 @@ export function shouldDeferForHostPressure(
       kind: waiter.kind,
       priority: waiter.priority(),
       isResume: waiter.resumeLeaseId !== undefined,
+      runtimeType: endpoint.runtimeType,
     },
     { active, suspended, activeInteractive },
     now,

@@ -244,6 +244,7 @@ export class ModelQueue {
   ): void {
     const key = endpointKey(endpoint);
     const limit = this.#limit(key, endpoint);
+    if (limit.range.passthrough) return;
     const state = this.#endpoints.get(key);
     const active = state?.active ?? 0;
     const saturated = (state?.waiting.length ?? 0) > 0;
@@ -354,6 +355,10 @@ export class ModelQueue {
     const queuedAt = this.now();
     const seq = this.#seq++;
     const state = this.#state(endpoint);
+    const limit = this.#limit(state.key, endpoint);
+    if (limit.range.passthrough) {
+      return this.#acquirePassthrough(state, work, queuedAt);
+    }
     const { priority } = work;
     // A raise keeps the arrival order within the new priority.
     const unsubscribe =
@@ -484,6 +489,7 @@ export class ModelQueue {
 
   pause(endpoint: ModelEndpoint): boolean {
     const key = endpointKey(endpoint);
+    if (this.#limit(key, endpoint).range.passthrough) return false;
     const changed = !this.#paused.has(key);
     this.#paused.add(key);
     const state = this.#endpoints.get(key);
@@ -493,13 +499,16 @@ export class ModelQueue {
   }
   resume(endpoint: ModelEndpoint): boolean {
     const key = endpointKey(endpoint);
+    if (this.#limit(key, endpoint).range.passthrough) return false;
     const changed = this.#paused.delete(key);
     const state = this.#endpoints.get(key);
     if (state && changed) this.#drain(state);
     return changed;
   }
   cancelWaiting(endpoint: ModelEndpoint, key: string): boolean {
-    const state = this.#endpoints.get(endpointKey(endpoint));
+    const endpointKeyValue = endpointKey(endpoint);
+    if (this.#limit(endpointKeyValue, endpoint).range.passthrough) return false;
+    const state = this.#endpoints.get(endpointKeyValue);
     const waiter = state?.waiting.find((candidate) => candidate.key === key);
     if (!state || !waiter) return false;
     this.#removeWaiter(state, waiter);
@@ -603,6 +612,7 @@ export class ModelQueue {
       !limit ||
       limit.range.initial !== range.initial ||
       limit.range.max !== range.max ||
+      Boolean(limit.range.passthrough) !== Boolean(range.passthrough) ||
       Boolean(limit.range.fixed) !== Boolean(range.fixed) ||
       Boolean(limit.range.pinned) !== Boolean(range.pinned) ||
       (limit.range.strategy ?? "latency") !== (range.strategy ?? "latency")
@@ -610,8 +620,131 @@ export class ModelQueue {
       limit = new AdaptiveLimit(range);
       this.#limits.set(key, limit);
       this.#clearGate(key);
+      if (range.passthrough) this.#paused.delete(key);
     }
     return limit;
+  }
+
+  /** Immediately admits cloud and proxy work with zero queueing, zero
+   * backpressure deferral, and zero adaptive throttling while retaining
+   * lightweight active/suspended counters for health observability. */
+  #acquirePassthrough(
+    state: EndpointState,
+    work: ModelWork,
+    startedAt: number,
+  ): ModelLease {
+    const leaseId = Symbol();
+    const nonBackground = !isBackgroundModelCall(work.kind);
+    const owner = {
+      affinity: work.affinity,
+      chain: work.chain,
+      model: state.model,
+      priority: () => priorityOf(work),
+    };
+    const occupyNow = (now: number) => {
+      const place = state.places.select(owner, Infinity, Infinity, now)!;
+      state.places.occupy(place, leaseId, owner);
+      if (nonBackground) state.activeNonBackground += 1;
+      if (
+        isForegroundInteractiveWork({
+          kind: work.kind,
+          priority: priorityOf(work),
+        })
+      ) {
+        state.activeInteractiveLeases.add(leaseId);
+      }
+      state.occupancy.record(now, state.active);
+    };
+    occupyNow(startedAt);
+    let result: ModelLeaseResult | undefined;
+    let finished = false;
+    let borrowers = 0;
+    let suspended = false;
+    let pendingSuspend = false;
+    const performSuspend = () => {
+      if (finished || result || suspended || borrowers > 0) return;
+      pendingSuspend = false;
+      suspended = true;
+      state.places.finish(leaseId);
+      state.activeInteractiveLeases.delete(leaseId);
+      state.suspended += 1;
+      if (nonBackground) state.activeNonBackground -= 1;
+      state.occupancy.record(this.now(), state.active);
+      if (state.waiting.length > 0) this.#drain(state);
+    };
+    const finish = () => {
+      if (finished || !result || borrowers > 0) return;
+      finished = true;
+      pendingSuspend = false;
+      if (suspended) {
+        state.suspended -= 1;
+      } else {
+        state.places.finish(leaseId);
+        state.activeInteractiveLeases.delete(leaseId);
+        if (nonBackground) state.activeNonBackground -= 1;
+        state.occupancy.record(this.now(), state.active);
+      }
+      logModelQueueFinished(
+        state.endpoint,
+        work,
+        result,
+        0,
+        this.now() - startedAt,
+        undefined,
+      );
+      if (state.waiting.length > 0) this.#drain(state);
+      this.#prune(state);
+    };
+    return {
+      get suspended() {
+        return suspended;
+      },
+      queuedMs: 0,
+      borrow() {
+        if (result) throw new Error("The model lease was released");
+        borrowers++;
+        let held = true;
+        return {
+          release() {
+            if (!held) return;
+            held = false;
+            borrowers--;
+            if (result) finish();
+            else if (pendingSuspend && borrowers === 0) performSuspend();
+          },
+        };
+      },
+      suspend: () => {
+        if (result || suspended) return;
+        if (borrowers > 0) {
+          pendingSuspend = true;
+          return;
+        }
+        performSuspend();
+      },
+      resume: (signal) => {
+        if (result) return Promise.resolve();
+        if (!suspended) {
+          pendingSuspend = false;
+          return Promise.resolve();
+        }
+        const waitSignal =
+          work.chain && signal
+            ? AbortSignal.any([work.chain, signal])
+            : (signal ?? work.chain);
+        if (waitSignal?.aborted) return Promise.reject(waitSignal.reason);
+        suspended = false;
+        state.suspended -= 1;
+        occupyNow(this.now());
+        return Promise.resolve();
+      },
+      release: (outcome) => {
+        if (result) return;
+        result = outcome;
+        pendingSuspend = false;
+        finish();
+      },
+    };
   }
 
   /** Admission already counted the unit as active. */
@@ -632,6 +765,7 @@ export class ModelQueue {
     let borrowers = 0;
     let suspended = false;
     let pendingSuspend = false;
+    let botLeaseHeld = Boolean(work.botId);
     let pendingResume:
       | { promise: Promise<void>; cancel: () => void }
       | undefined;
@@ -644,6 +778,10 @@ export class ModelQueue {
       state.activeInteractiveLeases.delete(leaseId);
       state.suspended += 1;
       if (nonBackground) state.activeNonBackground -= 1;
+      if (botLeaseHeld) {
+        botLeaseHeld = false;
+        this.#releaseBotLease(work.botId);
+      }
       const gate = this.#gates.get(state.key);
       if (gate?.halfOpenLeaseId === leaseId) gate.halfOpenLeaseId = undefined;
       if (state.batchCohort?.leases.has(leaseId)) {
@@ -685,7 +823,10 @@ export class ModelQueue {
         this.#releaseProbeWaveLease(state, leaseId);
         state.occupancy.record(now, state.active);
       }
-      this.#releaseBotLease(work.botId);
+      if (botLeaseHeld) {
+        botLeaseHeld = false;
+        this.#releaseBotLease(work.botId);
+      }
       logModelQueueFinished(
         state.endpoint,
         work,
@@ -780,6 +921,7 @@ export class ModelQueue {
             admit: () => {
               suspended = false;
               state.suspended -= 1;
+              if (work.botId) botLeaseHeld = true;
               if (waiter.lastQueueAhead > 0) {
                 waiter.lastQueueAhead = 0;
                 waiter.onQueuePosition?.(0);
@@ -884,11 +1026,7 @@ export class ModelQueue {
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;
-      const cap =
-        probeCap ??
-        (this.botDesiredConcurrency !== undefined
-          ? limit.value
-          : waiterCap(limit, waiter));
+      const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
       earliestTakeoverDeadline = Math.min(
         earliestTakeoverDeadline,
@@ -898,11 +1036,7 @@ export class ModelQueue {
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;
-      const cap =
-        probeCap ??
-        (this.botDesiredConcurrency !== undefined
-          ? limit.value
-          : waiterCap(limit, waiter));
+      const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
       if (
         shouldDeferForHostPressure(
@@ -1124,7 +1258,7 @@ export class ModelQueue {
       state.locality = this.#locality({ ...state.endpoint, model: next.model });
     }
     state.places.occupy(place, leaseId, next);
-    if (next.botId && next.resumeLeaseId === undefined) {
+    if (next.botId) {
       this.#botActive.set(
         next.botId,
         (this.#botActive.get(next.botId) ?? 0) + 1,
@@ -1155,8 +1289,7 @@ export class ModelQueue {
   #botAtCapacity(waiter: Waiter): boolean {
     if (!waiter.botId || this.botDesiredConcurrency === undefined) return false;
     const active = this.#botActive.get(waiter.botId) ?? 0;
-    const resumedLease = waiter.resumeLeaseId === undefined ? 0 : 1;
-    return active - resumedLease >= this.botDesiredConcurrency;
+    return active >= this.botDesiredConcurrency;
   }
 
   #releaseBotLease(botId: string | undefined): void {
@@ -1314,6 +1447,19 @@ export class ModelQueue {
     state.waiting.sort((a, b) => a.priority() - b.priority() || a.seq - b.seq);
     const limit = this.#limit(state.key, state.endpoint);
     const now = this.now();
+    if (limit.range.passthrough) {
+      if (state.batchCohort) this.#abortBatchCohort(state, limit);
+      else if (limit.probing !== undefined) this.#abortProbe(state, limit);
+      for (const waiter of [...state.waiting]) {
+        if (isWaiterAborted(waiter)) continue;
+        const place = state.places.select(waiter, Infinity, Infinity, now)!;
+        this.#admitWaiter(state, { waiter, place }, now);
+      }
+      this.#wakeAt(state, Infinity);
+      this.#notifyQueuePositions(state);
+      this.#prune(state);
+      return;
+    }
     if (this.#paused.has(state.key)) {
       this.#wakeAt(state, Infinity);
       this.#notifyQueuePositions(state);
