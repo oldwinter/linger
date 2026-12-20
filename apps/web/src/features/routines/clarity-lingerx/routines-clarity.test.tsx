@@ -499,6 +499,64 @@ describe("RoutineListRow Simple vs Expert mode, voice risk markers, and Routines
     }
   });
 
+  it("hides inline event rule chips in Simple mode when collapsed and shows all event rules in expanded details", () => {
+    const routine = makeScheduledRoutine({
+      cadence: {
+        event_rules: [
+          { event: "ci_failed", source: "github", subject: "org/repo#412" },
+          { event: "pr_merged", source: "github", subject: "org/repo#412" },
+          { event: "issue_updated", source: "linear", project: "CORE" },
+        ],
+        kind: "event_listener",
+        timezone: "Asia/Shanghai",
+      },
+      id: "rt-event-listener",
+      name: "Release PR Listener",
+    });
+
+    const { container } = renderWithWorkspace(
+      <ul>
+        <RoutineListRow
+          context={{
+            isArchived: false,
+            isDirect: false,
+            roomId: ROOM_ID,
+            roomName: "Engineering Ops",
+          }}
+          deleting={false}
+          nowMs={FIXED_NOW_MS}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onOpenHistory={vi.fn()}
+          onRunNow={vi.fn()}
+          onToggle={vi.fn()}
+          routine={routine}
+          running={false}
+          showRoomBadge={false}
+          tenantId={TENANT_ID}
+          toggling={false}
+        />
+      </ul>,
+      { mode: "simple" },
+    );
+
+    // Collapsed state tucks inline event rule chips away in Simple mode.
+    expect(
+      screen.queryByTestId(`global-routine-event-rules-${routine.id}`),
+    ).toBeNull();
+    expect(container.querySelector("dl")).toBeNull();
+
+    // Expanding details drawer displays ALL event rules in <dl> with zero info loss.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Release PR Listener" }),
+    );
+    const detailsList = container.querySelector("dl");
+    expect(detailsList).not.toBeNull();
+    expect(detailsList?.textContent).toContain("github.ci_failed");
+    expect(detailsList?.textContent).toContain("github.pr_merged");
+    expect(detailsList?.textContent).toContain("linear.issue_updated");
+  });
+
   it("renders static zero-pulse RoutinesCalmSkeleton and RoutinesTabCalmSkeleton with accessible status semantics", () => {
     const { container, rerender } = render(
       <RoutinesCalmSkeleton label="Loading automations" />,

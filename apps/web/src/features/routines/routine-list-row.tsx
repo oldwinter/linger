@@ -1032,7 +1032,7 @@ export function RoutineListRow({
               </>
             ) : null}
 
-            {!isSimple && isEventListener && eventRules.length > 0 ? (
+            {isEventListener && eventRules.length > 0 ? (
               <>
                 <dt className="text-muted-foreground">
                   {t(rm.detailEventRules)}
