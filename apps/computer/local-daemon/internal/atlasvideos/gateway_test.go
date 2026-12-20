@@ -88,7 +88,7 @@ func TestDefaultManifestValidatesAllElevenEntries(t *testing.T) {
 		t.Fatalf("unexpected v0.9.0 entry: ok=%v %+v", ok, v09)
 	}
 	v10, ok := m.Lookup("v0.10.0")
-	if !ok || v10.Status != StatusUpcoming {
+	if !ok || v10.Status != StatusReady {
 		t.Fatalf("unexpected v0.10.0 entry: ok=%v %+v", ok, v10)
 	}
 	v11, ok := m.Lookup("v0.11.0")
@@ -437,7 +437,7 @@ func TestGatewayRejectsTraversalUpcomingAuthAndForbiddenOrigin(t *testing.T) {
 		{"arbitrary url path", http.MethodGet, "/v0/atlas-videos/media/http://169.254.169.254/video", "guard-token", "127.0.0.1:9999", "", http.StatusBadRequest},
 		{"unknown asset kind", http.MethodGet, "/v0/atlas-videos/media/v0.9.0/secret", "guard-token", "127.0.0.1:9999", "", http.StatusBadRequest},
 		{"unlisted version", http.MethodGet, "/v0/atlas-videos/media/v9.9.9/video", "guard-token", "127.0.0.1:9999", "", http.StatusNotFound},
-		{"upcoming version", http.MethodGet, "/v0/atlas-videos/media/v0.10.0/video", "guard-token", "127.0.0.1:9999", "", http.StatusNotFound},
+		{"upcoming version", http.MethodGet, "/v0/atlas-videos/media/v0.11.0/video", "guard-token", "127.0.0.1:9999", "", http.StatusNotFound},
 	}
 
 	for _, tc := range cases {
