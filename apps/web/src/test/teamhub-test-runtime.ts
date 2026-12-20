@@ -2288,6 +2288,31 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       tenant_id: params.tenantId,
       updated_at: "2026-08-23T00:00:00.000Z",
     }))
+    .on("GET", "/v0/tenants/{tenantId}/personal-pulse/moments", () => ({
+      clues_count: 0,
+      dreaming_rules: [],
+      edition_slot: "morning" as const,
+      focus_priorities: [],
+      generated_at: "2026-08-23T00:00:00.000Z",
+      headline: "",
+      metrics: {
+        active_goals: 0,
+        active_proactive_rules: 0,
+        completed_work_items: 0,
+        fresh_ideas: 0,
+        locked_contracts: 0,
+        verified_checkpoints: 0,
+      },
+      moments: [],
+      reference_day: "2026-08-23",
+      summary_narration: "",
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/recovery/snapshots", () => ({
+      has_more: false,
+      items: [],
+      total_bytes: 0,
+      total_count: 0,
+    }))
     .on("GET", "/v0/tenants/{tenantId}/personal-wiki/search", () => ({
       items: [],
       latency_ms: 0,

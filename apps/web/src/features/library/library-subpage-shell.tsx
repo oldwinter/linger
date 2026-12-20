@@ -29,6 +29,8 @@ export interface LibrarySubpageShellProps {
   headerExtra?: ReactNode;
   /** Optional max-width utility; defaults to `max-w-2xl`. */
   maxWidthClassName?: string;
+  /** Optional canvas background utility; defaults to `bg-app-surface`. */
+  canvasClassName?: string;
   children: ReactNode;
 }
 
@@ -47,6 +49,7 @@ export function LibrarySubpageShell({
   viewTabs,
   headerExtra,
   maxWidthClassName = "max-w-2xl",
+  canvasClassName = "bg-app-surface",
   children,
 }: LibrarySubpageShellProps) {
   const workspaceTree = useWorkspaceTree();
@@ -59,7 +62,12 @@ export function LibrarySubpageShell({
     headerExtra !== undefined;
 
   return (
-    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+    <main
+      className={cn(
+        "workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto",
+        canvasClassName,
+      )}
+    >
       <div className="sticky top-0 z-10 border-b border-border/70 bg-app-surface/95 backdrop-blur-sm">
         <div
           className={cn(

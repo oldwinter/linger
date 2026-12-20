@@ -1,0 +1,17 @@
+{
+  "knowledgeDreamClarity": {
+    "cardAriaLabel": "夜间记忆整理状态",
+    "expertActiveRules": "{count} 条生效规则",
+    "expertCluesCount": "{count} 条待整理线索",
+    "expertHeading": "夜间记忆整理",
+    "expertLastSnapshot": "最近夜间快照 {time}（{assets} 个文件）",
+    "expertNoSnapshotYet": "暂无夜间快照",
+    "expertShadowRules": "{count} 条观察中",
+    "expertSnapshotUnavailable": "暂未获取到快照记录",
+    "manageRulesLink": "管理偏好规则",
+    "simpleIdleTitle": "夜间记忆整理已待命 · 有新对话与记录后会在夜间自动整理并保留快照",
+    "simpleLastSnapshot": "最近备份 {time}",
+    "simpleRunningTitle": "夜间记忆整理运行中 · 已自动整理并保留最新要点",
+    "viewSnapshotsLink": "查看历史快照"
+  }
+}

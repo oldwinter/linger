@@ -147,7 +147,7 @@ export function LivePanelBlockView({
   return (
     <section
       className={cn(
-        "rounded-xl border border-border/80 bg-app-surface/70",
+        "rounded-xl border border-border/45 bg-app-surface-soft/55",
         compact ? "p-2.5" : "p-3.5",
       )}
       data-block-kind={block.kind}
