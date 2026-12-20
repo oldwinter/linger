@@ -18,6 +18,7 @@ import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
 import { subscribePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { subscribeRoomSidebarOrganization } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
 import { subscribeGlobalSearchHistory } from "@/features/search/global-search-recent";
+import { subscribeHandoffBriefPreferences } from "@/features/rooms/action-center/handoff-brief-storage";
 import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
@@ -32,6 +33,7 @@ import { browserPreferences, type BrowserActors } from "./browser-preferences";
 const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/agents/batch-rows/batch-storage.ts": m.prefAgentTables,
   "features/rooms/last-room.ts": m.prefLastOpenedRoom,
+  "features/rooms/action-center/handoff-brief-storage.ts": m.prefHandoffBrief,
   "features/rooms/room-drafts.ts": m.prefComposerDrafts,
   "features/commitments/ledger.ts": m.prefCommitmentLedgers,
   "features/rooms/room-deck/room-deck-preferences.ts":
@@ -81,6 +83,7 @@ export function BrowserPreferencesSettings({
     const stops = [
       subscribeBatchRows(refresh),
       subscribeLastRoom(refresh),
+      subscribeHandoffBriefPreferences(refresh),
       subscribeRoomComposerDrafts(refresh),
       subscribeCommitmentLedgers(refresh),
       subscribeRoomDeckPreferences(refresh),

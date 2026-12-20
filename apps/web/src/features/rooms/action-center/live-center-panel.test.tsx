@@ -235,6 +235,33 @@ describe("LiveCenterPanel", () => {
     expect(screen.getByText("Await webhook callback")).toBeVisible();
     expect(screen.queryByText("Shipped release notes")).toBeNull();
 
+    // Handoff briefs are on-demand and stay local to the Activity Center.
+    fireEvent.click(screen.getByTestId("live-center-handoff-button"));
+    expect(await screen.findByTestId("handoff-brief-panel")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Choose a start time"), {
+      target: { value: "2026-12-12T00:00" },
+    });
+    fireEvent.click(screen.getByTestId("handoff-brief-generate"));
+    const handoffGoals = await screen.findByTestId("handoff-brief-goals");
+    expect(handoffGoals).toBeVisible();
+    const handoffAttempt = screen.getByTestId(
+      "handoff-attempt-work-item:wi-live-1",
+    );
+    expect(handoffAttempt).toBeVisible();
+    fireEvent.click(
+      within(handoffAttempt).getByRole("button", { name: "Mark seen" }),
+    );
+    expect(within(handoffAttempt).getByText("Seen")).toBeVisible();
+    fireEvent.click(
+      within(handoffAttempt).getByRole("button", { name: /Snooze/ }),
+    );
+    expect(
+      within(handoffAttempt).getByRole("button", { name: /Snoozed/ }),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Close handoff brief" }),
+    );
+
     // Expand Closed group reveals historical item.
     const closedSection = screen.getByTestId("live-center-group-closed");
     fireEvent.click(

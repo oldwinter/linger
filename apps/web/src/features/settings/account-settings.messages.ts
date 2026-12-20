@@ -170,6 +170,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   preferencesCleared: "Preferences cleared",
   preferencesClearFailed: "Preferences could not be cleared",
   prefLastOpenedRoom: "Last opened room",
+  prefHandoffBrief: "Handoff brief drafts and review state",
   prefAgentTables: "Agent tables and results",
   prefComposerDrafts: "Composer drafts",
   prefCommitmentLedgers: "Local commitments and quoted excerpts",

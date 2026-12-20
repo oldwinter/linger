@@ -74,6 +74,10 @@ import {
   clearProfileReviewCards,
   hasProfileReviewCards,
 } from "@/features/review-cards/profile-review-cards";
+import {
+  clearHandoffBriefPreferences,
+  hasHandoffBriefPreferences,
+} from "@/features/rooms/action-center/handoff-brief-storage";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -103,6 +107,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasLastRoom,
     label: "Last opened room",
     module: "features/rooms/last-room.ts",
+  },
+  {
+    clear: clearHandoffBriefPreferences,
+    hasAnything: hasHandoffBriefPreferences,
+    label: "Handoff brief drafts and review state",
+    module: "features/rooms/action-center/handoff-brief-storage.ts",
   },
   {
     clear: clearRoomDrafts,

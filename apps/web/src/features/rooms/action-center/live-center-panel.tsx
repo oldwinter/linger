@@ -3,6 +3,7 @@ import {
   LayoutGridIcon,
   ListFilterIcon,
   MoreHorizontalIcon,
+  Note01Icon,
   PlusSignIcon,
   Pulse01Icon,
   RefreshIcon,
@@ -76,6 +77,8 @@ import {
 import { ActionCenterFailureDistribution } from "./action-center-failure-distribution";
 import type { ActionCenterTab } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { HandoffBriefPanel } from "./handoff-brief-panel";
+import { handoffBriefMessages as hm } from "./handoff-brief.messages";
 import {
   LiveCenterAutomationsSection,
   selectLiveCenterAutomations,
@@ -258,6 +261,7 @@ export function LiveCenterPanel({
   );
   const [appliedSeq, setAppliedSeq] = useState(requestedSeq);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<string | null>(
     null,
   );
@@ -586,6 +590,28 @@ export function LiveCenterPanel({
     [handleExplicitJump, location, navigate, roomsById, tenantId],
   );
 
+  const handleOpenHandoffResult = useCallback(
+    (workItemId: string) => {
+      setHandoffOpen(false);
+      handleOpenItem(workItemId);
+    },
+    [handleOpenItem],
+  );
+
+  const handleOpenHandoffApproval = useCallback((decisionId: string) => {
+    setHandoffOpen(false);
+    setSelectedWorkItemId(null);
+    setSelectedDecisionId(decisionId);
+  }, []);
+
+  const handleOpenHandoffConversation = useCallback(
+    (roomId: string) => {
+      setHandoffOpen(false);
+      handleJumpToRoom(roomId);
+    },
+    [handleJumpToRoom],
+  );
+
   const handleOpenRoomTerminals = useCallback(
     (roomId: string) => {
       if (!accountId) return;
@@ -870,6 +896,20 @@ export function LiveCenterPanel({
         />
       </button>
 
+      <button
+        aria-label={t(hm.actionAria)}
+        className={cn(
+          LIVE_CENTER_TOOLBAR_ICON_BTN,
+          handoffOpen && "bg-accent text-foreground",
+        )}
+        data-testid="live-center-handoff-button"
+        onClick={() => setHandoffOpen(true)}
+        title={t(hm.action)}
+        type="button"
+      >
+        <Icon icon={Note01Icon} size={14} />
+      </button>
+
       <div className="relative">
         <button
           aria-expanded={filterOpen}
@@ -1084,6 +1124,27 @@ export function LiveCenterPanel({
         />
       </header>
     ) : null;
+
+  const handoffPanel = (
+    <HandoffBriefPanel
+      failedRooms={[
+        ...new Map(
+          [...(effectiveFailedRoomsByRoomId?.values() ?? [])].map((failed) => [
+            failed.run_id,
+            failed,
+          ]),
+        ).values(),
+      ]}
+      inbox={inbox.data}
+      onClose={() => setHandoffOpen(false)}
+      onOpenApproval={handleOpenHandoffApproval}
+      onOpenConversation={handleOpenHandoffConversation}
+      onOpenResult={handleOpenHandoffResult}
+      runningTasks={runningTasks}
+      tenantId={tenantId}
+      workItems={workItemsQuery.data ?? EMPTY_WORK_ITEMS}
+    />
+  );
 
   const panelBody =
     selectedWorkEntry && canFetch ? (
@@ -1577,7 +1638,7 @@ export function LiveCenterPanel({
         className="relative flex h-full min-h-0 flex-col bg-card"
         data-testid="live-center-panel"
       >
-        {panelBody}
+        {handoffOpen ? handoffPanel : panelBody}
         {dialogs}
       </div>
     );
@@ -1590,7 +1651,7 @@ export function LiveCenterPanel({
       data-testid="live-center-panel"
       data-voice-area="sidebar"
     >
-      {panelBody}
+      {handoffOpen ? handoffPanel : panelBody}
       {dialogs}
     </section>
   );
