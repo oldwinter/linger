@@ -2,6 +2,34 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.10.4",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "macOS 沙箱全后端运行修复（Antigravity、Claude 与 Pi）及发版前 P0 门禁加固",
+        "highlights": [],
+        "fixes": [
+          "修复 macOS 沙箱缺少伪终端权限导致 Antigravity 助手执行命令失败、无法发送房间回复的问题，并完善工具结构化错误状态识别",
+          "修复 macOS 沙箱下 Claude 助手命令行临时目录受限导致回复未送达的问题，将其隔离路由至单次运行临时目录并保持常驻会话复用",
+          "修复 macOS 沙箱拦截 Pi 1.5.2 凭证与配置锁目录创建导致启动失败的问题，同时修复外部模型网关覆盖层模式下的同类锁定崩溃并保持只读配置隔离",
+          "新增覆盖全部内置助手的 macOS 真实沙箱权限矩阵与跨后端回复投递自动化 P0 测试，并接入 CI 与发版前强制门禁",
+          "恢复桌面端缺失的菜单栏图标并强化图标校验，同时优化发版打包流水线稳定性与构建速度",
+          "同步包含群组对话支线话题与全员提及、独立技能导入、平静化实时运行与事项时间线、简洁模式例行规则详情及过期审批凭证脱敏修复"
+        ]
+      },
+      "en": {
+        "headline": "macOS sandbox runtime fixes for Antigravity, Claude, and Pi plus P0 release pre-flight gates",
+        "highlights": [],
+        "fixes": [
+          "Fixed Antigravity command execution failing under the macOS sandbox due to missing pseudo-terminal access and improved structured tool failure detection so undelivered replies are classified accurately",
+          "Fixed Claude shell commands failing with permission errors under the macOS sandbox by isolating its temporary scratch directory per run while keeping resident sessions reusable",
+          "Fixed Pi 1.5.2 prompt failures caused by blocked lock directory creation in managed agent directories and external-gateway overlay mode while keeping managed configuration files read-only",
+          "Added automated P0 macOS sandbox permission matrix and cross-backend Room reply delivery gates across CI and release pre-flight workflows",
+          "Restored missing desktop menubar icons with stricter icon checks and accelerated release packaging stability",
+          "Includes Group Room side-chat threads and @everyone mention routing, one-click standalone skill import, calmer live-run and work-item timelines, full Simple-mode routine event rules, and expired-approval redaction fixes"
+        ]
+      }
+    },
+    {
       "version": "0.10.3",
       "publishedAt": "2026-12-20",
       "zh": {
