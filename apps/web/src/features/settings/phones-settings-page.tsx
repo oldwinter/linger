@@ -8,7 +8,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
-import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -273,19 +272,16 @@ function PhoneRow({
         )}
       </div>
       {phone.status === "pending" ? <ApprovePhoneButton phone={phone} /> : null}
-      <ActionMenu
-        items={[
-          {
-            danger: true,
-            icon: <Icon icon={Delete02Icon} size={14} />,
-            label: t(commonMessages.remove),
-            onSelect: onRemove,
-            voiceRisk: "never",
-          },
-        ]}
-        label={t(m.phoneActions, { name: phone.name })}
-        placement="bottom-end"
-      />
+      <button
+        aria-label={t(m.phoneActions, { name: phone.name })}
+        className="workspace-file-action text-destructive"
+        data-voice-risk="never"
+        onClick={onRemove}
+        title={t(commonMessages.remove)}
+        type="button"
+      >
+        <Icon icon={Delete02Icon} size={14} />
+      </button>
     </li>
   );
 }

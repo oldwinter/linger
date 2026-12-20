@@ -411,14 +411,9 @@ function renderFolderLabel(
         buttonClassName={rowActionButtonClass}
         items={[
           {
-            children: [
-              {
-                label: "md",
-                onSelect: () => input.onCreateDocument(item.id),
-              },
-            ],
             icon: <Icon icon={FileAddIcon} size={14} />,
             label: input.t(m.newFile),
+            onSelect: () => input.onCreateDocument(item.id),
           },
           {
             icon: <Icon icon={FolderAddIcon} size={14} />,

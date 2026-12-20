@@ -288,7 +288,6 @@ describe("Settings › Phones", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Actions for Ana's Pixel" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
     const dialog = screen.getByRole("dialog", { name: "Remove Ana's Pixel?" });
     expect(dialog).toHaveTextContent(
       "It disconnects at once and must be paired again.",
@@ -773,7 +772,6 @@ describe("Settings › Phones", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Actions for Ana's Pixel" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Remove" }));
     const removeDialog = screen.getByRole("dialog", {
       name: "Remove Ana's Pixel?",
     });

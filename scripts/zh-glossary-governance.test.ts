@@ -236,6 +236,10 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
       "\u6267\u884c\u667a\u80fd\u4f53",
       "\u667a\u80fd\u4f53",
       "\u623f\u95f4",
+      "\u64cd\u4f5c\u83dc\u5355",
+      "\u83dc\u5355\u5206\u7ec4",
+      "\u5feb\u6377\u952e",
+      "\u5371\u9669\u64cd\u4f5c",
       "mobile/internal/i18n/locales/zh-Hans.json",
     ];
     for (const token of requiredDocTokens) {

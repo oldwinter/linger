@@ -297,9 +297,6 @@ describe("Meetings panel", () => {
         name: "Actions for Meeting Oct 1, 09:05",
       }),
     );
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Delete meeting" }),
-    );
     const dialog = screen.getByRole("dialog", { name: "Delete meeting" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 

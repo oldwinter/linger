@@ -1594,8 +1594,9 @@ describe("TaskSidebar", () => {
       name: "Actions for notes.md",
     });
     expect(actionsButton).toBeVisible();
+    expect(actionsButton).toHaveAttribute("title", "Copy link");
     fireEvent.click(actionsButton);
-    expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+    expect(screen.queryByRole("menu")).toBeNull();
     expect(screen.queryByRole("button", { name: "All files" })).toBeNull();
     expect(
       screen.queryByRole("dialog", { name: "Choose a file" }),
