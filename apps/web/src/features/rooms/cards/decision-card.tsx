@@ -580,6 +580,7 @@ function ApprovalDecision({
             autonomy={autonomy}
             canDecide={canDecide}
             disabled={submitting}
+            isPending={state === "pending"}
             onUpgradeAutoAllow={
               autonomy.can_remember &&
               !autonomy.irreversible_boundary &&

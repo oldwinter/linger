@@ -409,4 +409,141 @@ describe("DecisionCard Graduated Autonomy & 3-tier choices (Track T07)", () => {
       "Strict approval · confirm each time",
     );
   });
+
+  it("omits both strict-approval-pill and autonomy-streak-pill when legacy autonomy lacks can_remember", () => {
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const legacyAutonomy = {
+      action_category: "connected_app.github.workspace_write",
+      clean_approval_streak: 5,
+      required_streak: 3,
+      risk_tier: "medium",
+      suggest_auto_allow: false,
+    } as unknown as NonNullable<
+      NonNullable<DecisionMessageCard["connector_write"]>["autonomy"]
+    >;
+    const legacyCard: DecisionMessageCard = {
+      card_type: "personal_notice",
+      connector_write: {
+        account: "demo-user",
+        app: "github",
+        autonomy: legacyAutonomy,
+        can_remember: false,
+        input: "{}",
+        kind: "change",
+        title: "Legacy GitHub change",
+        tool: "GITHUB_UPDATE_AN_ISSUE",
+      },
+      decision_id: "dec-legacy-missing-can-remember",
+      decision_owner: {
+        display_name: "Alice",
+        id: "act-alice",
+        kind: "human",
+      },
+      intent: "decision_requested",
+      kind: "connector_write",
+      requester: {
+        display_name: "Coder",
+        id: "act-agent",
+        kind: "agent",
+      },
+      status: "pending",
+      title: "Legacy GitHub change",
+      version: 1,
+    };
+
+    render(
+      <DecisionCard
+        card={legacyCard}
+        currentActorId="act-alice"
+        messageId="msg-8"
+        onDecision={onDecision}
+        roomId="room-1"
+        tenantId="tenant-1"
+      />,
+    );
+
+    expect(
+      screen.queryByTestId("strict-approval-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("autonomy-streak-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("graduated-autonomy-banner"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides strict-approval-pill on settled cards while keeping it visible to read-only viewers on pending cards", () => {
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const makeStrictCard = (
+      status: DecisionMessageCard["status"],
+    ): DecisionMessageCard => ({
+      card_type: "personal_notice",
+      connector_write: {
+        account: "demo-user",
+        app: "github",
+        autonomy: {
+          action_category: "connected_app.github.strict_confirm",
+          can_remember: false,
+          clean_approval_streak: 0,
+          enterprise_locked: false,
+          required_streak: 3,
+          risk_tier: "high",
+          suggest_auto_allow: false,
+        },
+        can_remember: false,
+        input:
+          '{"query":"mutation { closeIssue(input:{issueId:\\"1\\"}) { clientMutationId } }"}',
+        kind: "change",
+        title: "Run GITHUB_RUN_GRAPH_QL_QUERY",
+        tool: "GITHUB_RUN_GRAPH_QL_QUERY",
+      },
+      decision_id: `dec-strict-${status}`,
+      decision_owner: {
+        display_name: "Alice",
+        id: "act-alice",
+        kind: "human",
+      },
+      intent: "decision_requested",
+      kind: "connector_write",
+      requester: {
+        display_name: "Coder",
+        id: "act-agent",
+        kind: "agent",
+      },
+      status,
+      title: "Run GITHUB_RUN_GRAPH_QL_QUERY",
+      version: 1,
+    });
+
+    const { rerender } = render(
+      <DecisionCard
+        card={makeStrictCard("pending")}
+        currentActorId="act-bob"
+        messageId="msg-9-pending-viewer"
+        onDecision={onDecision}
+        roomId="room-1"
+        tenantId="tenant-1"
+      />,
+    );
+    expect(screen.getByTestId("strict-approval-pill")).toHaveTextContent(
+      "Strict approval · confirm each time",
+    );
+
+    for (const settledStatus of ["approved", "denied", "expired"] as const) {
+      rerender(
+        <DecisionCard
+          card={makeStrictCard(settledStatus)}
+          currentActorId="act-alice"
+          messageId={`msg-9-${settledStatus}`}
+          onDecision={onDecision}
+          roomId="room-1"
+          tenantId="tenant-1"
+        />,
+      );
+      expect(
+        screen.queryByTestId("strict-approval-pill"),
+      ).not.toBeInTheDocument();
+    }
+  });
 });
