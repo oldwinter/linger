@@ -16,12 +16,14 @@ import (
 	"time"
 )
 
-func buildGoBinary(t *testing.T, pkg, outPath string) {
+func buildGoBinary(t *testing.T, pkg, outPath string, buildFlags ...string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(outPath), err)
 	}
-	cmd := exec.Command("go", "build", "-o", outPath, pkg)
+	args := append([]string{"build"}, buildFlags...)
+	args = append(args, "-o", outPath, pkg)
+	cmd := exec.Command("go", args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
@@ -93,7 +95,7 @@ func TestStagedDaemonAndPiLauncherBootCleanlyWithShellFallbackToolsNode(t *testi
 	toolsDir := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210")
 	isolatedNode := filepath.Join(home, "desktop", "node", "v22.22.2", "bin", "node")
 
-	buildGoBinary(t, ".", daemonBin)
+	buildGoBinary(t, ".", daemonBin, "-tags=linger_daemon_fixture")
 	buildGoBinary(t, "../linger-pi-launcher", piBuildBin)
 	writeStagedComputerToolsFixture(t, toolsDir, piBuildBin)
 
