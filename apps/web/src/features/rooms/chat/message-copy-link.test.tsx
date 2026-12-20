@@ -28,6 +28,9 @@ describe("Copy message link", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
     );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Copy more formats" }),
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }));
 
     await waitFor(() =>
@@ -58,6 +61,9 @@ describe("Copy message link", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
     );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Copy more formats" }),
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }));
 
     await waitFor(() =>
@@ -72,6 +78,9 @@ describe("Copy message link", () => {
 
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Copy more formats" }),
     );
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy link" }));
 

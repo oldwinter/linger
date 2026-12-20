@@ -747,7 +747,8 @@ describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace"
     ).toBeInTheDocument();
     localRender.unmount();
 
-    // Compact mobile view: Pane actions menu shows Transcript (not Conversation) for remote.
+    // Compact mobile view: compact segmented view switcher keeps Transcript (not Conversation) for remote,
+    // and Pane actions stays focused on tools without duplicating view modes.
     vi.stubGlobal("innerWidth", 390);
     const mobileKey = "test.1627.remote.mobile";
     localStorage.setItem(mobileKey + ".layout", JSON.stringify(remoteLayout));
@@ -768,13 +769,16 @@ describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace"
       />,
     );
 
+    expect(
+      await screen.findByRole("button", { name: "Transcript" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Conversation" }),
+    ).not.toBeInTheDocument();
     const actionsTrigger = await screen.findByRole("button", {
       name: "Pane actions",
     });
     fireEvent.click(actionsTrigger);
-    expect(
-      await screen.findByRole("menuitemradio", { name: "Transcript" }),
-    ).toBeInTheDocument();
     expect(
       screen.queryByRole("menuitemradio", { name: "Conversation" }),
     ).not.toBeInTheDocument();

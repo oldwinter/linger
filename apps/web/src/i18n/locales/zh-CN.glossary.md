@@ -33,6 +33,10 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 | Shortcut / danger action                   | 快捷键 / 危险操作                     | Keyboard hint and destructive action terminology in menus                   |
 | Archive (Assistant / Side Chat / Room)     | 归档此助手 / 归档此旁聊 / 归档此 Room | Always name the archived object; use `查看已归档旁聊` for read-only history |
 | Do not disturb (mentions / Room)           | 免打扰设置 / 免打扰                   | Unified notification quieting copy in conversation menus                    |
+| Read-only assistant profile                | 查看助手资料…                         | Read-only fallback when `canEdit` is false (Another Me / non-creator)       |
+| Helper grouping / No grouping              | 助手分组 / 不分组                     | Avoid `默认排序` to prevent collision with `智能默认`                       |
+| Close pane vs Terminate process            | 关闭窗格（保持后台运行） / 终止进程   | Distinguish safe layout detach from destructive process termination         |
+| Hide meeting record                        | 隐藏此会议记录                        | Hides from personal Meetings list only; others keep access                  |
 
 ## Style
 

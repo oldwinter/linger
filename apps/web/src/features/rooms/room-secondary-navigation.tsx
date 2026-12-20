@@ -35,7 +35,10 @@ import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router";
 
 import { useTheme } from "@/app/theme";
-import type { ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  isEditableContextMenuTarget,
+  type ActionMenuItem,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -116,6 +119,7 @@ import {
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
 import { roomListMessages } from "./room-list.messages";
+import { roomChatPath } from "./room-routes";
 import { useRoomArchive } from "./use-room-archive";
 import { useNavReorderFlip } from "./use-nav-reorder-flip";
 import {
@@ -701,7 +705,14 @@ export function RoomSecondaryNavigation({
     event: MouseEvent<HTMLDivElement>,
     roomId: string,
   ) {
-    if (renaming?.roomId === roomId) return;
+    if (
+      renaming?.roomId === roomId ||
+      event.defaultPrevented ||
+      event.shiftKey ||
+      isEditableContextMenuTarget(event.target)
+    ) {
+      return;
+    }
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     const isKeyboard = event.clientX === 0 && event.clientY === 0;
@@ -1534,20 +1545,7 @@ export function RoomSecondaryNavigation({
                       sidebarHelpers.handleHelperGroupingChange
                     }
                     onChangeSortMode={handleSortModeChange}
-                    onCreateSection={() =>
-                      setSectionDialogIntent({ mode: "create" })
-                    }
                     onOpenChange={setFilterSortMenuOpen}
-                    onOrganizeCrew={
-                      interfaceMode?.openCrewOrganizer
-                        ? () => {
-                            interfaceMode.openCrewOrganizer?.({
-                              entry: "manual",
-                            });
-                            onCloseMobile();
-                          }
-                        : undefined
-                    }
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                   />
@@ -1575,6 +1573,19 @@ export function RoomSecondaryNavigation({
                       setCreateLocalAgentOpen(true);
                       onCloseMobile();
                     }}
+                    onCreateSection={() =>
+                      setSectionDialogIntent({ mode: "create" })
+                    }
+                    onOrganizeCrew={
+                      interfaceMode?.openCrewOrganizer
+                        ? () => {
+                            interfaceMode.openCrewOrganizer?.({
+                              entry: "manual",
+                            });
+                            onCloseMobile();
+                          }
+                        : undefined
+                    }
                   />
                 </>
               }
@@ -2277,6 +2288,16 @@ export function RoomSecondaryNavigation({
                                 })
                               }
                               onTogglePin={() => togglePin(room)}
+                              onViewProfile={
+                                room.direct_peer_active === false
+                                  ? undefined
+                                  : () => {
+                                      void navigate(
+                                        `${roomChatPath(tenant.id, room.id)}?profile=${encodeURIComponent(peer.id)}`,
+                                      );
+                                      onCloseMobile();
+                                    }
+                              }
                               open={isMenuOpen}
                               organization={organizationActions}
                               pinned={Boolean(room.pinned_at)}

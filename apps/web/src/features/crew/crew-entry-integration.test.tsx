@@ -12,6 +12,7 @@ import {
 } from "@/features/rooms/interface-mode/mode-controls";
 import { useInterfacePreferences } from "@/features/rooms/interface-mode/use-interface-preferences";
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { AgentCreateMenu } from "@/features/rooms/agent-create-menu";
 import { SidebarFilterSortMenu } from "@/features/rooms/sidebar-organization/sidebar-sort-menu";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import {
@@ -129,9 +130,13 @@ function SharedEntryHarness({
           filterMode="all"
           onChangeFilterMode={vi.fn()}
           onChangeSortMode={vi.fn()}
+          sortMode="default"
+        />
+        <AgentCreateMenu
+          onCreateAgent={vi.fn()}
+          onCreateRoom={vi.fn()}
           onCreateSection={vi.fn()}
           onOrganizeCrew={() => setIntent({ entry: "manual" })}
-          sortMode="default"
         />
         <CrewProactiveCard
           accountId="acct-1"
@@ -200,11 +205,12 @@ describe("Crew shared entry & My Rules integration", () => {
     const card = await screen.findByTestId("crew-proactive-card");
     expect(card).toHaveAttribute("data-crew-suggestion-id", "csug-shared-1");
 
-    // Manual entry via SidebarFilterSortMenu preserves #1008 filter/sort options and opens the exact same suggestion.
+    // Manual entry via sidebar + (AgentCreateMenu) coexists with #1008 filter/sort options and opens the exact same suggestion.
     fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
     expect(
       screen.getByRole("menuitemradio", { name: /Unread/i }),
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
     fireEvent.click(await screen.findByTestId("sidebar-organize-crew-item"));
     expect(
       await screen.findByTestId("crew-organizer-dialog"),
@@ -388,9 +394,13 @@ describe("Crew shared entry & My Rules integration", () => {
               onChangeFilterMode={vi.fn()}
               onChangeHelperGrouping={onChangeHelperGrouping}
               onChangeSortMode={vi.fn()}
+              sortMode="default"
+            />
+            <AgentCreateMenu
+              onCreateAgent={vi.fn()}
+              onCreateRoom={vi.fn()}
               onCreateSection={vi.fn()}
               onOrganizeCrew={() => onOrganizeCrew({ entry: "manual" })}
-              sortMode="default"
             />
             <RecentChats
               activity={
@@ -423,7 +433,7 @@ describe("Crew shared entry & My Rules integration", () => {
     fireEvent.click(purposeGrouping);
     expect(onChangeHelperGrouping).toHaveBeenCalledWith("purpose");
 
-    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
     fireEvent.click(screen.getByTestId("sidebar-organize-crew-item"));
     expect(onOrganizeCrew).toHaveBeenCalledWith({ entry: "manual" });
 

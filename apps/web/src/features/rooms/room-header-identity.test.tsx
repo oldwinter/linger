@@ -1,7 +1,11 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { buildAgentIdentityMenuSections } from "@/features/helpers/room-helper-host";
+import {
+  buildAgentIdentityMenuSections,
+  resolveAgentIdentityCapabilities,
+} from "@/features/helpers/room-helper-host";
+import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { RoomHeaderIdentityPill } from "./room-header-identity";
@@ -139,5 +143,103 @@ describe("RoomHeaderIdentityPill mobile layout (#1443) and Wave 2 Agent menu", (
 
     fireEvent.click(deleteItem);
     expect(onDeleteAgent).toHaveBeenCalledOnce();
+  });
+
+  it("shows read-only View assistant profile instead of misleading edit copy when helperCanEdit is false (Another Me & non-creator P1)", () => {
+    const anotherMeAgent = {
+      actor: {
+        display_name: "Another Me",
+        id: "actor-am",
+        kind: "agent",
+        tenant_id: "tenant-1",
+      },
+      agent_type: "anotherme",
+      created_by: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human",
+        tenant_id: "tenant-1",
+      },
+      status: "active",
+    } as unknown as TeamHubTenantAgent;
+
+    const teammateAgent = {
+      actor: {
+        display_name: "Team Analyst",
+        id: "actor-analyst",
+        kind: "agent",
+        tenant_id: "tenant-1",
+      },
+      agent_type: "custom",
+      created_by: {
+        display_name: "Other Owner",
+        id: "actor-other",
+        kind: "human",
+        tenant_id: "tenant-1",
+      },
+      status: "active",
+    } as unknown as TeamHubTenantAgent;
+
+    const amCaps = resolveAgentIdentityCapabilities({
+      agent: anotherMeAgent,
+      currentActorId: "actor-jenny",
+    });
+    expect(amCaps.canEditHelper).toBe(false);
+    expect(amCaps.canDeleteAgent).toBe(false);
+    expect(amCaps.canArchiveHelper).toBe(false);
+
+    const teammateCaps = resolveAgentIdentityCapabilities({
+      agent: teammateAgent,
+      currentActorId: "actor-jenny",
+    });
+    expect(teammateCaps.canEditHelper).toBe(false);
+    expect(teammateCaps.canDeleteAgent).toBe(false);
+    expect(teammateCaps.canArchiveHelper).toBe(false);
+    expect(teammateCaps.canExportAgent).toBe(false);
+
+    const onOpenAgentSettings = vi.fn();
+    const onEditHelper = vi.fn();
+    const sections = buildAgentIdentityMenuSections({
+      canDeleteAgent: amCaps.canDeleteAgent,
+      canExportAgent: amCaps.canExportAgent,
+      helperCanArchive: amCaps.canArchiveHelper,
+      helperCanEdit: amCaps.canEditHelper,
+      onEditHelper,
+      onOpenAgentSettings,
+      roomName: "Another Me",
+      t: translate,
+    });
+
+    render(
+      <RoomHeaderIdentityPill
+        agentMenuSections={sections}
+        detailsOpen={false}
+        headerPeer={anotherMeAgent.actor}
+        members={[]}
+        onOpenAgent={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onTogglePanel={vi.fn()}
+        roomName="Another Me"
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("room-header-identity-menu-trigger"));
+    const menu = screen.getByRole("menu", {
+      name: "Assistant actions for Another Me",
+    });
+    expect(
+      within(menu).queryByRole("menuitem", {
+        name: "Adjust assistant settings…",
+      }),
+    ).toBeNull();
+    const viewProfileItem = within(menu).getByRole("menuitem", {
+      name: "View assistant profile…",
+    });
+    expect(viewProfileItem).toHaveAccessibleDescription(
+      "Inspect role, memory, and local permissions (read-only)",
+    );
+    fireEvent.click(viewProfileItem);
+    expect(onOpenAgentSettings).toHaveBeenCalledOnce();
+    expect(onEditHelper).not.toHaveBeenCalled();
   });
 });

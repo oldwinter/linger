@@ -107,7 +107,9 @@ describe("Copy message text", () => {
 function openMenu(name: string) {
   fireEvent.click(screen.getByRole("button", { name: "More message actions" }));
   fireEvent.click(
-    screen.getByRole("menuitem", { name: translate(chatMessages.copyFormat) }),
+    screen.getByRole("menuitem", {
+      name: translate(chatMessages.copyMoreFormats),
+    }),
   );
   fireEvent.click(screen.getByRole("menuitem", { name }));
 }

@@ -117,6 +117,8 @@ const notActions: Record<string, string> = {
     "pending label while batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
   "/src/features/rooms/action-center/live-center-feed-groups.tsx: liveCenterDismissLingerx.dismissAllFailedRunsAria":
     "aria-label for batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/memory/meeting-reader.tsx: meetings.hideThisMeeting":
+    "opens the hide-meeting confirmation dialog (marked voiceRisk='never'); it closes no dialog or panel",
 };
 
 type Need = "confirm" | "never" | "close";

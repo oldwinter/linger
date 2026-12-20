@@ -42,6 +42,13 @@ export const chatMessages = defineMessages("chat", {
   parallelRepliesFilterAgents: "Filter parallel replies by Agent",
   parallelRepliesAllAgents: "All",
   moreMessageActions: "More message actions",
+  messageMenuSelectionSection: "Selected text",
+  messageMenuContinueSection: "Continue conversation",
+  messageMenuCopySaveSection: "Copy & save",
+  copySelectedText: "Copy selected text",
+  quoteSelectedText: "Quote selected text",
+  copyMoreFormats: "Copy more formats",
+  saveAndRoute: "Save & route",
   sending: "Sending...",
   notSent: "Not sent",
   // File and Document attachments.

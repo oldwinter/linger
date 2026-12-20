@@ -708,27 +708,38 @@ export function TerminalLightView({
               {conversation && !confirmingKill ? (
                 <ActionMenu
                   label={t(m.conversationActions)}
-                  items={[
+                  sections={[
                     {
-                      label: t(m.uploadFileAction),
-                      disabled: busyAction !== null,
-                      icon: <Icon icon={Attachment01Icon} size={14} />,
-                      onSelect: () => fileInputRef.current?.click(),
+                      items: [
+                        {
+                          label: t(m.uploadFileAction),
+                          disabled: busyAction !== null,
+                          icon: <Icon icon={Attachment01Icon} size={14} />,
+                          onSelect: () => fileInputRef.current?.click(),
+                        },
+                        {
+                          label: t(m.interruptAction),
+                          disabled: busyAction !== null,
+                          voiceRisk: "confirm",
+                          icon: <Icon icon={StopIcon} size={14} />,
+                          onSelect: interrupt,
+                        },
+                      ],
                     },
                     {
-                      label: t(m.interruptAction),
-                      disabled: busyAction !== null,
-                      voiceRisk: "confirm",
-                      icon: <Icon icon={StopIcon} size={14} />,
-                      onSelect: interrupt,
-                    },
-                    {
-                      label: t(m.killAction),
-                      disabled: busyAction !== null,
-                      voiceRisk: "never",
                       danger: true,
-                      icon: <Icon icon={Delete02Icon} size={14} />,
-                      onSelect: () => setConfirmingKill(true),
+                      items: [
+                        {
+                          danger: true,
+                          description: t(m.terminateProcessDescription),
+                          disabled: busyAction !== null,
+                          icon: <Icon icon={Delete02Icon} size={14} />,
+                          id: "light-view-terminate-process",
+                          label: t(m.terminateProcessAction),
+                          onSelect: () => setConfirmingKill(true),
+                          voiceRisk: "never",
+                        },
+                      ],
                     },
                   ]}
                 />

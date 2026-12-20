@@ -23,7 +23,10 @@ import {
 } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 
-import { ActionMenu } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  isEditableContextMenuTarget,
+} from "@/components/ui/action-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryKey } from "@/features/rooms/room-queries";
@@ -677,22 +680,16 @@ function SharedDocumentsTreeSurface({
           />
           <span className="min-w-0 flex-1 truncate">{t(m.sharedWithMe)}</span>
         </Link>
-        <ActionMenu
-          placement="right-start"
-          buttonClassName={workspaceHeadingActionClass}
-          items={[
-            {
-              disabled: creating || treePending || treeError !== null,
-              icon: <Icon icon={FolderAddIcon} size={14} />,
-              label: t(m.newFolder),
-              onSelect: () => onCreateFolder(),
-            },
-          ]}
-          label={t(m.organizeShared)}
-          trigger={
-            <Icon icon={PlusSignIcon} size={WORKSPACE_HEADING_ICON_SIZE} />
-          }
-        />
+        <button
+          aria-label={t(m.organizeShared)}
+          className={workspaceHeadingActionClass}
+          disabled={creating || treePending || treeError !== null}
+          onClick={() => onCreateFolder()}
+          title={t(m.newFolder)}
+          type="button"
+        >
+          <Icon icon={PlusSignIcon} size={WORKSPACE_HEADING_ICON_SIZE} />
+        </button>
       </div>
       {!collectionCollapsed ? (
         <>
@@ -816,215 +813,297 @@ function renderSharedTreeLevel(input: {
     .sort(compareSharedTreeItems)
     .map((item) => {
       if (item.node_kind === "folder") {
-        const isCollapsed = input.collapsed.has(item.id);
-        const isRenaming = input.renaming?.id === item.id;
         return (
-          <div
-            aria-expanded={!isCollapsed}
-            aria-label={item.name}
-            className="my-0.5"
-            data-placement-id={item.id}
-            draggable={!isRenaming}
+          <SharedFolderNode
+            input={input}
+            item={item}
             key={item.id}
-            onDragOver={(event) => {
-              if (!hasDragType(event.dataTransfer, sharedPlacementDragType))
-                return;
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "move";
-              input.onDragTargetChange(item.id);
-            }}
-            onDragLeave={(event) => {
-              if (
-                event.currentTarget.contains(event.relatedTarget as Node | null)
-              )
-                return;
-              input.onDragTargetChange(null);
-            }}
-            onDragStart={(event) => {
-              event.stopPropagation();
-              event.dataTransfer.effectAllowed = "move";
-              event.dataTransfer.setData(sharedPlacementDragType, item.id);
-            }}
-            onDragEnd={() => input.onDragTargetChange(null)}
-            onDrop={(event) => moveFromDrag(event, item.id)}
-            onFocus={(event) => {
-              if (event.target === event.currentTarget)
-                input.onFocusNode(item.id);
-            }}
-            // eslint-disable-next-line jsx-a11y/role-has-required-aria-props -- selection is not tracked for this tree item
-            role="treeitem"
-            tabIndex={input.focusedNodeId === item.id ? 0 : -1}
-          >
-            <div
-              className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.dragTargetId === item.id ? "bg-app-selected" : ""}`}
-            >
-              {isRenaming ? (
-                <FolderRenameInput
-                  ariaLabel={input.t(m.renameSharedFolder)}
-                  initialName={item.name}
-                  onCancel={input.onRenameCancel}
-                  onChange={input.onRenameChange}
-                  onSubmit={input.onRenameSubmit}
-                  value={input.renaming?.name ?? ""}
-                />
-              ) : (
-                <>
-                  <button
-                    className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
-                    onClick={() => input.onToggle(item.id)}
-                    type="button"
-                  >
-                    {isCollapsed ? (
-                      <Icon
-                        icon={ArrowRight01Icon}
-                        size={WORKSPACE_TREE_CHEVRON_SIZE}
-                      />
-                    ) : (
-                      <Icon
-                        icon={ArrowDown01Icon}
-                        size={WORKSPACE_TREE_CHEVRON_SIZE}
-                      />
-                    )}
-                    <span className="truncate">{item.name}</span>
-                  </button>
-                  <ActionMenu
-                    placement="right-start"
-                    buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                    items={[
-                      {
-                        icon: <Icon icon={FolderAddIcon} size={14} />,
-                        label: input.t(m.newFolder),
-                        onSelect: () => input.onCreateFolder(item.id),
-                      },
-                      {
-                        icon: <Icon icon={PencilEdit01Icon} size={14} />,
-                        label: input.t(m.rename),
-                        onSelect: () => input.onBeginRename(item),
-                        separatorBefore: true,
-                      },
-                      {
-                        icon: <Icon icon={FolderExportIcon} size={14} />,
-                        label: input.t(m.move),
-                        onSelect: () => input.onMoveBegin(item),
-                      },
-                      {
-                        danger: true,
-                        disabled: input.deletingFolderId === item.id,
-                        icon: <Icon icon={Delete02Icon} size={14} />,
-                        voiceRisk: "never",
-                        label: input.t(commonMessages.delete),
-                        onSelect: () => input.onDeleteFolder(item),
-                        separatorBefore: true,
-                      },
-                    ]}
-                    label={input.t(m.actionsForSharedFolder, {
-                      name: item.name,
-                    })}
-                    trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
-                  />
-                </>
-              )}
-            </div>
-            {!isCollapsed ? (
-              <div className="ml-4" role="group">
-                {renderSharedTreeLevel({ ...input, parentId: item.id })}
-              </div>
-            ) : null}
-          </div>
+            moveFromDrag={moveFromDrag}
+          />
         );
       }
       const document = input.documentsById.get(item.document_id);
       if (!document || document.status !== "active") return null;
-      const fileName = documentFileName(document);
-      const provenance = sharedAccessProvenanceLabel(document, input.t);
-      const current = document.id === input.activeDocumentId;
       return (
-        <div
-          aria-label={fileName}
-          className={`group my-0.5 flex min-h-9 min-w-0 items-center gap-1 rounded-md ${
-            current
-              ? "bg-app-selected"
-              : "hover:bg-app-hover focus-within:bg-app-hover"
-          }`}
-          data-placement-id={item.id}
-          draggable
+        <SharedDocumentNode
+          document={document}
+          input={input}
+          item={item}
           key={item.id}
-          // The open Document's row scrolls into view, as in My pages.
-          ref={(node) => revealCurrentTreeNode(node, current)}
-          onDragStart={(event) => {
-            event.stopPropagation();
-            event.dataTransfer.effectAllowed = "move";
-            event.dataTransfer.setData(sharedPlacementDragType, item.id);
-          }}
-          onDragEnd={() => input.onDragTargetChange(null)}
-          onFocus={(event) => {
-            if (event.target === event.currentTarget)
-              input.onFocusNode(item.id);
-          }}
-          // eslint-disable-next-line jsx-a11y/role-has-required-aria-props -- selection is not tracked for this tree item
-          role="treeitem"
-          tabIndex={input.focusedNodeId === item.id ? 0 : -1}
-        >
-          <Link
-            aria-current={current ? "page" : undefined}
-            className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
-              current ? "text-app-ink" : "text-app-body"
-            }`}
-            onFocus={() => void preloadUnifiedDocumentPage()}
-            onPointerEnter={() => void preloadUnifiedDocumentPage()}
-            to={`/t/${encodeURIComponent(input.tenantId)}/documents/${encodeURIComponent(document.id)}`}
-          >
-            <span aria-hidden="true" className="size-3.5 shrink-0" />
-            <WorkspaceFileIcon filename={fileName} compact />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate">{fileName}</span>
-              {provenance ? (
-                <span className="block truncate text-[12px] text-app-muted">
-                  {provenance}
-                </span>
-              ) : null}
-            </span>
-          </Link>
-          <ActionMenu
-            placement="right-start"
-            buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            items={[
-              {
-                icon: <Icon icon={Copy01Icon} size={14} />,
-                label: input.t(m.copyLink),
-                onSelect: () => input.onCopyLink(document),
-              },
-              {
-                disabled: !document.capabilities?.export,
-                icon: <Icon icon={Download01Icon} size={14} />,
-                label: input.t(m.download),
-                onSelect: () => input.onExport(document),
-              },
-              {
-                icon: <Icon icon={FolderExportIcon} size={14} />,
-                label: input.t(m.move),
-                onSelect: () => input.onMoveBegin(item),
-              },
-              ...(document.capabilities?.delete
-                ? [
-                    {
-                      danger: true,
-                      icon: <Icon icon={Delete02Icon} size={14} />,
-                      separatorBefore: true,
-                      voiceRisk: "never" as const,
-                      label: input.t(commonMessages.delete),
-                      onSelect: () => input.onTrashDocument(document),
-                    },
-                  ]
-                : []),
-            ]}
-            label={input.t(m.actionsForSharedDocument, { name: fileName })}
-            trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
-          />
-        </div>
+        />
       );
     });
+}
+
+type SharedTreeLevelInput = Parameters<typeof renderSharedTreeLevel>[0];
+
+function SharedFolderNode({
+  input,
+  item,
+  moveFromDrag,
+}: {
+  input: SharedTreeLevelInput;
+  item: SharedFolder;
+  moveFromDrag: (event: DragEvent, parentId: string) => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [contextAnchor, setContextAnchor] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const isCollapsed = input.collapsed.has(item.id);
+  const isRenaming = input.renaming?.id === item.id;
+  return (
+    <div
+      aria-expanded={!isCollapsed}
+      aria-label={item.name}
+      className="my-0.5"
+      data-placement-id={item.id}
+      draggable={!isRenaming}
+      onDragOver={(event) => {
+        if (!hasDragType(event.dataTransfer, sharedPlacementDragType)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.dataTransfer.dropEffect = "move";
+        input.onDragTargetChange(item.id);
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null))
+          return;
+        input.onDragTargetChange(null);
+      }}
+      onDragStart={(event) => {
+        event.stopPropagation();
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData(sharedPlacementDragType, item.id);
+      }}
+      onDragEnd={() => input.onDragTargetChange(null)}
+      onDrop={(event) => moveFromDrag(event, item.id)}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) input.onFocusNode(item.id);
+      }}
+      // eslint-disable-next-line jsx-a11y/role-has-required-aria-props -- selection is not tracked for this tree item
+      role="treeitem"
+      tabIndex={input.focusedNodeId === item.id ? 0 : -1}
+    >
+      <div
+        className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.dragTargetId === item.id ? "bg-app-selected" : ""}`}
+        onContextMenu={(event) => {
+          if (
+            isRenaming ||
+            event.defaultPrevented ||
+            event.shiftKey ||
+            isEditableContextMenuTarget(event.target)
+          ) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          setContextAnchor({ x: event.clientX, y: event.clientY });
+          setMenuOpen(true);
+        }}
+      >
+        {isRenaming ? (
+          <FolderRenameInput
+            ariaLabel={input.t(m.renameSharedFolder)}
+            initialName={item.name}
+            onCancel={input.onRenameCancel}
+            onChange={input.onRenameChange}
+            onSubmit={input.onRenameSubmit}
+            value={input.renaming?.name ?? ""}
+          />
+        ) : (
+          <>
+            <button
+              className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-[14px] leading-[18px] text-app-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+              onClick={() => input.onToggle(item.id)}
+              type="button"
+            >
+              {isCollapsed ? (
+                <Icon
+                  icon={ArrowRight01Icon}
+                  size={WORKSPACE_TREE_CHEVRON_SIZE}
+                />
+              ) : (
+                <Icon
+                  icon={ArrowDown01Icon}
+                  size={WORKSPACE_TREE_CHEVRON_SIZE}
+                />
+              )}
+              <span className="truncate">{item.name}</span>
+            </button>
+            <ActionMenu
+              anchorPoint={contextAnchor}
+              placement="right-start"
+              buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              items={[
+                {
+                  icon: <Icon icon={FolderAddIcon} size={14} />,
+                  label: input.t(m.newFolder),
+                  onSelect: () => input.onCreateFolder(item.id),
+                },
+                {
+                  icon: <Icon icon={PencilEdit01Icon} size={14} />,
+                  label: input.t(m.rename),
+                  onSelect: () => input.onBeginRename(item),
+                  separatorBefore: true,
+                },
+                {
+                  icon: <Icon icon={FolderExportIcon} size={14} />,
+                  label: input.t(m.move),
+                  onSelect: () => input.onMoveBegin(item),
+                },
+                {
+                  danger: true,
+                  disabled: input.deletingFolderId === item.id,
+                  icon: <Icon icon={Delete02Icon} size={14} />,
+                  voiceRisk: "never",
+                  label: input.t(commonMessages.delete),
+                  onSelect: () => input.onDeleteFolder(item),
+                  separatorBefore: true,
+                },
+              ]}
+              label={input.t(m.actionsForSharedFolder, {
+                name: item.name,
+              })}
+              onOpenChange={(nextOpen) => {
+                setMenuOpen(nextOpen);
+                if (!nextOpen) setContextAnchor(null);
+              }}
+              open={menuOpen}
+              trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+            />
+          </>
+        )}
+      </div>
+      {!isCollapsed ? (
+        <div className="ml-4" role="group">
+          {renderSharedTreeLevel({ ...input, parentId: item.id })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SharedDocumentNode({
+  document,
+  input,
+  item,
+}: {
+  document: TeamHubDocumentTreeSummary;
+  input: SharedTreeLevelInput;
+  item: Extract<TeamHubDocumentPlacementNode, { node_kind: "document" }>;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [contextAnchor, setContextAnchor] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const fileName = documentFileName(document);
+  const provenance = sharedAccessProvenanceLabel(document, input.t);
+  const current = document.id === input.activeDocumentId;
+  return (
+    <div
+      aria-label={fileName}
+      className={`group my-0.5 flex min-h-9 min-w-0 items-center gap-1 rounded-md ${
+        current
+          ? "bg-app-selected"
+          : "hover:bg-app-hover focus-within:bg-app-hover"
+      }`}
+      data-placement-id={item.id}
+      draggable
+      // The open Document's row scrolls into view, as in My pages.
+      ref={(node) => revealCurrentTreeNode(node, current)}
+      onContextMenu={(event) => {
+        if (
+          event.defaultPrevented ||
+          event.shiftKey ||
+          isEditableContextMenuTarget(event.target)
+        ) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        setContextAnchor({ x: event.clientX, y: event.clientY });
+        setMenuOpen(true);
+      }}
+      onDragStart={(event) => {
+        event.stopPropagation();
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData(sharedPlacementDragType, item.id);
+      }}
+      onDragEnd={() => input.onDragTargetChange(null)}
+      onFocus={(event) => {
+        if (event.target === event.currentTarget) input.onFocusNode(item.id);
+      }}
+      // eslint-disable-next-line jsx-a11y/role-has-required-aria-props -- selection is not tracked for this tree item
+      role="treeitem"
+      tabIndex={input.focusedNodeId === item.id ? 0 : -1}
+    >
+      <Link
+        aria-current={current ? "page" : undefined}
+        className={`flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-[14px] leading-[18px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus ${
+          current ? "text-app-ink" : "text-app-body"
+        }`}
+        onFocus={() => void preloadUnifiedDocumentPage()}
+        onPointerEnter={() => void preloadUnifiedDocumentPage()}
+        to={`/t/${encodeURIComponent(input.tenantId)}/documents/${encodeURIComponent(document.id)}`}
+      >
+        <span aria-hidden="true" className="size-3.5 shrink-0" />
+        <WorkspaceFileIcon filename={fileName} compact />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{fileName}</span>
+          {provenance ? (
+            <span className="block truncate text-[12px] text-app-muted">
+              {provenance}
+            </span>
+          ) : null}
+        </span>
+      </Link>
+      <ActionMenu
+        anchorPoint={contextAnchor}
+        placement="right-start"
+        buttonClassName="row-reveal-action flex size-8 shrink-0 items-center justify-center rounded-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        items={[
+          {
+            icon: <Icon icon={Copy01Icon} size={14} />,
+            label: input.t(m.copyLink),
+            onSelect: () => input.onCopyLink(document),
+          },
+          {
+            disabled: !document.capabilities?.export,
+            icon: <Icon icon={Download01Icon} size={14} />,
+            label: input.t(m.download),
+            onSelect: () => input.onExport(document),
+          },
+          {
+            icon: <Icon icon={FolderExportIcon} size={14} />,
+            label: input.t(m.move),
+            onSelect: () => input.onMoveBegin(item),
+          },
+          ...(document.capabilities?.delete
+            ? [
+                {
+                  danger: true,
+                  icon: <Icon icon={Delete02Icon} size={14} />,
+                  separatorBefore: true,
+                  voiceRisk: "never" as const,
+                  label: input.t(commonMessages.delete),
+                  onSelect: () => input.onTrashDocument(document),
+                },
+              ]
+            : []),
+        ]}
+        label={input.t(m.actionsForSharedDocument, { name: fileName })}
+        onOpenChange={(nextOpen) => {
+          setMenuOpen(nextOpen);
+          if (!nextOpen) setContextAnchor(null);
+        }}
+        open={menuOpen}
+        trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+      />
+    </div>
+  );
 }
 
 const accessRoles = {

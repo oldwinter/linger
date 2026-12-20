@@ -1,21 +1,31 @@
 import {
+  AlarmClockIcon,
   Archive02Icon,
   ArrowLeft01Icon,
+  Attachment01Icon,
   Cancel01Icon,
+  CheckListIcon,
   Clock01Icon,
+  ComputerTerminal01Icon,
   LayoutTwoColumnIcon,
+  Message01Icon,
   PlayIcon,
+  PlusSignIcon,
   Search01Icon,
   Settings01Icon,
   SidebarLeftIcon,
   SparklesIcon,
-  PlusSignIcon,
   Tick02Icon,
+  UserGroupIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { desktopPlatform } from "@/app/desktop-shell";
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useCoreModuleEnabled } from "@/features/core-modules";
@@ -66,6 +76,7 @@ export function RecentChats({
       .filter((room) => !room.archived_at && !room.direct_peer_archived)
       .sort((a, b) => activityTimestamp(b) - activityTimestamp(a))
       .map((room) => ({
+        icon: <Icon icon={Message01Icon} size={14} />,
         id: `recent-room:${room.id}`,
         label: room.direct_peer?.display_name || room.name,
         trailing:
@@ -86,6 +97,65 @@ export function RecentChats({
     tenantId,
   ]);
   const archivedCount = mode?.archivedHelpersCount ?? 0;
+  const quickActionItems: ActionMenuItem[] = [
+    ...(mode?.createHelper
+      ? [
+          {
+            id: "action:new-helper",
+            label: t(helperUiMsg.newHelper),
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            onSelect: mode.createHelper,
+          },
+        ]
+      : []),
+    {
+      id: "action:search",
+      label: t(m.search),
+      icon: <Icon icon={Search01Icon} size={14} />,
+      onSelect: onSearch,
+    },
+    ...(mode?.openCrewOrganizer
+      ? [
+          {
+            id: "action:organize-crew",
+            label: t(crewEntry.organizeMyCrew),
+            icon: <Icon icon={UserGroupIcon} size={14} />,
+            onSelect: () => mode.openCrewOrganizer?.({ entry: "manual" }),
+          },
+        ]
+      : []),
+  ];
+  const recentSections: MenuSection[] = [
+    {
+      items: quickActionItems,
+      label: t(m.recentQuickActionsSection),
+    },
+    ...(recent.length > 0
+      ? [
+          {
+            items: recent,
+            label: t(m.recentConversationsSection),
+          },
+        ]
+      : []),
+    ...(mode?.openArchivedHelpers && archivedCount > 0
+      ? [
+          {
+            items: [
+              {
+                id: "action:archived-helpers",
+                label: t(helperUiMsg.archivedHelpersTitle),
+                icon: <Icon icon={Archive02Icon} size={14} />,
+                trailing: String(archivedCount),
+                onSelect: mode.openArchivedHelpers,
+                voiceRisk: "never" as const,
+              },
+            ],
+            label: t(m.recentArchivedSection),
+          },
+        ]
+      : []),
+  ];
   return (
     <div
       className="flex min-w-0 shrink-0 items-center gap-1"
@@ -96,48 +166,7 @@ export function RecentChats({
         placement="bottom-start"
         trigger={<Icon icon={SidebarLeftIcon} size={18} />}
         menuClassName="app-popover-card fixed z-[100] max-h-[70dvh] w-72 max-w-[90vw] overflow-auto p-1"
-        items={[
-          ...(mode?.createHelper
-            ? [
-                {
-                  id: "action:new-helper",
-                  label: t(helperUiMsg.newHelper),
-                  icon: <Icon icon={SparklesIcon} size={15} />,
-                  onSelect: mode.createHelper,
-                },
-              ]
-            : []),
-          {
-            id: "action:search",
-            label: t(m.search),
-            icon: <Icon icon={Search01Icon} size={15} />,
-            onSelect: onSearch,
-          },
-          ...(mode?.openCrewOrganizer
-            ? [
-                {
-                  id: "action:organize-crew",
-                  label: t(crewEntry.organizeMyCrew),
-                  icon: <Icon icon={SparklesIcon} size={15} />,
-                  onSelect: () => mode.openCrewOrganizer?.({ entry: "manual" }),
-                },
-              ]
-            : []),
-          ...recent,
-          ...(mode?.openArchivedHelpers && archivedCount > 0
-            ? [
-                {
-                  id: "action:archived-helpers",
-                  label: t(helperUiMsg.archivedHelpersTitle),
-                  icon: <Icon icon={Archive02Icon} size={15} />,
-                  trailing: String(archivedCount),
-                  onSelect: mode.openArchivedHelpers,
-                  separatorBefore: true,
-                  voiceRisk: "never" as const,
-                },
-              ]
-            : []),
-        ]}
+        sections={recentSections}
       />
       {mode?.createHelper ? (
         <Button
@@ -169,7 +198,25 @@ export function RecentChats({
   );
 }
 
-function useTools() {
+function toolMenuIcon(tool: RoomTool) {
+  switch (tool) {
+    case "routines":
+      return <Icon icon={AlarmClockIcon} size={14} />;
+    case "agentTasks":
+      return <Icon icon={CheckListIcon} size={14} />;
+    case "terminals":
+      return <Icon icon={ComputerTerminal01Icon} size={14} />;
+    case "collaboration":
+      return <Icon icon={UserGroupIcon} size={14} />;
+  }
+}
+
+function useTools(): Array<{
+  icon: ReactNode;
+  id: string;
+  label: string;
+  onSelect: () => void;
+}> {
   const mode = useInterfaceMode();
   const t = useT();
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
@@ -182,10 +229,17 @@ function useTools() {
   if (!mode.direct) tools.push("collaboration");
   return [
     ...tools.map((tool) => ({
+      icon: toolMenuIcon(tool),
+      id: `composer-tool:${tool}`,
       label: t(m[tool]),
       onSelect: () => mode.setRequest({ tool }),
     })),
-    { label: t(m.newGroup), onSelect: mode.createRoom },
+    {
+      icon: <Icon icon={UserGroupIcon} size={14} />,
+      id: "composer-tool:new-group",
+      label: t(m.newGroup),
+      onSelect: mode.createRoom,
+    },
   ];
 }
 
@@ -193,24 +247,45 @@ export function ComposerTools({ attach }: { attach: () => void }) {
   const t = useT();
   const tools = useTools();
   const teachTask = useOptionalTeachTask();
+  const currentChatItems: ActionMenuItem[] = [
+    {
+      icon: <Icon icon={Attachment01Icon} size={14} />,
+      id: "composer-attach",
+      label: t(m.attach),
+      onSelect: attach,
+    },
+    ...(teachTask
+      ? [
+          {
+            icon: <Icon icon={PlayIcon} size={14} />,
+            id: "composer-teach-task",
+            label: t(teachTaskEntryMessages.actionLabel),
+            onSelect: () => teachTask.openStudio({ entry: "composer_menu" }),
+            shortcut: t(teachTaskEntryMessages.slashCommand),
+          },
+        ]
+      : []),
+  ];
+  const sections: MenuSection[] = [
+    {
+      items: currentChatItems,
+      label: t(m.composerCurrentChatSection),
+    },
+    ...(tools.length > 0
+      ? [
+          {
+            items: tools,
+            label: t(m.composerToolsSection),
+          },
+        ]
+      : []),
+  ];
   return (
     <ActionMenu
       label={t(m.add)}
       placement="top-start"
+      sections={sections}
       trigger={<Icon icon={PlusSignIcon} size={16} />}
-      items={[
-        { label: t(m.attach), onSelect: attach },
-        ...(teachTask
-          ? [
-              {
-                label: t(teachTaskEntryMessages.actionLabel),
-                onSelect: () =>
-                  teachTask.openStudio({ entry: "composer_menu" }),
-              },
-            ]
-          : []),
-        ...tools,
-      ]}
     />
   );
 }

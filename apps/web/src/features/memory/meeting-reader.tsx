@@ -11,13 +11,25 @@ import {
 } from "react";
 import { useNavigate } from "react-router";
 import {
+  AlarmClockIcon,
   ArrowDown01Icon,
   ArrowUp01Icon,
+  BookOpen01Icon,
   Cancel01Icon,
+  CheckListIcon,
+  Download04Icon,
+  FileAddIcon,
+  Message01Icon,
   Search01Icon,
+  SparklesIcon,
+  ViewOffIcon,
 } from "@hugeicons/core-free-icons";
 import { ReadOnlyBlockNoteDocumentLoader } from "@/components/read-only-blocknote-document-loader";
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ArtifactContentRendererLoader } from "@/features/rooms/files/artifact-content-renderer-loader";
@@ -535,22 +547,18 @@ export function MeetingReader({
     onSelectTab(next.id);
     tabRefs.current[nextIndex]?.focus();
   }
-  const actionMenuItems: ActionMenuItem[] = [
+  const aiFollowUpItems: ActionMenuItem[] = [
     {
+      icon: <Icon icon={Message01Icon} size={14} />,
+      id: "meeting-ask-recording",
       label: t(m.askRecording),
       onSelect: () => void navigate(askMeetingPath(tenantId, entry.id)),
     },
-    ...(meeting.summary_ready
-      ? [
-          {
-            label: t(m.keepAsPage),
-            onSelect: () => void navigate(keepMeetingPath(tenantId, entry.id)),
-          },
-        ]
-      : []),
     ...(todos.length > 0 && anotherMe.data?.room_id
       ? [
           {
+            icon: <Icon icon={AlarmClockIcon} size={14} />,
+            id: "meeting-todos-reminders",
             label: t(m.turnTodosIntoReminders),
             onSelect: () =>
               void navigate(meetingRemindersPath(tenantId, entry.id)),
@@ -560,6 +568,8 @@ export function MeetingReader({
     ...(meeting.summary_ready && story.length > 0
       ? [
           {
+            icon: <Icon icon={BookOpen01Icon} size={14} />,
+            id: "meeting-tell-story",
             label: t(m.tellThisStory),
             onSelect: () => void navigate(meetingStoryPath(tenantId, entry.id)),
           },
@@ -568,48 +578,87 @@ export function MeetingReader({
     ...(meeting.summary_ready && decisions.length > 0
       ? [
           {
+            icon: <Icon icon={CheckListIcon} size={14} />,
+            id: "meeting-carry-decision",
             label: t(m.carryDecision),
             onSelect: () =>
               void navigate(carryDecisionPath(tenantId, entry.id)),
           },
         ]
       : []),
-    ...(meeting.summary_ready
+  ];
+
+  const aiSectionItems: ActionMenuItem[] =
+    aiFollowUpItems.length > 1
       ? [
           {
-            label: t(m.downloadSummary),
-            onSelect: () => {
-              const content = formatDownloadableMeetingSummary({
-                rawContent: entryContent,
-                summaryMarkdown,
-                title: heading,
-                whenLabel,
-                labels: {
-                  nextSteps: t(meetingsExtrasMessages.nextSteps),
-                  formatMeta: (meta) =>
-                    t(meetingsExtrasMessages.nextStepMeta, { meta }),
-                  metaSeparator: t(
-                    meetingsExtrasMessages.nextStepMetaSeparator,
-                  ),
-                },
-              });
-              triggerArtifactDownload(
-                new Blob([content], {
-                  type: "text/markdown;charset=utf-8",
-                }),
-                "summary.md",
-              );
-            },
-            separatorBefore: true,
+            children: aiFollowUpItems,
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            id: "meeting-ai-follow-ups",
+            label: t(m.meetingAiFollowUps),
+          },
+        ]
+      : aiFollowUpItems;
+
+  const saveAndDownloadItems: ActionMenuItem[] = meeting.summary_ready
+    ? [
+        {
+          icon: <Icon icon={FileAddIcon} size={14} />,
+          id: "meeting-keep-as-page",
+          label: t(m.keepAsPage),
+          onSelect: () => void navigate(keepMeetingPath(tenantId, entry.id)),
+        },
+        {
+          icon: <Icon icon={Download04Icon} size={14} />,
+          id: "meeting-download-summary",
+          label: t(m.downloadSummary),
+          onSelect: () => {
+            const content = formatDownloadableMeetingSummary({
+              rawContent: entryContent,
+              summaryMarkdown,
+              title: heading,
+              whenLabel,
+              labels: {
+                nextSteps: t(meetingsExtrasMessages.nextSteps),
+                formatMeta: (meta) =>
+                  t(meetingsExtrasMessages.nextStepMeta, { meta }),
+                metaSeparator: t(meetingsExtrasMessages.nextStepMetaSeparator),
+              },
+            });
+            triggerArtifactDownload(
+              new Blob([content], {
+                type: "text/markdown;charset=utf-8",
+              }),
+              "summary.md",
+            );
+          },
+        },
+      ]
+    : [];
+
+  const actionMenuSections: MenuSection[] = [
+    ...(aiSectionItems.length > 0 ? [{ items: aiSectionItems }] : []),
+    ...(saveAndDownloadItems.length > 0
+      ? [
+          {
+            items: saveAndDownloadItems,
+            label: t(m.meetingSaveAndDownloadSection),
           },
         ]
       : []),
     {
       danger: true,
-      label: t(commonMessages.delete),
-      onSelect: () => setDeleting(true),
-      separatorBefore: true,
-      voiceRisk: "never",
+      items: [
+        {
+          danger: true,
+          description: t(m.hideThisMeetingDescription),
+          icon: <Icon icon={ViewOffIcon} size={14} />,
+          id: "meeting-hide",
+          label: t(m.hideThisMeeting),
+          onSelect: () => setDeleting(true),
+          voiceRisk: "never",
+        },
+      ],
     },
   ];
   return (
@@ -664,7 +713,11 @@ export function MeetingReader({
               {t(m.askAnotherMe)}
             </Button>
           ) : null}
-          <ActionMenu items={actionMenuItems} label={t(m.meetingActions)} />
+          <ActionMenu
+            label={t(m.meetingActions)}
+            menuClassName="app-popover-card fixed z-[100] w-[252px] p-1"
+            sections={actionMenuSections}
+          />
         </div>
       </header>
       {deleting ? (

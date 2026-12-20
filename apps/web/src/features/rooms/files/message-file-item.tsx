@@ -6,9 +6,10 @@ import {
   LinkSquare02Icon,
   ViewIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import type { Translate } from "@/i18n/language";
@@ -75,24 +76,6 @@ export function MessageFileItem({
     readonly y: number;
   } | null>(null);
 
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    window.addEventListener("pointerdown", close);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", close, true);
-    window.addEventListener("blur", close);
-    return () => {
-      window.removeEventListener("pointerdown", close);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", close, true);
-      window.removeEventListener("blur", close);
-    };
-  }, [contextMenu]);
-
   const effectiveDesktop = !disabled ? desktopActions : undefined;
   const effectiveDownloadState = effectiveDesktop
     ? effectiveDesktop.downloadState
@@ -138,16 +121,57 @@ export function MessageFileItem({
   const handleContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     if (!effectiveDesktop) return;
     event.preventDefault();
-    const x =
-      typeof window !== "undefined"
-        ? Math.min(event.clientX, Math.max(8, window.innerWidth - 208))
-        : event.clientX;
-    const y =
-      typeof window !== "undefined"
-        ? Math.min(event.clientY, Math.max(8, window.innerHeight - 196))
-        : event.clientY;
-    setContextMenu({ x, y });
+    event.stopPropagation();
+    setContextMenu({ x: event.clientX, y: event.clientY });
   };
+
+  const desktopContextMenuItems = useMemo<ActionMenuItem[]>(() => {
+    if (!effectiveDesktop) return [];
+    const items: ActionMenuItem[] = [];
+    if (onOpen) {
+      items.push({
+        icon: <Icon icon={ViewIcon} size={14} />,
+        id: "artifact-preview",
+        label: t(filePreviewMessages.previewInLinger),
+        onSelect: onOpen,
+      });
+    }
+    if (!effectiveDesktop.blockedExecutable) {
+      items.push({
+        disabled: effectiveDesktop.openingDefault,
+        icon: <Icon icon={LinkSquare02Icon} size={14} />,
+        id: "artifact-open-default",
+        label: t(filePreviewMessages.openWithDefaultApp),
+        onSelect: effectiveDesktop.openWithDefaultApp,
+      });
+    }
+    items.push({
+      disabled: effectiveDesktop.revealing,
+      icon: <Icon icon={Folder01Icon} size={14} />,
+      id: "artifact-reveal",
+      label: effectiveDesktop.revealLabel,
+      onSelect: effectiveDesktop.revealInFolder,
+    });
+    items.push({
+      disabled: isDownloading,
+      icon: <Icon icon={Download04Icon} size={14} />,
+      id: "artifact-download",
+      label: t(
+        effectiveDesktop.downloaded
+          ? filePreviewMessages.downloadCopy
+          : filePreviewMessages.download,
+      ),
+      onSelect: () => {
+        if (effectiveDesktop.downloaded) {
+          effectiveDesktop.downloadCopy();
+        } else {
+          effectiveDesktop.downloadFile();
+        }
+      },
+      separatorBefore: true,
+    });
+    return items;
+  }, [effectiveDesktop, isDownloading, onOpen, t]);
 
   const content = (
     <>
@@ -304,86 +328,21 @@ export function MessageFileItem({
           )}
         </span>
       ) : null}
-      {contextMenu && effectiveDesktop && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              aria-label={name}
-              className="artifact-context-menu"
-              data-artifact-context-menu
-              onPointerDown={(event) => event.stopPropagation()}
-              role="menu"
-              style={{ left: contextMenu.x, top: contextMenu.y }}
-            >
-              {onOpen ? (
-                <button
-                  className="artifact-context-menu-item"
-                  onClick={() => {
-                    setContextMenu(null);
-                    onOpen();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <Icon icon={ViewIcon} size={14} />
-                  <span>{t(filePreviewMessages.previewInLinger)}</span>
-                </button>
-              ) : null}
-              {!effectiveDesktop.blockedExecutable ? (
-                <button
-                  className="artifact-context-menu-item"
-                  disabled={effectiveDesktop.openingDefault}
-                  onClick={() => {
-                    setContextMenu(null);
-                    effectiveDesktop.openWithDefaultApp();
-                  }}
-                  role="menuitem"
-                  type="button"
-                >
-                  <Icon icon={LinkSquare02Icon} size={14} />
-                  <span>{t(filePreviewMessages.openWithDefaultApp)}</span>
-                </button>
-              ) : null}
-              <button
-                className="artifact-context-menu-item"
-                disabled={effectiveDesktop.revealing}
-                onClick={() => {
-                  setContextMenu(null);
-                  effectiveDesktop.revealInFolder();
-                }}
-                role="menuitem"
-                type="button"
-              >
-                <Icon icon={Folder01Icon} size={14} />
-                <span>{effectiveDesktop.revealLabel}</span>
-              </button>
-              <div className="artifact-context-menu-sep" role="separator" />
-              <button
-                className="artifact-context-menu-item"
-                disabled={isDownloading}
-                onClick={() => {
-                  setContextMenu(null);
-                  if (effectiveDesktop.downloaded) {
-                    effectiveDesktop.downloadCopy();
-                  } else {
-                    effectiveDesktop.downloadFile();
-                  }
-                }}
-                role="menuitem"
-                type="button"
-              >
-                <Icon icon={Download04Icon} size={14} />
-                <span>
-                  {t(
-                    effectiveDesktop.downloaded
-                      ? filePreviewMessages.downloadCopy
-                      : filePreviewMessages.download,
-                  )}
-                </span>
-              </button>
-            </div>,
-            document.body,
-          )
-        : null}
+      {contextMenu && effectiveDesktop && desktopContextMenuItems.length > 0 ? (
+        <ActionMenu
+          anchorPoint={contextMenu}
+          hideTrigger
+          items={desktopContextMenuItems}
+          label={name}
+          menuClassName="app-popover-card fixed z-[100] w-[224px] p-1"
+          menuTestId="artifact-context-menu"
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setContextMenu(null);
+          }}
+          open
+          showScrim={false}
+        />
+      ) : null}
       {effectiveDesktop?.feedbackToast && typeof document !== "undefined"
         ? createPortal(
             <div aria-live="polite" className="folder-deck-toast" role="status">

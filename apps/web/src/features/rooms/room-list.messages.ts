@@ -241,5 +241,28 @@ export const roomListMessages = defineMessages("roomList", {
   sideChatArchiveAction: "Archive {title}",
   sideChatsCollapse: "Collapse Side Chats for {name}",
   sideChatsExpand: "Expand Side Chats for {name} ({count})",
+  // Wave 3A sidebar menus: sectioned row menus & create menu descriptions.
+  quickActionsSection: "Quick actions",
+  organizeAndNotificationsSection: "Organize & notifications",
+  conversationSection: "Conversation",
+  notificationsAndDnd: "Notifications & Do not disturb",
+  notificationsAndDndDescription:
+    "Pause @mentions or temporarily hide this Room",
+  mentionRemindersSubSection: "Pause mention reminders",
+  hideRoomSubSection: "Temporarily hide Room",
+  renameAndOrganize: "Rename & organize",
+  renameAndOrganizeDescription: "Rename, move to a section, or reorder",
+  organizePosition: "Organize position",
+  organizePositionDescription: "Rename, reorder, or move to a section",
+  manageAssistant: "Manage assistant",
+  reorderSubSection: "Order",
+  createSectionLabel: "Create",
+  organizeSidebarSection: "Organize sidebar",
+  newHelperDescription:
+    "Describe a goal in plain words for a ready-to-use helper",
+  createAgentDescription:
+    "Configure model, local runtime, skills, and permissions",
+  createRoomDescription:
+    "Collaborate with multiple Agents and people in one thread",
   sideChatsListAria: "Side Chats for {name}",
 });

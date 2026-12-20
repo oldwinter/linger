@@ -2,7 +2,6 @@ import {
   Add01Icon,
   Attachment01Icon,
   Cancel01Icon,
-  ComputerTerminal01Icon,
   Delete02Icon,
   EraserIcon,
   EyeIcon,
@@ -32,7 +31,11 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -919,87 +922,53 @@ export function TerminalWorkspace({
                   }
                 }
               };
-              const buildCompactPaneMenuItems = (
+              const buildCompactPaneMenuSections = (
                 writable: boolean,
                 controls?: LazyXtermPaneControls,
-              ): ActionMenuItem[] => {
-                const items: ActionMenuItem[] = [];
-                if (canInspectTerm) {
-                  if (isLive) {
-                    items.push({
-                      id: "view-terminal",
-                      label: t(m.paneViewTerminal),
-                      icon: <Icon icon={ComputerTerminal01Icon} size={13} />,
-                      checked: paneMode === "terminal",
-                      onSelect: () => setPaneMode("terminal"),
-                    });
-                  }
-                  if (!isSimpleMode) {
-                    items.push({
-                      id: "view-changes",
-                      label: t(m.paneViewChanges),
-                      icon: <Icon icon={GitBranchIcon} size={13} />,
-                      checked: paneMode === "changes",
-                      onSelect: () => setPaneMode("changes"),
-                    });
-                  }
-                  items.push({
-                    id: "view-transcript",
-                    label: t(
-                      supportsConversationView(term)
-                        ? m.conversationTitle
-                        : m.paneViewTranscript,
-                    ),
-                    icon: <Icon icon={File01Icon} size={13} />,
-                    checked: paneMode === "transcript",
-                    onSelect: () => setPaneMode("transcript"),
-                  });
-                }
-                if (workItem && onOpenWorkItem) {
-                  items.push({
-                    id: "work-item",
-                    label: t(m.workItemBadge, { id: workItem }),
-                    onSelect: () => onOpenWorkItem(workItem),
-                  });
-                }
+              ): MenuSection[] => {
+                // Keep top-level compact pane items strictly <= 6 across all
+                // states (live + linked work item + split + writable):
+                // [Find, Terminal tools ▸] | [Split (& work item) ▸, Take Over / Release, Close pane] | [Terminate process].
+                const terminalItems: ActionMenuItem[] = [];
                 if (controls && paneMode === "terminal") {
-                  items.push(
+                  terminalItems.push(
                     {
                       id: "find",
                       label: t(m.contextFind),
-                      icon: <Icon icon={Search01Icon} size={13} />,
-                      separatorBefore: items.length > 0,
+                      icon: <Icon icon={Search01Icon} size={14} />,
                       onSelect: () => controls.openSearch(),
                     },
                     {
-                      id: "upload",
-                      label: t(m.uploadFileAction),
-                      icon: <Icon icon={Attachment01Icon} size={13} />,
-                      onSelect: () => controls.triggerUpload(),
-                    },
-                    {
-                      id: "clear",
-                      label: t(m.contextClear),
-                      icon: <Icon icon={EraserIcon} size={13} />,
-                      onSelect: () => controls.clearScreen(),
-                    },
-                    {
-                      id: "text-size",
-                      label: t(m.paneTextSizeSection, {
-                        size: controls.fontSize,
-                      }),
-                      icon: <Icon icon={TextFontIcon} size={13} />,
+                      id: "terminal-tools",
+                      label: t(m.paneTerminalToolsMenu),
+                      icon: <Icon icon={TextFontIcon} size={14} />,
                       children: [
+                        {
+                          id: "upload",
+                          label: t(m.uploadFileAction),
+                          icon: <Icon icon={Attachment01Icon} size={14} />,
+                          onSelect: () => controls.triggerUpload(),
+                        },
+                        {
+                          id: "clear",
+                          label: t(m.contextClear),
+                          icon: <Icon icon={EraserIcon} size={14} />,
+                          onSelect: () => controls.clearScreen(),
+                        },
                         {
                           id: "zoom-in",
                           label: t(m.fontZoomIncrease),
-                          icon: <Icon icon={Add01Icon} size={13} />,
+                          icon: <Icon icon={Add01Icon} size={14} />,
                           onSelect: () => controls.zoomIn(),
+                          sectionLabelBefore: t(m.paneTextSizeSection, {
+                            size: controls.fontSize,
+                          }),
+                          separatorBefore: true,
                         },
                         {
                           id: "zoom-out",
                           label: t(m.fontZoomDecrease),
-                          icon: <Icon icon={MinusSignIcon} size={13} />,
+                          icon: <Icon icon={MinusSignIcon} size={14} />,
                           onSelect: () => controls.zoomOut(),
                         },
                         {
@@ -1010,58 +979,132 @@ export function TerminalWorkspace({
                         },
                       ],
                     },
-                    {
-                      id: "toggle-mode",
-                      label: controls.observe
-                        ? t(m.takeOverAction)
-                        : t(m.returnObserveAction),
-                      icon: (
-                        <Icon
-                          icon={controls.observe ? FlashIcon : EyeIcon}
-                          size={13}
-                        />
-                      ),
-                      separatorBefore: true,
-                      voiceRisk: "confirm",
-                      onSelect: () => controls.toggleMode(),
-                    },
                   );
                 }
-                if (!disabled && current) {
-                  items.push(
+
+                const layoutItems: ActionMenuItem[] = [];
+                const canSplitPane = !disabled && Boolean(current);
+                const workItemAction: ActionMenuItem | undefined =
+                  workItem && onOpenWorkItem
+                    ? {
+                        id: "work-item",
+                        label: t(m.workItemBadge, { id: workItem }),
+                        icon: <Icon icon={File01Icon} size={14} />,
+                        onSelect: () => onOpenWorkItem(workItem),
+                      }
+                    : undefined;
+                if (canSplitPane) {
+                  const splitChildren: ActionMenuItem[] = [
                     {
                       id: "split-horizontal",
                       label: t(m.contextSplitRight),
-                      icon: <Icon icon={Layout2ColumnIcon} size={13} />,
-                      separatorBefore: true,
+                      icon: <Icon icon={Layout2ColumnIcon} size={14} />,
                       onSelect: () => void newShell("horizontal"),
                     },
                     {
                       id: "split-vertical",
                       label: t(m.contextSplitDown),
-                      icon: <Icon icon={Layout2RowIcon} size={13} />,
+                      icon: <Icon icon={Layout2RowIcon} size={14} />,
                       onSelect: () => void newShell("vertical"),
                     },
-                  );
-                }
-                if (writable && term?.state === "live" && !error) {
-                  items.push({
-                    id: "kill",
+                    ...(workItemAction
+                      ? [
+                          {
+                            ...workItemAction,
+                            separatorBefore: true,
+                          },
+                        ]
+                      : []),
+                  ];
+                  layoutItems.push({
+                    id: "split-pane",
                     label: t(
-                      confirm === pane.id ? m.confirmKillAction : m.killAction,
+                      workItemAction
+                        ? m.paneSplitAndWorkItemMenu
+                        : m.paneSplitMenu,
                     ),
-                    icon: <Icon icon={Delete02Icon} size={13} />,
-                    danger: true,
-                    keepOpen: confirm !== pane.id,
-                    separatorBefore: true,
-                    voiceRisk: "never",
-                    onSelect: () => terminate(pane),
+                    icon: <Icon icon={Layout2ColumnIcon} size={14} />,
+                    children: splitChildren,
+                  });
+                } else if (workItemAction) {
+                  layoutItems.push(workItemAction);
+                }
+                if (controls && paneMode === "terminal") {
+                  layoutItems.push({
+                    id: "toggle-mode",
+                    label: controls.observe
+                      ? t(m.takeOverAction)
+                      : t(m.returnObserveAction),
+                    icon: (
+                      <Icon
+                        icon={controls.observe ? FlashIcon : EyeIcon}
+                        size={14}
+                      />
+                    ),
+                    voiceRisk: "confirm",
+                    onSelect: () => controls.toggleMode(),
                   });
                 }
-                return items;
+
+                layoutItems.push({
+                  description: t(m.contextClosePaneDescription),
+                  icon: <Icon icon={Cancel01Icon} size={14} />,
+                  id: "close-pane",
+                  label: t(
+                    isFinished
+                      ? m.closeExitedPane
+                      : m.contextClosePaneKeepRunning,
+                  ),
+                  onSelect: () => detachPaneWithCleanup(pane.id),
+                  voiceClose: true,
+                });
+
+                const lifecycleItems: ActionMenuItem[] = [];
+                if (
+                  (writable || paneCanWrite) &&
+                  term?.state === "live" &&
+                  !error
+                ) {
+                  lifecycleItems.push({
+                    danger: true,
+                    description: t(m.terminateProcessDescription),
+                    icon: <Icon icon={Delete02Icon} size={14} />,
+                    id: "kill",
+                    keepOpen: confirm !== pane.id,
+                    label: t(
+                      confirm === pane.id
+                        ? m.confirmTerminateProcessAction
+                        : m.terminateProcessAction,
+                    ),
+                    onSelect: () => terminate(pane),
+                    voiceRisk: "never",
+                  });
+                }
+
+                const sections: MenuSection[] = [];
+                if (terminalItems.length > 0) {
+                  sections.push({
+                    items: terminalItems,
+                    label: t(m.paneActionsSection),
+                  });
+                }
+                if (layoutItems.length > 0) {
+                  sections.push({
+                    items: layoutItems,
+                    label: t(m.paneLayoutSection),
+                  });
+                }
+                if (lifecycleItems.length > 0) {
+                  sections.push({
+                    danger: true,
+                    items: lifecycleItems,
+                    label: t(m.paneLifecycleSection),
+                  });
+                }
+                return sections;
               };
               const toolbarLeading = () => (
-                <div className="flex min-h-7 min-w-[140px] flex-1 items-center gap-1.5 overflow-hidden text-xs">
+                <div className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-xs">
                   <button
                     className="min-w-0 flex-1 truncate text-left font-mono text-foreground"
                     data-pane-toolbar-focus={pane.id}
@@ -1082,20 +1125,24 @@ export function TerminalWorkspace({
                       {workItem}
                     </button>
                   ) : null}
-                  {term ? (
+                  {term && !isCompactPaneHeader ? (
                     <HerdrCoreStatusPill terminal={term} compact />
                   ) : null}
-                  {canInspectTerm && !isCompactPaneHeader ? (
+                  {canInspectTerm ? (
                     <div
                       aria-label={t(m.viewModeLabel)}
                       className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted/50 p-0.5"
+                      data-testid="herdr-pane-view-switcher"
                       role="group"
                     >
                       {isLive ? (
                         <button
                           aria-pressed={paneMode === "terminal"}
                           className={cn(
-                            "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                            "rounded text-[10px] font-medium transition-colors",
+                            isCompactPaneHeader
+                              ? "px-1 py-0.5"
+                              : "px-1.5 py-0.5",
                             paneMode === "terminal"
                               ? "bg-card text-foreground shadow-outline"
                               : "text-muted-foreground hover:text-foreground",
@@ -1110,7 +1157,10 @@ export function TerminalWorkspace({
                         <button
                           aria-pressed={paneMode === "changes"}
                           className={cn(
-                            "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                            "inline-flex items-center gap-0.5 rounded text-[10px] font-medium transition-colors",
+                            isCompactPaneHeader
+                              ? "px-1 py-0.5"
+                              : "px-1.5 py-0.5",
                             paneMode === "changes"
                               ? "bg-card text-foreground shadow-outline"
                               : "text-muted-foreground hover:text-foreground",
@@ -1119,14 +1169,17 @@ export function TerminalWorkspace({
                           onClick={() => setPaneMode("changes")}
                           type="button"
                         >
-                          <Icon icon={GitBranchIcon} size={10} />
+                          {!isCompactPaneHeader ? (
+                            <Icon icon={GitBranchIcon} size={10} />
+                          ) : null}
                           <span>{t(m.paneViewChanges)}</span>
                         </button>
                       ) : null}
                       <button
                         aria-pressed={paneMode === "transcript"}
                         className={cn(
-                          "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                          "rounded text-[10px] font-medium transition-colors",
+                          isCompactPaneHeader ? "px-1 py-0.5" : "px-1.5 py-0.5",
                           paneMode === "transcript"
                             ? "bg-card text-foreground shadow-outline"
                             : "text-muted-foreground hover:text-foreground",
@@ -1141,17 +1194,6 @@ export function TerminalWorkspace({
                         )}
                       </button>
                     </div>
-                  ) : canInspectTerm &&
-                    isCompactPaneHeader &&
-                    isLive &&
-                    paneMode !== "terminal" ? (
-                    <button
-                      className="shrink-0 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] font-medium text-foreground transition-colors hover:bg-muted"
-                      onClick={() => setPaneMode("terminal")}
-                      type="button"
-                    >
-                      {t(m.paneViewTerminal)}
-                    </button>
                   ) : null}
                 </div>
               );
@@ -1165,10 +1207,13 @@ export function TerminalWorkspace({
                 >
                   {isCompactPaneHeader ? (
                     <ActionMenu
-                      buttonClassName="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      items={buildCompactPaneMenuItems(writable, controls)}
+                      buttonClassName="inline-flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       label={t(m.paneActionsMenu)}
-                      menuClassName="app-popover-card fixed z-[100] w-52 p-1"
+                      menuClassName="app-popover-card fixed z-[100] w-60 p-1"
+                      sections={buildCompactPaneMenuSections(
+                        writable,
+                        controls,
+                      )}
                       trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
                     />
                   ) : writable && term?.state === "live" && !error ? (
@@ -1246,6 +1291,12 @@ export function TerminalWorkspace({
                               }
                               onSplitVertical={() => void newShell("vertical")}
                               onClosePane={() => detachPaneWithCleanup(pane.id)}
+                              onTerminateProcess={
+                                paneCanWrite && isLive && !error
+                                  ? () => terminate(pane)
+                                  : undefined
+                              }
+                              confirmingTerminate={confirm === pane.id}
                               onEscapeFocus={focusPaneToolbar}
                               onModeChange={(writable) =>
                                 setPaneWrite(pane.id, writable)

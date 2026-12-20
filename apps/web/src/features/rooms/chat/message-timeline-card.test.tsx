@@ -1054,6 +1054,7 @@ describe("Room Message timeline cards", () => {
     expect(labels.slice(labels.indexOf(quote))).toEqual([
       quote,
       "Reply to thread",
+      translate(chatMessages.copyMoreFormats),
     ]);
 
     fireEvent.click(
@@ -1188,12 +1189,12 @@ describe("Room Message timeline cards", () => {
       trigger.focus();
       fireEvent.click(trigger, { detail: 0 });
       const format = screen.getByRole("menuitem", {
-        name: translate(chatMessages.copyFormat),
+        name: translate(chatMessages.copyMoreFormats),
       });
       format.focus();
       fireEvent.keyDown(format, { key: "ArrowRight" });
       const first = screen.getByRole("menuitem", {
-        name: translate(chatMessages.copyText),
+        name: translate(chatMessages.copyLink),
       });
       expect(first).toHaveFocus();
       fireEvent.keyDown(first, { key: "Escape" });
@@ -1203,8 +1204,11 @@ describe("Room Message timeline cards", () => {
       const selected = screen.getByRole("menuitem", {
         name: translate(choice),
       });
-      if (choice === chatMessages.copyAsQuote)
+      // Copy more formats order: Copy link (0) -> Copy as quote (1) -> Copy text (2).
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      if (choice === chatMessages.copyText) {
         fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      }
       expect(selected).toHaveFocus();
       fireEvent.click(selected, { detail: 0 });
       await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
@@ -1223,7 +1227,7 @@ describe("Room Message timeline cards", () => {
     openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
-        name: translate(chatMessages.copyFormat),
+        name: translate(chatMessages.copyMoreFormats),
       }),
     );
     fireEvent.click(
@@ -1259,7 +1263,7 @@ describe("Room Message timeline cards", () => {
     openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
-        name: translate(chatMessages.copyFormat),
+        name: translate(chatMessages.copyMoreFormats),
       }),
     );
     fireEvent.click(
@@ -4886,16 +4890,18 @@ describe("Room Message timeline cards", () => {
     expect(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual([
-      "Copy link",
-      translate(chatMessages.copyFormat),
-      "Forward message",
       "Reply to thread",
+      translate(chatMessages.copyMoreFormats),
+      "Forward message",
     ]);
     fireEvent.click(
       screen.getByRole("menuitem", {
-        name: translate(chatMessages.copyFormat),
+        name: translate(chatMessages.copyMoreFormats),
       }),
     );
+    expect(
+      screen.getByRole("menuitem", { name: translate(chatMessages.copyLink) }),
+    ).toBeVisible();
     expect(
       screen.getByRole("menuitem", { name: translate(chatMessages.copyText) }),
     ).toBeVisible();

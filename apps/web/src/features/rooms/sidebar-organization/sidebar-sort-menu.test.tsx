@@ -132,7 +132,7 @@ describe("SidebarFilterSortMenu and SidebarActiveFilterChip", () => {
       "unread",
     );
     fireEvent.keyDown(popover, { key: "End" });
-    expect(document.activeElement).toHaveTextContent("New section");
+    expect(document.activeElement).toHaveTextContent("By computer");
     fireEvent.keyDown(popover, { key: "Home" });
     expect(document.activeElement).toHaveAttribute("data-filter-mode", "all");
     fireEvent.keyDown(popover, { key: "Escape" });
@@ -263,10 +263,9 @@ describe("SidebarFilterSortMenu and SidebarActiveFilterChip", () => {
     expect(parentClick).not.toHaveBeenCalled();
   });
 
-  it("links Filter & sort selections with live counts and preserves New section action", () => {
+  it("links Filter & sort selections with live counts and omits write actions from the filter menu", () => {
     const onFilter = vi.fn();
     const onSort = vi.fn();
-    const onNewSection = vi.fn();
 
     render(
       <SidebarFilterSortMenu
@@ -274,7 +273,6 @@ describe("SidebarFilterSortMenu and SidebarActiveFilterChip", () => {
         filterMode="all"
         onChangeFilterMode={onFilter}
         onChangeSortMode={onSort}
-        onCreateSection={onNewSection}
         sortMode="default"
       />,
     );
@@ -284,19 +282,16 @@ describe("SidebarFilterSortMenu and SidebarActiveFilterChip", () => {
     expect(
       within(popover).getByTestId("filter-option-running-count"),
     ).toHaveTextContent("2");
+    expect(
+      within(popover).queryByRole("menuitem", { name: "New section" }),
+    ).toBeNull();
+    expect(
+      within(popover).queryByRole("menuitem", { name: "Organize my crew" }),
+    ).toBeNull();
     fireEvent.click(
       within(popover).getByRole("menuitemradio", { name: "Manual order" }),
     );
     expect(onSort).toHaveBeenCalledWith("manual");
-
-    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
-    fireEvent.click(
-      within(screen.getByTestId("sidebar-filter-sort-popover")).getByRole(
-        "menuitem",
-        { name: "New section" },
-      ),
-    );
-    expect(onNewSection).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -579,17 +574,18 @@ describe("Room navigation unread filter", () => {
         onChangeFilterMode={() => undefined}
         onChangeHelperGrouping={onChangeHelperGrouping}
         onChangeSortMode={() => undefined}
-        onCreateSection={() => undefined}
         open
         sortMode="default"
       />,
     );
 
     const popover = screen.getByTestId("sidebar-filter-sort-popover");
-    const enGroup = within(popover).getByRole("group", { name: "Helper view" });
+    const enGroup = within(popover).getByRole("group", {
+      name: "Helper grouping",
+    });
     expect(enGroup).toBeVisible();
     expect(
-      within(enGroup).getByRole("menuitemradio", { name: "Default order" }),
+      within(enGroup).getByRole("menuitemradio", { name: "No grouping" }),
     ).toHaveAttribute("aria-checked", "true");
     expect(
       within(enGroup).getByRole("menuitemradio", { name: "By purpose" }),

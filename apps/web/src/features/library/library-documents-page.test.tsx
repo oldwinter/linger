@@ -408,7 +408,20 @@ describe("Library Documents", () => {
     expect(screen.getByRole("menuitem", { name: "Download" })).toBeVisible();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
-    await chooseMenuAction("Organize Shared with me", "New folder");
+    // Right-clicking a shared document tree node opens the exact same action menu.
+    fireEvent.contextMenu(
+      screen.getByRole("treeitem", { name: "Shared roadmap" }),
+      { clientX: 160, clientY: 220 },
+    );
+    expect(
+      await screen.findByRole("menuitem", { name: "Copy link" }),
+    ).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Download" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Organize Shared with me" }),
+    );
     const rename = await screen.findByRole("textbox", {
       name: "Rename shared folder",
     });
@@ -849,16 +862,23 @@ describe("Library Documents", () => {
         name: `Actions for ${document.title}`,
       }),
     );
+    const menuItems = screen.getAllByRole("menuitem");
+    expect(menuItems).toHaveLength(6);
+    expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Rename" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Download" })).toBeVisible();
+    const duplicateItem = screen.getByRole("menuitem", { name: "Duplicate" });
+    expect(duplicateItem).toBeVisible();
+    expect(duplicateItem).toHaveAccessibleDescription(
+      "Create a copy in this location",
+    );
     expect(
-      screen.getAllByRole("menuitem").map((item) => item.textContent),
-    ).toEqual([
-      "Copy link",
-      "Rename",
-      "Download",
-      "Duplicate",
-      "Page history",
-      "Delete",
-    ]);
+      screen.getByRole("menuitem", { name: "Page history" }),
+    ).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     const dialog = await screen.findByRole("dialog", {
       name: "Delete Document?",
@@ -2605,7 +2625,7 @@ describe("Library Documents", () => {
     ).toBeVisible();
     expect(
       within(folderMenu).getByRole("menuitem", { name: "Delete" }),
-    ).toBeVisible();
+    ).toHaveAttribute("data-voice-risk", "never");
     expect(
       within(folderMenu).getByRole("menuitem", { name: "New page" }),
     ).toBeVisible();
@@ -2622,6 +2642,27 @@ describe("Library Documents", () => {
       within(folderMenu).queryByRole("menuitem", { name: "Duplicate" }),
     ).toBeNull();
     fireEvent.keyDown(folderMenu, { key: "Escape" });
+
+    // Right-clicking a personal folder or document tree node opens the same portal menu.
+    fireEvent.contextMenu(folderRow.firstElementChild!, {
+      clientX: 140,
+      clientY: 180,
+    });
+    const ctxFolderMenu = await screen.findByRole("menu");
+    expect(
+      within(ctxFolderMenu).getByRole("menuitem", { name: "New page" }),
+    ).toBeVisible();
+    expect(
+      within(ctxFolderMenu).getByRole("menuitem", { name: "Delete" }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.keyDown(ctxFolderMenu, { key: "Escape" });
+
+    fireEvent.contextMenu(documentRow, { clientX: 140, clientY: 220 });
+    const ctxDocumentMenu = await screen.findByRole("menu");
+    expect(
+      within(ctxDocumentMenu).getByRole("menuitem", { name: "Duplicate" }),
+    ).toBeVisible();
+    fireEvent.keyDown(ctxDocumentMenu, { key: "Escape" });
 
     fireEvent.click(
       within(documentRow).getByRole("button", { name: /Actions/ }),

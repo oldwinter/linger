@@ -136,7 +136,10 @@ describe("Carry a decision", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Meeting actions" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Carry a decision" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "AI follow-ups" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Carry a decision" }),
+    );
     expect(await screen.findByText("Carry decision destination")).toBeVisible();
     expect(
       `${router.state.location.pathname}${router.state.location.search}`,

@@ -312,7 +312,11 @@ describe("MeetingPage", () => {
     expect(
       screen.getByRole("menuitem", { name: "Ask the recording" }),
     ).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+    const hideItem = screen.getByRole("menuitem", {
+      name: "Hide this meeting record",
+    });
+    expect(hideItem).toBeVisible();
+    expect(hideItem).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(
       within(reader).getByRole("button", { name: "Meeting actions" }),
     );
@@ -375,7 +379,9 @@ describe("MeetingPage", () => {
     fireEvent.click(
       within(reader).getByRole("button", { name: "Meeting actions" }),
     );
-    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", { name: "Hide this meeting record" }),
+    ).toHaveAttribute("data-voice-risk", "never");
   });
 
   it("adds summary only when ready and never sends it to the Document editor", async () => {
@@ -418,6 +424,9 @@ describe("MeetingPage", () => {
     ).toBeVisible();
     expect(screen.queryByRole("button", { name: "Document mode" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Meeting actions" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "AI follow-ups" }),
+    );
     fireEvent.click(
       await screen.findByRole("menuitem", {
         name: "Turn to-dos into reminders",
@@ -1656,7 +1665,9 @@ describe("MeetingPage", () => {
     fireEvent.click(
       within(reader).getByRole("button", { name: "Meeting actions" }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Hide this meeting record" }),
+    );
     const dialog = screen.getByRole("dialog", { name: "Delete meeting" });
     expect(within(dialog).getByText("Architecture review")).toBeVisible();
   });
