@@ -213,7 +213,21 @@ export class SlackSocketClient {
       return "closed";
     }
     this.#ws = ws;
-    const host = new URL(endpoint).hostname;
+    let host: string;
+    try {
+      host = new URL(endpoint).hostname;
+    } catch {
+      return new SlackPermanentError(
+        "SLACK_SOCKET_URL_UNTRUSTED",
+        "Slack returned an invalid Socket Mode WebSocket URL.",
+      );
+    }
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "socket_connect",
+      targetUrlOrHost: host,
+      state: "active",
+    });
     return new Promise((resolve) => {
       let settled = false;
       let connected = false;
@@ -277,21 +291,33 @@ export class SlackSocketClient {
           });
           return true;
         } catch {
+          recordNodeNetworkActivity({
+            source: "channel",
+            kind: "socket_send",
+            targetUrlOrHost: host,
+            sent: 0,
+            state: "failed",
+          });
           return false;
         }
       };
-      this.#connectTimer = setTimeout(
-        () =>
-          finish(
-            new SlackPermanentError(
-              "SLACK_SOCKET_TIMEOUT",
-              "Slack Socket Mode connection timed out.",
-            ),
-          ),
-        this.#options.connectTimeoutMs ?? SLACK_WS_CONNECT_TIMEOUT_MS,
-      );
+      this.#connectTimer = setTimeout(() => {
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "socket_error",
+          targetUrlOrHost: host,
+          state: "failed",
+        });
+        finish("closed");
+      }, this.#options.connectTimeoutMs ?? SLACK_WS_CONNECT_TIMEOUT_MS);
       ws.onopen = () => {
         connected = true;
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "socket_open",
+          targetUrlOrHost: host,
+          state: "complete",
+        });
         if (this.#connectTimer !== undefined) clearTimeout(this.#connectTimer);
         this.#connectTimer = undefined;
         this.#options.onConnected?.();
@@ -350,6 +376,12 @@ export class SlackSocketClient {
       };
       ws.onclose = (event) => {
         const permanent = permanentForDisconnect(undefined, event.reason);
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "socket_natural_close",
+          targetUrlOrHost: host,
+          state: "complete",
+        });
         finish(permanent ?? (connected ? "closed" : "closed"));
       };
       if (signal.aborted) onAbort();

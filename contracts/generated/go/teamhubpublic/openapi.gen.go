@@ -11455,22 +11455,25 @@ func (e RoomBackgroundTaskStatus) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
-	Discord  RoomChannel = "discord"
-	Imessage RoomChannel = "imessage"
-	Telegram RoomChannel = "telegram"
-	Wechat   RoomChannel = "wechat"
+	RoomChannelDiscord  RoomChannel = "discord"
+	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelSlack    RoomChannel = "slack"
+	RoomChannelTelegram RoomChannel = "telegram"
+	RoomChannelWechat   RoomChannel = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the RoomChannel enum.
 func (e RoomChannel) Valid() bool {
 	switch e {
-	case Discord:
+	case RoomChannelDiscord:
 		return true
-	case Imessage:
+	case RoomChannelImessage:
 		return true
-	case Telegram:
+	case RoomChannelSlack:
 		return true
-	case Wechat:
+	case RoomChannelTelegram:
+		return true
+	case RoomChannelWechat:
 		return true
 	default:
 		return false

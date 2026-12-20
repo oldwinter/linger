@@ -2877,6 +2877,7 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 const (
 	RoomChannelDiscord  RoomChannel = "discord"
 	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelSlack    RoomChannel = "slack"
 	RoomChannelTelegram RoomChannel = "telegram"
 	RoomChannelWechat   RoomChannel = "wechat"
 )
@@ -2887,6 +2888,8 @@ func (e RoomChannel) Valid() bool {
 	case RoomChannelDiscord:
 		return true
 	case RoomChannelImessage:
+		return true
+	case RoomChannelSlack:
 		return true
 	case RoomChannelTelegram:
 		return true

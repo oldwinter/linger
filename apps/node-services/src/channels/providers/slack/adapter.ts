@@ -87,7 +87,7 @@ interface CardContext {
   readonly revision: number;
 }
 
-interface QueuedCardUpdate {
+interface CardUpdateInput {
   readonly key: string;
   readonly channel: string;
   readonly ts: string;
@@ -99,7 +99,14 @@ interface QueuedCardUpdate {
   readonly attempt: number;
 }
 
+interface QueuedCardUpdate extends CardUpdateInput {
+  readonly id: string;
+  readonly controller: AbortController;
+}
+
 interface DeferredInteractive {
+  readonly id: string;
+  readonly controller: AbortController;
   readonly payload: Record<string, unknown>;
   readonly ctx: AdapterRunContext;
   readonly attempt: number;
@@ -141,7 +148,7 @@ export class SlackAdapter implements ChannelAdapter {
   readonly #queue: QueueItem[] = [];
   readonly #cardUpdates = new Map<string, QueuedCardUpdate>();
   readonly #cardUpdateQueue: string[] = [];
-  readonly #deferredInteractive: DeferredInteractive[] = [];
+  readonly #deferredInteractive = new Map<string, DeferredInteractive>();
   readonly #dmChannels = new Map<string, string>();
   #remoteUserId: string | undefined;
   #cooldownUntilMs: number;
@@ -152,6 +159,51 @@ export class SlackAdapter implements ChannelAdapter {
   #pendingCard: PendingCardState | undefined;
   #activeCardRef: SlackPersistedCardRef | undefined;
   #cardContext: CardContext | undefined;
+  #cardGeneration = 0;
+  #queueSequence = 0;
+
+  #hydrateCardContext(channelFallback?: string): void {
+    const ref = this.#activeCardRef;
+    const messageTs = text(ref?.messageId);
+    const channel =
+      channelFallback ||
+      (ref &&
+      typeof (ref as unknown as Record<string, unknown>).channel === "string"
+        ? text((ref as unknown as Record<string, unknown>).channel)
+        : "");
+    if (!ref || !messageTs || !channel) return;
+    const selected = new Set(
+      Array.isArray(ref.selectedCheckboxes)
+        ? ref.selectedCheckboxes.filter(
+            (item): item is number =>
+              typeof item === "number" &&
+              Number.isSafeInteger(item) &&
+              item >= 0,
+          )
+        : [],
+    );
+    this.#cardContext = {
+      messageTs,
+      channel,
+      selected,
+      revision:
+        typeof ref.selectionRevision === "number" &&
+        Number.isSafeInteger(ref.selectionRevision) &&
+        ref.selectionRevision >= 0
+          ? ref.selectionRevision
+          : 0,
+    };
+    if (this.#remoteUserId) this.#dmChannels.set(this.#remoteUserId, channel);
+  }
+
+  #abortCardWork(): void {
+    for (const item of this.#cardUpdates.values()) item.controller.abort();
+    this.#cardUpdates.clear();
+    this.#cardUpdateQueue.length = 0;
+    for (const item of this.#deferredInteractive.values())
+      item.controller.abort();
+    this.#deferredInteractive.clear();
+  }
 
   constructor(options: SlackAdapterOptions) {
     if (
@@ -212,29 +264,20 @@ export class SlackAdapter implements ChannelAdapter {
       return;
     }
     this.#activeCardRef = ref as unknown as SlackPersistedCardRef;
-    if (
-      typeof ref.messageId === "string" &&
+    this.#hydrateCardContext(
       typeof state?.dm_channel_id === "string"
-    )
-      this.#cardContext = {
-        messageTs: ref.messageId,
-        channel: state.dm_channel_id,
-        selected: new Set(
-          Array.isArray(ref.selectedCheckboxes)
-            ? ref.selectedCheckboxes.filter(
-                (item): item is number => typeof item === "number",
-              )
-            : [],
-        ),
-        revision:
-          typeof ref.selectionRevision === "number" ? ref.selectionRevision : 0,
-      };
+        ? state.dm_channel_id
+        : undefined,
+    );
   }
   syncPendingCard(card: PendingCardState | undefined): void {
+    if (card?.decisionId !== this.#pendingCard?.decisionId)
+      this.#cardGeneration++;
     this.#pendingCard = card;
     if (!card) {
       this.#activeCardRef = undefined;
       this.#cardContext = undefined;
+      this.#abortCardWork();
     }
   }
   getPendingCardStatePatch(
@@ -323,6 +366,7 @@ export class SlackAdapter implements ChannelAdapter {
       this.#client = undefined;
       this.#runSignal = undefined;
       this.#queue.length = 0;
+      this.#abortCardWork();
     }
   }
 
@@ -336,27 +380,33 @@ export class SlackAdapter implements ChannelAdapter {
         errorCode: blocked.errorCode,
       };
     try {
-      const channel = await this.#getDmChannel(message.signal);
+      const dm = await this.#getDmChannel(message.signal);
       let lastTs: string | undefined;
+      let adapterStatePatch: Record<string, unknown> | undefined;
+      if (dm.changed) adapterStatePatch = { dm_channel_id: dm.channelId };
       const chunks = splitSlackText(message.text, SLACK_MAX_TEXT_CHARS);
-      for (const [index, chunk] of chunks.entries()) {
+      for (const chunk of chunks) {
         const result = await postSlackMessage({
           botToken: this.#botToken,
-          channel,
+          channel: dm.channelId,
           text: chunk,
           fetchImpl: this.#fetchImpl,
           signal: message.signal,
           baseOriginOverride: this.#baseOriginOverride,
-          ...(index === 0 && message.beforePhysicalSend
+          ...(message.beforePhysicalSend
             ? { beforePhysicalSend: message.beforePhysicalSend }
             : {}),
-          ...(index === 0 && message.disarmPhysicalSend
+          ...(message.disarmPhysicalSend
             ? { disarmPhysicalSend: message.disarmPhysicalSend }
             : {}),
         });
         lastTs = result.ts ?? lastTs;
       }
-      return { ok: true, ...(lastTs ? { sentMessageId: lastTs } : {}) };
+      return {
+        ok: true,
+        ...(lastTs ? { sentMessageId: lastTs } : {}),
+        ...(adapterStatePatch ? { adapterStatePatch } : {}),
+      };
     } catch (error) {
       return this.#mapSendError(error);
     }
@@ -371,10 +421,10 @@ export class SlackAdapter implements ChannelAdapter {
         errorCode: blocked.errorCode,
       };
     try {
-      const channel = await this.#getDmChannel(card.signal);
+      const dm = await this.#getDmChannel(card.signal);
       const result = await postSlackMessage({
         botToken: this.#botToken,
-        channel,
+        channel: dm.channelId,
         text:
           card.state.kind === "approval"
             ? card.state.title
@@ -388,17 +438,39 @@ export class SlackAdapter implements ChannelAdapter {
         disarmPhysicalSend: card.disarmPhysicalSend,
       });
       if (result.ts) {
-        this.#cardContext = {
-          messageTs: result.ts,
-          channel,
-          selected: new Set(),
-          revision: 0,
+        const sentRef = {
+          tag: slackCardDecisionTag(card.state.decisionId),
+          decisionId: card.state.decisionId,
+          kind: card.state.kind,
+          version: card.state.version,
+          messageId: result.ts,
+          channel: dm.channelId,
+          ...(card.state.kind === "question"
+            ? { stepIndex: card.state.currentIndex }
+            : {}),
+          selectedCheckboxes: [],
+          selectionRevision: 0,
+        } as SlackPersistedCardRef & { readonly channel: string };
+        const adapterStatePatch = {
+          ...(dm.changed ? { dm_channel_id: dm.channelId } : {}),
+          active_card_ref: sentRef,
         };
-        this.#pendingCard = card.state;
+        if (!card.deferActivation) {
+          this.#abortCardWork();
+          this.#cardGeneration++;
+          this.#cardContext = {
+            messageTs: result.ts,
+            channel: dm.channelId,
+            selected: new Set(),
+            revision: 0,
+          };
+          this.#activeCardRef = sentRef;
+          this.#pendingCard = card.state;
+        }
         return {
           ok: true,
           sentMessageId: result.ts,
-          adapterStatePatch: this.getPendingCardStatePatch(card.state),
+          adapterStatePatch,
         };
       }
       return { ok: true };
@@ -416,9 +488,10 @@ export class SlackAdapter implements ChannelAdapter {
         errorCode: blocked.errorCode,
       };
     try {
-      return await sendSlackOutboundMedia({
+      const dm = await this.#getDmChannel(media.signal);
+      const result = await sendSlackOutboundMedia({
         botToken: this.#botToken,
-        channel: await this.#getDmChannel(media.signal),
+        channel: dm.channelId,
         bytes: media.bytes,
         filename: media.filename,
         mediaType: media.mediaType,
@@ -428,19 +501,26 @@ export class SlackAdapter implements ChannelAdapter {
         beforePhysicalSend: media.beforePhysicalSend,
         disarmPhysicalSend: media.disarmPhysicalSend,
       });
+      if (!dm.changed || !result.ok) return result;
+      return {
+        ...result,
+        adapterStatePatch: { dm_channel_id: dm.channelId },
+      };
     } catch (error) {
       return this.#mapSendError(error);
     }
   }
 
-  async #getDmChannel(signal?: AbortSignal): Promise<string> {
+  async #getDmChannel(
+    signal?: AbortSignal,
+  ): Promise<{ readonly channelId: string; readonly changed: boolean }> {
     if (!this.#remoteUserId)
       throw new SlackPermanentError(
         "SLACK_NOT_PAIRED",
         "Pair the Slack owner account before sending a message.",
       );
     const existing = this.#dmChannels.get(this.#remoteUserId);
-    if (existing) return existing;
+    if (existing) return { channelId: existing, changed: false };
     const channel = await openSlackDm({
       botToken: this.#botToken,
       userId: this.#remoteUserId,
@@ -449,7 +529,7 @@ export class SlackAdapter implements ChannelAdapter {
       baseOriginOverride: this.#baseOriginOverride,
     });
     this.#dmChannels.set(this.#remoteUserId, channel);
-    return channel;
+    return { channelId: channel, changed: true };
   }
   #mapSendError(error: unknown): SendOutcome {
     if (error instanceof SlackApiError) {
@@ -539,6 +619,13 @@ export class SlackAdapter implements ChannelAdapter {
     const active = this.#activeCardRef;
     return Boolean(
       active &&
+      typeof active.messageId === "string" &&
+      typeof active.tag === "string" &&
+      typeof active.decisionId === "string" &&
+      typeof active.kind === "string" &&
+      typeof active.version === "number" &&
+      typeof active.selectionRevision === "number" &&
+      typeof ref.kind === "string" &&
       active.messageId === ref.messageId &&
       active.tag === ref.tag &&
       active.decisionId === ref.decisionId &&
@@ -549,15 +636,22 @@ export class SlackAdapter implements ChannelAdapter {
     );
   }
 
-  #enqueueCardUpdate(item: QueuedCardUpdate): void {
+  #enqueueCardUpdate(item: CardUpdateInput): void {
     if (
       item.attempt > MAX_CARD_UPDATE_RETRIES ||
       item.ctx.signal.aborted ||
       isNodeAirgapBlockingOutbound()
     )
       return;
-    if (!this.#cardUpdates.has(item.key)) this.#cardUpdateQueue.push(item.key);
-    this.#cardUpdates.set(item.key, item);
+    const previous = this.#cardUpdates.get(item.key);
+    previous?.controller.abort();
+    const queued: QueuedCardUpdate = {
+      ...item,
+      id: `${item.key}:${String(++this.#queueSequence)}`,
+      controller: new AbortController(),
+    };
+    this.#cardUpdates.set(item.key, queued);
+    this.#cardUpdateQueue.push(queued.id);
     void this.#drainCardUpdates();
   }
 
@@ -566,17 +660,25 @@ export class SlackAdapter implements ChannelAdapter {
     this.#drainingCardUpdates = true;
     try {
       while (this.#cardUpdateQueue.length) {
-        const key = this.#cardUpdateQueue.shift();
-        if (!key) continue;
-        const item = this.#cardUpdates.get(key);
+        const id = this.#cardUpdateQueue.shift();
+        if (!id) continue;
+        const item = [...this.#cardUpdates.values()].find(
+          (candidate) => candidate.id === id,
+        );
         if (!item) continue;
-        this.#cardUpdates.delete(key);
+        if (this.#cardUpdates.get(item.key)?.id !== item.id) continue;
+        const signal = AbortSignal.any([
+          item.ctx.signal,
+          item.controller.signal,
+        ]);
         await this.#sleepImpl(
           Math.min(5_000, 100 * 2 ** item.attempt),
-          item.ctx.signal,
+          signal,
         ).catch(() => undefined);
+        if (this.#cardUpdates.get(item.key)?.id === item.id)
+          this.#cardUpdates.delete(item.key);
         if (
-          item.ctx.signal.aborted ||
+          signal.aborted ||
           isNodeAirgapBlockingOutbound() ||
           (!this.#activeCardRef
             ? !item.allowClearedCard
@@ -599,7 +701,17 @@ export class SlackAdapter implements ChannelAdapter {
             this.#cardContext = undefined;
           }
         } catch {
-          this.#enqueueCardUpdate({ ...item, attempt: item.attempt + 1 });
+          this.#enqueueCardUpdate({
+            key: item.key,
+            channel: item.channel,
+            ts: item.ts,
+            text: item.text,
+            blocks: item.blocks,
+            ref: item.ref,
+            ...(item.allowClearedCard ? { allowClearedCard: true } : {}),
+            ctx: item.ctx,
+            attempt: item.attempt + 1,
+          });
         }
       }
     } finally {
@@ -613,16 +725,31 @@ export class SlackAdapter implements ChannelAdapter {
     attempt: number,
   ): void {
     if (attempt > MAX_CARD_UPDATE_RETRIES || ctx.signal.aborted) return;
-    if (this.#deferredInteractive.length >= MAX_DEFERRED_INTERACTIVE)
-      this.#deferredInteractive.shift();
-    this.#deferredInteractive.push({ payload, ctx, attempt });
-    void this.#sleepImpl(Math.min(5_000, 100 * 2 ** attempt), ctx.signal)
+    if (this.#deferredInteractive.size >= MAX_DEFERRED_INTERACTIVE) {
+      const oldest = this.#deferredInteractive.values().next().value;
+      oldest?.controller.abort();
+      if (oldest) this.#deferredInteractive.delete(oldest.id);
+    }
+    const item: DeferredInteractive = {
+      id: `interactive:${String(++this.#queueSequence)}`,
+      controller: new AbortController(),
+      payload,
+      ctx,
+      attempt,
+    };
+    this.#deferredInteractive.set(item.id, item);
+    const signal = AbortSignal.any([ctx.signal, item.controller.signal]);
+    void this.#sleepImpl(Math.min(5_000, 100 * 2 ** attempt), signal)
       .then(() => {
-        const item = this.#deferredInteractive.shift();
-        if (item && !item.ctx.signal.aborted && !isNodeAirgapBlockingOutbound())
+        if (this.#deferredInteractive.get(item.id)?.id !== item.id) return;
+        this.#deferredInteractive.delete(item.id);
+        if (!signal.aborted && !isNodeAirgapBlockingOutbound())
           void this.#handleInteractive(item.payload, item.ctx, item.attempt);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (this.#deferredInteractive.get(item.id)?.id === item.id)
+          this.#deferredInteractive.delete(item.id);
+      });
   }
   #duplicate(message: SlackMessage): boolean {
     const now = Date.now();
@@ -670,7 +797,7 @@ export class SlackAdapter implements ChannelAdapter {
       });
       if (claim.claimed) {
         this.#remoteUserId = claim.remoteUserId ?? sender;
-        await this.sendText({
+        const greeting = await this.sendText({
           text: formatChannelPairedGreeting(),
           roomSeq: 0,
           signal: ctx.signal,
@@ -679,7 +806,10 @@ export class SlackAdapter implements ChannelAdapter {
           runtimeStatus: "connected",
           errorCode: null,
           cooldownUntil: null,
-          adapterStatePatch: { remote_user_id: this.#remoteUserId },
+          adapterStatePatch: {
+            remote_user_id: this.#remoteUserId,
+            ...(greeting.ok ? (greeting.adapterStatePatch ?? {}) : {}),
+          },
         });
       }
       return;
@@ -752,6 +882,8 @@ export class SlackAdapter implements ChannelAdapter {
     );
     if (!parsed) return;
     const callbackMessageId = text(nested(payload, "message", "ts"));
+    const channelFromCallback = text(nested(payload, "channel", "id"));
+    this.#hydrateCardContext(channelFromCallback);
     const deferIfNeeded = (): void => {
       if (
         ctx.shouldDeferCardCallback?.(
@@ -770,8 +902,13 @@ export class SlackAdapter implements ChannelAdapter {
       parsed.tag !== active.tag ||
       parsed.tag !== slackCardDecisionTag(pending.decisionId) ||
       active.decisionId !== pending.decisionId ||
+      !active.kind ||
+      active.kind !== pending.kind ||
       parsed.version !== active.version ||
       (pending.kind === "approval") !== (parsed.kind === "approval") ||
+      (pending.kind === "question" &&
+        parsed.kind !== "approval" &&
+        parsed.stepIndex !== active.stepIndex) ||
       (pending.kind === "question" &&
         (active.stepIndex !== pending.currentIndex ||
           (parsed.kind !== "approval" &&
@@ -785,7 +922,8 @@ export class SlackAdapter implements ChannelAdapter {
       if (
         !question ||
         ((parsed.kind === "radio" || parsed.kind === "checkbox_toggle") &&
-          parsed.optionIndex >= question.options.length)
+          (parsed.optionIndex < 0 ||
+            parsed.optionIndex >= question.options.length))
       )
         return;
       if (
@@ -824,7 +962,7 @@ export class SlackAdapter implements ChannelAdapter {
           runtimeStatus: "connected",
           adapterStatePatch: { active_card_ref: nextRef },
         })
-        .then((result) => result !== false)
+        .then((result) => result === true)
         .catch(() => false);
       if (!persisted) {
         this.#deferInteractive(payload, ctx, attempt + 1);
@@ -833,8 +971,7 @@ export class SlackAdapter implements ChannelAdapter {
       if (
         ctx.signal.aborted ||
         isNodeAirgapBlockingOutbound() ||
-        !this.#cardIdentityMatches(beforeIdentity) ||
-        this.#pendingCard !== pending
+        !this.#cardIdentityMatches(beforeIdentity)
       )
         return;
       this.#cardContext = {
@@ -859,6 +996,7 @@ export class SlackAdapter implements ChannelAdapter {
     if (!ctx.onCardAction) return;
     const preSubmitRef = { ...active };
     const preSubmitPending = pending;
+    const preSubmitGeneration = this.#cardGeneration;
     const answerText =
       parsed.kind === "approval"
         ? parsed.approve
@@ -886,6 +1024,13 @@ export class SlackAdapter implements ChannelAdapter {
       return;
     }
     if (result !== "submitted") return;
+    const activeSubmitTarget =
+      this.#cardGeneration === preSubmitGeneration &&
+      this.#pendingCard?.decisionId === preSubmitPending.decisionId &&
+      this.#cardIdentityMatches(preSubmitRef);
+    const productionAlreadyCleared =
+      this.#pendingCard === undefined && this.#activeCardRef === undefined;
+    if (!activeSubmitTarget && !productionAlreadyCleared) return;
     this.#enqueueCardUpdate({
       key: `${channel}:${callbackMessageId}`,
       channel,
@@ -902,7 +1047,10 @@ export class SlackAdapter implements ChannelAdapter {
       ctx,
       attempt: 0,
     });
-    this.#pendingCard = undefined;
+    if (activeSubmitTarget) {
+      this.#pendingCard = undefined;
+      this.#cardGeneration++;
+    }
   }
 }
 

@@ -188,13 +188,19 @@ const isPlainRecord = (value: unknown): value is Record<string, unknown> => {
 
 export type ContextTargetResidency = "active" | "suspended";
 export type MetaRoomKind = "direct" | "collaboration";
-export type MetaRoomChannel = "imessage" | "wechat" | "telegram" | "discord";
+export type MetaRoomChannel =
+  | "imessage"
+  | "wechat"
+  | "telegram"
+  | "discord"
+  | "slack";
 
 export const META_ROOM_CHANNELS: ReadonlySet<MetaRoomChannel> = new Set([
   "imessage",
   "wechat",
   "telegram",
   "discord",
+  "slack",
 ]);
 
 export function isMetaRoomChannel(value: unknown): value is MetaRoomChannel {

@@ -9,6 +9,9 @@ export const SLACK_MAX_OUTBOUND_MEDIA_BYTES = 30 * 1024 * 1024;
 export const SLACK_MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const SLACK_API_TIMEOUT_MS = 15_000;
 export const SLACK_MEDIA_TIMEOUT_MS = 60_000;
+export const SLACK_SOCKET_MODE_WS_HOSTS = Object.freeze(
+  new Set(["wss-primary.slack.com", "wss-backup.slack.com"]),
+);
 export const SLACK_WS_CONNECT_TIMEOUT_MS = 15_000;
 export const SLACK_WS_RECONNECT_BASE_MS = 500;
 export const SLACK_WS_RECONNECT_MAX_MS = 30_000;
@@ -137,7 +140,15 @@ export function assertSafeSlackApiUrl(
       "Slack returned an invalid API URL.",
     );
   }
-  const expected = new URL(allowedOrigin ?? SLACK_API_ORIGIN);
+  let expected: URL;
+  try {
+    expected = new URL(allowedOrigin ?? SLACK_API_ORIGIN);
+  } catch {
+    throw new SlackPermanentError(
+      "SLACK_API_URL_UNTRUSTED",
+      "Slack API origin could not be parsed safely.",
+    );
+  }
   if (
     url.protocol !== "https:" ||
     url.username ||
@@ -156,11 +167,7 @@ export function assertSafeSlackApiUrl(
 
 export function isAllowedSlackWsHost(hostname: string): boolean {
   const host = normalizeHost(hostname);
-  return (
-    host === "wss-primary.slack.com" ||
-    host === "wss-backup.slack.com" ||
-    /^wss-[a-z0-9-]+\.slack\.com$/u.test(host)
-  );
+  return SLACK_SOCKET_MODE_WS_HOSTS.has(host);
 }
 
 export function assertSafeSlackWsUrl(value: string): string {
@@ -219,10 +226,18 @@ export function slackApiUrl(
   path: string,
   baseOrigin = SLACK_API_ORIGIN,
 ): string {
-  return assertSafeSlackApiUrl(
-    new URL(path, baseOrigin).toString(),
-    baseOrigin,
-  );
+  try {
+    return assertSafeSlackApiUrl(
+      new URL(path, baseOrigin).toString(),
+      baseOrigin,
+    );
+  } catch (error) {
+    if (error instanceof SlackPermanentError) throw error;
+    throw new SlackPermanentError(
+      "SLACK_API_URL_UNTRUSTED",
+      "Slack API URL could not be parsed safely.",
+    );
+  }
 }
 
 export interface SlackEnvelope {

@@ -1,3 +1,4 @@
+import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -8,6 +9,7 @@ import {
   isValidSlackBotToken,
   redactSlackToken,
 } from "../../src/channels/providers/slack/protocol.js";
+import { SlackSocketClient } from "../../src/channels/providers/slack/socket-client.js";
 import {
   buildSlackCardBlocks,
   parseSlackCardAction,
@@ -18,6 +20,8 @@ import {
   splitSlackPlainText,
 } from "../../src/channels/providers/slack/markdown.js";
 import {
+  downloadSlackAttachment,
+  fetchSlackSocketUrl,
   postSlackMessage,
   sendSlackOutboundMedia,
 } from "../../src/channels/providers/slack/rest.js";
@@ -25,6 +29,17 @@ import { createDefaultChannelProviderRegistry } from "../../src/channels/provide
 
 const APP_TOKEN = "xapp-1-test-app-token";
 const BOT_TOKEN = "xoxb-1-test-bot-token";
+
+function jsonResponse(
+  value: unknown,
+  status = 200,
+  headers?: HeadersInit,
+): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
 
 function approvalCard() {
   return {
@@ -64,6 +79,7 @@ describe("Slack Socket Mode provider", () => {
       "wss://slack.com/socket",
       "wss://wss-primary.slack.com:8443/socket",
       "wss://wss-primary.slack.com.evil.test/socket",
+      "wss://wss-evil.slack.com/socket",
     ]) {
       expect(() =>
         value.startsWith("wss:")
@@ -129,6 +145,100 @@ describe("Slack Socket Mode provider", () => {
       ambiguousDelivery: true,
       confirmedNotSent: false,
     });
+  });
+
+  it("classifies an HTTP 200 Slack ok:false response as confirmed not sent", async () => {
+    await expect(
+      postSlackMessage({
+        botToken: BOT_TOKEN,
+        channel: "D123",
+        text: "hello",
+        fetchImpl: async () =>
+          jsonResponse({ ok: false, error: "channel_not_found" }),
+      }),
+    ).rejects.toMatchObject({
+      name: "SlackApiError",
+      confirmedNotSent: true,
+      ambiguousDelivery: false,
+      slackCode: "channel_not_found",
+    });
+  });
+
+  it("maps permanent Socket Mode authentication errors before reconnect", async () => {
+    await expect(
+      fetchSlackSocketUrl({
+        appToken: APP_TOKEN,
+        fetchImpl: async () =>
+          jsonResponse({ ok: false, error: "invalid_auth" }),
+      }),
+    ).rejects.toMatchObject({
+      name: "SlackPermanentError",
+      errorCode: "SLACK_INVALID_APP_TOKEN",
+    });
+  });
+
+  it("treats a websocket handshake timeout as transient", async () => {
+    let fatalCalls = 0;
+    const controller = new AbortController();
+    const client = new SlackSocketClient({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      connectTimeoutMs: 5,
+      sleepImpl: async () => controller.abort(),
+      fetchImpl: async () =>
+        jsonResponse({ ok: true, url: "wss://wss-primary.slack.com/socket" }),
+      webSocketFactory: () => ({
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send: () => undefined,
+        close: () => undefined,
+      }),
+      onEnvelope: () => undefined,
+      onFatalError: async () => {
+        fatalCalls += 1;
+      },
+    });
+    await client.start(controller.signal);
+    expect(fatalCalls).toBe(0);
+  });
+
+  it("rejects oversized inbound attachments before opening a reader", async () => {
+    let readerCalls = 0;
+    const body = {
+      getReader: () => {
+        readerCalls += 1;
+        return {
+          read: async () => ({ done: true }),
+          releaseLock: () => undefined,
+        };
+      },
+    } as unknown as ReadableStream<Uint8Array>;
+    await expect(
+      downloadSlackAttachment({
+        botToken: BOT_TOKEN,
+        file: {
+          url_private_download: "https://files.slack.com/files-pri/mock",
+        },
+        fetchImpl: async () =>
+          ({
+            ok: true,
+            status: 200,
+            type: "basic",
+            headers: new Headers({
+              "content-length": String(20 * 1024 * 1024 + 1),
+            }),
+            body,
+          }) as unknown as Response,
+      }),
+    ).rejects.toMatchObject({
+      name: "SlackPermanentError",
+      errorCode: "SLACK_MEDIA_TOO_LARGE",
+    });
+    expect(readerCalls).toBe(0);
   });
 
   it("rejects oversized outbound media before any physical fetch", async () => {

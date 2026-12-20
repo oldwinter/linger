@@ -88,4 +88,33 @@ describe("SlackChannelCard", () => {
       },
     });
   });
+
+  it("shows a safe diagnostic for invalid mock credentials", async () => {
+    const api = {
+      POST: vi.fn(async () => ({
+        data: {
+          ok: false,
+          error_code: "INVALID_SLACK_CREDENTIALS",
+        },
+      })),
+      PUT: vi.fn(),
+    };
+    renderSlackCard(api);
+    fireEvent.change(screen.getByLabelText("App-Level Token (xapp-…)"), {
+      target: { value: "bad-app-token" },
+    });
+    fireEvent.change(screen.getByLabelText("Bot Token (xoxb-…)"), {
+      target: { value: "bad-bot-token" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    expect(
+      await screen.findByText(
+        "Slack rejected the token. Use the current App-Level Token and Bot Token.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByLabelText("App-Level Token (xapp-…)")).toHaveAttribute(
+      "type",
+      "password",
+    );
+  });
 });

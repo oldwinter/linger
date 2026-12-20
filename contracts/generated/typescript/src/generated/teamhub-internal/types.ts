@@ -2502,7 +2502,7 @@ export interface components {
      * @description External messaging channel bridged to this Room.
      * @enum {string}
      */
-    RoomChannel: "imessage" | "wechat" | "telegram" | "discord";
+    RoomChannel: "imessage" | "wechat" | "telegram" | "discord" | "slack";
     /** @enum {string} */
     TaskSkillThinkingEffort:
       | "none"

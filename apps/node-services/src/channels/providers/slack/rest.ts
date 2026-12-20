@@ -216,8 +216,12 @@ export async function slackApiRequest<T = Record<string, unknown>>(
       const retryAfterSec = retryAfterSeconds(response);
       if (response.status === 429)
         await options.disarmPhysicalSend?.().catch(() => undefined);
+      const slackRejected = !slackResponseOk(envelope);
       const ambiguous = Boolean(
-        options.nonIdempotent && physicalFetchStarted && response.status >= 500,
+        options.nonIdempotent &&
+        physicalFetchStarted &&
+        response.status >= 500 &&
+        !slackRejected,
       );
       throw new SlackApiError({
         endpoint: options.path,
@@ -226,7 +230,9 @@ export async function slackApiRequest<T = Record<string, unknown>>(
         retryAfterSec,
         message: safeMessage(code, "Slack rejected the request."),
         ambiguousDelivery: ambiguous,
-        confirmedNotSent: !ambiguous && response.status >= 400,
+        confirmedNotSent:
+          !ambiguous &&
+          (slackRejected || (response.status >= 400 && response.status < 500)),
       });
     }
     state = "complete";
@@ -413,14 +419,52 @@ export async function fetchSlackSocketUrl(options: {
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
 }): Promise<string> {
-  const response = await slackApiRequest<Record<string, unknown>>({
-    path: "/api/apps.connections.open",
-    token: options.appToken,
-    fetchImpl: options.fetchImpl,
-    signal: options.signal,
-    baseOriginOverride: options.baseOriginOverride,
-    activityKind: "socket_open",
-  });
+  let response: Record<string, unknown>;
+  try {
+    response = await slackApiRequest<Record<string, unknown>>({
+      path: "/api/apps.connections.open",
+      token: options.appToken,
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      baseOriginOverride: options.baseOriginOverride,
+      activityKind: "socket_open",
+    });
+  } catch (error) {
+    if (!(error instanceof SlackApiError)) throw error;
+    const code = error.slackCode;
+    if (
+      code === "invalid_auth" ||
+      code === "token_revoked" ||
+      code === "account_inactive"
+    )
+      throw new SlackPermanentError(
+        "SLACK_INVALID_APP_TOKEN",
+        "Slack rejected the App-Level Token. Copy a current xapp- token from the Slack app settings.",
+      );
+    if (
+      code === "not_allowed_token_type" ||
+      code === "method_not_supported_for_token_type"
+    )
+      throw new SlackPermanentError(
+        "SLACK_TOKEN_TYPE_MISMATCH",
+        "Use an xapp- App-Level Token for Socket Mode.",
+      );
+    if (code === "missing_scope")
+      throw new SlackPermanentError(
+        "SLACK_MISSING_SCOPE",
+        "Enable the connections:write scope for the Slack App-Level Token.",
+      );
+    if (
+      code === "socket_mode_disabled" ||
+      code === "not_enabled" ||
+      code === "app_not_enabled"
+    )
+      throw new SlackPermanentError(
+        "SLACK_SOCKET_MODE_DISABLED",
+        "Enable Socket Mode in the Slack app settings before connecting.",
+      );
+    throw error;
+  }
   if (!slackResponseOk(response)) {
     const code = slackResponseError(response);
     if (code === "missing_scope")
@@ -586,10 +630,16 @@ export async function downloadSlackAttachment(options: {
         "SLACK_MEDIA_DOWNLOAD_FAILED",
         "Slack rejected the attachment download.",
       );
+    const maxBytes = options.maxBytes ?? SLACK_MAX_INBOUND_MEDIA_BYTES;
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes)
+      throw new SlackPermanentError(
+        "SLACK_MEDIA_TOO_LARGE",
+        "Slack attachment exceeded the size limit.",
+      );
     if (!response.body) return new Uint8Array();
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
-    const maxBytes = options.maxBytes ?? SLACK_MAX_INBOUND_MEDIA_BYTES;
     try {
       while (true) {
         const next = await reader.read();
@@ -670,7 +720,15 @@ export async function sendSlackOutboundMedia(options: {
         "SLACK_MEDIA_UPLOAD_URL_MISSING",
         "Slack did not return an upload URL.",
       );
-    const parsed = new URL(uploadUrl);
+    let parsed: URL;
+    try {
+      parsed = new URL(uploadUrl);
+    } catch {
+      throw new SlackPermanentError(
+        "SLACK_MEDIA_URL_UNTRUSTED",
+        "Slack returned an invalid upload URL.",
+      );
+    }
     if (
       parsed.protocol !== "https:" ||
       parsed.username ||
@@ -713,6 +771,8 @@ export async function sendSlackOutboundMedia(options: {
             controller.signal,
             AbortSignal.timeout(SLACK_MEDIA_TIMEOUT_MS),
           ]);
+      if (signal.aborted)
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
       physical = true;
       const uploadResponse = await (options.fetchImpl ?? fetch)(uploadUrl, {
         method: "POST",

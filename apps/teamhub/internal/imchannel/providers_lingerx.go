@@ -241,12 +241,24 @@ func normalizeSlackCredentials(raw map[string]any) (map[string]any, error) {
 	if !appOK || !botOK {
 		return nil, fmt.Errorf("%w: app_token and bot_token must be strings", ErrInvalid)
 	}
+	if containsSlackTokenControl(appToken) || containsSlackTokenControl(botToken) {
+		return nil, fmt.Errorf("%w: Slack tokens must not contain control characters", ErrInvalid)
+	}
 	appToken = strings.TrimSpace(appToken)
 	botToken = strings.TrimSpace(botToken)
 	if !isValidSlackToken(appToken, "xapp-", slackAppTokenMaxLen) || !isValidSlackToken(botToken, "xoxb-", slackBotTokenMaxLen) {
 		return nil, fmt.Errorf("%w: invalid Slack token format", ErrInvalid)
 	}
 	return map[string]any{"app_token": appToken, "bot_token": botToken}, nil
+}
+
+func containsSlackTokenControl(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func isValidSlackToken(value, prefix string, maxLen int) bool {
