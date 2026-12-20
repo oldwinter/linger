@@ -1,18 +1,36 @@
 import {
   Activity01Icon,
   ArrowDown01Icon,
+  EyeIcon,
+  MoreHorizontalIcon,
   Shield01Icon,
+  Tick02Icon,
+  ViewOffSlashIcon,
 } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { actionReceiptMessages as m } from "./action-receipt.messages";
-import { formatReceiptBytes } from "./action-receipt-model";
+import {
+  collapseReceiptSamples,
+  formatActionReceiptVisibilityLabel,
+  formatReceiptBytes,
+} from "./action-receipt-model";
+import {
+  ACTION_RECEIPT_VISIBILITIES,
+  hasActionReceiptOffDeviceEgress,
+  shouldShowActionReceipt,
+  useActionReceiptVisibility,
+  writeActionReceiptVisibility,
+  type ActionReceiptVisibility,
+} from "./action-receipt-preference";
 import {
   useMessageActionReceipt,
   type ActionReceiptExternalAppAction,
@@ -21,6 +39,58 @@ import {
   type ActionReceiptWriteItem,
   type MessageActionReceipt,
 } from "./action-receipt-store";
+
+const RECOVERY_TOAST_DURATION_MS = 6_000;
+
+function buildActionReceiptVisibilityMenuItems(
+  current: ActionReceiptVisibility,
+  onSelect: (next: ActionReceiptVisibility) => void,
+  t: Translate,
+): ActionMenuItem[] {
+  const iconFor = (mode: ActionReceiptVisibility) => {
+    switch (mode) {
+      case "always":
+        return EyeIcon;
+      case "egress_only":
+        return Shield01Icon;
+      case "hidden":
+        return ViewOffSlashIcon;
+    }
+  };
+  const labelFor = (mode: ActionReceiptVisibility) => {
+    switch (mode) {
+      case "always":
+        return t(m.visibilityAlways);
+      case "egress_only":
+        return t(m.visibilityEgressOnly);
+      case "hidden":
+        return t(m.visibilityHiddenMenu);
+    }
+  };
+  const menuHintFor = (mode: ActionReceiptVisibility) => {
+    switch (mode) {
+      case "always":
+        return t(m.visibilityAlwaysMenuHint);
+      case "egress_only":
+        return t(m.visibilityEgressOnlyMenuHint);
+      case "hidden":
+        return t(m.visibilityHiddenMenuHint);
+    }
+  };
+
+  return ACTION_RECEIPT_VISIBILITIES.map((mode) => ({
+    checked: current === mode,
+    description: menuHintFor(mode),
+    icon: <Icon icon={iconFor(mode)} size={14} />,
+    id: `action-receipt-visibility-${mode}`,
+    label: labelFor(mode),
+    onSelect: () => onSelect(mode),
+    trailing:
+      current === mode ? (
+        <Icon className="text-app-ink" icon={Tick02Icon} size={13} />
+      ) : undefined,
+  }));
+}
 
 function formatReadItem(item: ActionReceiptReadItem, t: Translate): string {
   switch (item.kind) {
@@ -77,6 +147,156 @@ function formatUntouchedItem(
   }
 }
 
+interface ActionReceiptDetailsCardProps {
+  readonly detailsId: string;
+  readonly inRouter: boolean;
+  readonly isZeroOutbound: boolean;
+  readonly networkPath: string | undefined;
+  readonly readParts: readonly string[];
+  readonly readSamples: readonly string[];
+  readonly receipt: MessageActionReceipt;
+  readonly sep: string;
+  readonly untouchedParts: readonly string[];
+  readonly visibility: ActionReceiptVisibility;
+  readonly visibilityMenuItems: ReturnType<
+    typeof buildActionReceiptVisibilityMenuItems
+  >;
+  readonly wroteParts: readonly string[];
+  readonly wroteSamples: readonly string[];
+}
+
+function ActionReceiptDetailsCard({
+  detailsId,
+  inRouter,
+  isZeroOutbound,
+  networkPath,
+  readParts,
+  readSamples,
+  receipt,
+  sep,
+  untouchedParts,
+  visibility,
+  visibilityMenuItems,
+  wroteParts,
+  wroteSamples,
+}: ActionReceiptDetailsCardProps) {
+  const t = useT();
+  return (
+    <div
+      className="mt-1.5 w-full max-w-xl rounded-lg border border-app-border/80 bg-app-surface px-3 py-2.5 text-xs"
+      data-testid="action-receipt-details"
+      id={detailsId}
+    >
+      <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
+        <dt className="font-medium text-app-muted">{t(m.labelRead)}</dt>
+        <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+          <div>
+            {readParts.length > 0 ? readParts.join(sep) : t(m.readSourceNone)}
+          </div>
+          {readSamples.length > 0 ? (
+            <p className="mt-0.5 truncate text-[11px] text-app-muted">
+              {readSamples.join(" · ")}
+            </p>
+          ) : null}
+        </dd>
+
+        <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
+        <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+          <div>
+            {wroteParts.length > 0 ? wroteParts.join(sep) : t(m.wroteNone)}
+          </div>
+          {wroteSamples.length > 0 ? (
+            <p className="mt-0.5 truncate text-[11px] text-app-muted">
+              {wroteSamples.join(" · ")}
+            </p>
+          ) : null}
+        </dd>
+
+        <dt className="font-medium text-app-muted">{t(m.labelUntouched)}</dt>
+        <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
+          {untouchedParts.length > 0
+            ? untouchedParts.join(sep)
+            : t(m.untouchedNone)}
+        </dd>
+
+        <dt className="font-medium text-app-muted">{t(m.labelOutbound)}</dt>
+        <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
+          {receipt.outboundBytes === null ? (
+            <span className="text-app-muted">
+              {t(m.summaryOutboundUnavailable)}
+            </span>
+          ) : isZeroOutbound ? (
+            <span className="font-medium text-app-success">
+              {t(m.outboundZeroLocal)}
+            </span>
+          ) : (
+            <div>
+              <span className="font-medium text-app-warning">
+                {t(m.outboundSummary, {
+                  received: formatReceiptBytes(receipt.inboundBytes ?? 0),
+                  sent: formatReceiptBytes(receipt.outboundBytes),
+                })}
+                {receipt.outboundEstimated ? t(m.outboundEstimatedSuffix) : ""}
+              </span>
+              {receipt.outboundTargets.length > 0 ? (
+                <p className="mt-0.5 truncate text-[11px] text-app-muted">
+                  {t(m.outboundDestinations, {
+                    hosts: receipt.outboundTargets.join(sep),
+                  })}
+                </p>
+              ) : null}
+            </div>
+          )}
+        </dd>
+      </dl>
+
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-app-border/60 pt-2 text-[11px] text-app-muted">
+        <span className="tabular-nums">
+          {t(m.stepCount, { count: receipt.totalSteps })}
+        </span>
+        <div className="flex flex-wrap items-center gap-3">
+          <ActionMenu
+            buttonClassName="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            items={visibilityMenuItems}
+            label={t(m.visibilityFooterLabel, {
+              mode: formatActionReceiptVisibilityLabel(visibility, t, true),
+            })}
+            menuClassName="app-popover-card fixed z-[100] w-[264px] p-1"
+            placement="top-start"
+            trigger={
+              <>
+                <span>
+                  {t(m.visibilityFooterLabel, {
+                    mode: formatActionReceiptVisibilityLabel(
+                      visibility,
+                      t,
+                      true,
+                    ),
+                  })}
+                </span>
+                <Icon icon={ArrowDown01Icon} size={11} />
+              </>
+            }
+          />
+          {inRouter && networkPath ? (
+            <Link
+              className="font-medium text-app-ink underline-offset-2 transition-colors hover:underline"
+              state={{
+                room: receipt.roomId,
+                turn: receipt.runId,
+                turnOnly: true,
+              }}
+              to={networkPath}
+            >
+              {t(m.openNetworkActivity)} →
+            </Link>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Compact, expandable 1-line Semantic Action Receipt displayed at the tail of
  * completed Agent replies after multi-step tool or cross-account work.
@@ -89,20 +309,32 @@ export function ActionReceiptBar({
   readonly tenantId?: string;
 }) {
   const receipt = useMessageActionReceipt(messageId);
-  if (!receipt) return null;
-  return <ActionReceiptBarView receipt={receipt} tenantId={tenantId} />;
+  const visibility = useActionReceiptVisibility();
+  if (!receipt || !shouldShowActionReceipt(receipt, visibility)) return null;
+  return (
+    <ActionReceiptBarView
+      receipt={receipt}
+      tenantId={tenantId}
+      visibility={visibility}
+    />
+  );
 }
 
 export function ActionReceiptBarView({
   receipt,
   tenantId,
+  visibility: visibilityProp,
 }: {
   readonly receipt: MessageActionReceipt;
   readonly tenantId?: string;
+  readonly visibility?: ActionReceiptVisibility;
 }) {
   const t = useT();
   const inRouter = useInRouterContext();
+  const storedVisibility = useActionReceiptVisibility();
+  const visibility = visibilityProp ?? storedVisibility;
   const [expanded, setExpanded] = useState(false);
+  const [quickMenuOpen, setQuickMenuOpen] = useState(false);
   const detailsId = useId();
   const sep = t(m.listSeparator);
 
@@ -129,7 +361,9 @@ export function ActionReceiptBarView({
           summary: untouchedParts.slice(0, 2).join(sep),
         })
       : null;
+
   const isZeroOutbound = receipt.outboundBytes === 0;
+  const hasOffDeviceEgress = hasActionReceiptOffDeviceEgress(receipt);
   const outboundSummary =
     receipt.outboundBytes !== null
       ? t(m.summaryOutbound, {
@@ -139,162 +373,153 @@ export function ActionReceiptBarView({
         })
       : t(m.summaryOutboundUnavailable);
 
-  const narrativeClauses = [readSummary, wroteSummary, untouchedSummary].filter(
+  // Keep the 1-line collapsed bar concise (read + wrote + outbound) so desktop
+  // and 375px mobile views stay scannable; full untouched scope sits inside the
+  // expanded breakdown.
+  const compactClauses = [readSummary, wroteSummary].filter(
     (clause): clause is string => Boolean(clause),
   );
+  const narrativeClauses =
+    compactClauses.length > 0
+      ? compactClauses
+      : untouchedSummary
+        ? [untouchedSummary]
+        : [];
 
-  const readSamples = receipt.readItems
-    .flatMap((item) => item.samples)
-    .slice(0, 3);
-  const wroteSamples = [
-    ...receipt.externalAppActions.flatMap((item) => item.samples),
-    ...receipt.writeItems.flatMap((item) => item.samples),
-  ].slice(0, 3);
+  const readSamples = useMemo(
+    () => collapseReceiptSamples(receipt.readItems),
+    [receipt.readItems],
+  );
+  const wroteSamples = useMemo(
+    () =>
+      collapseReceiptSamples([
+        ...receipt.externalAppActions,
+        ...receipt.writeItems,
+      ]),
+    [receipt.externalAppActions, receipt.writeItems],
+  );
 
   const networkPath = tenantId
     ? `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`
     : undefined;
 
+  function applyVisibilityFromReceipt(next: ActionReceiptVisibility): void {
+    const previous = visibility;
+    if (next === previous) return;
+    writeActionReceiptVisibility(next);
+    if (next === "egress_only" || next === "hidden") {
+      showToast({
+        action: {
+          label: t(m.toastUndo),
+          onClick: () => writeActionReceiptVisibility(previous),
+        },
+        durationMs: RECOVERY_TOAST_DURATION_MS,
+        message: t(next === "hidden" ? m.toastHidden : m.toastEgressOnly),
+        tone: "neutral",
+      });
+    }
+  }
+
+  const visibilityMenuItems = buildActionReceiptVisibilityMenuItems(
+    visibility,
+    applyVisibilityFromReceipt,
+    t,
+  );
+
   return (
     <section
       aria-label={t(m.receiptRegionAria)}
       className="mt-1.5 flex max-w-full flex-col items-start"
+      data-egress-tone={hasOffDeviceEgress ? "off-device" : "local"}
       data-testid="agent-action-receipt"
     >
-      <button
-        aria-controls={detailsId}
-        aria-expanded={expanded}
-        aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
-        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-app-border/80 bg-app-surface-soft/80 px-2.5 py-1 text-left text-[11px] leading-4 text-app-muted transition-colors duration-150 hover:border-app-border hover:bg-accent/70 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-        data-testid="action-receipt-toggle"
-        data-voice-close={expanded ? "" : undefined}
-        onClick={() => setExpanded((current) => !current)}
-        type="button"
-      >
-        <Icon
+      <div className="group/receipt inline-flex max-w-full items-center gap-1">
+        <button
+          aria-controls={detailsId}
+          aria-expanded={expanded}
+          aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
           className={cn(
-            "shrink-0",
-            isZeroOutbound ? "text-app-success" : "text-app-muted",
+            "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border px-2 py-0.5 text-left text-[11px] leading-4 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+            hasOffDeviceEgress
+              ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-app-ink hover:border-[var(--app-status-warning-text)]/50"
+              : "border-app-border/55 bg-app-surface-soft/35 text-app-muted hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink",
           )}
-          icon={isZeroOutbound ? Shield01Icon : Activity01Icon}
-          size={12}
-        />
-        <span className="min-w-0 truncate">{narrativeClauses.join(" · ")}</span>
-        <span aria-hidden="true" className="shrink-0 opacity-60">
-          {" · "}
-        </span>
-        <span
-          className={cn(
-            "shrink-0 tabular-nums",
-            isZeroOutbound && "font-medium text-app-success",
-          )}
+          data-testid="action-receipt-toggle"
+          data-voice-close={expanded ? "" : undefined}
+          onClick={() => setExpanded((current) => !current)}
+          type="button"
         >
-          {outboundSummary}
-        </span>
-        <Icon
-          className={cn(
-            "shrink-0 text-app-muted transition-transform duration-150 motion-reduce:transition-none",
-            expanded && "rotate-180",
+          <Icon
+            className={cn(
+              "shrink-0",
+              hasOffDeviceEgress ? "text-app-warning" : "text-app-muted/75",
+            )}
+            icon={
+              isZeroOutbound && !hasOffDeviceEgress
+                ? Shield01Icon
+                : Activity01Icon
+            }
+            size={12}
+          />
+          <span className="min-w-0 truncate">
+            {narrativeClauses.join(" · ")}
+          </span>
+          <span aria-hidden="true" className="shrink-0 opacity-45">
+            ·
+          </span>
+          <span
+            className={cn(
+              "shrink-0 tabular-nums",
+              hasOffDeviceEgress
+                ? "font-medium text-app-warning"
+                : "text-app-muted",
+            )}
+          >
+            {outboundSummary}
+          </span>
+          <Icon
+            className={cn(
+              "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+              hasOffDeviceEgress ? "text-app-warning/80" : "text-app-muted/70",
+              expanded && "rotate-180",
+            )}
+            icon={ArrowDown01Icon}
+            size={12}
+          />
+        </button>
+
+        <ActionMenu
+          buttonClassName={cn(
+            "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-opacity duration-150 hover:bg-app-surface-soft hover:text-app-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+            quickMenuOpen
+              ? "bg-app-surface-soft text-app-ink opacity-100"
+              : "opacity-0 group-hover/receipt:opacity-100 group-focus-within/receipt:opacity-100 max-sm:opacity-65",
           )}
-          icon={ArrowDown01Icon}
-          size={12}
+          items={visibilityMenuItems}
+          label={t(m.visibilityMenuAria)}
+          menuClassName="app-popover-card fixed z-[100] w-[264px] p-1"
+          onOpenChange={setQuickMenuOpen}
+          placement="bottom-end"
+          trigger={<Icon icon={MoreHorizontalIcon} size={13} />}
         />
-      </button>
+      </div>
 
       {expanded ? (
-        <div
-          className="mt-1.5 w-full max-w-xl rounded-lg border border-app-border/80 bg-app-surface px-3 py-2.5 text-xs"
-          data-testid="action-receipt-details"
-          id={detailsId}
-        >
-          <dl className="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-[7.5rem_minmax(0,1fr)]">
-            <dt className="font-medium text-app-muted">{t(m.labelRead)}</dt>
-            <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
-              <div>
-                {readParts.length > 0
-                  ? readParts.join(sep)
-                  : t(m.readSourceNone)}
-              </div>
-              {readSamples.length > 0 ? (
-                <p className="mt-0.5 truncate text-[11px] text-app-muted">
-                  {readSamples.join(" · ")}
-                </p>
-              ) : null}
-            </dd>
-
-            <dt className="font-medium text-app-muted">{t(m.labelWrote)}</dt>
-            <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
-              <div>
-                {wroteParts.length > 0 ? wroteParts.join(sep) : t(m.wroteNone)}
-              </div>
-              {wroteSamples.length > 0 ? (
-                <p className="mt-0.5 truncate text-[11px] text-app-muted">
-                  {wroteSamples.join(" · ")}
-                </p>
-              ) : null}
-            </dd>
-
-            <dt className="font-medium text-app-muted">
-              {t(m.labelUntouched)}
-            </dt>
-            <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
-              {untouchedParts.length > 0
-                ? untouchedParts.join(sep)
-                : t(m.untouchedNone)}
-            </dd>
-
-            <dt className="font-medium text-app-muted">{t(m.labelOutbound)}</dt>
-            <dd className="min-w-0 tabular-nums text-app-ink [overflow-wrap:anywhere]">
-              {receipt.outboundBytes === null ? (
-                <span className="text-app-muted">
-                  {t(m.summaryOutboundUnavailable)}
-                </span>
-              ) : isZeroOutbound ? (
-                <span className="font-medium text-app-success">
-                  {t(m.outboundZeroLocal)}
-                </span>
-              ) : (
-                <div>
-                  <span>
-                    {t(m.outboundSummary, {
-                      received: formatReceiptBytes(receipt.inboundBytes ?? 0),
-                      sent: formatReceiptBytes(receipt.outboundBytes),
-                    })}
-                    {receipt.outboundEstimated
-                      ? t(m.outboundEstimatedSuffix)
-                      : ""}
-                  </span>
-                  {receipt.outboundTargets.length > 0 ? (
-                    <p className="mt-0.5 truncate text-[11px] text-app-muted">
-                      {t(m.outboundDestinations, {
-                        hosts: receipt.outboundTargets.join(sep),
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-              )}
-            </dd>
-          </dl>
-
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-app-border/60 pt-2 text-[11px] text-app-muted">
-            <span className="tabular-nums">
-              {t(m.stepCount, { count: receipt.totalSteps })}
-            </span>
-            {inRouter && networkPath ? (
-              <Link
-                className="font-medium text-app-ink underline-offset-2 transition-colors hover:underline"
-                state={{
-                  room: receipt.roomId,
-                  turn: receipt.runId,
-                  turnOnly: true,
-                }}
-                to={networkPath}
-              >
-                {t(m.openNetworkActivity)} →
-              </Link>
-            ) : null}
-          </div>
-        </div>
+        <ActionReceiptDetailsCard
+          detailsId={detailsId}
+          inRouter={inRouter}
+          isZeroOutbound={isZeroOutbound}
+          networkPath={networkPath}
+          readParts={readParts}
+          readSamples={readSamples}
+          receipt={receipt}
+          sep={sep}
+          untouchedParts={untouchedParts}
+          visibility={visibility}
+          visibilityMenuItems={visibilityMenuItems}
+          wroteParts={wroteParts}
+          wroteSamples={wroteSamples}
+        />
       ) : null}
     </section>
   );
