@@ -1140,6 +1140,7 @@ func (m *Manager) Close() error {
 	if m.openKitchen != nil {
 		m.openKitchen.Close()
 	}
+	m.closeSharedWindowShare()
 	closeMacQueryHelper()
 	return errors.Join(errs...)
 }

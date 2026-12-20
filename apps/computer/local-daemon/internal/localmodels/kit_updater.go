@@ -1549,6 +1549,10 @@ func (u *KitUpdater) commitActivationLocked(
 	autoUpdate bool,
 	recordSilentAudit ...bool,
 ) (KitUpdateStatus, error) {
+	silentAudit := autoUpdate
+	if len(recordSilentAudit) > 0 {
+		silentAudit = recordSilentAudit[0]
+	}
 	prevTool := u.toolHandle.Current()
 	prevOrigin := u.toolHandle.ActiveOrigin()
 	prevVersion, _, _, _ := u.inspectCurrentKit()
@@ -1877,7 +1881,7 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 
 	appliedAt := u.now().UTC().Format(time.RFC3339)
-	if autoUpdate {
+	if silentAudit {
 		u.recordAutoUpdateSuccess(cand, prevVersion, appliedAt)
 	} else {
 		u.clearAutoUpdateAfterManualAction(cand.manifest.Version, cand.kit.SHA256)
@@ -1893,7 +1897,7 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 	var appliedNotes map[string][]string
 	var appliedNotesURL string
-	if autoUpdate {
+	if silentAudit {
 		appliedNotes = cloneReleaseNotes(cand.manifest.ReleaseNotes)
 		appliedNotesURL = cand.manifest.ReleaseNotesURL
 	}
@@ -1917,8 +1921,8 @@ func (u *KitUpdater) commitActivationLocked(
 		s.RolledBackFrom = ""
 		s.RolledBackTo = ""
 		s.LastAppliedAt = appliedAt
-		s.AutoUpdated = autoUpdate
-		if autoUpdate {
+		s.AutoUpdated = silentAudit
+		if silentAudit {
 			s.AutoUpdatedAt = appliedAt
 		} else {
 			s.AutoUpdatedAt = ""
@@ -2094,7 +2098,7 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 		prevSnap := *active.Record.Previous
 		prevOpts := verifyOpts
 		prevOpts.Target = prevSnap.Target
-		prevManifest, prevKit, err := VerifyAndValidateKitManifest([]byte(prevSnap.ManifestRaw), prevSnap.Signature, prevOpts)
+		prevManifest, prevKit, err := verifyActiveSnapshotManifest(prevSnap.ManifestKind, []byte(prevSnap.ManifestRaw), prevSnap.Signature, prevOpts)
 		if err != nil {
 			return u.failStatus("invalid_previous_kit", err.Error(), curVer, curOrig), err
 		}
@@ -2112,6 +2116,7 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 		targetVersion = prevManifest.Version
 		rec := ActiveKitRecord{
 			Schema:           ActiveKitRecordSchema,
+			ManifestKind:     prevSnap.ManifestKind,
 			ManifestRaw:      prevSnap.ManifestRaw,
 			Signature:        prevSnap.Signature,
 			Target:           prevSnap.Target,

@@ -166,7 +166,6 @@ func verifyDesktopAppManifestEnvelope(
 	mappedChannel := KitChannelStable
 	switch doc.Channel {
 	case "stable":
-		mappedChannel = KitChannelStable
 	case "beta", "canary":
 		mappedChannel = KitChannelNext
 	default:

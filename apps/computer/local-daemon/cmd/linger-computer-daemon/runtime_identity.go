@@ -70,9 +70,16 @@ func antigravityExecutablePathFromDiscovery(result provider.DiscoveryResult) str
 }
 
 func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
-	nextPath := next.Installations["antigravity"].ExecutablePath
+	nextPath := antigravityExecutablePathFromDiscovery(next)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if nextPath == "" {
+		for _, diagnostic := range next.Diagnostics {
+			if diagnostic.Type == "antigravity" && diagnostic.Status == "error" {
+				return false
+			}
+		}
+	}
 	if t.path == nextPath {
 		return false
 	}

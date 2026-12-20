@@ -2368,6 +2368,7 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		}
 		return nil, true
 	case ActionDownload:
+		defer l.beginUserPrefetchPreemption()()
 		l.mu.Lock()
 		known := l.current != nil
 		l.mu.Unlock()
@@ -2377,15 +2378,23 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		}
 		return l.startJob(ctx, action, deadline)
 	case ActionLoad:
+		defer l.beginUserPrefetchPreemption()()
 		return l.startLoad(ctx, action, deadline, false)
 	case ActionUpgradeEngine:
+		defer l.beginUserPrefetchPreemption()()
 		return l.startEngineUpgrade(ctx, action, deadline)
 	case ActionCancel:
+		defer l.beginUserPrefetchPreemption()()
 		if l.cancelDeferredEngineUpgrade(action.Model) {
 			return nil, true
 		}
 		return l.runAction(ctx, action, deadline)
 	case ActionUnload, ActionRemove:
+		defer l.beginUserPrefetchPreemption()()
+		l.mu.Lock()
+		delete(l.pendingEngineUpgrades, action.Model)
+		delete(l.engineUpgradeNotices, action.Model)
+		l.mu.Unlock()
 		return l.runAction(ctx, action, deadline)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true

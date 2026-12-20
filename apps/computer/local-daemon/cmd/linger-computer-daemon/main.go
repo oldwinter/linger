@@ -1603,6 +1603,7 @@ func buildDaemonKitUpdaterOptions(
 			return computerconfig.UpdateLocalModelsTool(absoluteConfig, pythonPath, moduleDir)
 		}
 	}
+	desktopManaged := computer.Desktop != nil
 	return localmodels.KitUpdaterOptions{
 		ToolHandle:            toolHandle,
 		BundledTool:           bundledTool,
@@ -1619,6 +1620,8 @@ func buildDaemonKitUpdaterOptions(
 		UpdateComputerConfig:  updateConfig,
 		FeedBaseURL:           strings.TrimSpace(feedBaseURL),
 		UpdateChannel:         computer.LocalModelsUpdateChannel,
+		DisableAutoCheck:      desktopManaged,
+		DisableAutoUpdate:     desktopManaged,
 		AutoUpdateEnvOverride: autoUpdateOverride,
 		Logger:                slog.Default(),
 	}

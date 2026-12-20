@@ -174,6 +174,27 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	prevManaged := maps.Clone(activeDiscovery.ManagedPaths)
 	prevBundled := maps.Clone(activeDiscovery.BundledPaths)
 	prevPinned := maps.Clone(activeDiscovery.PinnedVersions)
+	lastObservedAntigravityFP := localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
+	lastAntigravityAuthFingerprint := ""
+	if antigravityResultConclusive(current) {
+		lastAntigravityAuthFingerprint = lastObservedAntigravityFP
+	}
+	notifyAntigravityCredentialsIfChanged := func(currentFP string) {
+		if currentFP == "" {
+			return
+		}
+		if lastObservedAntigravityFP == "" {
+			lastObservedAntigravityFP = currentFP
+			return
+		}
+		if currentFP == lastObservedAntigravityFP {
+			return
+		}
+		lastObservedAntigravityFP = currentFP
+		if options.OnAntigravityCredentialsChanged != nil {
+			options.OnAntigravityCredentialsChanged()
+		}
+	}
 	antigravityCredCheckedFn := options.AntigravityCredentialFingerprintChecked
 	if antigravityCredCheckedFn == nil {
 		if options.AntigravityCredentialFingerprint != nil {
@@ -328,9 +349,20 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			!maps.Equal(prevManaged, activeDiscovery.ManagedPaths) ||
 			!maps.Equal(prevBundled, activeDiscovery.BundledPaths) ||
 			!maps.Equal(prevPinned, activeDiscovery.PinnedVersions)
+		antigravityAuthFPChanged := false
+		if findRuntimeDiagnostic(current.Diagnostics, "antigravity") != nil {
+			currentFP := localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
+			antigravityAuthFPChanged = currentFP != "" && lastObservedAntigravityFP != "" && currentFP != lastObservedAntigravityFP
+			notifyAntigravityCredentialsIfChanged(currentFP)
+		}
 		nextAntigravityCred, hasNextAntigravityCred, antigravityCredInconclusive := observeAntigravityCred(current.Diagnostics, activeDiscovery)
-		antigravityCredChanged := !antigravityCredInconclusive && hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
-		if antigravityCredChanged {
+		accountCredentialChanged := !antigravityCredInconclusive && hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
+		// A changed auth fingerprint is already being handled by the immediate
+		// auth probe. Keep the public diagnostics unchanged until that probe has
+		// established a status transition, while still notifying credential
+		// lifecycle consumers below.
+		antigravityCredChanged := accountCredentialChanged && !antigravityAuthFPChanged
+		if accountCredentialChanged {
 			previousAntigravityCred := prevAntigravityCred
 			prevAntigravityCred = nextAntigravityCred
 			backoff.reset("antigravity")
@@ -352,6 +384,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			}
 		}
 		prevCredFingerprints = nextCredFingerprints
+		if antigravityAuthFPChanged {
+			// The auth fingerprint change is handled by the zero-prompt auth
+			// refresh below. Avoid routing it through targeted discovery, which
+			// cannot verify the changed credential without a configured path.
+			delete(requestedRuntimes, "antigravity")
+			backoff.reset("antigravity")
+			delete(lastReadyVerifiedAt, "antigravity")
+		}
 		for kind := range requestedRuntimes {
 			if len(activeDiscovery.Runtimes) > 0 && !slices.Contains(activeDiscovery.Runtimes, kind) {
 				delete(requestedRuntimes, kind)
@@ -383,6 +423,10 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
 		antigravityFresh := false
+		antigravityProbed := false
+		antigravityConclusive := false
+		sampledAntigravityFP := ""
+		skippedAuthRefresh := make(map[string]bool)
 		forceFull := requested || envChanged || executablesChanged || terminalPathChanged
 		busyUnderMemoryPressure := options.RuntimeBusy != nil && options.RuntimeBusy() &&
 			options.MemoryPressure != nil && isElevatedMemoryPressure(options.MemoryPressure())
@@ -399,12 +443,15 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			if forceFull {
 				backoff.resetAll()
 				clear(lastReadyVerifiedAt)
+				sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 				probeStarted := time.Now()
 				next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, executablesChanged)
 				if err == nil {
 					clear(requestedRuntimes)
 					now := time.Now()
 					rawObserved = next.Diagnostics
+					antigravityProbed = findRuntimeDiagnostic(next.Diagnostics, "antigravity") != nil
+					antigravityConclusive = antigravityResultConclusive(next)
 					updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, probeStarted, now, options.RefreshInterval, stabilityWindow)
 					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, probeStarted, catalogReconciled)
 				}
@@ -422,11 +469,14 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				)
 				switch {
 				case !anySkipped:
+					sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 					next, err = discoverWithResolvedEnv(ctx, activeDiscovery, resolvedEnv, false)
 					if err == nil {
 						clear(requestedRuntimes)
 						doneNow := time.Now()
 						rawObserved = next.Diagnostics
+						antigravityProbed = findRuntimeDiagnostic(next.Diagnostics, "antigravity") != nil
+						antigravityConclusive = antigravityResultConclusive(next)
 						updateBackoffForDiagnostics(backoff, current, published, next.Diagnostics, nil, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, nil, now, catalogReconciled)
 					}
@@ -435,6 +485,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				default:
 					targeted := activeDiscovery
 					targeted.Runtimes = dueRuntimes
+					sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 					var found DiscoveryResult
 					found, err = discoverWithResolvedEnv(ctx, targeted, resolvedEnv, false)
 					if err == nil {
@@ -444,6 +495,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						doneNow := time.Now()
 						probedTypes = dueRuntimes
 						rawObserved = found.Diagnostics
+						antigravityProbed = slices.Contains(dueRuntimes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
+						antigravityConclusive = antigravityResultConclusive(found)
 						updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, dueRuntimes, envChanged, now, doneNow, options.RefreshInterval, stabilityWindow)
 						catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, rawObserved, dueRuntimes, now, catalogReconciled)
 						next = MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
@@ -457,7 +510,13 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				prevManaged = maps.Clone(activeDiscovery.ManagedPaths)
 				prevBundled = maps.Clone(activeDiscovery.BundledPaths)
 				prevPinned = maps.Clone(activeDiscovery.PinnedVersions)
-				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged)
+				if !antigravityProbed && findRuntimeDiagnostic(current.Diagnostics, "antigravity") != nil {
+					skippedAuthRefresh["antigravity"] = true
+				}
+				next = retainReadyRuntimesDuringTransientFailures(current, published, next, transientFailures, envChanged, skippedAuthRefresh)
+				if transientFailures["antigravity"] > 0 {
+					antigravityConclusive = false
+				}
 				if len(rawObserved) > 0 {
 					recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawObserved, next.Diagnostics, probedTypes, transientFailures, time.Now())
 					refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, probedTypes)
@@ -471,6 +530,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				urgentFullTypes = sortedRequestedRuntimes(requestedRuntimes)
 				targeted := activeDiscovery
 				targeted.Runtimes = urgentFullTypes
+				sampledAntigravityFP = localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 				urgentStarted := time.Now()
 				var found DiscoveryResult
 				found, err = discover(ctx, targeted, false)
@@ -481,6 +541,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					doneNow := time.Now()
 					updateBackoffForDiagnostics(backoff, current, published, found.Diagnostics, urgentFullTypes, envChanged, urgentStarted, doneNow, options.RefreshInterval, stabilityWindow)
 					catalogReconciled = observeReadyCatalogs(options.OnCatalogObserved, found.Diagnostics, urgentFullTypes, urgentStarted, catalogReconciled)
+					antigravityProbed = slices.Contains(urgentFullTypes, "antigravity") && findRuntimeDiagnostic(found.Diagnostics, "antigravity") != nil
+					antigravityConclusive = antigravityResultConclusive(found)
 					merged := MergeRuntimeDiagnostics(current.Diagnostics, found.Diagnostics)
 					baseResult = retainReadyRuntimesDuringTransientFailures(current, published, merged, transientFailures, envChanged)
 					antigravityFresh = markAntigravityObservationFresh(antigravityFresh, found.Diagnostics, baseResult.Diagnostics, urgentFullTypes)
@@ -497,6 +559,16 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 					authStarted := time.Now()
 					var authProbed []string
 					var authCatalogObserved map[string]time.Time
+					steadyAuthRefreshEveryTicks := maps.Clone(options.SteadyAuthRefreshEveryTicks)
+					if antigravityAuthFPChanged || func() bool {
+						antigravityAuthFP := localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
+						return antigravityAuthFP == "" || antigravityAuthFP != lastAntigravityAuthFingerprint
+					}() {
+						if steadyAuthRefreshEveryTicks == nil {
+							steadyAuthRefreshEveryTicks = make(map[string]int)
+						}
+						steadyAuthRefreshEveryTicks["antigravity"] = 1
+					}
 					next, authProbed, authCatalogObserved, err = refreshRuntimeAuthenticationScheduled(
 						ctx,
 						baseResult,
@@ -512,7 +584,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						onlyUrgent,
 						stabilityWindow,
 						authStarted,
-						options.SteadyAuthRefreshEveryTicks,
+						steadyAuthRefreshEveryTicks,
 						tick,
 					)
 					if err == nil {
@@ -522,13 +594,23 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						rawAuthObserved := next.Diagnostics
 						doneNow := time.Now()
 						if len(authProbed) > 0 {
+							if slices.Contains(authProbed, "antigravity") {
+								antigravityProbed = true
+								antigravityConclusive = antigravityResultConclusive(DiscoveryResult{Diagnostics: rawAuthObserved})
+							}
 							updateBackoffForDiagnostics(backoff, baseResult, published, rawAuthObserved, authProbed, envChanged, authStarted, doneNow, options.RefreshInterval, stabilityWindow)
 						}
 						catalogReconciled = observeReadyCatalogsByRuntime(options.OnCatalogObserved, rawAuthObserved, authCatalogObserved, catalogReconciled)
 						if options.RuntimeBusy != nil && options.RuntimeBusy() {
 							next = retainReadyRuntimesDuringInconclusiveProbes(baseResult, published, next)
 						}
-						next = retainReadyRuntimesDuringTransientFailures(baseResult, published, next, transientFailures, envChanged)
+						if !antigravityProbed && findRuntimeDiagnostic(baseResult.Diagnostics, "antigravity") != nil {
+							skippedAuthRefresh["antigravity"] = true
+						}
+						next = retainReadyRuntimesDuringTransientFailures(baseResult, published, next, transientFailures, envChanged, skippedAuthRefresh)
+						if transientFailures["antigravity"] > 0 {
+							antigravityConclusive = false
+						}
 						if len(authProbed) > 0 {
 							recordVerifiedReadyDiagnostics(lastReadyVerifiedAt, rawAuthObserved, next.Diagnostics, authProbed, transientFailures, doneNow)
 							refreshObservedCredentialsFor(prevCredFingerprints, next.Diagnostics, activeDiscovery, authProbed)
@@ -578,11 +660,31 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			options.OnCredentialsChanged,
 			options.HasPendingAntigravityCredentialReconciliation,
 		)
+		suppressCachedExternalReconciliation := (!antigravityFresh || func() bool {
+			diagnostic := findRuntimeDiagnostic(next.Diagnostics, "antigravity")
+			return diagnostic != nil && diagnostic.Status == "error"
+		}()) &&
+			!antigravityAuthFPChanged &&
+			!antigravityCredChanged &&
+			options.HasPendingAntigravityCredentialReconciliation != nil &&
+			options.HasPendingAntigravityCredentialReconciliation()
+		if suppressCachedExternalReconciliation {
+			// An externally delivered credential notification has already asked
+			// the next accepted probe to reconcile the account. Do not publish a
+			// retained transient result from the interim probe, because callers
+			// may consume that publication as the reconciliation result before
+			// the fresh probe arrives.
+			current = next
+			continue
+		}
 		shaped := shape(next)
 		if shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile, published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
+			if antigravityProbed && antigravityConclusive {
+				lastAntigravityAuthFingerprint = sampledAntigravityFP
+			}
 			settleAntigravityUrgentRefresh(options.OnAntigravityRefreshSettled, antigravityFresh, antigravityUrgentRefreshSeq, next.Diagnostics)
 			if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
 				if !ok {
@@ -604,6 +706,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		antigravityTracker.recordPublishOutcome(antigravityFresh, nil)
 		settleAntigravityUrgentRefresh(options.OnAntigravityRefreshSettled, antigravityFresh, antigravityUrgentRefreshSeq, next.Diagnostics)
 		current, published = next, shaped
+		if antigravityProbed && antigravityConclusive {
+			lastAntigravityAuthFingerprint = sampledAntigravityFP
+		}
 		catalogReconciled = false
 		if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
 			if !ok {
@@ -622,6 +727,14 @@ func isElevatedMemoryPressure(pressure string) bool {
 	default:
 		return false
 	}
+}
+
+func antigravityResultConclusive(result DiscoveryResult) bool {
+	diagnostic := findRuntimeDiagnostic(result.Diagnostics, "antigravity")
+	if diagnostic == nil || diagnostic.authProbeFailed {
+		return false
+	}
+	return diagnostic.Status == "ready" || diagnostic.Status == "authentication_required"
 }
 
 // publishedReady reports whether runtimeType was published ready. The
@@ -728,7 +841,7 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 func isInconclusiveRuntimeProbeFailure(diagnostic RuntimeDiagnostic) bool {
 	return diagnostic.authProbeTimedOut ||
 		diagnostic.authProbeFailureKind == runtimeProbeFailureCanceled ||
-		diagnostic.authProbeFailureKind == runtimeProbeFailureACP
+		(diagnostic.authProbeFailureKind == runtimeProbeFailureACP && diagnostic.Type != "antigravity")
 }
 
 // retainReadyRuntimesDuringInconclusiveProbes keeps a ready Runtime ready
