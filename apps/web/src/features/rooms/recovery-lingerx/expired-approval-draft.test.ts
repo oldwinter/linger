@@ -263,6 +263,108 @@ describe("expired-approval-draft", () => {
     expect(draft).not.toContain("GMAIL_SEND_EMAIL");
   });
 
+  it("redacts multi-token Authorization headers, space-separated sensitive key-values, whsec_ prefixes, and embedded-credential URLs", () => {
+    const cases: readonly {
+      readonly input: string;
+      readonly mustContain: readonly string[];
+      readonly mustNotContain: readonly string[];
+    }[] = [
+      {
+        input: "Sync via Authorization: Bearer raw_opaque_tok_987654 for Q4",
+        mustContain: ["Sync via", "for Q4"],
+        mustNotContain: ["raw_opaque_tok_987654", "Bearer"],
+      },
+      {
+        input: "Fetch Authorization: Basic dXNlcjpwYXNz report",
+        mustContain: ["Fetch", "report"],
+        mustNotContain: ["dXNlcjpwYXNz", "Basic"],
+      },
+      {
+        input: "Call Authorization: Token 9944abcdef endpoint",
+        mustContain: ["Call", "endpoint"],
+        mustNotContain: ["9944abcdef"],
+      },
+      {
+        input:
+          "Auth Authorization: Digest digest_val_1 and Authorization: OAuth oauth_val_2 and Authorization: ApiKey api_val_3 and Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890 done",
+        mustContain: ["Auth", "done"],
+        mustNotContain: [
+          "digest_val_1",
+          "oauth_val_2",
+          "api_val_3",
+          "AKIA1234567890",
+          "Credential=",
+        ],
+      },
+      {
+        input:
+          "Header Authorization = Bearer spaced_tok_111 and Authorization:Bearer compact_tok_222 ok",
+        mustContain: ["Header", "ok"],
+        mustNotContain: ["spaced_tok_111", "compact_tok_222"],
+      },
+      {
+        input:
+          "Check api_key: live_key_999 password: hunter2 decision_id: dec_abc_123 payload_digest: 9b34d01ef8a decision_id = dec_999 ok",
+        mustContain: ["Check", "ok"],
+        mustNotContain: [
+          "live_key_999",
+          "hunter2",
+          "dec_abc_123",
+          "9b34d01ef8a",
+          "dec_999",
+        ],
+      },
+      {
+        input:
+          "Webhook token: whsec_1234567890 and standalone whsec_abcdef987654 ready",
+        mustContain: ["Webhook", "ready"],
+        mustNotContain: ["whsec_1234567890", "whsec_abcdef987654"],
+      },
+      {
+        input:
+          "Headers X-API-Key: secret_header_val_42 X-Auth-Token: tok_999 private_key: abc_priv_val client_secret: xyz_client_val sent",
+        mustContain: ["Headers", "sent"],
+        mustNotContain: [
+          "secret_header_val_42",
+          "tok_999",
+          "abc_priv_val",
+          "xyz_client_val",
+        ],
+      },
+      {
+        input:
+          "Export https://admin:superpass123@db.acme.example/export and postgres://svc:s3cr3t@10.0.0.5:5432/prod?ssl=1 and https://admin:p@ss:123@db.acme.example/v2 done",
+        mustContain: ["Export", "done"],
+        mustNotContain: [
+          "superpass123",
+          "s3cr3t",
+          "p@ss:123",
+          "db.acme.example",
+        ],
+      },
+      {
+        input:
+          "Read https://docs.acme.example/guide?contact=alice@acme.example safely",
+        mustContain: [
+          "Read",
+          "https://docs.acme.example/guide?contact=alice@acme.example",
+          "safely",
+        ],
+        mustNotContain: ["[redacted]"],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const sanitized = sanitizeDraftLabel(testCase.input, 160);
+      for (const expected of testCase.mustContain) {
+        expect(sanitized).toContain(expected);
+      }
+      for (const forbidden of testCase.mustNotContain) {
+        expect(sanitized).not.toContain(forbidden);
+      }
+    }
+  });
+
   it("falls back to plain label when title is only a raw tool name or redacted secret", () => {
     const rawToolCard = makeBaseCard({
       kind: "runtime_permission",
@@ -288,6 +390,8 @@ describe("expired-approval-draft", () => {
   it("runs in strict O(n) linear time (< 50 ms) on 10,000-character adversarial inputs", () => {
     const adversarialInputs = [
       `${" ".repeat(5_000)}Bearer ${"a".repeat(5_000)}`,
+      `Authorization: Bearer ${"b".repeat(10_000)}`,
+      `https://${"u".repeat(4_000)}:${"p".repeat(4_000)}@${"h".repeat(2_000)}/path`,
       `# ${" ".repeat(10_000)}!`,
       `${"(\u00a0".repeat(5_000)}GMAIL_SEND_EMAIL`,
       `${"x".repeat(10_000)}`,
