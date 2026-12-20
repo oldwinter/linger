@@ -25,6 +25,7 @@ export type LibraryRouteKey =
   | "day-shape"
   | "meeting-story"
   | "pinned-cards"
+  | "review-cards"
   | "week";
 
 export async function loadLibraryRoute(
@@ -150,6 +151,12 @@ export async function loadLibraryRoute(
         Component: (
           await import("@/features/pinned-widgets/pinned-widgets-page")
         ).PinnedWidgetsPage,
+      };
+    case "review-cards":
+      return {
+        Component: (
+          await import("@/features/review-cards/profile-review-cards-page")
+        ).ProfileReviewCardsPage,
       };
     case "week":
       return {

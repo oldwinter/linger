@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -21,6 +22,8 @@ import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { wikiMessages as m } from "./wiki.messages";
+import { profileReviewCardsMessages } from "../review-cards/profile-review-cards.messages";
+import { reviewSelectionStorageKey } from "../review-cards/profile-review-cards";
 
 const markdown = "# Casey example\n\nA paragraph.\n";
 
@@ -69,13 +72,15 @@ function renderMenu(
   exportPending = false,
 ) {
   return render(
-    <TeamHubRuntimeProvider runtime={runtime}>
-      <WikiPageActionsMenu
-        documentId="document-wiki"
-        exportPending={exportPending}
-        onExport={onExport}
-      />
-    </TeamHubRuntimeProvider>,
+    <MemoryRouter>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <WikiPageActionsMenu
+          documentId="document-wiki"
+          exportPending={exportPending}
+          onExport={onExport}
+        />
+      </TeamHubRuntimeProvider>
+    </MemoryRouter>,
   );
 }
 
@@ -235,5 +240,46 @@ describe("WikiPageActionsMenu", () => {
     );
 
     expect(onExport).not.toHaveBeenCalled();
+  });
+
+  it("stores a selected Wiki passage before opening review cards", () => {
+    const runtime = createDocumentTestRuntime();
+    vi.spyOn(window, "getSelection").mockReturnValue({
+      toString: () => "selected passage",
+    } as Selection);
+    render(
+      <MemoryRouter>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <WikiPageActionsMenu
+            documentId="document-wiki"
+            exportPending={false}
+            onExport={vi.fn()}
+            sourceRevision="revision-7"
+            tenantId="tenant-northstar"
+            title="Casey Wiki"
+          />
+        </TeamHubRuntimeProvider>
+      </MemoryRouter>,
+    );
+    openMenu();
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(profileReviewCardsMessages.createFromSelection),
+      }),
+    );
+
+    expect(
+      JSON.parse(
+        window.sessionStorage.getItem(
+          reviewSelectionStorageKey("tenant-northstar"),
+        ) ?? "null",
+      ),
+    ).toEqual({
+      documentId: "document-wiki",
+      excerpt: "selected passage",
+      revision: "revision-7",
+      title: "Casey Wiki",
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });

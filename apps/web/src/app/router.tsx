@@ -1015,6 +1015,11 @@ function createLibraryRoute(): RouteObject {
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
+        lazy: lazyLibraryRoute("review-cards"),
+        path: "review-cards",
+      },
+      {
+        ErrorBoundary: PanelRouteErrorSurface,
         lazy: lazyLibraryRoute("week"),
         path: "week",
       },
