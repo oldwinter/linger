@@ -814,6 +814,7 @@ export interface LingerDesktopApi {
     onOpenPanel?(
       callback: (payload: DesktopUpdateOpenPanelPayload) => void,
     ): () => void;
+    consumePendingOpenPanel?(): Promise<DesktopUpdateOpenPanelPayload | null>;
     // Restart to Update, or open the release page of an update this
     // installation cannot apply itself.
     install(): Promise<void>;
@@ -1375,6 +1376,7 @@ export const IPC = {
   updateState: "update.state",
   updateStateEvent: "update.state.event",
   updateOpenPanelEvent: "update.open-panel.event",
+  updateConsumePendingOpenPanel: "update.consume-pending-open-panel",
   updateInstall: "update.install",
   updateInstallNow: "update.install-now",
   updateCancelWait: "update.cancel-wait",

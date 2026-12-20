@@ -26,6 +26,7 @@ import {
   type DesktopChangelogFeed,
   type DesktopShellUpdateHost,
   type DesktopUpdateGuardReport,
+  type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateProgress,
   type DesktopUpdateState,
   type DesktopVersionInfo,
@@ -289,6 +290,11 @@ export function DesktopUpdateRuntime() {
   );
   const [sheetCheckedAt, setSheetCheckedAt] = useState<string | null>(null);
   const sheetCheckTrackingRef = useRef(false);
+  const runtimeMountedRef = useRef(false);
+  const consumePendingInFlightRef = useRef(false);
+  const openPanelRequestHandlerRef = useRef<
+    (payload?: DesktopUpdateOpenPanelPayload | null) => void
+  >(() => undefined);
   const [changelogResult, setChangelogResult] = useState<{
     readonly key: string;
     readonly attempt: number;
@@ -450,6 +456,21 @@ export function DesktopUpdateRuntime() {
   useEffect(() => {
     if (!api) return;
     let active = true;
+    runtimeMountedRef.current = true;
+    const handleOpenPanelRequest = (
+      payload?: DesktopUpdateOpenPanelPayload | null,
+    ) => {
+      if (payload?.checkStarted) {
+        sheetCheckTrackingRef.current = true;
+        if (stateRef.current?.kind === "idle") {
+          setSheetCheckedAt(new Date().toISOString());
+        } else {
+          setSheetCheckedAt(null);
+        }
+      }
+      openPanelAndClearToast();
+    };
+    openPanelRequestHandlerRef.current = handleOpenPanelRequest;
     const refreshInfo = () => {
       void api
         .getInfo?.()
@@ -473,6 +494,10 @@ export function DesktopUpdateRuntime() {
         if (!active || !next || typeof next !== "object") return;
         stateRef.current = next;
         setState(next);
+        if (next.kind === "idle" && sheetCheckTrackingRef.current) {
+          sheetCheckTrackingRef.current = false;
+          setSheetCheckedAt(new Date().toISOString());
+        }
       })
       .catch(() => undefined);
     refreshInfo();
@@ -499,16 +524,24 @@ export function DesktopUpdateRuntime() {
     });
     const offOpenPanel = api.onOpenPanel?.((payload) => {
       if (!active) return;
-      if (payload?.checkStarted) {
-        sheetCheckTrackingRef.current = true;
-        if (stateRef.current?.kind === "idle") {
-          setSheetCheckedAt(new Date().toISOString());
-        } else {
-          setSheetCheckedAt(null);
-        }
-      }
-      openPanelAndClearToast();
+      handleOpenPanelRequest(payload);
     });
+    if (
+      typeof api.consumePendingOpenPanel === "function" &&
+      !consumePendingInFlightRef.current
+    ) {
+      consumePendingInFlightRef.current = true;
+      void api
+        .consumePendingOpenPanel()
+        .then((pending) => {
+          consumePendingInFlightRef.current = false;
+          if (!runtimeMountedRef.current || !pending) return;
+          openPanelRequestHandlerRef.current(pending);
+        })
+        .catch(() => {
+          consumePendingInFlightRef.current = false;
+        });
+    }
     if (api.getDeferredBackgroundUpgrade) {
       void api
         .getDeferredBackgroundUpgrade()
@@ -531,6 +564,7 @@ export function DesktopUpdateRuntime() {
     });
     return () => {
       active = false;
+      runtimeMountedRef.current = false;
       off();
       offOpenPanel?.();
       offDeferred?.();

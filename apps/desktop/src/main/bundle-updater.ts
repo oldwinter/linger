@@ -1,5 +1,5 @@
 import { createHash, type Hash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -40,6 +40,8 @@ import {
   type UpdateCheckErrorCategory,
 } from "./update-diagnostics.js";
 import {
+  DownloadHttpStatusError,
+  DownloadLimitError,
   DownloadTimeoutError,
   TruncatedDownloadError,
   UpdateVerificationError,
@@ -149,6 +151,7 @@ export interface BundleUpdaterOptions {
   readonly downloadRetryCount?: number;
   readonly downloadMaxAttempts?: number;
   readonly downloadMaxTotalAttempts?: number;
+  readonly downloadMaxSubrangeRequests?: number;
   readonly downloadMaxDurationMs?: number;
   readonly downloadProgressResetBytes?: number;
   readonly downloadRetryDelayMs?: number;
@@ -202,7 +205,76 @@ const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 10;
+const DEFAULT_MAX_SUBRANGE_REQUESTS = 1_024;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+const QUOTED_POSIX_LOCAL_PATH_RE =
+  /(['"])\/(?:Users|home|private|var|tmp|opt|etc|Volumes)\/[^'"\r\n]+\1/g;
+const QUOTED_WIN_LOCAL_PATH_RE = /(['"])[A-Za-z]:\\[^'"\r\n]+\1/g;
+const UNQUOTED_POSIX_LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9:/._-])\/(?:Users|home|private|var|tmp|opt|etc|Volumes)\/[^\s'"`,;()[\]{}]+/g;
+const UNQUOTED_WIN_LOCAL_PATH_RE = /\b[A-Za-z]:\\[^\s'"`,;()[\]{}]+/g;
+
+function sanitizeBundleErrorText(text: string): string {
+  return redactDiagnostics(text)
+    .replace(QUOTED_POSIX_LOCAL_PATH_RE, "$1[REDACTED_PATH]$1")
+    .replace(QUOTED_WIN_LOCAL_PATH_RE, "$1[REDACTED_PATH]$1")
+    .replace(UNQUOTED_POSIX_LOCAL_PATH_RE, "[REDACTED_PATH]")
+    .replace(UNQUOTED_WIN_LOCAL_PATH_RE, "[REDACTED_PATH]");
+}
+
+function bundleReadOnlyNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return fsConstants.O_RDONLY | noFollow;
+}
+
+function bundleWriteExclusiveNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return (
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow
+  );
+}
+
+function bundleReadWriteAppendNoFollowFlags(): number {
+  const noFollow =
+    process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  return fsConstants.O_RDWR | fsConstants.O_APPEND | noFollow;
+}
+
+function currentPosixUid(): number | undefined {
+  return process.platform === "win32" ? undefined : process.getuid?.();
+}
+
+function assertRegularOwnedPartStats(info: Stats): void {
+  if (!info.isFile()) {
+    throw new UpdateVerificationError(
+      "Bundle partial file is not a regular file",
+    );
+  }
+  if (process.platform === "win32") return;
+  const expectedUid = currentPosixUid();
+  if (expectedUid !== undefined && info.uid !== expectedUid) {
+    throw new UpdateVerificationError(
+      "Bundle partial file is not owned by the current user",
+    );
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new UpdateVerificationError(
+      "Bundle partial file has unsafe permissions",
+    );
+  }
+}
+
+type BundleSingleAttemptOutcome =
+  | { readonly kind: "done" }
+  | { readonly kind: "subrange" }
+  | {
+      readonly kind: "restart-zero";
+      readonly reason: "http-416" | "invalid-range" | "checksum-mismatch";
+      readonly detail: string;
+    };
 
 const MODULE_IDS: readonly BundleModuleId[] = ["web", "backend"];
 
@@ -432,7 +504,9 @@ export class BundleUpdaterModule implements Module {
     // comparing against the remote manifest.
     await store.ensureSeeded().catch((error) => {
       ctx.log.warn("bundle_updater.seed_failed", {
-        error: error instanceof Error ? error.message : String(error),
+        error: sanitizeBundleErrorText(
+          error instanceof Error ? error.message : String(error),
+        ),
       });
     });
     if (stopSignal.aborted || this.#generation !== generation) return;
@@ -1338,8 +1412,9 @@ export class BundleUpdaterModule implements Module {
       if (stopSignal.aborted) {
         throw lmError;
       }
-      const reason =
-        lmError instanceof Error ? lmError.message : String(lmError);
+      const reason = sanitizeBundleErrorText(
+        lmError instanceof Error ? lmError.message : String(lmError),
+      );
       this.#ctx?.log.warn("bundle_updater.localmodels_stage_failed", {
         appVersion: manifest.appVersion,
         localmodelsVersion: lmPlan.lmVersion,
@@ -1712,36 +1787,226 @@ export class BundleUpdaterModule implements Module {
     return Buffer.concat(chunks, total);
   }
 
+  async #removeRegularPartIfOwned(partPath: string): Promise<void> {
+    const info = await lstat(partPath).catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!info) return;
+    if (info.isSymbolicLink() || !info.isFile()) return;
+    const expectedUid = currentPosixUid();
+    if (expectedUid !== undefined && info.uid !== expectedUid) return;
+    await rm(partPath, { force: true });
+  }
+
   async #peekArtifactPartSize(
     partPath: string,
     expectedSize: number,
   ): Promise<number> {
-    const info = await lstat(partPath).catch(() => undefined);
-    if (!info || info.isSymbolicLink() || !info.isFile()) return 0;
-    if (info.size <= 0 || info.size > expectedSize) return 0;
-    return info.size;
+    if (process.platform === "win32") {
+      const linkCheck = await lstat(partPath).catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!linkCheck) return 0;
+      if (linkCheck.isSymbolicLink() || !linkCheck.isFile()) {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(partPath, bundleReadOnlyNoFollowFlags());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return 0;
+      if (code === "ELOOP" || code === "EISDIR") {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+      throw error;
+    }
+    try {
+      const fdInfo = await handle.stat();
+      assertRegularOwnedPartStats(fdInfo);
+      if (fdInfo.size <= 0 || fdInfo.size > expectedSize) return 0;
+      return fdInfo.size;
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
   }
 
-  async #hashArtifactPrefix(
+  async #hashRegularPartNoFollow(
     partPath: string,
     expectedLength: number,
     signal: AbortSignal,
   ): Promise<Hash | undefined> {
-    const hash = createHash("sha256");
-    let read = 0;
-    try {
-      for await (const chunk of createReadStream(partPath, { signal })) {
-        if (signal.aborted) throw signal.reason ?? new Error("Aborted");
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        read += buf.length;
-        if (read > expectedLength) return undefined;
-        hash.update(buf);
+    if (process.platform === "win32") {
+      const linkCheck = await lstat(partPath).catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!linkCheck) return undefined;
+      if (linkCheck.isSymbolicLink() || !linkCheck.isFile()) {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
       }
-    } catch (error) {
-      if (signal.aborted) throw error;
-      return undefined;
     }
-    return read === expectedLength ? hash : undefined;
+    let handle: FileHandle;
+    try {
+      handle = await open(partPath, bundleReadOnlyNoFollowFlags());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return undefined;
+      if (code === "ELOOP" || code === "EISDIR") {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+      throw error;
+    }
+    try {
+      const fdInfo = await handle.stat();
+      assertRegularOwnedPartStats(fdInfo);
+      if (fdInfo.size !== expectedLength) return undefined;
+      const hash = createHash("sha256");
+      let total = 0;
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      for (;;) {
+        if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+        const { bytesRead } = await handle.read(
+          buffer,
+          0,
+          buffer.length,
+          total,
+        );
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > expectedLength) return undefined;
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+      const afterInfo = await handle.stat();
+      assertRegularOwnedPartStats(afterInfo);
+      if (afterInfo.size !== expectedLength || total !== expectedLength) {
+        return undefined;
+      }
+      return hash;
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  async #openResumablePartAndSeedHashNoFollow(
+    partPath: string,
+    expectedOffset: number,
+    signal: AbortSignal,
+  ): Promise<{ readonly handle: FileHandle; readonly hash: Hash } | undefined> {
+    if (process.platform === "win32") {
+      const linkCheck = await lstat(partPath).catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!linkCheck) return undefined;
+      if (linkCheck.isSymbolicLink() || !linkCheck.isFile()) {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(
+        partPath,
+        bundleReadWriteAppendNoFollowFlags(),
+        0o600,
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return undefined;
+      if (code === "ELOOP" || code === "EISDIR") {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+      throw error;
+    }
+    let keepOpen = false;
+    try {
+      const fdInfo = await handle.stat();
+      assertRegularOwnedPartStats(fdInfo);
+      if (fdInfo.size !== expectedOffset) return undefined;
+      const hash = createHash("sha256");
+      let total = 0;
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      for (;;) {
+        if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+        const { bytesRead } = await handle.read(
+          buffer,
+          0,
+          buffer.length,
+          total,
+        );
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > expectedOffset) return undefined;
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+      const afterInfo = await handle.stat();
+      assertRegularOwnedPartStats(afterInfo);
+      if (afterInfo.size !== expectedOffset || total !== expectedOffset) {
+        return undefined;
+      }
+      keepOpen = true;
+      return { handle, hash };
+    } finally {
+      if (!keepOpen) {
+        await handle.close().catch(() => undefined);
+      }
+    }
+  }
+
+  async #openFreshPartNoFollow(partPath: string): Promise<FileHandle> {
+    const existing = await lstat(partPath).catch((error: unknown) => {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (existing) {
+      if (existing.isSymbolicLink()) {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+      assertRegularOwnedPartStats(existing);
+      await rm(partPath, { force: true });
+    }
+    let handle: FileHandle;
+    try {
+      handle = await open(partPath, bundleWriteExclusiveNoFollowFlags(), 0o600);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ELOOP" || code === "EISDIR" || code === "EEXIST") {
+        throw new UpdateVerificationError(
+          "Bundle partial file is not a regular file",
+        );
+      }
+      throw error;
+    }
+    try {
+      const fdInfo = await handle.stat();
+      assertRegularOwnedPartStats(fdInfo);
+      return handle;
+    } catch (error) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   async #sleepRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -1809,11 +2074,19 @@ export class BundleUpdaterModule implements Module {
     });
     const now = this.#options.now ?? Date.now;
     const startedAt = now();
+    const rawSubrangeCap = this.#options.downloadMaxSubrangeRequests;
+    const maxSubrangeRequests =
+      rawSubrangeCap !== undefined &&
+      Number.isFinite(rawSubrangeCap) &&
+      rawSubrangeCap >= 0
+        ? Math.floor(rawSubrangeCap)
+        : DEFAULT_MAX_SUBRANGE_REQUESTS;
     const etagState: { strongEtag?: string } = {};
     let candidateIdx = 0;
     let totalAttempts = 0;
     let consecutiveFailures = 0;
     let retryCount = 0;
+    let subrangeRequests = 0;
     let untriedMirrors = Math.max(0, candidates.length - 1);
     let rangeResetsRemaining = 2;
 
@@ -1822,35 +2095,41 @@ export class BundleUpdaterModule implements Module {
         throw stopSignal.reason ?? new Error("Aborted");
       }
       const url = candidates[candidateIdx % candidates.length]!;
-      const existingPartBytes = await this.#peekArtifactPartSize(
-        partPath,
-        artifact.size,
-      );
-      if (existingPartBytes === artifact.size) {
-        const fullHash = await this.#hashArtifactPrefix(
-          partPath,
-          artifact.size,
-          stopSignal,
-        );
-        if (fullHash && fullHash.digest("hex") === artifact.sha256) {
-          onAttemptProgress(artifact.size, { force: true });
-          await rename(partPath, destPath);
-          return;
-        }
-        await rm(partPath, { force: true }).catch(() => undefined);
-      }
-
-      const startOffset =
-        existingPartBytes > 0 && existingPartBytes < artifact.size
-          ? existingPartBytes
-          : 0;
-      onAttemptProgress(startOffset, {
-        force: startOffset > 0,
-        ...(startOffset > 0 ? { resumedBytes: startOffset } : {}),
-      });
-
+      let startOffset = 0;
       totalAttempts += 1;
       try {
+        if (Math.max(0, now() - startedAt) >= budget.maxDurationMs) {
+          throw new DownloadTimeoutError(
+            `Download of ${artifact.artifactId} exceeded max duration (${budget.maxDurationMs}ms)`,
+          );
+        }
+        const existingPartBytes = await this.#peekArtifactPartSize(
+          partPath,
+          artifact.size,
+        );
+        if (existingPartBytes === artifact.size) {
+          const fullHash = await this.#hashRegularPartNoFollow(
+            partPath,
+            artifact.size,
+            stopSignal,
+          );
+          if (fullHash && fullHash.digest("hex") === artifact.sha256) {
+            onAttemptProgress(artifact.size, { force: true });
+            await rename(partPath, destPath);
+            return;
+          }
+          await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
+        }
+
+        startOffset =
+          existingPartBytes > 0 && existingPartBytes < artifact.size
+            ? existingPartBytes
+            : 0;
+        onAttemptProgress(startOffset, {
+          force: startOffset > 0,
+          ...(startOffset > 0 ? { resumedBytes: startOffset } : {}),
+        });
+
         const outcome = await this.#downloadSingleAttempt(
           url,
           artifact,
@@ -1869,40 +2148,64 @@ export class BundleUpdaterModule implements Module {
             }),
           stopSignal,
         );
-        if (outcome === "restart-zero" && rangeResetsRemaining > 0) {
-          rangeResetsRemaining -= 1;
+        if (outcome.kind === "done") {
+          return;
+        }
+        if (outcome.kind === "restart-zero") {
+          if (
+            rangeResetsRemaining > 0 &&
+            Math.max(0, now() - startedAt) < budget.maxDurationMs
+          ) {
+            rangeResetsRemaining -= 1;
+            totalAttempts -= 1;
+            etagState.strongEtag = undefined;
+            continue;
+          }
+          if (outcome.reason === "http-416") {
+            throw new DownloadHttpStatusError(outcome.detail, 416);
+          }
+          throw new UpdateVerificationError(outcome.detail);
+        }
+        // outcome.kind === "subrange"
+        if (Math.max(0, now() - startedAt) >= budget.maxDurationMs) {
+          throw new DownloadTimeoutError(
+            `Download of ${artifact.artifactId} exceeded max duration (${budget.maxDurationMs}ms)`,
+          );
+        }
+        if (subrangeRequests < maxSubrangeRequests) {
+          subrangeRequests += 1;
           totalAttempts -= 1;
-          etagState.strongEtag = undefined;
           continue;
         }
-        if (outcome === "subrange") {
-          totalAttempts -= 1;
-          continue;
-        }
-        return;
+        throw new DownloadLimitError(
+          `Artifact ${artifact.artifactId} exceeded maximum sub-range requests (${maxSubrangeRequests})`,
+        );
       } catch (error) {
-        await rm(destPath, { force: true }).catch(() => undefined);
+        await this.#removeRegularPartIfOwned(destPath).catch(() => undefined);
         if (stopSignal.aborted) {
           throw error;
         }
 
         const classified = classifyDownloadError(error);
         if (classified.deletePart) {
-          await rm(partPath, { force: true }).catch(() => undefined);
+          await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
         }
 
         const afterOffset = await this.#peekArtifactPartSize(
           partPath,
           artifact.size,
-        );
+        ).catch(() => 0);
         const advancedBytes = Math.max(0, afterOffset - startOffset);
+        const elapsedMs = Math.max(0, now() - startedAt);
 
         // Immediately rotate to an untried mirror with zero delay when the
         // primary host fails before sending data (e.g. broken CDN / 503).
         if (
+          elapsedMs < budget.maxDurationMs &&
           untriedMirrors > 0 &&
           advancedBytes === 0 &&
-          !(error instanceof UpdateVerificationError)
+          !(error instanceof UpdateVerificationError) &&
+          !(error instanceof DownloadLimitError)
         ) {
           untriedMirrors -= 1;
           candidateIdx += 1;
@@ -1916,7 +2219,6 @@ export class BundleUpdaterModule implements Module {
         } else {
           consecutiveFailures += 1;
         }
-        const elapsedMs = Math.max(0, now() - startedAt);
         const canRetry =
           classified.retryable &&
           totalAttempts < budget.maxTotalAttempts &&
@@ -1944,7 +2246,7 @@ export class BundleUpdaterModule implements Module {
           madeProgress,
           random: this.#options.downloadRetryJitter,
         });
-        const redactedError = redactDiagnostics(
+        const redactedError = sanitizeBundleErrorText(
           error instanceof Error ? error.message : String(error),
         );
         this.#ctx?.log.info("bundle_updater.download_retry", {
@@ -1983,9 +2285,11 @@ export class BundleUpdaterModule implements Module {
     etagState: { strongEtag?: string },
     onAttemptProgress: (attemptBytes: number, force?: boolean) => void,
     stopSignal: AbortSignal,
-  ): Promise<"done" | "subrange" | "restart-zero"> {
+  ): Promise<BundleSingleAttemptOutcome> {
     if (!isAllowedFeedUrl(url)) {
-      throw new Error(`Refusing non-HTTPS artifact URL: ${url.toString()}`);
+      throw new Error(
+        `Refusing non-HTTPS artifact URL: ${sanitizeBundleErrorText(url.toString())}`,
+      );
     }
     if (stopSignal.aborted) {
       throw stopSignal.reason ?? new Error("Aborted");
@@ -2027,8 +2331,12 @@ export class BundleUpdaterModule implements Module {
       );
       if (offset > 0 && response.status === 416) {
         await response.body?.cancel().catch(() => undefined);
-        await rm(partPath, { force: true }).catch(() => undefined);
-        return "restart-zero";
+        await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
+        return {
+          kind: "restart-zero",
+          reason: "http-416",
+          detail: `HTTP 416 downloading ${artifact.artifactId}`,
+        };
       }
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => undefined);
@@ -2069,16 +2377,25 @@ export class BundleUpdaterModule implements Module {
           end >= offset &&
           end < artifact.size &&
           total === artifact.size;
-        const prefixHash = validRange
-          ? await this.#hashArtifactPrefix(partPath, offset, signal)
+        const resumed = validRange
+          ? await this.#openResumablePartAndSeedHashNoFollow(
+              partPath,
+              offset,
+              signal,
+            )
           : undefined;
-        if (!prefixHash) {
+        if (!resumed) {
           await responseBody.cancel().catch(() => undefined);
           responseBody = null;
-          await rm(partPath, { force: true }).catch(() => undefined);
-          return "restart-zero";
+          await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
+          return {
+            kind: "restart-zero",
+            reason: "invalid-range",
+            detail: `Invalid Content-Range or partial file prefix for ${artifact.artifactId}`,
+          };
         }
-        hash = prefixHash;
+        handle = resumed.handle;
+        hash = resumed.hash;
         startOffset = offset;
         append = true;
         expectedEnd = end;
@@ -2092,14 +2409,11 @@ export class BundleUpdaterModule implements Module {
             `Artifact ${artifact.artifactId} exceeded announced size`,
           );
         }
-        if (offset > 0) {
-          await rm(partPath, { force: true }).catch(() => undefined);
-        }
+        handle = await this.#openFreshPartNoFollow(partPath);
         hash = createHash("sha256");
         etagState.strongEtag = strongEtag;
       }
 
-      handle = await open(partPath, append ? "a" : "w", 0o600);
       const reader = responseBody.getReader();
       responseBody = null;
       const onStreamAbort = () => {
@@ -2165,24 +2479,40 @@ export class BundleUpdaterModule implements Module {
           expectedEnd < artifact.size - 1 &&
           received === expectedEnd + 1
         ) {
-          return "subrange";
+          return { kind: "subrange" };
         }
         throw new TruncatedDownloadError(
           `Artifact ${artifact.artifactId} download ended early (${received}/${artifact.size} bytes)`,
         );
       }
       if (hash.digest("hex") !== artifact.sha256) {
-        await rm(partPath, { force: true }).catch(() => undefined);
+        await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
         if (append) {
-          return "restart-zero";
+          return {
+            kind: "restart-zero",
+            reason: "checksum-mismatch",
+            detail: `Checksum mismatch for ${artifact.artifactId}`,
+          };
         }
+        throw new UpdateVerificationError(
+          `Checksum mismatch for ${artifact.artifactId}`,
+        );
+      }
+      // Re-open with O_NOFOLLOW and verify full on-disk SHA-256 + ownership before renaming.
+      const diskHash = await this.#hashRegularPartNoFollow(
+        partPath,
+        artifact.size,
+        stopSignal,
+      );
+      if (!diskHash || diskHash.digest("hex") !== artifact.sha256) {
+        await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
         throw new UpdateVerificationError(
           `Checksum mismatch for ${artifact.artifactId}`,
         );
       }
       onAttemptProgress(artifact.size, true);
       await rename(partPath, destPath);
-      return "done";
+      return { kind: "done" };
     } catch (error) {
       if (responseBody) {
         await responseBody.cancel().catch(() => undefined);
@@ -2191,7 +2521,7 @@ export class BundleUpdaterModule implements Module {
         await handle.close().catch(() => undefined);
       }
       if (error instanceof UpdateVerificationError) {
-        await rm(partPath, { force: true }).catch(() => undefined);
+        await this.#removeRegularPartIfOwned(partPath).catch(() => undefined);
       }
       if (
         !stopSignal.aborted &&
@@ -2268,20 +2598,22 @@ export class BundleUpdaterModule implements Module {
   ): void {
     this.#consecutiveFailures += 1;
     this.#lastCheckSucceeded = false;
-    const diag = classifyUpdateCheckError(
+    const rawDiag = classifyUpdateCheckError(
       error,
       { url: fallbackUrl },
       { plainErrorMessage: true },
     );
+    const redactedMessage = sanitizeBundleErrorText(rawDiag.message);
+    const diag = { ...rawDiag, message: redactedMessage };
     const retryMs = this.#nextRetryDelayMs();
-    const signature = `${diag.errorCategory}|${diag.httpStatus ?? ""}|${diag.url ?? ""}|${diag.message}`;
+    const signature = `${diag.errorCategory}|${diag.httpStatus ?? ""}|${diag.url ?? ""}|${redactedMessage}`;
     const threshold = this.#escalationThreshold();
     const reachedThreshold = this.#consecutiveFailures >= threshold;
     const signatureChanged = signature !== this.#lastFailureSignature;
     const alreadyEscalatedSame = this.#escalatedSignature === signature;
 
     const baseFields: Record<string, unknown> = {
-      error: diag.message,
+      error: redactedMessage,
       error_category: diag.errorCategory,
       ...(diag.url ? { url: diag.url } : {}),
       ...(diag.host ? { host: diag.host } : {}),
@@ -2308,7 +2640,9 @@ export class BundleUpdaterModule implements Module {
     }
 
     const diagnosticSummary = reachedThreshold
-      ? formatEscalatedCheckDiagnostic(diag, this.#consecutiveFailures)
+      ? sanitizeBundleErrorText(
+          formatEscalatedCheckDiagnostic(diag, this.#consecutiveFailures),
+        )
       : undefined;
 
     if (reachedThreshold && this.#escalatedSignature !== signature) {
@@ -2364,7 +2698,7 @@ export class BundleUpdaterModule implements Module {
     if (!preserveState) {
       this.#setState({
         kind: "failed",
-        error: diag.message,
+        error: redactedMessage,
         phase,
         ...(version ? { version } : {}),
         errorKind,

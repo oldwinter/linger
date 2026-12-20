@@ -86,6 +86,7 @@ import {
 } from "./update-diagnostics.js";
 import {
   DownloadHttpStatusError,
+  DownloadLimitError,
   DownloadTimeoutError,
   TruncatedDownloadError,
   UpdateError,
@@ -3819,12 +3820,19 @@ export class UpdaterModule implements Module {
                 signal,
               );
               if (outcome === "subrange") {
+                if (
+                  Math.max(0, this.#now() - startedAt) >= budget.maxDurationMs
+                ) {
+                  throw new DownloadTimeoutError(
+                    `Update package download exceeded max duration (${budget.maxDurationMs}ms)`,
+                  );
+                }
                 if (subRangeContinues < MAX_SUB_RANGE_CONTINUES) {
                   subRangeContinues += 1;
                   restarts = Math.max(-1, restarts - 1);
                   continue;
                 }
-                throw new TruncatedDownloadError(
+                throw new DownloadLimitError(
                   `Update package download exceeded sub-range limit`,
                 );
               }

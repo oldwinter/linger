@@ -1961,4 +1961,57 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       }),
     ).toBeVisible();
   });
+
+  it("replays a cold-start or reload-buffered open_panel request once via consumePendingOpenPanel without duplicating live events (P1-4)", async () => {
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.10.3", shellVersion: "0.10.3" },
+      changelog: SAMPLE_FEED,
+    });
+    const consumePendingOpenPanel = vi
+      .fn()
+      .mockResolvedValueOnce({ source: "app-menu", checkStarted: true })
+      .mockResolvedValue(null);
+    const updateApi = (
+      desktopWindow.lingerDesktop as { update: Record<string, unknown> }
+    ).update;
+    let openPanelListener:
+      | ((payload: {
+          source: "app-menu" | "tray";
+          checkStarted?: boolean;
+        }) => void)
+      | undefined;
+    updateApi.onOpenPanel = vi.fn((cb: typeof openPanelListener) => {
+      openPanelListener = cb;
+      return () => {
+        openPanelListener = undefined;
+      };
+    });
+    updateApi.consumePendingOpenPanel = consumePendingOpenPanel;
+
+    render(<DesktopUpdateEntry />);
+
+    // Cold-start buffered event opens the dialog once with confirmed up-to-date badge.
+    const dialog = await screen.findByRole("dialog");
+    expect(consumePendingOpenPanel).toHaveBeenCalledTimes(1);
+    expect(
+      await within(dialog).findByTestId("desktop-update-uptodate-badge"),
+    ).toBeVisible();
+    expect(dialog).toHaveTextContent(/LingerX is up to date · Checked at/);
+
+    // Dismissing the dialog keeps it closed (no duplicate replay).
+    fireEvent.click(
+      within(dialog).getAllByRole("button", { name: "Close" })[0]!,
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Subsequent live native menu trigger still opens immediately via onOpenPanel.
+    act(() => {
+      openPanelListener?.({ source: "tray", checkStarted: true });
+      mock.push({ kind: "checking" });
+    });
+    const reopened = await screen.findByRole("dialog");
+    expect(reopened).toHaveTextContent("Checking for updates…");
+    expect(consumePendingOpenPanel).toHaveBeenCalledTimes(1);
+  });
 });

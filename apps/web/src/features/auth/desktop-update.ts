@@ -338,6 +338,7 @@ export interface DesktopUpdateApi {
   onOpenPanel?(
     callback: (payload: DesktopUpdateOpenPanelPayload) => void,
   ): () => void;
+  consumePendingOpenPanel?(): Promise<DesktopUpdateOpenPanelPayload | null>;
   install(): Promise<void>;
   installNow?(): Promise<void>;
   cancelWait?(): Promise<void>;

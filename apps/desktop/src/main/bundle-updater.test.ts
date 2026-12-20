@@ -4,7 +4,15 @@ import {
   sign,
   type KeyObject,
 } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -2718,5 +2726,788 @@ describe("BundleUpdaterModule", () => {
     expect(partFilesAfterChecksumMismatch).toHaveLength(0);
 
     await host.stop("quit");
+  });
+
+  it("throws explicit errors instead of returning silently when restart-zero budget is exhausted on HTTP 416 or repeated resumed checksum mismatch (P1-1)", async () => {
+    const home = await makeTempDir("linger-updater-p1-1-home-");
+    const payloadV1 = await makeTempDir("linger-updater-p1-1-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-p1-1-p2-");
+    const out = await makeTempDir("linger-updater-p1-1-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "bundle.bin"), randomBytes(8 * 1024));
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "p1-1-install",
+    });
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.9",
+      appVersion: "0.10.9",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.9",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    let scenario: "416-exhaust" | "checksum-exhaust" = "416-exhaust";
+    const sliceLen = Math.floor(webV2Bytes.length / 2);
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      const range = new Headers(init?.headers).get("range");
+      if (!range) {
+        // Always drop halfway after flushing sliceLen bytes so the next request resumes.
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(
+                new Uint8Array(webV2Bytes.subarray(0, sliceLen)),
+              );
+              return;
+            }
+            const err = new Error("read ECONNRESET");
+            (err as NodeJS.ErrnoException).code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-length": String(webV2Bytes.length),
+            etag: '"etag-p1-1"',
+          },
+        });
+      }
+
+      if (scenario === "416-exhaust") {
+        return new Response("Range Not Satisfiable", { status: 416 });
+      }
+
+      // Return corrupted tail bytes on 206 so resumed full-file SHA-256 fails repeatedly.
+      const corruptedTail = Buffer.from(webV2Bytes.subarray(sliceLen));
+      corruptedTail[0] = (corruptedTail[0] ?? 0) ^ 0xff;
+      return new Response(new Uint8Array(corruptedTail), {
+        status: 206,
+        headers: {
+          "content-length": String(corruptedTail.length),
+          "content-range": `bytes ${sliceLen}-${webV2Bytes.length - 1}/${webV2Bytes.length}`,
+          etag: '"etag-p1-1"',
+        },
+      });
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 4,
+      downloadMaxTotalAttempts: 12,
+      downloadProgressResetBytes: 256,
+      downloadRetryDelayMs: 0,
+      downloadRetryMaxDelayMs: 0,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus: new EventBus() },
+    );
+    await host.start();
+    try {
+      await store.stageNodeDepsArchive(
+        nodeDepsShortId,
+        basePack.filePath,
+        basePack.sha256,
+      );
+      await store.stageModuleArchive(
+        "backend",
+        `backend-${basePack.sha256.slice(0, 12)}`,
+        basePack.filePath,
+        basePack.sha256,
+      );
+
+      // 1. Repeated HTTP 416 exhausts restart-zero budget -> MUST fail with errorKind: "http".
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.10.9",
+        errorKind: "http",
+        error: expect.stringContaining("416"),
+      });
+
+      // 2. Repeated resumed checksum mismatch exhausts restart-zero budget -> MUST fail with errorKind: "verification".
+      scenario = "checksum-exhaust";
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.10.9",
+        errorKind: "verification",
+        error: expect.stringContaining("Checksum mismatch"),
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("terminates 1-byte HTTP 206 sub-range loops at downloadMaxSubrangeRequests and downloadMaxDurationMs (P1-2)", async () => {
+    const home = await makeTempDir("linger-updater-p1-2-home-");
+    const payloadV1 = await makeTempDir("linger-updater-p1-2-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-p1-2-p2-");
+    const out = await makeTempDir("linger-updater-p1-2-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "bundle.bin"), randomBytes(4 * 1024));
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "p1-2-install",
+    });
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.10",
+      appVersion: "0.10.10",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.10",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    let artifactRequests = 0;
+    let fakeNow = 1_000_000;
+    let advancePerRequestMs = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      artifactRequests += 1;
+      fakeNow += advancePerRequestMs;
+      const range = new Headers(init?.headers).get("range");
+      if (!range) {
+        // Initial request delivers 1 byte then drops, seeding .part for 206 subranges.
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(new Uint8Array(webV2Bytes.subarray(0, 1)));
+              return;
+            }
+            const err = new Error("read ECONNRESET");
+            (err as NodeJS.ErrnoException).code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-length": String(webV2Bytes.length),
+            etag: '"tiny-206"',
+          },
+        });
+      }
+      const start = Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0);
+      return new Response(
+        new Uint8Array(webV2Bytes.subarray(start, start + 1)),
+        {
+          status: 206,
+          headers: {
+            "content-length": "1",
+            "content-range": `bytes ${start}-${start}/${webV2Bytes.length}`,
+            etag: '"tiny-206"',
+          },
+        },
+      );
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 2,
+      downloadMaxTotalAttempts: 10,
+      downloadMaxSubrangeRequests: 4,
+      downloadMaxDurationMs: 10_000,
+      downloadProgressResetBytes: 1,
+      downloadRetryDelayMs: 0,
+      downloadRetryMaxDelayMs: 0,
+      now: () => fakeNow,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus: new EventBus() },
+    );
+    await host.start();
+    try {
+      await store.stageNodeDepsArchive(
+        nodeDepsShortId,
+        basePack.filePath,
+        basePack.sha256,
+      );
+      await store.stageModuleArchive(
+        "backend",
+        `backend-${basePack.sha256.slice(0, 12)}`,
+        basePack.filePath,
+        basePack.sha256,
+      );
+
+      // 1. Sub-range request cap halts 1-byte 206 loop cleanly instead of looping ~4,000 times.
+      await updater.check();
+      // 1 initial dropped attempt + 4 continued subranges + 1 final subrange hitting cap = 6 requests.
+      expect(artifactRequests).toBe(6);
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.10.10",
+        errorKind: "network",
+        error: expect.stringContaining("sub-range requests"),
+        resumedBytes: 6,
+      });
+
+      // 2. Duration cap halts sub-range loop cleanly even before sub-range count is exhausted.
+      artifactRequests = 0;
+      advancePerRequestMs = 6_000;
+      await updater.check();
+      expect(artifactRequests).toBeLessThanOrEqual(2);
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.10.10",
+        errorKind: "network",
+        error: expect.stringContaining("max duration"),
+      });
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("redacts proxy credentials, bearer tokens, query secrets, and local filesystem paths across logs, diagnostics, and state (P1-3)", async () => {
+    const home = await makeTempDir("linger-updater-p1-3-home-");
+    const payloadV1 = await makeTempDir("linger-updater-p1-3-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-p1-3-p2-");
+    const out = await makeTempDir("linger-updater-p1-3-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "index.html"), "v2", "utf8");
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "p1-3-install",
+    });
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.11",
+      appVersion: "0.10.11",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.11",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    const logEntries: Array<{
+      level: string;
+      event: string;
+      fields?: Record<string, unknown>;
+    }> = [];
+    const sensitiveErrorMessage =
+      "Proxy connect failed via https://alice:super-secret-pass@proxy.corp.example:8443/feed?token=tok_secret_123 " +
+      "Authorization: Bearer ghp_SecretTokenValue99887766 " +
+      "opening '/Users/alice/Library/Application Support/LingerX/downloads/web.part' " +
+      "and C:\\Users\\alice\\AppData\\Local\\LingerX\\web.part";
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      const err = new Error(sensitiveErrorMessage);
+      (err as NodeJS.ErrnoException).code = "ECONNRESET";
+      throw err;
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 1,
+      downloadMaxTotalAttempts: 2,
+      downloadRetryDelayMs: 0,
+      downloadRetryMaxDelayMs: 0,
+      failureEscalationThreshold: 1,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      {
+        config,
+        log: {
+          info: (event, fields) =>
+            logEntries.push({ level: "info", event, fields }),
+          warn: (event, fields) =>
+            logEntries.push({ level: "warn", event, fields }),
+          error: (event, fields) =>
+            logEntries.push({ level: "error", event, fields }),
+        },
+        bus: new EventBus(),
+      },
+    );
+    await host.start();
+    try {
+      await store.stageNodeDepsArchive(
+        nodeDepsShortId,
+        basePack.filePath,
+        basePack.sha256,
+      );
+      await store.stageModuleArchive(
+        "backend",
+        `backend-${basePack.sha256.slice(0, 12)}`,
+        basePack.filePath,
+        basePack.sha256,
+      );
+
+      await updater.check();
+      const state = updater.state();
+      expect(state.kind).toBe("failed");
+
+      const serialized = JSON.stringify({
+        state,
+        diagnostics: updater.diagnostics(),
+        logs: logEntries,
+      });
+      for (const secret of [
+        "alice:super-secret-pass",
+        "super-secret-pass",
+        "tok_secret_123",
+        "ghp_SecretTokenValue99887766",
+        "/Users/alice/Library/Application Support",
+        "C:\\\\Users\\\\alice\\\\AppData",
+      ]) {
+        expect(serialized).not.toContain(secret);
+      }
+      expect(serialized).toContain("[REDACTED]");
+      expect(serialized).toContain("[REDACTED_PATH]");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("refuses symlink .part targets without following or overwriting the victim file on fresh or resumed downloads (P1-5)", async () => {
+    if (process.platform === "win32") return;
+    const home = await makeTempDir("linger-updater-p1-5-home-");
+    const payloadV1 = await makeTempDir("linger-updater-p1-5-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-p1-5-p2-");
+    const out = await makeTempDir("linger-updater-p1-5-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "bundle.bin"), randomBytes(4 * 1024));
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "p1-5-install",
+    });
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const webArtifactId = `web-${webV2Pack.sha256.slice(0, 12)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.12",
+      appVersion: "0.10.12",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.12",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    const victimPath = path.join(out, "victim.txt");
+    const victimSentinel = "untouched-victim-secret-content";
+    await writeFile(victimPath, victimSentinel, "utf8");
+
+    const partPath = path.join(
+      store.downloadsDir,
+      `${webArtifactId}.tar.zst.${webV2Pack.sha256.slice(0, 16)}.part`,
+    );
+
+    let swapToSymlinkMidFlight = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      const range = new Headers(init?.headers).get("range");
+      if (swapToSymlinkMidFlight && range) {
+        // Simulate TOCTOU swap right before resume opens .part for append.
+        await rm(partPath, { force: true });
+        await symlink(victimPath, partPath);
+        const start = Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0);
+        return new Response(new Uint8Array(webV2Bytes.subarray(start)), {
+          status: 206,
+          headers: {
+            "content-length": String(webV2Bytes.length - start),
+            "content-range": `bytes ${start}-${webV2Bytes.length - 1}/${webV2Bytes.length}`,
+            etag: '"toctou-etag"',
+          },
+        });
+      }
+      if (swapToSymlinkMidFlight) {
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(
+                new Uint8Array(webV2Bytes.subarray(0, victimSentinel.length)),
+              );
+              return;
+            }
+            const err = new Error("read ECONNRESET");
+            (err as NodeJS.ErrnoException).code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-length": String(webV2Bytes.length),
+            etag: '"toctou-etag"',
+          },
+        });
+      }
+      return new Response(new Uint8Array(webV2Bytes), {
+        status: 200,
+        headers: { "content-length": String(webV2Bytes.length) },
+      });
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 2,
+      downloadMaxTotalAttempts: 4,
+      downloadRetryDelayMs: 0,
+      downloadRetryMaxDelayMs: 0,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus: new EventBus() },
+    );
+    await host.start();
+    try {
+      await store.stageNodeDepsArchive(
+        nodeDepsShortId,
+        basePack.filePath,
+        basePack.sha256,
+      );
+      await store.stageModuleArchive(
+        "backend",
+        `backend-${basePack.sha256.slice(0, 12)}`,
+        basePack.filePath,
+        basePack.sha256,
+      );
+
+      // 1. Pre-planted symlink at .part path is rejected immediately without overwriting victim.
+      await mkdir(store.downloadsDir, { recursive: true, mode: 0o700 });
+      await symlink(victimPath, partPath);
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        errorKind: "verification",
+      });
+      expect(await readFile(victimPath, "utf8")).toBe(victimSentinel);
+
+      // 2. TOCTOU symlink swapped in between initial drop and 206 resume append is rejected by O_NOFOLLOW.
+      await rm(partPath, { force: true });
+      swapToSymlinkMidFlight = true;
+      await updater.check();
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        errorKind: "verification",
+      });
+      expect(await readFile(victimPath, "utf8")).toBe(victimSentinel);
+    } finally {
+      await host.stop("quit");
+    }
   });
 });

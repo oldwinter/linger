@@ -19,6 +19,7 @@ import {
   type DesktopAboutLinkTarget,
   type DesktopAboutPathTarget,
   type DesktopSettings,
+  type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DesktopVersionInfo,
   type LocalAccountSignIn,
@@ -969,6 +970,77 @@ export class DesktopIpcModule implements Module {
       };
     };
 
+    const UPDATE_OPEN_PANEL_TTL_MS = 60_000;
+    let readyUpdatePanelContents: unknown = null;
+    let pendingUpdateOpenPanel: {
+      readonly payload: DesktopUpdateOpenPanelPayload;
+      readonly queuedAt: number;
+    } | null = null;
+    const observedUpdatePanelContents = new WeakSet<object>();
+    const observeUpdatePanelReset = (contents: unknown): void => {
+      const emitter = contents as
+        | {
+            on?: (
+              event: string,
+              listener: (...args: unknown[]) => void,
+            ) => void;
+          }
+        | undefined;
+      if (
+        !emitter ||
+        typeof emitter.on !== "function" ||
+        observedUpdatePanelContents.has(emitter)
+      ) {
+        return;
+      }
+      observedUpdatePanelContents.add(emitter);
+      emitter.on(
+        "did-start-navigation",
+        (
+          _event: unknown,
+          _url: unknown,
+          isInPlace: unknown,
+          isMainFrame: unknown,
+        ) => {
+          if (
+            isMainFrame !== false &&
+            isInPlace !== true &&
+            readyUpdatePanelContents === contents
+          ) {
+            readyUpdatePanelContents = null;
+          }
+        },
+      );
+      emitter.on("render-process-gone", () => {
+        if (readyUpdatePanelContents === contents) {
+          readyUpdatePanelContents = null;
+        }
+      });
+      emitter.on("destroyed", () => {
+        if (readyUpdatePanelContents === contents) {
+          readyUpdatePanelContents = null;
+        }
+      });
+    };
+
+    handle(
+      IPC.updateConsumePendingOpenPanel,
+      (): DesktopUpdateOpenPanelPayload | null => {
+        const contents = windows.webContents();
+        readyUpdatePanelContents = contents ?? null;
+        if (contents) {
+          observeUpdatePanelReset(contents);
+        }
+        const pending = pendingUpdateOpenPanel;
+        pendingUpdateOpenPanel = null;
+        if (!pending) return null;
+        if (Date.now() - pending.queuedAt > UPDATE_OPEN_PANEL_TTL_MS) {
+          return null;
+        }
+        return pending.payload;
+      },
+    );
+
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
       await installDesktopUpdate({
@@ -1483,9 +1555,24 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("computer.changed", push),
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("update.progress", pushUpdate),
-      ctx.bus.on("update.open_panel", (payload) =>
-        sendToWindow(IPC.updateOpenPanelEvent, payload),
-      ),
+      ctx.bus.on("update.open_panel", (payload) => {
+        const contents = windows.webContents();
+        if (
+          contents &&
+          contents === readyUpdatePanelContents &&
+          sendToWindow(IPC.updateOpenPanelEvent, payload)
+        ) {
+          return;
+        }
+        if (contents === readyUpdatePanelContents) {
+          readyUpdatePanelContents = null;
+        }
+        pendingUpdateOpenPanel = { payload, queuedAt: Date.now() };
+      }),
+      () => {
+        readyUpdatePanelContents = null;
+        pendingUpdateOpenPanel = null;
+      },
       ctx.bus.on("bundle.update_changed", pushUpdate),
       offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>

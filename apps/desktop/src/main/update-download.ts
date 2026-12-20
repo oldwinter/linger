@@ -21,6 +21,8 @@ export class TruncatedDownloadError extends UpdateError {}
 
 export class DownloadTimeoutError extends UpdateError {}
 
+export class DownloadLimitError extends UpdateError {}
+
 export class DownloadHttpStatusError extends UpdateError {
   readonly status: number;
   readonly retryable: boolean;
@@ -234,6 +236,13 @@ export function classifyDownloadError(error: unknown): ClassifiedDownloadError {
         deletePart: false,
       };
     }
+  }
+  if (error instanceof DownloadLimitError) {
+    return {
+      errorKind: "network",
+      retryable: false,
+      deletePart: false,
+    };
   }
   if (
     error instanceof DownloadTimeoutError ||
@@ -726,12 +735,21 @@ export async function downloadUpdatePackage(
       if (
         append &&
         expectedEnd < pkg.size - 1 &&
-        received === expectedEnd + 1 &&
-        subRangeContinues < MAX_SUB_RANGE_CONTINUES
+        received === expectedEnd + 1
       ) {
-        subRangeContinues += 1;
-        totalAttempts -= 1;
-        continue;
+        if (Math.max(0, now() - startedAt) >= budget.maxDurationMs) {
+          throw new DownloadTimeoutError(
+            `Update package download exceeded max duration (${budget.maxDurationMs}ms)`,
+          );
+        }
+        if (subRangeContinues < MAX_SUB_RANGE_CONTINUES) {
+          subRangeContinues += 1;
+          totalAttempts -= 1;
+          continue;
+        }
+        throw new DownloadLimitError(
+          `Update package download exceeded maximum sub-range requests (${MAX_SUB_RANGE_CONTINUES})`,
+        );
       }
 
       if (received < pkg.size) {

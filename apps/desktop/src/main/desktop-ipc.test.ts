@@ -326,7 +326,27 @@ const fixture = async (
   };
   const send = vi.fn();
   const mainFrame = { origin: SERVER };
-  const webContents = { send, mainFrame };
+  const webContentsListeners = new Map<
+    string,
+    Set<(...args: unknown[]) => void>
+  >();
+  const webContents = {
+    send,
+    mainFrame,
+    on: (event: string, listener: (...args: unknown[]) => void) => {
+      let set = webContentsListeners.get(event);
+      if (!set) {
+        set = new Set();
+        webContentsListeners.set(event, set);
+      }
+      set.add(listener);
+    },
+  };
+  const emitWebContentsEvent = (event: string, ...args: unknown[]) => {
+    for (const listener of webContentsListeners.get(event) ?? []) {
+      listener(...args);
+    }
+  };
   const windows = {
     ...stubModule("WindowManager"),
     webContents: () => webContents,
@@ -474,6 +494,7 @@ const fixture = async (
     setBundleManagesUpdates,
     invoke,
     invokeSubframe,
+    emitWebContentsEvent,
     windows,
   };
 };
@@ -2030,11 +2051,62 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       updatedAt: "2026-12-05T09:00:00Z",
     });
 
+    // Cold-start update.open_panel before handshake is buffered, rejected off-origin,
+    // replayed once on same-origin consumePendingOpenPanel, then pushed live afterward.
+    f.send.mockClear();
+    f.bus.emit("update.open_panel", { source: "app-menu", checkStarted: true });
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateOpenPanelEvent,
+      expect.anything(),
+    );
+    expect(() =>
+      f.invoke(IPC.updateConsumePendingOpenPanel, "https://evil.example.com"),
+    ).toThrow("Not allowed");
+    expect(() =>
+      f.invokeSubframe(IPC.updateConsumePendingOpenPanel, SERVER),
+    ).toThrow("Not allowed");
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toEqual({
+      source: "app-menu",
+      checkStarted: true,
+    });
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toBeNull();
+
+    // After handshake, live pushes forward immediately without buffering.
     f.bus.emit("update.open_panel", { source: "tray", checkStarted: true });
     expect(f.send).toHaveBeenLastCalledWith(IPC.updateOpenPanelEvent, {
       source: "tray",
       checkStarted: true,
     });
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toBeNull();
+
+    // In-place SPA navigation preserves readiness.
+    f.emitWebContentsEvent(
+      "did-start-navigation",
+      {},
+      `${SERVER}/settings`,
+      true,
+      true,
+    );
+    f.send.mockClear();
+    f.bus.emit("update.open_panel", { source: "app-menu", checkStarted: true });
+    expect(f.send).toHaveBeenLastCalledWith(IPC.updateOpenPanelEvent, {
+      source: "app-menu",
+      checkStarted: true,
+    });
+
+    // Full main-frame reload resets readiness so events during reload buffer and replay once.
+    f.emitWebContentsEvent("did-start-navigation", {}, SERVER, false, true);
+    f.send.mockClear();
+    f.bus.emit("update.open_panel", { source: "tray", checkStarted: true });
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateOpenPanelEvent,
+      expect.anything(),
+    );
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toEqual({
+      source: "tray",
+      checkStarted: true,
+    });
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toBeNull();
 
     expect(() =>
       f.invoke(IPC.shortcutsSet, "https://evil.example.com", { enabled: true }),
