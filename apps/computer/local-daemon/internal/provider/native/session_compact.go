@@ -19,7 +19,7 @@ type CompactResult struct {
 	// PostTokens is the context size the Runtime reported after it compacted.
 	PostTokens *int64
 	Model      string
-	Usage     *TokenCount
+	Usage      *TokenCount
 	// UsageByModel preserves per-model token counts when compaction spans
 	// multiple models instead of collapsing everything into the primary model.
 	UsageByModel map[string]TokenCount

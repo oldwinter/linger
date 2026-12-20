@@ -132,17 +132,17 @@ type codexOperation struct {
 	lastRetryErr    string
 	lastRetryDiag   RuntimeFailureDiagnostics
 	// failureCode is a public failure code from a structured Codex signal.
-	failureCode       string
-	messagePhases     map[string]string
-	respondingItem    string
-	itemsDone         map[string]bool
-	toolProgress      map[string]time.Time
-	answer            string
-	liveUsage         *codexUsage
-	lastUsage         *codexUsage
-	streamedLastUsage *codexUsage
-	streamedByGen     map[int]codexUsage
-	streamedLastGen   int
+	failureCode          string
+	messagePhases        map[string]string
+	respondingItem       string
+	itemsDone            map[string]bool
+	toolProgress         map[string]time.Time
+	answer               string
+	liveUsage            *codexUsage
+	lastUsage            *codexUsage
+	streamedLastUsage    *codexUsage
+	streamedByGen        map[int]codexUsage
+	streamedLastGen      int
 	compactionGen        int
 	compactions          int64
 	compactionPreTokens  *int64

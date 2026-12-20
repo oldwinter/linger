@@ -244,6 +244,7 @@ describe("Runner Gateway local models", () => {
     "host_memory_pressure",
     "runtime_identity_diagnostics",
     "host_memory_pressure_policy",
+    "compaction_token_details",
   ] as const;
 
   // A Computer sends runner.local_models only when welcome names the family;

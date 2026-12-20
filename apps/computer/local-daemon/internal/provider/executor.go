@@ -316,21 +316,21 @@ type Result struct {
 	ModelRejected bool
 	// OfferedModelsCount records the offered-model count observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount *int
-	NativeResume       *native.NativeResumeMeasurement
-	LastUsage          map[string]native.TokenCount
+	OfferedModelsCount   *int
+	NativeResume         *native.NativeResumeMeasurement
+	LastUsage            map[string]native.TokenCount
 	CompactionCount      *int64
 	CompactionPreTokens  *int64
 	CompactionPostTokens *int64
-	CleanupConfirmed   bool
-	CleanupUnconfirmed bool
-	Status             string
-	Output             string
-	Error              string
-	PublicDetail       string
-	SessionID          string
-	Usage              map[string]native.TokenCount
-	TurnID             string
+	CleanupConfirmed     bool
+	CleanupUnconfirmed   bool
+	Status               string
+	Output               string
+	Error                string
+	PublicDetail         string
+	SessionID            string
+	Usage                map[string]native.TokenCount
+	TurnID               string
 	// PreparedParked reports whether a Provider prepare left its process parked.
 	PreparedParked bool
 	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
@@ -1359,25 +1359,25 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		result := Result{
-			Diagnostics:        providerResult.Diagnostics,
-			FailureCode:        providerResult.FailureCode,
-			ModelRejected:      providerResult.ModelRejected,
-			OfferedModelsCount: providerResult.OfferedModelsCount,
-			CleanupConfirmed:   cleanupConfirmed,
-			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
-			Status:             providerResult.Status,
-			Output:             providerResult.Output,
-			Error:              providerResult.Error,
-			PublicDetail:       providerResult.PublicDetail,
-			SessionID:          providerResult.SessionID,
-			Usage:              providerResult.Usage,
-			LastUsage:          providerResult.LastUsage,
-			NativeResume:       providerResult.NativeResume,
+			Diagnostics:          providerResult.Diagnostics,
+			FailureCode:          providerResult.FailureCode,
+			ModelRejected:        providerResult.ModelRejected,
+			OfferedModelsCount:   providerResult.OfferedModelsCount,
+			CleanupConfirmed:     cleanupConfirmed,
+			CleanupUnconfirmed:   providerResult.ExitUnconfirmed,
+			Status:               providerResult.Status,
+			Output:               providerResult.Output,
+			Error:                providerResult.Error,
+			PublicDetail:         providerResult.PublicDetail,
+			SessionID:            providerResult.SessionID,
+			Usage:                providerResult.Usage,
+			LastUsage:            providerResult.LastUsage,
+			NativeResume:         providerResult.NativeResume,
 			CompactionCount:      providerResult.CompactionCount,
 			CompactionPreTokens:  providerResult.CompactionPreTokens,
 			CompactionPostTokens: providerResult.CompactionPostTokens,
-			TurnID:             providerResult.TurnID,
-			PreparedParked:     spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
+			TurnID:               providerResult.TurnID,
+			PreparedParked:       spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
 		applyCompletedOperationIdentityAndCooldown(e, spec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)
