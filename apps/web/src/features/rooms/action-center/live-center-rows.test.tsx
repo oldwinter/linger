@@ -157,6 +157,12 @@ it("deduplicates same-agent active runs without rendering an Executing Agent pil
   );
 
   const row = screen.getByTestId("live-center-work-item-wi-637");
+  // Accessible button label preserves "#number title" parity with AgentTaskSidebarPanel even with #number on Line 2.
+  expect(
+    within(row).getByRole("button", {
+      name: /#637 Raise per-agent parallel task limit/i,
+    }),
+  ).toBeVisible();
   // Primary agent appears strictly once (avatar + name), never duplicated as Executing Agent pill.
   expect(
     within(row).getAllByText("LingerX Performance and Stability Engineer"),

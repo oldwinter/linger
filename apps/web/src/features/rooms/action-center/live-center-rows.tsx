@@ -405,6 +405,10 @@ export function LiveCenterWorkItemRow({
         </span>
 
         <button
+          aria-label={t(tm.openItem, {
+            number: item.number,
+            title: item.title,
+          })}
           className="flex min-w-0 flex-1 flex-col gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           onClick={onOpen}
           onKeyDown={onKeyDown}
