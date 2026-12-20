@@ -1,0 +1,357 @@
+import SwiftUI
+
+/// Renders any of the 58 synced Town & Graphite template SVG icons tinted cleanly.
+public struct TownIcon: View {
+    public let name: TownIconName
+    public let size: CGFloat
+    public let tint: Color
+
+    public init(_ name: TownIconName, size: CGFloat = 20, tint: Color) {
+        self.name = name
+        self.size = size
+        self.tint = tint
+    }
+
+    public var body: some View {
+        Image(name.rawValue, bundle: .module)
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .foregroundStyle(tint)
+            .accessibilityHidden(true)
+    }
+}
+
+public struct TownHairline: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.displayScale) private var displayScale
+
+    public let startInset: CGFloat
+    public let color: Color?
+
+    public init(startInset: CGFloat = 0, color: Color? = nil) {
+        self.startInset = startInset
+        self.color = color
+    }
+
+    public var body: some View {
+        Rectangle()
+            .fill(color ?? colors.borderHairline)
+            .frame(height: max(0.5, 1.0 / displayScale))
+            .padding(.leading, startInset)
+    }
+}
+
+public struct TownBadge: View {
+    @Environment(\.townColors) private var colors
+
+    public let label: String
+    public let dotColor: Color?
+    public let background: Color?
+    public let foreground: Color?
+
+    public init(
+        label: String,
+        dotColor: Color? = nil,
+        background: Color? = nil,
+        foreground: Color? = nil
+    ) {
+        self.label = label
+        self.dotColor = dotColor
+        self.background = background
+        self.foreground = foreground
+    }
+
+    public var body: some View {
+        HStack(spacing: 5) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+            }
+            Text(label)
+                .font(TownTypography.badge)
+                .monospacedDigit()
+                .foregroundStyle(foreground ?? colors.inkSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: TownRadius.badge + 2, style: .continuous)
+                .fill(background ?? colors.muted)
+        )
+    }
+}
+
+public struct ActivityHeading: View {
+    @Environment(\.townColors) private var colors
+
+    public let label: String
+    public let count: Int?
+    public let dotColor: Color?
+
+    public init(_ label: String, count: Int? = nil, dotColor: Color? = nil) {
+        self.label = label
+        self.count = count
+        self.dotColor = dotColor
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+            }
+            Text(label)
+                .font(TownTypography.eyebrow)
+                .foregroundStyle(colors.inkSecondary)
+            if let count {
+                Text("\(count)")
+                    .font(TownTypography.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(colors.inkMuted)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 17)
+        .padding(.vertical, 10)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
+public struct TownCompactIconButton: View {
+    @Environment(\.townColors) private var colors
+
+    public let icon: TownIconName
+    public let accessibilityLabel: String
+    public let tint: Color?
+    public let iconSize: CGFloat
+    public let action: () -> Void
+
+    public init(
+        icon: TownIconName,
+        accessibilityLabel: String,
+        tint: Color? = nil,
+        iconSize: CGFloat = 20,
+        action: @escaping () -> Void
+    ) {
+        self.icon = icon
+        self.accessibilityLabel = accessibilityLabel
+        self.tint = tint
+        self.iconSize = iconSize
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            TownIcon(icon, size: iconSize, tint: tint ?? colors.ink)
+                .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+/// Graphite Workbench root header matching Android's `WorkspaceHeader` (`Graphite.kt`).
+/// Adapts gracefully to narrow screens and large Dynamic Type sizes.
+public struct WorkspaceHeader<Actions: View, TitleActions: View>: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    public let brandTitle: String
+    public let title: String
+    public let hostLabel: String
+    public let statusLabel: String
+    public let statusDot: Color
+    public let onHostTap: () -> Void
+    private let actions: Actions
+    private let titleActions: TitleActions
+
+    public init(
+        brandTitle: String = "LingerX",
+        title: String,
+        hostLabel: String,
+        statusLabel: String,
+        statusDot: Color,
+        onHostTap: @escaping () -> Void,
+        @ViewBuilder actions: () -> Actions = { EmptyView() },
+        @ViewBuilder titleActions: () -> TitleActions = { EmptyView() }
+    ) {
+        self.brandTitle = brandTitle
+        self.title = title
+        self.hostLabel = hostLabel
+        self.statusLabel = statusLabel
+        self.statusDot = statusDot
+        self.onHostTap = onHostTap
+        self.actions = actions()
+        self.titleActions = titleActions()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Text(brandTitle)
+                        .font(.system(size: 19, weight: .semibold))
+                        .tracking(-0.3)
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(1)
+                        .padding(.trailing, 4)
+                }
+                Button(action: onHostTap) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(statusDot)
+                            .frame(width: 7, height: 7)
+                        Text(hostLabel)
+                            .font(TownTypography.badge)
+                            .foregroundStyle(colors.inkSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        TownIcon(.townChevronDown, size: 12, tint: colors.inkMuted)
+                    }
+                    .frame(minHeight: TownSpacing.touchTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(hostLabel), \(statusLabel)")
+
+                Spacer(minLength: 4)
+                actions
+            }
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(title)
+                    .font(TownTypography.rootHeader)
+                    .tracking(-0.45)
+                    .foregroundStyle(colors.ink)
+                    .lineLimit(2)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                titleActions
+            }
+            .frame(minHeight: 46)
+        }
+        .padding(.leading, 17)
+        .padding(.trailing, 8)
+    }
+}
+
+/// Coral floating voice control (`#FF7262`) matching Scheme A Graphite Workbench.
+public struct FloatingCoralVoiceButton: View {
+    @Environment(\.townColors) private var colors
+
+    public let accessibilityLabel: String
+    public let action: () -> Void
+
+    public init(accessibilityLabel: String, action: @escaping () -> Void) {
+        self.accessibilityLabel = accessibilityLabel
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            TownIcon(.townWaveform, size: 22, tint: colors.onFill)
+                .frame(width: 54, height: 54)
+                .background(
+                    Circle()
+                        .fill(colors.voiceAction)
+                        .shadow(color: Color.black.opacity(colors.isDark ? 0.36 : 0.16), radius: 10, x: 0, y: 4)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+public struct TownToastBar: View {
+    @Environment(\.townColors) private var colors
+
+    public let message: String
+    public let isError: Bool
+    public let onDismiss: () -> Void
+
+    public init(message: String, isError: Bool = false, onDismiss: @escaping () -> Void) {
+        self.message = message
+        self.isError = isError
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(isError ? colors.dangerDot : colors.successDot)
+                .frame(width: 8, height: 8)
+            Text(message)
+                .font(TownTypography.meta)
+                .foregroundStyle(colors.ink)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                TownIcon(.townClose, size: 14, tint: colors.inkMuted)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                .fill(colors.surfaceElevated)
+                .overlay(
+                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                        .stroke(colors.borderHairline, lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(colors.isDark ? 0.40 : 0.12), radius: 12, x: 0, y: 4)
+        )
+    }
+}
+
+/// Desktop-matched blue-white settings profile cover (`profile_background.png`).
+public struct SettingsProfileCoverView: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    public let displayName: String
+    public let seed: String
+
+    public init(displayName: String, seed: String) {
+        self.displayName = displayName
+        self.seed = seed
+    }
+
+    public var body: some View {
+        if !dynamicTypeSize.isAccessibilitySize {
+            ZStack(alignment: .topLeading) {
+                Image("profile_background", bundle: .module)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 88)
+                    .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
+
+                HStack(alignment: .bottom, spacing: 12) {
+                    TownHumanInitialAvatarView(displayName: displayName, seed: seed, size: 54)
+                        .padding(3)
+                        .background(
+                            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                .fill(colors.canvas)
+                        )
+                    Text(displayName)
+                        .font(TownTypography.subScreenTitle)
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(1)
+                        .padding(.bottom, 6)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 12)
+                .padding(.top, 60)
+            }
+        }
+    }
+}
