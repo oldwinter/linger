@@ -443,6 +443,14 @@ func (s *Service) SweepInterruptedTasksForComputer(ctx context.Context, computer
 }
 
 func candidateLastActivityAt(candidate InterruptedTaskCandidate) time.Time {
+	if len(candidate.LatestInterruptFactPayload) > 0 {
+		var payload interruptFactPayloadView
+		if json.Unmarshal(candidate.LatestInterruptFactPayload, &payload) == nil {
+			if ts, ok := parseRFC3339Optional(payload.PreInterruptActivityAt); ok {
+				return ts.UTC()
+			}
+		}
+	}
 	var best time.Time
 	consider := func(ts time.Time) {
 		if ts.IsZero() {

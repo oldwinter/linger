@@ -28,3 +28,16 @@ func (a *App) onLocalComputerOnlineInterruptResume(_ context.Context, _ pgx.Tx, 
 	}
 	return nil
 }
+
+// onLocalComputerOfflineInterruptResume clears cached per-Computer online
+// settle timestamps when a Computer disconnects or requires upgrade so the
+// next reconnect enforces a fresh settle window and accurate staleness check.
+func (a *App) onLocalComputerOfflineInterruptResume(_ context.Context, computer agentruntimestate.LocalComputer) error {
+	if a == nil || computer.Status == "online" || strings.TrimSpace(computer.ComputerID) == "" {
+		return nil
+	}
+	if a.restartResume != nil {
+		a.restartResume.OnComputerOffline(computer.ComputerID)
+	}
+	return nil
+}

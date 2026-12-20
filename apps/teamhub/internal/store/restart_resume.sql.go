@@ -170,7 +170,6 @@ WHERE tenant_id = $1::text
   AND $2::text <> ''
   AND computer_id = $2::text
   AND reported_at >= $3::timestamptz - interval '5 seconds'
-  AND reported_at >= $3::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1
 `
@@ -230,25 +229,24 @@ SELECT id, tenant_id, computer_id, cause, reported_at, expires_at, consumed_at
 FROM restart_resume_shutdown_hints
 WHERE tenant_id = $1::text
   AND cause = 'manual_quit'
-  AND consumed_at IS NULL
+  AND (consumed_at IS NULL OR consumed_at >= $2::timestamptz)
   AND expires_at > clock_timestamp()
   AND computer_id <> ''
-  AND $2::text <> ''
-  AND computer_id = $2::text
-  AND reported_at >= $3::timestamptz - interval '5 seconds'
-  AND reported_at >= $3::timestamptz - interval '1 minute'
+  AND $3::text <> ''
+  AND computer_id = $3::text
+  AND reported_at >= $2::timestamptz - interval '5 seconds'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1
 `
 
 type GetLatestActiveManualQuitHintForTenantParams struct {
 	TenantID       string             `json:"tenant_id"`
-	ComputerID     string             `json:"computer_id"`
 	LastActivityAt pgtype.Timestamptz `json:"last_activity_at"`
+	ComputerID     string             `json:"computer_id"`
 }
 
 func (q *Queries) GetLatestActiveManualQuitHintForTenant(ctx context.Context, arg GetLatestActiveManualQuitHintForTenantParams) (RestartResumeShutdownHint, error) {
-	row := q.db.QueryRow(ctx, getLatestActiveManualQuitHintForTenant, arg.TenantID, arg.ComputerID, arg.LastActivityAt)
+	row := q.db.QueryRow(ctx, getLatestActiveManualQuitHintForTenant, arg.TenantID, arg.LastActivityAt, arg.ComputerID)
 	var i RestartResumeShutdownHint
 	err := row.Scan(
 		&i.ID,

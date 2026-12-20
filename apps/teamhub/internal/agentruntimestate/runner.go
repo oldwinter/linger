@@ -65,7 +65,7 @@ func (s *Service) ConnectLocalComputer(ctx context.Context, input ConnectLocalCo
 	if err != nil {
 		return ConnectLocalComputerResult{}, err
 	}
-	return executeLocalComputerTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (ConnectLocalComputerResult, *LocalComputerOwner, error) {
+	result, err := executeLocalComputerTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (ConnectLocalComputerResult, *LocalComputerOwner, error) {
 		current, err := queries.LockAgentRuntimeLocalComputer(ctx, input.ComputerID)
 		if isNoRows(err) || (err == nil && (current.Status == "removed" || current.OwnerTenantID != input.Owner.TenantID ||
 			current.OwnerActorID != input.Owner.OwnerActorID)) {
@@ -124,6 +124,10 @@ func (s *Service) ConnectLocalComputer(ctx context.Context, input ConnectLocalCo
 		}
 		return result, &computer.Owner, nil
 	})
+	if err == nil && result.Computer.Status != "online" {
+		s.notifyLocalComputerOffline(ctx, result.Computer)
+	}
+	return result, err
 }
 
 // TouchLocalComputer records a heartbeat, a disconnect, new Runtime
@@ -146,7 +150,7 @@ func (s *Service) TouchLocalComputer(ctx context.Context, input TouchLocalComput
 			return LocalComputer{}, err
 		}
 	}
-	return executeLocalComputerTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (LocalComputer, *LocalComputerOwner, error) {
+	computer, err := executeLocalComputerTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (LocalComputer, *LocalComputerOwner, error) {
 		current, err := queries.LockAgentRuntimeLocalComputer(ctx, input.ComputerID)
 		if isNoRows(err) || (err == nil && current.Status == "removed") {
 			return LocalComputer{}, nil, ErrNotFound
@@ -183,6 +187,10 @@ func (s *Service) TouchLocalComputer(ctx context.Context, input TouchLocalComput
 		}
 		return computer, &computer.Owner, nil
 	})
+	if err == nil && computer.Status != "online" {
+		s.notifyLocalComputerOffline(ctx, computer)
+	}
+	return computer, err
 }
 
 // localComputerChanged reports whether the Web's view of a Computer changed:
@@ -229,7 +237,7 @@ func (s *Service) RemoveLocalComputer(ctx context.Context, input LocalComputerCr
 	if !validComputerID(input.ComputerID) || !validOwner(input.Owner) {
 		return "", ErrInvalid
 	}
-	return executeLocalComputerTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (string, *LocalComputerOwner, error) {
+	status, err := executeLocalComputerTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (string, *LocalComputerOwner, error) {
 		row, err := queries.LockAgentRuntimeLocalComputer(ctx, input.ComputerID)
 		if isNoRows(err) || (err == nil && (row.OwnerTenantID != input.Owner.TenantID || row.OwnerActorID != input.Owner.OwnerActorID)) {
 			return "not_found", nil, nil
@@ -254,6 +262,14 @@ func (s *Service) RemoveLocalComputer(ctx context.Context, input LocalComputerCr
 		}
 		return "removed", &input.Owner, nil
 	})
+	if err == nil && status == "removed" {
+		s.notifyLocalComputerOffline(ctx, LocalComputer{
+			ComputerID: input.ComputerID,
+			Owner:      input.Owner,
+			Status:     "removed",
+		})
+	}
+	return status, err
 }
 
 // CreateLocalComputerEnrollment records a pending PKCE enrollment and returns

@@ -130,16 +130,21 @@ func ComputeLastActivityAt(
 // EligibilityInput captures all structured facts needed to evaluate whether an
 // interrupted Run should be auto-resumed, surfaced for manual CTA, or excluded.
 type EligibilityInput struct {
-	RunID                    string
-	RunStatus                string
-	ExecContextKind          string
-	ResolvedVisibilityKind   string
-	ServesChat               bool
-	InterruptedCause         string
-	LastActivityAt           time.Time
-	StartedAt                *time.Time
-	FinishedAt               *time.Time
-	Now                      time.Time
+	RunID                  string
+	RunStatus              string
+	ExecContextKind        string
+	ResolvedVisibilityKind string
+	ServesChat             bool
+	InterruptedCause       string
+	LastActivityAt         time.Time
+	StartedAt              *time.Time
+	FinishedAt             *time.Time
+	Now                    time.Time
+	// StalenessNow overrides Now solely for the StalenessWindowMinutes check
+	// (e.g. Computer reconnect time while a fresh recovery waits in the
+	// concurrency queue). Hard 24h ManualCTARetention expiry and NextEligibleAt
+	// always use real Now.
+	StalenessNow             time.Time
 	Settings                 Settings
 	SettleWindow             time.Duration
 	ContextTerminated        bool
@@ -313,7 +318,18 @@ func EvaluateEligibility(in EligibilityInput) EligibilityDecision {
 	if stalenessMinutes < MinStalenessWindowMinutes {
 		stalenessMinutes = DefaultStalenessWindowMinutes
 	}
-	if age > time.Duration(stalenessMinutes)*time.Minute {
+	stalenessNow := in.StalenessNow.UTC()
+	if stalenessNow.IsZero() || stalenessNow.After(now) {
+		stalenessNow = now
+	}
+	stalenessAge := time.Duration(0)
+	if !in.LastActivityAt.IsZero() {
+		stalenessAge = stalenessNow.Sub(in.LastActivityAt.UTC())
+		if stalenessAge < 0 {
+			stalenessAge = 0
+		}
+	}
+	if stalenessAge > time.Duration(stalenessMinutes)*time.Minute {
 		return EligibilityDecision{
 			State:             StateStaleManualOnly,
 			SuppressionReason: SuppressionStale,

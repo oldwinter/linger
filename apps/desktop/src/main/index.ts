@@ -577,9 +577,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       daemon.enterUpdateDrainConfirmed(reason),
     exitUpdateDrain: () => daemon.exitUpdateDrain(),
     stopTasksBeforeUpdate: async () => {
-      // Stop active Daemon operations with structured `update_install` rather
-      // than HTTP Room Run cancel (which sets `runs.canceled` and blocks
+      // Persist the structured force-switch update hint before terminating
+      // active Daemon operations so TeamHub attributes interrupted runs to
+      // update_install rather than an unconsumed manual_quit or generic crash,
+      // and avoid HTTP Room Run cancel (which sets `runs.canceled` and blocks
       // TeamHub's InterruptedTaskWatchdog from auto-resuming delegated Tasks).
+      await reportForceSwitch(config, webSessionCookie, log);
       await daemon.stopTasksAndTerminate(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON);
       return undefined;
     },

@@ -324,4 +324,31 @@ func TestEvaluateEligibilityRulesAndGuardrails(t *testing.T) {
 			t.Fatalf("post-manual-resume got %+v, want fresh attempt 1", d)
 		}
 	})
+
+	t.Run("StalenessNow preserves fresh concurrency-queued wave while enforcing overnight staleness and 24h ceiling", func(t *testing.T) {
+		in := base()
+		in.LastActivityAt = now.Add(-25 * time.Minute)
+		// Computer reconnected 15s after interruption; Bot waited 25m in concurrency queue.
+		in.StalenessNow = in.LastActivityAt.Add(15 * time.Second)
+		d := EvaluateEligibility(in)
+		if d.State != StateScheduled || d.AttemptNumber != 1 {
+			t.Fatalf("concurrency-queued fresh run got %+v, want scheduled", d)
+		}
+
+		// Overnight disconnect: Computer reconnected 10h after interruption -> stale!
+		overnight := in
+		overnight.LastActivityAt = now.Add(-11 * time.Hour)
+		overnight.StalenessNow = overnight.LastActivityAt.Add(10 * time.Hour)
+		if d2 := EvaluateEligibility(overnight); d2.State != StateStaleManualOnly || d2.SuppressionReason != SuppressionStale {
+			t.Fatalf("overnight reconnect got %+v, want stale_manual_only(stale)", d2)
+		}
+
+		// Hard 24h ManualCTARetention ceiling still expires against real Now.
+		expired := in
+		expired.LastActivityAt = now.Add(-25 * time.Hour)
+		expired.StalenessNow = expired.LastActivityAt.Add(15 * time.Second)
+		if d3 := EvaluateEligibility(expired); d3.State != StateExpired || d3.SuppressionReason != SuppressionExpired {
+			t.Fatalf("25h hard ceiling got %+v, want expired", d3)
+		}
+	})
 }

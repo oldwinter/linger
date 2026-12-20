@@ -914,10 +914,15 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	})
 	if a.taskExecutions != nil {
 		a.taskExecutions.SetInterruptRecoveryGate(a.restartResume)
+		a.restartResume.SetTaskSweep(func(ctx context.Context) error {
+			_, err := a.taskExecutions.SweepInterruptedTasks(ctx)
+			return err
+		})
 	}
 	runtimeState.OnLocalComputerOnline(a.agents.EnsureAnotherMe)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineGoogleDirect)
 	runtimeState.OnLocalComputerOnline(a.onLocalComputerOnlineInterruptResume)
+	runtimeState.OnLocalComputerOffline(a.onLocalComputerOfflineInterruptResume)
 	runtimeState.OnRunsInterrupted(a.restartResume.HandleInterruptedRuns)
 	runtimeState.OnAgentLocalWorkSettled(a.agents.ApplyPendingRuntimeSwitchIfIdle)
 	runtimeState.OnAgentLocalWorkSettled(a.restartResume.OnAgentWorkSettled)

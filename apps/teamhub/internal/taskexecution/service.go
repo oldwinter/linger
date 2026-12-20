@@ -70,6 +70,10 @@ func (s *Service) SetInterruptRecoveryGate(gate InterruptRecoveryGate) {
 	s.mu.Unlock()
 }
 
+type interruptTaskSettlementNotifier interface {
+	NoteTaskSettled(taskID string)
+}
+
 func (s *Service) getInterruptRecoveryGate() InterruptRecoveryGate {
 	if s == nil {
 		return nil
@@ -77,6 +81,13 @@ func (s *Service) getInterruptRecoveryGate() InterruptRecoveryGate {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.interruptRecoveryGate
+}
+
+func (s *Service) notifyInterruptTaskSettled(taskID string) {
+	gate := s.getInterruptRecoveryGate()
+	if notifier, ok := gate.(interruptTaskSettlementNotifier); ok {
+		notifier.NoteTaskSettled(taskID)
+	}
 }
 
 func (s *Service) CreateManagedGeneration(ctx context.Context, input CreateManagedGenerationInput) (CreateManagedGenerationResult, error) {

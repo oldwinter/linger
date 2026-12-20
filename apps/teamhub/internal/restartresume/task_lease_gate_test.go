@@ -151,3 +151,107 @@ func TestTaskLeaseGateFallbackTTLWhenDBUnavailable(t *testing.T) {
 		t.Fatal("expected fallback lease expired after taskLeaseFallbackTTL")
 	}
 }
+
+func TestNoteTaskSettledTriggersTaskSweepAndOnComputerOfflineClearsAnchor(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	sweepDone := make(chan struct{}, 2)
+	svc := New(nil, Options{
+		SettleWindow: 20 * time.Second,
+		StaggerMin:   -1,
+		StaggerMax:   -1,
+		Now:          func() time.Time { return base },
+		TaskSweep: func(_ context.Context) error {
+			sweepDone <- struct{}{}
+			return nil
+		},
+	})
+	defer svc.Close()
+
+	// Unrelated NoteTaskSettled does not trigger a spurious task sweep.
+	svc.NoteTaskSettled("never-tracked-task")
+	select {
+	case <-sweepDone:
+		t.Fatal("expected no task sweep for untracked task settlement")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	svc.NoteTaskDispatched(taskexecution.InterruptTaskDispatchRecord{
+		TaskID:       "task-settled-1",
+		TenantID:     "tenant-1",
+		ComputerID:   "comp-1",
+		AgentActorID: "agent-1",
+		DispatchedAt: base,
+	})
+	svc.NoteTaskSettled("task-settled-1")
+	select {
+	case <-sweepDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TaskSweep after NoteTaskSettled")
+	}
+
+	// Verify OnComputerOffline clears cached online anchor, sweep, and dispatch state.
+	onlineAt := base.Add(10 * time.Second)
+	svc.mu.Lock()
+	svc.computerOnlineAt["comp-1"] = onlineAt
+	svc.lastCompSweepAt["comp-1"] = onlineAt
+	svc.lastDispatchByComp["comp-1"] = onlineAt
+	svc.mu.Unlock()
+
+	if got := svc.effectiveStalenessNow("comp-1", base, base.Add(25*time.Minute)); !got.Equal(onlineAt) {
+		t.Fatalf("effectiveStalenessNow while online = %s, want %s", got, onlineAt)
+	}
+
+	svc.OnComputerOffline("comp-1")
+
+	nowLater := base.Add(25 * time.Minute)
+	if got := svc.effectiveStalenessNow("comp-1", base, nowLater); !got.Equal(nowLater) {
+		t.Fatalf("effectiveStalenessNow after offline = %s, want %s", got, nowLater)
+	}
+	svc.mu.Lock()
+	_, hasOnline := svc.computerOnlineAt["comp-1"]
+	_, hasSweep := svc.lastCompSweepAt["comp-1"]
+	_, hasDispatch := svc.lastDispatchByComp["comp-1"]
+	svc.mu.Unlock()
+	if hasOnline || hasSweep || hasDispatch {
+		t.Fatalf("expected OnComputerOffline to clear cached state, got online=%v sweep=%v dispatch=%v",
+			hasOnline, hasSweep, hasDispatch)
+	}
+}
+
+func TestStaggerFollowUpAndDelayedComputerSweepInvokeTaskSweep(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	sweepDone := make(chan struct{}, 4)
+	svc := New(nil, Options{
+		SettleWindow: 10 * time.Millisecond,
+		StaggerMin:   15 * time.Millisecond,
+		StaggerMax:   15 * time.Millisecond,
+		Now:          func() time.Time { return base },
+		TaskSweep: func(_ context.Context) error {
+			sweepDone <- struct{}{}
+			return nil
+		},
+	})
+	defer svc.Close()
+
+	svc.scheduleStaggerFollowUp()
+	select {
+	case <-sweepDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for scheduleStaggerFollowUp to invoke TaskSweep")
+	}
+
+	svc.mu.Lock()
+	svc.pendingCompSweeps["comp-1"] = struct{}{}
+	svc.wg.Add(1)
+	svc.mu.Unlock()
+	svc.runDelayedComputerSweep("tenant-1", "comp-1", 0)
+	select {
+	case <-sweepDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runDelayedComputerSweep to invoke TaskSweep")
+	}
+}

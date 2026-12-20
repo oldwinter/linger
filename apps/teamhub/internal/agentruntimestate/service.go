@@ -25,6 +25,7 @@ type Service struct {
 	memoryTidyDB             store.DBTX
 	hooksMu                  sync.RWMutex
 	onlineHooks              []LocalComputerOnlineHook
+	offlineHooks             []LocalComputerOfflineHook
 	workSettledHooks         []AgentLocalWorkSettledHook
 	reconcileHooks           []AgentWorkReconcileHook
 	interruptedHooks         []RunsInterruptedHook
@@ -280,6 +281,38 @@ type LocalComputerOnlineHook func(ctx context.Context, tx pgx.Tx, computer Local
 // Register hooks while wiring the application, before serving requests.
 func (s *Service) OnLocalComputerOnline(hook LocalComputerOnlineHook) {
 	s.onlineHooks = append(s.onlineHooks, hook)
+}
+
+// LocalComputerOfflineHook reacts after a Local Computer observation commits
+// a non-online status (offline, upgrade_required, or removed). It runs outside
+// the runtime-state transaction so downstream recovery state stays consistent
+// with committed PostgreSQL state.
+type LocalComputerOfflineHook func(ctx context.Context, computer LocalComputer) error
+
+// OnLocalComputerOffline subscribes a hook invoked when a Computer transitions
+// out of online status.
+func (s *Service) OnLocalComputerOffline(hook LocalComputerOfflineHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.offlineHooks = append(s.offlineHooks, hook)
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) notifyLocalComputerOffline(ctx context.Context, computer LocalComputer) {
+	if s == nil || computer.Status == "online" || strings.TrimSpace(computer.ComputerID) == "" {
+		return
+	}
+	s.hooksMu.RLock()
+	hooks := append([]LocalComputerOfflineHook(nil), s.offlineHooks...)
+	s.hooksMu.RUnlock()
+	for _, hook := range hooks {
+		if err := hook(ctx, computer); err != nil {
+			slog.WarnContext(ctx, "agent_runtime_state.computer_offline_hook_failed",
+				"computer_id", computer.ComputerID, "status", computer.Status, "error", err)
+		}
+	}
 }
 
 func (s *Service) runOnlineHooks(ctx context.Context, tx pgx.Tx, row store.RuntimeLocalComputer) error {

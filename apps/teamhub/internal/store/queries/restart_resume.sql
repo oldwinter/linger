@@ -59,7 +59,6 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND sqlc.arg(computer_id)::text <> ''
   AND computer_id = sqlc.arg(computer_id)::text
   AND reported_at >= sqlc.arg(run_started_at)::timestamptz - interval '5 seconds'
-  AND reported_at >= sqlc.arg(run_started_at)::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1;
 
@@ -68,13 +67,12 @@ SELECT id, tenant_id, computer_id, cause, reported_at, expires_at, consumed_at
 FROM restart_resume_shutdown_hints
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND cause = 'manual_quit'
-  AND consumed_at IS NULL
+  AND (consumed_at IS NULL OR consumed_at >= sqlc.arg(last_activity_at)::timestamptz)
   AND expires_at > clock_timestamp()
   AND computer_id <> ''
   AND sqlc.arg(computer_id)::text <> ''
   AND computer_id = sqlc.arg(computer_id)::text
   AND reported_at >= sqlc.arg(last_activity_at)::timestamptz - interval '5 seconds'
-  AND reported_at >= sqlc.arg(last_activity_at)::timestamptz - interval '1 minute'
 ORDER BY reported_at DESC, id DESC
 LIMIT 1;
 

@@ -327,11 +327,12 @@ type InterruptFactRecord struct {
 }
 
 type interruptFactPayloadView struct {
-	AutoResumeEligible    bool   `json:"auto_resume_eligible"`
-	InterruptAutoResume   bool   `json:"interrupt_auto_resume"`
-	InterruptReason       string `json:"interrupt_reason"`
-	InterruptTerminalCode string `json:"interrupt_terminal_code"`
-	ResumeAfter           string `json:"resume_after"`
+	AutoResumeEligible     bool   `json:"auto_resume_eligible"`
+	InterruptAutoResume    bool   `json:"interrupt_auto_resume"`
+	InterruptReason        string `json:"interrupt_reason"`
+	InterruptTerminalCode  string `json:"interrupt_terminal_code"`
+	ResumeAfter            string `json:"resume_after"`
+	PreInterruptActivityAt string `json:"pre_interrupt_activity_at"`
 }
 
 func isExplicitCancelInterruptPayload(view interruptFactPayloadView) bool {
