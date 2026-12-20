@@ -151,7 +151,7 @@ describe("Guard 68: Cloud/proxy passthrough and protected local Pi ModelQueue bo
           ),
         "apps/web/src/features/rooms/chat/live-run-capsule.tsx": (source) =>
           source.replace(
-            "...(showLocalWaitStage ? [{ id: 0 as const, label: t(m.phaseQueued) }] : []),",
+            /\.\.\.\(\s*showLocalWaitStage\s*\?[\s\S]*?:\s*\[\]\s*\),/,
             "{ id: 0, label: t(m.phaseQueued) },",
           ),
       },
