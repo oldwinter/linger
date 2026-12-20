@@ -1,0 +1,50 @@
+components:
+  schemas:
+    CommitmentExcerpt:
+      type: object
+      additionalProperties: false
+      required: [day, speaker, text]
+      properties:
+        day:
+          type: string
+          description: Local calendar day of this excerpt (YYYY-MM-DD).
+          pattern: '^\d{4}-\d{2}-\d{2}$'
+        speaker: { type: string, maxLength: 160 }
+        text: { type: string, minLength: 1, maxLength: 3000 }
+    CommitmentPreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [excerpts]
+      properties:
+        excerpts:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/CommitmentExcerpt"
+    CommitmentSuggestion:
+      type: object
+      additionalProperties: false
+      required: [index, quote, action, owner, due, ambiguous]
+      properties:
+        index: { type: integer, minimum: 0, maximum: 7 }
+        quote: { type: string, minLength: 1, maxLength: 3000 }
+        action: { type: string, minLength: 1, maxLength: 240 }
+        owner:
+          type: string
+          description: An explicitly named promisor in the quote, or empty for the speaker.
+          maxLength: 160
+        due:
+          type: string
+          description: Local calendar day (YYYY-MM-DD) or empty if unknown.
+        ambiguous: { type: boolean }
+    CommitmentPreviewResponse:
+      type: object
+      additionalProperties: false
+      required: [suggestions]
+      properties:
+        suggestions:
+          type: array
+          maxItems: 12
+          items:
+            $ref: "#/components/schemas/CommitmentSuggestion"

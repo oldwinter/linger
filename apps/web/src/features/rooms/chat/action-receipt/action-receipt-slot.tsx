@@ -2,6 +2,10 @@ import { lazy, Suspense } from "react";
 
 import { useVolatileAirlockRunReceipt } from "@/features/local-jury/volatile-airlock-store";
 
+import {
+  shouldShowActionReceipt,
+  useActionReceiptVisibility,
+} from "./action-receipt-preference";
 import { useMessageActionReceipt } from "./action-receipt-store";
 
 const AgentMessageAirlockReceiptBadge = lazy(async () => ({
@@ -35,7 +39,8 @@ export function AgentMessageActionReceiptSlot({
   readonly tenantId: string;
 }) {
   const receipt = useMessageActionReceipt(messageId);
-  if (!receipt) return null;
+  const visibility = useActionReceiptVisibility();
+  if (!receipt || !shouldShowActionReceipt(receipt, visibility)) return null;
   return (
     <Suspense fallback={null}>
       <ActionReceiptBar messageId={messageId} tenantId={tenantId} />

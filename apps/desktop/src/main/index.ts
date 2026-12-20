@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
 import {
   BrowserWindow,
   Menu,
@@ -789,12 +788,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       await updater.check();
       return { failed: updater.state().kind === "failed" };
     },
-    onManifestMissing: async ({ channel }) => {
-      if (channel === "stable") {
-        await updater.check();
-        return { failed: updater.state().kind === "failed" };
-      }
-      return { failed: false };
+    onManifestMissing: async () => {
+      // Schema 2 release channels remain the fallback when a Schema 3 app-
+      // manifest is missing, including `latest`'s Shell manifest at
+      // `latest/download/manifest.json`.
+      await updater.check();
+      return { failed: updater.state().kind === "failed" };
     },
     onCompatibleManifest: () => {
       updater.clearFailure();

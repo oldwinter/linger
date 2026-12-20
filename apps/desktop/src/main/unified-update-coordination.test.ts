@@ -29,7 +29,10 @@ import {
   DEFAULT_FEED_URL,
   RELEASE_TAG_PREFIX,
   compareVersions,
+  channelFeedUrls,
   desktopFeedUrls,
+  resolveDesktopReleaseChannel,
+  type ConfiguredUpdateChannel,
   type AppManifestV3,
 } from "./update-manifest.js";
 import {
@@ -89,6 +92,7 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
   async function createHarness(options: {
     shellVersion: string;
     isLocalMode?: boolean;
+    updateChannel?: ConfiguredUpdateChannel;
     feedBaseUrl?: string;
     install?: { kind: "app-bundle" } | { kind: "download" };
     platform?: NodeJS.Platform;
@@ -104,8 +108,15 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
     baseSha256?: string;
     baseSize?: number;
     updaterCheckDelayMs?: number;
+    bundleCheckDelayMs?: number;
     bundleCheckIntervalMs?: number;
     bundleRetryDelayMs?: number;
+    updateCooldownMs?: number;
+    lastUpdateInstall?: {
+      version: string;
+      installedAt: string;
+      forced?: boolean;
+    };
   }) {
     const feedBase = options.feedBaseUrl ?? DEFAULT_FEED_URL;
     const targetPlatform = options.platform ?? "darwin";
@@ -180,7 +191,10 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
           },
         }),
       );
-      const v2Urls = desktopFeedUrls(feedBase, "stable");
+      const v2Urls = desktopFeedUrls(
+        feedBase,
+        resolveDesktopReleaseChannel(options.updateChannel ?? "stable"),
+      );
       files.set(v2Urls.manifest.toString(), v2Bytes);
       files.set(
         v2Urls.signature.toString(),
@@ -213,9 +227,12 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
     };
 
     const config = new ConfigStore(path.join(root, "config.json"), {
-      updateChannel: "stable",
+      updateChannel: options.updateChannel ?? "stable",
       autoInstallUpdatesWhenIdle: false,
       installId: "coord-test-install",
+      ...(options.lastUpdateInstall
+        ? { lastUpdateInstall: options.lastUpdateInstall }
+        : {}),
     });
     const bus = new EventBus();
     const store = new BundleStoreModule({ home, target: "darwin-arm64" });
@@ -244,6 +261,9 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
       fetch: mockFetch,
       publicKey: publicPem,
       checkDelayMs: options.updaterCheckDelayMs ?? 60 * 60_000,
+      ...(options.updateCooldownMs !== undefined
+        ? { updateCooldownMs: options.updateCooldownMs }
+        : {}),
       downloadRetryDelayMs: 0,
       extract: async (archive, directory) => {
         const extracted = path.join(directory, "Linger.app");
@@ -259,7 +279,7 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
       target: "darwin-arm64",
       enabled: true,
       isLocalMode: () => isLocalMode,
-      checkDelayMs: 60 * 60_000,
+      checkDelayMs: options.bundleCheckDelayMs ?? 60 * 60_000,
       ...(options.bundleCheckIntervalMs !== undefined
         ? { checkIntervalMs: options.bundleCheckIntervalMs }
         : {}),
@@ -268,6 +288,9 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
         : {}),
       fetch: mockFetch,
       publicKey: publicPem,
+      ...(options.updateCooldownMs !== undefined
+        ? { updateCooldownMs: options.updateCooldownMs }
+        : {}),
       onShellUpgradeRequired: async ({ manifest, background }) => {
         if (
           manifest.shell &&
@@ -285,12 +308,9 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
         await updater.check();
         return { failed: updater.state().kind === "failed" };
       },
-      onManifestMissing: async ({ channel }) => {
-        if (channel === "stable") {
-          await updater.check();
-          return { failed: updater.state().kind === "failed" };
-        }
-        return { failed: false };
+      onManifestMissing: async () => {
+        await updater.check();
+        return { failed: updater.state().kind === "failed" };
       },
       onCompatibleManifest: () => {
         updater.clearFailure();
@@ -561,6 +581,70 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
       );
       expect(harness.requestedUrls).toContain(
         desktopFeedUrls(DEFAULT_FEED_URL, "stable").manifest.toString(),
+      );
+    } finally {
+      await harness.host.stop("quit");
+    }
+  });
+
+  it("falls back to the latest Schema 2 manifest when the latest Bundle channel has no Schema 3 manifest", async () => {
+    const harness = await createHarness({
+      shellVersion: "0.10.0",
+      updateChannel: "latest",
+      manifestV3: null,
+      manifestV2Version: "0.10.1",
+    });
+    try {
+      await checkDesktopUpdates({
+        updater: harness.updater,
+        bundleUpdater: harness.bundleUpdater,
+      });
+
+      expect(harness.bundleUpdater.state()).toEqual({ kind: "idle" });
+      expect(harness.updater.state()).toEqual({
+        kind: "ready",
+        version: "0.10.1",
+      });
+      expect(harness.requestedUrls).toContain(
+        channelFeedUrls(DEFAULT_FEED_URL, "canary").manifest.toString(),
+      );
+      expect(harness.requestedUrls).toContain(
+        desktopFeedUrls(DEFAULT_FEED_URL, "latest").manifest.toString(),
+      );
+    } finally {
+      await harness.host.stop("quit");
+    }
+  });
+
+  it("recovers the automatic BundleUpdater poll after install cooldown through the latest Schema 2 manifest", async () => {
+    const harness = await createHarness({
+      shellVersion: "0.10.0",
+      updateChannel: "latest",
+      manifestV3: null,
+      manifestV2Version: "0.10.1",
+      updaterCheckDelayMs: 60 * 60_000,
+      bundleCheckDelayMs: 10,
+      bundleCheckIntervalMs: 60 * 60_000,
+      updateCooldownMs: 50,
+      lastUpdateInstall: {
+        version: "0.10.0",
+        installedAt: new Date().toISOString(),
+      },
+    });
+    try {
+      await vi.waitFor(
+        () => {
+          expect(harness.updater.state()).toEqual({
+            kind: "ready",
+            version: "0.10.1",
+          });
+        },
+        { timeout: 2_000, interval: 10 },
+      );
+
+      expect(harness.bundleUpdater.state()).toEqual({ kind: "idle" });
+      expect(harness.requestedUrls).toContain(
+        desktopFeedUrls(DEFAULT_FEED_URL, "latest").manifest.toString(),
       );
     } finally {
       await harness.host.stop("quit");

@@ -810,6 +810,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/batch-rows": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List explicit loopback chat models for an active Agent owned by the caller. */
+    get: operations["listBatchRowModels"];
+    put?: never;
+    /**
+     * Generate one text result from an explicitly selected local model without tools.
+     * @description Each Idempotency-Key identifies one attempt (batch UUID, one-based row 1-100 and attempt 1-3, separated by dots). A spent key returns 409 even after a disconnect.
+     */
+    post: operations["runBatchRow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview": {
     parameters: {
       query?: never;
@@ -6727,6 +6751,28 @@ export interface paths {
     put?: never;
     /** Promote one shadow rule to active, so it decides from the next judgment on. */
     post: operations["promoteProactiveRule"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/commitment-preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Preview possible commitments in selected excerpts with the host's local model.
+     * @description Host owner only. Stateless, tool-free, and limited to 8000 characters across excerpts. Never contacts a cloud provider, creates tasks, or sends reminders.
+     */
+    post: operations["previewCommitments"];
     delete?: never;
     options?: never;
     head?: never;
@@ -22446,6 +22492,28 @@ export interface components {
     ProactiveRuleMandateRequest: {
       mandate: components["schemas"]["ProactiveMandate"];
     };
+    CommitmentExcerpt: {
+      /** @description Local calendar day of this excerpt (YYYY-MM-DD). */
+      day: string;
+      speaker: string;
+      text: string;
+    };
+    CommitmentPreviewRequest: {
+      excerpts: components["schemas"]["CommitmentExcerpt"][];
+    };
+    CommitmentSuggestion: {
+      index: number;
+      quote: string;
+      action: string;
+      /** @description An explicitly named promisor in the quote, or empty for the speaker. */
+      owner: string;
+      /** @description Local calendar day (YYYY-MM-DD) or empty if unknown. */
+      due: string;
+      ambiguous: boolean;
+    };
+    CommitmentPreviewResponse: {
+      suggestions: components["schemas"]["CommitmentSuggestion"][];
+    };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
       title: string;
@@ -29523,6 +29591,80 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listBatchRowModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Agent revision and available local model IDs. An offline endpoint returns an empty list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            models: string[];
+            /** Format: int64 */
+            revision: number;
+          };
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  runBatchRow: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Single-use attempt key. Previously claimed attempts return 409 without generating again. */
+        "Idempotency-Key": components["schemas"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          model: string;
+          prompt: string;
+          /** Format: int64 */
+          revision: number;
+        };
+      };
+    };
+    responses: {
+      /** @description Plain text output for this row. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            result: string;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getHelperOverview: {
@@ -39940,6 +40082,37 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  previewCommitments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CommitmentPreviewRequest"];
+      };
+    };
+    responses: {
+      /** @description Grounded suggestions for the Human to review. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CommitmentPreviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   hideMeeting: {

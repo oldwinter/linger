@@ -19058,6 +19058,38 @@ type CliActionDiffItem struct {
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
 
+// CommitmentExcerpt defines model for CommitmentExcerpt.
+type CommitmentExcerpt struct {
+	// Day Local calendar day of this excerpt (YYYY-MM-DD).
+	Day     string `json:"day"`
+	Speaker string `json:"speaker"`
+	Text    string `json:"text"`
+}
+
+// CommitmentPreviewRequest defines model for CommitmentPreviewRequest.
+type CommitmentPreviewRequest struct {
+	Excerpts []CommitmentExcerpt `json:"excerpts"`
+}
+
+// CommitmentPreviewResponse defines model for CommitmentPreviewResponse.
+type CommitmentPreviewResponse struct {
+	Suggestions []CommitmentSuggestion `json:"suggestions"`
+}
+
+// CommitmentSuggestion defines model for CommitmentSuggestion.
+type CommitmentSuggestion struct {
+	Action    string `json:"action"`
+	Ambiguous bool   `json:"ambiguous"`
+
+	// Due Local calendar day (YYYY-MM-DD) or empty if unknown.
+	Due   string `json:"due"`
+	Index int    `json:"index"`
+
+	// Owner An explicitly named promisor in the quote, or empty for the speaker.
+	Owner string `json:"owner"`
+	Quote string `json:"quote"`
+}
+
 // CommuteBriefing defines model for CommuteBriefing.
 type CommuteBriefing struct {
 	// Days Rolling number of 24-hour periods ending now.
@@ -36587,6 +36619,19 @@ type GetTenantAgentAvatarImageParams struct {
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
+// RunBatchRowJSONBody defines parameters for RunBatchRow.
+type RunBatchRowJSONBody struct {
+	Model    string `json:"model"`
+	Prompt   string `json:"prompt"`
+	Revision int64  `json:"revision"`
+}
+
+// RunBatchRowParams defines parameters for RunBatchRow.
+type RunBatchRowParams struct {
+	// IdempotencyKey Single-use attempt key. Previously claimed attempts return 409 without generating again.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListAgentExternalAskersParams defines parameters for ListAgentExternalAskers.
 type ListAgentExternalAskersParams struct {
 	IncludeRevoked *bool `form:"include_revoked,omitempty" json:"include_revoked,omitempty"`
@@ -37525,6 +37570,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
 
+// RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
+type RunBatchRowJSONRequestBody RunBatchRowJSONBody
+
 // ExportTenantAgentPackageJSONRequestBody defines body for ExportTenantAgentPackage for application/json ContentType.
 type ExportTenantAgentPackageJSONRequestBody = AgentPackageExportRequest
 
@@ -37824,6 +37872,9 @@ type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
 
 // CreateTenantSharedMcpServerJSONRequestBody defines body for CreateTenantSharedMcpServer for application/json ContentType.
 type CreateTenantSharedMcpServerJSONRequestBody = AgentMcpServerCreateRequest
+
+// PreviewCommitmentsJSONRequestBody defines body for PreviewCommitments for application/json ContentType.
+type PreviewCommitmentsJSONRequestBody = CommitmentPreviewRequest
 
 // CreateTenantMyDocumentFolderJSONRequestBody defines body for CreateTenantMyDocumentFolder for application/json ContentType.
 type CreateTenantMyDocumentFolderJSONRequestBody = DocumentFolderCreateRequest

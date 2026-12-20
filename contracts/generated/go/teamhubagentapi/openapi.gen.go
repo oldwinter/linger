@@ -775,13 +775,13 @@ func (e AgentDispatchResponseMode) Valid() bool {
 
 // Defines values for AgentDispatchResponseStatus.
 const (
-	Running AgentDispatchResponseStatus = "running"
+	AgentDispatchResponseStatusRunning AgentDispatchResponseStatus = "running"
 )
 
 // Valid indicates whether the value is a known member of the AgentDispatchResponseStatus enum.
 func (e AgentDispatchResponseStatus) Valid() bool {
 	switch e {
-	case Running:
+	case AgentDispatchResponseStatusRunning:
 		return true
 	default:
 		return false
@@ -2285,6 +2285,180 @@ func (e AgentSendTaskResponseDelivery) Valid() bool {
 	case AgentTaskDeliveryStarted:
 		return true
 	case AgentTaskDeliverySteered:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatComparisonMessageAuthorKind.
+const (
+	AgentSideChatComparisonMessageAuthorKindAgent AgentSideChatComparisonMessageAuthorKind = "agent"
+	AgentSideChatComparisonMessageAuthorKindHuman AgentSideChatComparisonMessageAuthorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatComparisonMessageAuthorKind enum.
+func (e AgentSideChatComparisonMessageAuthorKind) Valid() bool {
+	switch e {
+	case AgentSideChatComparisonMessageAuthorKindAgent:
+		return true
+	case AgentSideChatComparisonMessageAuthorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatCreateRequestReasoningEffortOverride.
+const (
+	AgentSideChatCreateRequestReasoningEffortOverrideHigh    AgentSideChatCreateRequestReasoningEffortOverride = "high"
+	AgentSideChatCreateRequestReasoningEffortOverrideLow     AgentSideChatCreateRequestReasoningEffortOverride = "low"
+	AgentSideChatCreateRequestReasoningEffortOverrideMax     AgentSideChatCreateRequestReasoningEffortOverride = "max"
+	AgentSideChatCreateRequestReasoningEffortOverrideMedium  AgentSideChatCreateRequestReasoningEffortOverride = "medium"
+	AgentSideChatCreateRequestReasoningEffortOverrideMinimal AgentSideChatCreateRequestReasoningEffortOverride = "minimal"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatCreateRequestReasoningEffortOverride enum.
+func (e AgentSideChatCreateRequestReasoningEffortOverride) Valid() bool {
+	switch e {
+	case AgentSideChatCreateRequestReasoningEffortOverrideHigh:
+		return true
+	case AgentSideChatCreateRequestReasoningEffortOverrideLow:
+		return true
+	case AgentSideChatCreateRequestReasoningEffortOverrideMax:
+		return true
+	case AgentSideChatCreateRequestReasoningEffortOverrideMedium:
+		return true
+	case AgentSideChatCreateRequestReasoningEffortOverrideMinimal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatEphemeralFilter.
+const (
+	Exclude AgentSideChatEphemeralFilter = "exclude"
+	Include AgentSideChatEphemeralFilter = "include"
+	Only    AgentSideChatEphemeralFilter = "only"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatEphemeralFilter enum.
+func (e AgentSideChatEphemeralFilter) Valid() bool {
+	switch e {
+	case Exclude:
+		return true
+	case Include:
+		return true
+	case Only:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatKind.
+const (
+	Btw      AgentSideChatKind = "btw"
+	Standard AgentSideChatKind = "standard"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatKind enum.
+func (e AgentSideChatKind) Valid() bool {
+	switch e {
+	case Btw:
+		return true
+	case Standard:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatRecapMessageAuthorKind.
+const (
+	AgentSideChatRecapMessageAuthorKindAgent AgentSideChatRecapMessageAuthorKind = "agent"
+	AgentSideChatRecapMessageAuthorKindHuman AgentSideChatRecapMessageAuthorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatRecapMessageAuthorKind enum.
+func (e AgentSideChatRecapMessageAuthorKind) Valid() bool {
+	switch e {
+	case AgentSideChatRecapMessageAuthorKindAgent:
+		return true
+	case AgentSideChatRecapMessageAuthorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatRunState.
+const (
+	AgentSideChatRunStateIdle    AgentSideChatRunState = "idle"
+	AgentSideChatRunStateRunning AgentSideChatRunState = "running"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatRunState enum.
+func (e AgentSideChatRunState) Valid() bool {
+	switch e {
+	case AgentSideChatRunStateIdle:
+		return true
+	case AgentSideChatRunStateRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatSummaryReasoningEffortOverride.
+const (
+	AgentSideChatSummaryReasoningEffortOverrideHigh    AgentSideChatSummaryReasoningEffortOverride = "high"
+	AgentSideChatSummaryReasoningEffortOverrideLow     AgentSideChatSummaryReasoningEffortOverride = "low"
+	AgentSideChatSummaryReasoningEffortOverrideMax     AgentSideChatSummaryReasoningEffortOverride = "max"
+	AgentSideChatSummaryReasoningEffortOverrideMedium  AgentSideChatSummaryReasoningEffortOverride = "medium"
+	AgentSideChatSummaryReasoningEffortOverrideMinimal AgentSideChatSummaryReasoningEffortOverride = "minimal"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatSummaryReasoningEffortOverride enum.
+func (e AgentSideChatSummaryReasoningEffortOverride) Valid() bool {
+	switch e {
+	case AgentSideChatSummaryReasoningEffortOverrideHigh:
+		return true
+	case AgentSideChatSummaryReasoningEffortOverrideLow:
+		return true
+	case AgentSideChatSummaryReasoningEffortOverrideMax:
+		return true
+	case AgentSideChatSummaryReasoningEffortOverrideMedium:
+		return true
+	case AgentSideChatSummaryReasoningEffortOverrideMinimal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentSideChatUpdateRequestReasoningEffortOverride.
+const (
+	AgentSideChatUpdateRequestReasoningEffortOverrideHigh    AgentSideChatUpdateRequestReasoningEffortOverride = "high"
+	AgentSideChatUpdateRequestReasoningEffortOverrideLow     AgentSideChatUpdateRequestReasoningEffortOverride = "low"
+	AgentSideChatUpdateRequestReasoningEffortOverrideMax     AgentSideChatUpdateRequestReasoningEffortOverride = "max"
+	AgentSideChatUpdateRequestReasoningEffortOverrideMedium  AgentSideChatUpdateRequestReasoningEffortOverride = "medium"
+	AgentSideChatUpdateRequestReasoningEffortOverrideMinimal AgentSideChatUpdateRequestReasoningEffortOverride = "minimal"
+)
+
+// Valid indicates whether the value is a known member of the AgentSideChatUpdateRequestReasoningEffortOverride enum.
+func (e AgentSideChatUpdateRequestReasoningEffortOverride) Valid() bool {
+	switch e {
+	case AgentSideChatUpdateRequestReasoningEffortOverrideHigh:
+		return true
+	case AgentSideChatUpdateRequestReasoningEffortOverrideLow:
+		return true
+	case AgentSideChatUpdateRequestReasoningEffortOverrideMax:
+		return true
+	case AgentSideChatUpdateRequestReasoningEffortOverrideMedium:
+		return true
+	case AgentSideChatUpdateRequestReasoningEffortOverrideMinimal:
 		return true
 	default:
 		return false
@@ -5890,22 +6064,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	WorkItemPriorityHigh   WorkItemPriority = "high"
-	WorkItemPriorityLow    WorkItemPriority = "low"
-	WorkItemPriorityMedium WorkItemPriority = "medium"
-	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+	High   WorkItemPriority = "high"
+	Low    WorkItemPriority = "low"
+	Medium WorkItemPriority = "medium"
+	Urgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case WorkItemPriorityHigh:
+	case High:
 		return true
-	case WorkItemPriorityLow:
+	case Low:
 		return true
-	case WorkItemPriorityMedium:
+	case Medium:
 		return true
-	case WorkItemPriorityUrgent:
+	case Urgent:
 		return true
 	default:
 		return false
@@ -10081,6 +10255,211 @@ type AgentSetDocumentTitleSemanticOperation struct {
 	Kind  string `json:"kind"`
 	Title string `json:"title"`
 }
+
+// AgentSideChatCompareRequest defines model for AgentSideChatCompareRequest.
+type AgentSideChatCompareRequest struct {
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// SideChatId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatId Id `json:"side_chat_id"`
+
+	// Unredacted Only honored for an AnotherMe invocation outside restricted contexts.
+	Unredacted *bool `json:"unredacted,omitempty"`
+}
+
+// AgentSideChatComparison defines model for AgentSideChatComparison.
+type AgentSideChatComparison struct {
+	Branch  []AgentSideChatComparisonMessage `json:"branch"`
+	Context []AgentSideChatComparisonMessage `json:"context"`
+	Main    []AgentSideChatComparisonMessage `json:"main"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+}
+
+// AgentSideChatComparisonMessage defines model for AgentSideChatComparisonMessage.
+type AgentSideChatComparisonMessage struct {
+	AuthorKind AgentSideChatComparisonMessageAuthorKind `json:"author_kind"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id   Id     `json:"id"`
+	Text string `json:"text"`
+}
+
+// AgentSideChatComparisonMessageAuthorKind defines model for AgentSideChatComparisonMessage.AuthorKind.
+type AgentSideChatComparisonMessageAuthorKind string
+
+// AgentSideChatCreateRequest defines model for AgentSideChatCreateRequest.
+type AgentSideChatCreateRequest struct {
+	BranchRequestId *string `json:"branch_request_id,omitempty"`
+	Ephemeral       *bool   `json:"ephemeral,omitempty"`
+
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id     `json:"forked_from_message_id,omitempty"`
+	InitialPrompt       *string `json:"initial_prompt,omitempty"`
+
+	// Kind Side Chat variant.
+	Kind                    *AgentSideChatKind                                 `json:"kind,omitempty"`
+	OperationId             *string                                            `json:"operation_id,omitempty"`
+	ReasoningEffortOverride *AgentSideChatCreateRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// TargetAgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetAgentActorId *Id     `json:"target_agent_actor_id,omitempty"`
+	Title              *string `json:"title,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// AgentSideChatCreateRequestReasoningEffortOverride defines model for AgentSideChatCreateRequest.ReasoningEffortOverride.
+type AgentSideChatCreateRequestReasoningEffortOverride string
+
+// AgentSideChatDeleteRequest defines model for AgentSideChatDeleteRequest.
+type AgentSideChatDeleteRequest struct {
+	OperationId *string `json:"operation_id,omitempty"`
+	Rationale   *string `json:"rationale,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// SideChatId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatId Id `json:"side_chat_id"`
+}
+
+// AgentSideChatEphemeralFilter defines model for AgentSideChatEphemeralFilter.
+type AgentSideChatEphemeralFilter string
+
+// AgentSideChatKind Side Chat variant.
+type AgentSideChatKind string
+
+// AgentSideChatList defines model for AgentSideChatList.
+type AgentSideChatList struct {
+	Items []AgentSideChatSummary `json:"items"`
+}
+
+// AgentSideChatListRequest defines model for AgentSideChatListRequest.
+type AgentSideChatListRequest struct {
+	Ephemeral       *AgentSideChatEphemeralFilter `json:"ephemeral,omitempty"`
+	IncludeArchived *bool                         `json:"include_archived,omitempty"`
+
+	// Kind Side Chat variant.
+	Kind *AgentSideChatKind `json:"kind,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// AgentSideChatRecapMessage defines model for AgentSideChatRecapMessage.
+type AgentSideChatRecapMessage struct {
+	AuthorKind AgentSideChatRecapMessageAuthorKind `json:"author_kind"`
+	Body       string                              `json:"body"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+}
+
+// AgentSideChatRecapMessageAuthorKind defines model for AgentSideChatRecapMessage.AuthorKind.
+type AgentSideChatRecapMessageAuthorKind string
+
+// AgentSideChatRecapRequest defines model for AgentSideChatRecapRequest.
+type AgentSideChatRecapRequest struct {
+	Archive     *bool   `json:"archive,omitempty"`
+	OperationId *string `json:"operation_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// SideChatId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatId Id      `json:"side_chat_id"`
+	Steer      *bool   `json:"steer,omitempty"`
+	Summary    *string `json:"summary,omitempty"`
+}
+
+// AgentSideChatRecapResult defines model for AgentSideChatRecapResult.
+type AgentSideChatRecapResult struct {
+	DowngradedToQueue *bool `json:"downgraded_to_queue,omitempty"`
+
+	// LocalRunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LocalRunId *Id                       `json:"local_run_id,omitempty"`
+	Message    AgentSideChatRecapMessage `json:"message"`
+	SideChat   AgentSideChatSummary      `json:"side_chat"`
+	Steered    *bool                     `json:"steered,omitempty"`
+}
+
+// AgentSideChatRunState Current execution state of the Side Chat.
+type AgentSideChatRunState string
+
+// AgentSideChatSummary defines model for AgentSideChatSummary.
+type AgentSideChatSummary struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
+	// BoundWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BoundWorkItemId *Id `json:"bound_work_item_id,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+	Ephemeral *bool     `json:"ephemeral,omitempty"`
+
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                      Id                                           `json:"id"`
+	MemoryExcluded          *bool                                        `json:"memory_excluded,omitempty"`
+	MuteNotifications       *bool                                        `json:"mute_notifications,omitempty"`
+	ReasoningEffortOverride *AgentSideChatSummaryReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
+
+	// RunState Current execution state of the Side Chat.
+	RunState AgentSideChatRunState `json:"run_state"`
+
+	// SideChatKind Side Chat variant.
+	SideChatKind *AgentSideChatKind `json:"side_chat_kind,omitempty"`
+
+	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId           Id     `json:"tenant_id"`
+	Title              string `json:"title"`
+	UnreadMessageCount int64  `json:"unread_message_count"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// AgentSideChatSummaryReasoningEffortOverride defines model for AgentSideChatSummary.ReasoningEffortOverride.
+type AgentSideChatSummaryReasoningEffortOverride string
+
+// AgentSideChatUpdateRequest defines model for AgentSideChatUpdateRequest.
+type AgentSideChatUpdateRequest struct {
+	Archived                     *bool                                              `json:"archived,omitempty"`
+	ClearReasoningEffortOverride *bool                                              `json:"clear_reasoning_effort_override,omitempty"`
+	OperationId                  *string                                            `json:"operation_id,omitempty"`
+	Promote                      *bool                                              `json:"promote,omitempty"`
+	ReasoningEffortOverride      *AgentSideChatUpdateRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// SideChatId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatId Id      `json:"side_chat_id"`
+	Title      *string `json:"title,omitempty"`
+}
+
+// AgentSideChatUpdateRequestReasoningEffortOverride defines model for AgentSideChatUpdateRequest.ReasoningEffortOverride.
+type AgentSideChatUpdateRequestReasoningEffortOverride string
 
 // AgentSidebarCollapseRequest defines model for AgentSidebarCollapseRequest.
 type AgentSidebarCollapseRequest struct {
@@ -14519,6 +14898,24 @@ type UpsertAgentWatchPrRoutineJSONRequestBody = AgentWatchPrRoutineRequest
 
 // StopAgentWatchPrRoutineJSONRequestBody defines body for StopAgentWatchPrRoutine for application/json ContentType.
 type StopAgentWatchPrRoutineJSONRequestBody = AgentStopWatchPrRoutineRequest
+
+// CompareAgentSideChatJSONRequestBody defines body for CompareAgentSideChat for application/json ContentType.
+type CompareAgentSideChatJSONRequestBody = AgentSideChatCompareRequest
+
+// CreateAgentSideChatJSONRequestBody defines body for CreateAgentSideChat for application/json ContentType.
+type CreateAgentSideChatJSONRequestBody = AgentSideChatCreateRequest
+
+// DeleteAgentSideChatJSONRequestBody defines body for DeleteAgentSideChat for application/json ContentType.
+type DeleteAgentSideChatJSONRequestBody = AgentSideChatDeleteRequest
+
+// ListAgentSideChatsJSONRequestBody defines body for ListAgentSideChats for application/json ContentType.
+type ListAgentSideChatsJSONRequestBody = AgentSideChatListRequest
+
+// RecapAgentSideChatJSONRequestBody defines body for RecapAgentSideChat for application/json ContentType.
+type RecapAgentSideChatJSONRequestBody = AgentSideChatRecapRequest
+
+// UpdateAgentSideChatJSONRequestBody defines body for UpdateAgentSideChat for application/json ContentType.
+type UpdateAgentSideChatJSONRequestBody = AgentSideChatUpdateRequest
 
 // SetAgentSidebarCollapseJSONRequestBody defines body for SetAgentSidebarCollapse for application/json ContentType.
 type SetAgentSidebarCollapseJSONRequestBody = AgentSidebarCollapseRequest

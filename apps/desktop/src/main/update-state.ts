@@ -225,7 +225,7 @@ export function mergeDesktopUpdateState({
  * Coordinates an update check through a single decision source. When
  * `bundleUpdater` actively manages local V2 updates, it inspects signed
  * `app-manifest.json` first and triggers `updater` only if a full Shell
- * upgrade is required or no Schema 3 manifest exists on the stable feed.
+ * upgrade is required or no Schema 3 manifest exists on the selected feed.
  * Otherwise falls back directly to `updater.check()`.
  */
 export async function checkDesktopUpdates({

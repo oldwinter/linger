@@ -1,6 +1,6 @@
 # 02 · 界面导览、极简模式与专家模式
 
-LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专注，需要同时管理多个助手、终端、任务看板和自动化例程时，可随时切换到专家模式并按需固定常用工具。本章全面介绍双模式机制、三栏布局、实时活动中心、快捷键体系以及桌面端专属能力。
+LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专注，需要同时管理多个助手、终端、任务看板和自动化时，可随时切换到专家模式并按需固定常用工具。本章全面介绍双模式机制、三栏布局、实时活动中心、快捷键体系以及桌面端专属能力。
 
 ## 极简模式与专家模式
 
@@ -16,7 +16,7 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 ### 智能渐进推荐与无损预览
 
-在极简模式下，当你开始高频使用 **Routines、Terminals 或 Collaboration** 等进阶工具（例如在近 7 天内跨至少 2 天累计完成 3 次以上操作）时，界面会温和提示是否尝试专家工作台：
+在极简模式下，当你开始高频使用 **Automations、Terminals 或 Collaboration** 等进阶工具（例如在近 7 天内跨至少 2 天累计完成 3 次以上操作）时，界面会温和提示是否尝试专家工作台：
 
 - **Preview Expert mode（预览专家模式）**：立即以专家模式布局体验完整工作台，顶部显示 `Previewing Expert mode · Default unchanged` 提示条；你可以随时点 **Set as default** 永久切换，或点 **Back to Simple** 一键回到极简模式。
 - **Stay in Simple（留在极简模式）**：明确选择留在极简模式后，系统会静默记录偏好，不再重复打扰。
@@ -32,6 +32,8 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 
 在专家模式下，LingerX 主窗口由 **左侧主导航栏 + 次级列表栏（消息列表 / Live Center / 设置导航）+ 中央主内容区 + 右侧多标签工作面板** 构成。
 
+Windows 桌面端的原生标题栏按钮现在叠加在完整工作区顶部，并随当前主题显示。工具栏会为标题栏按钮保留可拖拽和点击空间，窄窗口、折叠侧栏和内存提示也沿用同一布局。macOS、Linux 和独立 Web 版保持各自原有的窗口样式。
+
 ### 左侧主导航栏（可定制）
 
 左侧最外侧的图标主导航栏（Primary Navigation Rail）支持拖拽排序、移动至底部工具区（Utility）或收纳进 **More** 折叠菜单（核心项 **Messages** 始终锁定可见）。打开「更多」里的工具时，导航栏会临时显示当前页。想长期保留它，在「更多 › 自定义导航」中选择主导航或底部工具区。已有自定义顺序和收纳位置会保留，重置后才使用新的默认布局。
@@ -44,7 +46,7 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 | **Pulse（Personal Pulse）**      | `/t/:tenantId/moments`（含 `ideas` / `goals`）     | 更多                 | 个人动态脉搏、灵感记录与目标追踪                                                  |
 | **Wiki**                         | `/t/:tenantId/library/wiki`                        | 更多                 | 个人知识图谱、Living Wiki 页面与演进差异对比                                      |
 | **Dashboard（Work Items）**      | `/t/:tenantId/dashboard`                           | 更多                 | 工作项看板与并排对比视图（`/dashboard/side-by-side`）                             |
-| **Routines**                     | `/t/:tenantId/routines`                            | 更多                 | 全局定时任务、事件监听与 PR 监控管理中心                                          |
+| **Automations（自动化）**        | `/t/:tenantId/automations`                         | 更多                 | 全局定时任务、事件监听与 PR 监控管理中心，旧 `/routines` 链接会自动跳转           |
 | **Connectors（Apps）**           | `/t/:tenantId/apps`                                | 更多                 | 外部应用连接器、Provider Keys 与 Webhooks（`?tab=webhooks`）                      |
 | **Briefing**                     | `/t/:tenantId/briefing`（及 `/t/:tenantId/radio`） | 隐藏（需 Labs 开启） | **Labs**：Soundscape & World Radio（3D 地球电台）、Bot FM、通勤播客简报与会议教练 |
 | **Live Studio**                  | `/t/:tenantId/studio`                              | 隐藏（需 Labs 开启） | **Labs**：2.5D 微型办公室雷达与延时回顾                                           |
@@ -58,7 +60,7 @@ LingerX 采用**渐进式双模式界面设计**：日常对话保持简洁专�
 Android 手机的模式偏好单独保存。专家模式的底栏保留会话、实时中心、资料库和更多。「工作」从「更多」进入，打开后会在底栏标出当前位置。点会话搜索可展开筛选，已选筛选会持续显示。
 
 > [!NOTE]
-> 前往 **Settings › Core Modules**（`/t/:tenantId/settings/modules`）可在**不删除任何数据**的前提下按需关闭成熟的内置核心模块（如 `Routines`、`Wiki`、`Pulse`、`Dashboard`、`Connectors`、`Room Deck` 等），关闭后对应的主导航入口与后台服务会立即隐藏并释放资源（详见 [05 · 核心模块生命周期开关CoreModules](./05-terminal-and-power-features.md#核心模块生命周期开关coremodules)）。
+> 前往 **Settings › Core Modules**（`/t/:tenantId/settings/modules`）可在**不删除任何数据**的前提下按需关闭成熟的内置核心模块（如 `Automations`、`Wiki`、`Pulse`、`Dashboard`、`Connectors`、`Room Deck` 等），关闭后对应的主导航入口与后台服务会立即隐藏并释放资源（详见 [05 · 核心模块生命周期开关CoreModules](./05-terminal-and-power-features.md#核心模块生命周期开关coremodules)）。
 
 此外，还可以直接访问几个特色发现页（通过 Jump 或侧栏入口进入）：
 
@@ -97,15 +99,15 @@ Android 手机的模式偏好单独保存。专家模式的底栏保留会话、
 
 ### 右侧多标签工作面板与任务侧栏
 
-在任意 Room 中打开线程回复、文件预览、助手详情、后台任务、例程、协同面板或集成终端时，内容会在右侧多标签侧栏中展开：
+在任意 Room 中打开线程回复、文件预览、助手详情、后台任务、自动化、协同面板或集成终端时，内容会在右侧多标签侧栏中展开：
 
 - **紧凑型并行多标签**：采用带激活态胶囊与 16px 图标的紧凑标签条，支持实时状态指示（`Running` / `Needs confirmation` / `Failed`）、标签右键菜单（`Close tab` / `Close other tabs`）以及侧栏最大化/还原；同一房间最多同时保留 **6 个标签页**（`PANEL_TAB_CAP = 6`），关闭的标签会自动进入最近关闭栈（最多保留 **5 个**，`PANEL_CLOSED_STACK_CAP = 5`），在桌面端可按 `⌘⇧T` / `Ctrl+Shift+T` 恢复刚关闭的标签页。
 - **支持的标签类型**：
-  - **Agent Info**（含 6 个子标签：`Basic` / `Tasks` / `Routines` / `Look Around` / `Connectors` / `Memory`）
+  - **Agent Info**（含 6 个子标签：`Basic` / `Tasks` / `Automations` / `Look Around` / `Connectors` / `Memory`）
   - **Tasks（agentTasks / taskActivity）** 与 **Agent Activity**（实时工具调用与运行轨迹）
   - **Thread**（消息线程与 Side Chat）
   - **Files**（房间文件与协作文档预览）
-  - **Routines / Collaboration / Terminals / Room Info / Room Settings / URL Preview**
+  - **Automations / Collaboration / Terminals / Room Info / Room Settings / URL Preview**
 - **模式差异**：在专家模式下右侧标签页状态会按账号、工作区和房间持久化记忆；在极简模式下右侧面板作为临时抽屉按需开关，切回房间时自动保持清爽。
 
 ## 搜索、快速跳转与快捷键速查

@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="LingerX 现场回放离线交互原型" />
+    <meta name="theme-color" content="#eef1eb" />
+    <title>现场回放 · LingerX 离线原型</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="state.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace">跳到工作区</a>
+    <div class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#workspace" aria-label="现场回放首页">
+          <span class="brand-mark" aria-hidden="true"
+            ><i></i><i></i><i></i
+          ></span>
+          <span class="brand-copy"
+            ><strong>LingerX</strong><small>现场回放</small></span
+          >
+        </a>
+        <div class="topbar-status" aria-label="原型状态">
+          <span class="offline-pill"
+            ><span class="status-dot"></span>离线演示</span
+          >
+          <span class="scope-pill" id="scopeBadge">跨端保存已开启</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="button button-quiet" type="button" id="resetDemo">
+            重置演示
+          </button>
+          <button class="button button-primary" type="button" id="saveSnapshot">
+            保存现场
+          </button>
+        </div>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="pageTitle">
+          <div class="eyebrow-row">
+            <span class="eyebrow"
+              ><span class="eyebrow-rule"></span>概念原型 / 现场回放</span
+            >
+            <span class="local-note"
+              >只记录界面状态 · 内存数据 · 无正文同步</span
+            >
+          </div>
+          <div class="intro-grid">
+            <div class="intro-copy">
+              <h1 id="pageTitle">让工作现场，<em>回到眼前</em></h1>
+              <p>
+                先把停下来的位置轻轻折起。换到另一台设备后，你仍能决定哪些状态跟着回来。
+              </p>
+            </div>
+            <ol class="flow-track" id="flowTrack" aria-label="演示进度">
+              <li data-step="1">
+                <span class="step-number">01</span><span>保存现场</span>
+              </li>
+              <li data-step="2">
+                <span class="step-number">02</span><span>切换设备</span>
+              </li>
+              <li data-step="3">
+                <span class="step-number">03</span><span>选择恢复</span>
+              </li>
+              <li data-step="4">
+                <span class="step-number">04</span><span>回到现场</span>
+              </li>
+              <li data-step="5">
+                <span class="step-number">05</span><span>关闭跨端</span>
+              </li>
+            </ol>
+          </div>
+        </section>
+
+        <section
+          class="workspace-shell"
+          id="workspace"
+          aria-label="项目规划工作区"
+        >
+          <aside class="workspace-nav" aria-label="工作区导航">
+            <div class="nav-heading">
+              <span class="nav-kicker">工作区</span>
+              <span class="nav-count">03</span>
+            </div>
+            <button
+              class="workspace-picker"
+              type="button"
+              aria-label="当前工作区项目规划"
+            >
+              <span class="workspace-avatar">规</span>
+              <span><strong>项目规划</strong><small>Q4 · 进行中</small></span>
+              <span class="chevron" aria-hidden="true">⌄</span>
+            </button>
+            <nav class="doc-nav" aria-label="文档目录">
+              <span class="doc-nav-label">最近打开</span>
+              <button class="doc-nav-item is-current" type="button">
+                <span class="nav-icon">▤</span><span>Q4 隐私体验方案</span
+                ><span class="nav-dot"></span>
+              </button>
+              <button class="doc-nav-item" type="button">
+                <span class="nav-icon">▧</span><span>研究记录</span>
+              </button>
+              <button class="doc-nav-item" type="button">
+                <span class="nav-icon">▧</span><span>上线清单</span>
+              </button>
+            </nav>
+            <div class="nav-footer-card">
+              <div class="nav-footer-top">
+                <span class="tiny-lock" aria-hidden="true">⌁</span
+                ><span>界面状态白名单</span>
+              </div>
+              <p>不含正文、剪贴板、密码和凭据。</p>
+            </div>
+          </aside>
+
+          <section class="workspace-main" aria-label="文档工作区">
+            <div class="surface-toolbar">
+              <div class="surface-context">
+                <span class="context-kicker">当前设备</span>
+                <span class="device-label" id="deviceLabel">桌面端</span>
+                <span class="context-divider">/</span>
+                <span class="context-state" id="deviceState">正在查看现场</span>
+              </div>
+              <button
+                class="button button-outline"
+                type="button"
+                id="simulateSwitch"
+              >
+                模拟切换到 Web 端
+              </button>
+            </div>
+
+            <div class="document-canvas" id="documentCanvas" tabindex="-1">
+              <div class="canvas-edge-label">工作台 <span>01</span></div>
+              <div class="document-empty" id="documentEmpty" hidden>
+                <div class="empty-orbit" aria-hidden="true">
+                  <span></span><span></span><span></span>
+                </div>
+                <span class="empty-kicker">Web 端已打开</span>
+                <h2>这里还没有回到刚刚的现场</h2>
+                <p>
+                  现场卡会先列出要恢复的状态，你可以保留、取消，再决定是否回到原位置。
+                </p>
+                <button
+                  class="button button-soft"
+                  type="button"
+                  data-action="focus-recovery"
+                >
+                  查看右侧现场卡
+                </button>
+              </div>
+              <div class="document-content" id="documentContent">
+                <div class="document-header">
+                  <div>
+                    <span class="document-kicker">设计文档 · 最近编辑</span>
+                    <h2 id="documentTitle">Q4 隐私体验方案</h2>
+                  </div>
+                  <div class="document-actions" aria-label="文档状态">
+                    <span class="mini-chip"
+                      ><span class="chip-dot"></span>已保存</span
+                    >
+                    <span class="mini-chip mini-chip-muted">只读演示</span>
+                    <span
+                      class="mini-chip mini-chip-draft"
+                      id="draftStatus"
+                      hidden
+                      >有未发送草稿 · 仅提示</span
+                    >
+                  </div>
+                </div>
+                <div class="document-meta-row">
+                  <span>项目规划 / 隐私体验</span>
+                  <span class="meta-divider"></span>
+                  <span id="documentScrollMeta">滚动到 68%</span>
+                </div>
+                <div class="document-body">
+                  <div class="document-intro-block">
+                    <span class="section-index">01</span>
+                    <div>
+                      <span class="body-label">本周工作台</span>
+                      <h3>把隐私边界说清楚</h3>
+                      <p>
+                        这是一个离线演示文档骨架。现场卡只保存界面定位信息，让回到工作的动作保持可见、可撤销。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="outline-board">
+                    <div class="outline-group" id="outlineGroup">
+                      <button
+                        class="outline-group-head"
+                        type="button"
+                        aria-expanded="true"
+                        aria-controls="outlineItems"
+                      >
+                        <span class="group-chevron">⌄</span><span>本周</span
+                        ><span class="group-count">04</span>
+                      </button>
+                      <div class="outline-items" id="outlineItems">
+                        <button class="outline-item" type="button">
+                          <span class="outline-bullet"></span>状态白名单
+                        </button>
+                        <button
+                          class="outline-item is-selected"
+                          id="selectedOutlineItem"
+                          type="button"
+                        >
+                          <span class="outline-bullet"></span
+                          ><span id="selectedItemLabel">权限边界</span
+                          ><span class="selected-flag">当前选中</span>
+                        </button>
+                        <button class="outline-item" type="button">
+                          <span class="outline-bullet"></span>设备切换
+                        </button>
+                        <button class="outline-item" type="button">
+                          <span class="outline-bullet"></span>恢复反馈
+                        </button>
+                      </div>
+                    </div>
+                    <div class="outline-group" id="confirmGroup">
+                      <button
+                        class="outline-group-head"
+                        type="button"
+                        aria-expanded="true"
+                        aria-controls="confirmItems"
+                      >
+                        <span class="group-chevron">⌄</span><span>待确认</span
+                        ><span class="group-count">02</span>
+                      </button>
+                      <div
+                        class="outline-items compact-items"
+                        id="confirmItems"
+                      >
+                        <button class="outline-item" type="button">
+                          <span class="outline-bullet muted-bullet"></span
+                          >草稿提示
+                        </button>
+                        <button class="outline-item" type="button">
+                          <span class="outline-bullet muted-bullet"></span
+                          >只在本机保存
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="document-scroll-rail" aria-label="文档滚动位置">
+                  <span>开头</span
+                  ><span class="scroll-track"><i id="scrollThumb"></i></span
+                  ><span id="scrollValue">68%</span>
+                </div>
+              </div>
+            </div>
+            <div
+              class="workspace-feedback"
+              id="workspaceFeedback"
+              role="status"
+              aria-live="polite"
+            >
+              现场还在当前设备，准备好后再保存。
+            </div>
+          </section>
+
+          <aside class="inspector-panel" aria-label="现场卡和隐私设置">
+            <div class="inspector-heading">
+              <span>现场卡</span><span class="inspector-rule"></span
+              ><span class="inspector-mode" id="inspectorMode">本机</span>
+            </div>
+            <section
+              class="snapshot-card"
+              id="snapshotCard"
+              aria-live="polite"
+            ></section>
+            <section
+              class="recovery-card"
+              id="recoveryCard"
+              tabindex="-1"
+              aria-label="现场恢复卡"
+              aria-live="polite"
+              hidden
+            ></section>
+            <section
+              class="privacy-card"
+              id="privacyCard"
+              role="group"
+              aria-label="保存范围"
+              tabindex="-1"
+            ></section>
+          </aside>
+        </section>
+
+        <section class="trust-strip" aria-label="原型边界">
+          <div class="trust-item">
+            <span class="trust-mark">01</span>
+            <div>
+              <strong>只恢复界面状态</strong
+              ><span>文档、位置、选中项、展开项和草稿提示</span>
+            </div>
+          </div>
+          <div class="trust-item">
+            <span class="trust-mark">02</span>
+            <div>
+              <strong>每项都能撤回</strong
+              ><span>取消只影响本次恢复，不修改原始现场卡</span>
+            </div>
+          </div>
+          <div class="trust-item">
+            <span class="trust-mark">03</span>
+            <div>
+              <strong>范围一直可见</strong
+              ><span id="trustScope">跨端保存已开启 · 仅为离线演示</span>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </body>
+</html>

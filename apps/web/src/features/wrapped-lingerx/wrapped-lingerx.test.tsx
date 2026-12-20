@@ -1400,7 +1400,12 @@ describe("WrappedLingerxPage & entry components", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByTestId("wrapped-gift-banner")).toBeVisible();
+    const giftBanner = screen.getByTestId("wrapped-gift-banner");
+    expect(giftBanner).toBeVisible();
+    expect(giftBanner).toHaveAttribute("data-desktop-no-drag", "");
+    expect(giftBanner).toHaveAccessibleName(
+      "Your 2026 LingerX Wrapped is ready",
+    );
     fireEvent.click(screen.getByTestId("wrapped-gift-banner-dismiss"));
     expect(screen.queryByTestId("wrapped-gift-banner")).toBeNull();
 

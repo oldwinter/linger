@@ -1,4 +1,5 @@
 import { connectedAppDisplayName } from "../../cards/connected-app-names";
+import type { Translate } from "@/i18n/language";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
@@ -7,6 +8,8 @@ import type {
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
 
+import { actionReceiptMessages } from "./action-receipt.messages";
+import type { ActionReceiptVisibility } from "./action-receipt-preference";
 import type {
   ActionReceiptExternalAppAction,
   ActionReceiptReadItem,
@@ -48,6 +51,33 @@ export function formatReceiptBytes(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
+export function formatActionReceiptVisibilityLabel(
+  visibility: ActionReceiptVisibility,
+  t: Translate,
+  short = false,
+): string {
+  switch (visibility) {
+    case "always":
+      return t(
+        short
+          ? actionReceiptMessages.visibilityAlwaysShort
+          : actionReceiptMessages.visibilityAlways,
+      );
+    case "egress_only":
+      return t(
+        short
+          ? actionReceiptMessages.visibilityEgressOnlyShort
+          : actionReceiptMessages.visibilityEgressOnly,
+      );
+    case "hidden":
+      return t(actionReceiptMessages.visibilityHidden);
+    default: {
+      const _exhaustive: never = visibility;
+      return _exhaustive;
+    }
+  }
+}
+
 export interface DeriveRoomActionReceiptsInput {
   readonly roomId: string;
   readonly messages: readonly TeamHubMessage[];
@@ -77,12 +107,91 @@ function isOffDeviceBoundary(boundary: ActivityEvent["boundary"]): boolean {
   return boundary === "internet" || boundary === "lan" || boundary === "proxy";
 }
 
-function addSample(samples: string[], value: string | undefined): void {
-  const trimmed = value?.trim();
-  if (!trimmed || samples.length >= MAX_SAMPLES_PER_BUCKET) return;
-  if (!samples.includes(trimmed)) {
-    samples.push(trimmed);
+function normalizeSampleLabel(value: string | undefined): string {
+  return value ? value.trim().replace(/\s+/gu, " ") : "";
+}
+
+interface SampleBucket {
+  count: number;
+  samples: string[];
+  sampleCounts: Map<string, number>;
+}
+
+function recordBucketSample(
+  bucket: SampleBucket,
+  value: string | undefined,
+): void {
+  const normalized = normalizeSampleLabel(value);
+  if (!normalized) return;
+  const existing = bucket.sampleCounts.get(normalized);
+  if (existing !== undefined) {
+    bucket.sampleCounts.set(normalized, existing + 1);
+    return;
   }
+  if (bucket.samples.length < MAX_SAMPLES_PER_BUCKET) {
+    bucket.samples.push(normalized);
+    bucket.sampleCounts.set(normalized, 1);
+  }
+}
+
+function finalizeBucketSamples(bucket: SampleBucket): {
+  readonly samples: readonly string[];
+  readonly sampleCounts?: Readonly<Record<string, number>>;
+} {
+  let hasRepeated = false;
+  for (const label of bucket.samples) {
+    if ((bucket.sampleCounts.get(label) ?? 1) > 1) {
+      hasRepeated = true;
+      break;
+    }
+  }
+  if (!hasRepeated) {
+    return { samples: bucket.samples };
+  }
+  const counts: Record<string, number> = {};
+  for (const label of bucket.samples) {
+    counts[label] = bucket.sampleCounts.get(label) ?? 1;
+  }
+  return { sampleCounts: counts, samples: bucket.samples };
+}
+
+/**
+ * Deduplicates and folds repeated tool/file sample labels across receipt
+ * buckets in first-seen order (e.g. `exec_command` repeated across `command`
+ * and `message` buckets becomes `exec_command ×2` or `exec_command ×3`).
+ */
+export function collapseReceiptSamples(
+  items: readonly {
+    readonly samples: readonly string[];
+    readonly sampleCounts?: Readonly<Record<string, number>>;
+  }[],
+  limit = MAX_SAMPLES_PER_BUCKET,
+): string[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const seenInItem = new Set<string>();
+    for (const raw of item.samples) {
+      const label = normalizeSampleLabel(raw);
+      if (!label) continue;
+      if (
+        item.sampleCounts &&
+        Object.prototype.hasOwnProperty.call(item.sampleCounts, label)
+      ) {
+        if (seenInItem.has(label)) continue;
+        seenInItem.add(label);
+        const weight = Math.max(1, Math.floor(item.sampleCounts[label] ?? 1));
+        counts.set(label, (counts.get(label) ?? 0) + weight);
+      } else {
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+      }
+    }
+  }
+  const collapsed: string[] = [];
+  for (const [label, count] of counts.entries()) {
+    if (collapsed.length >= limit) break;
+    collapsed.push(count > 1 ? `${label} ×${count}` : label);
+  }
+  return collapsed;
 }
 
 function isAgentReplyMessage(message: TeamHubMessage): boolean {
@@ -189,29 +298,31 @@ export function deriveRoomActionReceipts(
     if (!targetMessage) continue;
     claimedMessageIds.add(targetMessageId);
 
-    const readBuckets = new Map<
-      ActionReceiptReadKind,
-      { count: number; samples: string[] }
-    >();
-    const writeBuckets = new Map<
-      ActionReceiptWriteKind,
-      { count: number; samples: string[] }
-    >();
+    const readBuckets = new Map<ActionReceiptReadKind, SampleBucket>();
+    const writeBuckets = new Map<ActionReceiptWriteKind, SampleBucket>();
     let totalSteps = 0;
     let hasCrossBoundaryOrSideEffect = false;
 
     const bumpRead = (kind: ActionReceiptReadKind, title: string) => {
-      const entry = readBuckets.get(kind) ?? { count: 0, samples: [] };
+      const entry = readBuckets.get(kind) ?? {
+        count: 0,
+        sampleCounts: new Map<string, number>(),
+        samples: [],
+      };
       entry.count += 1;
-      addSample(entry.samples, title);
+      recordBucketSample(entry, title);
       readBuckets.set(kind, entry);
       totalSteps += 1;
     };
 
     const bumpWrite = (kind: ActionReceiptWriteKind, title: string) => {
-      const entry = writeBuckets.get(kind) ?? { count: 0, samples: [] };
+      const entry = writeBuckets.get(kind) ?? {
+        count: 0,
+        sampleCounts: new Map<string, number>(),
+        samples: [],
+      };
       entry.count += 1;
-      addSample(entry.samples, title);
+      recordBucketSample(entry, title);
       writeBuckets.set(kind, entry);
       totalSteps += 1;
       hasCrossBoundaryOrSideEffect = true;
@@ -264,7 +375,7 @@ export function deriveRoomActionReceipts(
     // Correlate settled decision cards executed during this run's window.
     const externalAppBuckets = new Map<
       string,
-      { appName: string; count: number; samples: string[] }
+      SampleBucket & { appName: string }
     >();
     let sentExternalMessage = writeBuckets.has("messages");
     let ranSystemCommand = writeBuckets.has("commands");
@@ -294,10 +405,11 @@ export function deriveRoomActionReceipts(
           const entry = externalAppBuckets.get(appKey) ?? {
             appName,
             count: 0,
+            sampleCounts: new Map<string, number>(),
             samples: [],
           };
           entry.count += 1;
-          addSample(entry.samples, card.connector_write.title || card.title);
+          recordBucketSample(entry, card.connector_write.title || card.title);
           externalAppBuckets.set(appKey, entry);
           totalSteps += 1;
           hasCrossBoundaryOrSideEffect = true;
@@ -356,7 +468,11 @@ export function deriveRoomActionReceipts(
     for (const kind of READ_KIND_ORDER) {
       const entry = readBuckets.get(kind);
       if (entry && entry.count > 0) {
-        readItems.push({ kind, count: entry.count, samples: entry.samples });
+        readItems.push({
+          kind,
+          count: entry.count,
+          ...finalizeBucketSamples(entry),
+        });
       }
     }
 
@@ -364,7 +480,11 @@ export function deriveRoomActionReceipts(
     for (const kind of WRITE_KIND_ORDER) {
       const entry = writeBuckets.get(kind);
       if (entry && entry.count > 0) {
-        writeItems.push({ kind, count: entry.count, samples: entry.samples });
+        writeItems.push({
+          kind,
+          count: entry.count,
+          ...finalizeBucketSamples(entry),
+        });
       }
     }
 
@@ -374,7 +494,7 @@ export function deriveRoomActionReceipts(
         appKey,
         appName: entry.appName,
         count: entry.count,
-        samples: entry.samples,
+        ...finalizeBucketSamples(entry),
       });
     }
 

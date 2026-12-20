@@ -30,6 +30,17 @@ func TestInspectDoesNotAdoptSystemProcess(t *testing.T) {
 	}
 }
 
+func TestExistsDistinguishesCurrentAndMissingProcess(t *testing.T) {
+	present, err := Exists(os.Getpid())
+	if err != nil || !present {
+		t.Fatalf("current process must be present: present=%v err=%v", present, err)
+	}
+	present, err = Exists(1 << 30)
+	if err != nil || present {
+		t.Fatalf("invalid process-table entry must be absent: present=%v err=%v", present, err)
+	}
+}
+
 // disableDebugPrivilege turns SeDebugPrivilege off for this process until the
 // test ends: an elevated runner or debugger holds it enabled, and it bypasses
 // the process DACL the test relies on to deny termination. A token without the

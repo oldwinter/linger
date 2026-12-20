@@ -229,6 +229,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		termCache = NewTerminalEnvironmentCache()
 	}
 	discoverWithResolvedEnv := func(ctx context.Context, discoverOptions DiscoveryOptions, resolvedEnv map[string]string, forceTerminalCapture bool) (DiscoveryResult, error) {
+		discoverOptions = withAuthProbeAttempts(discoverOptions, backoff, time.Now(), stabilityWindow)
 		if options.Discover != nil {
 			return options.Discover(ctx, discoverOptions)
 		}
@@ -658,9 +659,15 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 		// proves slowness rather than logout: retain the cached ready state
 		// with degraded provenance while backoff schedules retries. A definite
 		// authentication_required result never sets authProbeTimedOut and
+		// A timeout, canceled probe, or Runtime-owned ACP failure on a previously
+		// verified ready Runtime is inconclusive rather than proof of logout.
+		// Retain the cached ready state with degraded provenance while backoff
+		// schedules retries. In particular, Cursor -32603 must not turn an
+		// already-ready Runtime into an authentication failure. A definite
+		// authentication_required result never sets this failure kind and
 		// transitions immediately.
 		if !envChanged && sameExecutable && publishedReady(current, published, diagnostics[index].Type) &&
-			diagnostics[index].Status == "error" && diagnostics[index].authProbeTimedOut {
+			diagnostics[index].Status == "error" && isInconclusiveRuntimeProbeFailure(diagnostics[index]) {
 			retained := *previous
 			retained.authProbeDegraded = true
 			diagnostics[index] = retained
@@ -716,6 +723,12 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 		}
 	}
 	return DiscoveryResult{Diagnostics: diagnostics, Installations: InstallationsFromDiagnostics(diagnostics)}
+}
+
+func isInconclusiveRuntimeProbeFailure(diagnostic RuntimeDiagnostic) bool {
+	return diagnostic.authProbeTimedOut ||
+		diagnostic.authProbeFailureKind == runtimeProbeFailureCanceled ||
+		diagnostic.authProbeFailureKind == runtimeProbeFailureACP
 }
 
 // retainReadyRuntimesDuringInconclusiveProbes keeps a ready Runtime ready
@@ -1080,7 +1093,7 @@ func updateBackoffForDiagnostics(
 			if !envChanged && previous != nil && !runtimeExecutableChanged(*previous) &&
 				previous.ExecutablePath == diagnostic.ExecutablePath &&
 				publishedReady(current, published, diagnostic.Type) &&
-				diagnostic.authProbeTimedOut {
+				isInconclusiveRuntimeProbeFailure(diagnostic) {
 				retainedReady = true
 			}
 			attempt, delay, exhausted := backoff.recordFailure(diagnostic.Type, diagnostic.authProbeTimedOut, startedAt, finishedAt, refreshInterval, stabilityWindow)
@@ -1227,6 +1240,7 @@ func refreshRuntimeAuthenticationScheduled(
 		diagnostic.Status = outcome.Status
 		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 		diagnostic.authProbeTimedOut = diagnostic.authProbeFailed && outcome.timedOut
+		diagnostic.authProbeFailureKind = outcome.failureKind
 		diagnostic.CheckedAt = time.Now().UTC()
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
@@ -1269,6 +1283,7 @@ func refreshRuntimeAuthenticationScheduled(
 			cancel()
 			if diagnostic.ModelCatalogError != "" {
 				diagnostic.Status, diagnostic.authProbeFailed, diagnostic.authProbeTimedOut = "error", false, false
+				diagnostic.authProbeFailureKind = runtimeProbeFailureNone
 				diagnostic.Error = &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: diagnostic.ModelCatalogError}
 			} else if !diagnostic.AccountIdentityInconclusive {
 				catalogObservedAt = recordAuthCatalogObservation(catalogObservedAt, diagnostic.Type, probeStarted, diagnostic.Models)

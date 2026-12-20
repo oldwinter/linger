@@ -68,8 +68,12 @@ func TestClaudeCredentialChangeStopsParkedResidentBeforeWriting(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	fakeDir := filepath.Join(workdir, "fake")
+	if err := os.MkdirAll(fakeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	lines := func(name string) []string {
-		data, _ := os.ReadFile(filepath.Join(root, name))
+		data, _ := os.ReadFile(filepath.Join(fakeDir, name))
 		return strings.Fields(string(data))
 	}
 	alive := func(pid string) bool {
@@ -78,7 +82,7 @@ func TestClaudeCredentialChangeStopsParkedResidentBeforeWriting(t *testing.T) {
 	}
 	environment := map[string]string{
 		"HOME": root, "CLAUDE_CONFIG_DIR": source, "PATH": os.Getenv("PATH"),
-		"FAKE_DIR": root, "FAKE_SESSION": session,
+		"FAKE_DIR": fakeDir, "FAKE_SESSION": session,
 	}
 	executor := Executor{RuntimeHomeRoot: homes}
 	run := func(create bool) {

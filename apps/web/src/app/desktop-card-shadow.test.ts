@@ -39,11 +39,30 @@ describe("desktop page card shadow", () => {
     ).toBe(true);
   });
 
-  it("does not clip the Library card's shadow", () => {
-    const layout = desktopRules(`${shell} .library-layout`);
-    expect(layout.some((rule) => rule.style.overflow === "visible")).toBe(true);
-    const card = desktopRules(`${shell} .library-layout-body`);
-    expect(card.some((rule) => rule.style.boxShadow !== "")).toBe(true);
+  it("uses the shared desktop page card for Library without a nested bar or shadow", () => {
+    const sharedCard = desktopRules(
+      `${shell} .app-work-surface:not(:has(.app-room-surface)) > .app-page-card`,
+    );
+    expect(sharedCard.some((rule) => rule.style.boxShadow !== "")).toBe(true);
+    expect(sharedCard.some((rule) => rule.style.borderRadius !== "")).toBe(
+      true,
+    );
+
+    const hiddenFrameBar = desktopRules(
+      `${shell} .app-work-surface:has(.app-room-surface) > .desktop-frame-bar`,
+    );
+    expect(hiddenFrameBar.some((rule) => rule.style.display === "none")).toBe(
+      true,
+    );
+
+    // Library must not hide .desktop-frame-bar or draw a nested card shadow.
+    expect(
+      desktopRules(
+        `${shell} .app-work-surface:has(.app-room-surface, .library-layout) > .desktop-frame-bar`,
+      ),
+    ).toEqual([]);
+    expect(desktopRules(`${shell} .library-layout-body`)).toEqual([]);
+    expect(desktopRules(".library-desktop-bar")).toEqual([]);
   });
 });
 

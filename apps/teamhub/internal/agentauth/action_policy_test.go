@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 211 {
-		t.Fatalf("expected 211 actions in policy table, got %d", len(all))
+	if len(all) != 217 {
+		t.Fatalf("expected 217 actions in policy table, got %d", len(all))
 	}
 	for _, tc := range []struct {
 		action      string
@@ -54,7 +54,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		}
 	}
 	for _, readAction := range []string{
-		"room_get", "message_pins_list",
+		"room_get", "message_pins_list", "side_chat_list", "side_chat_compare",
 		"wiki_status", "wiki_related",
 		"studio_snapshot", "studio_timelapse", "alchemy_status", "widgets_list",
 		"briefing_asr_status", "briefing_tts_status",
@@ -122,7 +122,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		}
 	}
 	for _, writeAction := range []string{
-		"inbox_needs_you_snooze", "inbox_needs_you_unsnooze", "room_update", "room_archive_update", "message_pin_add", "message_pin_remove",
+		"inbox_needs_you_snooze", "inbox_needs_you_unsnooze", "room_update", "room_archive_update", "message_pin_add", "message_pin_remove", "side_chat_create", "side_chat_update", "side_chat_recap",
 		"wiki_refresh", "wiki_annotations_add", "wiki_annotations_update",
 		"alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
 		"briefing_tts_speak", "briefing_barge_in", "briefing_generate", "briefing_transcribe", "briefing_dj_speak",
@@ -131,7 +131,7 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
 		}
 	}
-	for _, confirmAction := range []string{"room_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action"} {
+	for _, confirmAction := range []string{"room_delete", "side_chat_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action"} {
 		if policy, ok := LookupActionPolicy(confirmAction); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier C policy for %q: ok=%v policy=%+v", confirmAction, ok, policy)
 		}

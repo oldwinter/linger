@@ -148,7 +148,7 @@ describe("linux-desktop-entry", () => {
           "Name=LingerX",
           "Comment=Where people and agents work together in Rooms",
           `TryExec=${execPath}`,
-          `Exec="${execPath}" -- %u`,
+          `Exec=${formatDesktopExecArg(execPath)} -- %u`,
           `Icon=${iconPath}`,
           "Terminal=false",
           "Categories=Network;Chat;",
@@ -211,7 +211,9 @@ describe("linux-desktop-entry", () => {
         "lingerx.desktop",
       );
       const updated = readFileSync(entryPath, "utf8");
-      expect(updated).toContain(`Exec=${newApp.execPath} -- %u\n`);
+      expect(updated).toContain(
+        `Exec=${formatDesktopExecArg(newApp.execPath)} -- %u\n`,
+      );
       expect(updated).toContain(`TryExec=${newApp.execPath}\n`);
       expect(updated).toContain(`Icon=${newApp.iconPath}\n`);
       expect(

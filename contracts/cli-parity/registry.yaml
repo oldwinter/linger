@@ -1495,44 +1495,50 @@ operations:
     path: /v0/rooms/{roomId}/side-chats
     operation_id: listRoomSideChats
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: A
+    mapped_cli: [side-chat, list]
+    server_action: side_chat_list
   - method: POST
     path: /v0/rooms/{roomId}/side-chats
     operation_id: createRoomSideChat
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: B
+    mapped_cli: [side-chat, create]
+    server_action: side_chat_create
   - method: PATCH
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}
     operation_id: updateRoomSideChat
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: B
+    mapped_cli: [side-chat, update]
+    server_action: side_chat_update
   - method: DELETE
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}
     operation_id: deleteRoomSideChat
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: C
+    mapped_cli: [side-chat, delete]
+    server_action: side_chat_delete
   - method: GET
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison
     operation_id: compareRoomSideChat
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Side Chat comparison and excerpt selection for the local composer draft.
+    status: mapped
+    tier: A
+    mapped_cli: [side-chat, compare]
+    server_action: side_chat_compare
   - method: POST
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
     operation_id: recapRoomSideChat
     domain: room
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Room management, side-chat, history-share, or queued-message UI control.
+    status: mapped
+    tier: B
+    mapped_cli: [side-chat, recap]
+    server_action: side_chat_recap
   - method: GET
     path: /v0/rooms/{roomId}/team-md
     operation_id: getRoomTeamMd
@@ -3041,6 +3047,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/commitment-preview
+    operation_id: previewCommitments
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Host owner previews locally selected excerpts for personal review. No Agent action or stored server state.
   - method: GET
     path: /v0/tenants/{tenantId}/me/document-tree
     operation_id: getTenantMyDocumentTree
@@ -4565,6 +4578,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Structured post-task outcome reporting from the human UI for before/after revision review.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: listBatchRowModels
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit model picker for the Sponsor's local table preview.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: runBatchRow
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Single row dispatched from a reviewed browser-local table.
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/helper-overview
     operation_id: getHelperOverview

@@ -47,6 +47,18 @@ paths:
     $ref: "../paths/agent-message-history.yaml#/read"
   /api/agent/v1/messages/search:
     $ref: "../paths/agent-message-history.yaml#/search"
+  /api/agent/v1/side-chats/list:
+    $ref: "../paths/agent-side-chats.yaml#/list"
+  /api/agent/v1/side-chats/create:
+    $ref: "../paths/agent-side-chats.yaml#/create"
+  /api/agent/v1/side-chats/update:
+    $ref: "../paths/agent-side-chats.yaml#/update"
+  /api/agent/v1/side-chats/recap:
+    $ref: "../paths/agent-side-chats.yaml#/recap"
+  /api/agent/v1/side-chats/compare:
+    $ref: "../paths/agent-side-chats.yaml#/compare"
+  /api/agent/v1/side-chats/delete:
+    $ref: "../paths/agent-side-chats.yaml#/delete"
   /api/agent/v1/knowledge/search:
     $ref: "../paths/agent-cli-capabilities.yaml#/knowledgeSearch"
   /api/agent/v1/knowledge/read:

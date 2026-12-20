@@ -26,7 +26,11 @@ func TestSnapshotCapturesCurrentAndChildProcess(t *testing.T) {
 	}
 	token := `linger-snapshot-probe "quoted arg" caf` + "\u00e9"
 	cmd := exec.Command(exe, "-test.run=^TestSnapshotHelperProcess$", "--", token)
-	cmd.Env = append(os.Environ(), "LINGER_SNAPSHOT_HELPER=1")
+	cmd.Env = append(os.Environ(),
+		"LINGER_SNAPSHOT_HELPER=1",
+		"LINGERX_MANAGED=1",
+		"LINGERX_OP_ID=winprocess-snapshot-test",
+	)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper process: %v", err)
 	}
@@ -83,6 +87,11 @@ func TestSnapshotCapturesCurrentAndChildProcess(t *testing.T) {
 		!strings.Contains(foundChild.Command, "quoted arg") ||
 		!strings.Contains(foundChild.Command, "caf\u00e9") {
 		t.Fatalf("child command line missing expected token: %q", foundChild.Command)
+	}
+	if !foundChild.EnvironmentKnown ||
+		foundChild.Environment["LINGERX_MANAGED"] != "1" ||
+		foundChild.Environment["LINGERX_OP_ID"] != "winprocess-snapshot-test" {
+		t.Fatalf("child lineage environment was not captured: known=%v managed=%q op=%q", foundChild.EnvironmentKnown, foundChild.Environment["LINGERX_MANAGED"], foundChild.Environment["LINGERX_OP_ID"])
 	}
 	childCreated, err := strconv.ParseUint(foundChild.Created, 10, 64)
 	if err != nil || childCreated == 0 {

@@ -62,11 +62,13 @@ lingerx-installer --uninstall
 
 `teamhub`（`apps/teamhub-cli`）是面向智能体与高级用户的工作区命令行接口，所有子命令均支持 `--help`（离线帮助）、`--schema`（离线 JSON Schema 输入输出定义）、`--json`（机器可读输出）以及写操作幂等恢复参数 `--operation-id <value>`。主要命令族包括：
 
-- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`routine`（`list / create / update / enable / pause / run / delete / watch-pr`）。
+- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`automation`（`list / create / update / enable / pause / run / runs / cancel-run / delete / watch-pr`，`routine` 仍为兼容别名）。
 - **本地模型与隐私**：`models`（`list / status / download / load / unload / switch / remove / byok / mirror / magpie / kit`）、`privacy`（`status / policy set / glossary / vault clear / savings`）、`system status`。
 - **终端与电脑控制**：`computer hc ...`（`status / machines / ls / run / exec / send / read / ask / keys / interrupt / kill / rm / file-read / file-write / file-edit / templates`）、`computer permissions status|request`、`browser connect`。
 - **知识、文档与记忆**：`docs`（文档读写、文件与图片存取、评论）、`wiki`（`sync / propose / export-garden`）、`knowledge`（`search / read`）、`memory forget`、`personal-profile`、`account-profile`、`tracking-items`。
 - **连接器与外设**：`apps`、`channel`、`webhook`、`web`、`mcp list`、`github`、`gmail`、`outlook`、`feishu-mail`、`gcal`、`outlook-calendar`、`gdrive`、`slack`、`notion`、`figma`、`image-gen`、`video-gen`、`jury`（Labs）。
+
+自动化相关命令支持 `daily`、`weekly`、`every_n_minutes`、`once`、`cron`、`rrule`、`once_wait` 和 `event_listener` 类型。创建或更新时，`--on` 可以重复传入持久事件规则，单次等待可用 `--wait-source`、`--wait-key`、`--wait-run`、`--wait-kind` 和 `--wait-conclusion` 限定事件，`--work-item` 可关联工作项，`--runs-in` 选择原房间、新线程或全新会话，`--results-to` 选择房间、线程、无投递或受支持的外部目标。`--precheck` 返回非零时会跳过唤醒，默认 `--quiet` 只发布有变化的更新，必要时可使用 `--no-quiet` 或 `--fail-loud`。写入命令仍需遵守权限审核，尤其是 `--precheck` 和 Webhook 写入。
 
 ### 5. 服务端与企业运维 CLI
 
@@ -158,14 +160,19 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - 若提示 `herdr-core is not running`：点击面板中的 **Start herdr-core** 或复制页面给出的本地启动命令在终端中启动。
 - 若提示 Worktree 功能仅限本地终端：隔离 Git Worktree 需要本机可访问的本地仓库路径，请将启动对话框中的 **Machine** 切换为 **Local** 并填入绝对路径。
 
-### 7. 微信 / iMessage 通道或移动端配对失败
+### 7. 模型队列拥堵或并发不足
+
+- Bot 模型队列默认目标并发为 3。自托管环境可在 Agent Service 启动前设置 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>`，例如 `4`，然后重启对应服务。
+- 若状态仍显示等待，先查看健康摘要中的活跃租约、等待项、阻塞原因和恢复条件。主机内存压力闸门可能主动减少可接纳的工作者，调高目标值不会绕过该安全闸门。登录订阅运行时和本地模型也可能受各自的协商上限影响。
+
+### 8. 微信 / iMessage 通道或移动端配对失败
 
 - **Android 配对提示 `PAIRING_LOCKED`**：5 分钟窗口内连续输错 5 次 PIN 码会触发保护锁定，请在桌面端 **Mobile Companion…** 重新发起一次新的配对会话；确保手机与电脑在同一局域网（或已配置 Relay / Tailscale）。
 - **macOS iMessage 收不到消息或提示发给自己**：请确认 Mac 的「信息」App 登录的是**专门给 Another Me 使用的独立 Apple ID**（而非你自己 iPhone 上的主 Apple ID），并已授予 LingerX **Full Disk Access** 与 **Automation（控制信息）** 权限，且发件号码已加入白名单。
 - **WeChat 提示冷却限流（Rate limited）**：微信服务端暂停会话约 1 小时后会自动恢复；若提示 `Conflict` 表示另有客户端占用了该微信会话，请停止冲突端后点击 **Reconnect**。
 - **浏览器中麦克风被拦截**：现代浏览器仅在 `localhost` 或 `HTTPS` 环境下允许麦克风权限；局域网自托管使用语音功能时，请为端口 `3000` 前置 HTTPS 反向代理。
 
-### 8. 飞行模式阻断、本地模型调优回退与 Companion 同步/远程排障
+### 9. 飞行模式阻断、本地模型调优回退与 Companion 同步/远程排障
 
 - **云端模型报错“Cloud model blocked by Air-Gapped Mode”**：说明当前开启了纯本地飞行模式（0 B 出站）。可直接点击卡片上的 **Switch to Local Model** 切回本机模型；若确需联网，请通过状态栏胶囊、托盘 **Privacy & Network** 或 `linger airgap off` 关闭飞行模式（若提示 `Locked by organization`，则由企业策略 `strict_airgap` 强制锁定，成员无法自行关闭）。
 - **本地模型应用调优后回复反而变慢**：前往 **Settings › Models** 顶部体检条（或 Android **Live Ops** 体检卡），打开 **Snapshots & 48h verification** 点击 **Roll back to before** 即可一键恢复调优前参数；若其间你手工修改过部分配置，可按需选择仅回滚未改动项或强制全部还原。

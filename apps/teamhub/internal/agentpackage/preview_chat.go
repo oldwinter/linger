@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -519,17 +520,24 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	return c.completeAt(ctx, req, completionTarget{endpoint: endpoint, apiKey: apiKey, model: model, discover: discoveredFromModels, descriptor: descriptor})
 }
 
+// ErrPreviewToolCall reports that a strict text completion attempted a tool call.
+var ErrPreviewToolCall = errors.New("sandbox blocked a tool call")
+
 type completionTarget struct {
 	endpoint, apiKey, model string
 	discover                bool
 	descriptor              *OMLXRuntimeDescriptor
-	rehearsal               bool
+	strictText              bool
+}
+
+func strictTextTarget(endpoint, key, model string) completionTarget {
+	return completionTarget{endpoint: endpoint, apiKey: key, model: model, strictText: true}
 }
 
 func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletionRequest, target completionTarget) (string, error) {
 	endpoint, apiKey, model := target.endpoint, target.apiKey, target.model
 	temperature := 0.4
-	if target.rehearsal {
+	if target.strictText {
 		temperature = 0
 	}
 	maxTokens := req.MaxTokens
@@ -605,6 +613,9 @@ func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletio
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return "", fmt.Errorf("%w: redirects are forbidden", ErrPreviewModelUnavailable)
 	}
+	if target.strictText && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+		return "", fmt.Errorf("%w: %w: upstream status %d", ErrPreviewModelUnavailable, ErrCompletionRejected, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("%w: upstream status %d", ErrPreviewModelUnavailable, resp.StatusCode)
 	}
@@ -632,8 +643,8 @@ func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletio
 		return "", fmt.Errorf("%w: completion response had no choices", ErrPreviewModelUnavailable)
 	}
 	choice := decoded.Choices[0]
-	if target.rehearsal && (len(choice.Message.ToolCalls) != 0 || choice.Message.FunctionCall != nil || choice.FinishReason == "tool_calls" || choice.FinishReason == "function_call") {
-		return "", errPreviewToolCall
+	if target.strictText && (len(choice.Message.ToolCalls) != 0 || choice.Message.FunctionCall != nil || choice.FinishReason == "tool_calls" || choice.FinishReason == "function_call") {
+		return "", ErrPreviewToolCall
 	}
 	return choice.Message.Content, nil
 }
@@ -853,6 +864,20 @@ func (c *LoopbackCompleter) fetchLoopbackModels(ctx context.Context, endpoint, a
 	}
 	c.mu.Unlock()
 
+	models, err := c.readLoopbackModels(ctx, endpoint, apiKey)
+	if err == nil && len(models) > 0 {
+		c.mu.Lock()
+		c.discoveredModelsBy[modelsURL] = cachedPreviewModels{
+			models:    append([]string(nil), models...),
+			expiresAt: now.Add(previewModelDiscoveryTTL),
+		}
+		c.mu.Unlock()
+	}
+	return models, err
+}
+
+func (c *LoopbackCompleter) readLoopbackModels(ctx context.Context, endpoint, apiKey string) ([]string, error) {
+	modelsURL := buildLoopbackModelsURL(endpoint)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
@@ -896,14 +921,6 @@ func (c *LoopbackCompleter) fetchLoopbackModels(ctx context.Context, endpoint, a
 		if id := sanitizeOptionalToken(entry.ID); id != "" {
 			models = append(models, id)
 		}
-	}
-	if len(models) > 0 {
-		c.mu.Lock()
-		c.discoveredModelsBy[modelsURL] = cachedPreviewModels{
-			models:    append([]string(nil), models...),
-			expiresAt: now.Add(previewModelDiscoveryTTL),
-		}
-		c.mu.Unlock()
 	}
 	return models, nil
 }

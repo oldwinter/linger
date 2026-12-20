@@ -1634,16 +1634,19 @@ func buildOperationSandboxPolicy(
 		helperArgs = []string{"sandbox-exec"}
 	}
 	basePolicy := sandbox.Policy{
-		ReadOnlySweep: readOnlySweep,
-		ReadOnlyPaths: readOnlyPaths,
-		WritablePaths: writablePaths,
-		DeniedPaths:   sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment),
+		ReadOnlySweep:        readOnlySweep,
+		ReadOnlyPaths:        readOnlyPaths,
+		WritablePaths:        writablePaths,
+		DeniedPaths:          sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment),
+		AllowNetworkOutbound: true,
 	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
 	policy := &basePolicy
 	opts := sandbox.ApplyOptions{
 		HelperExecutable:  sandboxHelper,
 		HelperLeadingArgs: helperArgs,
-		Logger:            logger,
+		// macOS Seatbelt is fail-closed. Linux retains fallback only without its optional helper.
+		RequireEnforcement: runtime.GOOS == "darwin" || sandboxHelper != "",
+		Logger:             logger,
 	}
 	return policy, opts
 }

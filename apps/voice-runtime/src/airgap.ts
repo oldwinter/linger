@@ -117,12 +117,24 @@ function ensureVoiceAirgapWatcher(): void {
       try {
         const dir = path.dirname(statePath);
         if (fs.existsSync(dir)) {
-          stateWatcher = fs.watch(dir, (_event, filename) => {
+          const watcher = fs.watch(dir, (_event, filename) => {
             if (!filename || String(filename).includes("airgap-state")) {
               enforceVoiceAirgapOnActiveSockets();
             }
           });
-          stateWatcher.unref?.();
+          stateWatcher = watcher;
+          watcher.on("error", () => {
+            // Keep the polling fallback alive when the OS rejects or later
+            // invalidates the watcher (for example at the descriptor limit).
+            if (stateWatcher !== watcher) return;
+            try {
+              watcher.close();
+            } catch {
+              // Best-effort cleanup after a watcher error.
+            }
+            stateWatcher = undefined;
+          });
+          watcher.unref?.();
         }
       } catch {
         // Fallback polling timer still enforces termination.

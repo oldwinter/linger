@@ -53,32 +53,75 @@ func probeDarwinSeatbelt() Capabilities {
 }
 
 // BuildSeatbeltProfile compiles Policy into a macOS Seatbelt SBPL profile.
-// Seatbelt evaluates rules in last-match-wins order, so explicit denies for
-// managed read-only directories and sensitive host credential paths appear last.
+// Seatbelt evaluates rules in last-match-wins order. This profile starts from
+// deny default and places credential and control-plane denies after any broad
+// ancestor grants so a child cannot recover access through a parent rule.
 func BuildSeatbeltProfile(policy Policy) (string, error) {
 	if err := policy.Validate(); err != nil {
 		return "", err
 	}
 	var b strings.Builder
 	b.WriteString("(version 1)\n")
-	b.WriteString("(allow default)\n")
+	b.WriteString("(deny default)\n")
 
-	if policy.ReadOnlySweep {
-		b.WriteString("(deny file-write*)\n")
-		b.WriteString("(allow file-write*\n")
-		b.WriteString("  (literal \"/dev/null\")\n")
-		b.WriteString("  (literal \"/dev/zero\")\n")
-		b.WriteString("  (literal \"/dev/tty\")\n")
-		b.WriteString("  (literal \"/dev/stdout\")\n")
-		b.WriteString("  (literal \"/dev/stderr\")\n")
-		b.WriteString("  (subpath \"/dev/fd\")\n")
-		for _, p := range expandDarwinPaths(policy.WritablePaths) {
-			fmt.Fprintf(&b, "  (subpath %q)\n  (literal %q)\n", sbplEscape(p), sbplEscape(p))
+	// A process needs read access to system runtime files and the exact path
+	// ancestors leading to each explicitly scoped workspace or executable. No
+	// broad user-home or private-data subtree is granted here.
+	for _, root := range []string{"/", "/usr", "/System", "/Library", "/private", "/private/var", "/private/etc", "/var", "/etc", "/dev", "/bin", "/sbin"} {
+		fmt.Fprintf(&b, "(allow file-read* (literal %q))\n", sbplEscape(root))
+	}
+	for _, root := range []string{"/usr", "/System", "/Library", "/private/var", "/private/etc", "/var", "/etc", "/dev", "/bin", "/sbin"} {
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", sbplEscape(root))
+	}
+	for _, p := range expandDarwinPaths(append(append(
+		append([]string(nil), policy.ReadablePaths...), policy.ReadOnlyPaths...), policy.WritablePaths...)) {
+		for _, ancestor := range pathAncestors(p) {
+			fmt.Fprintf(&b, "(allow file-read* (literal %q))\n", sbplEscape(ancestor))
 		}
-		b.WriteString(")\n")
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", sbplEscape(p))
 	}
 
-	// Managed read-only paths: deny all write mutations (including chmod/unlink/rename).
+	if policy.ReadOnlySweep {
+		// Keep the sweep invariant explicit for auditing. Specific writable
+		// paths and standard descriptors below are restored by last-match-wins
+		// rules.
+		b.WriteString("(deny file-write*)\n")
+	}
+
+	// Stdout, stderr and the null device are needed by all child processes.
+	b.WriteString("(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))\n")
+	// Runtime libraries and SQLite use metadata checks, file search, ioctls and
+	// executable mappings. These operations do not grant a path by themselves.
+	// The explicit file-read and file-write path rules above still decide which
+	// objects can be accessed.
+	b.WriteString("(allow file-ioctl file-search file-read-metadata file-map-executable)\n")
+	for _, p := range expandDarwinPaths(policy.WritablePaths) {
+		fmt.Fprintf(&b, "(allow file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
+	}
+
+	// The target and shell tools are selected by trusted Daemon composition and
+	// may live in a per-operation temporary directory. The previous profile used
+	// allow default, which also allowed process execution everywhere. Keep that
+	// existing process capability while constraining filesystem and socket access
+	// below.
+	b.WriteString("(allow process-exec)\n")
+	b.WriteString("(allow process-fork)\n")
+	b.WriteString("(allow process-info*)\n")
+	// CoreFoundation preferences and the runtime's local system services use
+	// Mach service lookup during startup. Keep this limited to service lookup
+	// and leave filesystem, network, and Unix socket capabilities path-scoped.
+	b.WriteString("(allow mach-lookup)\n")
+	b.WriteString("(allow ipc-posix-shm*)\n")
+	b.WriteString("(allow network-outbound (remote unix-socket))\n")
+	b.WriteString("(allow sysctl-read)\n")
+	b.WriteString("(allow signal (target self))\n")
+	if policy.AllowNetworkOutbound {
+		b.WriteString("(allow network-outbound)\n")
+	}
+
+	// Read-only paths are writable-denied even when they are also ancestors of
+	// an explicitly writable directory. Sensitive paths are denied last so a
+	// credential subtree can never inherit a parent read grant.
 	for _, p := range expandDarwinPaths(policy.ReadOnlyPaths) {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
@@ -102,6 +145,19 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	return b.String(), nil
 }
 
+func pathAncestors(path string) []string {
+	clean := filepath.Clean(path)
+	var out []string
+	for current := clean; current != "." && current != string(filepath.Separator); current = filepath.Dir(current) {
+		out = append(out, current)
+	}
+	out = append(out, string(filepath.Separator))
+	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
+		out[left], out[right] = out[right], out[left]
+	}
+	return out
+}
+
 // WrapCommand constructs an exec.Cmd running name with args under macOS
 // Seatbelt enforcing policy.
 func WrapCommand(ctx context.Context, policy Policy, name string, args ...string) (*exec.Cmd, error) {
@@ -109,11 +165,11 @@ func WrapCommand(ctx context.Context, policy Policy, name string, args ...string
 	if !caps.Available {
 		return nil, fmt.Errorf("%w: %s", ErrSandboxUnavailable, caps.DegradedReason)
 	}
-	profile, err := BuildSeatbeltProfile(policy)
+	resolvedBin, err := exec.LookPath(name)
 	if err != nil {
 		return nil, err
 	}
-	resolvedBin, err := exec.LookPath(name)
+	profile, err := BuildSeatbeltProfile(policy)
 	if err != nil {
 		return nil, err
 	}

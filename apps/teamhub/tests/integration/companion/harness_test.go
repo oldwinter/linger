@@ -135,6 +135,7 @@ func (b *syncBuffer) String() string {
 type companionCloudOptions struct {
 	Mode            string // "cloud" | "self-hosted"
 	DNSResolverAddr string
+	RelayPublicURL  string
 }
 
 type companionCloudProcess struct {
@@ -172,6 +173,10 @@ func startCompanionCloud(t *testing.T, opts companionCloudOptions) *companionClo
 	if mode == "" {
 		mode = "self-hosted"
 	}
+	relayPublicURL := opts.RelayPublicURL
+	if relayPublicURL == "" {
+		relayPublicURL = "wss://relay.companion.example"
+	}
 	dataDir := t.TempDir()
 	dbPath := filepath.Join(dataDir, "companion.db")
 	blobDir := filepath.Join(dataDir, "blobs")
@@ -185,6 +190,7 @@ func startCompanionCloud(t *testing.T, opts companionCloudOptions) *companionClo
 		"--mode", mode,
 		"--listen", listenAddr,
 		"--public-url", baseURL,
+		"--relay-public-url", relayPublicURL,
 		"--data-dir", dataDir,
 		"--database-url", "sqlite://" + dbPath,
 	}

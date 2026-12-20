@@ -31,6 +31,7 @@ import {
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { ledgerKey } from "@/features/commitments/ledger";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
@@ -755,6 +756,7 @@ describe("Browser preferences", () => {
   const PREFERENCE_KEYS = [
     "last-room.v1:account-a",
     "linger.room-composer-draft:account-a:tenant-a:room-a",
+    ledgerKey("account-a", "tenant-a", "actor-a"),
     "room-deck-preferences.v1:account-a",
     "room-mention-snooze.v1:account-a",
     "room-mention-mute.v1:account-a",
@@ -787,8 +789,10 @@ describe("Browser preferences", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual([
+      "Agent tables and results",
       "Last opened room",
       "Composer drafts",
+      "Local commitments and quoted excerpts",
       "Room discovery stage style and audio",
       "Room mention snoozes and mutes",
       "Snoozed Rooms",
@@ -825,6 +829,7 @@ describe("Browser preferences", () => {
         .map((item) => item.textContent);
 
       expect(labels).toContain(zhCN.accountSettings.prefRoomDeckPreferences);
+      expect(labels).toContain(zhCN.accountSettings.prefCommitmentLedgers);
       expect(labels).toContain(zhCN.accountSettings.prefSkillCases);
       expect(labels).not.toContain("Room discovery stage style and audio");
     } finally {

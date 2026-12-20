@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -898,9 +899,7 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	return sideChatSummaryFromGetRow(summaryRow), nil
 }
 
-// UpdateSideChat renames, archives, restores, promotes, or adjusts the
-// reasoning effort override of a Side Chat or caller-owned /btw Side Cabin.
-func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest) (httpapi.SideChatSummary, error) {
+func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error) {
 	promote := false
 	if request.Promote != nil {
 		if !*request.Promote {
@@ -952,6 +951,23 @@ func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideCha
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	key := idempotency.AccountKey(accountID, "updateSideChat", operationID)
+	hash := idempotency.HashRequest(struct {
+		RoomID, SideChatID string
+		Request            httpapi.SideChatUpdateRequest
+	}{roomID, sideChatID, request})
+	if err := idempotency.Lock(ctx, tx, key); err != nil {
+		return httpapi.SideChatSummary{}, err
+	}
+	if replay, found, err := idempotency.Lookup(ctx, tx, key, hash); err != nil {
+		return httpapi.SideChatSummary{}, err
+	} else if found {
+		var summary httpapi.SideChatSummary
+		if err := json.Unmarshal(replay.Body, &summary); err != nil {
+			return httpapi.SideChatSummary{}, internal("decode Side Chat update replay", err)
+		}
+		return summary, nil
+	}
 
 	parent, human, isDirect, err := authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
 	if err != nil {
@@ -1031,21 +1047,37 @@ func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideCha
 	if err != nil {
 		return httpapi.SideChatSummary{}, internal("load updated Side Chat summary", err)
 	}
+	summary := sideChatSummaryFromGetRow(summaryRow)
+	replayBody, err := json.Marshal(summary)
+	if err != nil {
+		return httpapi.SideChatSummary{}, internal("encode Side Chat update replay", err)
+	}
+	if err := idempotency.Save(ctx, tx, key, hash, idempotency.Record{ResourceID: updated.ID, Status: http.StatusOK, Body: replayBody}); err != nil {
+		return httpapi.SideChatSummary{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.SideChatSummary{}, internal("commit Side Chat update", err)
 	}
-	return sideChatSummaryFromGetRow(summaryRow), nil
+	return summary, nil
 }
 
-// DeleteSideChat deletes a caller-owned stealth /btw Side Cabin. Non-owners
-// and mismatched parent/side-chat IDs always receive pgx.ErrNoRows (404).
-func (s *Service) DeleteSideChat(ctx context.Context, accountID, roomID, sideChatID string) error {
+func (s *Service) deleteSideChat(ctx context.Context, accountID, roomID, sideChatID, operationID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	key := idempotency.AccountKey(accountID, "deleteSideChat", operationID)
+	hash := idempotency.HashRequest(struct{ RoomID, SideChatID string }{roomID, sideChatID})
+	if err := idempotency.Lock(ctx, tx, key); err != nil {
+		return err
+	}
+	if _, found, err := idempotency.Lookup(ctx, tx, key, hash); err != nil {
+		return err
+	} else if found {
+		return nil
+	}
 
 	sideChat, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
 		ID: sideChatID, AccountID: textValue(accountID),
@@ -1071,13 +1103,13 @@ func (s *Service) DeleteSideChat(ctx context.Context, accountID, roomID, sideCha
 	if err := s.DeleteRoomInTx(ctx, tx, accountID, sideChat.ID); err != nil {
 		return err
 	}
+	if err := idempotency.Save(ctx, tx, key, hash, idempotency.Record{ResourceID: sideChat.ID, Status: http.StatusNoContent, Body: []byte(`{"deleted":true}`)}); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
-// RecapSideChat posts a concise conclusion from a Side Chat or stealth /btw Side
-// Cabin back into its parent Room. When steer=true, it posts as the Human caller
-// and enforces all #650 steer security boundaries without bypass.
-func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest) (httpapi.SideChatRecapResult, error) {
+func (s *Service) recapSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest, operationID string) (httpapi.SideChatRecapResult, error) {
 	customSummary := ""
 	if request.Summary != nil {
 		customSummary = strings.TrimSpace(*request.Summary)
@@ -1093,6 +1125,23 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 	}
 	defer tx.Rollback(ctx)
 	queries := s.queries.WithTx(tx)
+	key := idempotency.AccountKey(accountID, "recapSideChat", operationID)
+	hash := idempotency.HashRequest(struct {
+		RoomID, SideChatID string
+		Request            httpapi.SideChatRecapRequest
+	}{roomID, sideChatID, request})
+	if err := idempotency.Lock(ctx, tx, key); err != nil {
+		return httpapi.SideChatRecapResult{}, err
+	}
+	if replay, found, err := idempotency.Lookup(ctx, tx, key, hash); err != nil {
+		return httpapi.SideChatRecapResult{}, err
+	} else if found {
+		var result httpapi.SideChatRecapResult
+		if err := json.Unmarshal(replay.Body, &result); err != nil {
+			return httpapi.SideChatRecapResult{}, internal("decode Side Chat recap replay", err)
+		}
+		return result, nil
+	}
 
 	// Revocation on parent removal: caller MUST still be an active, participating
 	// member of the parent Room to Recap or Steer into it.
@@ -1352,6 +1401,18 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 	if err != nil {
 		return httpapi.SideChatRecapResult{}, internal("encode recap Message", err)
 	}
+	result := httpapi.SideChatRecapResult{
+		SideChat:          sideChatSummaryFromGetRow(summaryRow),
+		Message:           recapMsg,
+		Steered:           steered,
+		DowngradedToQueue: downgradedToQueue,
+		LocalRunId:        localRunID,
+	}
+	if replayBody, marshalErr := json.Marshal(result); marshalErr != nil {
+		return httpapi.SideChatRecapResult{}, internal("encode Side Chat recap replay", marshalErr)
+	} else if err := idempotency.Save(ctx, tx, key, hash, idempotency.Record{ResourceID: posted.Message.ID, Status: http.StatusCreated, Body: replayBody}); err != nil {
+		return httpapi.SideChatRecapResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.SideChatRecapResult{}, internal("commit Side Chat recap", err)
 	}
@@ -1367,20 +1428,14 @@ func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChat
 		}
 		didSteer := outcome.Steered
 		didDowngrade := !didSteer
-		steered = &didSteer
-		downgradedToQueue = &didDowngrade
+		result.Steered = &didSteer
+		result.DowngradedToQueue = &didDowngrade
 		if outcome.LocalRunID != "" {
 			runIDCopy := outcome.LocalRunID
-			localRunID = &runIDCopy
+			result.LocalRunId = &runIDCopy
 		}
 	}
-	return httpapi.SideChatRecapResult{
-		SideChat:          sideChatSummaryFromGetRow(summaryRow),
-		Message:           recapMsg,
-		Steered:           steered,
-		DowngradedToQueue: downgradedToQueue,
-		LocalRunId:        localRunID,
-	}, nil
+	return result, nil
 }
 
 // maybeAutoTitleSideChat derives and saves a short title from the Human's first

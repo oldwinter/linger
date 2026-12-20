@@ -21,6 +21,7 @@ import {
   tenantUploads,
   type UploadBatch,
   type UploadFailure,
+  uploadFailures,
   useTenantUploads,
 } from "./library-upload-queue";
 import {
@@ -95,51 +96,42 @@ export function useMyDocumentsUploads({
     batch: Promise<UploadBatch>,
     parentId?: string,
   ) {
-    setExternalDrop(null);
-    await importDocuments(await batch, parentId, false);
+    await importDocuments(batch, parentId, false);
   }
 
   async function importDocuments(
-    batch: UploadBatch,
+    incoming: UploadBatch | Promise<UploadBatch>,
     parentId: string | undefined,
     openUploadedDocument: boolean,
     preservedFailures: readonly UploadFailure[] = [],
-  ): Promise<UploadFailure[] | undefined> {
+  ): Promise<boolean> {
     setExternalDrop(null);
-    if (creating) return undefined;
-    if (uploadsActive) {
-      tenantUploads.setError(tenantId, m.uploadBusy);
-      return undefined;
+    if (creating || !tenantUploads.tryStart(tenantId, preservedFailures)) {
+      // The browser starts reading directory entries during the drop event.
+      if (incoming instanceof Promise) void incoming.catch(() => undefined);
+      return false;
     }
     setError(null);
-    tenantUploads.setError(
-      tenantId,
-      preservedFailures.length > 0 ? { failures: preservedFailures } : null,
-    );
-    const folderPaths = [
-      ...batch.folderPaths,
-      ...batch.sources.map((source) => source.folderPath),
-    ];
-    if (batch.sources.length === 0 && batch.folderPaths.length === 0) {
-      const combined = [...preservedFailures, ...batch.readFailures];
-      tenantUploads.setError(
-        tenantId,
-        combined.length > 0 ? { failures: combined } : m.noSupportedFiles,
-      );
-      return combined;
-    }
     setCreating("import");
-    tenantUploads.setActive(tenantId, true);
-    expandFolder(parentId);
-    const { preparedFiles, uploads } = prepareUploads(batch, items, parentId);
-    tenantUploads.add(tenantId, uploads);
-    await nextPaint();
-    let uploadedDocumentId: string | undefined;
-    const failures: UploadFailure[] = [
-      ...preservedFailures,
-      ...batch.readFailures,
-    ];
     try {
+      const batch = await incoming;
+      const failures = [...batch.readFailures];
+      if (batch.sources.length === 0 && batch.folderPaths.length === 0) {
+        tenantUploads.setError(
+          tenantId,
+          failures.length > 0 ? { failures } : m.noSupportedFiles,
+        );
+        return true;
+      }
+      const folderPaths = [
+        ...batch.folderPaths,
+        ...batch.sources.map((source) => source.folderPath),
+      ];
+      expandFolder(parentId);
+      const { preparedFiles, uploads } = prepareUploads(batch, items, parentId);
+      tenantUploads.add(tenantId, uploads);
+      await nextPaint();
+      let uploadedDocumentId: string | undefined;
       const folderIds = await createUploadFolders(
         { client, items, onChanged, tenantId },
         folderPaths,
@@ -200,7 +192,10 @@ export function useMyDocumentsUploads({
         },
       );
       if (failures.length > 0) {
-        tenantUploads.setError(tenantId, { failures });
+        // Other failures may have been dismissed while this batch was running.
+        tenantUploads.setError(tenantId, {
+          failures: [...tenantUploads.failures(tenantId), ...failures],
+        });
       } else if (
         openUploadedDocument &&
         uploadedDocumentId &&
@@ -210,7 +205,7 @@ export function useMyDocumentsUploads({
           `/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(uploadedDocumentId)}`,
         );
       }
-      return failures;
+      return true;
     } catch (importError) {
       tenantUploads.setError(
         tenantId,
@@ -218,73 +213,45 @@ export function useMyDocumentsUploads({
           ? importError.message
           : m.documentNotImported,
       );
-      return undefined;
+      return false;
     } finally {
-      tenantUploads.remove(
-        tenantId,
-        new Set<string>(uploads.map((upload) => upload.id)),
-      );
-      tenantUploads.setActive(tenantId, false);
+      tenantUploads.finish(tenantId);
       setCreating(null);
       setExternalDrop(null);
     }
   }
 
-  const failedUploads: readonly UploadFailure[] =
-    keptUploadError &&
-    typeof keptUploadError === "object" &&
-    "failures" in keptUploadError
-      ? keptUploadError.failures
-      : [];
-
-  async function retryFailedUpload(failureId: string) {
+  async function retryFailedUploads(failureId?: string) {
     if (creating || uploadsActive) return;
-    const target = failedUploads.find(
-      (failure) => failure.id === failureId && failure.source,
-    );
-    if (!target?.source) return;
-    const remaining = failedUploads.filter(
-      (failure) => failure.id !== failureId,
-    );
-    await importDocuments(
-      { folderPaths: [], readFailures: [], sources: [target.source] },
-      target.parentId,
-      false,
-      remaining,
-    );
-  }
-
-  async function retryAllFailedUploads() {
-    if (creating || uploadsActive) return;
-    const retryable = failedUploads.filter((failure) => failure.source);
-    if (retryable.length === 0) return;
-    const nonRetryable = failedUploads.filter((failure) => !failure.source);
-    // Group retries by destination parentId while keeping all other failed
-    // entries (non-retryable, unretried, or newly failed) visible across batches.
-    const groups = new Map<string | undefined, UploadFailure[]>();
-    for (const failure of retryable) {
-      const list = groups.get(failure.parentId) ?? [];
-      list.push(failure);
-      groups.set(failure.parentId, list);
-    }
-    let remaining: UploadFailure[] = [...nonRetryable, ...retryable];
-    for (const [targetParentId, group] of groups) {
-      const groupIds = new Set(group.map((failure) => failure.id));
-      const preserved = remaining.filter(
-        (failure) => !groupIds.has(failure.id),
+    const targets = tenantUploads
+      .failures(tenantId)
+      .filter(
+        (failure) =>
+          failure.source &&
+          (failureId === undefined || failure.id === failureId),
       );
-      const nextFailures = await importDocuments(
+    // Keep the original destinations, but honor dismissals between retries.
+    const selected = new Set(targets);
+    const parents = new Set(targets.map((failure) => failure.parentId));
+    for (const parentId of parents) {
+      const current = tenantUploads.failures(tenantId);
+      const group = new Set(
+        current.filter(
+          (failure) => failure.parentId === parentId && selected.has(failure),
+        ),
+      );
+      if (group.size === 0) continue;
+      const completed = await importDocuments(
         {
           folderPaths: [],
           readFailures: [],
-          sources: group.map((failure) => failure.source!),
+          sources: Array.from(group, (failure) => failure.source!),
         },
-        targetParentId,
+        parentId,
         false,
-        preserved,
+        current.filter((failure) => !group.has(failure)),
       );
-      if (!nextFailures) break;
-      remaining = nextFailures;
+      if (!completed) break;
     }
   }
 
@@ -305,13 +272,13 @@ export function useMyDocumentsUploads({
   return {
     dismissFailedUpload,
     externalDrop,
-    failedUploads,
+    failedUploads: uploadFailures(keptUploadError),
     importDocument,
     importDocuments,
     importDroppedDocuments,
     pendingUploads,
-    retryAllFailedUploads,
-    retryFailedUpload,
+    retryAllFailedUploads: () => retryFailedUploads(),
+    retryFailedUpload: (failureId: string) => retryFailedUploads(failureId),
     revealDocumentId,
     setExternalDrop,
     // Worded here, so a kept error follows the language on screen.

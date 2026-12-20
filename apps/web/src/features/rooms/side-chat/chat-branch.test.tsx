@@ -87,6 +87,20 @@ afterEach(() => {
 });
 
 describe("chat branches", () => {
+  it("renders an empty branch when the comparison payload contains a null branch list", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", comparison, () => ({
+      ...routes,
+      branch: null as never,
+    }));
+
+    mount(runtime);
+
+    expect(
+      await screen.findByText("Continue this chat to see new messages here."),
+    ).toBeVisible();
+  });
+
   it("submits only the title and anchor, coalesces clicks and reuses a lost response key", async () => {
     const runtime = createTestTeamHubRuntime();
     const bodies: unknown[] = [];

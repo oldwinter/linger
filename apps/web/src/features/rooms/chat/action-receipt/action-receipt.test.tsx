@@ -1,8 +1,20 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, ToastViewport } from "@/components/ui/toast";
+import ComposerNetwork from "@/features/system-monitor/composer-network";
+import NetworkActivityPanel from "@/features/system-monitor/network-activity-panel";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
+import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubMessage,
   TeamHubRunStatus,
@@ -13,12 +25,22 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { ActionReceiptBar } from "./action-receipt-bar";
 import {
+  collapseReceiptSamples,
   deriveRoomActionReceipts,
   formatReceiptBytes,
 } from "./action-receipt-model";
 import {
+  ACTION_RECEIPT_VISIBILITY_STORAGE_KEY,
+  hasActionReceiptOffDeviceEgress,
+  readActionReceiptVisibility,
+  shouldShowActionReceipt,
+  writeActionReceiptVisibility,
+} from "./action-receipt-preference";
+import { AgentMessageActionReceiptSlot } from "./action-receipt-slot";
+import {
   purgeMessageActionReceipts,
   upsertMessageActionReceipts,
+  type MessageActionReceipt,
 } from "./action-receipt-store";
 
 const agentActor = {
@@ -109,8 +131,68 @@ function netEvent(overrides: Partial<ActivityEvent> = {}): ActivityEvent {
   };
 }
 
+function makeLocalReceipt(messageId: string): MessageActionReceipt {
+  return {
+    externalAppActions: [],
+    inboundBytes: 0,
+    messageId,
+    outboundBytes: 0,
+    outboundEstimated: false,
+    outboundTargets: [],
+    readItems: [{ count: 2, kind: "files", samples: ["Q4-budget.csv"] }],
+    roomId: "room_1",
+    runId: `run_${messageId}`,
+    totalSteps: 2,
+    untouched: [
+      "local_files",
+      "external_messages",
+      "system_commands",
+      "off_device",
+    ],
+    writeItems: [],
+  };
+}
+
+function makeOffDeviceReceipt(messageId: string): MessageActionReceipt {
+  return {
+    externalAppActions: [
+      {
+        appKey: "gmail",
+        appName: "Gmail",
+        count: 1,
+        samples: ["Send email to bob@example.com"],
+      },
+    ],
+    inboundBytes: 4096,
+    messageId,
+    outboundBytes: 1229,
+    outboundEstimated: false,
+    outboundTargets: ["gmail.googleapis.com"],
+    readItems: [
+      { count: 1, kind: "search", samples: ["Q4 release highlights"] },
+    ],
+    roomId: "room_1",
+    runId: `run_${messageId}`,
+    totalSteps: 2,
+    untouched: ["local_files", "system_commands"],
+    writeItems: [],
+  };
+}
+
+function mockTeamHubClient() {
+  return createHttpTeamHubClient({
+    baseUrl: "http://127.0.0.1",
+    fetchRequest: vi.fn(async () =>
+      Response.json({ confirm: false, events: [], pending: [] }),
+    ),
+  });
+}
+
 afterEach(async () => {
   await setLanguage("en");
+  localStorage.clear();
+  writeActionReceiptVisibility("always");
+  clearToasts();
   purgeMessageActionReceipts();
 });
 
@@ -120,6 +202,29 @@ describe("Semantic Action Receipt model", () => {
     expect(formatReceiptBytes(512)).toBe("512 B");
     expect(formatReceiptBytes(1229)).toBe("1.2 KB");
     expect(formatReceiptBytes(2 * 1024 * 1024 + 512 * 1024)).toBe("2.5 MB");
+  });
+
+  it("deduplicates and folds repeated tool names within and across buckets", () => {
+    expect(
+      collapseReceiptSamples([
+        { samples: ["exec_command"] },
+        { samples: ["exec_command"] },
+      ]),
+    ).toEqual(["exec_command ×2"]);
+
+    expect(
+      collapseReceiptSamples([
+        { sampleCounts: { exec_command: 2 }, samples: ["exec_command"] },
+        { samples: ["exec_command"] },
+      ]),
+    ).toEqual(["exec_command ×3"]);
+
+    expect(
+      collapseReceiptSamples([
+        { samples: ["  exec_command  ", "exec_command", "git   status"] },
+        { samples: ["README.md", "package.json"] },
+      ]),
+    ).toEqual(["exec_command ×2", "git status", "README.md"]);
   });
 
   it("suppresses trivial replies and still-working runs", () => {
@@ -231,6 +336,61 @@ describe("Semantic Action Receipt model", () => {
       "system_commands",
       "off_device",
     ]);
+  });
+
+  it("tracks repeated exec_command tool titles across command and message buckets cleanly", () => {
+    const receipts = deriveRoomActionReceipts({
+      messages: [agentMessage("msg_dup", "2026-12-15T10:00:08Z")],
+      networkEvents: [],
+      networkObserved: true,
+      roomId: "room_1",
+      runStatuses: [completedRun("run_dup")],
+      runtimePresentationEventsByRunStatusId: {
+        run_dup: [
+          activityEvent("run_dup", 1, {
+            activity_id: "c1",
+            kind: "command",
+            title: "exec_command",
+            type: "activity.started",
+          }),
+          activityEvent("run_dup", 2, {
+            activity_id: "c2",
+            kind: "command",
+            title: "exec_command",
+            type: "activity.started",
+          }),
+          activityEvent("run_dup", 3, {
+            activity_id: "m1",
+            kind: "message",
+            title: "exec_command",
+            type: "activity.started",
+          }),
+          activityEvent(
+            "run_dup",
+            4,
+            {
+              output_id: "msg_dup",
+              output_kind: "message",
+              surface: "room_timeline",
+              type: "presentation.output_created",
+            },
+            "msg_dup",
+          ),
+        ],
+      },
+    });
+
+    expect(receipts).toHaveLength(1);
+    upsertMessageActionReceipts(receipts);
+    render(
+      <MemoryRouter>
+        <ActionReceiptBar messageId="msg_dup" tenantId="tenant_1" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    const details = screen.getByTestId("action-receipt-details");
+    expect(within(details).getByText("exec_command ×3")).toBeVisible();
+    expect(details.textContent).not.toContain("exec_command · exec_command");
   });
 
   it("links cross-account connector writes and off-device network activity bytes", () => {
@@ -398,51 +558,147 @@ describe("Semantic Action Receipt model", () => {
   });
 });
 
-describe("ActionReceiptBar UI", () => {
-  it("renders a compact 1-line summary and expands into a 4-row breakdown", () => {
+describe("Action Receipt visibility preference & egress predicate", () => {
+  it("persists non-default visibility modes, prunes default always, and ignores corrupt values", () => {
+    expect(readActionReceiptVisibility()).toBe("always");
+    expect(
+      localStorage.getItem(ACTION_RECEIPT_VISIBILITY_STORAGE_KEY),
+    ).toBeNull();
+
+    writeActionReceiptVisibility("egress_only");
+    expect(readActionReceiptVisibility()).toBe("egress_only");
+    expect(localStorage.getItem(ACTION_RECEIPT_VISIBILITY_STORAGE_KEY)).toBe(
+      "egress_only",
+    );
+
+    writeActionReceiptVisibility("hidden");
+    expect(readActionReceiptVisibility()).toBe("hidden");
+    expect(localStorage.getItem(ACTION_RECEIPT_VISIBILITY_STORAGE_KEY)).toBe(
+      "hidden",
+    );
+
+    writeActionReceiptVisibility("always");
+    expect(readActionReceiptVisibility()).toBe("always");
+    expect(
+      localStorage.getItem(ACTION_RECEIPT_VISIBILITY_STORAGE_KEY),
+    ).toBeNull();
+
+    localStorage.setItem(ACTION_RECEIPT_VISIBILITY_STORAGE_KEY, "invalid-mode");
+    expect(readActionReceiptVisibility()).toBe("always");
+  });
+
+  it("classifies off-device egress accurately for egress_only and hidden modes", () => {
+    const localZero = makeLocalReceipt("msg_zero");
+    const unobservedLocal: MessageActionReceipt = {
+      ...localZero,
+      messageId: "msg_null",
+      outboundBytes: null,
+      writeItems: [{ count: 1, kind: "messages", samples: ["exec_command"] }],
+    };
+    const offDeviceBytes: MessageActionReceipt = {
+      ...localZero,
+      messageId: "msg_bytes",
+      outboundBytes: 256,
+    };
+    const connectorWriteOnly: MessageActionReceipt = {
+      ...localZero,
+      externalAppActions: [
+        { appKey: "gmail", appName: "Gmail", count: 1, samples: ["Send mail"] },
+      ],
+      messageId: "msg_conn",
+      outboundBytes: null,
+    };
+
+    expect(hasActionReceiptOffDeviceEgress(localZero)).toBe(false);
+    expect(hasActionReceiptOffDeviceEgress(unobservedLocal)).toBe(false);
+    expect(hasActionReceiptOffDeviceEgress(offDeviceBytes)).toBe(true);
+    expect(hasActionReceiptOffDeviceEgress(connectorWriteOnly)).toBe(true);
+
+    expect(shouldShowActionReceipt(localZero, "always")).toBe(true);
+    expect(shouldShowActionReceipt(localZero, "egress_only")).toBe(false);
+    expect(shouldShowActionReceipt(unobservedLocal, "egress_only")).toBe(false);
+    expect(shouldShowActionReceipt(offDeviceBytes, "egress_only")).toBe(true);
+    expect(shouldShowActionReceipt(connectorWriteOnly, "egress_only")).toBe(
+      true,
+    );
+    expect(shouldShowActionReceipt(offDeviceBytes, "hidden")).toBe(false);
+  });
+
+  it("synchronizes visibility across tabs via storage events", () => {
     upsertMessageActionReceipts([
-      {
-        externalAppActions: [
-          {
-            appKey: "gmail",
-            appName: "Gmail",
-            count: 1,
-            samples: ["Send email to bob@example.com"],
-          },
-        ],
-        inboundBytes: 4096,
-        messageId: "msg_ui_1",
-        outboundBytes: 1229,
-        outboundEstimated: false,
-        outboundTargets: ["gmail.googleapis.com"],
-        readItems: [
-          { count: 1, kind: "search", samples: ["Q4 release highlights"] },
-        ],
-        roomId: "room_1",
-        runId: "run_ui_1",
-        totalSteps: 2,
-        untouched: ["local_files", "system_commands"],
-        writeItems: [],
-      },
+      makeLocalReceipt("msg_tab_local"),
+      makeOffDeviceReceipt("msg_tab_egress"),
     ]);
 
     render(
       <MemoryRouter>
-        <ActionReceiptBar messageId="msg_ui_1" tenantId="tenant_1" />
+        <ActionReceiptBar messageId="msg_tab_local" tenantId="tenant_1" />
+        <ActionReceiptBar messageId="msg_tab_egress" tenantId="tenant_1" />
       </MemoryRouter>,
     );
 
-    const toggle = screen.getByTestId("action-receipt-toggle");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveTextContent(
-      "Read 1 web search · Wrote/Sent Gmail · Untouched: local files, system commands · Outbound 1.2 KB",
+    expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(2);
+
+    act(() => {
+      localStorage.setItem(
+        ACTION_RECEIPT_VISIBILITY_STORAGE_KEY,
+        "egress_only",
+      );
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: ACTION_RECEIPT_VISIBILITY_STORAGE_KEY,
+          newValue: "egress_only",
+        }),
+      );
+    });
+
+    expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(1);
+    expect(screen.getByTestId("agent-action-receipt")).toHaveAttribute(
+      "data-egress-tone",
+      "off-device",
+    );
+  });
+});
+
+describe("ActionReceiptBar UI & synchronized visibility controls", () => {
+  it("renders a compact 1-line summary with quiet local vs emphasized off-device tones and expands into a 4-row breakdown", () => {
+    upsertMessageActionReceipts([
+      makeLocalReceipt("msg_ui_local"),
+      makeOffDeviceReceipt("msg_ui_egress"),
+    ]);
+
+    render(
+      <MemoryRouter>
+        <ActionReceiptBar messageId="msg_ui_local" tenantId="tenant_1" />
+        <ActionReceiptBar messageId="msg_ui_egress" tenantId="tenant_1" />
+      </MemoryRouter>,
+    );
+
+    const receipts = screen.getAllByTestId("agent-action-receipt");
+    expect(receipts[0]).toHaveAttribute("data-egress-tone", "local");
+    expect(receipts[1]).toHaveAttribute("data-egress-tone", "off-device");
+
+    const localToggle = within(receipts[0]!).getByTestId(
+      "action-receipt-toggle",
+    );
+    expect(localToggle.innerHTML).not.toContain("text-app-success");
+    expect(localToggle).toHaveTextContent(
+      "Read 2 files · Read-only·Outbound 0 B",
+    );
+
+    const egressToggle = within(receipts[1]!).getByTestId(
+      "action-receipt-toggle",
+    );
+    expect(egressToggle).toHaveAttribute("aria-expanded", "false");
+    expect(egressToggle).toHaveTextContent(
+      "Read 1 web search · Wrote/Sent Gmail·Outbound 1.2 KB",
     );
     expect(
       screen.queryByTestId("action-receipt-details"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(egressToggle);
+    expect(egressToggle).toHaveAttribute("aria-expanded", "true");
     const details = screen.getByTestId("action-receipt-details");
     expect(within(details).getByText("Read")).toBeVisible();
     expect(within(details).getByText("Q4 release highlights")).toBeVisible();
@@ -464,41 +720,179 @@ describe("ActionReceiptBar UI", () => {
       within(details).getByRole("link", { name: /Network activity/ }),
     ).toHaveAttribute("href", "/t/tenant_1/settings/system?tab=network");
 
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(egressToggle);
+    expect(egressToggle).toHaveAttribute("aria-expanded", "false");
     expect(
       screen.queryByTestId("action-receipt-details"),
     ).not.toBeInTheDocument();
   });
 
-  it("renders beginner-friendly zh-CN zero-outbound receipt copy", async () => {
-    await setLanguage("zh-CN");
+  it("switches to egress_only from collapsed quick menu, shows Undo toast with recovery hint, and restores on Undo", () => {
     upsertMessageActionReceipts([
-      {
-        externalAppActions: [],
-        inboundBytes: 0,
-        messageId: "msg_zh_1",
-        outboundBytes: 0,
-        outboundEstimated: false,
-        outboundTargets: [],
-        readItems: [{ count: 2, kind: "files", samples: ["Q4-budget.csv"] }],
-        roomId: "room_1",
-        runId: "run_zh_1",
-        totalSteps: 2,
-        untouched: [
-          "local_files",
-          "external_messages",
-          "system_commands",
-          "off_device",
-        ],
-        writeItems: [],
-      },
+      makeLocalReceipt("msg_quick_local"),
+      makeOffDeviceReceipt("msg_quick_egress"),
     ]);
 
     render(
       <MemoryRouter>
-        <ActionReceiptBar messageId="msg_zh_1" tenantId="tenant_1" />
+        <ActionReceiptBar messageId="msg_quick_local" tenantId="tenant_1" />
+        <ActionReceiptBar messageId="msg_quick_egress" tenantId="tenant_1" />
+        <ToastViewport />
       </MemoryRouter>,
+    );
+
+    const quickTriggers = screen.getAllByRole("button", {
+      name: "Action receipt display options",
+    });
+    fireEvent.click(quickTriggers[0]!);
+    fireEvent.click(
+      screen.getByRole("menuitemradio", { name: /Off-device only/ }),
+    );
+
+    expect(readActionReceiptVisibility()).toBe("egress_only");
+    expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(1);
+    expect(
+      screen.getByText(/Settings → System → Network activity/),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(readActionReceiptVisibility()).toBe("always");
+    expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(2);
+  });
+
+  it("hides receipts from expanded card footer and restores via Undo toast", () => {
+    upsertMessageActionReceipts([makeOffDeviceReceipt("msg_footer_egress")]);
+
+    render(
+      <MemoryRouter>
+        <ActionReceiptBar messageId="msg_footer_egress" tenantId="tenant_1" />
+        <ToastViewport />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("action-receipt-toggle"));
+    fireEvent.click(screen.getByRole("button", { name: /Display: Always/ }));
+    fireEvent.click(
+      screen.getByRole("menuitemradio", { name: /Hide action receipts/ }),
+    );
+
+    expect(readActionReceiptVisibility()).toBe("hidden");
+    expect(
+      screen.queryByTestId("agent-action-receipt"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/Action receipts hidden in chat/)).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(readActionReceiptVisibility()).toBe("always");
+    expect(screen.getByTestId("agent-action-receipt")).toBeVisible();
+  });
+
+  it("synchronizes immediately across ComposerNetwork popover, NetworkActivityPanel settings, and AgentMessageActionReceiptSlot", async () => {
+    upsertMessageActionReceipts([
+      makeLocalReceipt("msg_sync_local"),
+      makeOffDeviceReceipt("msg_sync_egress"),
+    ]);
+    const client = mockTeamHubClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <AgentMessageActionReceiptSlot
+            messageId="msg_sync_local"
+            tenantId="tenant_1"
+          />
+          <AgentMessageActionReceiptSlot
+            messageId="msg_sync_egress"
+            tenantId="tenant_1"
+          />
+          <ComposerNetwork
+            client={client}
+            localInference={true}
+            model="Qwen3"
+            room="room_1"
+            tenantId="tenant_1"
+          />
+          <NetworkActivityPanel client={client} tenantId="tenant_1" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(2),
+    );
+
+    // Toggle to Hidden from Composer Network popover (`popover="auto"` stays
+    // hidden in jsdom because jsdom lacks the Popover API).
+    const composerSection = screen.getByTestId(
+      "composer-action-receipt-visibility",
+    );
+    fireEvent.click(
+      within(composerSection).getByRole("radio", {
+        hidden: true,
+        name: "Hidden",
+      }),
+    );
+    expect(readActionReceiptVisibility()).toBe("hidden");
+    expect(
+      screen.queryByTestId("agent-action-receipt"),
+    ).not.toBeInTheDocument();
+
+    // Settings panel radio reflects Hidden immediately; keyboard ArrowLeft switches back to Off-device only
+    const settingsSection = screen.getByTestId(
+      "network-action-receipt-settings",
+    );
+    const settingsHidden = within(settingsSection).getByRole("radio", {
+      name: "Hidden",
+    });
+    expect(settingsHidden).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.keyDown(settingsHidden, { key: "ArrowLeft" });
+    expect(readActionReceiptVisibility()).toBe("egress_only");
+    expect(
+      within(composerSection).getByRole("radio", {
+        hidden: true,
+        name: "Off-device",
+      }),
+    ).toHaveAttribute("aria-checked", "true");
+    await waitFor(() =>
+      expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(1),
+    );
+
+    // Recover back to Always from Settings -> System -> Network activity
+    fireEvent.click(
+      within(settingsSection).getByRole("radio", { name: "Always show" }),
+    );
+    expect(readActionReceiptVisibility()).toBe("always");
+    await waitFor(() =>
+      expect(screen.getAllByTestId("agent-action-receipt")).toHaveLength(2),
+    );
+  });
+
+  it("renders beginner-friendly zh-CN receipt, controls, and Undo toast copy", async () => {
+    await setLanguage("zh-CN");
+    upsertMessageActionReceipts([makeLocalReceipt("msg_zh_1")]);
+    const client = mockTeamHubClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <ActionReceiptBar messageId="msg_zh_1" tenantId="tenant_1" />
+          <ComposerNetwork
+            client={client}
+            localInference={true}
+            room="room_1"
+            tenantId="tenant_1"
+          />
+          <NetworkActivityPanel client={client} tenantId="tenant_1" />
+          <ToastViewport />
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
 
     const toggle = screen.getByTestId("action-receipt-toggle");
@@ -523,6 +917,34 @@ describe("ActionReceiptBar UI", () => {
     ).toBeVisible();
     expect(
       within(details).getByText(zhCN.actionReceipt.outboundZeroLocal),
+    ).toBeVisible();
+
+    const settingsSection = screen.getByTestId(
+      "network-action-receipt-settings",
+    );
+    expect(
+      within(settingsSection).getByText(zhCN.actionReceipt.visibilityTitle),
+    ).toBeVisible();
+    expect(
+      within(settingsSection).getByText(
+        zhCN.actionReceipt.visibilityDescription,
+      ),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.actionReceipt.visibilityMenuAria,
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitemradio", {
+        name: new RegExp(zhCN.actionReceipt.visibilityEgressOnly),
+      }),
+    );
+
+    expect(screen.getByText(zhCN.actionReceipt.toastEgressOnly)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.actionReceipt.toastUndo }),
     ).toBeVisible();
   });
 });

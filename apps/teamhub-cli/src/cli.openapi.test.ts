@@ -41,6 +41,7 @@ import {
 } from "./test-support/openapi-requests.js";
 import { mockWikiAgentEndpoint } from "./test-support/wiki-openapi-mocks.js";
 import { briefingWavFixtureBytes } from "./test-support/command-examples-briefing.js";
+import { maybeRespondSideChatEndpoint } from "./test-support/side-chat-openapi-mock.js";
 import { displayText } from "./display-text.js";
 
 const roots: string[] = [];
@@ -245,6 +246,8 @@ async function respond(request: Request): Promise<Response> {
     });
   if (endpoint.endsWith("/messages/search"))
     return Response.json({ messages: [historyMessage], has_more: false });
+  const sideChatResponse = maybeRespondSideChatEndpoint(endpoint);
+  if (sideChatResponse) return sideChatResponse;
   if (endpoint.endsWith("/api/agent/v1/tasks"))
     return Response.json({
       accepted: true,

@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/commitments"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 
@@ -244,6 +245,7 @@ type App struct {
 	agentInbox                     agentInboxService
 	agentRoomLifecycle             agentRoomLifecycleService
 	agentMessagePins               agentMessagePinsService
+	agentSideChats                 agentSideChatService
 	agentWikiPersonal              agentWikiPersonalService
 	agentWikiMemory                agentWikiMemoryService
 	agentStudio                    agentStudioService
@@ -273,6 +275,9 @@ type App struct {
 	livePanelCompleterOnce     sync.Once
 	livePanelCompleterClient   agentpackage.PreviewCompleter
 	agentPackagePreview        agentPackagePreviewService
+	commitmentPreview          *commitments.Preview
+	batchModel                 *agentpackage.LoopbackCompleter
+	batchSlot                  chan struct{}
 	lifeAlchemy                lifeAlchemyService
 	wrappedLingerX             wrappedLingerXService
 	personalPulse              personalPulseService
@@ -685,6 +690,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	application.registerW1ACliActionHandlers()
 	application.registerRoomCliActionHandlers()
+	application.registerSideChatCliActionHandlers()
 	application.registerWikiPersonalCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
 	application.registerBriefingCliActionHandlers()
@@ -703,6 +709,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	if err := a.registerMCPServers(cfg); err != nil {
 		return err
+	}
+	if model, err := agentpackage.NewLoopbackCompleter(cfg.LocalInferenceURL, agentpackage.DefaultPreviewTimeout); err == nil {
+		a.commitmentPreview = &commitments.Preview{Model: model}
 	}
 	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)

@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -227,6 +228,30 @@ describe("Desktop AirgapController & CoreModulesController", () => {
       expect(isDesktopAirgapEnabled()).toBe(true);
       await controller.stop();
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not crash when the Airgap state watcher emits an OS error", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-desktop-watch-"),
+    );
+    const fakeWatcher = Object.assign(new EventEmitter(), {
+      close: vi.fn(),
+      unref: vi.fn(),
+    }) as unknown as fs.FSWatcher;
+    const watchSpy = vi.spyOn(fs, "watch").mockReturnValue(fakeWatcher);
+    try {
+      const controller = new AirgapController({ homeDir: tmpDir, env: {} });
+      await controller.start(makeContext(tmpDir));
+
+      expect(() =>
+        fakeWatcher.emit("error", new Error("EMFILE")),
+      ).not.toThrow();
+      expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
+      await controller.stop();
+    } finally {
+      watchSpy.mockRestore();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

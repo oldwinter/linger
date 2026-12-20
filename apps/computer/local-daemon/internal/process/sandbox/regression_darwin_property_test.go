@@ -10,8 +10,8 @@ import (
 	"pgregory.net/rapid"
 )
 
-// TestPropertyDarwinSeatbeltLiteralAndDeviceRules verifies commit e769aeea6
-// (darwin-seatbelt-literal-and-device-rules).
+// TestPropertyDarwinSeatbeltLiteralAndDeviceRules verifies default-deny
+// Seatbelt literal and device rules.
 func TestPropertyDarwinSeatbeltLiteralAndDeviceRules(t *testing.T) {
 	t.Parallel()
 
@@ -47,7 +47,7 @@ func TestPropertyDarwinSeatbeltLiteralAndDeviceRules(t *testing.T) {
 			t.Fatalf("BuildSeatbeltProfile(%+v) failed: %v", policy, err)
 		}
 
-		if !strings.HasPrefix(profile, "(version 1)\n(allow default)\n") {
+		if !strings.HasPrefix(profile, "(version 1)\n(deny default)\n") || strings.Contains(profile, "(allow default)") {
 			t.Fatalf("profile missing SBPL header:\n%s", profile)
 		}
 

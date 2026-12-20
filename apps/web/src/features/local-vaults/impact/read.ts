@@ -32,10 +32,13 @@ export async function verifyScope(
 ) {
   const me = await teamHubData(client.api.GET("/v0/me", { signal }));
   if (
-    me.account.id !== scope.accountId ||
-    !me.actors.some(
-      (actor) =>
-        actor.tenant_id === scope.tenantId && actor.id === scope.actorId,
+    me.account?.id !== scope.accountId ||
+    !(
+      Array.isArray(me.actors) &&
+      me.actors.some(
+        (actor) =>
+          actor.tenant_id === scope.tenantId && actor.id === scope.actorId,
+      )
     )
   ) {
     throw new ReadFailure("denied");
@@ -102,7 +105,7 @@ export async function readPublication(
       signal,
     }),
   );
-  const binding = document.from.find(
+  const binding = (Array.isArray(document.from) ? document.from : []).find(
     (item) => item.binding_kind === "wiki_page",
   );
   const version = document.current_version;
@@ -110,7 +113,7 @@ export async function readPublication(
     document.id !== id ||
     document.tenant_id !== tenantId ||
     document.status !== "active" ||
-    !document.capabilities.read ||
+    !document.capabilities?.read ||
     !binding?.page_key ||
     !version
   )
@@ -134,7 +137,7 @@ export async function readPublication(
   if (!content.sha256 || content.sha256 !== version.sha256)
     throw new CitationConflict();
   if (
-    display.states.some(
+    (Array.isArray(display.states) ? display.states : []).some(
       (state) => state.page_key === pageKey && state.state !== "keep",
     )
   ) {
@@ -146,7 +149,7 @@ export async function readPublication(
     kind,
     title: document.title,
     version: version.id,
-    locked: annotations.items.length > 0,
+    locked: Array.isArray(annotations.items) && annotations.items.length > 0,
     passages: paragraphs(await content.blob.text()),
   };
 }

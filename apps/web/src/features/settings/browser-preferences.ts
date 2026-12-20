@@ -1,4 +1,12 @@
 import {
+  clearBatchRows,
+  hasBatchRows,
+} from "@/features/agents/batch-rows/batch-storage";
+import {
+  clearCommitmentLedgers,
+  hasCommitmentLedgers,
+} from "@/features/commitments/ledger";
+import {
   clearHelperSidebarPreferences,
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
@@ -81,6 +89,12 @@ export interface BrowserPreference {
  */
 export const browserPreferences: readonly BrowserPreference[] = [
   {
+    clear: clearBatchRows,
+    hasAnything: hasBatchRows,
+    label: "Agent tables and results",
+    module: "features/agents/batch-rows/batch-storage.ts",
+  },
+  {
     clear: clearLastRooms,
     hasAnything: hasLastRoom,
     label: "Last opened room",
@@ -91,6 +105,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRoomDrafts,
     label: "Composer drafts",
     module: "features/rooms/room-drafts.ts",
+  },
+  {
+    clear: clearCommitmentLedgers,
+    hasAnything: hasCommitmentLedgers,
+    label: "Local commitments and quoted excerpts",
+    module: "features/commitments/ledger.ts",
   },
   {
     clear: clearRoomDeckPreferences,

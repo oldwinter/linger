@@ -26,12 +26,14 @@ export interface ActionReceiptReadItem {
   readonly kind: ActionReceiptReadKind;
   readonly count: number;
   readonly samples: readonly string[];
+  readonly sampleCounts?: Readonly<Record<string, number>>;
 }
 
 export interface ActionReceiptWriteItem {
   readonly kind: ActionReceiptWriteKind;
   readonly count: number;
   readonly samples: readonly string[];
+  readonly sampleCounts?: Readonly<Record<string, number>>;
 }
 
 export interface ActionReceiptExternalAppAction {
@@ -39,6 +41,7 @@ export interface ActionReceiptExternalAppAction {
   readonly appName: string;
   readonly count: number;
   readonly samples: readonly string[];
+  readonly sampleCounts?: Readonly<Record<string, number>>;
 }
 
 /**
@@ -89,8 +92,27 @@ function sameStringList(
   return true;
 }
 
+function sameSampleCounts(
+  left: Readonly<Record<string, number>> | undefined,
+  right: Readonly<Record<string, number>> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
 function sameItems<
-  T extends { readonly count: number; readonly samples: readonly string[] },
+  T extends {
+    readonly count: number;
+    readonly samples: readonly string[];
+    readonly sampleCounts?: Readonly<Record<string, number>>;
+  },
 >(
   left: readonly T[],
   right: readonly T[],
@@ -103,7 +125,8 @@ function sameItems<
     if (
       keyOf(a) !== keyOf(b) ||
       a.count !== b.count ||
-      !sameStringList(a.samples, b.samples)
+      !sameStringList(a.samples, b.samples) ||
+      !sameSampleCounts(a.sampleCounts, b.sampleCounts)
     ) {
       return false;
     }

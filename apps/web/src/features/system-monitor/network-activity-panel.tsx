@@ -8,6 +8,7 @@ import { Icon } from "@/components/ui/icon";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { AirgapOrgLockBadge } from "@/features/airgap/airgap-org-lock-badge";
 import { airgapMessages } from "@/features/airgap/airgap.messages";
+import { NetworkActionReceiptSettings } from "@/features/rooms/chat/action-receipt/action-receipt-visibility-control";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { formatLocale } from "@/i18n/language";
@@ -435,6 +436,7 @@ export default function NetworkActivityPanel({
           <time className="tabular-nums">{clock(at)}</time>
         </div>
       </div>
+      <NetworkActionReceiptSettings />
       <section id="network-requests">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-medium">

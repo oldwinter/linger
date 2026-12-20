@@ -1338,14 +1338,19 @@ export class ModelQueue {
         return;
       }
       if (gate.halfOpenPending) {
-        this.#wakeAt(state, Infinity);
         if (state.batchCohort) this.#abortBatchCohort(state, limit);
         if (gate.halfOpenLeaseId !== undefined) {
+          this.#wakeAt(state, Infinity);
           this.#notifyQueuePositions(state);
           this.#prune(state);
           return;
         }
         const next = this.#next(state, limit, now);
+        // Pressure can outlast cooldown without another heartbeat or release.
+        this.#wakeAt(
+          state,
+          next ? Infinity : this.#nextWakeAt(state, limit, now),
+        );
         if (next) this.#admitWaiter(state, next, now, gate);
         this.#notifyQueuePositions(state);
         this.#requestYield(state, limit);
@@ -1390,6 +1395,12 @@ export class ModelQueue {
       }
     }
     this.#notifyQueuePositions(state);
+    this.#wakeAt(state, this.#nextWakeAt(state, limit, now));
+    this.#requestYield(state, limit);
+    this.#prune(state);
+  }
+
+  #nextWakeAt(state: EndpointState, limit: AdaptiveLimit, now: number): number {
     let wakeAt = state.places.nextExpiry;
     if (Number.isFinite(wakeAt)) {
       for (const waiter of state.waiting) {
@@ -1412,9 +1423,7 @@ export class ModelQueue {
         );
       }
     }
-    this.#wakeAt(state, wakeAt);
-    this.#requestYield(state, limit);
-    this.#prune(state);
+    return wakeAt;
   }
 
   #requestYield(state: EndpointState, limit: AdaptiveLimit): void {
