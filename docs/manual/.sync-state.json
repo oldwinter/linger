@@ -2,8 +2,8 @@
   "schema_version": 1,
   "repo": "oldwinter/linger",
   "base_branch": "main",
-  "last_synced_commit": "687193da86c918c08b4af7f100b50eb60de4d105",
-  "last_synced_at": "2026-12-20T06:05:41+08:00",
+  "last_synced_commit": "a614d6c5c5138966ef9683a587273194f8d4ccd0",
+  "last_synced_at": "2026-12-21T02:35:00+08:00",
   "chapters": [
     {
       "file": "docs/manual/README.md",
@@ -23,10 +23,9 @@
       "file": "docs/manual/01-quickstart.md",
       "topics": [
         "system-requirements",
-        "web-installer",
-        "desktop-slim-and-offline-full",
-        "optional-capability-packs",
-        "android-apk-and-voice-pack",
+        "single-package-releases-and-3plus1-updates",
+        "android-apk-and-ondevice-quickstart",
+        "ios-native-swift-source-build",
         "docker-compose-setup",
         "lingerx-isolation-paths",
         "first-run-onboarding-and-simple-first-chat"
@@ -48,7 +47,8 @@
         "mobile/README.md",
         "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/MobileOnboardingState.kt",
         "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/components/OnboardingMobileCards.kt",
-        "mobile/android/app/src/main/res/values-zh-rCN/strings_onboarding.xml"
+        "mobile/android/app/src/main/res/values-zh-rCN/strings_onboarding.xml",
+        "mobile/ios/project.yml"
       ]
     },
     {
@@ -60,7 +60,9 @@
         "live-center-action-center",
         "right-panel-tabs-and-task-sidebar",
         "search-jump-and-keyboard-shortcuts",
-        "desktop-tray-hud-island-and-quick-panel"
+        "desktop-tray-hud-island-and-quick-panel",
+        "live-atmosphere-citations-and-guardrails",
+        "point-chat-and-macos-floating-pip"
       ],
       "watch_paths": [
         "apps/web/src/features/rooms/interface-mode/",
@@ -83,7 +85,12 @@
         "apps/desktop/src/main/app-menu.ts",
         "apps/desktop/src/main/app-menu.messages.ts",
         "apps/web/src/features/search/use-global-search-actions.ts",
-        "apps/desktop/src/main/window-manager.ts"
+        "apps/desktop/src/main/window-manager.ts",
+        "apps/web/src/features/helpers/citations-lingerx/",
+        "apps/web/src/features/helpers/guardrails-lingerx/",
+        "apps/web/src/app/live-atmosphere.messages.ts",
+        "apps/desktop/src/main/point-chat/",
+        "apps/desktop/packaging/mac/FloatingPIP.swift"
       ]
     },
     {
@@ -101,7 +108,10 @@
         "teach-a-task-and-skill-rehearsal",
         "vault-source-tracking-and-offline-sharing",
         "library-table-extraction",
-        "work-item-planning-budgets-and-acceptance"
+        "work-item-planning-budgets-and-acceptance",
+        "skills-hub-and-local-import",
+        "personal-pulse-commitments-and-batch-rows",
+        "group-side-chats-and-approval-boundaries"
       ],
       "watch_paths": [
         "apps/web/src/features/settings/my-rules.messages.ts",
@@ -122,7 +132,13 @@
         "apps/web/src/features/skills/rehearsal/",
         "apps/web/src/features/rooms/sharing/",
         "apps/web/src/features/library/document-table/",
-        "apps/web/src/features/work-items/day-planner/"
+        "apps/web/src/features/work-items/day-planner/",
+        "apps/web/src/features/personal-pulse/",
+        "apps/web/src/features/commitments/",
+        "apps/web/src/features/agents/batch-rows/",
+        "apps/web/src/features/skills/skills.messages.ts",
+        "apps/web/src/features/rooms/side-chat/",
+        "apps/web/src/features/rooms/recovery-lingerx/"
       ]
     },
     {
@@ -137,7 +153,9 @@
         "air-gapped-mode",
         "network-activity-transparency-and-approvals",
         "local-storage-and-privacy-boundaries",
-        "model-queue-concurrency"
+        "model-queue-concurrency",
+        "prefix-warmup-and-restart-recovery",
+        "citation-favicons-privacy"
       ],
       "watch_paths": [
         "apps/web/src/features/local-models/",
@@ -157,7 +175,9 @@
         "apps/teamhub/internal/localhealth/",
         "packages/secguard-go/airgap/",
         "apps/node-services/src/agent/config.ts",
-        "apps/node-services/src/agent/runner-gateway/"
+        "apps/node-services/src/agent/runner-gateway/",
+        "apps/computer/local-daemon/internal/citationfavicons/",
+        "packages/secguard-go/networkactivity/"
       ]
     },
     {
@@ -180,6 +200,10 @@
         "terminal-live-status-and-following",
         "open-kitchen-browser-takeover",
         "android-graphite-workspace",
+        "android-ondevice-llm-and-phone-pi",
+        "native-swift-ios-companion",
+        "external-channels-feishu-slack-telegram-discord",
+        "evolution-atlas-release-video-theater",
         "local-file-organization-review"
       ],
       "watch_paths": [
@@ -221,7 +245,10 @@
         "apps/desktop/src/main/teach-task/",
         "apps/computer/local-daemon/internal/linger/localtools/open_kitchen.go",
         "apps/desktop/src/main/file-organizer.ts",
-        "apps/computer/local-daemon/internal/fileorganizer/"
+        "apps/computer/local-daemon/internal/fileorganizer/",
+        "mobile/ios/",
+        "apps/web/src/features/settings/channels/",
+        "apps/computer/local-daemon/internal/atlasvideos/"
       ]
     },
     {
