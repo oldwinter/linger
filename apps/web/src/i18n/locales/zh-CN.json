@@ -2915,7 +2915,16 @@
     "viewProfile": "查看个人资料",
     "watchWork": "查看实时进度",
     "whoCanManage": "管理权限",
-    "widgetActions": "小组件操作"
+    "widgetActions": "小组件操作",
+    "viewAssistantProfile": "查看助手资料…",
+    "viewAssistantProfileDescription": "查看职责、记忆与本机权限（只读）",
+    "messageMenuSelectionSection": "选中内容",
+    "messageMenuContinueSection": "对话延续",
+    "messageMenuCopySaveSection": "复制与沉淀",
+    "copySelectedText": "复制选中文本",
+    "quoteSelectedText": "引用选中内容",
+    "copyMoreFormats": "复制更多格式",
+    "saveAndRoute": "保存到与流转"
   },
   "chatLinkMenu": {
     "menuLabel": "链接操作",
@@ -7153,7 +7162,7 @@
     "fourLineScopeEmpty": "可选 — 写清参考资料或交付标准",
     "fourLineScopeLabel": "看什么、交什么",
     "groupByComputer": "按电脑",
-    "groupByDefault": "默认排序",
+    "groupByDefault": "不分组",
     "groupByPurpose": "按用途",
     "handoffCandidateEntry": "{title}：{content}",
     "handoffSourceGoalSummary": "目标完成总结",
@@ -7258,7 +7267,7 @@
     "selectedTargetConfirmation": "将保存到：{target}",
     "similarHelperHeading": "也可以交给「{name}」",
     "similarHelperHint": "沿用现有助手，少建一个。",
-    "viewGroupingLabel": "助手分组方式",
+    "viewGroupingLabel": "助手分组",
     "workspaceAddGoal": "新目标",
     "workspaceAddMaterial": "添加资料",
     "workspaceCitationsLabel": "引用出处",
@@ -7645,7 +7654,16 @@
     "worktreeTreeRestricted": "受保护",
     "worktreeTreeSearchPlaceholder": "筛选文件…",
     "worktreeUnstaged": "未暂存",
-    "zoomPane": "放大窗格（Ctrl+B，Z）"
+    "zoomPane": "放大窗格（Ctrl+B，Z）",
+    "contextClosePaneKeepRunning": "关闭窗格（保持后台运行）",
+    "contextClosePaneDescription": "仅关闭当前视图，终端进程继续在后台运行",
+    "terminateProcessAction": "终止进程",
+    "confirmTerminateProcessAction": "确认终止进程",
+    "terminateProcessDescription": "立即结束此终端进程",
+    "paneSplitMenu": "分屏",
+    "paneActionsSection": "终端操作",
+    "paneLayoutSection": "窗格与控制",
+    "paneLifecycleSection": "进程"
   },
   "instantReplay": {
     "accepted": "发送已受理",
@@ -7762,7 +7780,12 @@
     "unknown": "推理位置未知",
     "unknownDevice": "目标设备未知",
     "unknownSize": "下载大小和空间需求未知，请在模型库中确认后再下载。",
-    "welcome": "查看欢迎消息"
+    "welcome": "查看欢迎消息",
+    "recentQuickActionsSection": "快捷入口",
+    "recentConversationsSection": "最近对话",
+    "recentArchivedSection": "历史归档",
+    "composerCurrentChatSection": "附件与教学",
+    "composerToolsSection": "工具与协作"
   },
   "jump": {
     "fieldLabel": "你想去哪里？",
@@ -8065,7 +8088,9 @@
     "viewDocuments": "“{view}”中的文档",
     "visibleIn": "可见于 {places}",
     "whatChangedThisWeek": "本周变更",
-    "wikiSidebar": "Wiki 侧边栏"
+    "wikiSidebar": "Wiki 侧边栏",
+    "duplicateDescription": "在当前位置创建一份副本",
+    "copyToMyDocumentsDescription": "保存一份独立副本到「我的页面」"
   },
   "libraryGuides": {
     "addFirstPage": "添加你的第一个页面",
@@ -10832,7 +10857,11 @@
     "weekInMemory": "本周记忆",
     "whatWasSaid": "当时说了什么",
     "whenFormat": "{day} {time}",
-    "whosePart": "谁的部分"
+    "whosePart": "谁的部分",
+    "meetingAiFollowUps": "AI 延伸",
+    "meetingSaveAndDownloadSection": "保存与下载",
+    "hideThisMeeting": "隐藏此会议记录",
+    "hideThisMeetingDescription": "仅从你的会议列表隐藏，不影响他人查看"
   },
   "meetingsExtras": {
     "meetingSummary": "会议摘要",
@@ -13410,7 +13439,24 @@
     "voiceUnavailable": "语音连接不可用，点击重试。",
     "whoIsAwake": "查看谁在线",
     "workingNow": "正在工作",
-    "workingReplies": "已完成的回复"
+    "workingReplies": "已完成的回复",
+    "quickActionsSection": "快捷操作",
+    "organizeAndNotificationsSection": "整理与通知",
+    "conversationSection": "对话",
+    "notificationsAndDnd": "通知与免打扰",
+    "notificationsAndDndDescription": "暂停 @ 提及提醒或暂时隐藏此 Room",
+    "mentionRemindersSubSection": "暂停提及提醒",
+    "hideRoomSubSection": "暂时隐藏 Room",
+    "renameAndOrganize": "重命名与分组",
+    "renameAndOrganizeDescription": "重命名、移到分组或调整顺序",
+    "organizePosition": "整理位置",
+    "organizePositionDescription": "重命名、调整顺序或移到分组",
+    "reorderSubSection": "调整顺序",
+    "createSectionLabel": "新建",
+    "organizeSidebarSection": "整理侧栏",
+    "newHelperDescription": "用一句话说明目标，快速创建专属助手",
+    "createAgentDescription": "自定义模型、本地运行时、技能与本机权限",
+    "createRoomDescription": "邀请多位助手与成员在同一上下文协作"
   },
   "roomSettings": {
     "addFailed": "无法添加 {names}。请重试这些成员；已成功添加的成员已保存。",

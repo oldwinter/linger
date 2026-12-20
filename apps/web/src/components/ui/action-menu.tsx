@@ -4,11 +4,13 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type Ref,
   type RefObject,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -25,9 +27,13 @@ export type MenuPlacement =
   | "top-start";
 
 export interface ActionMenuItem {
+  ariaKeyShortcuts?: string;
+  ariaLabel?: string;
   checked?: boolean;
   children?: ActionMenuItem[];
+  className?: string;
   danger?: boolean;
+  dataAttributes?: Readonly<Record<string, string | undefined>>;
   description?: string;
   descriptionTone?: "danger";
   disabled?: boolean;
@@ -38,10 +44,15 @@ export interface ActionMenuItem {
   keepOpen?: boolean;
   label: string;
   onSelect?: (close: () => void) => void;
+  /** Optional heading rendered above this item (useful inside submenus). */
+  sectionLabelBefore?: string;
   separatorBefore?: boolean;
   shortcut?: string;
+  testId?: string;
   title?: string;
   trailing?: ReactNode;
+  /** Marks a menu item as closing a UI surface (emits `data-voice-close`). */
+  voiceClose?: boolean;
   /**
    * What Voice Mode risks by clicking the item, as `data-voice-risk` (see
    * voice-ui-bridge): "confirm" asks the Human first, "never" also keeps it
@@ -59,16 +70,27 @@ export interface MenuSection {
 export function ActionMenu({
   anchorPoint,
   buttonClassName = "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+  buttonTitle,
+  captureEscape = false,
+  closeOnBlur,
+  closeOnContextMenuOutside,
   header,
   headerClassName = "-mx-1 mb-1 px-3 py-2",
+  hideTrigger = false,
   renderHeader,
   followAnchor = false,
+  initialFocusSelector,
+  menuTestId,
+  onMenuKeyDown,
   openOnHover = false,
   onOpenChange,
   onTriggerClick,
   open: controlledOpen,
   initialFocusIndex = 0,
   placement = "bottom-end",
+  portalContainer,
+  restoreFocusTo,
+  showScrim,
   iconClassName = "flex size-4 shrink-0 items-center justify-center",
   itemClassName = "flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50",
   items,
@@ -83,16 +105,39 @@ export function ActionMenu({
   /** Optional viewport coordinates (e.g. from right-click) overriding the trigger rect. */
   anchorPoint?: { x: number; y: number } | null;
   buttonClassName?: string;
+  buttonTitle?: string;
+  /** Intercept Escape in capture phase so outer panels do not also dismiss. */
+  captureEscape?: boolean;
+  /** Dismiss when the window loses focus (defaults to true for context menus). */
+  closeOnBlur?: boolean;
+  /** Dismiss on outside contextmenu events (defaults to true for context menus). */
+  closeOnContextMenuOutside?: boolean;
   header?: ReactNode;
   headerClassName?: string;
+  /** Pure context-menu mode: omits the trigger button and renders only the menu portal while open. */
+  hideTrigger?: boolean;
   renderHeader?: (close: () => void) => ReactNode;
   followAnchor?: boolean;
+  /** Optional selector inside the menu to focus first on open instead of `initialFocusIndex`. */
+  initialFocusSelector?: string;
+  menuTestId?: string;
+  /** Optional keydown interceptor on the menu surface; return true when handled. */
+  onMenuKeyDown?: (
+    event: KeyboardEvent<HTMLDivElement>,
+    close: (restoreFocus?: boolean) => void,
+  ) => boolean | void;
   openOnHover?: boolean;
   onOpenChange?: (open: boolean) => void;
   onTriggerClick?: () => void;
   open?: boolean;
   initialFocusIndex?: number;
   placement?: MenuPlacement;
+  /** Explicit portal target; falls back to enclosing open `<dialog>` or `document.body`. */
+  portalContainer?: Element | null;
+  /** Element to restore focus to on Escape/keyboard dismissal when `hideTrigger` is true. */
+  restoreFocusTo?: HTMLElement | null;
+  /** Override whether a click-catching scrim mounts behind the menu. */
+  showScrim?: boolean;
   iconClassName?: string;
   itemClassName?: string;
   items?: ActionMenuItem[];
@@ -120,6 +165,10 @@ export function ActionMenu({
   const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  const safeTriangleTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [activeSubmenu, setActiveSubmenu] = useState<number | null>(null);
   const [submenuFocusSeq, setSubmenuFocusSeq] = useState(0);
   const [position, setPosition] = useState({ left: 8, top: 8 });
@@ -132,6 +181,11 @@ export function ActionMenu({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const menuSections = normalizeMenuSections(items ?? [], sections);
   const menuItems = menuSections.flatMap((section) => section.items);
+  const isContextMode = Boolean(hideTrigger || anchorPoint);
+  const effectiveCloseOnBlur = closeOnBlur ?? isContextMode;
+  const effectiveCloseOnContextMenuOutside =
+    closeOnContextMenuOutside ?? isContextMode;
+  const effectiveShowScrim = showScrim ?? !openOnHover;
 
   function cancelHoverClose() {
     if (hoverCloseTimer.current !== undefined) {
@@ -139,20 +193,39 @@ export function ActionMenu({
       hoverCloseTimer.current = undefined;
     }
   }
-  function closeMenu() {
+  function cancelSafeTriangleTimer() {
+    if (safeTriangleTimer.current !== undefined) {
+      clearTimeout(safeTriangleTimer.current);
+      safeTriangleTimer.current = undefined;
+    }
+  }
+  function restoreFocusTarget() {
+    if (restoreFocusTo?.isConnected) {
+      restoreFocusTo.focus({ preventScroll: true });
+    } else if (!hideTrigger) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+  }
+  function closeMenu(restoreFocus = false) {
     cancelHoverClose();
+    cancelSafeTriangleTimer();
+    lastPointerRef.current = null;
     setActiveSubmenu(null);
     setSubmenuFocusSeq(0);
     setOpen(false);
+    if (restoreFocus) {
+      restoreFocusTarget();
+    }
   }
   function selectItem(item: ActionMenuItem, restoreFocus: boolean) {
     if (!item.keepOpen) {
-      closeMenu();
-      if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+      closeMenu(restoreFocus);
     }
-    item.onSelect?.(closeMenu);
+    item.onSelect?.(() => closeMenu(false));
   }
-  const closeMenuFromListener = useEffectEvent(closeMenu);
+  const closeMenuFromListener = useEffectEvent((restoreFocus = false) =>
+    closeMenu(restoreFocus),
+  );
   function scheduleHoverClose() {
     if (!openOnHover) return;
     cancelHoverClose();
@@ -165,34 +238,36 @@ export function ActionMenu({
         closeMenu();
     }, 300);
   }
-  useEffect(() => () => cancelHoverClose(), []);
+  useEffect(
+    () => () => {
+      cancelHoverClose();
+      cancelSafeTriangleTimer();
+    },
+    [],
+  );
 
   useLayoutEffect(() => {
     if (!open) return;
     const updatePosition = () => {
-      const anchorRect = anchorPoint
-        ? ({
-            bottom: anchorPoint.y,
-            height: 0,
-            left: anchorPoint.x,
-            right: anchorPoint.x,
-            toJSON: () => ({}),
-            top: anchorPoint.y,
-            width: 0,
-            x: anchorPoint.x,
-            y: anchorPoint.y,
-          } as DOMRect)
-        : triggerRef.current?.getBoundingClientRect();
+      if (anchorPoint) {
+        const next = computeAnchorPointPosition(
+          anchorPoint,
+          menuSize(menuRef.current),
+        );
+        setPosition({ left: next.left, top: next.top });
+        setMenuSide(next.side);
+        return;
+      }
+      const anchorRect = triggerRef.current?.getBoundingClientRect();
       if (!anchorRect) return;
-      const effectivePlacement = anchorPoint ? "bottom-start" : placement;
       const next = computeMenuPosition(
         anchorRect,
         menuSize(menuRef.current),
-        effectivePlacement,
+        placement,
       );
       setPosition(next);
       setMenuSide(
-        effectivePlacement === "right-start"
+        placement === "right-start"
           ? "right"
           : next.top < anchorRect.top
             ? "top"
@@ -228,13 +303,25 @@ export function ActionMenu({
     ) {
       return;
     }
+    const selectorMatch = initialFocusSelector
+      ? menuRef.current?.querySelector<HTMLButtonElement>(initialFocusSelector)
+      : null;
     const preferred = itemRefs.current[initialFocusIndex];
     const target =
-      preferred && !preferred.disabled
-        ? preferred
-        : itemRefs.current.find((item) => item && !item.disabled);
+      selectorMatch && !selectorMatch.disabled
+        ? selectorMatch
+        : preferred && !preferred.disabled
+          ? preferred
+          : itemRefs.current.find((item) => item && !item.disabled);
     target?.focus({ preventScroll: true });
-  }, [open, focusOnOpen, initialFocusIndex, menuItems.length]);
+  }, [
+    open,
+    focusOnOpen,
+    initialFocusIndex,
+    initialFocusSelector,
+    menuItems.length,
+    anchorPoint,
+  ]);
 
   useEffect(() => {
     if (!open || activeSubmenu === null || submenuFocusSeq === 0) return;
@@ -258,15 +345,40 @@ export function ActionMenu({
         // never have meant to use it: its next click belongs to the control.
         if (!openedByHover.current && (event.button ?? 0) === 0)
           suppressFollowUpClick(event);
-        closeMenuFromListener();
+        closeMenuFromListener(false);
       }
+    };
+    const closeOnOutsideContextMenu = (event: MouseEvent) => {
+      if (!effectiveCloseOnContextMenuOutside) return;
+      const target = event.target as Node;
+      if (
+        menuRef.current?.contains(target) ||
+        submenuRef.current?.contains(target)
+      ) {
+        event.preventDefault();
+        return;
+      }
+      closeMenuFromListener(false);
     };
     const closeOnViewportLayoutChange = (event?: Event) => {
       if (followAnchor) return;
-      if (event?.type === "scroll" && !isViewportScrollTarget(event.target)) {
-        return;
+      if (event?.type === "scroll") {
+        if (
+          event.target instanceof Node &&
+          (menuRef.current?.contains(event.target) ||
+            submenuRef.current?.contains(event.target))
+        ) {
+          return;
+        }
+        if (!isContextMode && !isViewportScrollTarget(event.target)) {
+          return;
+        }
       }
-      closeMenuFromListener();
+      closeMenuFromListener(false);
+    };
+    const closeOnWindowBlur = () => {
+      if (!effectiveCloseOnBlur) return;
+      closeMenuFromListener(false);
     };
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (
@@ -278,28 +390,45 @@ export function ActionMenu({
         return;
       }
       if (
-        menuRef.current?.contains(event.target as Node) ||
-        submenuRef.current?.contains(event.target as Node)
+        !captureEscape &&
+        (menuRef.current?.contains(event.target as Node) ||
+          submenuRef.current?.contains(event.target as Node))
       ) {
         return;
       }
       event.preventDefault();
-      closeMenuFromListener();
-      if (!openOnHover) {
-        triggerRef.current?.focus();
+      if (captureEscape) {
+        event.stopPropagation();
       }
+      closeMenuFromListener(!openOnHover);
     };
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeOnEscape);
+    document.addEventListener("pointerdown", closeOutside, isContextMode);
+    document.addEventListener("contextmenu", closeOnOutsideContextMenu, true);
+    document.addEventListener("keydown", closeOnEscape, captureEscape);
     window.addEventListener("resize", closeOnViewportLayoutChange);
     window.addEventListener("scroll", closeOnViewportLayoutChange, true);
+    window.addEventListener("blur", closeOnWindowBlur);
     return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeOnEscape);
+      document.removeEventListener("pointerdown", closeOutside, isContextMode);
+      document.removeEventListener(
+        "contextmenu",
+        closeOnOutsideContextMenu,
+        true,
+      );
+      document.removeEventListener("keydown", closeOnEscape, captureEscape);
       window.removeEventListener("resize", closeOnViewportLayoutChange);
       window.removeEventListener("scroll", closeOnViewportLayoutChange, true);
+      window.removeEventListener("blur", closeOnWindowBlur);
     };
-  }, [open, followAnchor, openOnHover]);
+  }, [
+    open,
+    followAnchor,
+    openOnHover,
+    captureEscape,
+    effectiveCloseOnBlur,
+    effectiveCloseOnContextMenuOutside,
+    isContextMode,
+  ]);
 
   function focusHoveredItem(target: HTMLButtonElement) {
     if (target.disabled) return;
@@ -311,15 +440,73 @@ export function ActionMenu({
     }
   }
 
+  function handleSiblingPointerEnter(
+    index: number,
+    hasChildren: boolean,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) {
+    const applyHover = () => {
+      cancelSafeTriangleTimer();
+      if (event.pointerType !== "touch") {
+        focusHoveredItem(event.currentTarget);
+      }
+      if (hasChildren) {
+        setActiveSubmenu(index);
+        setSubmenuFocusSeq(0);
+      } else {
+        setActiveSubmenu(null);
+        setSubmenuFocusSeq(0);
+      }
+    };
+    if (
+      event.pointerType !== "touch" &&
+      activeSubmenu !== null &&
+      activeSubmenu !== index &&
+      submenuRef.current &&
+      lastPointerRef.current
+    ) {
+      const submenuRect = submenuRef.current.getBoundingClientRect();
+      if (
+        isPointInSubmenuSafeTriangle(
+          { x: event.clientX, y: event.clientY },
+          lastPointerRef.current,
+          submenuRect,
+        )
+      ) {
+        cancelSafeTriangleTimer();
+        const target = event.currentTarget;
+        safeTriangleTimer.current = setTimeout(() => {
+          safeTriangleTimer.current = undefined;
+          if (target.isConnected) {
+            focusHoveredItem(target);
+          }
+          if (hasChildren) {
+            setActiveSubmenu(index);
+            setSubmenuFocusSeq(0);
+          } else {
+            setActiveSubmenu(null);
+            setSubmenuFocusSeq(0);
+          }
+        }, SAFE_TRIANGLE_GRACE_MS);
+        return;
+      }
+    }
+    applyHover();
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (onMenuKeyDown?.(event, closeMenu) === true) {
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
-      closeMenu();
-      triggerRef.current?.focus();
+      event.stopPropagation();
+      closeMenu(true);
       return;
     }
     if (event.key === "Tab") {
-      closeMenu();
+      closeMenu(false);
       return;
     }
     const direction =
@@ -363,70 +550,92 @@ export function ActionMenu({
   const hasIcons = menuItems.some((item) => item.icon !== undefined);
   const submenuItems =
     activeSubmenu === null ? undefined : menuItems[activeSubmenu]?.children;
+  const resolvedPortalTarget =
+    portalContainer ??
+    triggerRef.current?.closest("dialog[open]") ??
+    restoreFocusTo?.closest("dialog[open]") ??
+    (typeof document !== "undefined" ? document.body : null);
 
   return (
     <>
-      <button
-        aria-expanded={open}
-        aria-haspopup="menu"
-        aria-label={label}
-        className={buttonClassName}
-        data-testid={triggerTestId}
-        data-voice-risk={triggerVoiceRisk}
-        onPointerEnter={(event) => {
-          if (!openOnHover || event.pointerType === "touch") return;
-          cancelHoverClose();
-          if (!open) {
-            setFocusOnOpen(false);
-            openedByHover.current = true;
-            setOpen(true);
-          }
-        }}
-        onPointerLeave={scheduleHoverClose}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          cancelHoverClose();
-          if (onTriggerClick) {
-            closeMenu();
-            onTriggerClick();
-            return;
-          }
-          setFocusOnOpen(true);
-          const wasOpenedByHover = openedByHover.current;
-          openedByHover.current = false;
-          setOpen((current) => (current && wasOpenedByHover) || !current);
-          setActiveSubmenu(null);
-          setSubmenuFocusSeq(0);
-        }}
-        ref={triggerRef}
-        type="button"
-      >
-        {trigger}
-      </button>
-      {open
+      {hideTrigger ? null : (
+        <button
+          aria-expanded={open}
+          aria-haspopup="menu"
+          aria-label={label}
+          className={buttonClassName}
+          data-testid={triggerTestId}
+          data-voice-risk={triggerVoiceRisk}
+          onPointerEnter={(event) => {
+            if (!openOnHover || event.pointerType === "touch") return;
+            cancelHoverClose();
+            if (!open) {
+              setFocusOnOpen(false);
+              openedByHover.current = true;
+              setOpen(true);
+            }
+          }}
+          onPointerLeave={scheduleHoverClose}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            cancelHoverClose();
+            if (onTriggerClick) {
+              closeMenu();
+              onTriggerClick();
+              return;
+            }
+            setFocusOnOpen(true);
+            const wasOpenedByHover = openedByHover.current;
+            openedByHover.current = false;
+            setOpen((current) => (current && wasOpenedByHover) || !current);
+            setActiveSubmenu(null);
+            setSubmenuFocusSeq(0);
+          }}
+          ref={triggerRef}
+          title={buttonTitle}
+          type="button"
+        >
+          {trigger}
+        </button>
+      )}
+      {open && resolvedPortalTarget
         ? createPortal(
             <>
               {/* A hover-opened menu skips the scrim: it would cover the
                   trigger, fire pointerleave and close the menu in a loop. */}
-              {openOnHover ? null : (
+              {effectiveShowScrim ? (
                 <div
                   aria-hidden="true"
                   className="app-menu-scrim"
-                  onPointerDown={() => closeMenu()}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    closeMenu(false);
+                  }}
+                  onPointerDown={() => closeMenu(false)}
                 />
-              )}
-              {/* eslint-disable-next-line jsx-a11y/interactive-supports-focus -- composite widget: focus is managed on its child items */}
+              ) : null}
               <div
                 aria-label={label}
-                className={`town-dropdown-enter max-w-[calc(100vw-16px)] ${menuClassName}`}
+                className={`town-dropdown-enter max-w-[calc(100vw-16px)] outline-none ${menuClassName}`}
                 data-side={menuSide}
+                data-testid={menuTestId}
+                onContextMenu={(event) => event.preventDefault()}
                 onPointerEnter={cancelHoverClose}
                 onPointerLeave={scheduleHoverClose}
+                onPointerMove={(event) => {
+                  if (event.pointerType !== "touch") {
+                    lastPointerRef.current = {
+                      x: event.clientX,
+                      y: event.clientY,
+                    };
+                  }
+                }}
                 onKeyDown={handleKeyDown}
                 ref={menuRef}
                 role="menu"
                 style={position}
+                tabIndex={-1}
               >
                 <div
                   className="workspace-scrollbar max-h-[min(28rem,calc(100dvh-32px))] overflow-x-hidden overflow-y-auto overscroll-contain"
@@ -437,7 +646,9 @@ export function ActionMenu({
                 >
                   {renderHeader || header ? (
                     <div className={headerClassName}>
-                      {renderHeader ? renderHeader(closeMenu) : header}
+                      {renderHeader
+                        ? renderHeader(() => closeMenu(false))
+                        : header}
                     </div>
                   ) : null}
                   {menuSections.map((section, sectionIndex) => {
@@ -462,7 +673,7 @@ export function ActionMenu({
                           />
                         ) : null}
                         {section.label ? (
-                          <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium leading-4 uppercase tracking-wide text-muted-foreground">
+                          <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium leading-4 uppercase tracking-wide text-muted-foreground select-none">
                             {section.label}
                           </div>
                         ) : null}
@@ -475,18 +686,21 @@ export function ActionMenu({
                               iconClassName={iconClassName}
                               item={item}
                               key={item.id ?? `${sectionIndex}-${item.label}`}
-                              onCloseSubmenu={() => {
-                                setActiveSubmenu(null);
-                                setSubmenuFocusSeq(0);
-                              }}
-                              onHoverFocus={focusHoveredItem}
                               onOpenSubmenu={(focusFirstChild) => {
+                                cancelSafeTriangleTimer();
                                 setActiveSubmenu(index);
                                 setSubmenuFocusSeq((seq) =>
                                   focusFirstChild ? seq + 1 : 0,
                                 );
                               }}
-                              onSelect={() => selectItem(item, true)}
+                              onPointerEnterItem={(event) =>
+                                handleSiblingPointerEnter(
+                                  index,
+                                  Boolean(item.children),
+                                  event,
+                                )
+                              }
+                              onSelect={() => selectItem(item, !hideTrigger)}
                               ref={(node) => {
                                 itemRefs.current[index] = node;
                               }}
@@ -511,10 +725,13 @@ export function ActionMenu({
                     setSubmenuFocusSeq(0);
                     itemRefs.current[parentIndex ?? -1]?.focus();
                   }}
-                  onClose={closeMenu}
+                  onClose={() => closeMenu(false)}
                   onSelect={selectItem}
                   onHoverFocus={focusHoveredItem}
-                  onPointerEnter={cancelHoverClose}
+                  onPointerEnter={() => {
+                    cancelHoverClose();
+                    cancelSafeTriangleTimer();
+                  }}
                   onPointerLeave={scheduleHoverClose}
                   parentMenu={menuRef.current}
                   parentPosition={position}
@@ -522,9 +739,7 @@ export function ActionMenu({
                 />
               ) : null}
             </>,
-            // A modal dialog makes everything outside it inert, so a menu for a
-            // trigger inside one stays in the dialog to be visible and clickable.
-            triggerRef.current?.closest("dialog[open]") ?? document.body,
+            resolvedPortalTarget,
           )
         : null}
     </>
@@ -584,6 +799,81 @@ function menuSize(menu: HTMLElement | null) {
 /** One gap between a menu and its trigger; one margin to the viewport edge. */
 const MENU_GAP = 6;
 const MENU_MARGIN = 8;
+const SAFE_TRIANGLE_GRACE_MS = 220;
+const SAFE_TRIANGLE_PAD_PX = 12;
+
+export function isPointInSubmenuSafeTriangle(
+  point: { x: number; y: number },
+  origin: { x: number; y: number },
+  submenuRect: Pick<
+    DOMRect,
+    "left" | "right" | "top" | "bottom" | "width" | "height"
+  >,
+): boolean {
+  if (submenuRect.width <= 0 || submenuRect.height <= 0) return false;
+  // Ignore stationary points or movements away from the submenu's side.
+  const isSubmenuRight = submenuRect.left >= origin.x;
+  if (isSubmenuRight && point.x < origin.x) return false;
+  if (!isSubmenuRight && point.x > origin.x) return false;
+
+  const edgeX = isSubmenuRight ? submenuRect.left : submenuRect.right;
+  const topCorner = { x: edgeX, y: submenuRect.top - SAFE_TRIANGLE_PAD_PX };
+  const bottomCorner = {
+    x: edgeX,
+    y: submenuRect.bottom + SAFE_TRIANGLE_PAD_PX,
+  };
+
+  const cross = (
+    a: { x: number; y: number },
+    b: { x: number; y: number },
+    c: { x: number; y: number },
+  ) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+
+  const d1 = cross(origin, topCorner, point);
+  const d2 = cross(topCorner, bottomCorner, point);
+  const d3 = cross(bottomCorner, origin, point);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+/**
+ * Places a context menu directly at a pointer point, flipping left/top when
+ * near the viewport's right or bottom edge and clamping inside `MENU_MARGIN`.
+ */
+export function computeAnchorPointPosition(
+  point: { x: number; y: number },
+  menuRect: Pick<DOMRect, "width" | "height"> | undefined,
+  viewport: { width: number; height: number } = {
+    width: window.innerWidth,
+    height: window.innerHeight,
+  },
+  margin: number = MENU_MARGIN,
+): { left: number; side: "bottom" | "top"; top: number } {
+  const width = menuRect && menuRect.width > 0 ? menuRect.width : 232;
+  const height = Math.max(0, menuRect?.height ?? 0);
+  const maxLeft = Math.max(margin, viewport.width - width - margin);
+  const maxTop = Math.max(margin, viewport.height - height - margin);
+
+  const preferredLeft =
+    point.x + width > viewport.width - margin && point.x - width >= margin
+      ? point.x - width
+      : point.x;
+  const preferredTop =
+    height > 0 &&
+    point.y + height > viewport.height - margin &&
+    point.y - height >= margin
+      ? point.y - height
+      : point.y;
+
+  const left = Math.max(margin, Math.min(preferredLeft, maxLeft));
+  const top = Math.max(margin, Math.min(preferredTop, maxTop));
+  return {
+    left,
+    side: top < point.y ? "top" : "bottom",
+    top,
+  };
+}
 
 function computeMenuPosition(
   triggerRect: DOMRect,
@@ -629,9 +919,8 @@ function ActionMenuItemButton({
   hasIcons,
   iconClassName,
   item,
-  onCloseSubmenu,
-  onHoverFocus,
   onOpenSubmenu,
+  onPointerEnterItem,
   onSelect,
   ref,
   separatorClassName,
@@ -641,26 +930,44 @@ function ActionMenuItemButton({
   hasIcons: boolean;
   iconClassName: string;
   item: ActionMenuItem;
-  onCloseSubmenu: () => void;
-  onHoverFocus: (target: HTMLButtonElement) => void;
   onOpenSubmenu: (focusFirstChild: boolean) => void;
+  onPointerEnterItem: (event: ReactPointerEvent<HTMLButtonElement>) => void;
   onSelect: () => void;
   ref: Ref<HTMLButtonElement>;
   separatorClassName: string;
   submenuOpen: boolean;
 }) {
+  const rowId = useId();
+  const labelId = `${rowId}-lbl`;
+  const descriptionId = `${rowId}-desc`;
+  const hasDescription = Boolean(item.description);
+  const labelledBy =
+    hasDescription && !item.ariaLabel && !item.shortcut ? labelId : undefined;
   return (
     <div>
       {item.separatorBefore ? (
         <div className={separatorClassName} role="separator" />
       ) : null}
+      {item.sectionLabelBefore ? (
+        <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium leading-4 uppercase tracking-wide text-muted-foreground select-none">
+          {item.sectionLabelBefore}
+        </div>
+      ) : null}
       <button
+        aria-checked={item.checked}
+        aria-describedby={hasDescription ? descriptionId : undefined}
         aria-expanded={item.children ? submenuOpen : undefined}
         aria-haspopup={item.children ? "menu" : undefined}
+        aria-keyshortcuts={item.ariaKeyShortcuts}
+        aria-label={item.ariaLabel}
+        aria-labelledby={labelledBy}
         className={`${className} ${
           item.danger ? "text-destructive" : "text-foreground"
-        }`}
+        }${item.className ? ` ${item.className}` : ""}`}
+        data-testid={item.testId}
+        data-voice-close={item.voiceClose ? "" : undefined}
         data-voice-risk={item.voiceRisk}
+        {...item.dataAttributes}
         disabled={item.disabled}
         onClick={(event) => {
           event.preventDefault();
@@ -683,12 +990,7 @@ function ActionMenuItemButton({
             onOpenSubmenu(true);
           }
         }}
-        onPointerEnter={(event) => {
-          if (event.pointerType !== "touch") onHoverFocus(event.currentTarget);
-          if (item.children) onOpenSubmenu(false);
-          else onCloseSubmenu();
-        }}
-        aria-checked={item.checked}
+        onPointerEnter={onPointerEnterItem}
         ref={ref}
         role={item.checked !== undefined ? "menuitemradio" : "menuitem"}
         tabIndex={-1}
@@ -704,7 +1006,11 @@ function ActionMenuItemButton({
         ) : null}
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
-            <span className="min-w-0 truncate" title={item.label}>
+            <span
+              className="min-w-0 truncate"
+              id={labelledBy}
+              title={item.label}
+            >
               {item.label}
             </span>
             {item.shortcut ? (
@@ -726,6 +1032,7 @@ function ActionMenuItemButton({
                   ? "text-app-danger"
                   : "text-muted-foreground"
               }`}
+              id={descriptionId}
               role={item.descriptionTone === "danger" ? "alert" : undefined}
             >
               {item.description}
@@ -810,6 +1117,7 @@ function ActionSubmenu({
     };
   }, [parentMenu, ref]);
 
+  const submenuBaseId = useId();
   const hasIcons = items.some((child) => child.icon !== undefined);
 
   return (
@@ -833,79 +1141,106 @@ function ActionSubmenu({
       role="menu"
       style={position}
     >
-      {items.map((child) => (
-        <div key={child.id ?? child.label}>
-          {child.separatorBefore ? (
-            <div
-              className="-mx-1 my-1 border-t border-border"
-              role="separator"
-            />
-          ) : null}
-          <button
-            className={`flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50 ${
-              child.danger ? "text-destructive" : "text-foreground"
-            }`}
-            data-voice-risk={child.voiceRisk}
-            disabled={child.disabled}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onSelect(child, event.detail === 0);
-            }}
-            onPointerEnter={(event) => {
-              if (event.pointerType !== "touch") {
-                onHoverFocus(event.currentTarget);
-              }
-            }}
-            aria-checked={child.checked}
-            role={child.checked !== undefined ? "menuitemradio" : "menuitem"}
-            tabIndex={-1}
-            type="button"
-          >
-            {hasIcons ? (
-              <span
-                className={`flex size-4 shrink-0 items-center justify-center ${
-                  child.danger ? "" : "text-muted-foreground"
-                }`}
-              >
-                {child.icon}
-              </span>
+      {items.map((child, idx) => {
+        const hasDescription = Boolean(child.description);
+        const childLabelId = `${submenuBaseId}-lbl-${idx}`;
+        const childDescriptionId = `${submenuBaseId}-desc-${idx}`;
+        const childLabelledBy =
+          hasDescription && !child.ariaLabel && !child.shortcut
+            ? childLabelId
+            : undefined;
+        return (
+          <div key={child.id ?? child.label}>
+            {child.separatorBefore ? (
+              <div
+                className="-mx-1 my-1 border-t border-border/60"
+                role="separator"
+              />
             ) : null}
-            <span className="min-w-0 flex-1">
-              <span className="block min-w-0 truncate" title={child.label}>
-                {child.label}
-              </span>
-              {child.description ? (
+            {child.sectionLabelBefore ? (
+              <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium leading-4 uppercase tracking-wide text-muted-foreground select-none">
+                {child.sectionLabelBefore}
+              </div>
+            ) : null}
+            <button
+              aria-checked={child.checked}
+              aria-describedby={hasDescription ? childDescriptionId : undefined}
+              aria-keyshortcuts={child.ariaKeyShortcuts}
+              aria-label={child.ariaLabel}
+              aria-labelledby={childLabelledBy}
+              className={`flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50 ${
+                child.danger ? "text-destructive" : "text-foreground"
+              }${child.className ? ` ${child.className}` : ""}`}
+              data-testid={child.testId}
+              data-voice-close={child.voiceClose ? "" : undefined}
+              data-voice-risk={child.voiceRisk}
+              {...child.dataAttributes}
+              disabled={child.disabled}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onSelect(child, event.detail === 0);
+              }}
+              onPointerEnter={(event) => {
+                if (event.pointerType !== "touch") {
+                  onHoverFocus(event.currentTarget);
+                }
+              }}
+              role={child.checked !== undefined ? "menuitemradio" : "menuitem"}
+              tabIndex={-1}
+              title={child.title}
+              type="button"
+            >
+              {hasIcons ? (
                 <span
-                  className={`block truncate text-[11px] leading-4 ${
-                    child.descriptionTone === "danger"
-                      ? "text-app-danger"
-                      : "text-muted-foreground"
+                  className={`flex size-4 shrink-0 items-center justify-center ${
+                    child.danger ? "" : "text-muted-foreground"
                   }`}
-                  role={
-                    child.descriptionTone === "danger" ? "alert" : undefined
-                  }
                 >
-                  {child.description}
+                  {child.icon}
                 </span>
               ) : null}
-            </span>
-            {child.shortcut ? (
-              <kbd
-                aria-label={`Keyboard shortcut ${child.shortcut}`}
-                className="ml-auto shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
-              >
-                {child.shortcut}
-              </kbd>
-            ) : null}
-            {child.trailing ? (
-              <span className="ml-auto flex shrink-0 items-center text-muted-foreground">
-                {child.trailing}
+              <span className="min-w-0 flex-1">
+                <span
+                  className="block min-w-0 truncate"
+                  id={childLabelledBy}
+                  title={child.label}
+                >
+                  {child.label}
+                </span>
+                {child.description ? (
+                  <span
+                    className={`line-clamp-2 whitespace-normal text-[11px] leading-4 ${
+                      child.descriptionTone === "danger"
+                        ? "text-app-danger"
+                        : "text-muted-foreground"
+                    }`}
+                    id={childDescriptionId}
+                    role={
+                      child.descriptionTone === "danger" ? "alert" : undefined
+                    }
+                  >
+                    {child.description}
+                  </span>
+                ) : null}
               </span>
-            ) : null}
-          </button>
-        </div>
-      ))}
+              {child.shortcut ? (
+                <kbd
+                  aria-label={`Keyboard shortcut ${child.shortcut}`}
+                  className="ml-auto shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+                >
+                  {child.shortcut}
+                </kbd>
+              ) : null}
+              {child.trailing ? (
+                <span className="ml-auto flex shrink-0 items-center text-muted-foreground">
+                  {child.trailing}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }

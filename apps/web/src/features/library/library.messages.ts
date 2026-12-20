@@ -132,6 +132,7 @@ export const libraryMessages = defineMessages("library", {
   linkCopied: "Link copied",
   download: "Download",
   duplicate: "Duplicate",
+  duplicateDescription: "Create a copy in this location",
   // The name a new folder starts with; once created it is the folder's name.
   defaultFolderName: "New Folder",
   defaultFolderNameNumbered: "New Folder {index}",
@@ -181,6 +182,7 @@ export const libraryMessages = defineMessages("library", {
   deleteDocumentBody:
     "{title} will be deleted from all Rooms and shared locations. It cannot currently be restored from the product.",
   copyToMyDocuments: "Copy to My Documents",
+  copyToMyDocumentsDescription: "Save an independent copy to My pages",
   destination: "Destination",
   copyDestination: "Copy destination",
   myDocuments: "My Documents",

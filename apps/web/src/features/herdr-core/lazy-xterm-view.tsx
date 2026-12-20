@@ -5,6 +5,7 @@ import {
   Cancel01Icon,
   ClipboardCopyIcon,
   ClipboardIcon,
+  Delete02Icon,
   EraserIcon,
   EyeIcon,
   FlashIcon,
@@ -109,6 +110,8 @@ export interface LazyXtermViewProps {
   readonly onSplitHorizontal?: () => void;
   readonly onSplitVertical?: () => void;
   readonly onClosePane?: () => void;
+  readonly onTerminateProcess?: () => void;
+  readonly confirmingTerminate?: boolean;
   readonly canSplit?: boolean;
   readonly initialCols?: number;
   readonly initialRows?: number;
@@ -135,6 +138,8 @@ export function LazyXtermView({
   onSplitHorizontal,
   onSplitVertical,
   onClosePane,
+  onTerminateProcess,
+  confirmingTerminate = false,
   canSplit = false,
   initialCols = 100,
   initialRows = 30,
@@ -761,17 +766,36 @@ export function LazyXtermView({
     if (onClosePane) {
       items.push({
         id: "close-pane",
-        label: t(m.contextClosePane),
-        icon: <Icon icon={Cancel01Icon} size={13} />,
+        label: t(m.contextClosePaneKeepRunning),
+        description: t(m.contextClosePaneDescription),
+        icon: <Icon icon={Cancel01Icon} size={14} />,
         separatorBefore: true,
         voiceClose: true,
         onSelect: onClosePane,
+      });
+    }
+    if (onTerminateProcess && !observe) {
+      items.push({
+        id: "terminate-process",
+        label: t(
+          confirmingTerminate
+            ? m.confirmTerminateProcessAction
+            : m.terminateProcessAction,
+        ),
+        description: t(m.terminateProcessDescription),
+        icon: <Icon icon={Delete02Icon} size={14} />,
+        danger: true,
+        keepOpen: !confirmingTerminate,
+        separatorBefore: !onClosePane,
+        voiceRisk: "never",
+        onSelect: onTerminateProcess,
       });
     }
     return items;
   }, [
     canSplit,
     clearScreen,
+    confirmingTerminate,
     contextMenu?.hasSelection,
     copySelection,
     macPlatform,
@@ -779,6 +803,7 @@ export function LazyXtermView({
     onClosePane,
     onSplitHorizontal,
     onSplitVertical,
+    onTerminateProcess,
     openSearch,
     pasteClipboard,
     t,

@@ -298,6 +298,12 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
       "\u5f52\u6863\u6b64\u65c1\u804a",
       "\u67e5\u770b\u5df2\u5f52\u6863\u65c1\u804a",
       "\u514d\u6253\u6270\u8bbe\u7f6e",
+      "\u67e5\u770b\u52a9\u624b\u8d44\u6599\u2026",
+      "\u52a9\u624b\u5206\u7ec4",
+      "\u4e0d\u5206\u7ec4",
+      "\u5173\u95ed\u7a97\u683c\uff08\u4fdd\u6301\u540e\u53f0\u8fd0\u884c\uff09",
+      "\u7ec8\u6b62\u8fdb\u7a0b",
+      "\u9690\u85cf\u6b64\u4f1a\u8bae\u8bb0\u5f55",
       "mobile/internal/i18n/locales/zh-Hans.json",
     ];
     for (const token of requiredDocTokens) {
@@ -348,6 +354,20 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     );
     expect(webZh.sideChat?.closeAllSideChats).toBe(
       "\u5f52\u6863\u5168\u90e8\u65c1\u804a",
+    );
+    expect(webZh.chat?.viewAssistantProfile).toBe(
+      "\u67e5\u770b\u52a9\u624b\u8d44\u6599\u2026",
+    );
+    expect(webZh.helpers?.viewGroupingLabel).toBe("\u52a9\u624b\u5206\u7ec4");
+    expect(webZh.helpers?.groupByDefault).toBe("\u4e0d\u5206\u7ec4");
+    expect(webZh.herdrCore?.contextClosePaneKeepRunning).toBe(
+      "\u5173\u95ed\u7a97\u683c\uff08\u4fdd\u6301\u540e\u53f0\u8fd0\u884c\uff09",
+    );
+    expect(webZh.herdrCore?.terminateProcessAction).toBe(
+      "\u7ec8\u6b62\u8fdb\u7a0b",
+    );
+    expect(webZh.meetings?.hideThisMeeting).toBe(
+      "\u9690\u85cf\u6b64\u4f1a\u8bae\u8bb0\u5f55",
     );
   });
 

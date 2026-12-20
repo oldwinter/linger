@@ -36,7 +36,7 @@ import {
   invalidateAgentProfileQueries,
   type MarkAllRoomsReadResult,
   NavRowInlineRename,
-  RoomMentionMenu,
+  RoomRowMenu,
   useAgentRename,
   useMarkAllRoomsRead,
 } from "./room-nav-actions";
@@ -166,7 +166,7 @@ describe("Mark as read", () => {
     });
   });
 
-  it("acknowledges a Room from its mention menu as well", async () => {
+  it("acknowledges a Room from RoomRowMenu as well", async () => {
     const server = new TeamHubTestServer().allowUnhandledRoutes();
     const readState = vi.fn(({ body, params }: TestRouteRequest) => {
       const update = body as ReadStateRequest["body"];
@@ -179,9 +179,9 @@ describe("Mark as read", () => {
     server.on("PUT", readStatePath, readState);
     const queryClient = seededRooms();
 
-    renderRoomMentionMenu({ markReadThrough: 8, queryClient, server });
+    renderRoomRowMenu({ markReadThrough: 8, queryClient, server });
 
-    await openMenuItem("room-a", "Mark as read");
+    await openMenuItem("Other", "Mark as read");
 
     await waitFor(() =>
       expect(readState).toHaveBeenCalledWith(
@@ -343,7 +343,7 @@ describe("Mark as read", () => {
 });
 
 describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
-  it("disables Agent rename when created_by is null or currentActorId is undefined", async () => {
+  it("hides sponsor-only Agent rename and delete when created_by is null or currentActorId is undefined", async () => {
     const server = new TeamHubTestServer().allowUnhandledRoutes();
     server.on("GET", "/v0/me", () => ({
       account: { id: "account-1", email: "jenny@example.com" },
@@ -378,8 +378,10 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
           <AgentRowMenu
             agentId="actor-codex"
             name="Codex"
+            onAdjustHelper={vi.fn()}
             onStartRename={vi.fn()}
             onTogglePin={() => undefined}
+            onViewProfile={vi.fn()}
             pinned={false}
             roomId="room-direct"
             tenantId={tenantId}
@@ -393,10 +395,227 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
       }),
     );
-    const renameItem = await screen.findByRole("menuitem", {
-      name: translate(roomListMessages.rename),
+    const viewProfileItem = await screen.findByRole("menuitem", {
+      name: new RegExp(translate(roomSurfaceMessages.viewAssistantProfile)),
     });
-    expect(renameItem).toBeDisabled();
+    expect(viewProfileItem).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", {
+        name: translate(roomListMessages.rename),
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", {
+        name: new RegExp(
+          translate(roomSurfaceMessages.adjustAssistantSettings),
+        ),
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", {
+        name: translate(roomSurfaceMessages.deleteThisAssistant),
+      }),
+    ).toBeNull();
+  });
+
+  it("hides delete and shows read-only profile for Another Me while keeping sponsor edit/delete on owned helpers", async () => {
+    const server = new TeamHubTestServer().allowUnhandledRoutes();
+    server.on("GET", "/v0/me", () => ({
+      account: { id: "account-1", email: "jenny@example.com" },
+      actors: [
+        {
+          display_name: "Jenny",
+          id: "actor-jenny",
+          kind: "human",
+          tenant_id: tenantId,
+        },
+      ],
+    }));
+    server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          actor: {
+            display_name: "Another Me",
+            id: "actor-anotherme",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "agent-anotherme",
+          agent_type: "anotherme",
+          configuration_revision: 1,
+          created_by: {
+            display_name: "Jenny",
+            id: "actor-jenny",
+            kind: "human",
+            tenant_id: tenantId,
+          },
+          runtime: { model: "gpt-5.4", placement: { type: "cloud" } },
+          skill_bindings: [],
+        },
+        {
+          actor: {
+            display_name: "Researcher",
+            id: "actor-researcher",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "agent-researcher",
+          agent_type: "custom",
+          configuration_revision: 2,
+          created_by: {
+            display_name: "Jenny",
+            id: "actor-jenny",
+            kind: "human",
+            tenant_id: tenantId,
+          },
+          runtime: { model: "gpt-5.4", placement: { type: "cloud" } },
+          skill_bindings: [],
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onAdjustHelper = vi.fn();
+    const onViewProfile = vi.fn();
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <AgentRowMenu
+            agentId="actor-anotherme"
+            markReadThrough={5}
+            name="Another Me"
+            onAdjustHelper={onAdjustHelper}
+            onStartRename={vi.fn()}
+            onTogglePin={() => undefined}
+            onViewProfile={onViewProfile}
+            pinned={false}
+            roomId="room-anotherme"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Another Me" }),
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("menuitem", {
+          name: translate(roomSurfaceMessages.viewAssistantProfile),
+        }),
+      ).toBeVisible(),
+    );
+    expect(
+      screen.queryByRole("menuitem", {
+        name: translate(roomSurfaceMessages.adjustAssistantSettings),
+      }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", {
+        name: translate(roomSurfaceMessages.deleteThisAssistant),
+      }),
+    ).toBeNull();
+    unmount();
+
+    // Switch to a sponsor-owned custom helper -> exposes Adjust settings + Delete with voiceRisk="never".
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <AgentRowMenu
+            agentId="actor-researcher"
+            markReadThrough={5}
+            name="Researcher"
+            onAdjustHelper={onAdjustHelper}
+            onStartRename={vi.fn()}
+            onTogglePin={() => undefined}
+            onViewProfile={onViewProfile}
+            pinned={false}
+            roomId="room-researcher"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Researcher" }),
+      }),
+    );
+    const adjustItem = await screen.findByRole("menuitem", {
+      name: translate(roomSurfaceMessages.adjustAssistantSettings),
+    });
+    expect(adjustItem).toBeVisible();
+    const deleteItem = screen.getByRole("menuitem", {
+      name: translate(roomSurfaceMessages.deleteThisAssistant),
+    });
+    expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
+  });
+
+  it("organizes RoomRowMenu into 3 sections with folded Notifications & Rename submenus and voice-safe lifecycle actions", async () => {
+    const server = new TeamHubTestServer().allowUnhandledRoutes();
+    const queryClient = seededRooms();
+    const onArchive = vi.fn();
+    const onRequestDelete = vi.fn();
+    const onStartRename = vi.fn();
+    const onMoveUp = vi.fn();
+
+    renderRoomRowMenu({
+      markReadThrough: 9,
+      onArchive,
+      onRequestDelete,
+      onStartRename,
+      organization: {
+        canMoveDown: true,
+        canMoveUp: true,
+        currentCustomSectionId: null,
+        customSections: [{ id: "sec-1", name: "Projects", roomIds: [] }],
+        onCreateSectionForRoom: vi.fn(),
+        onMoveDown: vi.fn(),
+        onMoveToSection: vi.fn(),
+        onMoveUp,
+      },
+      queryClient,
+      server,
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Other" }),
+      }),
+    );
+    const menu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "Other" }),
+    });
+    const topLevelItems = within(menu).getAllByRole("menuitem");
+    // 3 quick items (Mark as read, Pin, Copy link) + 2 submenus + 2 lifecycle items = 7 top-level items.
+    expect(topLevelItems).toHaveLength(7);
+    expect(
+      within(menu).getByRole("menuitem", {
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    ).toHaveAttribute("aria-haspopup", "menu");
+    expect(
+      within(menu).getByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    ).toHaveAttribute("aria-haspopup", "menu");
+
+    const archiveItem = within(menu).getByRole("menuitem", {
+      name: new RegExp(translate(roomSurfaceMessages.archiveThisRoom)),
+    });
+    expect(archiveItem).toHaveAttribute("data-voice-risk", "never");
+    const deleteItem = within(menu).getByRole("menuitem", {
+      name: translate(roomSurfaceMessages.deleteThisRoom),
+    });
+    expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
   });
 
   it("ignores blur while IME composition is active and stops Escape propagation in NavRowInlineRename", () => {
@@ -662,24 +881,36 @@ function renderAgentRowMenu({
   );
 }
 
-function renderRoomMentionMenu({
+function renderRoomRowMenu({
   markReadThrough,
+  onArchive,
+  onRequestDelete = () => undefined,
+  onStartRename = () => undefined,
+  organization,
   queryClient,
   server,
 }: {
   markReadThrough?: number;
+  onArchive?: () => void;
+  onRequestDelete?: () => void;
+  onStartRename?: () => void;
+  organization?: Parameters<typeof RoomRowMenu>[0]["organization"];
   queryClient: QueryClient;
   server: TeamHubTestServer;
 }) {
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
-        <RoomMentionMenu
+        <RoomRowMenu
           accountId="account-a"
           markReadThrough={markReadThrough}
           muted={false}
-          name="room-a"
-          roomId="room-other"
+          onArchive={onArchive}
+          onRequestDelete={onRequestDelete}
+          onStartRename={onStartRename}
+          onTogglePin={() => undefined}
+          organization={organization}
+          room={otherRoom()}
           roomSnoozed={false}
           snoozed={false}
           tenantId={tenantId}

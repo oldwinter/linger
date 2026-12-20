@@ -3,7 +3,12 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
-import { ActionMenu, type MenuPlacement } from "./action-menu";
+import {
+  ActionMenu,
+  computeAnchorPointPosition,
+  isPointInSubmenuSafeTriangle,
+  type MenuPlacement,
+} from "./action-menu";
 
 describe("ActionMenu", () => {
   afterEach(() => {
@@ -893,5 +898,80 @@ describe("ActionMenu", () => {
       consoleError.mockRestore();
       consoleWarn.mockRestore();
     }
+  });
+
+  it("exposes item label as accessible name and description via aria-describedby", () => {
+    render(
+      <ActionMenu
+        items={[
+          {
+            description: "Creates a new room for teammates",
+            label: "Create Room",
+          },
+        ]}
+        label="Create"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    const item = screen.getByRole("menuitem", { name: "Create Room" });
+    expect(item).toHaveAccessibleDescription(
+      "Creates a new room for teammates",
+    );
+  });
+
+  it("supports triggerless context menus with viewport-clamped anchorPoint and Safe Triangle geometry", () => {
+    const onClose = vi.fn();
+    render(
+      <ActionMenu
+        anchorPoint={{ x: 120, y: 140 }}
+        hideTrigger
+        items={[{ label: "Copy link" }, { label: "Quote" }]}
+        label="Context actions"
+        menuTestId="ctx-menu"
+        onOpenChange={(next) => {
+          if (!next) onClose();
+        }}
+        open
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Context actions" }),
+    ).toBeNull();
+    const menu = screen.getByTestId("ctx-menu");
+    expect(menu).toBeVisible();
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+
+    const flipped = computeAnchorPointPosition(
+      { x: 380, y: 280 },
+      { height: 120, width: 200 },
+      { height: 300, width: 400 },
+    );
+    expect(flipped.left).toBeLessThanOrEqual(400 - 200 - 8);
+    expect(flipped.top).toBeLessThanOrEqual(300 - 120 - 8);
+    expect(flipped.side).toBe("top");
+
+    const submenuRect = {
+      bottom: 240,
+      height: 160,
+      left: 220,
+      right: 420,
+      top: 80,
+      width: 200,
+    } as DOMRect;
+    expect(
+      isPointInSubmenuSafeTriangle(
+        { x: 180, y: 140 },
+        { x: 120, y: 120 },
+        submenuRect,
+      ),
+    ).toBe(true);
+    expect(
+      isPointInSubmenuSafeTriangle(
+        { x: 120, y: 300 },
+        { x: 120, y: 120 },
+        submenuRect,
+      ),
+    ).toBe(false);
   });
 });

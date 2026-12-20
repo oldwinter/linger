@@ -2,6 +2,7 @@ import {
   Archive02Icon,
   ArchiveRestoreIcon,
   Delete02Icon,
+  InformationCircleIcon,
   PlayIcon,
   SparklesIcon,
   Upload04Icon,
@@ -11,6 +12,7 @@ import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 
 import type { ActionMenuItem, MenuSection } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { canDeleteTenantAgent } from "@/features/rooms/members/agent-permissions";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
 import { roomSurfaceMessages } from "@/features/rooms/room-surface.messages";
 import { teachTaskEntryMessages } from "@/features/teach-task/entry";
@@ -246,9 +248,42 @@ export function RoomHelperSnippetDialogSlot({
 }
 
 /**
+ * Canonical capability boundary shared by both the topbar Agent identity capsule
+ * and the sidebar `AgentRowMenu`, ensuring Another Me, non-creators, archived,
+ * and busy Agents never expose misleading edit/archive/delete affordances.
+ */
+export function resolveAgentIdentityCapabilities({
+  agent,
+  currentActorId,
+  isArchived = false,
+  working = false,
+}: {
+  readonly agent?: TeamHubTenantAgent;
+  readonly currentActorId?: string;
+  readonly isArchived?: boolean;
+  readonly working?: boolean;
+}) {
+  const isAnotherMe = agent?.agent_type === "anotherme";
+  const isSponsorOwned =
+    currentActorId !== undefined && agent?.created_by?.id === currentActorId;
+  const archived =
+    isArchived || agent?.status === "archived" || Boolean(agent?.archived_at);
+  return {
+    canArchiveHelper: isSponsorOwned && !isAnotherMe,
+    canDeleteAgent: canDeleteTenantAgent(agent, currentActorId),
+    canEditHelper: isSponsorOwned && !isAnotherMe && !archived && !working,
+    canExportAgent: isSponsorOwned,
+    canRenameAgent: isSponsorOwned && !archived && !working,
+    isAnotherMe,
+    isArchived: archived,
+    isSponsorOwned,
+  };
+}
+
+/**
  * Builds sectioned actions for the topbar Agent identity capsule menu:
- * assistant configuration/teaching/export on top, and lifecycle (archive/delete)
- * anchored at the bottom with `voiceRisk: "never"`.
+ * assistant configuration/profile/teaching/export on top, and lifecycle
+ * (archive/delete) anchored at the bottom with `voiceRisk: "never"`.
  */
 export function buildAgentIdentityMenuSections({
   canDeleteAgent = false,
@@ -290,12 +325,12 @@ export function buildAgentIdentityMenuSections({
       label: t(roomSurfaceMessages.adjustAssistantSettings),
       onSelect: onEditHelper,
     });
-  } else if (!isArchived && onOpenAgentSettings) {
+  } else if (onOpenAgentSettings) {
     assistantItems.push({
-      description: t(roomSurfaceMessages.adjustAssistantSettingsDescription),
-      icon: <Icon icon={SparklesIcon} size={14} />,
-      id: "agent-adjust-settings",
-      label: t(roomSurfaceMessages.adjustAssistantSettings),
+      description: t(roomSurfaceMessages.viewAssistantProfileDescription),
+      icon: <Icon icon={InformationCircleIcon} size={14} />,
+      id: "agent-view-profile",
+      label: t(roomSurfaceMessages.viewAssistantProfile),
       onSelect: onOpenAgentSettings,
     });
   }

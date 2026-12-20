@@ -105,6 +105,9 @@ export const roomSurfaceMessages = defineMessages("chat", {
   adjustAssistantSettings: "Adjust assistant settings…",
   adjustAssistantSettingsDescription:
     "Edit purpose, instructions, and local access",
+  viewAssistantProfile: "View assistant profile…",
+  viewAssistantProfileDescription:
+    "Inspect role, memory, and local permissions (read-only)",
   exportAssistantConfig: "Export assistant config…",
   archiveThisAssistant: "Archive this assistant…",
   archiveThisAssistantDescription:

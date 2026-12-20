@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +15,10 @@ import {
   roomQueryKey,
   tenantRoomsQueryKey,
 } from "@/features/rooms/bootstrap-queries";
+import {
+  TeamHubRuntimeProvider,
+  type TeamHubRuntime,
+} from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
@@ -694,5 +699,153 @@ describe("MessageRow tear-off room eligibility (#924)", () => {
       screen.queryByRole("menuitem", { name: "Tear off a commute briefing" }),
     ).toBeNull();
     workRoomView.unmount();
+  });
+});
+
+describe("Wave 3A message bubble right-click and 3-segment overflow menu", () => {
+  const noopRuntime = {} as unknown as TeamHubRuntime;
+
+  it("opens the 3-segment menu on right-click with Copy more formats and Save & route submenus", async () => {
+    const onReplyWithQuote = vi.fn();
+    const onForkToSideChat = vi.fn();
+    const onTogglePin = vi.fn(async () => undefined);
+    const onForwardMessage = vi.fn();
+    const onSaveToHelper = vi.fn();
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={noopRuntime}>
+            <MessageRow
+              {...baseRowProps}
+              message={makeMessage({
+                raw_message: "Ship Wave 3A with clean menus",
+                segments: [
+                  { content: "Ship Wave 3A with clean menus", type: "text" },
+                ],
+              })}
+              onForkToSideChat={onForkToSideChat}
+              onForwardMessage={onForwardMessage}
+              onReplyWithQuote={onReplyWithQuote}
+              onSaveToHelper={onSaveToHelper}
+              onTogglePin={onTogglePin}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textNode = screen.getByText("Ship Wave 3A with clean menus");
+    fireEvent.contextMenu(textNode, { clientX: 200, clientY: 160 });
+
+    const menu = await screen.findByRole("menu", {
+      name: "More message actions",
+    });
+    expect(
+      within(menu).getByRole("group", { name: "Continue conversation" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("group", { name: "Copy & save" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Reply with quote" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Continue in Side Chat…" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Pin message" }),
+    ).toBeVisible();
+
+    const copyMore = within(menu).getByRole("menuitem", {
+      name: "Copy more formats",
+    });
+    expect(copyMore).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(copyMore);
+    const copySubmenu = await screen.findByRole("menu", {
+      name: "Copy more formats",
+    });
+    expect(
+      within(copySubmenu).getByRole("menuitem", { name: "Copy link" }),
+    ).toBeVisible();
+    expect(
+      within(copySubmenu).getByRole("menuitem", { name: "Copy as quote" }),
+    ).toBeVisible();
+
+    const saveRoute = within(menu).getByRole("menuitem", {
+      name: "Save & route",
+    });
+    expect(saveRoute).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(saveRoute);
+    const saveSubmenu = await screen.findByRole("menu", {
+      name: "Save & route",
+    });
+    expect(
+      within(saveSubmenu).getByRole("menuitem", {
+        name: "Save to Pocket Note",
+      }),
+    ).toBeVisible();
+    expect(
+      within(saveSubmenu).getByRole("menuitem", { name: "Forward message" }),
+    ).toBeVisible();
+  });
+
+  it("injects Selected text actions on right-click when text inside the message is selected and isolates links", async () => {
+    const onReplyWithQuote = vi.fn();
+    const raw = "Check [release docs](https://example.com/docs) for details";
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={noopRuntime}>
+            <MessageRow
+              {...baseRowProps}
+              message={makeMessage({
+                raw_message: raw,
+                segments: [{ content: raw, type: "text" }],
+              })}
+              onReplyWithQuote={onReplyWithQuote}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Right-clicking a link inside the bubble must not hijack the link's own context menu.
+    const link = screen.getByRole("link", { name: "release docs" });
+    fireEvent.contextMenu(link, { clientX: 210, clientY: 160 });
+    expect(
+      screen.queryByRole("menu", { name: "More message actions" }),
+    ).toBeNull();
+
+    // Selecting text inside the message injects the top Selected text group.
+    const paragraph = screen.getByText(/for details/);
+    const getSelectionSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      anchorNode: paragraph.firstChild,
+      focusNode: paragraph.firstChild,
+      isCollapsed: false,
+      toString: () => "for details",
+    } as unknown as Selection);
+    try {
+      fireEvent.contextMenu(paragraph, { clientX: 220, clientY: 180 });
+      const menu = await screen.findByRole("menu", {
+        name: "More message actions",
+      });
+      expect(
+        within(menu).getByRole("group", { name: "Selected text" }),
+      ).toBeVisible();
+      expect(
+        within(menu).getByRole("menuitem", { name: "Copy selected text" }),
+      ).toBeVisible();
+      fireEvent.click(
+        within(menu).getByRole("menuitem", { name: "Quote selected text" }),
+      );
+      expect(onReplyWithQuote).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preview: expect.stringContaining("for details"),
+        }),
+      );
+    } finally {
+      getSelectionSpy.mockRestore();
+    }
   });
 });

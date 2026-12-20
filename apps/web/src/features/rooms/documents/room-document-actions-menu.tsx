@@ -9,7 +9,11 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { ActionMenu } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { libraryMessages } from "@/features/library/library.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -48,77 +52,100 @@ export function DocumentActionsMenu({
   const canDuplicate = actions.canDuplicate ?? actions.canUseVersion;
   const canDelete = actions.canDelete ?? true;
 
+  const primaryItems: ActionMenuItem[] = !contextOnly
+    ? [
+        {
+          disabled: actions.busy,
+          icon: <Icon icon={Copy01Icon} size={14} />,
+          id: "doc-copy-link",
+          label: t(libraryMessages.copyLink),
+          onSelect: actions.onCopyLink,
+        },
+        ...(actions.onRename
+          ? [
+              {
+                disabled: actions.busy || !actions.canRename,
+                icon: <Icon icon={PencilEdit01Icon} size={14} />,
+                id: "doc-rename",
+                label: t(libraryMessages.rename),
+                onSelect: actions.onRename,
+              },
+            ]
+          : []),
+        {
+          disabled: actions.busy || !canExport,
+          icon: <Icon icon={Download04Icon} size={14} />,
+          id: "doc-download",
+          label: t(libraryMessages.download),
+          onSelect: actions.onExport,
+        },
+      ]
+    : [];
+
+  const copyAndHistoryItems: ActionMenuItem[] = [
+    ...(!contextOnly
+      ? [
+          {
+            description: t(libraryMessages.duplicateDescription),
+            disabled: actions.busy || !canDuplicate,
+            icon: <Icon icon={Copy01Icon} size={14} />,
+            id: "doc-duplicate",
+            label: t(libraryMessages.duplicate),
+            onSelect: actions.onDuplicate,
+          },
+        ]
+      : []),
+    ...(actions.onCopyToMyDocuments
+      ? [
+          {
+            description: t(libraryMessages.copyToMyDocumentsDescription),
+            disabled: actions.busy || !canDuplicate,
+            icon: <Icon icon={FolderTransferIcon} size={14} />,
+            id: "doc-copy-to-my-pages",
+            label: t(libraryMessages.copyToMyDocuments),
+            onSelect: actions.onCopyToMyDocuments,
+          },
+        ]
+      : []),
+    ...(actions.onShowHistory
+      ? [
+          {
+            disabled: actions.busy,
+            icon: <Icon icon={Clock04Icon} size={14} />,
+            id: "doc-page-history",
+            label: t(m.pageHistory),
+            onSelect: actions.onShowHistory,
+          },
+        ]
+      : []),
+  ];
+
+  const dangerItems: ActionMenuItem[] = !contextOnly
+    ? [
+        {
+          danger: true,
+          disabled: actions.busy || !canDelete,
+          icon: <Icon icon={Delete02Icon} size={14} />,
+          id: "doc-delete",
+          label: t(commonMessages.delete),
+          onSelect: actions.onDelete,
+          voiceRisk: "never" as const,
+        },
+      ]
+    : [];
+
+  const sections: MenuSection[] = [
+    ...(primaryItems.length > 0 ? [{ items: primaryItems }] : []),
+    ...(copyAndHistoryItems.length > 0 ? [{ items: copyAndHistoryItems }] : []),
+    ...(dangerItems.length > 0 ? [{ danger: true, items: dangerItems }] : []),
+  ];
+
   return (
     <ActionMenu
       buttonClassName={buttonClassName}
-      items={[
-        ...(!contextOnly
-          ? [
-              {
-                disabled: actions.busy,
-                icon: <Icon icon={Copy01Icon} size={14} />,
-                label: t(libraryMessages.copyLink),
-                onSelect: actions.onCopyLink,
-              },
-              ...(actions.onRename
-                ? [
-                    {
-                      disabled: actions.busy || !actions.canRename,
-                      icon: <Icon icon={PencilEdit01Icon} size={14} />,
-                      label: t(libraryMessages.rename),
-                      onSelect: actions.onRename,
-                    },
-                  ]
-                : []),
-              {
-                disabled: actions.busy || !canExport,
-                icon: <Icon icon={Download04Icon} size={14} />,
-                label: t(libraryMessages.download),
-                onSelect: actions.onExport,
-              },
-              {
-                disabled: actions.busy || !canDuplicate,
-                icon: <Icon icon={Copy01Icon} size={14} />,
-                label: t(libraryMessages.duplicate),
-                onSelect: actions.onDuplicate,
-              },
-            ]
-          : []),
-        ...(actions.onShowHistory
-          ? [
-              {
-                disabled: actions.busy,
-                icon: <Icon icon={Clock04Icon} size={14} />,
-                label: t(m.pageHistory),
-                onSelect: actions.onShowHistory,
-              },
-            ]
-          : []),
-        ...(actions.onCopyToMyDocuments
-          ? [
-              {
-                disabled: actions.busy || !canDuplicate,
-                icon: <Icon icon={FolderTransferIcon} size={14} />,
-                label: t(libraryMessages.copyToMyDocuments),
-                onSelect: actions.onCopyToMyDocuments,
-              },
-            ]
-          : []),
-        ...(!contextOnly
-          ? [
-              {
-                danger: true,
-                disabled: actions.busy || !canDelete,
-                icon: <Icon icon={Delete02Icon} size={14} />,
-                label: t(commonMessages.delete),
-                onSelect: actions.onDelete,
-                separatorBefore: true,
-                voiceRisk: "never" as const,
-              },
-            ]
-          : []),
-      ]}
       label={label ?? t(m.moreActions)}
+      menuClassName="app-popover-card fixed z-[100] w-[256px] p-1"
+      sections={sections}
       trigger={
         actions.busy ? (
           <Spinner size={16} />

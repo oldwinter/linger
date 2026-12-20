@@ -397,11 +397,13 @@ describe("RoomSecondaryNavigation attention", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
     const items = await screen.findAllByRole("menuitem");
-    expect(items.map((item) => item.textContent)).toEqual([
-      "New helper",
-      "Create Agent",
-      "Create Room",
-    ]);
+    expect(screen.getByRole("menuitem", { name: "New helper" })).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", { name: "Create Agent" }),
+    ).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Create Room" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "New section" })).toBeVisible();
+    expect(items).toHaveLength(4);
     expect(
       items.some((item) => item.textContent?.includes(".linger-agent.zip")),
     ).toBe(false);
@@ -1473,31 +1475,34 @@ describe("Room navigation pins", () => {
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
     ).toEqual([
-      translate(roomListMessages.newSideChat),
       translate(roomListMessages.pin),
-      translate(roomListMessages.rename),
-      translate(roomListMessages.moveUp),
-      translate(roomListMessages.moveDown),
-      translate(roomListMessages.moveToSection),
-      translate(roomListMessages.snoozeMentionsFor1Hour),
-      translate(roomListMessages.snoozeMentionsUntilTomorrowMorning),
-      translate(roomListMessages.snoozeRoomFor1Hour),
-      translate(roomListMessages.snoozeRoomUntilTomorrowMorning),
-      translate(roomListMessages.muteMentions),
-      translate(roomListMessages.deleteRoom),
+      translate(roomSurfaceMessages.copyRoomLink),
+      translate(roomListMessages.notificationsAndDnd),
+      translate(roomListMessages.renameAndOrganize),
+      translate(roomSurfaceMessages.deleteThisRoom),
     ]);
     expect(
-      within(roomMenu).getByRole("menuitem", { name: "Rename" }),
+      within(roomMenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.deleteThisRoom),
+      }),
     ).toBeDisabled();
+    fireEvent.click(
+      within(roomMenu).getByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
+    const roomOrgSubmenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.renameAndOrganize),
+    });
     expect(
-      within(roomMenu).getByRole("menuitem", { name: "Delete Room" }),
+      within(roomOrgSubmenu).getByRole("menuitem", { name: "Rename" }),
     ).toBeDisabled();
     fireEvent.click(within(roomMenu).getByRole("menuitem", { name: "Pin" }));
     await waitFor(() =>
       expect(updateRoomPin).toHaveBeenCalledWith("room-plain", true),
     );
 
-    // Right-clicking an Agent row opens the exact same menu.
+    // Right-clicking an Agent row opens the exact same menu (hiding unavailable sponsor-only delete/rename).
     fireEvent.contextMenu(screen.getByRole("link", { name: "Codex" }), {
       clientX: 120,
       clientY: 180,
@@ -1506,30 +1511,31 @@ describe("Room navigation pins", () => {
       name: translate(roomListMessages.moreActions, { name: "Codex" }),
     });
     expect(
-      within(menu)
-        .getAllByRole("menuitem")
-        .map((item) => item.textContent),
-    ).toEqual([
-      translate(roomListMessages.newSideChat),
-      translate(roomListMessages.pin),
-      translate(roomListMessages.rename),
-      translate(roomSurfaceMessages.copyRoomLink),
-      translate(roomListMessages.moveUp),
-      translate(roomListMessages.moveDown),
-      translate(roomListMessages.moveToSection),
-      translate(roomListMessages.deleteAgent),
-    ]);
-    // Only the Human who registered the Agent may rename or remove it.
+      within(menu).getByRole("menuitem", {
+        name: translate(roomListMessages.pin),
+      }),
+    ).toBeVisible();
     expect(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.rename),
+        name: translate(roomSurfaceMessages.copyRoomLink),
       }),
-    ).toBeDisabled();
+    ).toBeVisible();
     expect(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.deleteAgent),
+        name: translate(roomListMessages.organizePosition),
       }),
-    ).toBeDisabled();
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.viewAssistantProfile),
+      }),
+    ).toBeVisible();
+    // Non-sponsors do not see misleading edit/delete placeholders.
+    expect(
+      within(menu).queryByRole("menuitem", {
+        name: translate(roomSurfaceMessages.deleteThisAssistant),
+      }),
+    ).toBeNull();
     fireEvent.click(
       within(menu).getByRole("menuitem", {
         name: translate(roomListMessages.pin),
@@ -1580,6 +1586,11 @@ describe("Room navigation pins", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More actions for Design Ops" }),
     );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
     const renameItem = await screen.findByRole("menuitem", { name: "Rename" });
     await waitFor(() => expect(renameItem).toBeEnabled());
     fireEvent.click(renameItem);
@@ -1610,6 +1621,11 @@ describe("Room navigation pins", () => {
 
     // Conflict surfaces inline alert in line 2, and blurring the same failed value exits cleanly.
     fireEvent.contextMenu(screen.getByRole("link", { name: "Design Ops" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
     fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
     const retryInput = screen.getByRole("textbox", {
       name: "Rename Design Ops",
@@ -1626,6 +1642,11 @@ describe("Room navigation pins", () => {
 
     // Valid name submits on Enter and closes rename mode.
     fireEvent.contextMenu(screen.getByRole("link", { name: "Design Ops" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
     fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
     const finalInput = screen.getByRole("textbox", {
       name: "Rename Design Ops",
@@ -1700,6 +1721,11 @@ describe("Room navigation pins", () => {
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(roomListMessages.moreActions, { name: displayName }),
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.organizePosition),
       }),
     );
     const rename = await screen.findByRole("menuitem", {
@@ -1881,11 +1907,16 @@ describe("Room navigation pins", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More actions for Codex" }),
     );
-    const rename = await screen.findByRole("menuitem", { name: "Rename" });
     const remove = await screen.findByRole("menuitem", {
-      name: "Delete Agent",
+      name: translate(roomSurfaceMessages.deleteThisAssistant),
     });
     await waitFor(() => expect(remove).toBeEnabled());
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(roomListMessages.organizePosition),
+      }),
+    );
+    const rename = await screen.findByRole("menuitem", { name: "Rename" });
     expect(rename).toBeDisabled();
   });
 
@@ -1962,7 +1993,7 @@ describe("Room navigation pins", () => {
       screen.getByRole("button", { name: "More actions for Other Room" }),
     );
     const deleteOther = await screen.findByRole("menuitem", {
-      name: "Delete Room",
+      name: translate(roomSurfaceMessages.deleteThisRoom),
     });
     await waitFor(() => expect(deleteOther).toBeEnabled());
     fireEvent.click(deleteOther);
@@ -1984,7 +2015,7 @@ describe("Room navigation pins", () => {
       screen.getByRole("button", { name: "More actions for Active Room" }),
     );
     const deleteActive = await screen.findByRole("menuitem", {
-      name: "Delete Room",
+      name: translate(roomSurfaceMessages.deleteThisRoom),
     });
     await waitFor(() => expect(deleteActive).toBeEnabled());
     fireEvent.click(deleteActive);
@@ -2035,7 +2066,7 @@ describe("Room navigation pins", () => {
       }),
     );
     const remove = await screen.findByRole("menuitem", {
-      name: translate(roomListMessages.deleteAgent),
+      name: translate(roomSurfaceMessages.deleteThisAssistant),
     });
     await waitFor(() => expect(remove).toBeEnabled());
     fireEvent.click(remove);
@@ -2128,6 +2159,11 @@ describe("Room navigation pins", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "More actions for Left Room" }),
     );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
     const renameLeft = await screen.findByRole("menuitem", { name: "Rename" });
     await waitFor(() => expect(renameLeft).toBeEnabled());
     fireEvent.click(renameLeft);
@@ -2145,6 +2181,11 @@ describe("Room navigation pins", () => {
     // Rename uncached Room: roomQueryKey stays uncached.
     fireEvent.click(
       screen.getByRole("button", { name: "More actions for Uncached Room" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
     );
     const renameUncached = await screen.findByRole("menuitem", {
       name: "Rename",
@@ -2190,6 +2231,11 @@ describe("Room navigation pins", () => {
 
     fireEvent.click(
       screen.getByRole("button", { name: "More actions for Focus Room" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
     );
     const renameItem = await screen.findByRole("menuitem", { name: "Rename" });
     await waitFor(() => expect(renameItem).toBeEnabled());
@@ -2341,7 +2387,7 @@ describe("Room navigation pins", () => {
       screen.getByRole("button", { name: "More actions for Active Room" }),
     );
     const deleteItem = await screen.findByRole("menuitem", {
-      name: "Delete Room",
+      name: translate(roomSurfaceMessages.deleteThisRoom),
     });
     await waitFor(() => expect(deleteItem).toBeEnabled());
     fireEvent.click(deleteItem);
@@ -2671,20 +2717,22 @@ describe("Room navigation mention snooze", () => {
         .map((item) => item.textContent),
     ).toEqual([
       translate(roomListMessages.pin),
-      translate(roomListMessages.rename),
-      translate(roomListMessages.moveUp),
-      translate(roomListMessages.moveDown),
-      translate(roomListMessages.moveToSection),
-      translate(roomListMessages.snoozeMentionsFor1Hour),
-      translate(roomListMessages.snoozeMentionsUntilTomorrowMorning),
-      translate(roomListMessages.snoozeRoomFor1Hour),
-      translate(roomListMessages.snoozeRoomUntilTomorrowMorning),
-      translate(roomListMessages.muteMentions),
-      translate(roomListMessages.deleteRoom),
+      translate(roomSurfaceMessages.copyRoomLink),
+      translate(roomListMessages.notificationsAndDnd),
+      translate(roomListMessages.renameAndOrganize),
+      translate(roomSurfaceMessages.deleteThisRoom),
     ]);
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeMentionsFor1Hour),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const dndSubmenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    fireEvent.click(
+      within(dndSubmenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndMentions1Hour),
       }),
     );
 
@@ -2710,7 +2758,15 @@ describe("Room navigation mention snooze", () => {
     });
     fireEvent.click(
       within(reopened).getByRole("menuitem", {
-        name: translate(roomListMessages.turnOffSnoozing),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const reopenedDnd = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    fireEvent.click(
+      within(reopenedDnd).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndResumeMentions),
       }),
     );
 
@@ -2731,7 +2787,15 @@ describe("Room navigation mention snooze", () => {
     });
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeMentionsFor1Hour),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const dnd1 = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    fireEvent.click(
+      within(dnd1).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndMentions1Hour),
       }),
     );
     expect(await screen.findByText("Snoozed")).toBeVisible();
@@ -2746,7 +2810,15 @@ describe("Room navigation mention snooze", () => {
     });
     fireEvent.click(
       within(reopened).getByRole("menuitem", {
-        name: translate(roomListMessages.muteMentions),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const dnd2 = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    fireEvent.click(
+      within(dnd2).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndMuteMentionsAlways),
       }),
     );
 
@@ -2772,7 +2844,15 @@ describe("Room navigation mention snooze", () => {
     });
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.muteMentions),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const dnd1 = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    fireEvent.click(
+      within(dnd1).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndMuteMentionsAlways),
       }),
     );
 
@@ -2792,25 +2872,28 @@ describe("Room navigation mention snooze", () => {
     const mutedMenu = await screen.findByRole("menu", {
       name: translate(roomListMessages.moreActions, { name: "room-a" }),
     });
-    // A muted Room hides the mention snooze choices instead of offering both.
-    expect(
-      within(mutedMenu)
-        .getAllByRole("menuitem")
-        .map((item) => item.textContent),
-    ).toEqual([
-      translate(roomListMessages.pin),
-      translate(roomListMessages.rename),
-      translate(roomListMessages.moveUp),
-      translate(roomListMessages.moveDown),
-      translate(roomListMessages.moveToSection),
-      translate(roomListMessages.unmuteMentions),
-      translate(roomListMessages.snoozeRoomFor1Hour),
-      translate(roomListMessages.snoozeRoomUntilTomorrowMorning),
-      translate(roomListMessages.deleteRoom),
-    ]);
     fireEvent.click(
       within(mutedMenu).getByRole("menuitem", {
-        name: translate(roomListMessages.unmuteMentions),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    const mutedDnd = await screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+    // A muted Room hides the mention snooze choices inside the DND submenu instead of offering both.
+    expect(
+      within(mutedDnd).queryByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndMentions1Hour),
+      }),
+    ).toBeNull();
+    expect(
+      within(mutedDnd).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndHideRoom1Hour),
+      }),
+    ).toBeVisible();
+    fireEvent.click(
+      within(mutedDnd).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndUnmuteMentions),
       }),
     );
 
@@ -2855,12 +2938,24 @@ describe("Room navigation snooze", () => {
     });
   }
 
-  it("snoozes a Room for an hour from its row menu", async () => {
-    renderList([room("room-a", 0, 0), room("room-b", 2, 1)]);
-    const menu = await openMenu("room-b");
+  async function openDndSubmenu(name: string) {
+    const menu = await openMenu(name);
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeRoomFor1Hour),
+        name: translate(roomListMessages.notificationsAndDnd),
+      }),
+    );
+    return screen.findByRole("menu", {
+      name: translate(roomListMessages.notificationsAndDnd),
+    });
+  }
+
+  it("snoozes a Room for an hour from its row menu", async () => {
+    renderList([room("room-a", 0, 0), room("room-b", 2, 1)]);
+    const menu = await openDndSubmenu("room-b");
+    fireEvent.click(
+      within(menu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.dndHideRoom1Hour),
       }),
     );
 
@@ -2901,10 +2996,10 @@ describe("Room navigation snooze", () => {
 
   it("snoozes a Room until tomorrow morning", async () => {
     renderList([room("room-a", 0, 0)]);
-    const menu = await openMenu("room-a");
+    const menu = await openDndSubmenu("room-a");
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeRoomUntilTomorrowMorning),
+        name: translate(roomSurfaceMessages.dndHideRoomUntilMorning),
       }),
     );
 
@@ -2921,35 +3016,35 @@ describe("Room navigation snooze", () => {
 
   it("keeps the active Room visible and brings it back from its menu", async () => {
     renderList([room("room-a", 0, 0), room("room-b", 0, 0)], "room-b");
-    let menu = await openMenu("room-b");
+    let menu = await openDndSubmenu("room-b");
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeRoomFor1Hour),
+        name: translate(roomSurfaceMessages.dndHideRoom1Hour),
       }),
     );
 
     expect(screen.getByRole("link", { name: "room-b" })).toBeVisible();
     expect(screen.queryByRole("button", { name: /snoozed Room/ })).toBeNull();
 
-    menu = await openMenu("room-b");
+    menu = await openDndSubmenu("room-b");
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.bringRoomBack),
+        name: translate(roomSurfaceMessages.dndShowRoomAgain),
       }),
     );
 
     await waitFor(() =>
       expect(localStorage.getItem("room-snooze.v1:account-a")).toBeNull(),
     );
-    menu = await openMenu("room-b");
+    menu = await openDndSubmenu("room-b");
     expect(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeRoomFor1Hour),
+        name: translate(roomSurfaceMessages.dndHideRoom1Hour),
       }),
     ).toBeVisible();
     expect(
       within(menu).queryByRole("menuitem", {
-        name: translate(roomListMessages.bringRoomBack),
+        name: translate(roomSurfaceMessages.dndShowRoomAgain),
       }),
     ).toBeNull();
   });
@@ -2961,10 +3056,10 @@ describe("Room navigation snooze", () => {
       room("room-c", 0, 0),
     ]);
     for (const name of ["room-b", "room-c"]) {
-      const menu = await openMenu(name);
+      const menu = await openDndSubmenu(name);
       fireEvent.click(
         within(menu).getByRole("menuitem", {
-          name: translate(roomListMessages.snoozeRoomFor1Hour),
+          name: translate(roomSurfaceMessages.dndHideRoom1Hour),
         }),
       );
       await waitFor(() =>
@@ -2998,10 +3093,10 @@ describe("Room navigation snooze", () => {
 
   it("keeps Room snoozing separate from mention snoozing", async () => {
     renderList([room("room-a", 2, 1)]);
-    let menu = await openMenu("room-a");
+    let menu = await openDndSubmenu("room-a");
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeMentionsFor1Hour),
+        name: translate(roomSurfaceMessages.dndMentions1Hour),
       }),
     );
 
@@ -3009,10 +3104,10 @@ describe("Room navigation snooze", () => {
     expect(screen.getByRole("link", { name: "room-a" })).toBeVisible();
     expect(localStorage.getItem("room-snooze.v1:account-a")).toBeNull();
 
-    menu = await openMenu("room-a");
+    menu = await openDndSubmenu("room-a");
     fireEvent.click(
       within(menu).getByRole("menuitem", {
-        name: translate(roomListMessages.snoozeRoomFor1Hour),
+        name: translate(roomSurfaceMessages.dndHideRoom1Hour),
       }),
     );
 
@@ -3847,7 +3942,15 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
       name: translate(roomListMessages.moreActions, { name: "room-beta" }),
     });
     fireEvent.click(
-      within(betaMenu).getByRole("menuitem", { name: "Move up" }),
+      within(betaMenu).getByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
+    );
+    const betaOrgSubmenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.renameAndOrganize),
+    });
+    fireEvent.click(
+      within(betaOrgSubmenu).getByRole("menuitem", { name: "Move up" }),
     );
     expect(roomLinkLabels()).toEqual(["room-beta", "room-alpha", "Dev Bot"]);
 
@@ -4079,10 +4182,12 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
       name: translate(roomListMessages.moreActions, { name: "room-two" }),
     });
     fireEvent.click(
-      within(menu).getByRole("menuitem", { name: "Move to section…" }),
+      within(menu).getByRole("menuitem", {
+        name: translate(roomListMessages.renameAndOrganize),
+      }),
     );
     const submenu = await screen.findByRole("menu", {
-      name: "Move to section…",
+      name: translate(roomListMessages.renameAndOrganize),
     });
     fireEvent.click(
       within(submenu).getByRole("menuitem", { name: "New section…" }),

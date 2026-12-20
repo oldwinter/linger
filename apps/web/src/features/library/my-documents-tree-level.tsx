@@ -15,14 +15,16 @@ import {
   type DragEvent,
   type DragEventHandler,
   type FocusEventHandler,
+  type MouseEventHandler,
   type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
 } from "react";
 import { Link } from "react-router";
 
-import { ActionMenu } from "@/components/ui/action-menu";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { preloadUnifiedDocumentPage } from "@/features/rooms/documents/document-route-preload";
 import type {
@@ -138,6 +140,7 @@ function RevealingRow({
   current,
   documentId,
   draggable,
+  onContextMenu,
   onDragStart,
   onFocus,
   placementId,
@@ -151,6 +154,7 @@ function RevealingRow({
   current: boolean;
   documentId: string;
   draggable?: boolean;
+  onContextMenu?: MouseEventHandler<HTMLDivElement>;
   onDragStart?: DragEventHandler<HTMLDivElement>;
   onFocus?: FocusEventHandler<HTMLDivElement>;
   placementId?: string;
@@ -170,6 +174,7 @@ function RevealingRow({
       data-document-id={documentId}
       data-placement-id={placementId}
       draggable={draggable}
+      onContextMenu={onContextMenu}
       onDragStart={onDragStart}
       onFocus={onFocus}
       ref={rowRef}
@@ -220,6 +225,21 @@ export function renderTreeLevel(input: TreeLevelInput): ReactNode[] {
 }
 
 function renderFolderNode(item: DocumentTreeFolder, input: TreeLevelInput) {
+  return <PersonalFolderNode input={input} item={item} key={item.id} />;
+}
+
+function PersonalFolderNode({
+  input,
+  item,
+}: {
+  input: TreeLevelInput;
+  item: DocumentTreeFolder;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [contextAnchor, setContextAnchor] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
   const isCollapsed = input.collapsed.has(item.id);
   const isRenaming = input.renamingFolder?.id === item.id;
   return (
@@ -229,7 +249,6 @@ function renderFolderNode(item: DocumentTreeFolder, input: TreeLevelInput) {
       className="my-0.5"
       data-placement-id={item.id}
       draggable={!isRenaming}
-      key={item.id}
       onDragOver={(event) => {
         if (isExternalFileTransfer(event.dataTransfer)) {
           event.preventDefault();
@@ -282,6 +301,13 @@ function renderFolderNode(item: DocumentTreeFolder, input: TreeLevelInput) {
     >
       <div
         className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.externalDrop?.parentId === item.id ? "bg-app-selected" : ""}`}
+        onContextMenu={(event) => {
+          if (isRenaming || event.shiftKey) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setContextAnchor({ x: event.clientX, y: event.clientY });
+          setMenuOpen(true);
+        }}
       >
         {isRenaming ? (
           <FolderRenameInput
@@ -294,7 +320,14 @@ function renderFolderNode(item: DocumentTreeFolder, input: TreeLevelInput) {
             value={input.renamingFolder?.name ?? ""}
           />
         ) : (
-          renderFolderLabel(item, input, isCollapsed)
+          renderFolderLabel(item, input, isCollapsed, {
+            anchorPoint: contextAnchor,
+            onOpenChange: (nextOpen) => {
+              setMenuOpen(nextOpen);
+              if (!nextOpen) setContextAnchor(null);
+            },
+            open: menuOpen,
+          })
         )}
       </div>
       {!isCollapsed ? (
@@ -383,7 +416,49 @@ function renderFolderLabel(
   item: DocumentTreeFolder,
   input: TreeLevelInput,
   isCollapsed: boolean,
+  menuState: {
+    anchorPoint: { x: number; y: number } | null;
+    onOpenChange: (open: boolean) => void;
+    open: boolean;
+  },
 ) {
+  const folderItems: ActionMenuItem[] = [
+    {
+      icon: <Icon icon={FileAddIcon} size={14} />,
+      label: input.t(m.newFile),
+      onSelect: () => input.onCreateDocument(item.id),
+    },
+    {
+      icon: <Icon icon={FolderAddIcon} size={14} />,
+      label: input.t(m.newFolder),
+      onSelect: () => input.onCreateFolder(item.id),
+    },
+    {
+      icon: <Icon icon={FileImportIcon} size={14} />,
+      label: input.t(m.importFile),
+      onSelect: () => input.onImportPick(item.id),
+    },
+    {
+      icon: <Icon icon={PencilEdit01Icon} size={14} />,
+      label: input.t(m.rename),
+      onSelect: () => input.onBeginRename(item),
+      separatorBefore: true,
+    },
+    {
+      icon: <Icon icon={FolderExportIcon} size={14} />,
+      label: input.t(m.move),
+      onSelect: () => input.onMoveBegin(item),
+    },
+    {
+      danger: true,
+      disabled: input.deletingFolderId === item.id,
+      icon: <Icon icon={Delete02Icon} size={14} />,
+      voiceRisk: "never",
+      label: input.t(commonMessages.delete),
+      onSelect: () => input.onDeleteFolder(item.id),
+      separatorBefore: true,
+    },
+  ];
   return (
     <>
       <button
@@ -407,46 +482,13 @@ function renderFolderLabel(
         <span className="truncate">{item.name}</span>
       </button>
       <ActionMenu
-        placement="right-start"
+        anchorPoint={menuState.anchorPoint}
         buttonClassName={rowActionButtonClass}
-        items={[
-          {
-            icon: <Icon icon={FileAddIcon} size={14} />,
-            label: input.t(m.newFile),
-            onSelect: () => input.onCreateDocument(item.id),
-          },
-          {
-            icon: <Icon icon={FolderAddIcon} size={14} />,
-            label: input.t(m.newFolder),
-            onSelect: () => input.onCreateFolder(item.id),
-          },
-          {
-            icon: <Icon icon={FileImportIcon} size={14} />,
-            label: input.t(m.importFile),
-            onSelect: () => input.onImportPick(item.id),
-          },
-          {
-            icon: <Icon icon={PencilEdit01Icon} size={14} />,
-            label: input.t(m.rename),
-            onSelect: () => input.onBeginRename(item),
-            separatorBefore: true,
-          },
-          {
-            icon: <Icon icon={FolderExportIcon} size={14} />,
-            label: input.t(m.move),
-            onSelect: () => input.onMoveBegin(item),
-          },
-          {
-            danger: true,
-            disabled: input.deletingFolderId === item.id,
-            icon: <Icon icon={Delete02Icon} size={14} />,
-            voiceRisk: "never",
-            label: input.t(commonMessages.delete),
-            onSelect: () => input.onDeleteFolder(item.id),
-            separatorBefore: true,
-          },
-        ]}
+        items={folderItems}
         label={input.t(m.actionsFor, { name: item.name })}
+        onOpenChange={menuState.onOpenChange}
+        open={menuState.open}
+        placement="right-start"
       />
     </>
   );
@@ -458,6 +500,30 @@ function renderDocumentNode(
 ) {
   const document = input.documentsById.get(item.document_id);
   if (!document || document.status !== "active") return null;
+  return (
+    <PersonalDocumentNode
+      document={document}
+      input={input}
+      item={item}
+      key={item.id}
+    />
+  );
+}
+
+function PersonalDocumentNode({
+  document,
+  input,
+  item,
+}: {
+  document: TeamHubDocumentTreeSummary;
+  input: TreeLevelInput;
+  item: TreeDocumentPlacement;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [contextAnchor, setContextAnchor] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
   const fileName = documentFileName(document);
   return (
     <RevealingRow
@@ -472,7 +538,13 @@ function renderDocumentNode(
       current={document.id === input.activeDocumentId}
       documentId={document.id}
       draggable
-      key={item.id}
+      onContextMenu={(event) => {
+        if (event.shiftKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setContextAnchor({ x: event.clientX, y: event.clientY });
+        setMenuOpen(true);
+      }}
       onFocus={(event) => {
         if (event.target === event.currentTarget) input.onFocusNode(item.id);
       }}
@@ -503,7 +575,14 @@ function renderDocumentNode(
         <WorkspaceFileIcon className="shrink-0" filename={fileName} compact />
         <span className="min-w-0 truncate">{fileName}</span>
       </Link>
-      {renderDocumentActions(item, document, fileName, input)}
+      {renderDocumentActions(item, document, fileName, input, {
+        anchorPoint: contextAnchor,
+        onOpenChange: (nextOpen) => {
+          setMenuOpen(nextOpen);
+          if (!nextOpen) setContextAnchor(null);
+        },
+        open: menuOpen,
+      })}
     </RevealingRow>
   );
 }
@@ -513,9 +592,15 @@ function renderDocumentActions(
   document: TeamHubDocumentTreeSummary,
   fileName: string,
   input: TreeLevelInput,
+  menuState: {
+    anchorPoint: { x: number; y: number } | null;
+    onOpenChange: (open: boolean) => void;
+    open: boolean;
+  },
 ) {
   return (
     <ActionMenu
+      anchorPoint={menuState.anchorPoint}
       placement="right-start"
       buttonClassName={rowActionButtonClass}
       items={[
@@ -558,6 +643,8 @@ function renderDocumentActions(
         },
       ]}
       label={input.t(m.actionsFor, { name: fileName })}
+      onOpenChange={menuState.onOpenChange}
+      open={menuState.open}
     />
   );
 }

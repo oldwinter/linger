@@ -116,6 +116,7 @@ import {
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
 import { roomListMessages } from "./room-list.messages";
+import { roomChatPath } from "./room-routes";
 import { useRoomArchive } from "./use-room-archive";
 import { useNavReorderFlip } from "./use-nav-reorder-flip";
 import {
@@ -1534,20 +1535,7 @@ export function RoomSecondaryNavigation({
                       sidebarHelpers.handleHelperGroupingChange
                     }
                     onChangeSortMode={handleSortModeChange}
-                    onCreateSection={() =>
-                      setSectionDialogIntent({ mode: "create" })
-                    }
                     onOpenChange={setFilterSortMenuOpen}
-                    onOrganizeCrew={
-                      interfaceMode?.openCrewOrganizer
-                        ? () => {
-                            interfaceMode.openCrewOrganizer?.({
-                              entry: "manual",
-                            });
-                            onCloseMobile();
-                          }
-                        : undefined
-                    }
                     open={filterSortMenuOpen}
                     sortMode={organization.sortMode}
                   />
@@ -1575,6 +1563,19 @@ export function RoomSecondaryNavigation({
                       setCreateLocalAgentOpen(true);
                       onCloseMobile();
                     }}
+                    onCreateSection={() =>
+                      setSectionDialogIntent({ mode: "create" })
+                    }
+                    onOrganizeCrew={
+                      interfaceMode?.openCrewOrganizer
+                        ? () => {
+                            interfaceMode.openCrewOrganizer?.({
+                              entry: "manual",
+                            });
+                            onCloseMobile();
+                          }
+                        : undefined
+                    }
                   />
                 </>
               }
@@ -2277,6 +2278,16 @@ export function RoomSecondaryNavigation({
                                 })
                               }
                               onTogglePin={() => togglePin(room)}
+                              onViewProfile={
+                                room.direct_peer_active === false
+                                  ? undefined
+                                  : () => {
+                                      void navigate(
+                                        `${roomChatPath(tenant.id, room.id)}?profile=${encodeURIComponent(peer.id)}`,
+                                      );
+                                      onCloseMobile();
+                                    }
+                              }
                               open={isMenuOpen}
                               organization={organizationActions}
                               pinned={Boolean(room.pinned_at)}

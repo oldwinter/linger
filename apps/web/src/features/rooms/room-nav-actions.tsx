@@ -16,14 +16,12 @@ import {
   Cancel01Icon,
   Clock01Icon,
   Delete02Icon,
-  Download01Icon,
   Folder01Icon,
   Link01Icon,
   Moon02Icon,
   PencilEdit02Icon,
   PinIcon,
   PinOffIcon,
-  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -36,10 +34,17 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { tenantHelperOverviews } from "@/features/helpers/helper-overview";
-import { helperUiMsg } from "@/features/helpers/ui.messages";
+import {
+  buildAgentIdentityMenuSections,
+  resolveAgentIdentityCapabilities,
+} from "@/features/helpers/room-helper-host";
 import { tenantLocalModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
@@ -54,7 +59,6 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
-import { canDeleteTenantAgent } from "./members/agent-permissions";
 import { RoomCopyStatus, useRoomClipboardCopy } from "./room-copy-feedback";
 import { roomDialogMessages } from "./room-dialogs.messages";
 import { roomListMessages } from "./room-list.messages";
@@ -495,72 +499,96 @@ function roomMarkReadItems(
   ];
 }
 
-/** Accessible keyboard/menu fallbacks for drag-and-drop ordering and sections. */
-function roomOrganizationItems(
-  organization: RoomOrganizationMenuActions | undefined,
-  t: Translate,
-  separatorBefore: boolean,
-): ActionMenuItem[] {
-  if (!organization) return [];
-  const sectionChildren: ActionMenuItem[] = [
-    ...organization.customSections.map((section) => {
+/** Builds folded Rename / Move to section / Reorder items for row submenus. */
+function buildOrganizationSubmenuChildren({
+  organization,
+  renameItem,
+  t,
+}: {
+  organization: RoomOrganizationMenuActions;
+  renameItem?: ActionMenuItem;
+  t: Translate;
+}): ActionMenuItem[] {
+  const items: ActionMenuItem[] = [];
+  if (renameItem) {
+    items.push(renameItem);
+  }
+  const sectionItems: ActionMenuItem[] = [
+    ...organization.customSections.map((section, idx) => {
       const assigned = organization.currentCustomSectionId === section.id;
       return {
         disabled: assigned,
         icon: <Icon icon={assigned ? Tick02Icon : Folder01Icon} size={14} />,
+        id: `section-${section.id}`,
         label: section.name,
         onSelect: () => organization.onMoveToSection(section.id),
+        ...(idx === 0
+          ? {
+              sectionLabelBefore: t(roomListMessages.moveToSection),
+              separatorBefore: items.length > 0,
+            }
+          : {}),
       };
     }),
     ...(organization.currentCustomSectionId !== null
       ? [
           {
             icon: <Icon icon={Cancel01Icon} size={14} />,
+            id: "section-remove",
             label: t(roomListMessages.removeFromSection),
             onSelect: () => organization.onMoveToSection(null),
-            separatorBefore: organization.customSections.length > 0,
+            ...(organization.customSections.length === 0
+              ? {
+                  sectionLabelBefore: t(roomListMessages.moveToSection),
+                  separatorBefore: items.length > 0,
+                }
+              : {}),
             voiceRisk: "never" as const,
           },
         ]
       : []),
     {
       icon: <Icon icon={Add01Icon} size={14} />,
+      id: "section-create",
       label: t(roomListMessages.newSectionEllipsis),
       onSelect: organization.onCreateSectionForRoom,
-      separatorBefore:
-        organization.customSections.length > 0 ||
-        organization.currentCustomSectionId !== null,
+      ...(organization.customSections.length === 0 &&
+      organization.currentCustomSectionId === null
+        ? {
+            sectionLabelBefore: t(roomListMessages.moveToSection),
+            separatorBefore: items.length > 0,
+          }
+        : {}),
     },
   ];
-  return [
+  items.push(...sectionItems);
+  items.push(
     {
       disabled: !organization.canMoveUp,
       icon: <Icon icon={ArrowUp01Icon} size={14} />,
+      id: "order-move-up",
       label: t(roomListMessages.moveUp),
       onSelect: organization.onMoveUp,
-      separatorBefore,
+      sectionLabelBefore: t(roomListMessages.reorderSubSection),
+      separatorBefore: true,
     },
     {
       disabled: !organization.canMoveDown,
       icon: <Icon icon={ArrowDown01Icon} size={14} />,
+      id: "order-move-down",
       label: t(roomListMessages.moveDown),
       onSelect: organization.onMoveDown,
     },
-    {
-      children: sectionChildren,
-      icon: <Icon icon={Folder01Icon} size={14} />,
-      label: t(roomListMessages.moveToSection),
-    },
-  ];
+  );
+  return items;
 }
 
-/** Browser-local mention/Room quieting menu items shared by Room row menus. */
-function roomQuietItems({
+/** Browser-local mention/Room quieting submenu items folded under Do not disturb. */
+function buildRoomQuietSubmenuItems({
   accountId,
   muted,
   roomId,
   roomSnoozed,
-  separatorBefore,
   snoozed,
   t,
 }: {
@@ -568,7 +596,6 @@ function roomQuietItems({
   muted: boolean;
   roomId: string;
   roomSnoozed: boolean;
-  separatorBefore: boolean;
   snoozed: boolean;
   t: Translate;
 }): ActionMenuItem[] {
@@ -589,71 +616,74 @@ function roomQuietItems({
     ? [
         {
           icon: <Icon icon={BellIcon} size={14} />,
-          label: t(roomListMessages.unmuteMentions),
+          id: "dnd-unmute-mentions",
+          label: t(roomSurfaceMessages.dndUnmuteMentions),
           onSelect: () => unmuteRoomMention(accountId, roomId),
-          separatorBefore: true,
+          sectionLabelBefore: t(roomListMessages.mentionRemindersSubSection),
         },
       ]
     : [
         {
+          description: t(roomSurfaceMessages.dndMentions1HourDescription),
           icon: <Icon icon={Clock01Icon} size={14} />,
-          label: t(roomListMessages.snoozeMentionsFor1Hour),
+          id: "dnd-mentions-1h",
+          label: t(roomSurfaceMessages.dndMentions1Hour),
           onSelect: () => snooze("hour"),
-          separatorBefore,
+          sectionLabelBefore: t(roomListMessages.mentionRemindersSubSection),
         },
         {
           icon: <Icon icon={AlarmClockIcon} size={14} />,
-          label: t(roomListMessages.snoozeMentionsUntilTomorrowMorning),
+          id: "dnd-mentions-morning",
+          label: t(roomSurfaceMessages.dndMentionsUntilMorning),
           onSelect: () => snooze("morning"),
         },
         ...(snoozed
           ? [
               {
-                icon: <Icon icon={BellOffIcon} size={14} />,
-                label: t(roomListMessages.turnOffSnoozing),
+                icon: <Icon icon={BellIcon} size={14} />,
+                id: "dnd-mentions-resume",
+                label: t(roomSurfaceMessages.dndResumeMentions),
                 onSelect: () =>
                   clearRoomMentionSnooze(accountId, roomId, new Date()),
-                separatorBefore: true,
               },
             ]
           : []),
+        {
+          icon: <Icon icon={BellOffIcon} size={14} />,
+          id: "dnd-mentions-mute",
+          label: t(roomSurfaceMessages.dndMuteMentionsAlways),
+          onSelect: () => muteRoomMention(accountId, roomId, new Date()),
+        },
       ];
   const roomItems: ActionMenuItem[] = roomSnoozed
     ? [
         {
           icon: <Icon icon={BellIcon} size={14} />,
-          label: t(roomListMessages.bringRoomBack),
+          id: "dnd-room-show",
+          label: t(roomSurfaceMessages.dndShowRoomAgain),
           onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
+          sectionLabelBefore: t(roomListMessages.hideRoomSubSection),
           separatorBefore: true,
         },
       ]
     : [
         {
+          description: t(roomSurfaceMessages.dndHideRoomDescription),
           icon: <Icon icon={Clock01Icon} size={14} />,
-          label: t(roomListMessages.snoozeRoomFor1Hour),
+          id: "dnd-room-1h",
+          label: t(roomSurfaceMessages.dndHideRoom1Hour),
           onSelect: () => snoozeRoom("hour"),
+          sectionLabelBefore: t(roomListMessages.hideRoomSubSection),
           separatorBefore: true,
         },
         {
           icon: <Icon icon={Moon02Icon} size={14} />,
-          label: t(roomListMessages.snoozeRoomUntilTomorrowMorning),
+          id: "dnd-room-morning",
+          label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
           onSelect: () => snoozeRoom("morning"),
         },
       ];
-  return [
-    ...mentionItems,
-    ...roomItems,
-    ...(muted
-      ? []
-      : [
-          {
-            icon: <Icon icon={BellOffIcon} size={14} />,
-            label: t(roomListMessages.muteMentions),
-            onSelect: () => muteRoomMention(accountId, roomId, new Date()),
-            separatorBefore: true,
-          },
-        ]),
-  ];
+  return [...mentionItems, ...roomItems];
 }
 
 function RoomMarkReadStatus({ failed }: { failed: boolean }) {
@@ -667,21 +697,20 @@ function RoomMarkReadStatus({ failed }: { failed: boolean }) {
 }
 
 const frostedMenuClass = "room-nav-action-menu fixed z-[100]";
-const frostedMenuItemClass = "room-nav-action-item";
+const frostedMenuItemClass = "room-nav-action-item min-h-9";
 const frostedMenuSepClass = "room-nav-action-sep";
 
 /**
- * Collaboration Room row menu: Pin/Unpin, Rename, mark-as-read, sidebar
- * organization, mention/Room quieting, Archive, and Delete Room.
+ * Collaboration Room row menu (Wave 3A): 3 clean sections (6–7 top-level items)
+ * with Mark as read / Pin / Copy link, Notifications & Do not disturb submenu,
+ * Rename & organize submenu, and bottom Lifecycle danger section.
  */
 export function RoomRowMenu({
   accountId,
   anchorPoint,
-  creatingSideChat = false,
   markReadThrough,
   muted = false,
   onArchive,
-  onCreateSideChat,
   onOpenChange,
   onRequestDelete,
   onStartRename,
@@ -714,6 +743,7 @@ export function RoomRowMenu({
   const { client } = useTeamHubRuntime();
   const t = useT();
   const markRead = useRoomMarkRead(tenantId);
+  const link = useRoomClipboardCopy(() => roomChatPath(tenantId, room.id));
   const { data: identity } = useQuery(teamHubIdentityQueryOptions(client));
   const { data: members } = useQuery({
     ...roomMembersQueryOptions(client, tenantId, room.id),
@@ -731,77 +761,113 @@ export function RoomRowMenu({
     : currentActorId !== undefined && room.created_by?.id === currentActorId;
   const pinned = Boolean(room.pinned_at);
 
+  const renameItem: ActionMenuItem = {
+    disabled: !isOwner,
+    icon: <Icon icon={PencilEdit02Icon} size={14} />,
+    id: "room-rename",
+    label: t(roomListMessages.rename),
+    onSelect: onStartRename,
+  };
+
+  const quickItems: ActionMenuItem[] = [
+    ...roomMarkReadItems(markRead, room.id, markReadThrough, t),
+    {
+      icon: pinned ? (
+        <Icon icon={PinOffIcon} size={14} />
+      ) : (
+        <Icon icon={PinIcon} size={14} />
+      ),
+      id: "room-pin",
+      label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
+      onSelect: onTogglePin,
+    },
+    {
+      icon: <Icon icon={Link01Icon} size={14} />,
+      id: "room-copy-link",
+      label: t(roomSurfaceMessages.copyRoomLink),
+      onSelect: link.copy,
+    },
+  ];
+
+  const organizeAndNotifyItems: ActionMenuItem[] = [
+    {
+      children: buildRoomQuietSubmenuItems({
+        accountId,
+        muted,
+        roomId: room.id,
+        roomSnoozed,
+        snoozed,
+        t,
+      }),
+      icon: <Icon icon={BellOffIcon} size={14} />,
+      id: "room-notifications-dnd",
+      label: t(roomListMessages.notificationsAndDnd),
+    },
+    organization
+      ? {
+          children: buildOrganizationSubmenuChildren({
+            organization,
+            renameItem,
+            t,
+          }),
+          icon: <Icon icon={Folder01Icon} size={14} />,
+          id: "room-rename-and-organize",
+          label: t(roomListMessages.renameAndOrganize),
+        }
+      : renameItem,
+  ];
+
+  const lifecycleItems: ActionMenuItem[] = [
+    ...(onArchive
+      ? [
+          {
+            description: t(roomSurfaceMessages.archiveThisRoomDescription),
+            icon: <Icon icon={Archive02Icon} size={14} />,
+            id: "room-archive",
+            label: t(roomSurfaceMessages.archiveThisRoom),
+            onSelect: onArchive,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : []),
+    {
+      danger: true,
+      disabled: !isOwner,
+      icon: <Icon icon={Delete02Icon} size={14} />,
+      id: "room-delete",
+      label: t(roomSurfaceMessages.deleteThisRoom),
+      onSelect: onRequestDelete,
+      voiceRisk: "never" as const,
+    },
+  ];
+
+  const sections: MenuSection[] = [
+    { items: quickItems, label: t(roomListMessages.quickActionsSection) },
+    {
+      items: organizeAndNotifyItems,
+      label: t(roomListMessages.organizeAndNotificationsSection),
+    },
+    {
+      danger: true,
+      items: lifecycleItems,
+      label: t(roomSurfaceMessages.lifecycleSection),
+    },
+  ];
+
   return (
     <>
       <RoomMarkReadStatus failed={markRead.isError} />
+      <RoomCopyStatus state={link.state} />
       <ActionMenu
         anchorPoint={anchorPoint}
         buttonClassName={roomNavActionClass}
         itemClassName={frostedMenuItemClass}
-        items={[
-          ...(onCreateSideChat
-            ? [
-                {
-                  disabled: creatingSideChat,
-                  icon: <Icon icon={Add01Icon} size={14} />,
-                  label: t(roomListMessages.newSideChat),
-                  onSelect: onCreateSideChat,
-                },
-              ]
-            : []),
-          {
-            icon: pinned ? (
-              <Icon icon={PinOffIcon} size={14} />
-            ) : (
-              <Icon icon={PinIcon} size={14} />
-            ),
-            label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
-            onSelect: onTogglePin,
-            separatorBefore: Boolean(onCreateSideChat),
-          },
-          {
-            disabled: !isOwner,
-            icon: <Icon icon={PencilEdit02Icon} size={14} />,
-            label: t(roomListMessages.rename),
-            onSelect: onStartRename,
-          },
-          ...roomMarkReadItems(markRead, room.id, markReadThrough, t),
-          ...roomOrganizationItems(organization, t, true),
-          ...roomQuietItems({
-            accountId,
-            muted,
-            roomId: room.id,
-            roomSnoozed,
-            separatorBefore: true,
-            snoozed,
-            t,
-          }),
-          ...(onArchive
-            ? [
-                {
-                  icon: <Icon icon={Archive02Icon} size={14} />,
-                  label: t(roomListMessages.archiveRoomAction),
-                  onSelect: onArchive,
-                  separatorBefore: true,
-                  voiceRisk: "never" as const,
-                },
-              ]
-            : []),
-          {
-            danger: true,
-            disabled: !isOwner,
-            icon: <Icon icon={Delete02Icon} size={14} />,
-            label: t(roomListMessages.deleteRoom),
-            onSelect: onRequestDelete,
-            separatorBefore: !onArchive,
-            voiceRisk: "never",
-          },
-        ]}
         label={t(roomListMessages.moreActions, { name: room.name })}
         menuClassName={frostedMenuClass}
         onOpenChange={onOpenChange}
         open={open}
         placement="right-start"
+        sections={sections}
         separatorClassName={frostedMenuSepClass}
       />
     </>
@@ -809,91 +875,24 @@ export function RoomRowMenu({
 }
 
 /**
- * A Room's quieting choices. Both are this browser's display decisions for the
- * Account, so the menu writes nothing to the server. Mention snoozing quietens
- * notifications; Room snoozing hides the row until it ends. A muted Room offers
- * only Unmute, and Off appears only while the Room's mentions are snoozed.
- */
-export function RoomMentionMenu({
-  accountId,
-  markReadThrough,
-  muted,
-  name,
-  onArchive,
-  organization,
-  roomId,
-  roomSnoozed,
-  snoozed,
-  tenantId,
-}: {
-  accountId?: string;
-  markReadThrough?: number;
-  muted: boolean;
-  name: string;
-  onArchive?: () => void;
-  organization?: RoomOrganizationMenuActions;
-  roomId: string;
-  roomSnoozed: boolean;
-  snoozed: boolean;
-  tenantId: string;
-}) {
-  const markRead = useRoomMarkRead(tenantId);
-  const t = useT();
-  const items: ActionMenuItem[] = [
-    ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
-    ...roomOrganizationItems(organization, t, markReadThrough !== undefined),
-    ...roomQuietItems({
-      accountId,
-      muted,
-      roomId,
-      roomSnoozed,
-      separatorBefore: Boolean(organization),
-      snoozed,
-      t,
-    }),
-    ...(onArchive
-      ? [
-          {
-            icon: <Icon icon={Archive02Icon} size={14} />,
-            label: t(roomListMessages.archiveRoomAction),
-            onSelect: onArchive,
-            separatorBefore: true,
-            voiceRisk: "never" as const,
-          },
-        ]
-      : []),
-  ];
-  return (
-    <>
-      <RoomMarkReadStatus failed={markRead.isError} />
-      <ActionMenu
-        buttonClassName={roomNavActionClass}
-        items={items}
-        label={t(roomListMessages.moreActions, { name })}
-        placement="right-start"
-      />
-    </>
-  );
-}
-
-/**
- * Agent chat row menu: Pin/Unpin, Rename, Copy Room link, mark-as-read,
- * sidebar organization, Archive, and Delete Agent.
+ * Agent chat row menu (Wave 3A): separates Conversation actions (Mark as read,
+ * Pin, Copy link, Organize position submenu) from Assistant entity & Lifecycle
+ * actions shared with the topbar identity capsule (`buildAgentIdentityMenuSections`).
+ * Hides unavailable delete/archive controls instead of rendering disabled placeholders.
  */
 export function AgentRowMenu({
   agentId,
   anchorPoint,
   anotherMeRoomId,
-  creatingSideChat = false,
   markReadThrough,
   name,
   onAdjustHelper,
   onArchive,
   onArchiveHelper,
-  onCreateSideChat,
   onOpenChange,
   onStartRename,
   onTogglePin,
+  onViewProfile,
   open,
   organization,
   pinned,
@@ -914,6 +913,7 @@ export function AgentRowMenu({
   onOpenChange?: (open: boolean) => void;
   onStartRename?: (registration: TeamHubTenantAgent) => void;
   onTogglePin: () => void;
+  onViewProfile?: () => void;
   open?: boolean;
   organization?: RoomOrganizationMenuActions;
   pinned: boolean;
@@ -935,29 +935,139 @@ export function AgentRowMenu({
   ).find((actor) => actor.tenant_id === tenantId)?.id;
   const agentItems = Array.isArray(agents?.items) ? agents.items : [];
   const registration = agentItems.find((agent) => agent.actor?.id === agentId);
-  const canDelete = canDeleteTenantAgent(registration, currentActorId);
-  const canExport =
-    currentActorId !== undefined &&
-    registration?.created_by?.id === currentActorId;
-  const canRename =
-    Boolean(onStartRename) &&
-    currentActorId !== undefined &&
-    registration?.created_by?.id === currentActorId &&
-    !working;
-  const canAdjustHelper =
-    Boolean(onAdjustHelper) &&
-    currentActorId !== undefined &&
-    registration?.created_by?.id === currentActorId &&
-    registration?.agent_type !== "anotherme" &&
-    !working;
-  const canArchiveHelper =
-    Boolean(onArchiveHelper) &&
-    !onArchive &&
-    currentActorId !== undefined &&
-    registration?.created_by?.id === currentActorId &&
-    registration?.agent_type !== "anotherme";
+  const capabilities = resolveAgentIdentityCapabilities({
+    agent: registration,
+    currentActorId,
+    working,
+  });
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   const markRead = useRoomMarkRead(tenantId);
+
+  const renameItem: ActionMenuItem | undefined =
+    capabilities.isSponsorOwned && onStartRename && registration
+      ? {
+          disabled: !capabilities.canRenameAgent,
+          icon: <Icon icon={PencilEdit02Icon} size={14} />,
+          id: "agent-rename",
+          label: t(roomListMessages.rename),
+          onSelect: () => onStartRename(registration),
+        }
+      : undefined;
+
+  const conversationItems: ActionMenuItem[] = [
+    ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
+    {
+      icon: pinned ? (
+        <Icon icon={PinOffIcon} size={14} />
+      ) : (
+        <Icon icon={PinIcon} size={14} />
+      ),
+      id: "agent-pin",
+      label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
+      onSelect: onTogglePin,
+    },
+    {
+      icon: <Icon icon={Link01Icon} size={14} />,
+      id: "agent-copy-link",
+      label: t(roomSurfaceMessages.copyRoomLink),
+      onSelect: link.copy,
+    },
+    ...(organization
+      ? [
+          {
+            children: buildOrganizationSubmenuChildren({
+              organization,
+              renameItem,
+              t,
+            }),
+            icon: <Icon icon={Folder01Icon} size={14} />,
+            id: "agent-organize-position",
+            label: t(roomListMessages.organizePosition),
+          },
+        ]
+      : []),
+  ];
+
+  const identitySections = buildAgentIdentityMenuSections({
+    canDeleteAgent: capabilities.canDeleteAgent,
+    canExportAgent: capabilities.canExportAgent,
+    helperCanArchive: Boolean(
+      !onArchive &&
+      capabilities.canArchiveHelper &&
+      registration &&
+      onArchiveHelper,
+    ),
+    helperCanEdit: Boolean(
+      capabilities.canEditHelper && registration && onAdjustHelper,
+    ),
+    isArchived: capabilities.isArchived,
+    onArchiveHelper:
+      registration && onArchiveHelper
+        ? () => onArchiveHelper(registration)
+        : undefined,
+    onDeleteAgent: capabilities.canDeleteAgent
+      ? () => setDeleting(true)
+      : undefined,
+    onEditHelper:
+      registration && onAdjustHelper
+        ? () => onAdjustHelper(registration)
+        : undefined,
+    onExportAgent: capabilities.canExportAgent
+      ? () => setExporting(true)
+      : undefined,
+    onOpenAgentSettings: onViewProfile,
+    roomName: name,
+    t,
+  });
+
+  // When rendered standalone without sidebar organization actions, keep inline
+  // Rename directly reachable in the assistant section.
+  const assistantSection = identitySections.find((section) => !section.danger);
+  const lifecycleSection = identitySections.find((section) => section.danger);
+  const mergedAssistantItems: ActionMenuItem[] = [
+    ...(!organization && renameItem ? [renameItem] : []),
+    ...(assistantSection?.items ?? []),
+  ];
+  const mergedLifecycleItems: ActionMenuItem[] = [
+    ...(onArchive
+      ? [
+          {
+            description: t(roomSurfaceMessages.archiveThisRoomDescription),
+            icon: <Icon icon={Archive02Icon} size={14} />,
+            id: "room-archive",
+            label: t(roomSurfaceMessages.archiveThisRoom),
+            onSelect: onArchive,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : []),
+    ...(lifecycleSection?.items ?? []),
+  ];
+
+  const sections: MenuSection[] = [
+    {
+      items: conversationItems,
+      label: t(roomListMessages.conversationSection),
+    },
+    ...(mergedAssistantItems.length > 0
+      ? [
+          {
+            items: mergedAssistantItems,
+            label: t(roomSurfaceMessages.agentMenuSection, { name }),
+          },
+        ]
+      : []),
+    ...(mergedLifecycleItems.length > 0
+      ? [
+          {
+            danger: true,
+            items: mergedLifecycleItems,
+            label: t(roomSurfaceMessages.lifecycleSection),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <>
       <RoomMarkReadStatus failed={markRead.isError} />
@@ -966,97 +1076,12 @@ export function AgentRowMenu({
         anchorPoint={anchorPoint}
         buttonClassName={roomNavActionClass}
         itemClassName={frostedMenuItemClass}
-        items={[
-          ...(onCreateSideChat
-            ? [
-                {
-                  disabled: creatingSideChat,
-                  icon: <Icon icon={Add01Icon} size={14} />,
-                  label: t(roomListMessages.newSideChat),
-                  onSelect: onCreateSideChat,
-                },
-              ]
-            : []),
-          {
-            icon: pinned ? (
-              <Icon icon={PinOffIcon} size={14} />
-            ) : (
-              <Icon icon={PinIcon} size={14} />
-            ),
-            label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
-            onSelect: onTogglePin,
-            separatorBefore: Boolean(onCreateSideChat),
-          },
-          {
-            disabled: !canRename,
-            icon: <Icon icon={PencilEdit02Icon} size={14} />,
-            label: t(roomListMessages.rename),
-            onSelect: () => {
-              if (registration) onStartRename?.(registration);
-            },
-          },
-          ...(canAdjustHelper && registration && onAdjustHelper
-            ? [
-                {
-                  icon: <Icon icon={SparklesIcon} size={14} />,
-                  label: t(helperUiMsg.adjustHelperAction),
-                  onSelect: () => onAdjustHelper(registration),
-                },
-              ]
-            : []),
-          {
-            icon: <Icon icon={Link01Icon} size={14} />,
-            label: t(roomSurfaceMessages.copyRoomLink),
-            onSelect: link.copy,
-          },
-          ...(canExport
-            ? [
-                {
-                  icon: <Icon icon={Download01Icon} size={14} />,
-                  label: t(roomListMessages.exportAgent),
-                  onSelect: () => setExporting(true),
-                  voiceRisk: "never" as const,
-                },
-              ]
-            : []),
-          ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
-          ...roomOrganizationItems(organization, t, true),
-          ...(onArchive
-            ? [
-                {
-                  icon: <Icon icon={Archive02Icon} size={14} />,
-                  label: t(roomListMessages.archiveRoomAction),
-                  onSelect: onArchive,
-                  separatorBefore: true,
-                  voiceRisk: "never" as const,
-                },
-              ]
-            : canArchiveHelper && registration && onArchiveHelper
-              ? [
-                  {
-                    icon: <Icon icon={Archive02Icon} size={14} />,
-                    label: t(helperUiMsg.archiveHelperAction),
-                    onSelect: () => onArchiveHelper(registration),
-                    separatorBefore: true,
-                    voiceRisk: "never" as const,
-                  },
-                ]
-              : []),
-          {
-            danger: true,
-            disabled: !canDelete,
-            icon: <Icon icon={Delete02Icon} size={14} />,
-            voiceRisk: "never",
-            label: t(roomListMessages.deleteAgent),
-            onSelect: () => setDeleting(true),
-            separatorBefore: !onArchive && !canArchiveHelper,
-          },
-        ]}
         label={t(roomListMessages.moreActions, { name })}
         menuClassName={frostedMenuClass}
         onOpenChange={onOpenChange}
         open={open}
         placement="right-start"
+        sections={sections}
         separatorClassName={frostedMenuSepClass}
       />
       {deleting && agentId && registration

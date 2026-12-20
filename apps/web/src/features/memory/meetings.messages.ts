@@ -100,6 +100,11 @@ export const meetingsMessages = defineMessages("meetings", {
 
   // Meeting reader actions.
   meetingActions: "Meeting actions",
+  meetingAiFollowUps: "AI follow-ups",
+  meetingSaveAndDownloadSection: "Save & download",
+  hideThisMeeting: "Hide this meeting record",
+  hideThisMeetingDescription:
+    "Removes from your Meetings list; others keep access",
   askAnotherMe: "Ask Another Me",
   askRecording: "Ask the recording",
   leaveRecording: "Leave the recording",

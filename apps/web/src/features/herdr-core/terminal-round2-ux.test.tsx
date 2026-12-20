@@ -508,18 +508,34 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
       ),
     ).toBe(true);
 
-    // Inline Changes button is collapsed into the compact "Pane actions" menu.
-    expect(screen.queryByTestId("herdr-mode-changes")).toBeNull();
+    // Compact header keeps an inline segmented switcher (Terminal / Changes / Transcript)
+    // while compressing Pane actions (…) to sectioned tools, Split pane submenu, and danger kill.
+    const switchers = screen.getAllByTestId("herdr-pane-view-switcher");
+    expect(switchers).toHaveLength(2);
+    expect(screen.getAllByTestId("herdr-mode-changes")).toHaveLength(2);
     const menuTriggers = screen.getAllByRole("button", {
       name: "Pane actions",
     });
     expect(menuTriggers).toHaveLength(2);
+    expect(menuTriggers[0]).toHaveClass("size-8");
     fireEvent.click(menuTriggers[0]!);
+    const menu = await screen.findByRole("menu", { name: "Pane actions" });
+    expect(within(menu).getByRole("menuitem", { name: "Find…" })).toBeVisible();
     expect(
-      await screen.findByRole("menuitemradio", { name: "Transcript" }),
+      within(menu).getByRole("menuitem", { name: "Split pane" }),
+    ).toHaveAttribute("aria-haspopup", "menu");
+    expect(
+      within(menu).getByRole("menuitem", { name: "Close pane (keep running)" }),
     ).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Find…" })).toBeVisible();
-    fireEvent.click(screen.getByRole("menuitem", { name: /task-42/ }));
+    const terminateItem = within(menu).getByRole("menuitem", {
+      name: "Terminate process",
+    });
+    expect(terminateItem).toHaveAttribute("data-voice-risk", "never");
+    expect(terminateItem).toHaveClass("text-destructive");
+    expect(
+      within(menu).queryByRole("menuitemradio", { name: "Transcript" }),
+    ).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /task-42/ }));
     expect(onOpenWorkItem).toHaveBeenCalledWith("task-42");
   });
 

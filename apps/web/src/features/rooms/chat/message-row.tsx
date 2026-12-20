@@ -15,6 +15,7 @@ import {
   PinOffIcon,
   SentIcon,
   SmilePlusIcon,
+  SparklesIcon,
   TextQuoteIcon,
   Tick02Icon,
   Undo03Icon,
@@ -24,6 +25,7 @@ import {
   Fragment,
   memo,
   Suspense,
+  type MouseEvent as ReactMouseEvent,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -40,7 +42,11 @@ import {
 } from "@/features/helpers/helper-citations-slot";
 import { focusPulseAttributes } from "../source-jump";
 import { useCanTearOffMessage } from "./use-can-tear-off-room";
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  type ActionMenuItem,
+  type MenuSection,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { hasEveryoneMentionToken } from "@/features/teamhub/everyone-mention";
 import { Icon } from "@/components/ui/icon";
@@ -573,13 +579,59 @@ function ConversationMessageRow({
         );
       }
     : undefined;
+  const [contextMenu, setContextMenu] = useState<{
+    readonly selectedText: string;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
+
+  function handleMessageContextMenu(event: ReactMouseEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.shiftKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (
+      target?.closest(
+        '[data-message-file-item], .message-row-actions, [role="menu"], input, textarea, select, [contenteditable="true"]',
+      )
+    ) {
+      return;
+    }
+    const selection =
+      typeof window !== "undefined" ? window.getSelection() : null;
+    let selectedText = "";
+    if (selection && !selection.isCollapsed && rowRef.current) {
+      const anchorInRow =
+        selection.anchorNode !== null &&
+        rowRef.current.contains(selection.anchorNode);
+      const focusInRow =
+        selection.focusNode !== null &&
+        rowRef.current.contains(selection.focusNode);
+      if (anchorInRow || focusInRow) {
+        selectedText = selection.toString().trim();
+      }
+    }
+    // Preserve link-specific native or custom context menus when right-clicking
+    // an anchor directly without an active message text selection.
+    if (target?.closest("a[href]") && !selectedText) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setContextMenu({
+      selectedText,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  }
+
   const messageActions = (
     <ConversationMessageActions
       authorName={authorName}
+      contextMenu={contextMenu}
       currentActorId={currentActorId}
       hasCardPayload={hasCardPayload}
       isPinned={isPinned}
       message={message}
+      onCloseContextMenu={() => setContextMenu(null)}
       onTogglePin={togglePin}
       onToggleReaction={toggleReaction}
       onOpenThread={onOpenThread}
@@ -589,6 +641,7 @@ function ConversationMessageRow({
       onSaveToHelper={onSaveToHelper}
       onReply={onReply}
       onReplyWithQuote={onReplyWithQuote}
+      restoreFocusTo={rowRef.current}
       tenantId={tenantId}
     />
   );
@@ -963,7 +1016,11 @@ function ConversationMessageRow({
                 }
                 if (!bubbled) {
                   return (
-                    <div className={cn("min-w-0", spaced)} key={`run:${index}`}>
+                    <div
+                      className={cn("min-w-0", spaced)}
+                      key={`run:${index}`}
+                      onContextMenu={handleMessageContextMenu}
+                    >
                       {run.blocks.map(renderText)}
                     </div>
                   );
@@ -1000,6 +1057,7 @@ function ConversationMessageRow({
                       data-has-reactions={
                         first && reactionsUnderBubble ? "true" : undefined
                       }
+                      onContextMenu={handleMessageContextMenu}
                       style={botBubble?.style}
                     >
                       {run.blocks.map(renderText)}
@@ -1123,10 +1181,12 @@ function MessageAuthorAvatar({
 
 function ConversationMessageActions({
   authorName,
+  contextMenu,
   currentActorId,
   hasCardPayload,
   isPinned,
   message,
+  onCloseContextMenu,
   onOpenThread,
   onCreateIssueMessage,
   onForkToSideChat,
@@ -1136,6 +1196,7 @@ function ConversationMessageActions({
   onReplyWithQuote,
   onToggleReaction,
   onTogglePin,
+  restoreFocusTo,
   tenantId,
 }: Pick<
   MessageRowProps,
@@ -1152,14 +1213,22 @@ function ConversationMessageActions({
 > & {
   /** The name the row shows for the author, quoted with the Message text. */
   authorName: string;
+  contextMenu: {
+    readonly selectedText: string;
+    readonly x: number;
+    readonly y: number;
+  } | null;
   hasCardPayload: boolean;
   isPinned: boolean;
+  onCloseContextMenu: () => void;
   onToggleReaction?: (reactionId: TeamHubMessageReactionId) => void;
   onTogglePin?: () => void;
+  restoreFocusTo?: HTMLElement | null;
 }) {
   const t = useT();
+  const [menuOpen, setMenuOpen] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
-    source: "link" | "message" | "quote" | "text";
+    source: "link" | "message" | "quote" | "selection" | "text";
     status: "copied" | "failed";
   } | null>(null);
   const [reactionPickerOpen, setReactionPickerOpen] = useState(false);
@@ -1171,7 +1240,6 @@ function ConversationMessageActions({
   // Set before the request, so a second click in the same tick joins it.
   const pocketSaving = useRef(false);
   const actionsRef = useRef<HTMLDivElement>(null);
-  const overflowItems: ActionMenuItem[] = [];
 
   useEffect(() => {
     if (pocketSave !== "saved" && pocketSave !== "failed") return;
@@ -1216,7 +1284,7 @@ function ConversationMessageActions({
   }
 
   function copyToClipboard(
-    source: "link" | "message" | "quote" | "text",
+    source: "link" | "message" | "quote" | "selection" | "text",
     text: string,
   ) {
     void import("@/lib/clipboard")
@@ -1243,69 +1311,52 @@ function ConversationMessageActions({
 
   const rawMessage =
     typeof message.raw_message === "string" ? message.raw_message : "";
+  const canFork = !hasCardPayload && message.message_kind === "conversation";
+  const tearOffEnabled = useCanTearOffMessage(tenantId, message.room_id);
+  const tearOff = () =>
+    openTearOff({
+      tenantId,
+      roomId: message.room_id,
+      messageId: message.id,
+      text: messagePlainText(rawMessage),
+    });
 
-  overflowItems.push({
-    icon: <Icon icon={Link01Icon} size={14} />,
-    label: t(chatMessages.copyLink),
-    // Absolute, so the link opens from a document or another app.
-    onSelect: () =>
-      copyToClipboard(
-        "link",
-        roomMessageUrl(window.location.origin, tenantId, message),
-      ),
-  });
-  overflowItems.push({
-    icon: <Icon icon={Copy01Icon} size={14} />,
-    label: t(chatMessages.copyFormat),
-    children: [
-      {
-        icon: <Icon icon={Copy01Icon} size={14} />,
-        label: t(chatMessages.copyText),
-        onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
-      },
-      {
-        icon: <Icon icon={TextQuoteIcon} size={14} />,
-        label: t(chatMessages.copyAsQuote),
-        onSelect: () =>
-          copyToClipboard(
-            "quote",
-            messageQuoteText({
-              authorName,
-              createdAt: message.created_at,
-              message: rawMessage,
-            }),
-          ),
-      },
-    ],
-  });
-  if (runtime) {
-    overflowItems.push({
-      disabled: pocketSave === "saving",
-      icon: <Icon icon={NoteEditIcon} size={14} />,
-      label: t(chatMessages.saveToPocketNote),
-      onSelect: saveToPocketNote,
-    });
-  }
+  // Dynamic selection section (injected at the top only when right-clicking a text selection).
+  const selectedText = contextMenu?.selectedText ?? "";
+  const selectionItems: ActionMenuItem[] = selectedText
+    ? [
+        {
+          icon: <Icon icon={Copy01Icon} size={14} />,
+          id: "msg-copy-selection",
+          label: t(chatMessages.copySelectedText),
+          onSelect: () => copyToClipboard("selection", selectedText),
+        },
+        ...(onReplyWithQuote
+          ? [
+              {
+                icon: <Icon icon={TextQuoteIcon} size={14} />,
+                id: "msg-quote-selection",
+                label: t(chatMessages.quoteSelectedText),
+                onSelect: () =>
+                  onReplyWithQuote(
+                    quoteReplyFromMessage({
+                      authorName,
+                      createdAt: message.created_at,
+                      message: selectedText,
+                    }),
+                  ),
+              },
+            ]
+          : []),
+      ]
+    : [];
 
-  if (onSaveToHelper && !hasCardPayload && rawMessage.trim())
-    overflowItems.push(saveToHelperMenuItem(t, () => onSaveToHelper(message)));
-  if (onForwardMessage) {
-    overflowItems.push({
-      icon: <Icon icon={SentIcon} size={14} />,
-      label: t(chatMessages.forwardMessage),
-      onSelect: () => onForwardMessage(message),
-    });
-  }
-  if (onCreateIssueMessage) {
-    overflowItems.push({
-      icon: <Icon icon={CheckListIcon} size={14} />,
-      label: t(chatMessages.createIssue),
-      onSelect: () => onCreateIssueMessage(message),
-    });
-  }
+  // Section 1: Continue conversation (Quote reply, Reply to thread, Side Chat, Pin).
+  const continueItems: ActionMenuItem[] = [];
   if (onReplyWithQuote) {
-    overflowItems.push({
+    continueItems.push({
       icon: <Icon icon={TextQuoteIcon} size={14} />,
+      id: "msg-reply-quote",
       label: t(chatMessages.replyWithQuote),
       onSelect: () =>
         onReplyWithQuote(
@@ -1317,17 +1368,10 @@ function ConversationMessageActions({
         ),
     });
   }
-  const canFork = !hasCardPayload && message.message_kind === "conversation";
-  if (onForkToSideChat && canFork) {
-    overflowItems.push({
-      icon: <Icon icon={GitForkIcon} size={14} />,
-      label: t(sideChatMessages.forkToSideChat),
-      onSelect: () => onForkToSideChat(message),
-    });
-  }
   if (onOpenThread && !hasCardPayload) {
-    overflowItems.push({
+    continueItems.push({
       icon: <Icon icon={Message01Icon} size={14} />,
+      id: "msg-reply-thread",
       label: t(chatMessages.replyToThread),
       onSelect: () => {
         // The sidebar must restore focus to the persistent trigger, not the removed menu item.
@@ -1338,28 +1382,144 @@ function ConversationMessageActions({
       },
     });
   }
-  const tearOffEnabled = useCanTearOffMessage(tenantId, message.room_id);
-  const tearOff = () =>
-    openTearOff({
-      tenantId,
-      roomId: message.room_id,
-      messageId: message.id,
-      text: messagePlainText(rawMessage),
-    });
-  if (tearOffEnabled && !hasCardPayload && rawMessage) {
-    overflowItems.push({
-      icon: <Icon icon={DragDropVerticalIcon} size={14} />,
-      label: t(tearOffMessages.action),
-      onSelect: tearOff,
+  if (onForkToSideChat && canFork) {
+    continueItems.push({
+      icon: <Icon icon={GitForkIcon} size={14} />,
+      id: "msg-fork-side-chat",
+      label: t(sideChatMessages.forkToSideChat),
+      onSelect: () => onForkToSideChat(message),
     });
   }
   if (onTogglePin) {
-    overflowItems.push({
+    continueItems.push({
       icon: <Icon icon={isPinned ? PinOffIcon : PinIcon} size={14} />,
+      id: "msg-toggle-pin",
       label: t(isPinned ? chatMessages.unpinMessage : chatMessages.pinMessage),
       onSelect: onTogglePin,
     });
   }
+
+  // Section 2: Copy & save (Copy more formats submenu + Save & route submenu).
+  const copyMoreChildren: ActionMenuItem[] = [
+    {
+      icon: <Icon icon={Link01Icon} size={14} />,
+      id: "msg-copy-link",
+      label: t(chatMessages.copyLink),
+      // Absolute, so the link opens from a document or another app.
+      onSelect: () =>
+        copyToClipboard(
+          "link",
+          roomMessageUrl(window.location.origin, tenantId, message),
+        ),
+    },
+    {
+      icon: <Icon icon={TextQuoteIcon} size={14} />,
+      id: "msg-copy-quote",
+      label: t(chatMessages.copyAsQuote),
+      onSelect: () =>
+        copyToClipboard(
+          "quote",
+          messageQuoteText({
+            authorName,
+            createdAt: message.created_at,
+            message: rawMessage,
+          }),
+        ),
+    },
+    {
+      icon: <Icon icon={Copy01Icon} size={14} />,
+      id: "msg-copy-text",
+      label: t(chatMessages.copyText),
+      onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
+    },
+  ];
+
+  const saveAndRouteChildren: ActionMenuItem[] = [];
+  if (runtime) {
+    saveAndRouteChildren.push({
+      disabled: pocketSave === "saving",
+      icon: <Icon icon={NoteEditIcon} size={14} />,
+      id: "msg-save-pocket-note",
+      label: t(chatMessages.saveToPocketNote),
+      onSelect: saveToPocketNote,
+    });
+  }
+  if (onSaveToHelper && !hasCardPayload && rawMessage.trim()) {
+    saveAndRouteChildren.push(
+      saveToHelperMenuItem(t, () => onSaveToHelper(message)),
+    );
+  }
+  if (onCreateIssueMessage) {
+    saveAndRouteChildren.push({
+      icon: <Icon icon={CheckListIcon} size={14} />,
+      id: "msg-create-issue",
+      label: t(chatMessages.createIssue),
+      onSelect: () => onCreateIssueMessage(message),
+    });
+  }
+  if (onForwardMessage) {
+    saveAndRouteChildren.push({
+      icon: <Icon icon={SentIcon} size={14} />,
+      id: "msg-forward",
+      label: t(chatMessages.forwardMessage),
+      onSelect: () => onForwardMessage(message),
+    });
+  }
+  if (tearOffEnabled && !hasCardPayload && rawMessage) {
+    saveAndRouteChildren.push({
+      icon: <Icon icon={DragDropVerticalIcon} size={14} />,
+      id: "msg-tear-off",
+      label: t(tearOffMessages.action),
+      onSelect: tearOff,
+    });
+  }
+
+  const copySaveItems: ActionMenuItem[] = [
+    {
+      children: copyMoreChildren,
+      icon: <Icon icon={Copy01Icon} size={14} />,
+      id: "msg-copy-more",
+      label: t(chatMessages.copyMoreFormats),
+    },
+    ...(saveAndRouteChildren.length > 1
+      ? [
+          {
+            children: saveAndRouteChildren,
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            id: "msg-save-and-route",
+            label: t(chatMessages.saveAndRoute),
+          },
+        ]
+      : saveAndRouteChildren),
+  ];
+
+  const menuSections: MenuSection[] = [
+    ...(selectionItems.length > 0
+      ? [
+          {
+            items: selectionItems,
+            label: t(chatMessages.messageMenuSelectionSection),
+          },
+        ]
+      : []),
+    ...(continueItems.length > 0
+      ? [
+          {
+            items: continueItems,
+            label: t(chatMessages.messageMenuContinueSection),
+          },
+        ]
+      : []),
+    {
+      items: copySaveItems,
+      label: t(chatMessages.messageMenuCopySaveSection),
+    },
+  ];
+
+  const isMenuOpen = menuOpen || contextMenu !== null;
+  const anchorPoint = contextMenu
+    ? { x: contextMenu.x, y: contextMenu.y }
+    : null;
 
   const messageCopyStatus =
     copyFeedback?.source === "message" ? copyFeedback.status : "idle";
@@ -1440,14 +1600,23 @@ function ConversationMessageActions({
           <Icon icon={Copy01Icon} size={16} />
         )}
       </MessageActionButton>
-      {overflowItems.length ? (
+      {menuSections.length ? (
         <ActionMenu
-          buttonClassName="message-inline-action-button flex items-center justify-center rounded-lg p-0.5 text-muted-foreground hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-app-focus"
-          iconClassName="flex size-3.5 shrink-0 items-center justify-center"
-          itemClassName="flex min-h-8 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left font-(family-name:--app-room-font) text-sm text-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
-          items={overflowItems}
+          anchorPoint={anchorPoint}
+          buttonClassName="message-inline-action-button flex size-8 items-center justify-center rounded-lg p-0.5 text-muted-foreground hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-app-focus"
+          iconClassName="flex size-4 shrink-0 items-center justify-center"
+          itemClassName="flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left font-(family-name:--app-room-font) text-sm text-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
           label={t(chatMessages.moreMessageActions)}
-          menuClassName="fixed z-[100] w-48 rounded-md bg-popover p-1 font-(family-name:--app-room-font) text-sm shadow-md"
+          menuClassName="app-popover-card fixed z-[100] w-56 p-1 font-(family-name:--app-room-font) text-sm"
+          onOpenChange={(nextOpen) => {
+            setMenuOpen(nextOpen);
+            if (!nextOpen && contextMenu) {
+              onCloseContextMenu();
+            }
+          }}
+          open={isMenuOpen}
+          restoreFocusTo={contextMenu ? restoreFocusTo : undefined}
+          sections={menuSections}
           trigger={<Icon icon={MoreHorizontalIcon} size={16} />}
         />
       ) : null}
