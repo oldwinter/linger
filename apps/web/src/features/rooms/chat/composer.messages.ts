@@ -9,11 +9,20 @@ export const composerMessages = defineMessages("composer", {
     "No Agent is mentioned, so this message will not start one. Type @ to wake an Agent.",
   messagePeer: "Message {name}",
   sendMessage: "Send message",
+  sendQueueMessage: "Queue message",
+  sendSteerMessage: "Steer message",
   deliveryModeLabel: "Delivery mode",
   deliveryModeQueue: "Queue",
-  deliveryModeQueueHint: "Queue after the current response finishes (default)",
+  deliveryModeQueueHeldTooltip:
+    "{queueShortcut} to queue · release {modifier} to steer",
+  deliveryModeQueueHint: "Queue after the current response finishes",
+  deliveryModeQueueTooltip:
+    "Queue after the current response ({queueShortcut} or Enter)",
   deliveryModeSteer: "Steer",
-  deliveryModeSteerHint: "Send into the active response immediately",
+  deliveryModeSteerHint: "Send into the active response immediately (default)",
+  deliveryModeSteerTooltip: "Enter to steer · {queueShortcut} to queue",
+  deliveryModeSwitchToQueue: "Switch to Queue ({queueShortcut})",
+  deliveryModeSwitchToSteer: "Switch back to Steer",
   queuedMessagesLabel: "Queued messages",
   queuedMessagesCount: {
     one: "{count} queued",

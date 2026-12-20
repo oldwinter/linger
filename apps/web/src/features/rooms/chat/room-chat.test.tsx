@@ -338,7 +338,7 @@ describe("Room Chat", () => {
     fireEvent.change(await screen.findByLabelText("Message Room"), {
       target: { value: "@Codex prepare the V0 handoff" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() =>
       expect(
@@ -586,10 +586,10 @@ describe("Room Chat", () => {
     });
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Send message" }),
+        screen.getByRole("button", { name: "Steer message" }),
       ).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     const notSent = await screen.findByText("Not sent");
     expect(notSent).toBeVisible();
@@ -652,10 +652,10 @@ describe("Room Chat", () => {
     expect(screen.getByText("dropped-plan.txt")).toBeVisible();
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Send message" }),
+        screen.getByRole("button", { name: "Steer message" }),
       ).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() => expect(createMessage).toHaveBeenCalled());
     expect(
@@ -698,11 +698,11 @@ describe("Room Chat", () => {
     expect(screen.queryByText("Sending...")).toBeNull();
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Send message" }),
+        screen.getByRole("button", { name: "Steer message" }),
       ).toBeEnabled(),
     );
     vi.useFakeTimers();
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
@@ -730,7 +730,7 @@ describe("Room Chat", () => {
 
     const editor = await screen.findByLabelText("Message Room");
     fireEvent.change(editor, { target: { value: "Ambiguous delivery" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     const notSent = await screen.findByText("Not sent");
     expect(notSent).toBeVisible();
@@ -803,13 +803,18 @@ describe("Room Chat replied Run", () => {
           value: `${(editor as HTMLTextAreaElement).value}one more thing`,
         },
       });
-      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: replied ? "Send message" : "Steer message",
+        }),
+      );
 
       await waitFor(() =>
         expect(scenario.createMessage).toHaveBeenCalledOnce(),
       );
       expect(scenario.createMessage.mock.calls[0]?.[0]).toMatchObject({
         body: expect.stringContaining("one more thing"),
+        ...(replied ? {} : { deliveryMode: "steer" }),
         mentions: [expect.objectContaining({ id: "actor-codex" })],
       });
       expect(screen.queryByText("Queued")).not.toBeInTheDocument();
@@ -852,10 +857,11 @@ describe("Room Chat replied Run", () => {
 
     const editor = await screen.findByLabelText("Message Room");
     fireEvent.change(editor, { target: { value: "Normal follow-up" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
     await waitFor(() => expect(scenario.createMessage).toHaveBeenCalledOnce());
     expect(scenario.createMessage.mock.calls[0]?.[0]).toMatchObject({
       body: "Normal follow-up",
+      deliveryMode: "steer",
     });
 
     fireEvent.click(stopButton);
@@ -973,7 +979,7 @@ describe("Room Chat replied Run", () => {
     fireEvent.change(editor, {
       target: { value: `${staged}Under the quote.` },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
     const sent = createMessage.mock.calls[0]?.[0];
@@ -1019,7 +1025,7 @@ describe("Room Chat replied Run", () => {
     fireEvent.keyDown(document, { key: "Escape" });
 
     fireEvent.change(editor, { target: { value: "Continuing the context." } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
     expect(createMessage.mock.calls[0]?.[0].contextMessageIds).toHaveLength(1);
@@ -1045,7 +1051,7 @@ describe("Room Chat replied Run", () => {
     fireEvent.change(editor, {
       target: { value: "Draft that failed on first send" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     const notSent = await screen.findByText("Not sent");
     expect(notSent).toBeVisible();
@@ -1313,7 +1319,7 @@ describe("Room Chat replied Run", () => {
     });
     fireEvent.click(nextReplyButtons[0]!);
     expect(screen.getByLabelText("Selected reply context")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
     await waitFor(() =>
       expect(screen.queryByLabelText("Selected reply context")).toBeNull(),
     );

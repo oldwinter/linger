@@ -178,18 +178,14 @@ export function useComposerKeyDown({
     if (event.key !== "Enter") {
       return;
     }
-    // While an Agent is working, Cmd/Ctrl+Shift+Enter or Alt+Enter sends
-    // immediately as a mid-flight steer without toggling Queue | Steer first.
-    const wantsDirectSteer =
-      agentWorking &&
-      (((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) ||
-        (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey));
-    if (wantsDirectSteer) {
-      event.preventDefault();
-      void send("steer");
+    if (event.shiftKey) {
       return;
     }
-    if (event.shiftKey) {
+    // While an Agent is working, Cmd+Enter or Ctrl+Enter queues the message
+    // behind the active run; plain Enter steers immediately (the default).
+    if (agentWorking && (event.metaKey || event.ctrlKey) && !event.altKey) {
+      event.preventDefault();
+      void send("queue");
       return;
     }
     event.preventDefault();

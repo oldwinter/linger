@@ -124,6 +124,14 @@
   --composer-action-hover: hsl(var(--town-primary) / 0.09);
   --composer-send: hsl(var(--town-primary));
   --composer-send-hover: hsl(var(--town-primary) / 0.9);
+  --composer-send-queue: hsl(var(--town-info) / 0.12);
+  --composer-send-queue-hover: hsl(var(--town-info) / 0.19);
+  --composer-send-queue-border: hsl(var(--town-info) / 0.48);
+  --composer-send-queue-foreground: hsl(208 92% 33%);
+  --composer-send-queue-ring: hsl(var(--town-info) / 0.22);
+  --composer-send-queue-disabled: hsl(var(--town-info) / 0.07);
+  --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.26);
+  --composer-send-queue-disabled-foreground: hsl(208 62% 40%);
   /* File-type tints come from the Town nature palette. */
   --composer-attachment-pdf-surface: color-mix(
     in srgb,
@@ -288,6 +296,14 @@
   --composer-surface: hsl(var(--town-popover));
   --composer-send: hsl(var(--town-send));
   --composer-send-hover: hsl(var(--town-send-hover));
+  --composer-send-queue: hsl(var(--town-info) / 0.17);
+  --composer-send-queue-hover: hsl(var(--town-info) / 0.25);
+  --composer-send-queue-border: hsl(var(--town-info) / 0.56);
+  --composer-send-queue-foreground: hsl(213 100% 82%);
+  --composer-send-queue-ring: hsl(var(--town-info) / 0.28);
+  --composer-send-queue-disabled: hsl(var(--town-info) / 0.09);
+  --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.28);
+  --composer-send-queue-disabled-foreground: hsl(213 55% 68%);
   --app-overlay: rgba(0, 0, 0, 0.55);
   --app-voice-island-control: hsl(var(--town-foreground) / 0.08);
   --app-voice-island-control-hover: hsl(var(--town-foreground) / 0.14);
@@ -419,6 +435,14 @@
   --app-placeholder: hsl(var(--town-foreground) / 0.55);
   --app-field-surface: hsl(var(--town-sidebar));
   --chat-own-bubble-bg: hsl(var(--town-border-hover) / 0.75);
+  --composer-send-queue: hsl(var(--town-info) / 0.2);
+  --composer-send-queue-hover: hsl(var(--town-info) / 0.28);
+  --composer-send-queue-border: hsl(var(--town-info) / 0.64);
+  --composer-send-queue-foreground: hsl(213 100% 85%);
+  --composer-send-queue-ring: hsl(var(--town-info) / 0.34);
+  --composer-send-queue-disabled: hsl(var(--town-info) / 0.11);
+  --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.32);
+  --composer-send-queue-disabled-foreground: hsl(213 55% 70%);
   --app-atmosphere-glow: none;
   --app-atmosphere-rim: transparent;
   --app-atmosphere-dot: transparent;

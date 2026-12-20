@@ -9,7 +9,6 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import {
   AlertCircleIcon,
-  ArrowUp02Icon,
   Cancel01Icon,
   Doc02Icon,
   File01Icon,
@@ -28,6 +27,7 @@ import {
 import {
   type ChangeEvent,
   type ForwardedRef,
+  type MouseEvent,
   type RefObject,
   type ReactNode,
   forwardRef,
@@ -66,6 +66,7 @@ import type {
 } from "../room-drafts";
 import type { ComposerAttachment } from "./composer-attachment-drafts";
 import { ComposerAttachButton } from "./composer-attach-button";
+import { ComposerDeliveryControls } from "./composer-delivery-controls";
 import { composerMessages } from "./composer.messages";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import type {
@@ -112,6 +113,7 @@ import {
 } from "./use-composer-draft";
 import { useComposerHistory } from "./use-composer-history";
 import { useComposerKeyDown } from "./use-composer-keydown";
+import { useComposerQueueModifier } from "./use-composer-queue-modifier";
 import {
   adjacentMentionTab,
   type AtPickerItem,
@@ -206,7 +208,7 @@ export interface MessageComposerProps {
   /** Non-member eligible Agents that TeamHub admits automatically when mentioned. */
   admittableAgentIds?: ReadonlySet<string>;
   agentOptionsReady?: boolean;
-  /** Shows the Queue (default) / Steer delivery-mode toggle while an Agent runs. */
+  /** Enables Steer (default) / Queue follow-up controls while an Agent runs. */
   agentWorking?: boolean;
   attachmentEnabled?: boolean;
   autoFocus?: boolean;
@@ -493,17 +495,20 @@ function useMessageComposer(
     resolveDocumentLink,
   });
   const history = useComposerHistory({ draft, scope: historyScope });
-  const [deliveryMode, setDeliveryMode] =
-    useState<TeamHubMessageDeliveryMode>("queue");
+  const canFollowUp = agentWorking && !submitLabel && !voice.voiceMode.entered;
+  const [manualDeliveryMode, setManualDeliveryMode] =
+    useState<TeamHubMessageDeliveryMode>("steer");
+  const queueModifierHeld = useComposerQueueModifier(canFollowUp);
   useEffect(() => {
-    if (!agentWorking && deliveryMode !== "queue") {
-      setDeliveryMode("queue");
+    if (!canFollowUp && manualDeliveryMode !== "steer") {
+      setManualDeliveryMode("steer");
     }
-  }, [agentWorking, deliveryMode]);
-  const activeDeliveryMode: TeamHubMessageDeliveryMode | undefined =
-    agentWorking && !submitLabel && !voice.voiceMode.entered
-      ? deliveryMode
-      : undefined;
+  }, [canFollowUp, manualDeliveryMode]);
+  const activeDeliveryMode: TeamHubMessageDeliveryMode | undefined = canFollowUp
+    ? queueModifierHeld
+      ? "queue"
+      : manualDeliveryMode
+    : undefined;
   const sending = useComposerSend({
     attachments,
     deliveryMode: activeDeliveryMode,
@@ -511,8 +516,8 @@ function useMessageComposer(
     draft,
     history,
     onDidSend: (sentMode) => {
-      if (sentMode === "steer") {
-        setDeliveryMode("queue");
+      if (sentMode === "queue") {
+        setManualDeliveryMode("steer");
       }
     },
     onSend,
@@ -546,7 +551,7 @@ function useMessageComposer(
     draft.textareaRef.current?.focus();
   }
   const { handleKeyDown } = useComposerKeyDown({
-    agentWorking,
+    agentWorking: canFollowUp,
     clearReplyContext,
     draft,
     history,
@@ -635,13 +640,14 @@ function useMessageComposer(
     onCancel,
     onRemoveContextMessage,
     placeholder: placeholder ?? t(composerMessages.messageThisRoom),
+    queueModifierHeld,
     resolvingDocumentLinks: draft.resolvingDocumentLinks,
     removeAttachment: attachments.removeAttachment,
     retryAttachment: attachments.retryAttachment,
     selectedContextMessages,
     selectedFiles: attachments.selectedFiles,
     send: sending.send,
-    setDeliveryMode,
+    setDeliveryMode: setManualDeliveryMode,
     setMentionSelection: picker.setMentionSelection,
     setMentionTab: picker.setMentionTab,
     setSkillSourceFilter: picker.setSkillSourceFilter,
@@ -1220,6 +1226,7 @@ function ComposerSendControls({
     fileInputRef,
     handleFiles,
     onCancel,
+    queueModifierHeld,
     resolvingDocumentLinks,
     selectedFiles,
     send,
@@ -1270,7 +1277,15 @@ function ComposerSendControls({
       onDeliveryModeChange={setDeliveryMode}
       onFilesChange={handleFiles}
       onCancel={onCancel}
-      onSend={() => void send()}
+      onSend={(event) => {
+        const queueClick =
+          deliveryMode !== undefined &&
+          Boolean(
+            event && (event.metaKey || event.ctrlKey || queueModifierHeld),
+          );
+        void send(queueClick ? "queue" : undefined);
+      }}
+      queueModifierHeld={queueModifierHeld}
       submitLabel={submitLabel}
       voiceModeControls={
         voiceModeTarget &&
@@ -1805,6 +1820,7 @@ function ComposerToolbar({
   modelSwitch,
   toolbarAddon,
   onSend,
+  queueModifierHeld,
   sendDisabled,
   submitLabel,
   voiceModeControls,
@@ -1820,7 +1836,8 @@ function ComposerToolbar({
   onFilesChange: (event: ChangeEvent<HTMLInputElement>) => void;
   modelSwitch?: ReactNode;
   toolbarAddon?: ReactNode;
-  onSend: () => void;
+  onSend: (event?: MouseEvent<HTMLButtonElement>) => void;
+  queueModifierHeld?: boolean;
   sendDisabled: boolean;
   submitLabel?: string;
   voiceModeControls?: ReactNode;
@@ -1872,7 +1889,7 @@ function ComposerToolbar({
         </div>
       ) : null}
       <div
-        className={`message-composer-toolbar-right ml-auto flex items-center gap-1 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
+        className={`message-composer-toolbar-right ml-auto flex items-center gap-1.5 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
       >
         {submitLabel ? (
           <>
@@ -1892,71 +1909,16 @@ function ComposerToolbar({
             </Button>
           </>
         ) : (
-          <>
-            {deliveryMode !== undefined && onDeliveryModeChange ? (
-              <div
-                aria-label={t(composerMessages.deliveryModeLabel)}
-                className="inline-flex h-7 shrink-0 items-center rounded-full border border-border bg-app-surface-soft p-0.5 text-[11px] font-medium whitespace-nowrap"
-                data-delivery-mode={deliveryMode}
-                data-testid="composer-delivery-mode-toggle"
-                role="group"
-              >
-                <button
-                  aria-pressed={deliveryMode === "queue"}
-                  className={cn(
-                    "inline-flex h-6 items-center rounded-full px-2 whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
-                    deliveryMode === "queue"
-                      ? "bg-card text-foreground shadow-xs"
-                      : "text-app-muted hover:text-foreground",
-                  )}
-                  data-voice-risk="never"
-                  disabled={disabled}
-                  onClick={() => onDeliveryModeChange("queue")}
-                  title={t(composerMessages.deliveryModeQueueHint)}
-                  type="button"
-                >
-                  {t(composerMessages.deliveryModeQueue)}
-                </button>
-                <button
-                  aria-pressed={deliveryMode === "steer"}
-                  className={cn(
-                    "inline-flex h-6 items-center rounded-full px-2 whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
-                    deliveryMode === "steer"
-                      ? "bg-primary text-primary-foreground shadow-xs"
-                      : "text-app-muted hover:text-foreground",
-                  )}
-                  data-voice-risk="never"
-                  disabled={disabled}
-                  onClick={() => onDeliveryModeChange("steer")}
-                  title={t(composerMessages.deliveryModeSteerHint)}
-                  type="button"
-                >
-                  {t(composerMessages.deliveryModeSteer)}
-                </button>
-              </div>
-            ) : null}
-            {voiceModeControls}
-            {!voiceModeControls || keepSendWithVoice ? (
-              <Button
-                data-voice-risk="never"
-                aria-label={t(composerMessages.sendMessage)}
-                className="message-composer-send"
-                disabled={sendDisabled}
-                onClick={onSend}
-                size="compactIcon"
-                title={
-                  deliveryMode === "steer"
-                    ? t(composerMessages.deliveryModeSteerHint)
-                    : deliveryMode === "queue"
-                      ? t(composerMessages.deliveryModeQueueHint)
-                      : undefined
-                }
-                tone="primary"
-              >
-                <Icon icon={ArrowUp02Icon} size={16} />
-              </Button>
-            ) : null}
-          </>
+          <ComposerDeliveryControls
+            betweenControls={voiceModeControls}
+            deliveryMode={deliveryMode}
+            disabled={disabled}
+            onDeliveryModeChange={onDeliveryModeChange}
+            onSend={onSend}
+            queueModifierHeld={queueModifierHeld}
+            sendDisabled={sendDisabled}
+            showSendButton={!voiceModeControls || Boolean(keepSendWithVoice)}
+          />
         )}
       </div>
     </div>

@@ -112,10 +112,10 @@ describe("Room Chat", () => {
     });
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "Send message" }),
+        screen.getByRole("button", { name: "Steer message" }),
       ).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(
       () =>
