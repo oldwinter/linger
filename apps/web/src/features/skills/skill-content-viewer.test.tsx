@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -10,8 +10,8 @@ import { skillManifestContentQueryKey } from "./skills-queries";
 
 afterEach(cleanup);
 
-describe("SkillContentViewer Go null-slice resilience (#1278)", () => {
-  it("renders SKILL.md cleanly when TeamHub returns files: null", async () => {
+describe("SkillContentViewer Go null-slice resilience & preview/source modes (#1278)", () => {
+  it("renders Markdown preview by default and switches to raw SKILL.md source when files is null", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
@@ -22,7 +22,8 @@ describe("SkillContentViewer Go null-slice resilience (#1278)", () => {
         manifest_version: "1.0.0",
         package_name: "builtin-reviewer",
         skill_id: "skill-1",
-        skill_md: "---\nname: builtin-reviewer\n---\n\n# Reviewer\n",
+        skill_md:
+          '---\nname: builtin-reviewer\ndescription: "Review diffs carefully."\n---\n\n# Reviewer\n\nCheck edge cases.\n',
       }),
     );
 
@@ -42,8 +43,61 @@ describe("SkillContentViewer Go null-slice resilience (#1278)", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByText(/# Reviewer/)).toBeVisible();
+    // Preview mode renders frontmatter description and Markdown body cleanly.
+    expect(await screen.findByText("Reviewer")).toBeVisible();
+    expect(screen.getByText("Review diffs carefully.")).toBeVisible();
     expect(screen.queryByText(/Package files/i)).toBeNull();
+
+    // Switching to Source exposes raw frontmatter and Markdown heading syntax.
+    fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+    expect(screen.getByText(/# Reviewer/)).toBeVisible();
+    expect(screen.getByText(/name: builtin-reviewer/)).toBeVisible();
+  });
+
+  it("shows a private-fork notice when editing a shared platform or workspace Skill", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content",
+      () => ({
+        access_scope: "platform",
+        availability: "active",
+        file_count: 1,
+        files: [{ path: "SKILL.md", size_bytes: 120 }],
+        is_default: false,
+        manifest_version: "1.0.0",
+        package_name: "superpowers",
+        skill_id: "simplexai_superpowers",
+        skill_md:
+          '---\nname: superpowers\ndescription: "Structured engineering workflow."\n---\n\n# Superpowers\n',
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <SkillContentViewer
+            editableAgentId="actor-codex"
+            manifestVersion="1.0.0"
+            skillId="simplexai_superpowers"
+            tenantId="tenant-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Edit SKILL.md" }),
+    );
+    expect(
+      screen.getByText(
+        "Saving creates and binds a private version for you without changing the shared original.",
+      ),
+    ).toBeVisible();
   });
 
   it("survives cached payloads with null files, null file elements, or null skill_md", () => {

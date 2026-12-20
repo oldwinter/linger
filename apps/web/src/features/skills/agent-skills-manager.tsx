@@ -1,18 +1,36 @@
+import "@/app/library-surface.css";
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  BookOpen01Icon,
+  Cancel01Icon,
   Delete02Icon,
   FileCodeIcon,
+  LaptopIcon,
+  LinkSquare02Icon,
+  PencilEdit02Icon,
+  PlayIcon,
   PlusSignIcon,
-  SparklesIcon,
-  Upload01Icon,
+  Search01Icon,
+  Settings01Icon,
+  Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import { Button, buttonClassName } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  SettingsGroup,
+  SettingsGroupAction,
+  SettingsRow,
+  SettingsRowText,
+} from "@/components/ui/settings-group";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import {
   teamHubIdentityQueryOptions,
   tenantAgentsQueryOptions,
@@ -20,13 +38,14 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubSkillManifest } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { LocalSkillsPanel } from "./local-skills-panel";
 import { SkillContentViewer } from "./skill-content-viewer";
 import {
-  isLocalSkillRuntime,
   formatLocalSkillRuntimeLabel,
+  isLocalSkillRuntime,
 } from "./skill-frontmatter";
 import {
   SkillUploadDialog,
@@ -36,10 +55,98 @@ import {
   agentSkillBindingsQueryOptions,
   deleteAgentSkillBinding,
   invalidateSkillQueries,
+  localSkillsScanQueryOptions,
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
 import { skillsMessages as m } from "./skills.messages";
+import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
+
+type BuiltinSkillDomain =
+  | "documents"
+  | "personal"
+  | "collaboration"
+  | "tools"
+  | "other";
+
+const BUILTIN_DOMAIN_ORDER: readonly BuiltinSkillDomain[] = [
+  "documents",
+  "personal",
+  "collaboration",
+  "tools",
+  "other",
+];
+
+/** Structured domain mapping keyed by canonical catalog skill_id (never prose matching). */
+const BUILTIN_SKILL_DOMAINS: Readonly<Record<string, BuiltinSkillDomain>> = {
+  simplexai_artifact: "documents",
+  simplexai_builtin_docx: "documents",
+  simplexai_builtin_pdf: "documents",
+  simplexai_builtin_pptx: "documents",
+  simplexai_builtin_xlsx: "documents",
+  simplexai_canvas: "documents",
+  simplexai_chat_card: "documents",
+  simplexai_media_generation: "documents",
+  simplexai_slide_deck: "documents",
+  simplexai_collaborate: "collaboration",
+  simplexai_create_meeting_minutes: "collaboration",
+  simplexai_crew_advisor: "collaboration",
+  simplexai_teamhub_files: "collaboration",
+  simplexai_annual_weight_scale: "personal",
+  simplexai_magi_reading_club: "personal",
+  simplexai_personal_profile: "personal",
+  simplexai_proactive_response: "personal",
+  simplexai_sunday_folding_zine: "personal",
+  simplexai_builtin_skill_installer: "tools",
+  simplexai_herdr: "tools",
+  simplexai_herdr_core: "tools",
+  simplexai_humanlike_browse: "tools",
+};
+
+function summarizeBuiltinDomains(
+  skills: ReadonlyArray<{ readonly skill_id: string }>,
+  t: Translate,
+): string {
+  const counts: Record<BuiltinSkillDomain, number> = {
+    collaboration: 0,
+    documents: 0,
+    other: 0,
+    personal: 0,
+    tools: 0,
+  };
+  for (const skill of skills) {
+    const domain = BUILTIN_SKILL_DOMAINS[skill.skill_id] ?? "other";
+    counts[domain] += 1;
+  }
+  const recognizedTotal =
+    counts.documents + counts.personal + counts.collaboration + counts.tools;
+  if (recognizedTotal === 0) {
+    return t(m.builtinSkillsSummary, { count: skills.length });
+  }
+  const parts: string[] = [];
+  for (const domain of BUILTIN_DOMAIN_ORDER) {
+    const count = counts[domain];
+    if (count === 0) continue;
+    switch (domain) {
+      case "documents":
+        parts.push(t(m.builtinDomainDocuments, { count }));
+        break;
+      case "personal":
+        parts.push(t(m.builtinDomainPersonal, { count }));
+        break;
+      case "collaboration":
+        parts.push(t(m.builtinDomainCollaboration, { count }));
+        break;
+      case "tools":
+        parts.push(t(m.builtinDomainTools, { count }));
+        break;
+      case "other":
+        parts.push(t(m.builtinDomainOther, { count }));
+        break;
+    }
+  }
+  return parts.join(" · ");
+}
 
 function hasConfigSchemaProperties(
   schema: Record<string, unknown> | undefined,
@@ -51,14 +158,33 @@ function hasConfigSchemaProperties(
   );
 }
 
+interface InspectedSkillModal {
+  readonly initialAction: "view" | "edit" | "rehearse";
+  readonly isDefault: boolean;
+  readonly manifestVersion: string;
+  readonly name: string;
+  readonly skillId: string;
+}
+
+interface PendingUnbindState {
+  readonly displayName: string;
+  readonly skillId: string;
+}
+
+interface EditingConfigState {
+  readonly displayName: string;
+  readonly skillId: string;
+}
+
 /**
- * Full power-user Skills manager for one Agent: upload/create, bind from Library,
- * toggle on/off, inspect & edit SKILL.md, edit JSON config, unbind, view built-in
- * defaults, and inspect inherited local Computer Skills.
+ * Town-aligned Skills manager for one Agent: single-row filter + Add menu + Skills Hub
+ * deep link, SettingsGroup sections for Custom, Inherited Local, and collapsed Built-in
+ * Skills, plus wide ModalDialog detail/preview/editor, searchable Library picker, and
+ * ConfirmDialog removal guard.
  */
 export function AgentSkillsManager({
   agentId,
-  compact = false,
+  compact: _compact = false,
   showHubLink = true,
   tenantId,
 }: {
@@ -78,20 +204,26 @@ export function AgentSkillsManager({
   );
   const manifestsQuery = useQuery(skillManifestsQueryOptions(client, tenantId));
 
+  const [filterQuery, setFilterQuery] = useState("");
   const [uploadDialogMode, setUploadDialogMode] =
     useState<SkillUploadDialogMode | null>(null);
   const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
-  const [inspectedSkillKey, setInspectedSkillKey] = useState<string | null>(
+  const [librarySearchQuery, setLibrarySearchQuery] = useState("");
+  const [inspectedSkill, setInspectedSkill] =
+    useState<InspectedSkillModal | null>(null);
+  const [editingConfig, setEditingConfig] = useState<EditingConfigState | null>(
     null,
   );
-  const [editingConfigSkillId, setEditingConfigSkillId] = useState<
-    string | null
-  >(null);
   const [configDraft, setConfigDraft] = useState("{}");
   const [configError, setConfigError] = useState<string | null>(null);
+  const [pendingUnbind, setPendingUnbind] = useState<PendingUnbindState | null>(
+    null,
+  );
+  const [unbindError, setUnbindError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [showLocalSection, setShowLocalSection] = useState(false);
+  const [showBuiltinSection, setShowBuiltinSection] = useState(false);
 
   const currentActorId = Array.isArray(identityQuery.data?.actors)
     ? identityQuery.data.actors.find((actor) => actor?.tenant_id === tenantId)
@@ -107,6 +239,58 @@ export function AgentSkillsManager({
     !agent?.created_by?.id ||
     !currentActorId ||
     agent.created_by.id === currentActorId,
+  );
+
+  const placement = agent?.runtime?.placement;
+  const localPlacement = useMemo(
+    () =>
+      placement?.type === "local" &&
+      placement.computer_id &&
+      placement.runtime_type &&
+      isLocalSkillRuntime(placement.runtime_type)
+        ? {
+            computerId: placement.computer_id,
+            runtimeType: placement.runtime_type,
+          }
+        : null,
+    [placement],
+  );
+
+  const computersQuery = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled: Boolean(localPlacement),
+  });
+  const localComputer = useMemo(
+    () =>
+      localPlacement
+        ? (computersQuery.data?.items ?? []).find(
+            (computer) => computer?.computer_id === localPlacement.computerId,
+          )
+        : undefined,
+    [computersQuery.data?.items, localPlacement],
+  );
+  const isLocalComputerOnline = localComputer?.status === "online";
+  // Gently warm/read the 5-minute cached scan only when the local computer is online
+  // so the collapsed summary card can display live count & online status without blocking first paint.
+  const localScanQuery = useQuery({
+    ...localSkillsScanQueryOptions(
+      client,
+      tenantId,
+      localPlacement?.computerId ?? "",
+      localPlacement?.runtimeType ?? "codex",
+    ),
+    enabled: Boolean(localPlacement && isLocalComputerOnline),
+  });
+
+  const localScannedItems = useMemo(
+    () =>
+      Array.isArray(localScanQuery.data?.items)
+        ? localScanQuery.data.items.filter(
+            (item): item is NonNullable<typeof item> =>
+              Boolean(item && typeof item === "object"),
+          )
+        : [],
+    [localScanQuery.data?.items],
   );
 
   const allAgentSkills = useMemo(
@@ -183,7 +367,7 @@ export function AgentSkillsManager({
     }
     for (const manifest of manifests) {
       if (!map.has(manifest.skill_id)) {
-        map.set(manifest.skill_id, manifest.name);
+        map.set(manifest.skill_id, manifest.package_name || manifest.name);
       }
     }
     return map;
@@ -195,6 +379,86 @@ export function AgentSkillsManager({
         .filter((manifest) => !explicitIds.has(manifest.skill_id))
         .sort((left, right) => left.name.localeCompare(right.name)),
     [explicitIds, latestManifestBySkillId],
+  );
+
+  const filteredLibrarySkills = useMemo(() => {
+    const normalized = librarySearchQuery.trim().toLocaleLowerCase();
+    if (!normalized) return bindableLibrarySkills;
+    return bindableLibrarySkills.filter((manifest) =>
+      [
+        manifest.package_name,
+        manifest.name,
+        manifest.description,
+        manifest.access_scope,
+      ]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(normalized),
+    );
+  }, [bindableLibrarySkills, librarySearchQuery]);
+
+  const normalizedFilter = filterQuery.trim().toLocaleLowerCase();
+  const isFiltering = normalizedFilter.length > 0;
+
+  const filteredCustomBindings = useMemo(() => {
+    if (!normalizedFilter) return explicitBindings;
+    return explicitBindings.filter((binding) => {
+      const skillId = binding.skill.skill_id;
+      const version = binding.skill.manifest_version;
+      const manifest = manifestsBySkillVersion.get(
+        `${skillId}\u0000${version}`,
+      );
+      const haystack = [
+        manifest?.package_name ?? "",
+        manifest?.name ?? "",
+        namesBySkillId.get(skillId) ?? "",
+        manifest?.description ?? "",
+        manifest?.access_scope ?? "",
+        skillId,
+      ]
+        .join(" ")
+        .toLocaleLowerCase();
+      return haystack.includes(normalizedFilter);
+    });
+  }, [
+    explicitBindings,
+    manifestsBySkillVersion,
+    namesBySkillId,
+    normalizedFilter,
+  ]);
+
+  const filteredDefaultSkills = useMemo(() => {
+    if (!normalizedFilter) return defaultSkills;
+    return defaultSkills.filter((skill) =>
+      [skill.name, skill.description ?? "", skill.skill_id]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(normalizedFilter),
+    );
+  }, [defaultSkills, normalizedFilter]);
+
+  const matchingLocalCount = useMemo(() => {
+    if (!normalizedFilter) return localScannedItems.length;
+    const runtimeLabel = localPlacement
+      ? formatLocalSkillRuntimeLabel(localPlacement.runtimeType)
+      : "";
+    return localScannedItems.filter((candidate) =>
+      [
+        candidate.name,
+        candidate.description,
+        candidate.native_source ?? "",
+        localPlacement?.runtimeType ?? "",
+        runtimeLabel,
+      ]
+        .join(" ")
+        .toLocaleLowerCase()
+        .includes(normalizedFilter),
+    ).length;
+  }, [localPlacement, localScannedItems, normalizedFilter]);
+
+  const builtinDomainSummary = useMemo(
+    () => summarizeBuiltinDomains(defaultSkills, t),
+    [defaultSkills, t],
   );
 
   const mutationInFlightRef = useRef(false);
@@ -271,12 +535,15 @@ export function AgentSkillsManager({
     },
     onSuccess: async () => {
       setActionError(null);
+      setUnbindError(null);
+      setPendingUnbind(null);
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
     onError: (error) => {
-      setActionError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      const msg =
+        error instanceof Error ? error.message : t(m.bindingActionFailed);
+      setUnbindError(msg);
+      setActionError(msg);
     },
     onSettled: releaseMutationLock,
   });
@@ -303,7 +570,7 @@ export function AgentSkillsManager({
     },
     onSuccess: async () => {
       setConfigError(null);
-      setEditingConfigSkillId(null);
+      setEditingConfig(null);
       setActionStatus(t(m.configSaved));
       await invalidateSkillQueries(queryClient, tenantId, agentId);
     },
@@ -327,21 +594,14 @@ export function AgentSkillsManager({
     return true;
   }
 
-  const placement = agent?.runtime?.placement;
-  const localPlacement =
-    placement?.type === "local" &&
-    placement.computer_id &&
-    placement.runtime_type &&
-    isLocalSkillRuntime(placement.runtime_type)
-      ? {
-          computerId: placement.computer_id,
-          runtimeType: placement.runtime_type,
-        }
-      : null;
+  function openLibraryPicker() {
+    setLibrarySearchQuery("");
+    setLibraryPickerOpen(true);
+  }
 
   if (bindingsQuery.isPending || agentsQuery.isPending) {
     return (
-      <p className="text-xs text-muted-foreground" role="status">
+      <p className="px-3 text-xs text-app-muted" role="status">
         {t(m.loadingSkills)}
       </p>
     );
@@ -349,8 +609,8 @@ export function AgentSkillsManager({
 
   if (bindingsQuery.isError || agentsQuery.isError) {
     return (
-      <div className="flex flex-col items-start gap-2" role="alert">
-        <p className="text-xs text-destructive">{t(m.loadSkillsFailed)}</p>
+      <div className="flex flex-col items-start gap-2 px-3" role="alert">
+        <p className="text-xs text-app-danger">{t(m.loadSkillsFailed)}</p>
         <Button
           onClick={() => {
             if (bindingsQuery.isError) void bindingsQuery.refetch();
@@ -366,465 +626,841 @@ export function AgentSkillsManager({
     );
   }
 
+  const addMenuItems: ActionMenuItem[] = [
+    {
+      icon: <Icon icon={BookOpen01Icon} size={14} />,
+      id: "add-from-library",
+      label: t(m.addFromLibraryMenuItem),
+      onSelect: () => openLibraryPicker(),
+    },
+    {
+      icon: <Icon icon={FileCodeIcon} size={14} />,
+      id: "new-skill-md",
+      label: t(m.newSkillMenuItem),
+      onSelect: () => setUploadDialogMode("write"),
+    },
+    {
+      icon: <Icon icon={Upload04Icon} size={14} />,
+      id: "upload-skill-package",
+      label: t(m.uploadPackageMenuItem),
+      onSelect: () => setUploadDialogMode("upload"),
+    },
+  ];
+
+  const effectiveBuiltinExpanded = isFiltering
+    ? filteredDefaultSkills.length > 0
+    : showBuiltinSection;
+  const effectiveLocalExpanded = isFiltering
+    ? matchingLocalCount > 0
+    : showLocalSection;
+  const noFilterMatchesAnywhere =
+    isFiltering &&
+    filteredCustomBindings.length === 0 &&
+    filteredDefaultSkills.length === 0 &&
+    matchingLocalCount === 0;
+
+  const inspectedBinding = inspectedSkill
+    ? explicitBindings.find(
+        (item) => item.skill.skill_id === inspectedSkill.skillId,
+      )
+    : undefined;
+
+  const localRuntimeLabel = localPlacement
+    ? formatLocalSkillRuntimeLabel(localPlacement.runtimeType)
+    : "";
+  const localComputerName =
+    localComputer?.display_name || t(m.localComputerSelectLabel);
+
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Single-row Town toolbar: search + unique primary [+ Add ▾] + quiet [Skills Hub ↗] */}
+      <div className="flex flex-nowrap items-center gap-1.5 px-1.5">
+        <label className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-app-border bg-app-surface px-2.5 text-app-muted transition-colors hover:border-border-hover focus-within:border-foreground/60 focus-within:ring-2 focus-within:ring-ring/40">
+          <Icon className="shrink-0" icon={Search01Icon} size={13} />
+          <input
+            aria-label={t(m.filterSkillsLabel)}
+            className="min-w-0 flex-1 bg-transparent text-xs text-app-ink outline-none placeholder:text-app-placeholder"
+            onChange={(event) => setFilterQuery(event.target.value)}
+            placeholder={t(m.filterSkillsPlaceholder)}
+            role="searchbox"
+            type="text"
+            value={filterQuery}
+          />
+          {filterQuery ? (
+            <button
+              aria-label={t(m.clearFilter)}
+              className="flex size-5 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setFilterQuery("")}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={11} />
+            </button>
+          ) : null}
+        </label>
+
         {canEdit ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              onClick={() => setUploadDialogMode("write")}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              <Icon icon={PlusSignIcon} size={13} />
-              {t(m.newSkillButton)}
-            </Button>
-            <Button
-              onClick={() => setUploadDialogMode("upload")}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              <Icon icon={Upload01Icon} size={13} />
-              {t(m.uploadPackageButton)}
-            </Button>
-            <Button
-              onClick={() => setLibraryPickerOpen((open) => !open)}
-              size="compact"
-              tone="ghost"
-              type="button"
-            >
-              <Icon icon={SparklesIcon} size={13} />
-              {t(
-                libraryPickerOpen
-                  ? m.closeLibraryPicker
-                  : m.addFromLibraryButton,
-              )}
-            </Button>
-          </div>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            {t(m.readOnlyAgentHint)}
-          </p>
-        )}
+          <ActionMenu
+            buttonClassName={buttonClassName({
+              className: "shrink-0 whitespace-nowrap",
+              size: "compact",
+              tone: "primary",
+            })}
+            items={addMenuItems}
+            label={t(m.addSkillMenuLabel)}
+            placement="bottom-end"
+            trigger={
+              <>
+                <Icon icon={PlusSignIcon} size={13} />
+                <span>{t(m.addSkillMenuButton)}</span>
+                <Icon icon={ArrowDown01Icon} size={12} />
+              </>
+            }
+          />
+        ) : null}
+
         {showHubLink ? (
           <Link
-            className="text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-            to={`/t/${encodeURIComponent(tenantId)}/settings/skills`}
+            aria-label={t(m.openFullSkillsHub)}
+            className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            title={t(m.openFullSkillsHub)}
+            to={`/t/${encodeURIComponent(tenantId)}/settings/skills?tab=agents&agent=${encodeURIComponent(agentId)}`}
           >
-            {t(m.openFullSkillsHub)}
+            <span>{t(m.skillsHubShortLink)}</span>
+            <Icon className="shrink-0" icon={LinkSquare02Icon} size={12} />
           </Link>
         ) : null}
       </div>
 
-      {libraryPickerOpen && canEdit ? (
-        <section className="rounded-xl border border-border bg-muted/25 p-3">
-          <h3 className="text-xs font-semibold text-foreground">
-            {t(m.addFromLibraryButton)}
-          </h3>
-          {bindableLibrarySkills.length === 0 ? (
-            <p className="mt-2 text-xs text-muted-foreground">
-              {t(m.noBindableLibrarySkills)}
-            </p>
-          ) : (
-            <ul className="mt-2 flex flex-col gap-1.5">
-              {bindableLibrarySkills.map((manifest) => (
-                <li
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card px-3 py-2"
-                  key={`${manifest.skill_id}@${manifest.manifest_version}`}
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-mono text-xs font-semibold text-foreground">
-                        /{manifest.package_name}
-                      </span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        v{manifest.manifest_version}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                      {manifest.description}
-                    </p>
-                  </div>
-                  <Button
-                    disabled={isBusy}
-                    onClick={() => {
-                      if (!acquireMutationLock()) return;
-                      bindFromLibraryMutation.mutate(manifest);
-                    }}
-                    size="compact"
-                    tone="secondary"
-                    type="button"
-                  >
-                    {t(m.bindAction)}
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+      {!canEdit ? (
+        <p className="px-3 text-xs text-app-muted">{t(m.readOnlyAgentHint)}</p>
       ) : null}
 
       {actionError ? (
-        <p className="text-xs text-destructive" role="alert">
+        <p className="px-3 text-xs text-app-danger" role="alert">
           {actionError}
         </p>
       ) : null}
       {actionStatus ? (
-        <p className="text-xs text-foreground" role="status">
+        <p className="px-3 text-xs text-app-ink" role="status">
           {actionStatus}
         </p>
       ) : null}
 
-      <section className="flex flex-col gap-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          {t(m.customSkillsHeading)} ({explicitBindings.length})
-        </h3>
-        {explicitBindings.length > 0 ? (
-          <ul
-            aria-label={t(m.customSkillsHeading)}
-            className="flex flex-col gap-2"
-          >
-            {explicitBindings.map((binding) => {
-              const skillId = binding.skill.skill_id;
-              const version = binding.skill.manifest_version;
-              const manifest = manifestsBySkillVersion.get(
-                `${skillId}\u0000${version}`,
-              );
-              const skillName =
-                manifest?.name ?? namesBySkillId.get(skillId) ?? skillId;
-              const inspectKey = `${skillId}@${version}`;
-              const isInspecting = inspectedSkillKey === inspectKey;
-              const isEditingConfig = editingConfigSkillId === skillId;
-              const configurableSchema = hasConfigSchemaProperties(
-                manifest?.config_schema,
-              );
+      {noFilterMatchesAnywhere ? (
+        <SettingsGroup ariaLabel={t(m.filterSkillsLabel)}>
+          <div className="flex items-center justify-between gap-2 px-3.5 py-3">
+            <p className="text-xs text-app-muted" role="status">
+              {t(m.noMatchingSkills, { query: filterQuery.trim() })}
+            </p>
+            <Button
+              onClick={() => setFilterQuery("")}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              {t(m.clearFilter)}
+            </Button>
+          </div>
+        </SettingsGroup>
+      ) : null}
 
-              return (
-                <li
-                  className="flex flex-col gap-3 rounded-xl border border-border bg-card px-3.5 py-3"
-                  key={skillId}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate font-mono text-xs font-semibold text-foreground">
-                          /{manifest?.package_name ?? skillName}
-                        </span>
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          v{version}
-                        </span>
-                        <span
-                          className={`rounded-full px-2 py-0 text-[10px] font-medium ${
-                            binding.enabled
-                              ? "bg-accent text-foreground"
-                              : "bg-muted text-muted-foreground"
-                          }`}
-                        >
-                          {t(
-                            binding.enabled
-                              ? m.statusEnabled
-                              : m.statusDisabled,
-                          )}
-                        </span>
-                      </div>
-                      {manifest?.description ? (
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {manifest.description}
-                        </p>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1">
-                      <Button
-                        data-voice-close={isInspecting ? "true" : undefined}
+      {/* Section 1: Custom Skills */}
+      {!isFiltering || filteredCustomBindings.length > 0 ? (
+        <SettingsGroup
+          action={
+            canEdit && explicitBindings.length > 0 ? (
+              <SettingsGroupAction onClick={openLibraryPicker}>
+                {t(m.addFromLibraryShort)}
+              </SettingsGroupAction>
+            ) : undefined
+          }
+          ariaLabel={t(m.customSkillsHeading)}
+          label={t(m.customSkillsHeading)}
+          meta={
+            isFiltering
+              ? `${filteredCustomBindings.length} / ${explicitBindings.length}`
+              : String(explicitBindings.length)
+          }
+        >
+          {filteredCustomBindings.length > 0 ? (
+            <ul
+              aria-label={t(m.customSkillsHeading)}
+              className="divide-y divide-app-border/70"
+            >
+              {filteredCustomBindings.map((binding) => {
+                const skillId = binding.skill.skill_id;
+                const version = binding.skill.manifest_version;
+                const manifest = manifestsBySkillVersion.get(
+                  `${skillId}\u0000${version}`,
+                );
+                const displayName =
+                  manifest?.package_name ??
+                  manifest?.name ??
+                  namesBySkillId.get(skillId) ??
+                  skillId;
+                const configurableSchema = hasConfigSchemaProperties(
+                  manifest?.config_schema,
+                );
+                const canRehearse = Boolean(
+                  canEdit &&
+                  currentActorId &&
+                  agent &&
+                  bindingsQuery.data &&
+                  manifest?.access_scope === "owner" &&
+                  manifest.file_count === 1 &&
+                  manifest.availability === "active",
+                );
+
+                const versionMeta =
+                  manifest?.access_scope === "platform"
+                    ? t(m.platformLibraryMeta, { version })
+                    : manifest?.access_scope === "tenant"
+                      ? t(m.workspaceLibraryMeta, { version })
+                      : `v${version}`;
+
+                const rowMenuItems: ActionMenuItem[] = [
+                  {
+                    icon: <Icon icon={FileCodeIcon} size={14} />,
+                    id: "inspect",
+                    label: t(m.inspectSkillAction),
+                    onSelect: () =>
+                      setInspectedSkill({
+                        initialAction: "view",
+                        isDefault: false,
+                        manifestVersion: version,
+                        name: displayName,
+                        skillId,
+                      }),
+                  },
+                  ...(canEdit
+                    ? [
+                        {
+                          icon: <Icon icon={PencilEdit02Icon} size={14} />,
+                          id: "edit",
+                          label: t(m.editSkillMd),
+                          onSelect: () =>
+                            setInspectedSkill({
+                              initialAction: "edit",
+                              isDefault: false,
+                              manifestVersion: version,
+                              name: displayName,
+                              skillId,
+                            }),
+                        },
+                      ]
+                    : []),
+                  ...(canRehearse
+                    ? [
+                        {
+                          icon: <Icon icon={PlayIcon} size={14} />,
+                          id: "rehearse",
+                          label: t(r.open),
+                          onSelect: () =>
+                            setInspectedSkill({
+                              initialAction: "rehearse",
+                              isDefault: false,
+                              manifestVersion: version,
+                              name: displayName,
+                              skillId,
+                            }),
+                        },
+                      ]
+                    : []),
+                  ...(canEdit && configurableSchema
+                    ? [
+                        {
+                          icon: <Icon icon={Settings01Icon} size={14} />,
+                          id: "config",
+                          label: t(m.configSkillAction),
+                          onSelect: () => {
+                            setConfigDraft(
+                              JSON.stringify(binding.config ?? {}, null, 2),
+                            );
+                            setConfigError(null);
+                            setEditingConfig({ displayName, skillId });
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(canEdit
+                    ? [
+                        {
+                          danger: true,
+                          icon: <Icon icon={Delete02Icon} size={14} />,
+                          id: "remove",
+                          label: t(m.removeSkillAction),
+                          onSelect: () => {
+                            setUnbindError(null);
+                            setPendingUnbind({ displayName, skillId });
+                          },
+                          separatorBefore: true,
+                          voiceRisk: "never" as const,
+                        },
+                      ]
+                    : []),
+                ];
+
+                return (
+                  <li key={skillId}>
+                    <SettingsRow className="transition-colors hover:bg-app-hover/50">
+                      <button
+                        className="flex min-w-0 flex-1 flex-col rounded-md py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         onClick={() =>
-                          setInspectedSkillKey(isInspecting ? null : inspectKey)
+                          setInspectedSkill({
+                            initialAction: "view",
+                            isDefault: false,
+                            manifestVersion: version,
+                            name: displayName,
+                            skillId,
+                          })
                         }
-                        size="compact"
-                        tone="ghost"
                         type="button"
                       >
-                        <Icon icon={FileCodeIcon} size={13} />
-                        {t(
-                          isInspecting ? m.hideInspectButton : m.inspectButton,
-                        )}
-                      </Button>
-                      {canEdit && configurableSchema ? (
-                        <Button
-                          onClick={() => {
-                            if (isEditingConfig) {
-                              setEditingConfigSkillId(null);
-                              setConfigError(null);
-                            } else {
-                              setConfigDraft(
-                                JSON.stringify(binding.config ?? {}, null, 2),
-                              );
-                              setConfigError(null);
-                              setEditingConfigSkillId(skillId);
-                            }
-                          }}
-                          size="compact"
-                          tone="ghost"
-                          type="button"
-                        >
-                          {t(m.configButton)}
-                        </Button>
-                      ) : null}
+                        <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                          <span
+                            className={`max-w-full truncate font-mono text-xs font-medium ${
+                              binding.enabled
+                                ? "text-app-ink"
+                                : "text-app-muted"
+                            }`}
+                          >
+                            /{displayName}
+                          </span>
+                          <span className="shrink-0 text-[11px] tabular-nums text-app-subtle">
+                            {versionMeta}
+                          </span>
+                          {!binding.enabled ? (
+                            <span className="shrink-0 text-[11px] text-app-muted">
+                              · {t(m.statusDisabled)}
+                            </span>
+                          ) : null}
+                        </span>
+                        {manifest?.description ? (
+                          <span className="mt-0.5 line-clamp-1 text-xs leading-4 text-app-muted">
+                            {manifest.description}
+                          </span>
+                        ) : null}
+                      </button>
+
                       {canEdit ? (
-                        <>
-                          <Button
+                        <div className="flex shrink-0 items-center gap-1">
+                          <input
+                            aria-label={t(
+                              binding.enabled
+                                ? m.disableSkillSwitch
+                                : m.enableSkillSwitch,
+                              { name: displayName },
+                            )}
+                            checked={binding.enabled}
+                            className="agent-connector-switch"
                             disabled={isBusy}
-                            onClick={() => {
+                            onChange={() => {
                               if (!acquireMutationLock()) return;
                               toggleMutation.mutate(skillId);
                             }}
-                            size="compact"
-                            tone="secondary"
-                            type="button"
-                          >
-                            {t(
-                              binding.enabled
-                                ? m.disableAction
-                                : m.enableAction,
-                            )}
-                          </Button>
-                          <Button
-                            aria-label={`${t(m.unbindAction)} ${skillName}`}
-                            data-voice-risk="never"
-                            disabled={isBusy}
-                            onClick={() => {
-                              if (!acquireMutationLock()) return;
-                              unbindMutation.mutate(skillId);
-                            }}
-                            size="compactIcon"
-                            tone="ghost"
-                            type="button"
-                          >
-                            <Icon icon={Delete02Icon} size={14} />
-                          </Button>
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
+                            role="switch"
+                            type="checkbox"
+                          />
+                          <ActionMenu
+                            buttonClassName="flex size-7 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            items={rowMenuItems}
+                            label={t(m.skillActionsMenuLabel, {
+                              name: displayName,
+                            })}
+                            placement="bottom-end"
+                          />
+                        </div>
+                      ) : (
+                        <Icon
+                          className="shrink-0 text-app-subtle"
+                          icon={ArrowRight01Icon}
+                          size={14}
+                        />
+                      )}
+                    </SettingsRow>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3">
+              <p className="text-xs text-app-muted" role="status">
+                {t(m.noCustomSkillsBound)}
+              </p>
+              {canEdit ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    onClick={openLibraryPicker}
+                    size="compact"
+                    tone="subtle"
+                    type="button"
+                  >
+                    <Icon icon={BookOpen01Icon} size={13} />
+                    {t(m.addFromLibraryShort)}
+                  </Button>
+                  <Button
+                    onClick={() => setUploadDialogMode("write")}
+                    size="compact"
+                    tone="ghost"
+                    type="button"
+                  >
+                    <Icon icon={PlusSignIcon} size={13} />
+                    {t(m.newSkillButton)}
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </SettingsGroup>
+      ) : null}
 
-                  {isEditingConfig && canEdit ? (
-                    <div className="flex flex-col gap-2 border-t border-border/60 pt-2.5">
-                      <label className="text-[11px] font-medium text-foreground">
-                        {t(m.configEditorLabel)}
-                      </label>
-                      <textarea
-                        className="min-h-24 w-full rounded-lg border border-border bg-background p-2 font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onChange={(event) => setConfigDraft(event.target.value)}
-                        rows={4}
-                        value={configDraft}
-                      />
-                      {configError ? (
-                        <p className="text-xs text-destructive" role="alert">
-                          {configError}
-                        </p>
-                      ) : null}
-                      <div className="flex justify-end gap-1.5">
-                        <Button
-                          onClick={() => {
-                            setEditingConfigSkillId(null);
-                            setConfigError(null);
-                          }}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
-                        >
-                          {t(m.cancelEdit)}
-                        </Button>
-                        <Button
-                          disabled={isBusy}
-                          onClick={() => {
-                            if (isBusy || mutationInFlightRef.current) return;
-                            try {
-                              const parsed: unknown = JSON.parse(configDraft);
-                              if (
-                                !parsed ||
-                                typeof parsed !== "object" ||
-                                Array.isArray(parsed)
-                              ) {
-                                setConfigError(t(m.invalidJsonConfig));
-                                return;
-                              }
-                              setConfigError(null);
-                              if (!acquireMutationLock()) return;
-                              saveConfigMutation.mutate({
-                                config: parsed as Record<string, unknown>,
-                                skillId,
-                              });
-                            } catch {
-                              setConfigError(t(m.invalidJsonConfig));
-                            }
-                          }}
-                          size="compact"
-                          tone="primary"
-                          type="button"
-                        >
-                          {t(m.saveConfigButton)}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {isInspecting ? (
-                    <div className="border-t border-border/60 pt-3">
-                      <SkillContentViewer
-                        rehearsal={
-                          currentActorId &&
-                          agent &&
-                          canEdit &&
-                          bindingsQuery.data
-                            ? {
-                                actorId: currentActorId,
-                                agentName: agent.actor.display_name,
-                                binding,
-                                revision: bindingsQuery.data.binding_version,
-                                versions: manifests
-                                  .filter(
-                                    (v) =>
-                                      v.skill_id === skillId &&
-                                      v.file_count === 1 &&
-                                      v.availability === "active",
-                                  )
-                                  .map((v) => v.manifest_version),
-                              }
-                            : undefined
-                        }
-                        editableAgentId={canEdit ? agentId : undefined}
-                        manifestVersion={version}
-                        onPublished={(nextBinding) => {
-                          setInspectedSkillKey(
-                            `${nextBinding.skill.skill_id}@${nextBinding.skill.manifest_version}`,
-                          );
-                        }}
-                        skillId={skillId}
-                        tenantId={tenantId}
-                      />
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="text-xs text-muted-foreground" role="status">
-            {t(m.noCustomSkillsBound)}
-          </p>
-        )}
-      </section>
-
-      {localPlacement ? (
-        <section className="flex flex-col gap-2">
+      {/* Section 2: Inherited Local Skills (read-only) */}
+      {localPlacement && (!isFiltering || matchingLocalCount > 0) ? (
+        <SettingsGroup
+          ariaLabel={`${t(m.localSkillsShortHeading)} · ${localRuntimeLabel}`}
+          label={`${t(m.localSkillsShortHeading)} · ${localRuntimeLabel}`}
+          meta={
+            isLocalComputerOnline && localScanQuery.isSuccess
+              ? isFiltering
+                ? `${matchingLocalCount} / ${localScannedItems.length}`
+                : String(localScannedItems.length)
+              : undefined
+          }
+        >
           <button
-            aria-expanded={showLocalSection}
-            className="flex items-center justify-between gap-2 rounded-lg px-1 py-1 text-left text-xs font-semibold uppercase tracking-wide text-muted-foreground hover:text-foreground"
+            aria-expanded={effectiveLocalExpanded}
+            className="block w-full text-left transition-colors hover:bg-app-hover/60 focus-visible:bg-app-hover focus-visible:outline-none"
             onClick={() => setShowLocalSection((value) => !value)}
             type="button"
           >
-            <span>
-              {t(m.localSkillsHeading)} ·{" "}
-              {formatLocalSkillRuntimeLabel(localPlacement.runtimeType)}
-            </span>
-            <Icon
-              icon={showLocalSection ? ArrowDown01Icon : ArrowRight01Icon}
-              size={14}
-            />
+            <SettingsRow icon={<Icon icon={LaptopIcon} size={16} />}>
+              <span className="min-w-0 flex-1">
+                <span className="line-clamp-2 text-xs font-medium leading-4 text-app-ink">
+                  {computersQuery.isPending
+                    ? t(m.loadingSkills)
+                    : !isLocalComputerOnline
+                      ? t(m.localSummaryOffline, {
+                          computer: localComputerName,
+                        })
+                      : localScanQuery.isPending
+                        ? t(m.scanningLocalSkills)
+                        : localScanQuery.isError
+                          ? t(m.localSummaryUnavailable)
+                          : localScannedItems.length > 0
+                            ? t(m.localSummaryReady, {
+                                computer: localComputerName,
+                                count: localScannedItems.length,
+                              })
+                            : t(m.localSummaryEmpty, {
+                                computer: localComputerName,
+                              })}
+                </span>
+              </span>
+              {!computersQuery.isPending ? (
+                <span
+                  className={`town-badge shrink-0 ${
+                    isLocalComputerOnline
+                      ? "town-badge-success"
+                      : "town-badge-neutral"
+                  }`}
+                >
+                  {isLocalComputerOnline
+                    ? t(m.localReadOnlyBadge)
+                    : t(m.localOfflineBadge)}
+                </span>
+              ) : null}
+              <Icon
+                className="shrink-0 text-app-subtle"
+                icon={
+                  effectiveLocalExpanded ? ArrowDown01Icon : ArrowRight01Icon
+                }
+                size={14}
+              />
+            </SettingsRow>
           </button>
-          {showLocalSection ? (
+          {effectiveLocalExpanded ? (
             <LocalSkillsPanel
               compact
+              embedded
+              externalSearchQuery={filterQuery}
               fixedComputerId={localPlacement.computerId}
               fixedRuntimeType={localPlacement.runtimeType}
               tenantId={tenantId}
             />
           ) : null}
-        </section>
+        </SettingsGroup>
       ) : null}
 
-      {defaultSkills.length > 0 ? (
-        <section className="flex flex-col gap-2">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              {t(m.builtinSkillsHeading)} ({defaultSkills.length})
-            </h3>
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
-              {t(m.builtinSkillsSummary, { count: defaultSkills.length })}
-            </p>
-          </div>
-          <ul
-            aria-label={t(m.builtinSkillsHeading)}
-            className="flex flex-col gap-1.5"
-          >
-            {defaultSkills.map((skill) => {
-              const inspectKey = `${skill.skill_id}@${skill.manifest_version}`;
-              const isInspecting = inspectedSkillKey === inspectKey;
-              return (
-                <li
-                  className="flex flex-col gap-2.5 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2.5"
-                  key={skill.skill_id}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-mono text-xs font-medium text-foreground">
+      {/* Section 3: Included by default (collapsed summary card by default; auto-expands on filter) */}
+      {defaultSkills.length > 0 &&
+      (!isFiltering || filteredDefaultSkills.length > 0) ? (
+        <SettingsGroup
+          action={
+            !isFiltering ? (
+              <SettingsGroupAction
+                aria-expanded={showBuiltinSection}
+                onClick={() => setShowBuiltinSection((value) => !value)}
+              >
+                <span>
+                  {t(showBuiltinSection ? m.collapseSection : m.expandSection)}
+                </span>
+                <Icon
+                  icon={showBuiltinSection ? ArrowDown01Icon : ArrowRight01Icon}
+                  size={12}
+                />
+              </SettingsGroupAction>
+            ) : undefined
+          }
+          ariaLabel={t(m.builtinSkillsHeading)}
+          label={t(m.builtinSkillsHeading)}
+          meta={
+            isFiltering
+              ? `${filteredDefaultSkills.length} / ${defaultSkills.length}`
+              : defaultSkills.length
+          }
+        >
+          {effectiveBuiltinExpanded ? (
+            <ul
+              aria-label={t(m.builtinSkillsHeading)}
+              className="divide-y divide-app-border/70"
+            >
+              {filteredDefaultSkills.map((skill) => (
+                <li key={skill.skill_id}>
+                  <button
+                    className="block w-full text-left transition-colors hover:bg-app-hover/60 focus-visible:bg-app-hover focus-visible:outline-none"
+                    onClick={() =>
+                      setInspectedSkill({
+                        initialAction: "view",
+                        isDefault: true,
+                        manifestVersion: skill.manifest_version,
+                        name: skill.name,
+                        skillId: skill.skill_id,
+                      })
+                    }
+                    type="button"
+                  >
+                    <SettingsRow>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-mono text-xs font-medium text-app-ink">
                           /{skill.name}
                         </span>
-                        <span className="shrink-0 rounded-full border border-border bg-card px-2 py-0 text-[10px] text-muted-foreground">
-                          {t(m.alwaysOnBadge)}
-                        </span>
-                      </div>
-                      {!compact && skill.description ? (
-                        <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
-                          {skill.description}
-                        </p>
-                      ) : null}
-                    </div>
-                    <Button
-                      data-voice-close={isInspecting ? "true" : undefined}
-                      onClick={() =>
-                        setInspectedSkillKey(isInspecting ? null : inspectKey)
-                      }
-                      size="compact"
-                      tone="ghost"
-                      type="button"
-                    >
-                      <Icon icon={FileCodeIcon} size={13} />
-                      {t(isInspecting ? m.hideInspectButton : m.inspectButton)}
-                    </Button>
-                  </div>
-                  {isInspecting ? (
-                    <div className="border-t border-border/60 pt-2.5">
-                      <SkillContentViewer
-                        manifestVersion={skill.manifest_version}
-                        skillId={skill.skill_id}
-                        tenantId={tenantId}
+                        {skill.description ? (
+                          <span className="mt-0.5 line-clamp-1 text-xs leading-4 text-app-muted">
+                            {skill.description}
+                          </span>
+                        ) : null}
+                      </span>
+                      <Icon
+                        className="shrink-0 text-app-subtle"
+                        icon={ArrowRight01Icon}
+                        size={14}
                       />
-                    </div>
-                  ) : null}
+                    </SettingsRow>
+                  </button>
                 </li>
-              );
-            })}
-          </ul>
-        </section>
+              ))}
+            </ul>
+          ) : (
+            <button
+              aria-expanded={false}
+              className="block w-full text-left transition-colors hover:bg-app-hover/60 focus-visible:bg-app-hover focus-visible:outline-none"
+              onClick={() => setShowBuiltinSection(true)}
+              type="button"
+            >
+              <SettingsRow>
+                <SettingsRowText
+                  description={t(m.builtinCollapsedHint)}
+                  title={builtinDomainSummary}
+                  titleClassName="text-xs font-medium whitespace-normal leading-4"
+                />
+                <Icon
+                  className="shrink-0 text-app-subtle"
+                  icon={ArrowRight01Icon}
+                  size={14}
+                />
+              </SettingsRow>
+            </button>
+          )}
+        </SettingsGroup>
       ) : null}
 
+      {/* Wide ModalDialog for Skill Preview / Source / Edit / Rehearsal */}
+      {inspectedSkill ? (
+        <ModalDialog
+          closeOnBackdrop
+          description={
+            inspectedSkill.isDefault
+              ? t(m.builtinModalDescription, {
+                  version: inspectedSkill.manifestVersion,
+                })
+              : t(m.customModalDescription, {
+                  version: inspectedSkill.manifestVersion,
+                })
+          }
+          onClose={() => setInspectedSkill(null)}
+          size="xl"
+          title={<span className="font-mono">/{inspectedSkill.name}</span>}
+        >
+          <div className="px-5 py-4">
+            <SkillContentViewer
+              editableAgentId={
+                canEdit && !inspectedSkill.isDefault ? agentId : undefined
+              }
+              initialEditing={inspectedSkill.initialAction === "edit"}
+              initialRehearsing={inspectedSkill.initialAction === "rehearse"}
+              key={`${inspectedSkill.skillId}@${inspectedSkill.manifestVersion}:${inspectedSkill.initialAction}`}
+              manifestVersion={inspectedSkill.manifestVersion}
+              onPublished={(nextBinding) => {
+                setInspectedSkill((current) =>
+                  current
+                    ? {
+                        ...current,
+                        initialAction: "view",
+                        manifestVersion: nextBinding.skill.manifest_version,
+                        skillId: nextBinding.skill.skill_id,
+                      }
+                    : null,
+                );
+              }}
+              rehearsal={
+                currentActorId &&
+                agent &&
+                canEdit &&
+                bindingsQuery.data &&
+                inspectedBinding
+                  ? {
+                      actorId: currentActorId,
+                      agentName: agent.actor.display_name,
+                      binding: inspectedBinding,
+                      revision: bindingsQuery.data.binding_version,
+                      versions: manifests
+                        .filter(
+                          (v) =>
+                            v.skill_id === inspectedSkill.skillId &&
+                            v.file_count === 1 &&
+                            v.availability === "active",
+                        )
+                        .map((v) => v.manifest_version),
+                    }
+                  : undefined
+              }
+              skillId={inspectedSkill.skillId}
+              tenantId={tenantId}
+            />
+          </div>
+        </ModalDialog>
+      ) : null}
+
+      {/* Searchable ModalDialog for "Add from Library" */}
+      {libraryPickerOpen && canEdit ? (
+        <ModalDialog
+          closeOnBackdrop
+          description={t(m.libraryPickerDescription)}
+          onClose={() => setLibraryPickerOpen(false)}
+          size="md"
+          title={t(m.addFromLibraryButton)}
+        >
+          <div className="flex flex-col gap-3 px-5 py-4">
+            <div className="relative">
+              <Icon
+                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-app-muted"
+                icon={Search01Icon}
+                size={14}
+              />
+              <input
+                aria-label={t(m.librarySearchPlaceholder)}
+                className="w-full rounded-lg border border-app-border bg-background py-2 pr-3 pl-8 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                onChange={(event) => setLibrarySearchQuery(event.target.value)}
+                placeholder={t(m.librarySearchPlaceholder)}
+                role="searchbox"
+                type="text"
+                value={librarySearchQuery}
+              />
+            </div>
+
+            {bindableLibrarySkills.length === 0 ? (
+              <p className="py-4 text-center text-xs text-app-muted">
+                {t(m.noBindableLibrarySkills)}
+              </p>
+            ) : filteredLibrarySkills.length === 0 ? (
+              <p className="py-4 text-center text-xs text-app-muted">
+                {t(m.noMatchingLibrarySkills, {
+                  query: librarySearchQuery.trim(),
+                })}
+              </p>
+            ) : (
+              <ul className="workspace-scrollbar max-h-[min(24rem,55vh)] divide-y divide-app-border/70 overflow-y-auto rounded-xl border border-app-border bg-app-surface">
+                {filteredLibrarySkills.map((manifest) => {
+                  const scopeLabel =
+                    manifest.access_scope === "platform"
+                      ? t(m.scopePlatformLibrary)
+                      : manifest.access_scope === "tenant"
+                        ? t(m.scopeWorkspace)
+                        : t(m.scopePersonal);
+                  return (
+                    <li
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5"
+                      key={`${manifest.skill_id}@${manifest.manifest_version}`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate font-mono text-xs font-medium text-app-ink">
+                            /{manifest.package_name}
+                          </span>
+                          <span className="text-[11px] tabular-nums text-app-subtle">
+                            {scopeLabel} · v{manifest.manifest_version}
+                          </span>
+                        </div>
+                        {manifest.description ? (
+                          <p className="mt-0.5 line-clamp-2 text-xs leading-4 text-app-muted">
+                            {manifest.description}
+                          </p>
+                        ) : null}
+                      </div>
+                      <Button
+                        disabled={isBusy}
+                        onClick={() => {
+                          if (!acquireMutationLock()) return;
+                          bindFromLibraryMutation.mutate(manifest);
+                        }}
+                        size="compact"
+                        tone="secondary"
+                        type="button"
+                      >
+                        {t(m.bindAction)}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </ModalDialog>
+      ) : null}
+
+      {/* ModalDialog for JSON config editor */}
+      {editingConfig && canEdit ? (
+        <ModalDialog
+          closeOnBackdrop={!saveConfigMutation.isPending}
+          description={t(m.configModalDescription)}
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                disabled={saveConfigMutation.isPending}
+                onClick={() => {
+                  setEditingConfig(null);
+                  setConfigError(null);
+                }}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(m.cancelEdit)}
+              </Button>
+              <Button
+                disabled={isBusy}
+                onClick={() => {
+                  if (isBusy || mutationInFlightRef.current) return;
+                  try {
+                    const parsed: unknown = JSON.parse(configDraft);
+                    if (
+                      !parsed ||
+                      typeof parsed !== "object" ||
+                      Array.isArray(parsed)
+                    ) {
+                      setConfigError(t(m.invalidJsonConfig));
+                      return;
+                    }
+                    setConfigError(null);
+                    if (!acquireMutationLock()) return;
+                    saveConfigMutation.mutate({
+                      config: parsed as Record<string, unknown>,
+                      skillId: editingConfig.skillId,
+                    });
+                  } catch {
+                    setConfigError(t(m.invalidJsonConfig));
+                  }
+                }}
+                size="compact"
+                tone="primary"
+                type="button"
+              >
+                {t(m.saveConfigButton)}
+              </Button>
+            </div>
+          }
+          onClose={() => {
+            if (!saveConfigMutation.isPending) {
+              setEditingConfig(null);
+              setConfigError(null);
+            }
+          }}
+          size="md"
+          title={t(m.configModalTitle, { name: editingConfig.displayName })}
+        >
+          <div className="flex flex-col gap-2 px-5 py-4">
+            <label
+              className="text-xs font-medium text-app-ink"
+              htmlFor="skill-json-config-editor"
+            >
+              {t(m.configEditorLabel)}
+            </label>
+            <textarea
+              className="min-h-40 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+              id="skill-json-config-editor"
+              onChange={(event) => setConfigDraft(event.target.value)}
+              rows={8}
+              value={configDraft}
+            />
+            {configError ? (
+              <p className="text-xs text-app-danger" role="alert">
+                {configError}
+              </p>
+            ) : null}
+          </div>
+        </ModalDialog>
+      ) : null}
+
+      {/* ConfirmDialog for destructive unbind */}
+      {pendingUnbind && canEdit ? (
+        <ConfirmDialog
+          confirmLabel={t(m.unbindAction)}
+          confirmTone="danger"
+          description={t(m.unbindConfirmDescription)}
+          error={unbindError}
+          onCancel={() => {
+            setPendingUnbind(null);
+            setUnbindError(null);
+          }}
+          onConfirm={() => {
+            if (!acquireMutationLock()) return;
+            unbindMutation.mutate(pendingUnbind.skillId);
+          }}
+          pending={unbindMutation.isPending}
+          title={t(m.unbindConfirmTitle, { name: pendingUnbind.displayName })}
+        />
+      ) : null}
+
+      {/* New / Upload Skill ModalDialog */}
       {uploadDialogMode ? (
         <SkillUploadDialog
           agents={agents}
           fixedAgentId={agentId}
           initialMode={uploadDialogMode}
           onClose={() => setUploadDialogMode(null)}
-          onUploaded={(binding) => {
-            setActionStatus(
-              t(m.uploadSuccess, { name: binding.skill.skill_id }),
-            );
-            setInspectedSkillKey(
-              `${binding.skill.skill_id}@${binding.skill.manifest_version}`,
-            );
+          onUploaded={(binding, meta) => {
+            const readableName =
+              meta?.name ||
+              namesBySkillId.get(binding.skill.skill_id) ||
+              binding.skill.skill_id;
+            setActionStatus(t(m.uploadSuccess, { name: readableName }));
+            setInspectedSkill({
+              initialAction: "view",
+              isDefault: false,
+              manifestVersion: binding.skill.manifest_version,
+              name: readableName,
+              skillId: binding.skill.skill_id,
+            });
           }}
           tenantId={tenantId}
         />

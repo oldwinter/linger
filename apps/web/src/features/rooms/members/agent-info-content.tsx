@@ -7,7 +7,7 @@ import {
   Clock01Icon,
   CpuIcon,
   GridTableIcon,
-  SparklesIcon,
+  Layers01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -42,7 +42,6 @@ import type {
 
 import { roomQueryOptions } from "../room-queries";
 import { ActorAvatar } from "./actor-avatar";
-import { agentCanDoPath } from "./agent-can-do";
 import { AvatarEditButton } from "./avatar-edit-button";
 import { agentInfoMessages } from "./agent-info.messages";
 import { AgentStatus } from "./agent-status";
@@ -342,13 +341,14 @@ export function AgentInfoContent({
           </div>
         ) : null}
         <div className="px-1.5">
-          <Link
+          <button
             className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
-            to={agentCanDoPath(tenantId, actor.id)}
+            onClick={() => setTab("skills")}
+            type="button"
           >
             <span className="flex min-w-0 flex-1 items-start gap-3">
               <span className="mt-0.5 shrink-0 text-app-muted">
-                <Icon icon={SparklesIcon} size={16} />
+                <Icon icon={Layers01Icon} size={16} />
               </span>
               <span className="min-w-0">
                 <span className="block text-xs font-medium text-app-ink">
@@ -364,7 +364,7 @@ export function AgentInfoContent({
               icon={ArrowRight01Icon}
               size={16}
             />
-          </Link>
+          </button>
         </div>
         <div className="px-1.5">
           <Link
@@ -498,7 +498,7 @@ export function AgentInfoContent({
       ) : null}
       {tab === "skills" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pb-6 [scrollbar-gutter:stable_both-edges]"
+          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pt-4 pb-6 [scrollbar-gutter:stable_both-edges]"
           role="tabpanel"
           id={`${tabId}-skills`}
           aria-labelledby={`${tabId}-tab-skills`}
