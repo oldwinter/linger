@@ -31,7 +31,7 @@ import { MessageTimeline } from "./message-timeline";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
-import { RoomUnreadJump } from "./room-unread-jump";
+import { RoomUnreadJump, shouldShowRoomUnreadJump } from "./room-unread-jump";
 import { findUnreadDividerIndex } from "./unread-divider";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
@@ -453,11 +453,12 @@ export function RoomChatTimelineSection({
           !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
         }
         onJumpToUnread={timeline.jumpToUnreadDivider}
-        showUnreadJump={
-          unreadDividerIndex !== undefined &&
-          timeline.initialScrollReady &&
-          !timeline.unreadDividerVisible
-        }
+        showUnreadJump={shouldShowRoomUnreadJump({
+          awayFromLatest: timeline.awayFromLatest,
+          dividerVisible: timeline.unreadDividerVisible,
+          hasUnreadDivider: unreadDividerIndex !== undefined,
+          initialScrollReady: timeline.initialScrollReady,
+        })}
         unreadDividerIndex={unreadDividerIndex}
         unreadDividerRef={timeline.unreadDividerRef}
         viewportOnScroll={viewportOnScroll}

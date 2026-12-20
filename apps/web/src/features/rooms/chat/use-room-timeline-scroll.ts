@@ -553,7 +553,9 @@ export function useRoomTimelineScroll({
   /** Returns to the "New messages" divider when it has scrolled out of view. */
   const jumpToUnreadDivider = useCallback(() => {
     const divider = unreadDividerRef.current;
-    if (!divider) return;
+    if (!divider || !timelineElement || isNearTimelineBottom(timelineElement)) {
+      return;
+    }
     // Going back to the divider is the reader's own move, so Messages that
     // arrive afterwards must not pull the lane to the bottom again.
     pinnedJumpTargetRef.current = null;
@@ -562,7 +564,7 @@ export function useRoomTimelineScroll({
     glidingRef.current = false;
     lastGlideTargetRef.current = null;
     divider.scrollIntoView({ block: "center", inline: "nearest" });
-  }, []);
+  }, [timelineElement]);
 
   const scrollToLatest = useCallback(() => {
     const timeline = timelineElement;

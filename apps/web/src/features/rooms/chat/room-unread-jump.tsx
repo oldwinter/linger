@@ -4,6 +4,22 @@ import { cn } from "@/lib/cn";
 
 import { chatMessages } from "./chat.messages";
 
+export function shouldShowRoomUnreadJump({
+  awayFromLatest,
+  dividerVisible,
+  hasUnreadDivider,
+  initialScrollReady,
+}: {
+  awayFromLatest: boolean;
+  dividerVisible: boolean;
+  hasUnreadDivider: boolean;
+  initialScrollReady: boolean;
+}) {
+  return (
+    hasUnreadDivider && initialScrollReady && awayFromLatest && !dividerVisible
+  );
+}
+
 /**
  * Floats over the timeline once the "New messages" divider leaves the viewport.
  * The wrapper carries the positioning because Button already owns `relative`.
