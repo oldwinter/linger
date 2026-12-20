@@ -78,6 +78,28 @@ func TestValidateRememberForRuntimePermissionRespectsIrreversibleAndEnterpriseLo
 			t.Fatalf("expected ErrInvalid when remembering an enterprise-locked action")
 		}
 	})
+
+	t.Run("rejects remember on high-risk strict_confirm connector write even if view.CanRemember was spoofed true", func(t *testing.T) {
+		view, _ := json.Marshal(ConnectorWriteView{
+			Kind:        "change",
+			App:         "github",
+			Title:       "Run GITHUB_RUN_GRAPH_QL_QUERY",
+			Tool:        "GITHUB_RUN_GRAPH_QL_QUERY",
+			CanRemember: true,
+			Autonomy: &ActionAutonomyView{
+				ActionCategory: "connected_app.github.strict_confirm",
+				RiskTier:       "high",
+				CanRemember:    false,
+				RequiredStreak: GraduatedAutonomyRequiredStreak,
+			},
+		})
+		if _, _, err := normalizeDecisionAnswer(DecisionKindConnectorWrite, view, DecisionAnswerCommand{
+			Decision: "approve",
+			Remember: true,
+		}); err == nil {
+			t.Fatalf("expected ErrInvalid when remembering a strict_confirm connector write")
+		}
+	})
 }
 
 func TestRuntimeCategoryAutonomyRejectsNULAndControlBytes(t *testing.T) {

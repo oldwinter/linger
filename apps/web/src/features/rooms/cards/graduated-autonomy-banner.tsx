@@ -60,67 +60,98 @@ export function GraduatedAutonomyBanner({
     !autonomy.irreversible_boundary &&
     !autonomy.enterprise_locked &&
     Boolean(onUpgradeAutoAllow);
+  const showLocalAutoReviewPill =
+    Boolean(autonomy.local_zero_egress) && Boolean(autonomy.review_engine);
+  const showIrreversiblePill = Boolean(autonomy.irreversible_boundary);
+  const showEnterpriseLockPill = Boolean(autonomy.enterprise_locked);
+  const showStrictApprovalPill =
+    !autonomy.can_remember &&
+    !autonomy.irreversible_boundary &&
+    !autonomy.enterprise_locked;
+  const showStreakPill =
+    autonomy.can_remember &&
+    !autonomy.irreversible_boundary &&
+    !autonomy.enterprise_locked &&
+    autonomy.clean_approval_streak > 0 &&
+    !showSuggestion;
+  const hasPills =
+    showLocalAutoReviewPill ||
+    showIrreversiblePill ||
+    showEnterpriseLockPill ||
+    showStrictApprovalPill ||
+    showStreakPill;
+
+  if (!hasPills && !showSuggestion) return null;
 
   return (
     <div
       className="flex flex-col gap-1.5 pb-1.5"
       data-testid="graduated-autonomy-banner"
     >
-      <div className="flex flex-wrap items-center gap-1.5">
-        {autonomy.local_zero_egress ? (
-          <span
-            className="inline-flex items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
-            data-testid="autoreview-zero-egress-pill"
-          >
-            <Icon icon={ShieldCheckIcon} size={11} />
-            <span>
-              {autonomy.review_engine === "local_model"
-                ? t(m.localModelEngineBadge)
-                : autonomy.review_engine === "deterministic_fallback"
-                  ? t(m.fallbackEngineBadge)
-                  : t(m.localZeroEgressBadge)}
+      {hasPills ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {showLocalAutoReviewPill ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+              data-testid="autoreview-zero-egress-pill"
+            >
+              <Icon icon={ShieldCheckIcon} size={11} />
+              <span>
+                {autonomy.review_engine === "local_model"
+                  ? t(m.localModelEngineBadge)
+                  : autonomy.review_engine === "deterministic_fallback"
+                    ? t(m.fallbackEngineBadge)
+                    : t(m.localZeroEgressBadge)}
+              </span>
             </span>
-          </span>
-        ) : null}
+          ) : null}
 
-        {autonomy.irreversible_boundary ? (
-          <span
-            className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-app-danger"
-            data-testid="irreversible-boundary-pill"
-          >
-            <Icon icon={LockIcon} size={11} />
-            <span>
-              {t(boundaryLabel(autonomy.irreversible_boundary))} ·{" "}
-              {t(m.irreversibleLockedBadge)}
+          {showIrreversiblePill && autonomy.irreversible_boundary ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-app-danger"
+              data-testid="irreversible-boundary-pill"
+            >
+              <Icon icon={LockIcon} size={11} />
+              <span>
+                {t(boundaryLabel(autonomy.irreversible_boundary))} ·{" "}
+                {t(m.irreversibleLockedBadge)}
+              </span>
             </span>
-          </span>
-        ) : null}
+          ) : null}
 
-        {autonomy.enterprise_locked ? (
-          <span
-            className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
-            data-testid="enterprise-autonomy-lock-pill"
-          >
-            <Icon icon={LockIcon} size={11} />
-            <span>{t(m.enterpriseLockedBadge)}</span>
-          </span>
-        ) : null}
+          {showEnterpriseLockPill ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+              data-testid="enterprise-autonomy-lock-pill"
+            >
+              <Icon icon={LockIcon} size={11} />
+              <span>{t(m.enterpriseLockedBadge)}</span>
+            </span>
+          ) : null}
 
-        {!autonomy.irreversible_boundary &&
-        !autonomy.enterprise_locked &&
-        autonomy.clean_approval_streak > 0 &&
-        !showSuggestion ? (
-          <span
-            className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
-            data-testid="autonomy-streak-pill"
-          >
-            {t(m.streakProgress, {
-              count: String(autonomy.clean_approval_streak),
-              required: String(autonomy.required_streak),
-            })}
-          </span>
-        ) : null}
-      </div>
+          {showStrictApprovalPill ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+              data-testid="strict-approval-pill"
+            >
+              <Icon icon={LockIcon} size={11} />
+              <span>{t(m.strictApprovalBadge)}</span>
+            </span>
+          ) : null}
+
+          {showStreakPill ? (
+            <span
+              className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
+              data-testid="autonomy-streak-pill"
+            >
+              {t(m.streakProgress, {
+                count: String(autonomy.clean_approval_streak),
+                required: String(autonomy.required_streak),
+              })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {showSuggestion ? (
         <div

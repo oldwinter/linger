@@ -73,13 +73,18 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 		return tierReadOnly
 	case directWriteTools[slug]:
 		return tierDirectWrite
+	// Generic GraphQL executors may carry a coarse tool-level destructiveHint
+	// because they can run mutations; trust the parsed GraphQL AST so proven
+	// pure ast.Query documents run as read-only while all mutations,
+	// subscriptions, mixed, empty, or invalid documents fail closed to
+	// tierConfirmStrict.
 	case slug == linearGraphQLTool:
-		if !tool.IsDestructiveHint() && onlyQueries(arguments["query_or_mutation"]) {
+		if onlyQueries(arguments["query_or_mutation"]) {
 			return tierReadOnly
 		}
 		return tierConfirmStrict
 	case slug == githubGraphQLTool:
-		if !tool.IsDestructiveHint() && onlyQueries(arguments["query"]) {
+		if onlyQueries(arguments["query"]) {
 			return tierReadOnly
 		}
 		return tierConfirmStrict

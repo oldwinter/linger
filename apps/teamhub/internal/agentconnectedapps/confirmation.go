@@ -50,7 +50,7 @@ type confirmationReloadKey struct{}
 
 // prepareConfirmation builds the stored call and its card from what will run
 // for an authorized call on an active connection.
-func (s *Service) prepareConfirmation(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction, canRemember bool) (Result, error) {
+func (s *Service) prepareConfirmation(ctx context.Context, connection externalsource.AgentToolConnection, action confirmationAction, tier toolTier, canRemember bool) (Result, error) {
 	selection, selErr := s.selectNativeToolkit(ctx, connection)
 	if selErr != nil {
 		return Result{}, mapToolError(selErr, "execute")
@@ -63,7 +63,7 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 	card, complete := describeConfirmation(connection, action)
 	card.CanRemember = canRemember
 	card.EditableBody = IsEditableOutboundMessageTool(action.ToolSlug)
-	s.attachConnectorAutonomy(ctx, connection, action, &card)
+	s.attachConnectorAutonomy(ctx, connection, action, tier, &card)
 	// A tool without its own card layout shows only its arguments, so they
 	// must fit on the card: the sponsor approves nothing they cannot see.
 	if !complete {
