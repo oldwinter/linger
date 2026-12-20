@@ -88,6 +88,8 @@ export interface BootstrapAgentManagerOptions {
   /** Memory's flashback in this process for Another Me; off when absent. */
   flashback?: Flashback;
   disableMemoryMaintenance?: boolean;
+  /** Idle timeout (ms) before aborting a silent `waiting_background` Run. */
+  waitingBackgroundIdleTimeoutMs?: number;
   /**
    * Stateless model calls on Local Computer Runtimes: Agent Memory
    * maintenance and TeamHub's /v1/model-calls. Both are off when absent.
@@ -205,6 +207,12 @@ export const bootstrapAgentManager = async (
       mcpContextClientOptions,
     ),
     runtimeStatusPublisher,
+    ...(options.waitingBackgroundIdleTimeoutMs === undefined
+      ? {}
+      : {
+          waitingBackgroundIdleTimeoutMs:
+            options.waitingBackgroundIdleTimeoutMs,
+        }),
   });
   const { agentManager } = application;
   const runtimeContextRefresh = createRuntimeContextRefresh(

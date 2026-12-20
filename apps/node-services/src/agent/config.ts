@@ -11,6 +11,7 @@ import {
   type RunnerGatewayConfiguration,
 } from "./runner-gateway/runner-gateway-config.js";
 import { parseModelQueueConcurrency } from "./runner-gateway/model-queue-config.js";
+import { parseWaitingBackgroundIdleTimeoutMs } from "./executor/waiting-background-watchdog.js";
 
 /** Everything the Agent Service reads from the environment, read once at start. */
 export interface AgentServiceConfig {
@@ -36,6 +37,8 @@ export interface AgentServiceConfig {
   readonly disableMemoryMaintenance: boolean;
   /** Initial concurrency for API or otherwise unclassified model lanes. */
   readonly modelQueueConcurrency: number;
+  /** Idle timeout (ms) before aborting a silent `waiting_background` Run. */
+  readonly waitingBackgroundIdleTimeoutMs: number;
   /** Present when AGENT_RUNNER_PUBLIC_GATEWAY_URL turns the Runner Gateway on. */
   readonly runnerGateway?: {
     readonly configuration: RunnerGatewayConfiguration;
@@ -71,6 +74,9 @@ export function readAgentServiceConfig(
     localSpeech: parseLocalSpeech(environment.LINGER_LOCAL_SPEECH),
     modelQueueConcurrency: parseModelQueueConcurrency(
       environment.LINGER_AGENT_MODEL_QUEUE_CONCURRENCY,
+    ),
+    waitingBackgroundIdleTimeoutMs: parseWaitingBackgroundIdleTimeoutMs(
+      environment.AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
     ),
     disableMemoryMaintenance:
       disableMemoryMaintenance === "1" || disableMemoryMaintenance === "true",

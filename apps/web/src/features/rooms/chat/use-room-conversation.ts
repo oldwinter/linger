@@ -238,6 +238,9 @@ export function useRoomConversation({
     agent: { display_name: string; id: string },
     runStatusId: string,
     runId?: string,
+    activityRoomId?: string,
+    sourceMessageId?: string,
+    focusActivityId?: string,
   ) => void;
   outboxScope: RoomMessageOutboxScope;
   roomId: string;
@@ -336,19 +339,41 @@ export function useRoomConversation({
         }),
       ),
     runStatuses: streamingRunStatuses,
-    onViewActivity: (runStatusId, agent, runId) => {
+    onViewActivity: (runStatusId, agent, runId, focusActivityId) => {
       if (runId) {
-        openLiveActivity(agent, runStatusId, runId);
+        if (focusActivityId) {
+          openLiveActivity(
+            agent,
+            runStatusId,
+            runId,
+            undefined,
+            undefined,
+            focusActivityId,
+          );
+        } else {
+          openLiveActivity(agent, runStatusId, runId);
+        }
         return;
       }
       const runStatus = streamingRunStatuses.find(
         (item) => item.id === runStatusId,
       );
-      openLiveActivity(
-        runStatus?.agent ?? agent,
-        runStatus?.id ?? runStatusId,
-        runStatus?.run_id,
-      );
+      if (focusActivityId) {
+        openLiveActivity(
+          runStatus?.agent ?? agent,
+          runStatus?.id ?? runStatusId,
+          runStatus?.run_id,
+          undefined,
+          undefined,
+          focusActivityId,
+        );
+      } else {
+        openLiveActivity(
+          runStatus?.agent ?? agent,
+          runStatus?.id ?? runStatusId,
+          runStatus?.run_id,
+        );
+      }
     },
     runtimePresentationEventsByRunStatusId:
       agentStreaming.runtimePresentationEventsByRunStatusId,

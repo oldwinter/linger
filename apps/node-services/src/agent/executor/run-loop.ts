@@ -39,6 +39,7 @@ import {
   type AgentProvider,
   type AgentRun,
   type ProviderRunContext,
+  type RunResult,
   type RuntimeExecutionFailure,
   type RuntimeSession,
   ProviderRunAdmissionUnavailableError,
@@ -100,6 +101,11 @@ import {
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { allowsSteerDelivery, runKind } from "./run-kind.js";
 import { TeamHubRuntimeStateError } from "./teamhub-runtime-state-client.js";
+import {
+  DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+  WaitingBackgroundWatchdog,
+  type WaitingBackgroundTimeoutSnapshot,
+} from "./waiting-background-watchdog.js";
 
 export const formatMessagesForRuntime = (
   messages: NonEmptyReadonlyArray<Message>,
@@ -308,6 +314,7 @@ export class RunLoop {
   readonly #runtimeSession: RuntimeSession;
   readonly #beforeStartRun?: (runId: string) => Promise<void>;
   readonly #runtimeStatusPublisher: RuntimeStatusPublisher | undefined;
+  readonly #waitingBackgroundIdleTimeoutMs: number;
   readonly #state: ContextRuntimeStatePort;
   readonly #prepareInput: (message: Message) => Message;
   readonly #onRunEvent: (event: RunEvent) => readonly RuntimeStatusUpdate[];
@@ -394,6 +401,7 @@ export class RunLoop {
     readonly prepareNextRun?: PrepareNextRun;
     readonly beforeStartRun?: (runId: string) => Promise<void>;
     readonly runtimeStatusPublisher?: RuntimeStatusPublisher;
+    readonly waitingBackgroundIdleTimeoutMs?: number;
     readonly preOpenedStatusSession?: {
       readonly runId: string;
       readonly session:
@@ -472,6 +480,9 @@ export class RunLoop {
     this.#previousSession = options.previousSession;
     this.#beforeStartRun = options.beforeStartRun;
     this.#runtimeStatusPublisher = options.runtimeStatusPublisher;
+    this.#waitingBackgroundIdleTimeoutMs =
+      options.waitingBackgroundIdleTimeoutMs ??
+      DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS;
     if (options.preOpenedStatusSession) {
       const { runId, session } = options.preOpenedStatusSession;
       const opening: Promise<RuntimeStatusSession | null> = Promise.resolve(
@@ -1482,6 +1493,10 @@ export class RunLoop {
     }
 
     const readyStatus = this.#readyRuntimeStatus(execution, openStatusPromise);
+    const waitingBackgroundState: {
+      timeout: WaitingBackgroundTimeoutSnapshot | null;
+    } = { timeout: null };
+    const watchdogStop = new AbortController();
 
     execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
       runId,
@@ -1508,10 +1523,67 @@ export class RunLoop {
           execution.hadSessionProgress = true;
         }
       },
+      {
+        idleTimeoutMs: this.#waitingBackgroundIdleTimeoutMs,
+        signal: AbortSignal.any([controller.signal, watchdogStop.signal]),
+        onTimeout: (snapshot) => {
+          if (controller.signal.aborted) return;
+          waitingBackgroundState.timeout = snapshot;
+          this.#logger.log("warn", "local_run.waiting_background_timeout", {
+            runId,
+            executionAttemptCount: attemptCount,
+            ...(this.#runtimeType ? { runtimeType: this.#runtimeType } : {}),
+            idleTimeoutMs: snapshot.idleTimeoutMs,
+            idleDurationMs: snapshot.idleDurationMs,
+            waitingSinceUnixMs: snapshot.waitingSinceUnixMs,
+            openActivityCount: snapshot.openActivities.length,
+            openActivityIds: snapshot.openActivities.map(
+              (item) => item.activityId,
+            ),
+            openActivities: snapshot.openActivities.map((item) => ({
+              activityId: item.activityId,
+              kind: item.kind,
+              title: item.title,
+              ...(item.summary ? { summary: item.summary } : {}),
+            })),
+          });
+          try {
+            run.cancel("waiting_background_timeout");
+          } catch (error) {
+            this.#logger.log("warn", "local_run.cancel_failed", {
+              runId,
+              reason: "waiting_background_timeout",
+              error,
+            });
+          }
+        },
+      },
     );
     // Settled after run.wait(); suppress premature unhandled rejection if it fails first.
     void execution.runtimeStatusEvents.catch(() => undefined);
-    const result = await run.wait();
+    let result: RunResult;
+    try {
+      result = await run.wait();
+    } catch (error) {
+      const timedOut = waitingBackgroundState.timeout;
+      if (
+        timedOut &&
+        !(error instanceof ProviderRunCleanupError) &&
+        !controller.signal.aborted
+      ) {
+        throw new RuntimeExecutionError(
+          {
+            code: "waiting_background_timeout",
+            ...(this.#runtimeType ? { runtime_type: this.#runtimeType } : {}),
+            detail: timedOut.detail,
+          },
+          { cause: error },
+        );
+      }
+      throw error;
+    } finally {
+      watchdogStop.abort();
+    }
     const providerCompletedAt = performance.now();
     this.#logger.log("info", "local_run.provider_completed", {
       runId,
@@ -2496,6 +2568,11 @@ export class RunLoop {
     onFirstOutput?: () => void,
     emptyTurnState?: EmptyTurnState,
     onProgressEvent?: (event: RunEvent) => void,
+    waitingBackgroundWatchdog?: {
+      readonly idleTimeoutMs: number;
+      readonly signal: AbortSignal;
+      readonly onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
+    },
   ): Promise<void> {
     let canPublish = !!this.#runtimeStatusPublisher;
     let pending: RuntimeStatusUpdate[] = [];
@@ -2604,9 +2681,71 @@ export class RunLoop {
       });
       startupCompactionId = undefined;
     };
+    const watchdog = waitingBackgroundWatchdog
+      ? new WaitingBackgroundWatchdog({
+          idleTimeoutMs: waitingBackgroundWatchdog.idleTimeoutMs,
+          onTimeout: (snapshot) => {
+            if (revoked || closed || waitingBackgroundWatchdog.signal.aborted) {
+              return;
+            }
+            let finishedAnyOpen = false;
+            for (const activity of snapshot.openActivities) {
+              if (!openActivities.has(activity.activityId)) continue;
+              enqueue({
+                type: "activity.finished",
+                activityId: activity.activityId,
+                outcome: "failed",
+                content: [
+                  {
+                    format: "text",
+                    label: "Timeout",
+                    content: snapshot.activityNoticeText,
+                  },
+                ],
+              });
+              finishedAnyOpen = true;
+            }
+            if (!finishedAnyOpen) {
+              const timeoutActivityId = `waiting-bg-timeout-${randomUUID().slice(0, 12)}`;
+              enqueue({
+                type: "activity.started",
+                activityId: timeoutActivityId,
+                kind: "recovery",
+                title: "waiting_background_timeout",
+                content: [
+                  {
+                    format: "text",
+                    label: "Timeout",
+                    content: snapshot.activityNoticeText,
+                  },
+                ],
+              });
+              enqueue({
+                type: "activity.finished",
+                activityId: timeoutActivityId,
+                outcome: "failed",
+              });
+            }
+            waitingBackgroundWatchdog.onTimeout(snapshot);
+          },
+        })
+      : null;
+    const disposeWatchdogOnAbort = () => watchdog?.dispose();
+    if (watchdog && waitingBackgroundWatchdog) {
+      if (waitingBackgroundWatchdog.signal.aborted) {
+        watchdog.dispose();
+      } else {
+        waitingBackgroundWatchdog.signal.addEventListener(
+          "abort",
+          disposeWatchdogOnAbort,
+          { once: true },
+        );
+      }
+    }
     try {
       for await (const event of events) {
         if (revoked) break;
+        watchdog?.observe(event);
         // First substantive output observed by the executor, not browser paint or TTFT.
         if (
           !firstOutputObserved &&
@@ -2668,6 +2807,13 @@ export class RunLoop {
         error,
       });
     } finally {
+      watchdog?.dispose();
+      if (waitingBackgroundWatchdog) {
+        waitingBackgroundWatchdog.signal.removeEventListener(
+          "abort",
+          disposeWatchdogOnAbort,
+        );
+      }
       cancelUnfinishedCompaction();
       const finalUsage = timeline.takeFinalUsageUpdate();
       if (finalUsage) enqueue(finalUsage);

@@ -308,6 +308,8 @@ export interface AgentManagerApplicationOptions {
   readonly mcpContextResolver?: McpContextResolver;
   readonly agentResourcesResolver?: AgentResourcesResolver;
   readonly runtimeStatusPublisher?: RuntimeStatusPublisher;
+  /** Idle timeout (ms) before aborting a silent `waiting_background` Run. */
+  readonly waitingBackgroundIdleTimeoutMs?: number;
   /** Another Me flashback in this process + settings; off when absent. */
   readonly flashback?: {
     readonly client: Flashback;
@@ -829,6 +831,12 @@ export const createAgentManagerApplication = (
       ...(options.runtimeStatusPublisher
         ? { statusPublisher: options.runtimeStatusPublisher }
         : {}),
+      ...(options.waitingBackgroundIdleTimeoutMs === undefined
+        ? {}
+        : {
+            waitingBackgroundIdleTimeoutMs:
+              options.waitingBackgroundIdleTimeoutMs,
+          }),
       inspectPersistedHistory: inspectHistory,
     },
     // Maintenance wakes a suspended Context only on a ready Computer whose

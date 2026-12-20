@@ -769,19 +769,24 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           continue;
         }
         // An older TeamHub rejects newly added failure codes with HTTP 400.
-        // Downgrade byok_authentication_failed to authentication_required once
-        // and retry (preserving detail) so rolling upgrades keep settling
-        // failed Runs.
+        // Downgrade newly added codes once and retry (preserving detail) so
+        // rolling upgrades keep settling failed Runs.
         if (
           body?.terminal.type === "failed" &&
-          body.terminal.failure?.code === "byok_authentication_failed" &&
+          (body.terminal.failure?.code === "byok_authentication_failed" ||
+            body.terminal.failure?.code === "waiting_background_timeout") &&
           error instanceof TeamHubRuntimeStateError &&
           error.status === 400
         ) {
+          const fallbackCode =
+            body.terminal.failure.code === "waiting_background_timeout"
+              ? "timeout"
+              : "authentication_required";
           logAgentEvent("warn", "local_run.failure_code_rejected", {
             runId,
             writeAttempt,
             code: body.terminal.failure.code,
+            fallbackCode,
             error,
           });
           body = {
@@ -790,7 +795,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
               ...body.terminal,
               failure: {
                 ...body.terminal.failure,
-                code: "authentication_required",
+                code: fallbackCode,
               },
             },
           };

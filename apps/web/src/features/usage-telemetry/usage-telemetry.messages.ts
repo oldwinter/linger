@@ -74,6 +74,7 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   failureCodeResponseTooLarge: "response too large",
   failureCodeSessionNotFound: "session not found",
   failureCodeTimeout: "timeout",
+  failureCodeWaitingBackgroundTimeout: "background command timeout",
   failureCodeUnclassified: "unclassified",
   failureCodeUnknownError: "unknown error",
   byAgentTitle: "By Agent",

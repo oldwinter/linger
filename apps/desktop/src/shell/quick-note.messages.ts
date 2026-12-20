@@ -50,7 +50,7 @@ export const quickNoteMessages = defineMessages("quickNote", {
   statusQueued: "Queued…",
   statusThinking: "Thinking…",
   statusWorking: "Working…",
-  statusWaitingBackground: "Waiting on background task…",
+  statusWaitingBackground: "Waiting for background work…",
   statusFailed: "Run failed.",
   anotherMeUnavailable: "Another Me is not available in this workspace yet.",
   askFailed: "Couldn't reach Another Me. Try again.",

@@ -139,6 +139,9 @@ export function useRoomPanelSidebar({
         activityRunStatusId: input.activityRunStatusId,
         activityRunId: input.activityRunId,
         activityRoomId: input.activityRoomId,
+        ...(input.focusActivityId
+          ? { focusActivityId: input.focusActivityId }
+          : {}),
         taskId: input.taskId,
         actorId: input.actorId,
         anchorMessageId: input.anchorMessageId,

@@ -3492,7 +3492,7 @@ describe("Runtime activity path", () => {
         ],
         [
           { type: "status.changed", status: "waiting_background" },
-          localized("Waiting for background task", m.stateWaitingBackground),
+          localized("Waiting for background work", m.stateWaitingBackground),
         ],
       ] as const;
       const { rerender } = render(

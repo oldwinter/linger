@@ -1366,6 +1366,9 @@ components:
         context_too_long means the conversation no longer fits the model's context window.
         model_service_error means the model service reported a server-side error.
         timeout means the Runtime hit its local execution deadline.
+        waiting_background_timeout means the Run remained in waiting_background with no
+        substantive progress beyond its configured idle timeout and was terminated to
+        unblock subsequent queued work.
         execution_outcome_unknown means a command was dispatched but no validated exit
         was observed before unexpected transport or Runtime failure. Intentional cancellation,
         authorization loss or unavailability, and normal retirement do not create this
@@ -1409,6 +1412,7 @@ components:
               context_too_long,
               model_service_error,
               timeout,
+              waiting_background_timeout,
               execution_failed,
               execution_outcome_unknown,
               reply_undelivered,

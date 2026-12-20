@@ -83,6 +83,7 @@ export function formatFailureCodeBadge(code: string, t: Translate): string {
     case "timeout":
     case "timed_out":
     case "deadline_exceeded":
+    case "waiting_background_timeout":
       return t(m.failureCodeTimeout);
     case "network_error":
     case "connection_lost":

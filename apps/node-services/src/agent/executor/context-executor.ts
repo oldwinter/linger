@@ -114,6 +114,8 @@ export interface ExecutorServices<TRuntimeSettings> {
   readonly activator: ContextRuntimeActivator<TRuntimeSettings>;
   readonly stateFactory: ContextRuntimeStateFactory<TRuntimeSettings>;
   readonly statusPublisher?: RuntimeStatusPublisher;
+  /** Idle timeout (ms) before aborting a silent `waiting_background` Run. */
+  readonly waitingBackgroundIdleTimeoutMs?: number;
   /** Reads persisted Runtime History while no Runtime is active. */
   readonly inspectPersistedHistory?: (
     request: RuntimeHistoryInspectionRequest<TRuntimeSettings>,
@@ -2108,6 +2110,12 @@ export class ContextExecutor<TRuntimeSettings> {
         ...(this.#services.statusPublisher
           ? { runtimeStatusPublisher: this.#services.statusPublisher }
           : {}),
+        ...(this.#services.waitingBackgroundIdleTimeoutMs === undefined
+          ? {}
+          : {
+              waitingBackgroundIdleTimeoutMs:
+                this.#services.waitingBackgroundIdleTimeoutMs,
+            }),
         ...(preOpenedStatus.opening
           ? {
               preOpenedStatusSession: {

@@ -1,0 +1,639 @@
+import { describe, expect, it, vi } from "vitest";
+
+import { projectRunEventToRuntimeStatus } from "../../../src/agent/agent-features/run-status/index.js";
+import {
+  ProviderRunCleanupError,
+  ProviderRunInterruptedError,
+  succeededRunResult,
+  type AgentProvider,
+  type AgentRun,
+  type ExecutionSpec,
+  type RunEvent,
+  type RunResult,
+  type RuntimeSession,
+} from "../../../src/agent/executor/provider.js";
+import { RunLoop } from "../../../src/agent/executor/run-loop.js";
+import type {
+  RuntimeStatusPublisher,
+  RuntimeStatusUpdate,
+} from "../../../src/agent/executor/runtime-status.js";
+import type { Message } from "../../../src/agent/executor/types.js";
+import {
+  DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+  MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+  MIN_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+  parseWaitingBackgroundIdleTimeoutMs,
+  WaitingBackgroundWatchdog,
+  type WaitingBackgroundTimeoutSnapshot,
+} from "../../../src/agent/executor/waiting-background-watchdog.js";
+import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
+import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
+
+const ROOM_REF = {
+  kind: "meta",
+  agentId: "agent-watchdog",
+  roomId: "room-watchdog",
+} as const;
+
+class ScriptedStreamRun implements AgentRun {
+  readonly cancelReasons: Array<
+    "user_stop" | "waiting_background_timeout" | undefined
+  > = [];
+  readonly #queue: RunEvent[] = [];
+  readonly #waiters: Array<() => void> = [];
+  #closed = false;
+  #resolve!: (result: RunResult) => void;
+  #reject!: (error: unknown) => void;
+  readonly #result: Promise<RunResult>;
+  readonly #onCancel?: (
+    reason: "user_stop" | "waiting_background_timeout" | undefined,
+    run: ScriptedStreamRun,
+  ) => void;
+
+  readonly events: AsyncIterable<RunEvent>;
+
+  constructor(
+    onCancel?: (
+      reason: "user_stop" | "waiting_background_timeout" | undefined,
+      run: ScriptedStreamRun,
+    ) => void,
+  ) {
+    this.#onCancel = onCancel;
+    this.#result = new Promise<RunResult>((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    this.#result.catch(() => undefined);
+    this.events = this.#iterate();
+  }
+
+  push(event: RunEvent): void {
+    if (this.#closed) return;
+    this.#queue.push(event);
+    this.#notify();
+  }
+
+  complete(text: string): void {
+    this.#closed = true;
+    this.#notify();
+    this.#resolve(succeededRunResult(text));
+  }
+
+  fail(error: unknown): void {
+    this.#closed = true;
+    this.#notify();
+    this.#reject(error);
+  }
+
+  cancel(reason?: "user_stop" | "waiting_background_timeout"): void {
+    this.cancelReasons.push(reason);
+    if (this.#onCancel) {
+      this.#onCancel(reason, this);
+      return;
+    }
+    this.fail(
+      new ProviderRunInterruptedError(`cancelled:${reason ?? "default"}`),
+    );
+  }
+
+  wait(): Promise<RunResult> {
+    return this.#result;
+  }
+
+  #notify(): void {
+    while (this.#waiters.length > 0) {
+      this.#waiters.shift()?.();
+    }
+  }
+
+  async *#iterate(): AsyncGenerator<RunEvent> {
+    while (!this.#closed || this.#queue.length > 0) {
+      if (this.#queue.length === 0) {
+        await new Promise<void>((resolve) => {
+          this.#waiters.push(resolve);
+        });
+        continue;
+      }
+      yield this.#queue.shift()!;
+    }
+  }
+}
+
+class ScriptedProvider implements AgentProvider {
+  readonly runs: ScriptedStreamRun[] = [];
+  readonly startedRunRefs: string[] = [];
+
+  async createSession(): Promise<RuntimeSession> {
+    return { threadId: "thread-watchdog" };
+  }
+
+  async resumeSession(session: RuntimeSession): Promise<RuntimeSession> {
+    return session;
+  }
+
+  async startRun(
+    _session: RuntimeSession,
+    _input: unknown,
+    spec: ExecutionSpec,
+  ): Promise<AgentRun> {
+    if (spec.runContext?.executionRunRef) {
+      this.startedRunRefs.push(spec.runContext.executionRunRef);
+    }
+    const next = this.runs.shift();
+    if (!next) throw new Error("No scripted run queued");
+    return next;
+  }
+
+  async steer() {
+    return { turnId: "turn-1" };
+  }
+
+  async close(): Promise<void> {}
+}
+
+let msgSeq = 0;
+function makeMessage(text: string): Message {
+  return {
+    messageId: `msg-wd-${++msgSeq}`,
+    rawMessage: text,
+    segments: [{ type: "text", content: text }],
+    sourceInboxIds: ["room:room-watchdog"],
+  };
+}
+
+describe("parseWaitingBackgroundIdleTimeoutMs", () => {
+  it("defaults to 15 minutes and enforces explicit integer bounds", () => {
+    expect(parseWaitingBackgroundIdleTimeoutMs(undefined)).toBe(
+      DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+    );
+    expect(parseWaitingBackgroundIdleTimeoutMs("   ")).toBe(
+      DEFAULT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS,
+    );
+    expect(
+      parseWaitingBackgroundIdleTimeoutMs(
+        String(MIN_WAITING_BACKGROUND_IDLE_TIMEOUT_MS),
+      ),
+    ).toBe(MIN_WAITING_BACKGROUND_IDLE_TIMEOUT_MS);
+    expect(
+      parseWaitingBackgroundIdleTimeoutMs(
+        ` ${MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS} `,
+      ),
+    ).toBe(MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS);
+    expect(() => parseWaitingBackgroundIdleTimeoutMs("29999")).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      parseWaitingBackgroundIdleTimeoutMs(
+        String(MAX_WAITING_BACKGROUND_IDLE_TIMEOUT_MS + 1),
+      ),
+    ).toThrow(TypeError);
+    expect(() => parseWaitingBackgroundIdleTimeoutMs("15m")).toThrow(TypeError);
+    expect(() => parseWaitingBackgroundIdleTimeoutMs("-1")).toThrow(TypeError);
+  });
+});
+
+describe("WaitingBackgroundWatchdog", () => {
+  it("fires after silent waiting_background duration and names the hung command with home-path redaction", () => {
+    vi.useFakeTimers();
+    try {
+      let now = 1_000_000;
+      const fired: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 60_000,
+        now: () => now,
+        onTimeout: (snapshot) => fired.push(snapshot),
+      });
+
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "activity-51da9466",
+        kind: "command",
+        title: "run_command",
+        content: [
+          {
+            format: "code",
+            label: "Command",
+            content:
+              "git -C /Users/alice/linger show 5315b7c8bc --stat && git fetch",
+          },
+        ],
+      });
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      // Duplicate waiting_background status must NOT reset the deadline.
+      now += 40_000;
+      vi.advanceTimersByTime(40_000);
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+      expect(fired).toHaveLength(0);
+
+      now += 20_000;
+      vi.advanceTimersByTime(20_000);
+      expect(fired).toHaveLength(1);
+      expect(fired[0]!.openActivities).toEqual([
+        {
+          activityId: "activity-51da9466",
+          kind: "command",
+          title: "run_command",
+          isCommand: true,
+          summary: "git -C ~/linger show 5315b7c8bc --stat && git fetch",
+        },
+      ]);
+      expect(fired[0]!.detail).toContain("activity-51da9466");
+      expect(fired[0]!.detail).toContain("~/linger");
+      expect(fired[0]!.detail).not.toContain("/Users/alice/");
+      expect(fired[0]!.detail).toContain("1m");
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets the idle timer on substantive progress events during waiting_background", () => {
+    vi.useFakeTimers();
+    try {
+      let now = 2_000_000;
+      const fired: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 60_000,
+        now: () => now,
+        onTimeout: (snapshot) => fired.push(snapshot),
+      });
+
+      watchdog.observe({
+        type: "activity.started",
+        activityId: "activity-long-build",
+        kind: "command",
+        title: "run_command",
+      });
+      watchdog.observe({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      for (let i = 0; i < 4; i += 1) {
+        now += 45_000;
+        vi.advanceTimersByTime(45_000);
+        watchdog.observe({
+          type: "activity.updated",
+          activityId: "activity-long-build",
+          detail: `Building chunk ${i + 1}/4`,
+        });
+      }
+      expect(fired).toHaveLength(0);
+
+      // Still does not fire if another command finishes and model resumes working.
+      now += 30_000;
+      vi.advanceTimersByTime(30_000);
+      watchdog.observe({
+        type: "activity.finished",
+        activityId: "activity-long-build",
+        outcome: "succeeded",
+      });
+      watchdog.observe({ type: "status.changed", status: "working" });
+
+      now += 180_000;
+      vi.advanceTimersByTime(180_000);
+      expect(fired).toHaveLength(0);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not affect non-waiting_background runs", () => {
+    vi.useFakeTimers();
+    try {
+      const fired: WaitingBackgroundTimeoutSnapshot[] = [];
+      const watchdog = new WaitingBackgroundWatchdog({
+        idleTimeoutMs: 10_000,
+        onTimeout: (snapshot) => fired.push(snapshot),
+      });
+
+      watchdog.observe({ type: "status.changed", status: "working" });
+      watchdog.observe({
+        type: "status.changed",
+        status: "thinking",
+        title: "Analyzing architecture",
+      });
+      vi.advanceTimersByTime(60_000);
+      expect(fired).toHaveLength(0);
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("RunLoop waiting_background idle watchdog integration", () => {
+  it("terminates a hung waiting_background run, records diagnostics, and immediately unblocks queued room runs", async () => {
+    const state = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-wd-1" },
+    );
+    const provider = new ScriptedProvider();
+    const publishedUpdates: Array<{
+      runId: string;
+      updates: RuntimeStatusUpdate[];
+    }> = [];
+    const logs: Array<{
+      level: string;
+      event: string;
+      fields?: Readonly<Record<string, unknown>>;
+    }> = [];
+    const logger: AgentLogger = {
+      log: (level, event, fields) => {
+        logs.push({ level, event, fields });
+      },
+      child: () => logger,
+    };
+    const statusPublisher: RuntimeStatusPublisher = {
+      open: async ({ executionId }) => ({
+        publish: async (updates) => {
+          publishedUpdates.push({
+            runId: executionId,
+            updates: [...updates],
+          });
+        },
+        markReady: async () => undefined,
+      }),
+      close: async () => undefined,
+    };
+
+    const run1 = new ScriptedStreamRun();
+    const run2 = new ScriptedStreamRun();
+    provider.runs.push(run1, run2);
+
+    const terminals = new Map<string, unknown>();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "antigravity",
+      runtimeSession: { threadId: "thread-watchdog" },
+      state,
+      runtimeStatusPublisher: statusPublisher,
+      waitingBackgroundIdleTimeoutMs: 60,
+      prepareInput: (message) => message,
+      onRunEvent: (event) => {
+        const update = projectRunEventToRuntimeStatus(event);
+        return update ? [update] : [];
+      },
+      onRunTerminal: (runId, terminal) => {
+        terminals.set(runId, terminal);
+      },
+    });
+
+    try {
+      const firstRunId = state.enqueueTrustedTurn([
+        makeMessage("Run git show"),
+      ]);
+      const secondRunId = state.enqueueTrustedTurn([
+        makeMessage("Follow-up queued while room is locked"),
+      ]);
+
+      loop.start();
+
+      // Wait for run 1 to be started by provider.
+      await vi.waitFor(() => {
+        expect(provider.startedRunRefs).toContain(firstRunId);
+      });
+
+      run1.push({ type: "run.started" });
+      run1.push({
+        type: "activity.started",
+        activityId: "activity-hung-git",
+        kind: "command",
+        title: "run_command",
+        content: [
+          {
+            format: "code",
+            label: "Command",
+            content: "git -C /Users/dev/repo show 5315b7c8bc --stat",
+          },
+        ],
+      });
+      run1.push({
+        type: "status.changed",
+        status: "waiting_background",
+      });
+
+      // Watchdog fires after 60ms, cancels run 1, releases lock, and claims run 2!
+      await vi.waitFor(
+        () => {
+          expect(provider.startedRunRefs).toContain(secondRunId);
+        },
+        { timeout: 3_000 },
+      );
+
+      // Complete run 2 normally.
+      run2.push({ type: "run.started" });
+      run2.push({
+        type: "message.delta",
+        messageId: "reply-2",
+        delta: "Unblocked and completed!",
+      });
+      run2.complete("Unblocked and completed!");
+
+      await vi.waitFor(() => {
+        expect(state.getLocalRun(secondRunId)?.status).toBe("succeeded");
+      });
+      await loop.drain({ cancelActive: false });
+
+      expect(run1.cancelReasons).toEqual(["waiting_background_timeout"]);
+      const run1Record = state.getLocalRun(firstRunId);
+      expect(run1Record?.status).toBe("failed");
+      expect(run1Record?.terminal).toMatchObject({
+        type: "failed",
+        failure: {
+          code: "waiting_background_timeout",
+          runtime_type: "antigravity",
+        },
+      });
+      expect(
+        (
+          run1Record?.terminal as {
+            failure?: { detail?: string };
+          }
+        )?.failure?.detail,
+      ).toContain("activity-hung-git");
+
+      const run2Record = state.getLocalRun(secondRunId);
+      expect(run2Record?.status).toBe("succeeded");
+      expect(terminals.get(firstRunId)).toMatchObject({ type: "failed" });
+      expect(terminals.get(secondRunId)).toMatchObject({ type: "succeeded" });
+
+      // Structured diagnostic log recorded.
+      const timeoutLog = logs.find(
+        (entry) => entry.event === "local_run.waiting_background_timeout",
+      );
+      expect(timeoutLog).toBeDefined();
+      expect(timeoutLog?.fields?.openActivityIds).toEqual([
+        "activity-hung-git",
+      ]);
+
+      // Hung command activity was finished as failed with timeout notice in presentation events.
+      const run1Updates = publishedUpdates
+        .filter((entry) => entry.runId === firstRunId)
+        .flatMap((entry) => entry.updates);
+      expect(run1Updates).toContainEqual(
+        expect.objectContaining({
+          type: "activity.finished",
+          activityId: "activity-hung-git",
+          outcome: "failed",
+        }),
+      );
+    } finally {
+      await loop.drain({ cancelActive: true });
+      state.close();
+    }
+  });
+
+  it("does not kill a waiting_background run that keeps emitting activity updates", async () => {
+    const state = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-wd-1" },
+    );
+    const provider = new ScriptedProvider();
+    const run = new ScriptedStreamRun();
+    provider.runs.push(run);
+
+    const logger: AgentLogger = { log: () => undefined, child: () => logger };
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "antigravity",
+      runtimeSession: { threadId: "thread-watchdog" },
+      state,
+      waitingBackgroundIdleTimeoutMs: 90,
+      prepareInput: (message) => message,
+      onRunEvent: (event) => {
+        const update = projectRunEventToRuntimeStatus(event);
+        return update ? [update] : [];
+      },
+    });
+
+    try {
+      const runId = state.enqueueTrustedTurn([makeMessage("Long test run")]);
+      loop.start();
+      await vi.waitFor(() => {
+        expect(provider.startedRunRefs).toContain(runId);
+      });
+
+      run.push({ type: "run.started" });
+      run.push({
+        type: "activity.started",
+        activityId: "activity-streaming-tests",
+        kind: "command",
+        title: "run_command",
+      });
+      run.push({ type: "status.changed", status: "waiting_background" });
+
+      // Total elapsed > 120ms (> 90ms timeout), but progress every 40ms keeps resetting watchdog.
+      for (let step = 1; step <= 3; step += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        run.push({
+          type: "activity.updated",
+          activityId: "activity-streaming-tests",
+          detail: `Running shard ${step}/3`,
+        });
+      }
+      run.push({
+        type: "activity.finished",
+        activityId: "activity-streaming-tests",
+        outcome: "succeeded",
+      });
+      run.push({ type: "status.changed", status: "working" });
+      run.push({
+        type: "message.delta",
+        messageId: "reply-ok",
+        delta: "All tests green.",
+      });
+      run.complete("All tests green.");
+
+      await vi.waitFor(() => {
+        expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+      });
+      await loop.drain({ cancelActive: false });
+
+      expect(run.cancelReasons).toEqual([]);
+      const record = state.getLocalRun(runId);
+      expect(record?.status).toBe("succeeded");
+    } finally {
+      await loop.drain({ cancelActive: true });
+      state.close();
+    }
+  });
+
+  it("preserves cleanup_unconfirmed when watchdog cancellation fails process cleanup", async () => {
+    const state = Object.assign(
+      new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      }),
+      { executionEpoch: () => "epoch-wd-1" },
+    );
+    const provider = new ScriptedProvider();
+    const run = new ScriptedStreamRun((_reason, self) => {
+      self.fail(new ProviderRunCleanupError({ cause: new Error("pid alive") }));
+    });
+    provider.runs.push(run);
+
+    const logger: AgentLogger = { log: () => undefined, child: () => logger };
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "antigravity",
+      runtimeSession: { threadId: "thread-watchdog" },
+      state,
+      waitingBackgroundIdleTimeoutMs: 40,
+      prepareInput: (message) => message,
+      onRunEvent: (event) => {
+        const update = projectRunEventToRuntimeStatus(event);
+        return update ? [update] : [];
+      },
+    });
+
+    try {
+      const runId = state.enqueueTrustedTurn([makeMessage("Stubborn child")]);
+      loop.start();
+      await vi.waitFor(() => {
+        expect(provider.startedRunRefs).toContain(runId);
+      });
+
+      run.push({ type: "run.started" });
+      run.push({ type: "status.changed", status: "waiting_background" });
+
+      await vi.waitFor(() => {
+        expect(state.getLocalRun(runId)?.status).toBe("failed");
+      });
+      await loop.drain({ cancelActive: false });
+
+      const record = state.getLocalRun(runId);
+      expect(record?.status).toBe("failed");
+      expect(record?.terminal).toMatchObject({
+        type: "failed",
+        failure: {
+          code: "cleanup_unconfirmed",
+          runtime_type: "antigravity",
+        },
+      });
+    } finally {
+      await loop.drain({ cancelActive: true });
+      state.close();
+    }
+  });
+});

@@ -2058,7 +2058,7 @@ describe("Room Message timeline cards", () => {
       "Loading local model…",
       { status: "queued", stage: "loading_local_model" },
     ],
-    ["Waiting for background task", { status: "waiting_background" }],
+    ["Waiting for background work", { status: "waiting_background" }],
   ] as const)("uses the Activity Sidebar glyph for %s", (label, status) => {
     const records: TeamHubRuntimePresentationEventRecord[] = [
       {

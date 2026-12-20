@@ -277,6 +277,9 @@ components:
         message_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: The Room containing the bound Message, which can differ from the Run's Room.
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: RFC3339 timestamp when TeamHub persisted this presentation event.
     RuntimePresentationEventPage:
       type: object
       additionalProperties: false

@@ -473,7 +473,7 @@ export interface AgentRun {
   /** Unix ms the Computer handed the turn to the model; absent when unreported. */
   readonly dispatchedAtUnixMs?: number;
   wait(): Promise<RunResult>;
-  cancel(reason?: "user_stop"): void;
+  cancel(reason?: "user_stop" | "waiting_background_timeout"): void;
 }
 
 export interface ProviderSessionOptions extends SessionSpec {
@@ -596,6 +596,7 @@ export interface RuntimeExecutionFailure {
     | "context_too_long"
     | "model_service_error"
     | "timeout"
+    | "waiting_background_timeout"
     | "execution_failed"
     | "execution_outcome_unknown"
     | "reply_undelivered"

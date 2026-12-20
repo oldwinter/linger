@@ -46,6 +46,7 @@ describe("Runtime failure messages", () => {
     ["context_too_long", m.failureContextTooLong],
     ["model_service_error", m.failureModelServiceError],
     ["timeout", m.failureTimeout],
+    ["waiting_background_timeout", m.failureWaitingBackgroundTimeout],
     ["response_too_large", m.failureResponseTooLarge],
     ["cleanup_unconfirmed", m.failureCleanupUnconfirmed],
     ["unclassified", m.failureUnclassified],

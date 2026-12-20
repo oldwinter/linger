@@ -108,6 +108,24 @@ describe("readAgentServiceConfig", () => {
     );
   });
 
+  it("defaults AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS to 15 minutes and enforces bounds", () => {
+    expect(readAgentServiceConfig(seed).waitingBackgroundIdleTimeoutMs).toBe(
+      900_000,
+    );
+    expect(
+      readAgentServiceConfig({
+        ...seed,
+        AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS: "120000",
+      }).waitingBackgroundIdleTimeoutMs,
+    ).toBe(120_000);
+    expect(() =>
+      readAgentServiceConfig({
+        ...seed,
+        AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS: "5000",
+      }),
+    ).toThrow("AGENT_WAITING_BACKGROUND_IDLE_TIMEOUT_MS");
+  });
+
   it("derives the Runner signing key only when the Runner Gateway is on", () => {
     expect(readAgentServiceConfig(seed)).not.toHaveProperty("runnerGateway");
     const gateway = readAgentServiceConfig({

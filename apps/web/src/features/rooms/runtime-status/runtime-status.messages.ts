@@ -14,9 +14,26 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   stateStopped: "Stopped",
   stateThinking: "Thinking",
   stateTyping: "Typing",
-  stateWaitingBackground: "Waiting for background task",
+  stateWaitingBackground: "Waiting for background work",
+  stateWaitingBackgroundCommand: "Waiting for background command",
   stateWaitingForInput: "Waiting for your input",
   stateWorking: "Working",
+  waitingBackgroundCommandMore: "{command} (+{extra})",
+  waitingBackgroundCommandCountOnly: {
+    one: "{count} command running",
+    other: "{count} commands running",
+  },
+  waitingBackgroundCommandUnresponsive:
+    "Background command unresponsive — click Stop to cancel",
+  waitingBackgroundCommandUnresponsiveFor:
+    "Background command unresponsive ({duration}) — click Stop to cancel",
+  waitingBackgroundWorkUnresponsive:
+    "Background work unresponsive — click Stop to cancel",
+  waitingBackgroundWorkUnresponsiveFor:
+    "Background work unresponsive ({duration}) — click Stop to cancel",
+  waitingBackgroundWaitedFor: "Waiting {duration}",
+  waitingBackgroundLocateCommand: "Locate running command in Activity panel",
+  waitingBackgroundTimedOutNotice: "Background command timed out",
   progressReceivingOutput: "Receiving output",
   progressApplyingPatch: "Applying patch",
   progressRunningTool: "Running tool",
@@ -278,6 +295,8 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   failureModelServiceError:
     "The model service had an error. Try again shortly.",
   failureTimeout: "It took too long. Try smaller steps.",
+  failureWaitingBackgroundTimeout:
+    "A background command stopped responding and timed out.",
   failureExecutionFailed: "Something went wrong in its AI app. Try again.",
   failureExecutionOutcomeUnknown:
     "A step's result is unknown. Check it before retrying.",

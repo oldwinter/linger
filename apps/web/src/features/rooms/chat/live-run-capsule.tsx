@@ -1,4 +1,11 @@
-import { Cancel01Icon, SentIcon, Tick02Icon } from "@hugeicons/core-free-icons";
+import {
+  Alert02Icon,
+  Cancel01Icon,
+  Clock01Icon,
+  CommandLineIcon,
+  SentIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useMemo, useState } from "react";
 
@@ -24,6 +31,13 @@ import {
   type ParsedModelRetryInfo,
 } from "../runtime-status/runtime-tool-presentation";
 import { RestartResumeDetailsCallout } from "../runtime-status/restart-resume-pill";
+import {
+  buildWaitingBackgroundSummary,
+  extractWaitingBackgroundTiming,
+  useWaitingBackgroundLiveElapsed,
+  waitingBackgroundPrimaryLabel,
+  waitingBackgroundUnresponsiveLabel,
+} from "../runtime-status/waiting-background-presentation";
 import { latestPlan, type SteerPlanStep } from "../steer-run";
 import { steerRunMessages } from "../steer-run.messages";
 import type { MessageComposition } from "./message-composer";
@@ -43,8 +57,10 @@ import {
 export interface LiveRunDetailsPanelProps {
   client: TeamHubClient;
   displayMode?: LiveRunDisplayMode;
+  /** Optional clock override (unix ms) for deterministic wait-duration tests. */
+  now?: number;
   onSendSteer: (composition: MessageComposition) => Promise<void> | void;
-  onViewActivity?: () => void;
+  onViewActivity?: (focusActivityId?: string) => void;
   roomId: string;
   roomKind?: "direct" | "room" | "thread";
   run: TeamHubRunStatus;
@@ -52,6 +68,7 @@ export interface LiveRunDetailsPanelProps {
   showNarrowActivityAction?: boolean;
   streamedEvents?: readonly TeamHubRuntimePresentationEventRecord[];
   tenantId: string;
+  waitingBackgroundStaleThresholdMs?: number;
 }
 
 const EMPTY_EVENTS: readonly TeamHubRuntimePresentationEventRecord[] = [];
@@ -64,6 +81,7 @@ const EMPTY_EVENTS: readonly TeamHubRuntimePresentationEventRecord[] = [];
 export function LiveRunDetailsPanel({
   client,
   displayMode,
+  now,
   onSendSteer,
   onViewActivity,
   roomId,
@@ -72,6 +90,7 @@ export function LiveRunDetailsPanel({
   showNarrowActivityAction = false,
   streamedEvents = EMPTY_EVENTS,
   tenantId,
+  waitingBackgroundStaleThresholdMs,
 }: LiveRunDetailsPanelProps) {
   const t = useT();
   const interfaceMode = useInterfaceMode();
@@ -129,6 +148,21 @@ export function LiveRunDetailsPanel({
     () => resolveRecoveryState(presentation),
     [presentation],
   );
+  const waitingBackgroundSummary = useMemo(() => {
+    if (presentation?.currentStatus !== "waiting_background") return undefined;
+    return buildWaitingBackgroundSummary(
+      collectPresentationActivities(presentation),
+      extractWaitingBackgroundTiming(eventRecords),
+    );
+  }, [eventRecords, presentation]);
+  const waitingBackgroundElapsed = useWaitingBackgroundLiveElapsed({
+    active: Boolean(waitingBackgroundSummary),
+    clockNowOverride: now,
+    scopeKey: run.id,
+    staleThresholdMs: waitingBackgroundStaleThresholdMs,
+    t,
+    timing: waitingBackgroundSummary?.timing,
+  });
   const progress = useMemo(
     () => deriveCalmRunProgress(steps, activeToolTitle),
     [activeToolTitle, steps],
@@ -204,7 +238,7 @@ export function LiveRunDetailsPanel({
           </span>
           <button
             className="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-            onClick={onViewActivity}
+            onClick={() => onViewActivity()}
             title={t(runtimeStatusMessages.openAgentActivity, {
               name: run.agent.display_name,
             })}
@@ -243,6 +277,95 @@ export function LiveRunDetailsPanel({
       ) : null}
 
       <RestartResumeDetailsCallout run={run} />
+
+      {waitingBackgroundSummary ? (
+        <div
+          className={cn(
+            "space-y-1.5 rounded-lg border px-2.5 py-2 text-xs",
+            waitingBackgroundElapsed.isStale
+              ? "border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+              : "border-border/80 bg-card/70 text-foreground",
+          )}
+          data-testid="live-run-waiting-background-callout"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+              <Icon
+                className="shrink-0"
+                icon={
+                  waitingBackgroundElapsed.isStale ? Alert02Icon : Clock01Icon
+                }
+                size={13}
+              />
+              <span className="min-w-0 truncate">
+                {waitingBackgroundElapsed.isStale
+                  ? waitingBackgroundUnresponsiveLabel(
+                      t,
+                      waitingBackgroundSummary,
+                      waitingBackgroundElapsed.durationLabel,
+                    )
+                  : waitingBackgroundPrimaryLabel(t, waitingBackgroundSummary)}
+              </span>
+            </span>
+            {waitingBackgroundElapsed.durationLabel &&
+            !waitingBackgroundElapsed.isStale ? (
+              <span className="shrink-0 text-[11px] text-app-subtle tabular-nums">
+                {t(runtimeStatusMessages.waitingBackgroundWaitedFor, {
+                  duration: waitingBackgroundElapsed.durationLabel,
+                })}
+              </span>
+            ) : null}
+          </div>
+          {waitingBackgroundSummary.openActivities.length > 0 ? (
+            <ul className="space-y-1">
+              {waitingBackgroundSummary.openActivities.map((activity) => {
+                const label = activity.panelLabel ?? activity.dockLabel;
+                if (!label) return null;
+                const tooltip = activity.fullCommand ?? label;
+                return (
+                  <li key={activity.activityId}>
+                    {onViewActivity ? (
+                      <button
+                        aria-label={t(
+                          runtimeStatusMessages.waitingBackgroundLocateCommand,
+                        )}
+                        className={cn(
+                          "inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left font-mono text-[11px] leading-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                          waitingBackgroundElapsed.isStale
+                            ? "bg-card/60 text-(--app-status-warning-text) hover:bg-card"
+                            : "bg-muted/70 text-app-ink hover:bg-muted",
+                        )}
+                        onClick={() => onViewActivity(activity.activityId)}
+                        title={tooltip}
+                        type="button"
+                      >
+                        <Icon
+                          className="shrink-0"
+                          icon={CommandLineIcon}
+                          size={12}
+                        />
+                        <span className="min-w-0 truncate">{label}</span>
+                      </button>
+                    ) : (
+                      <span
+                        className="inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] leading-4"
+                        title={tooltip}
+                      >
+                        <Icon
+                          className="shrink-0"
+                          icon={CommandLineIcon}
+                          size={12}
+                        />
+                        <span className="min-w-0 truncate">{label}</span>
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
 
       <LiveRunCalmProgressStrip
         activeStage={phaseState.stage}
