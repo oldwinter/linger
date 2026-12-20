@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 
-import { createTeamHubAgentWakeStream } from "../../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js";
+import {
+  CONTEXT_DISPATCH_CONCURRENCY,
+  createTeamHubAgentWakeStream,
+} from "../../../../src/agent/agent-features/inbox-source/teamhub-agent-wake-stream.js";
 
 const deferred = () => {
   let resolve!: () => void;
@@ -100,21 +103,31 @@ it("bounds active Context callbacks, folds overflow once and drops queued work o
   const stream = fixture({ onRunWake() {}, onContextChanged, onReconcile });
   try {
     await stream.emit(
-      [0, 1, 2, 3].map((key) => changed(`active-${key}`)).join(""),
+      Array.from({ length: CONTEXT_DISPATCH_CONCURRENCY }, (_, key) =>
+        changed(`active-${key}`),
+      ).join(""),
     );
-    await vi.waitFor(() => expect(onContextChanged).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() =>
+      expect(onContextChanged).toHaveBeenCalledTimes(
+        CONTEXT_DISPATCH_CONCURRENCY,
+      ),
+    );
     await stream.emit(
       Array.from({ length: 1_000 }, (_, key) => changed(`queued-${key}`)).join(
         "",
       ),
     );
     await vi.waitFor(() => expect(onReconcile).toHaveBeenCalledOnce());
-    expect(onContextChanged).toHaveBeenCalledTimes(4);
+    expect(onContextChanged).toHaveBeenCalledTimes(
+      CONTEXT_DISPATCH_CONCURRENCY,
+    );
     const closing = stream.handle.close();
     await vi.waitFor(() => expect(stream.cancel).toHaveBeenCalledOnce());
     blocked.resolve();
     await closing;
-    expect(onContextChanged).toHaveBeenCalledTimes(4);
+    expect(onContextChanged).toHaveBeenCalledTimes(
+      CONTEXT_DISPATCH_CONCURRENCY,
+    );
     expect(onReconcile).toHaveBeenCalledOnce();
   } finally {
     blocked.resolve();
