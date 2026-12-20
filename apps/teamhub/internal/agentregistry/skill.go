@@ -26,6 +26,14 @@ var (
 	ErrSkillManifestInactive = errors.New("skill manifest is not active")
 	// ErrSkillManifestNotCurrent reports a platform Skill version that is not its current one.
 	ErrSkillManifestNotCurrent = errors.New("platform skill accepts only its current latest manifest version")
+	// ErrSkillDeleteForbidden reports an attempt to delete a platform Skill or an unauthorized workspace Skill.
+	ErrSkillDeleteForbidden = errors.New("skill cannot be deleted by this caller")
+	// ErrSkillDefaultImmutable reports an attempt to edit or fork a managed platform default Skill.
+	ErrSkillDefaultImmutable = errors.New("built-in default skill cannot be modified")
+	// ErrSkillAlreadyExists reports an active personal Skill with the same slug when overwrite was not requested.
+	ErrSkillAlreadyExists = errors.New("a personal skill with this name already exists")
+	// ErrLocalSkillScriptsConfirmRequired reports an imported local Skill containing runnable scripts without explicit confirmation.
+	ErrLocalSkillScriptsConfirmRequired = errors.New("importing a local skill with scripts requires confirmation")
 	// Skill files and PostgreSQL cannot commit atomically; when the outcome is unknown, keep objects that a manifest may already reference.
 	errSkillCommitOutcomeUnknown = errors.New("skill package metadata commit outcome is unknown")
 )

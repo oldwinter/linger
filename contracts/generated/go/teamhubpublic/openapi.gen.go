@@ -8672,6 +8672,60 @@ func (e LocalSkillCandidateImportability) Valid() bool {
 	}
 }
 
+// Defines values for LocalSkillImportRequestOnConflict.
+const (
+	LocalSkillImportConflictError      LocalSkillImportRequestOnConflict = "error"
+	LocalSkillImportConflictNewVersion LocalSkillImportRequestOnConflict = "new_version"
+)
+
+// Valid indicates whether the value is a known member of the LocalSkillImportRequestOnConflict enum.
+func (e LocalSkillImportRequestOnConflict) Valid() bool {
+	switch e {
+	case LocalSkillImportConflictError:
+		return true
+	case LocalSkillImportConflictNewVersion:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSkillImportRequestRuntimeType.
+const (
+	LocalSkillImportRequestRuntimeAntigravity LocalSkillImportRequestRuntimeType = "antigravity"
+	LocalSkillImportRequestRuntimeClaude      LocalSkillImportRequestRuntimeType = "claude"
+	LocalSkillImportRequestRuntimeCodex       LocalSkillImportRequestRuntimeType = "codex"
+	LocalSkillImportRequestRuntimeCursor      LocalSkillImportRequestRuntimeType = "cursor"
+	LocalSkillImportRequestRuntimeGemini      LocalSkillImportRequestRuntimeType = "gemini"
+	LocalSkillImportRequestRuntimeHermes      LocalSkillImportRequestRuntimeType = "hermes"
+	LocalSkillImportRequestRuntimeOpencode    LocalSkillImportRequestRuntimeType = "opencode"
+	LocalSkillImportRequestRuntimePi          LocalSkillImportRequestRuntimeType = "pi"
+)
+
+// Valid indicates whether the value is a known member of the LocalSkillImportRequestRuntimeType enum.
+func (e LocalSkillImportRequestRuntimeType) Valid() bool {
+	switch e {
+	case LocalSkillImportRequestRuntimeAntigravity:
+		return true
+	case LocalSkillImportRequestRuntimeClaude:
+		return true
+	case LocalSkillImportRequestRuntimeCodex:
+		return true
+	case LocalSkillImportRequestRuntimeCursor:
+		return true
+	case LocalSkillImportRequestRuntimeGemini:
+		return true
+	case LocalSkillImportRequestRuntimeHermes:
+		return true
+	case LocalSkillImportRequestRuntimeOpencode:
+		return true
+	case LocalSkillImportRequestRuntimePi:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSkillScanRuntimeType.
 const (
 	LocalSkillScanRuntimeAntigravity LocalSkillScanRuntimeType = "antigravity"
@@ -26818,6 +26872,36 @@ type LocalSkillCandidate struct {
 // LocalSkillCandidateImportability defines model for LocalSkillCandidate.Importability.
 type LocalSkillCandidateImportability string
 
+// LocalSkillImportRequest defines model for LocalSkillImportRequest.
+type LocalSkillImportRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id `json:"agent_id,omitempty"`
+
+	// ConfirmScripts Must be true to import a local Skill whose package includes runnable scripts.
+	ConfirmScripts        *bool   `json:"confirm_scripts,omitempty"`
+	ExpectedPackageSha256 *string `json:"expected_package_sha256,omitempty"`
+
+	// OnConflict Behavior when an active personal Skill with the same slug already exists in the caller's Library. Defaults to error.
+	OnConflict  *LocalSkillImportRequestOnConflict `json:"on_conflict,omitempty"`
+	RuntimeType LocalSkillImportRequestRuntimeType `json:"runtime_type"`
+	SkillName   string                             `json:"skill_name"`
+}
+
+// LocalSkillImportRequestOnConflict Behavior when an active personal Skill with the same slug already exists in the caller's Library. Defaults to error.
+type LocalSkillImportRequestOnConflict string
+
+// LocalSkillImportRequestRuntimeType defines model for LocalSkillImportRequest.RuntimeType.
+type LocalSkillImportRequestRuntimeType string
+
+// LocalSkillImportResult defines model for LocalSkillImportResult.
+type LocalSkillImportResult struct {
+	Binding  *AgentSkillBinding `json:"binding,omitempty"`
+	Manifest SkillManifest      `json:"manifest"`
+
+	// UpdatedExisting True when the import published a new SemVer version on an existing personal Skill with the same slug.
+	UpdatedExisting bool `json:"updated_existing"`
+}
+
 // LocalSkillScan defines model for LocalSkillScan.
 type LocalSkillScan struct {
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -36971,6 +37055,12 @@ type SearchLocalModelsHubParamsHub string
 // SearchLocalModelsHubParamsFormat defines parameters for SearchLocalModelsHub.
 type SearchLocalModelsHubParamsFormat string
 
+// ImportLocalSkillParams defines parameters for ImportLocalSkill.
+type ImportLocalSkillParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetLocalComputerPerfRollupParams defines parameters for GetLocalComputerPerfRollup.
 type GetLocalComputerPerfRollupParams struct {
 	Window *GetLocalComputerPerfRollupParamsWindow `form:"window,omitempty" json:"window,omitempty"`
@@ -37137,6 +37227,15 @@ type ListTenantSideChatsParams struct {
 type ListSkillManifestsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// PublishSkillManifestParams defines parameters for PublishSkillManifest.
+type PublishSkillManifestParams struct {
+	// SkillId Optional existing Skill identity to publish a new version for or fork privately.
+	SkillId *SkillIdentifier `form:"skill_id,omitempty" json:"skill_id,omitempty"`
+
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
 // GetLiveStudioTimelapseParams defines parameters for GetLiveStudioTimelapse.
@@ -38004,6 +38103,9 @@ type SetSavingsReferenceModelJSONRequestBody = SavingsReferenceModelRequest
 // ActOnLocalComputerRuntimeSetupJSONRequestBody defines body for ActOnLocalComputerRuntimeSetup for application/json ContentType.
 type ActOnLocalComputerRuntimeSetupJSONRequestBody = RuntimeSetupRequest
 
+// ImportLocalSkillJSONRequestBody defines body for ImportLocalSkill for application/json ContentType.
+type ImportLocalSkillJSONRequestBody = LocalSkillImportRequest
+
 // ScanLocalSkillsJSONRequestBody defines body for ScanLocalSkills for application/json ContentType.
 type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
 
@@ -38147,6 +38249,9 @@ type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
 // PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
 type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
+
+// PublishSkillManifestMultipartRequestBody defines body for PublishSkillManifest for multipart/form-data ContentType.
+type PublishSkillManifestMultipartRequestBody = AgentSkillPackageUploadRequest
 
 // PutPersonalStyleProfileJSONRequestBody defines body for PutPersonalStyleProfile for application/json ContentType.
 type PutPersonalStyleProfileJSONRequestBody = PersonalStyleProfilePutRequest

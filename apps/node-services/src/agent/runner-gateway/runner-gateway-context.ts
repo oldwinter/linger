@@ -4,6 +4,8 @@ import type {
   AgentCliCredentialStored,
   AgentToDaemonEnvelope,
   CapabilitySkillsFailed,
+  CapabilitySkillsPackageFailed,
+  CapabilitySkillsPackaged,
   CapabilitySkillsScanned,
   DaemonToAgentEnvelope,
   DebugInspect,
@@ -79,7 +81,9 @@ export type AgentCliCredentialOutcome =
 
 export type LocalSkillOutcome =
   | CapabilitySkillsScanned
-  | CapabilitySkillsFailed;
+  | CapabilitySkillsFailed
+  | CapabilitySkillsPackaged
+  | CapabilitySkillsPackageFailed;
 
 export interface LocalContextRunIdentity {
   readonly computerId: string;

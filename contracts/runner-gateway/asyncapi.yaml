@@ -20,7 +20,7 @@ info:
     Messages come in coarse families distinguished by one field: prepare and
     prepared (target operation or provider), cancel (target operation,
     model_invoke or local_tts_stream), execute and executed (kind
-    session_compact, model_invoke, computer_tool, skills_scan, browser_connect,
+    session_compact, model_invoke, computer_tool, skills_scan, skills_package, browser_connect,
     computer_permission, local_models, local_models_kit, local_speech_action,
     local_asr_transcribe, local_tts_action, local_tts_synthesize,
     local_tts_stream, model_source, download_source, runtime_setup,
@@ -284,6 +284,10 @@ info:
     The service sends worktree_isolation only to Computer 0.82.0 and later, and
     the Daemon attaches RunResult.worktree_summary only after a runner.welcome
     whose service_features names agent_task_worktree.
+    execute with kind skills_package validates and archives one whitelisted
+    user-level Runtime Skill directory into a bounded ZIP payload for import
+    into TeamHub. The service sends skills_package only to Computer 0.85.0 and
+    later so older Computers never close their connection on an unknown kind.
 x-frame-limits:
   maxBytes: 4194304
   maxDepth: 32

@@ -74,6 +74,7 @@ type LocalComputerHttpStatus =
   | 405
   | 409
   | 410
+  | 413
   | 429
   | 501
   | 502
@@ -95,6 +96,7 @@ export class LocalComputerHttpError extends Error {
 export interface LocalComputerRouteHandlers {
   removeLocalComputer(context: Context): Promise<Response> | Response;
   scanLocalComputerSkills(context: Context): Promise<Response> | Response;
+  packageLocalComputerSkill(context: Context): Promise<Response> | Response;
   getLocalComputerBrowserConnection(
     context: Context,
   ): Promise<Response> | Response;
@@ -270,6 +272,42 @@ export const createLocalComputerRouteHandlers = (options: {
             ? { manifest_excerpt: item.manifestExcerpt }
             : {}),
         })),
+      });
+    } catch (error) {
+      throw localSkillRequestError(error);
+    }
+  },
+  packageLocalComputerSkill: async (context) => {
+    const management = requireLocalSkillPackageManagement(
+      options.localComputerManagement,
+    );
+    const body = parseLocalSkillPackageRequest(
+      await options.readJsonBody(context),
+    );
+    try {
+      const result = await management.packageLocalSkill({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        commandId: body.request_id,
+        runtimeType: body.runtime_type,
+        skillName: body.skill_name,
+        ...(body.expected_package_sha256
+          ? { expectedPackageSha256: body.expected_package_sha256 }
+          : {}),
+        expiresAt: body.expires_at,
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, {
+        computer_id: result.computerId,
+        runtime_type: result.runtimeType,
+        skill_name: result.skillName,
+        description: result.description,
+        package_sha256: result.packageSha256,
+        file_count: result.fileCount,
+        size_bytes: result.sizeBytes,
+        risk_flags: [...result.riskFlags],
+        archive_zip_base64: result.archiveZipBase64,
       });
     } catch (error) {
       throw localSkillRequestError(error);
@@ -2923,10 +2961,17 @@ export const registerLocalComputerCompatibilityRoutes = (
     `${inventoryPath}/:computerId/skill-scans`,
     handlers.scanLocalComputerSkills,
   );
+  app.post(
+    `${inventoryPath}/:computerId/skill-packages`,
+    handlers.packageLocalComputerSkill,
+  );
   app.all(`${inventoryPath}/:computerId`, (context) =>
     methodNotAllowed(context, "DELETE"),
   );
   app.all(`${inventoryPath}/:computerId/skill-scans`, (context) =>
+    methodNotAllowed(context, "POST"),
+  );
+  app.all(`${inventoryPath}/:computerId/skill-packages`, (context) =>
     methodNotAllowed(context, "POST"),
   );
 };
@@ -2958,6 +3003,76 @@ const requireLocalSkillManagement = (
   }
   return available as LocalComputerManagement &
     Required<Pick<LocalComputerManagement, "scanLocalSkills">>;
+};
+
+const requireLocalSkillPackageManagement = (
+  management: LocalComputerManagement | undefined,
+): LocalComputerManagement &
+  Required<Pick<LocalComputerManagement, "packageLocalSkill">> => {
+  const available = requireLocalComputerManagement(management);
+  if (!available.packageLocalSkill) {
+    throw new LocalComputerHttpError(
+      503,
+      "local_skill_catalog_unavailable",
+      "Local Skill catalog is unavailable",
+    );
+  }
+  return available as LocalComputerManagement &
+    Required<Pick<LocalComputerManagement, "packageLocalSkill">>;
+};
+
+const LOCAL_SKILL_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const LOCAL_SKILL_SHA256_PATTERN = /^[a-f0-9]{64}$/;
+
+const parseLocalSkillPackageRequest = (value: unknown) => {
+  if (!isRecord(value)) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_local_skill_package",
+      "Local Skill package request is invalid",
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (
+      key !== "request_id" &&
+      key !== "runtime_type" &&
+      key !== "skill_name" &&
+      key !== "expected_package_sha256" &&
+      key !== "expires_at"
+    ) {
+      throw new LocalComputerHttpError(
+        400,
+        "invalid_local_skill_package",
+        "Local Skill package request is invalid",
+      );
+    }
+  }
+  const expectedSha = value.expected_package_sha256;
+  if (
+    !isProtocolId(value.request_id) ||
+    !isSupportedLocalRuntimeType(value.runtime_type) ||
+    typeof value.skill_name !== "string" ||
+    value.skill_name.length > 64 ||
+    value.skill_name.includes("--") ||
+    !LOCAL_SKILL_NAME_PATTERN.test(value.skill_name) ||
+    !isTimestamp(value.expires_at) ||
+    (expectedSha !== undefined &&
+      (typeof expectedSha !== "string" ||
+        !LOCAL_SKILL_SHA256_PATTERN.test(expectedSha)))
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "invalid_local_skill_package",
+      "Local Skill package request is invalid",
+    );
+  }
+  return {
+    request_id: value.request_id,
+    runtime_type: value.runtime_type,
+    skill_name: value.skill_name,
+    ...(expectedSha ? { expected_package_sha256: expectedSha } : {}),
+    expires_at: value.expires_at,
+  };
 };
 
 const parseLocalSkillScanRequest = (value: unknown) => {
@@ -3166,9 +3281,20 @@ const localSkillRequestError = (error: unknown): Error => {
     );
   }
   if (error instanceof LocalSkillOperationError) {
-    const status: LocalComputerHttpStatus = error.code.includes("UPLOAD")
-      ? 502
-      : 409;
+    let status: LocalComputerHttpStatus = 409;
+    if (error.code.includes("UPLOAD")) {
+      status = 502;
+    } else if (error.code === "LOCAL_SKILL_NOT_FOUND") {
+      status = 404;
+    } else if (error.code === "LOCAL_SKILL_LIMIT_EXCEEDED") {
+      status = 413;
+    } else if (
+      error.code === "LOCAL_SKILL_PATH_UNSAFE" ||
+      error.code === "LOCAL_SKILL_COMMAND_INVALID" ||
+      error.code === "LOCAL_SKILL_MANIFEST_INVALID"
+    ) {
+      status = 400;
+    }
     return new LocalComputerHttpError(status, error.code, error.message);
   }
   return error instanceof Error

@@ -37,6 +37,10 @@ func (r *recordingLocalComputers) ScanLocalSkills(_ context.Context, _ roomagent
 	return roomagent.LocalSkillScan{}, roomagent.ErrLocalSkillCapabilityUnavailable
 }
 
+func (r *recordingLocalComputers) PackageLocalSkill(_ context.Context, _ roomagent.LocalSkillPackageCommand) (roomagent.LocalSkillPackageArchive, error) {
+	return roomagent.LocalSkillPackageArchive{}, roomagent.ErrLocalSkillCapabilityUnavailable
+}
+
 func (r *recordingLocalComputers) ConnectLocalBrowser(_ context.Context, _ roomagent.LocalBrowserConnectionCommand) (roomagent.LocalBrowserConnectionStatus, error) {
 	return roomagent.LocalBrowserConnectionStatus{}, roomagent.ErrLocalBrowserUnsupported
 }

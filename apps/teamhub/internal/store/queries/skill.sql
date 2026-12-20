@@ -141,3 +141,95 @@ WHERE skill.skill_id=sqlc.arg(skill_id)::text
             OR skill.owner_actor_id=sqlc.arg(caller_actor_id)::text))
       OR (skill.owner_kind='platform' AND skill.tenant_id IS NULL)
   );
+
+-- name: GetSkillManagementIdentityForUpdate :one
+SELECT owner_kind,
+       COALESCE(tenant_id,'')::text AS tenant_id,
+       name,
+       access_scope,
+       COALESCE(owner_actor_id,'')::text AS owner_actor_id,
+       COALESCE(created_by_actor_id,'')::text AS created_by_actor_id,
+       cardinality(default_agent_types)::integer AS default_agent_type_count
+FROM skills
+WHERE skill_id=sqlc.arg(skill_id)::text
+FOR UPDATE;
+
+-- name: GetLatestActiveSkillManifestVersion :one
+SELECT manifest.manifest_version,
+       manifest.config_schema,
+       manifest.state
+FROM skill_manifests manifest
+WHERE manifest.skill_id=sqlc.arg(skill_id)::text
+  AND manifest.package_state='sealed'
+  AND manifest.state IN ('active','disabled')
+ORDER BY manifest.created_at DESC, manifest.manifest_version COLLATE "C" DESC
+LIMIT 1;
+
+-- name: FindActiveOwnedSkillByNameForUpdate :one
+SELECT skill.skill_id,
+       skill.name
+FROM skills skill
+WHERE skill.owner_kind='tenant'
+  AND skill.tenant_id=sqlc.arg(tenant_id)::text
+  AND skill.access_scope='owner'
+  AND skill.owner_actor_id=sqlc.arg(owner_actor_id)::text
+  AND skill.name=sqlc.arg(name)::text
+  AND EXISTS (
+      SELECT 1 FROM skill_manifests manifest
+      WHERE manifest.skill_id=skill.skill_id
+        AND manifest.package_state='sealed'
+        AND manifest.state IN ('active','disabled')
+  )
+ORDER BY skill.created_at DESC, skill.skill_id COLLATE "C" DESC
+LIMIT 1
+FOR UPDATE OF skill;
+
+-- name: PlatformDefaultSkillNameExists :one
+SELECT EXISTS (
+    SELECT 1 FROM skills skill
+    JOIN skill_manifests manifest
+      ON manifest.manifest_id=skill.latest_manifest_id
+     AND manifest.skill_id=skill.skill_id
+    WHERE skill.owner_kind='platform'
+      AND cardinality(skill.default_agent_types)>0
+      AND skill.name=sqlc.arg(name)::text
+      AND manifest.package_state='sealed'
+      AND manifest.state='active'
+);
+
+-- name: GetSkillManifestRow :one
+SELECT skill.skill_id,
+       manifest.manifest_version,
+       skill.name,
+       manifest.description,
+       manifest.config_schema,
+       manifest.content_hash,
+       manifest.file_count,
+       manifest.size_bytes,
+       CASE WHEN manifest.state='active' THEN 'active' ELSE 'disabled' END AS availability,
+       skill.access_scope,
+       skill.owner_actor_id,
+       COALESCE(manifest.created_by_actor_id,sqlc.arg(caller_actor_id)::text) AS created_by_actor_id,
+       manifest.created_at,
+       manifest.sealed_at
+FROM skills skill
+JOIN skill_manifests manifest
+  ON manifest.skill_id=skill.skill_id
+ AND manifest.manifest_version=sqlc.arg(manifest_version)::text
+ AND manifest.package_state='sealed'
+ AND manifest.state IN ('active','disabled')
+WHERE skill.skill_id=sqlc.arg(skill_id)::text;
+
+-- name: HasNonRevokedSkillManifest :one
+SELECT EXISTS (
+    SELECT 1 FROM skill_manifests
+    WHERE skill_id=sqlc.arg(skill_id)::text
+      AND package_state='sealed'
+      AND state IN ('active','disabled')
+);
+
+-- name: RevokeSkillManifests :exec
+UPDATE skill_manifests
+SET state='revoked'
+WHERE skill_id=sqlc.arg(skill_id)::text
+  AND state<>'revoked';

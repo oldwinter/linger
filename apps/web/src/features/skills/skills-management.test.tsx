@@ -987,12 +987,13 @@ describe("SkillsSettingsPage", () => {
 
     expect(await screen.findByText("/architect")).toBeVisible();
     expect(screen.getByText("/blast-radius")).toBeVisible();
-    // Duplicate harness badge and misleading Package-ready copy are gone.
+    // Duplicate harness badge and misleading Package-ready copy are gone, and
+    // ready local Skills expose direct Import to Library actions.
     expect(screen.queryByText("Codex")).toBeNull();
     expect(screen.queryByText("Package-ready")).toBeNull();
     expect(
-      screen.getAllByText("Inherited natively (read-only)").length,
-    ).toBeGreaterThan(0);
+      screen.getAllByRole("button", { name: "Import to Library" }),
+    ).toHaveLength(2);
 
     // Filtering displays m / n count.
     fireEvent.change(

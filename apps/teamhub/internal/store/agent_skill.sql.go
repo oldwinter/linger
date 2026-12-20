@@ -356,6 +356,40 @@ func (q *Queries) GetUnifiedSkillIdentityForUpdate(ctx context.Context, skillID 
 	return i, err
 }
 
+const listActiveAgentSkillBindingAgentIDsBySkill = `-- name: ListActiveAgentSkillBindingAgentIDsBySkill :many
+SELECT agent_actor_id
+FROM agent_skill_bindings
+WHERE tenant_id=$1::text
+  AND skill_id=$2::text
+  AND deleted_at IS NULL
+ORDER BY agent_actor_id COLLATE "C"
+`
+
+type ListActiveAgentSkillBindingAgentIDsBySkillParams struct {
+	TenantID string `json:"tenant_id"`
+	SkillID  string `json:"skill_id"`
+}
+
+func (q *Queries) ListActiveAgentSkillBindingAgentIDsBySkill(ctx context.Context, arg ListActiveAgentSkillBindingAgentIDsBySkillParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listActiveAgentSkillBindingAgentIDsBySkill, arg.TenantID, arg.SkillID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var agent_actor_id string
+		if err := rows.Scan(&agent_actor_id); err != nil {
+			return nil, err
+		}
+		items = append(items, agent_actor_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentSkillBindings = `-- name: ListAgentSkillBindings :many
 SELECT binding.id,binding.tenant_id,binding.agent_actor_id,binding.skill_id,
        binding.manifest_version,binding.enabled,binding.config,

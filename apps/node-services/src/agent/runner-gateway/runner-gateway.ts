@@ -61,6 +61,8 @@ import {
   type LocalRuntimeSetupCommand,
   type LocalRuntimeSetupStatus,
   type LocalRuntimeType,
+  type LocalSkillPackageArchive,
+  type LocalSkillPackageCommand,
   type LocalSkillScanCommand,
   type LocalSkillScanResult,
   normalizeLocalPiModel,
@@ -867,6 +869,12 @@ export class RunnerGateway
     command: LocalSkillScanCommand,
   ): Promise<LocalSkillScanResult> {
     return this.#capabilities.scanLocalSkills(command);
+  }
+
+  async packageLocalSkill(
+    command: LocalSkillPackageCommand,
+  ): Promise<LocalSkillPackageArchive> {
+    return this.#capabilities.packageLocalSkill(command);
   }
 
   async actOnLocalModels(

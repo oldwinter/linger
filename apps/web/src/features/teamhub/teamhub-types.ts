@@ -164,6 +164,10 @@ export type TeamHubAgentSkillBindingPutRequest =
 export type TeamHubLocalSkillScan = components["schemas"]["LocalSkillScan"];
 export type TeamHubLocalSkillCandidate =
   components["schemas"]["LocalSkillCandidate"];
+export type TeamHubLocalSkillImportRequest =
+  components["schemas"]["LocalSkillImportRequest"];
+export type TeamHubLocalSkillImportResult =
+  components["schemas"]["LocalSkillImportResult"];
 export type TeamHubDocument = components["schemas"]["Document"];
 export type TeamHubDocumentContentRole =
   components["schemas"]["DocumentContentRoleV2"];

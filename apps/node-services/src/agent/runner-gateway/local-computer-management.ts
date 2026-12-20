@@ -298,6 +298,12 @@ export const FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION = "0.83.0";
 // on `execute:local_tts_synthesize` for local voice cloning.
 export const FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION = "0.84.0";
 
+// The first release that handles `execute:skills_package` to validate and
+// package a whitelisted local Runtime Skill directory into a bounded ZIP
+// archive for import into TeamHub. Older Computers reject unknown execute kinds
+// and close the connection.
+export const FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION = "0.85.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */
@@ -432,6 +438,10 @@ export interface LocalComputerManagement {
     command: LocalSkillScanCommand,
   ): Promise<LocalSkillScanResult>;
 
+  packageLocalSkill?(
+    command: LocalSkillPackageCommand,
+  ): Promise<LocalSkillPackageArchive>;
+
   connectLocalBrowser?(
     command: LocalBrowserConnectionCommand,
   ): Promise<LocalBrowserConnectionStatus>;
@@ -522,6 +532,30 @@ export interface LocalSkillScanCommand {
   readonly runtimeType: LocalRuntimeType;
   readonly expiresAt: string;
   readonly signal?: AbortSignal;
+}
+
+export interface LocalSkillPackageCommand {
+  readonly tenantId: string;
+  readonly ownerActorId: string;
+  readonly computerId: string;
+  readonly commandId: string;
+  readonly runtimeType: LocalRuntimeType;
+  readonly skillName: string;
+  readonly expectedPackageSha256?: string;
+  readonly expiresAt: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface LocalSkillPackageArchive {
+  readonly computerId: string;
+  readonly runtimeType: LocalRuntimeType;
+  readonly skillName: string;
+  readonly description: string;
+  readonly packageSha256: string;
+  readonly fileCount: number;
+  readonly sizeBytes: number;
+  readonly riskFlags: readonly string[];
+  readonly archiveZipBase64: string;
 }
 
 export type LocalBrowserConnectionStatus = BrowserConnectionStatus;

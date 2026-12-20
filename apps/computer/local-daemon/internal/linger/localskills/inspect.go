@@ -5,11 +5,13 @@ import (
 
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -25,6 +27,7 @@ const (
 	maxFiles                = 256
 	maxFileBytes            = 8 * 1024 * 1024
 	maxTotalBytes           = 32 * 1024 * 1024
+	maxImportArchiveBytes   = 2_700_000
 	maxPathBytes            = 1024
 	maxDepth                = 16
 	maxManifestExcerptBytes = 16 * 1024
@@ -247,6 +250,9 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 		if len(content) > maxFileBytes {
 			return &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill contains an oversized file"}
 		}
+		if isCompiledBinaryFile(relative, content) {
+			return &catalogError{Code: "LOCAL_SKILL_BINARY_UNSUPPORTED", Message: "Local Skill contains a compiled binary executable and cannot be imported"}
+		}
 		if *total+int64(len(content)) > maxTotalBytes {
 			return &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill exceeds the total size limit"}
 		}
@@ -358,9 +364,15 @@ func assertSafeStat(info fs.FileInfo, currentUID int) error {
 	return nil
 }
 
-func validateRelativePath(path string) error {
-	segments := strings.Split(path, "/")
-	unsafe := path == "" || norm.NFC.String(path) != path || len([]byte(path)) > maxPathBytes || len(segments) > maxDepth
+func validateRelativePath(relativePath string) error {
+	segments := strings.Split(relativePath, "/")
+	unsafe := relativePath == "" || norm.NFC.String(relativePath) != relativePath || len([]byte(relativePath)) > maxPathBytes || len(segments) > maxDepth
+	for index := range len(relativePath) {
+		if relativePath[index] < ' ' || relativePath[index] > '~' {
+			unsafe = true
+			break
+		}
+	}
 	for _, segment := range segments {
 		if segment == "" || segment == "." || segment == ".." || strings.IndexFunc(segment, unicode.IsControl) >= 0 {
 			unsafe = true
@@ -369,7 +381,55 @@ func validateRelativePath(path string) error {
 	if unsafe {
 		return &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
+	for _, segment := range segments {
+		if strings.HasPrefix(segment, ".") || isSecretFileName(segment) {
+			return &catalogError{Code: "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED", Message: "Local Skill contains a hidden or secret file that cannot be imported"}
+		}
+	}
 	return nil
+}
+
+func isSecretFileName(segment string) bool {
+	lower := strings.ToLower(segment)
+	switch lower {
+	case "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+		"credentials.json", "service-account.json",
+		"secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
+		"authorized_keys", "known_hosts":
+		return true
+	}
+	switch path.Ext(lower) {
+	case ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx":
+		return true
+	}
+	return false
+}
+
+func isCompiledBinaryFile(relativePath string, content []byte) bool {
+	switch strings.ToLower(path.Ext(relativePath)) {
+	case ".exe", ".dll", ".dylib", ".so", ".com", ".msi", ".bin", ".elf", ".macho", ".class", ".wasm":
+		return true
+	}
+	if len(content) >= 4 {
+		// ELF executable / shared library.
+		if bytes.HasPrefix(content, []byte{0x7f, 'E', 'L', 'F'}) {
+			return true
+		}
+		// Mach-O 32/64-bit and universal binary headers.
+		magic := binary.BigEndian.Uint32(content[:4])
+		switch magic {
+		case 0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe:
+			return true
+		}
+	}
+	// Windows PE executable (DOS header + PE\0\0 signature).
+	if len(content) >= 64 && content[0] == 'M' && content[1] == 'Z' {
+		offset := binary.LittleEndian.Uint32(content[60:64])
+		if offset <= uint32(len(content)-4) && bytes.Equal(content[offset:offset+4], []byte{'P', 'E', 0, 0}) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSupportedPackagePath(path string) bool {

@@ -1128,6 +1128,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-imports": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Import one scanned user-level local Runtime Skill into the caller's TeamHub Skill Library.
+     * @description Asks the owned online Local Computer to validate and package one whitelisted local Skill directory, then verifies and publishes it as a personal Skill Manifest version in TeamHub. Optionally binds the imported Skill to a Sponsor-owned Agent atomically.
+     */
+    post: operations["importLocalSkill"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection": {
     parameters: {
       query?: never;
@@ -4484,8 +4507,35 @@ export interface paths {
     /** List non-deleted immutable Skill Package versions in the Tenant market. */
     get: operations["listSkillManifests"];
     put?: never;
-    post?: never;
+    /**
+     * Publish a standalone personal Skill Manifest version without requiring an Agent binding.
+     * @description Validates a Skill ZIP or SKILL.md upload and publishes a new immutable version directly into the caller's Skill Library. When skill_id is supplied, updates that personal Skill or forks a shared optional platform or workspace Skill into the caller's private identity.
+     */
+    post: operations["publishSkillManifest"];
     delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Archive and revoke a custom Skill from the Skill Library and remove its active Agent bindings.
+     * @description Soft-deletes active Agent bindings referencing this custom Skill and marks all of its immutable Manifest versions as revoked so it no longer appears in the Library, Agent bindings, or slash selectors. Built-in and platform Skills cannot be deleted.
+     */
+    delete: operations["deleteSkillManifest"];
     options?: never;
     head?: never;
     patch?: never;
@@ -13401,6 +13451,92 @@ export interface components {
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
+    LocalSkillImportRequest: {
+      /** @enum {string} */
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
+      skill_name: string;
+      expected_package_sha256?: string;
+      /** @description Must be true to import a local Skill whose package includes runnable scripts. */
+      confirm_scripts?: boolean;
+      /**
+       * @description Behavior when an active personal Skill with the same slug already exists in the caller's Library. Defaults to error.
+       * @enum {string}
+       */
+      on_conflict?: "error" | "new_version";
+      /** @description Optional Sponsor-owned Agent to bind the imported Skill to immediately. */
+      agent_id?: components["schemas"]["Id"];
+    };
+    /**
+     * @description Mutable Tenant-market availability kept outside the immutable Package payload. Disabled versions remain visible but cannot be selected for an enabled Binding or new Run Snapshot.
+     * @enum {string}
+     */
+    SkillManifestAvailability: "active" | "disabled";
+    SkillManifest: {
+      tenant_id: components["schemas"]["Id"];
+      skill_id: components["schemas"]["SkillIdentifier"];
+      manifest_version: components["schemas"]["ManifestVersion"];
+      /** @description Skill name, the same as package_name. */
+      name: string;
+      description: string;
+      /** @description JSON Schema describing non-secret configuration. It is TeamHub policy metadata and is not inferred from or merged with files in the Package. */
+      config_schema: {
+        [key: string]: unknown;
+      };
+      /** @description Agent Skills frontmatter name and logical Package directory name. */
+      package_name: string;
+      /** @description Deterministic digest of normalized paths and file content hashes. ZIP ordering, timestamps, compression, and an optional single wrapper directory do not affect it. */
+      package_sha256: string;
+      file_count: number;
+      /** Format: int64 */
+      size_bytes: number;
+      availability: components["schemas"]["SkillManifestAvailability"];
+      /**
+       * @description Authorization scope of the stable Skill identity.
+       * @enum {string}
+       */
+      access_scope: "platform" | "tenant" | "owner";
+      /** @description Present only when access_scope is owner. */
+      owner_actor_id?: components["schemas"]["Id"];
+      created_by_actor_id: components["schemas"]["Id"];
+      /** @description The creator; a sealed Manifest never changes. */
+      updated_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      /** @description The seal time; a sealed Manifest never changes. */
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    SkillRef: {
+      skill_id: components["schemas"]["SkillIdentifier"];
+      manifest_version: components["schemas"]["ManifestVersion"];
+    };
+    AgentSkillBinding: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      binding_version: number;
+      skill: components["schemas"]["SkillRef"];
+      enabled: boolean;
+      /** @description Frozen non-secret configuration validated against the selected Package Version. */
+      config: {
+        [key: string]: unknown;
+      };
+      updated_by_actor_id: components["schemas"]["Id"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    LocalSkillImportResult: {
+      manifest: components["schemas"]["SkillManifest"];
+      /** @description True when the import published a new SemVer version on an existing personal Skill with the same slug. */
+      updated_existing: boolean;
+      binding?: components["schemas"]["AgentSkillBinding"];
+    };
     /**
      * @description Which browser extension backs this user Chrome connection.
      * @enum {string}
@@ -16707,25 +16843,6 @@ export interface components {
       gateway_url: string;
       gateway_token: string;
       credential_expires_at: components["schemas"]["Timestamp"];
-    };
-    SkillRef: {
-      skill_id: components["schemas"]["SkillIdentifier"];
-      manifest_version: components["schemas"]["ManifestVersion"];
-    };
-    AgentSkillBinding: {
-      id: components["schemas"]["Id"];
-      tenant_id: components["schemas"]["Id"];
-      agent_actor_id: components["schemas"]["Id"];
-      /** Format: int64 */
-      binding_version: number;
-      skill: components["schemas"]["SkillRef"];
-      enabled: boolean;
-      /** @description Frozen non-secret configuration validated against the selected Package Version. */
-      config: {
-        [key: string]: unknown;
-      };
-      updated_by_actor_id: components["schemas"]["Id"];
-      updated_at: components["schemas"]["Timestamp"];
     };
     AgentSkillBindingList: {
       agent_actor_id: components["schemas"]["Id"];
@@ -20538,44 +20655,6 @@ export interface components {
     SlackConversationPage: {
       conversations: components["schemas"]["SlackConversation"][];
       next_cursor?: string;
-    };
-    /**
-     * @description Mutable Tenant-market availability kept outside the immutable Package payload. Disabled versions remain visible but cannot be selected for an enabled Binding or new Run Snapshot.
-     * @enum {string}
-     */
-    SkillManifestAvailability: "active" | "disabled";
-    SkillManifest: {
-      tenant_id: components["schemas"]["Id"];
-      skill_id: components["schemas"]["SkillIdentifier"];
-      manifest_version: components["schemas"]["ManifestVersion"];
-      /** @description Skill name, the same as package_name. */
-      name: string;
-      description: string;
-      /** @description JSON Schema describing non-secret configuration. It is TeamHub policy metadata and is not inferred from or merged with files in the Package. */
-      config_schema: {
-        [key: string]: unknown;
-      };
-      /** @description Agent Skills frontmatter name and logical Package directory name. */
-      package_name: string;
-      /** @description Deterministic digest of normalized paths and file content hashes. ZIP ordering, timestamps, compression, and an optional single wrapper directory do not affect it. */
-      package_sha256: string;
-      file_count: number;
-      /** Format: int64 */
-      size_bytes: number;
-      availability: components["schemas"]["SkillManifestAvailability"];
-      /**
-       * @description Authorization scope of the stable Skill identity.
-       * @enum {string}
-       */
-      access_scope: "platform" | "tenant" | "owner";
-      /** @description Present only when access_scope is owner. */
-      owner_actor_id?: components["schemas"]["Id"];
-      created_by_actor_id: components["schemas"]["Id"];
-      /** @description The creator; a sealed Manifest never changes. */
-      updated_by_actor_id: components["schemas"]["Id"];
-      created_at: components["schemas"]["Timestamp"];
-      /** @description The seal time; a sealed Manifest never changes. */
-      updated_at: components["schemas"]["Timestamp"];
     };
     SkillManifestPage: {
       items: components["schemas"]["SkillManifest"][];
@@ -28152,6 +28231,15 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
+    /** @description Uploaded content exceeds the configured V0 limit. */
+    PayloadTooLarge: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
     /** @description A configured upstream rejected the request or returned an invalid response. */
     BadGateway: {
       headers: {
@@ -28235,15 +28323,6 @@ export interface components {
     };
     /** @description The resource existed but was explicitly removed and cannot be reused. */
     Gone: {
-      headers: {
-        [name: string]: unknown;
-      };
-      content: {
-        "application/json": components["schemas"]["ErrorResponse"];
-      };
-    };
-    /** @description Uploaded content exceeds the configured V0 limit. */
-    PayloadTooLarge: {
       headers: {
         [name: string]: unknown;
       };
@@ -30227,6 +30306,42 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  importLocalSkill: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalSkillImportRequest"];
+      };
+    };
+    responses: {
+      /** @description Local Skill imported into the caller's Skill Library. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalSkillImportResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };
@@ -35889,6 +36004,68 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  publishSkillManifest: {
+    parameters: {
+      query?: {
+        /** @description Optional existing Skill identity to publish a new version for or fork privately. */
+        skill_id?: components["schemas"]["SkillIdentifier"];
+      };
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "multipart/form-data": components["schemas"]["AgentSkillPackageUploadRequest"];
+      };
+    };
+    responses: {
+      /** @description Immutable Skill Manifest published in the caller's Skill Library. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillManifest"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  deleteSkillManifest: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Custom Skill archived and unbound from active Agents. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   getSkillManifestContent: {

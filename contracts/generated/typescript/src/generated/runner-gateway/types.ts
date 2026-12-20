@@ -12,6 +12,7 @@ export type AgentToDaemonEnvelope =
   | AgentCliCredentialPut
   | DebugInspect
   | CapabilitySkillsScan
+  | CapabilitySkillsPackage
   | CapabilityBrowserConnect
   | CapabilityComputerPermission
   | CapabilityLocalModelsExecute
@@ -154,6 +155,24 @@ export type CapabilitySkillsScan = LocalSkillCommandIdentity & {
   kind: "skills_scan";
 };
 export type Timestamp = string;
+/**
+ * Ask an owned Local Computer to validate and package one user-level Runtime Skill directory as a bounded ZIP archive for import into the TeamHub Skill Library. Sent only to Computer 0.85.0 and later.
+ */
+export type CapabilitySkillsPackage = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "skills_package";
+  runtime_type:
+    | "codex"
+    | "claude"
+    | "pi"
+    | "antigravity"
+    | "gemini"
+    | "cursor"
+    | "opencode"
+    | "hermes";
+  skill_name: string;
+  expected_package_sha256?: string;
+};
 export type CapabilityBrowserConnect = LocalSkillCommandIdentity & {
   type: "execute";
   action:
@@ -811,6 +830,8 @@ export type DaemonToAgentEnvelope =
   | DebugInspected
   | CapabilitySkillsScanned
   | CapabilitySkillsFailed
+  | CapabilitySkillsPackaged
+  | CapabilitySkillsPackageFailed
   | CapabilityBrowserConnected
   | CapabilityBrowserFailed
   | CapabilityComputerPermissionSucceeded
@@ -1198,6 +1219,159 @@ export type CapabilitySkillsFailed = LocalSkillCommandIdentity & {
   scan_id?: Id;
   error: AgentRunnerError;
   kind: "skills_scan";
+  outcome: "failed";
+};
+/**
+ * Validated ZIP package bytes and canonical metadata for one imported local Runtime Skill.
+ */
+export type CapabilitySkillsPackaged = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "skills_package";
+  outcome: "succeeded";
+  runtime_type:
+    | "codex"
+    | "claude"
+    | "pi"
+    | "antigravity"
+    | "gemini"
+    | "cursor"
+    | "opencode"
+    | "hermes";
+  skill_name: string;
+  description: string;
+  package_sha256: string;
+  file_count: number;
+  size_bytes: number;
+  /**
+   * @maxItems 16
+   */
+  risk_flags:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+  archive_zip_base64: string;
+};
+/**
+ * Local Skill packaging failed safety, size, or availability checks on the Computer.
+ */
+export type CapabilitySkillsPackageFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  stage: "package";
+  skill_name?: string;
+  error: AgentRunnerError;
+  kind: "skills_package";
   outcome: "failed";
 };
 export type CapabilityBrowserConnected = LocalSkillCommandIdentity & {

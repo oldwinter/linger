@@ -150,3 +150,150 @@ components:
             ]
         expires_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+    LocalSkillPackageCommandRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id, runtime_type, skill_name, expires_at]
+      properties:
+        request_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        runtime_type:
+          type: string
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+          x-enum-varnames:
+            [
+              LocalSkillPackageCommandRuntimeCodex,
+              LocalSkillPackageCommandRuntimeClaude,
+              LocalSkillPackageCommandRuntimePi,
+              LocalSkillPackageCommandRuntimeAntigravity,
+              LocalSkillPackageCommandRuntimeGemini,
+              LocalSkillPackageCommandRuntimeCursor,
+              LocalSkillPackageCommandRuntimeOpencode,
+              LocalSkillPackageCommandRuntimeHermes,
+            ]
+        skill_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        expected_package_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        expires_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LocalSkillPackageArchive:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - runtime_type
+        - skill_name
+        - description
+        - package_sha256
+        - file_count
+        - size_bytes
+        - risk_flags
+        - archive_zip_base64
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        runtime_type:
+          type: string
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+          x-enum-varnames:
+            [
+              LocalSkillPackageArchiveRuntimeCodex,
+              LocalSkillPackageArchiveRuntimeClaude,
+              LocalSkillPackageArchiveRuntimePi,
+              LocalSkillPackageArchiveRuntimeAntigravity,
+              LocalSkillPackageArchiveRuntimeGemini,
+              LocalSkillPackageArchiveRuntimeCursor,
+              LocalSkillPackageArchiveRuntimeOpencode,
+              LocalSkillPackageArchiveRuntimeHermes,
+            ]
+        skill_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        description:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        package_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        file_count:
+          type: integer
+          minimum: 1
+          maximum: 256
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 33554432
+        risk_flags:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+        archive_zip_base64:
+          type: string
+          minLength: 1
+          maxLength: 3600000
+    LocalSkillImportRequest:
+      type: object
+      additionalProperties: false
+      required: [runtime_type, skill_name]
+      properties:
+        runtime_type:
+          type: string
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
+          x-enum-varnames:
+            [
+              LocalSkillImportRequestRuntimeCodex,
+              LocalSkillImportRequestRuntimeClaude,
+              LocalSkillImportRequestRuntimePi,
+              LocalSkillImportRequestRuntimeAntigravity,
+              LocalSkillImportRequestRuntimeGemini,
+              LocalSkillImportRequestRuntimeCursor,
+              LocalSkillImportRequestRuntimeOpencode,
+              LocalSkillImportRequestRuntimeHermes,
+            ]
+        skill_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        expected_package_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        confirm_scripts:
+          type: boolean
+          description: Must be true to import a local Skill whose package includes runnable scripts.
+        on_conflict:
+          type: string
+          enum: [error, new_version]
+          x-enum-varnames:
+            [LocalSkillImportConflictError, LocalSkillImportConflictNewVersion]
+          description: Behavior when an active personal Skill with the same slug already exists in the caller's Library. Defaults to error.
+        agent_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Sponsor-owned Agent to bind the imported Skill to immediately.
+    LocalSkillImportResult:
+      type: object
+      additionalProperties: false
+      required: [manifest, updated_existing]
+      properties:
+        manifest:
+          $ref: "./skills.yaml#/components/schemas/SkillManifest"
+        updated_existing:
+          type: boolean
+          description: True when the import published a new SemVer version on an existing personal Skill with the same slug.
+        binding:
+          $ref: "./skills.yaml#/components/schemas/AgentSkillBinding"

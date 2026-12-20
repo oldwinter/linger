@@ -103,6 +103,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/skill-packages": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Ask an owned Local Computer to validate and package one local Runtime Skill */
+    post: operations["packageLocalComputerSkill"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/local-model-actions": {
     parameters: {
       query?: never;
@@ -2309,6 +2330,43 @@ export interface components {
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
+    LocalSkillPackageCommandRequest: {
+      request_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
+      skill_name: string;
+      expected_package_sha256?: string;
+      expires_at: components["schemas"]["Timestamp"];
+    };
+    LocalSkillPackageArchive: {
+      computer_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
+      skill_name: string;
+      description: string;
+      package_sha256: string;
+      file_count: number;
+      /** Format: int64 */
+      size_bytes: number;
+      risk_flags: string[];
+      archive_zip_base64: string;
+    };
     /**
      * @description refresh asks the Computer to reread its library and send a snapshot; it names no model. upgrade_engine upgrades an installed model's inference engine in place without re-downloading its weights.
      * @enum {string}
@@ -4160,6 +4218,15 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
+    /** @description Uploaded content exceeds the configured V0 limit. */
+    PayloadTooLarge: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
     /** @description A configured upstream rejected the request or returned an invalid response. */
     BadGateway: {
       headers: {
@@ -4185,15 +4252,6 @@ export interface components {
       };
       content: {
         "application/json": components["schemas"]["DocumentInternalError"];
-      };
-    };
-    /** @description Uploaded content exceeds the configured V0 limit. */
-    PayloadTooLarge: {
-      headers: {
-        [name: string]: unknown;
-      };
-      content: {
-        "application/json": components["schemas"]["ErrorResponse"];
       };
     };
   };
@@ -4386,6 +4444,40 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  packageLocalComputerSkill: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalSkillPackageCommandRequest"];
+      };
+    };
+    responses: {
+      /** @description Validated ZIP package archive and canonical metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalSkillPackageArchive"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
     };
   };
