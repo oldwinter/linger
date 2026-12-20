@@ -1277,6 +1277,55 @@ var actionPolicyTable = map[string]ActionPolicy{
 		RequiresConfirmationCard: true,
 	},
 
+	// Side Chat CLI parity (Wave 2).
+	"side_chat_list": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"side_chat_compare": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"side_chat_create": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"side_chat_update": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"side_chat_recap": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
+	"side_chat_delete": {
+		Tier:                     ActionTierC,
+		ReadOnlySweepAllowed:     false,
+		TaskContextAllowed:       false,
+		ExternalNonOwnerAllowed:  false,
+		GeneralAgentAllowed:      false,
+		Stage1SensitiveWrite:     true,
+		RequiresConfirmationCard: true,
+	},
+
 	// Message pinning CLI parity (Wave 2).
 	"message_pins_list": {
 		Tier:                    ActionTierA,

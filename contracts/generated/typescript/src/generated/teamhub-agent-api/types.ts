@@ -89,6 +89,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/side-chats/list": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List Side Chats attached to the current or requested Room. */
+    post: operations["listAgentSideChats"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/side-chats/create": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create a bounded Side Chat attached to a Room. */
+    post: operations["createAgentSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/side-chats/update": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Rename, archive, restore, promote, or adjust a Side Chat. */
+    post: operations["updateAgentSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/side-chats/recap": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Post a reviewed Side Chat recap or bounded steer to its parent Room. */
+    post: operations["recapAgentSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/side-chats/compare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compare visible text in a parent Room and its Side Chat branch. */
+    post: operations["compareAgentSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/side-chats/delete": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request permanent deletion of a caller-owned /btw Side Cabin behind Sponsor confirmation. */
+    post: operations["deleteAgentSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/knowledge/search": {
     parameters: {
       query?: never;
@@ -4284,44 +4386,21 @@ export interface components {
       has_more: boolean;
       next_cursor?: string;
     };
-    /** @description One search over every source of the Human's knowledge index (Sessions, recordings, My pages, mail, Pocket Notes, the Profile, the published Wiki and Daily and Weekly reports), returned as two separately ranked lists, items (originals) and summaries (Wiki and reports). */
-    AgentKnowledgeSearchRequest: {
-      /** @description The distinctive phrase, entity, or term being asked about, keeping the current request's named project, person, or event. Do not add unrelated topics from earlier turns or put dates in the query text. */
-      query: string;
-      /** @description Up to six synonyms, translations or related terms the evidence may use instead of the query's words. Each is searched separately beside the query; always pass some when the query is a single wording. */
-      alternates?: string[];
-      /**
-       * Format: date
-       * @description Start of the period the asked records were made in, such as mail received in January; ranks sources and facts recorded then higher and excludes none.
-       */
-      dateFrom?: string;
-      /**
-       * Format: date
-       * @description End of the period the sources were recorded in; pair with dateFrom.
-       */
-      dateTo?: string;
-      /**
-       * Format: date
-       * @description Inclusive start of when the asked event happened, whenever it was recorded; ranks facts and sources from that period higher and excludes none.
-       */
-      eventFrom?: string;
-      /**
-       * Format: date
-       * @description Inclusive end of when the asked event happened; pair with eventFrom.
-       */
-      eventTo?: string;
-      /**
-       * Format: date
-       * @description Day a changing value or state is asked for, today for the current one; among similarly relevant results, those said shortly before that day rank a little higher and later ones remain.
-       */
-      asOf?: string;
-      /**
-       * @description Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
-       * @enum {string}
-       */
-      scope?: "originals" | "summaries";
-      /** @description Result page of the same search; a result with nextPage has more on that page. */
-      page?: number;
+    /**
+     * @default exclude
+     * @enum {string}
+     */
+    AgentSideChatEphemeralFilter: "exclude" | "only" | "include";
+    /**
+     * @description Side Chat variant.
+     * @enum {string}
+     */
+    AgentSideChatKind: "standard" | "btw";
+    AgentSideChatListRequest: {
+      room_id?: components["schemas"]["Id"];
+      include_archived?: boolean;
+      ephemeral?: components["schemas"]["AgentSideChatEphemeralFilter"];
+      kind?: components["schemas"]["AgentSideChatKind"];
     };
     /**
      * @description Stable machine-readable failure classification.
@@ -4465,6 +4544,167 @@ export interface components {
     AgentApiErrorEnvelope: {
       error: components["schemas"]["AgentApiError"];
     };
+    /**
+     * @description Current execution state of the Side Chat.
+     * @enum {string}
+     */
+    AgentSideChatRunState: "running" | "idle";
+    /**
+     * Format: date-time
+     * @description UTC timestamp in RFC 3339 format with an explicit offset.
+     * @example 2026-07-21T10:15:30Z
+     */
+    Timestamp: string;
+    AgentSideChatSummary: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      side_chat_of_room_id: components["schemas"]["Id"];
+      side_chat_kind?: components["schemas"]["AgentSideChatKind"];
+      memory_excluded?: boolean;
+      mute_notifications?: boolean;
+      title: string;
+      run_state: components["schemas"]["AgentSideChatRunState"];
+      /** Format: int64 */
+      unread_message_count: number;
+      forked_from_message_id?: components["schemas"]["Id"];
+      bound_work_item_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      archived_at?: components["schemas"]["Timestamp"];
+      ephemeral?: boolean;
+      /** @enum {string} */
+      reasoning_effort_override?: "minimal" | "low" | "medium" | "high" | "max";
+    };
+    AgentSideChatList: {
+      items: components["schemas"]["AgentSideChatSummary"][];
+    };
+    AgentSideChatCreateRequest: {
+      room_id?: components["schemas"]["Id"];
+      kind?: components["schemas"]["AgentSideChatKind"];
+      target_agent_actor_id?: components["schemas"]["Id"];
+      title?: string;
+      forked_from_message_id?: components["schemas"]["Id"];
+      branch_request_id?: string;
+      initial_prompt?: string;
+      ephemeral?: boolean;
+      /** @enum {string} */
+      reasoning_effort_override?: "minimal" | "low" | "medium" | "high" | "max";
+      work_item_id?: components["schemas"]["Id"];
+      operation_id?: string;
+    };
+    AgentSideChatUpdateRequest: {
+      room_id?: components["schemas"]["Id"];
+      side_chat_id: components["schemas"]["Id"];
+      title?: string;
+      archived?: boolean;
+      promote?: boolean;
+      /** @enum {string} */
+      reasoning_effort_override?: "minimal" | "low" | "medium" | "high" | "max";
+      clear_reasoning_effort_override?: boolean;
+      operation_id?: string;
+    };
+    AgentSideChatRecapRequest: {
+      room_id?: components["schemas"]["Id"];
+      side_chat_id: components["schemas"]["Id"];
+      summary?: string;
+      archive?: boolean;
+      steer?: boolean;
+      operation_id?: string;
+    };
+    AgentSideChatRecapMessage: {
+      id: components["schemas"]["Id"];
+      /** @enum {string} */
+      author_kind: "human" | "agent";
+      body: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    AgentSideChatRecapResult: {
+      side_chat: components["schemas"]["AgentSideChatSummary"];
+      message: components["schemas"]["AgentSideChatRecapMessage"];
+      steered?: boolean;
+      downgraded_to_queue?: boolean;
+      local_run_id?: components["schemas"]["Id"];
+    };
+    AgentSideChatCompareRequest: {
+      room_id?: components["schemas"]["Id"];
+      side_chat_id: components["schemas"]["Id"];
+      /**
+       * @description Only honored for an AnotherMe invocation outside restricted contexts.
+       * @default false
+       */
+      unredacted: boolean;
+    };
+    AgentSideChatComparisonMessage: {
+      id: components["schemas"]["Id"];
+      /** @enum {string} */
+      author_kind: "human" | "agent";
+      text: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    AgentSideChatComparison: {
+      tenant_id: components["schemas"]["Id"];
+      title: string;
+      context: components["schemas"]["AgentSideChatComparisonMessage"][];
+      main: components["schemas"]["AgentSideChatComparisonMessage"][];
+      branch: components["schemas"]["AgentSideChatComparisonMessage"][];
+    };
+    AgentSideChatDeleteRequest: {
+      room_id?: components["schemas"]["Id"];
+      side_chat_id: components["schemas"]["Id"];
+      rationale?: string;
+      operation_id?: string;
+    };
+    /** @description Unified 7-field receipt returned when a Tier C Agent CLI action posts or reuses a Sponsor-locked cli_action_confirmation card. */
+    AgentCliPendingConfirmationResponse: {
+      /** @enum {string} */
+      status: "pending_confirmation";
+      approval_request_id: string;
+      room_id: string;
+      message_id: string;
+      /** Format: date-time */
+      expires_at: string;
+      action_code: string;
+      action_summary: string;
+    };
+    /** @description One search over every source of the Human's knowledge index (Sessions, recordings, My pages, mail, Pocket Notes, the Profile, the published Wiki and Daily and Weekly reports), returned as two separately ranked lists, items (originals) and summaries (Wiki and reports). */
+    AgentKnowledgeSearchRequest: {
+      /** @description The distinctive phrase, entity, or term being asked about, keeping the current request's named project, person, or event. Do not add unrelated topics from earlier turns or put dates in the query text. */
+      query: string;
+      /** @description Up to six synonyms, translations or related terms the evidence may use instead of the query's words. Each is searched separately beside the query; always pass some when the query is a single wording. */
+      alternates?: string[];
+      /**
+       * Format: date
+       * @description Start of the period the asked records were made in, such as mail received in January; ranks sources and facts recorded then higher and excludes none.
+       */
+      dateFrom?: string;
+      /**
+       * Format: date
+       * @description End of the period the sources were recorded in; pair with dateFrom.
+       */
+      dateTo?: string;
+      /**
+       * Format: date
+       * @description Inclusive start of when the asked event happened, whenever it was recorded; ranks facts and sources from that period higher and excludes none.
+       */
+      eventFrom?: string;
+      /**
+       * Format: date
+       * @description Inclusive end of when the asked event happened; pair with eventFrom.
+       */
+      eventTo?: string;
+      /**
+       * Format: date
+       * @description Day a changing value or state is asked for, today for the current one; among similarly relevant results, those said shortly before that day rank a little higher and later ones remain.
+       */
+      asOf?: string;
+      /**
+       * @description Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
+       * @enum {string}
+       */
+      scope?: "originals" | "summaries";
+      /** @description Result page of the same search; a result with nextPage has more on that page. */
+      page?: number;
+    };
     /** @description The domain receipt. Knowledge keeps the original evidence schema. */
     AgentCapabilityResult: {
       [key: string]: unknown;
@@ -4589,12 +4829,6 @@ export interface components {
       preferences: components["schemas"]["PersonalProfileModule"];
       writing_style: components["schemas"]["PersonalProfileModule"];
     };
-    /**
-     * Format: date-time
-     * @description UTC timestamp in RFC 3339 format with an explicit offset.
-     * @example 2026-07-21T10:15:30Z
-     */
-    Timestamp: string;
     AgentPersonalProfileResponse: {
       /** @description The current revision, or null when the owner has no Personal Profile yet. */
       current: {
@@ -7945,18 +8179,6 @@ export interface components {
       computer_id: string;
       policy: components["schemas"]["AgentPrivacyPolicyState"];
     };
-    /** @description Unified 7-field receipt returned when a Tier C Agent CLI action posts or reuses a Sponsor-locked cli_action_confirmation card. */
-    AgentCliPendingConfirmationResponse: {
-      /** @enum {string} */
-      status: "pending_confirmation";
-      approval_request_id: string;
-      room_id: string;
-      message_id: string;
-      /** Format: date-time */
-      expires_at: string;
-      action_code: string;
-      action_summary: string;
-    };
     AgentPrivacyPolicySetResponse:
       | components["schemas"]["AgentPrivacyPolicyAppliedResponse"]
       | components["schemas"]["AgentCliPendingConfirmationResponse"];
@@ -10619,6 +10841,185 @@ export interface operations {
         };
         content?: never;
       };
+    };
+  };
+  listAgentSideChats: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatListRequest"];
+      };
+    };
+    responses: {
+      /** @description Sanitized Side Chat summaries in the Sponsor's Tenant. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSideChatList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Side Chat summary. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSideChatSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Side Chat summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSideChatSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  recapAgentSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatRecapRequest"];
+      };
+    };
+    responses: {
+      /** @description Recap message and updated Side Chat summary. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSideChatRecapResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  compareAgentSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatCompareRequest"];
+      };
+    };
+    responses: {
+      /** @description Sanitized branch context and divergent turns. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentSideChatComparison"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentSideChatDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused; CLI exits with code 6. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliPendingConfirmationResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
     };
   };
   searchAgentKnowledge: {

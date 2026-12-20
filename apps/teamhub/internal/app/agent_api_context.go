@@ -181,6 +181,8 @@ func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
 		http.MethodGet + " /api/agent/v1/inbox/needs-you",
 		http.MethodPost + " /api/agent/v1/rooms/get",
 		http.MethodPost + " /api/agent/v1/messages/pins/list",
+		http.MethodPost + " /api/agent/v1/side-chats/list",
+		http.MethodPost + " /api/agent/v1/side-chats/compare",
 		http.MethodGet + " /api/agent/v1/wiki/status",
 		http.MethodGet + " /api/agent/v1/wiki/preview",
 		http.MethodGet + " /api/agent/v1/wiki/graph",

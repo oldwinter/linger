@@ -243,6 +243,7 @@ type App struct {
 	agentInbox                     agentInboxService
 	agentRoomLifecycle             agentRoomLifecycleService
 	agentMessagePins               agentMessagePinsService
+	agentSideChats                 agentSideChatService
 	agentWikiPersonal              agentWikiPersonalService
 	agentWikiMemory                agentWikiMemoryService
 	agentStudio                    agentStudioService
@@ -686,6 +687,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	application.registerW1ACliActionHandlers()
 	application.registerRoomCliActionHandlers()
+	application.registerSideChatCliActionHandlers()
 	application.registerWikiPersonalCliActionHandlers()
 	application.registerWidgetCliActionHandlers()
 	application.registerBriefingCliActionHandlers()

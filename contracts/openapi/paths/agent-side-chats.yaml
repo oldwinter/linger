@@ -1,0 +1,185 @@
+list:
+  post:
+    tags: [Agent Business API]
+    operationId: listAgentSideChats
+    summary: List Side Chats attached to the current or requested Room.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatListRequest"
+    responses:
+      "200":
+        description: Sanitized Side Chat summaries in the Sponsor's Tenant.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatList"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+create:
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentSideChat
+    summary: Create a bounded Side Chat attached to a Room.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatCreateRequest"
+    responses:
+      "201":
+        description: Created Side Chat summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatSummary"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+update:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentSideChat
+    summary: Rename, archive, restore, promote, or adjust a Side Chat.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatUpdateRequest"
+    responses:
+      "200":
+        description: Updated Side Chat summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatSummary"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+recap:
+  post:
+    tags: [Agent Business API]
+    operationId: recapAgentSideChat
+    summary: Post a reviewed Side Chat recap or bounded steer to its parent Room.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatRecapRequest"
+    responses:
+      "201":
+        description: Recap message and updated Side Chat summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatRecapResult"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+compare:
+  post:
+    tags: [Agent Business API]
+    operationId: compareAgentSideChat
+    summary: Compare visible text in a parent Room and its Side Chat branch.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatCompareRequest"
+    responses:
+      "200":
+        description: Sanitized branch context and divergent turns.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatComparison"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+delete:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentSideChat
+    summary: Request permanent deletion of a caller-owned /btw Side Cabin behind Sponsor confirmation.
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-side-chats.yaml#/components/schemas/AgentSideChatDeleteRequest"
+    responses:
+      "200":
+        description: Sponsor confirmation card created or reused; CLI exits with code 6.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

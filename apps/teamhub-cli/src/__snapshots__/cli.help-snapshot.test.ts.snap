@@ -6654,6 +6654,170 @@ teamhub routine watch-pr stop https://github.com/oldwinter/linger/pull/42
 {"command":["routine","watch-pr","stop"],"description":"Compatibility alias for teamhub automation watch-pr stop. Stop an active composite watch-pr Automation.","read_only":false,"input_schema":{"type":"object","required":["pr"],"properties":{"pr":{"type":"string","minLength":1,"maxLength":512},"target_agent_id":{"type":"string","minLength":1,"maxLength":64},"mention_actor_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["stopped","pr_subject"],"properties":{"stopped":{"type":"boolean"},"pr_subject":{"type":"string"},"routine_id":{"type":"string"},"routine":{"type":"object"}},"additionalProperties":false},"cli":{"usage":["teamhub routine watch-pr stop <owner/repo#number|github-pr-url> [--target-agent-id <actor-id>] [--mention-actor-id <id>]"],"arguments":["<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42)."],"options":{"--target-agent-id":{"description":"Optional active General Agent Actor ID owned by your Sponsor; stops the PR watch in that Agent's Direct Room."},"--mention-actor-id":{"description":"Optional Agent Actor ID filter; omit to stop any active watch for this PR in the room."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
 ",
   },
+  "side-chat compare": {
+    "help": "exit 0
+teamhub side-chat compare <side-chat-id> [--room-id <room-id>] [--unredacted] [flags]
+Compare a parent Room with its Side Chat branch.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to compare.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --unredacted  Request plaintext for eligible AnotherMe reads.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Comparison text is redacted by default and is never unredacted for General Agents or Task contexts.
+Examples:
+teamhub side-chat compare side_123 --json
+teamhub side-chat compare side_123 --unredacted --json
+",
+    "schema": "exit 0
+{"command":["side-chat","compare"],"description":"Compare a parent Room with its Side Chat branch.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["side_chat_id"],"properties":{"room_id":{"type":"string"},"side_chat_id":{"type":"string"},"unredacted":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["tenant_id","title","context","main","branch"],"properties":{"tenant_id":{"type":"string","maxLength":128},"title":{"type":"string","maxLength":200},"context":{"type":"array","items":{"type":"object"}},"main":{"type":"array","items":{"type":"object"}},"branch":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["<side-chat-id> [--room-id <room-id>] [--unredacted] [flags]"],"arguments":["<side-chat-id>  Side Chat ID to compare."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--unredacted":{"description":"Request plaintext for eligible AnotherMe reads.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Comparison text is redacted by default and is never unredacted for General Agents or Task contexts."]}}
+",
+  },
+  "side-chat create": {
+    "help": "exit 0
+teamhub side-chat create [<room-id>] [--room-id <room-id>] [--kind <standard|btw>] [flags]
+Create a standard Side Chat or caller-owned /btw Side Cabin.
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --kind <value>  Side Chat kind (standard or btw).
+  --target-agent <value>  Target Agent actor ID for a /btw Side Cabin.
+  --title <value>  Optional title (1-120 characters).
+  --forked-from <value>  Message ID to fork from.
+  --branch-request-id <value>  Named idempotency key for a branch fork.
+  --initial-prompt <value>  Optional opening prompt.
+  --ephemeral  Create an unpromoted Quick Ask Side Chat.
+  --reasoning-effort <value>  Per-Side-Chat reasoning effort override.
+  --work-item-id <value>  Bind the Side Chat to a Work Item.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Writes are scoped to the Sponsor's Tenant and carry an operation ID for retry recovery; named branch_request_id is additionally persisted by the collaboration service.
+Examples:
+teamhub side-chat create room_123 --kind standard --title 'Release branch' --json
+teamhub side-chat create --kind btw --initial-prompt 'Check this quietly' --json
+",
+    "schema": "exit 0
+{"command":["side-chat","create"],"description":"Create a standard Side Chat or caller-owned /btw Side Cabin.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string"},"kind":{"enum":["standard","btw"]},"target_agent_actor_id":{"type":"string"},"title":{"type":"string"},"forked_from_message_id":{"type":"string"},"branch_request_id":{"type":"string"},"initial_prompt":{"type":"string"},"ephemeral":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]},"work_item_id":{"type":"string"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","side_chat_of_room_id","title","run_state","unread_message_count","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"enum":["standard","btw"]},"memory_excluded":{"type":"boolean"},"mute_notifications":{"type":"boolean"},"title":{"type":"string","maxLength":120},"run_state":{"enum":["running","idle"]},"unread_message_count":{"type":"integer","minimum":0},"forked_from_message_id":{"type":"string","maxLength":128},"bound_work_item_id":{"type":"string","maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"archived_at":{"type":"string","format":"date-time"},"ephemeral":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--kind <standard|btw>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--kind":{"description":"Side Chat kind (standard or btw)."},"--target-agent":{"description":"Target Agent actor ID for a /btw Side Cabin."},"--title":{"description":"Optional title (1-120 characters)."},"--forked-from":{"description":"Message ID to fork from."},"--branch-request-id":{"description":"Named idempotency key for a branch fork."},"--initial-prompt":{"description":"Optional opening prompt."},"--ephemeral":{"description":"Create an unpromoted Quick Ask Side Chat.","boolean":true},"--reasoning-effort":{"description":"Per-Side-Chat reasoning effort override."},"--work-item-id":{"description":"Bind the Side Chat to a Work Item."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Writes are scoped to the Sponsor's Tenant and carry an operation ID for retry recovery; named branch_request_id is additionally persisted by the collaboration service."]}}
+",
+  },
+  "side-chat delete": {
+    "help": "exit 0
+teamhub side-chat delete <side-chat-id> [--room-id <room-id>] [--rationale <reason>] [flags]
+Request irreversible deletion of a caller-owned /btw Side Cabin behind Sponsor confirmation.
+
+Arguments:
+  <side-chat-id>  Explicit /btw Side Cabin ID to permanently delete.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation and exits with code 6; standard Side Chats cannot be deleted.
+Examples:
+teamhub side-chat delete side_123 --rationale 'No longer needed' --json
+",
+    "schema": "exit 0
+{"command":["side-chat","delete"],"description":"Request irreversible deletion of a caller-owned /btw Side Cabin behind Sponsor confirmation.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["side_chat_id"],"properties":{"room_id":{"type":"string"},"side_chat_id":{"type":"string"},"rationale":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}},"cli":{"usage":["<side-chat-id> [--room-id <room-id>] [--rationale <reason>] [flags]"],"arguments":["<side-chat-id>  Explicit /btw Side Cabin ID to permanently delete."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--rationale":{"description":"Optional reason shown on the Sponsor confirmation card (1-240 characters)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Always requires Sponsor approval via cli_action_confirmation and exits with code 6; standard Side Chats cannot be deleted."]}}
+",
+  },
+  "side-chat list": {
+    "help": "exit 0
+teamhub side-chat list [<room-id>] [--room-id <room-id>] [--include-archived] [--ephemeral <exclude|only|include>] [--kind <standard|btw>] [flags]
+List Side Chats attached to a Room.
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --include-archived  Include archived Side Chats.
+  --ephemeral <value>  Filter ephemeral Side Chats.
+  --kind <value>  Filter standard or /btw Side Chats.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Only summaries are returned; the Agent API never exposes account identifiers or latest-message plaintext.
+Examples:
+teamhub side-chat list --json
+teamhub side-chat list room_123 --kind standard --json
+",
+    "schema": "exit 0
+{"command":["side-chat","list"],"description":"List Side Chats attached to a Room.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"room_id":{"type":"string"},"include_archived":{"type":"boolean"},"ephemeral":{"enum":["exclude","only","include"]},"kind":{"enum":["standard","btw"]}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","tenant_id","side_chat_of_room_id","title","run_state","unread_message_count","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"enum":["standard","btw"]},"memory_excluded":{"type":"boolean"},"mute_notifications":{"type":"boolean"},"title":{"type":"string","maxLength":120},"run_state":{"enum":["running","idle"]},"unread_message_count":{"type":"integer","minimum":0},"forked_from_message_id":{"type":"string","maxLength":128},"bound_work_item_id":{"type":"string","maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"archived_at":{"type":"string","format":"date-time"},"ephemeral":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]}}}}}},"cli":{"usage":["[<room-id>] [--room-id <room-id>] [--include-archived] [--ephemeral <exclude|only|include>] [--kind <standard|btw>] [flags]"],"arguments":["[<room-id>]  Optional Room ID; defaults to the current Room context when omitted."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--include-archived":{"description":"Include archived Side Chats.","boolean":true},"--ephemeral":{"description":"Filter ephemeral Side Chats."},"--kind":{"description":"Filter standard or /btw Side Chats."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Only summaries are returned; the Agent API never exposes account identifiers or latest-message plaintext."]}}
+",
+  },
+  "side-chat recap": {
+    "help": "exit 0
+teamhub side-chat recap <side-chat-id> [--room-id <room-id>] [--summary <text>] [--archive] [--steer] [flags]
+Post a reviewed Side Chat recap or bounded steer to its parent Room.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to recap.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --summary <value>  Edited recap summary (1-10000 characters).
+  --archive  Archive after posting the recap.
+  --steer  Request a mid-flight steer when permitted.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+The service preserves steer security boundaries and may downgrade an unavailable steer to queue.
+Examples:
+teamhub side-chat recap side_123 --summary 'Decision: ship the patch.' --json
+teamhub side-chat recap side_123 --archive --json
+",
+    "schema": "exit 0
+{"command":["side-chat","recap"],"description":"Post a reviewed Side Chat recap or bounded steer to its parent Room.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["side_chat_id"],"properties":{"room_id":{"type":"string"},"side_chat_id":{"type":"string"},"summary":{"type":"string"},"archive":{"type":"boolean"},"steer":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["side_chat","message"],"properties":{"side_chat":{"type":"object","additionalProperties":false,"required":["id","tenant_id","side_chat_of_room_id","title","run_state","unread_message_count","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"enum":["standard","btw"]},"memory_excluded":{"type":"boolean"},"mute_notifications":{"type":"boolean"},"title":{"type":"string","maxLength":120},"run_state":{"enum":["running","idle"]},"unread_message_count":{"type":"integer","minimum":0},"forked_from_message_id":{"type":"string","maxLength":128},"bound_work_item_id":{"type":"string","maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"archived_at":{"type":"string","format":"date-time"},"ephemeral":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]}}},"message":{"type":"object","additionalProperties":false,"required":["id","author_kind","body","created_at"],"properties":{"id":{"type":"string","maxLength":128},"author_kind":{"enum":["human","agent"]},"body":{"type":"string","maxLength":50000},"created_at":{"type":"string","format":"date-time"}}},"steered":{"type":"boolean"},"downgraded_to_queue":{"type":"boolean"},"local_run_id":{"type":"string","maxLength":128}}},"cli":{"usage":["<side-chat-id> [--room-id <room-id>] [--summary <text>] [--archive] [--steer] [flags]"],"arguments":["<side-chat-id>  Side Chat ID to recap."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--summary":{"description":"Edited recap summary (1-10000 characters)."},"--archive":{"description":"Archive after posting the recap.","boolean":true},"--steer":{"description":"Request a mid-flight steer when permitted.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["The service preserves steer security boundaries and may downgrade an unavailable steer to queue."]}}
+",
+  },
+  "side-chat update": {
+    "help": "exit 0
+teamhub side-chat update <side-chat-id> [--room-id <room-id>] [flags]
+Rename, archive, restore, promote, or adjust a Side Chat.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to update.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --title <value>  New title (1-120 characters).
+  --archive  Archive the Side Chat.
+  --restore  Restore the Side Chat.
+  --promote  Promote an ephemeral Quick Ask.
+  --reasoning-effort <value>  Per-Side-Chat reasoning effort override.
+  --clear-reasoning-effort  Clear the reasoning effort override.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Writes are retried with the same operation ID; archived and promoted state is validated by TeamHub.
+Examples:
+teamhub side-chat update side_123 --title 'Reviewed branch' --json
+teamhub side-chat update side_123 --archive --json
+",
+    "schema": "exit 0
+{"command":["side-chat","update"],"description":"Rename, archive, restore, promote, or adjust a Side Chat.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["side_chat_id"],"properties":{"room_id":{"type":"string"},"side_chat_id":{"type":"string"},"title":{"type":"string"},"archived":{"type":"boolean"},"promote":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]},"clear_reasoning_effort_override":{"type":"boolean"}}},"output_schema":{"type":"object","additionalProperties":false,"required":["id","tenant_id","side_chat_of_room_id","title","run_state","unread_message_count","created_at","updated_at"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128},"tenant_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_of_room_id":{"type":"string","minLength":1,"maxLength":128},"side_chat_kind":{"enum":["standard","btw"]},"memory_excluded":{"type":"boolean"},"mute_notifications":{"type":"boolean"},"title":{"type":"string","maxLength":120},"run_state":{"enum":["running","idle"]},"unread_message_count":{"type":"integer","minimum":0},"forked_from_message_id":{"type":"string","maxLength":128},"bound_work_item_id":{"type":"string","maxLength":128},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"archived_at":{"type":"string","format":"date-time"},"ephemeral":{"type":"boolean"},"reasoning_effort_override":{"enum":["minimal","low","medium","high","max"]}}},"cli":{"usage":["<side-chat-id> [--room-id <room-id>] [flags]"],"arguments":["<side-chat-id>  Side Chat ID to update."],"options":{"--room-id":{"description":"Target Room ID (defaults to the current Room context)."},"--title":{"description":"New title (1-120 characters)."},"--archive":{"description":"Archive the Side Chat.","boolean":true},"--restore":{"description":"Restore the Side Chat.","boolean":true},"--promote":{"description":"Promote an ephemeral Quick Ask.","boolean":true},"--reasoning-effort":{"description":"Per-Side-Chat reasoning effort override."},"--clear-reasoning-effort":{"description":"Clear the reasoning effort override.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Writes are retried with the same operation ID; archived and promoted state is validated by TeamHub."]}}
+",
+  },
   "sidebar collapse": {
     "help": "exit 0
 teamhub sidebar collapse <section> [--expanded] [flags]
@@ -8303,6 +8467,7 @@ Commands:
   profile
   room
   routine
+  side-chat
   sidebar
   slack
   studio
@@ -11583,6 +11748,135 @@ Options:
 Examples:
 teamhub routine watch-pr stop oldwinter/linger#42
 teamhub routine watch-pr stop https://github.com/oldwinter/linger/pull/42
+",
+  "side-chat": "exit 0
+teamhub side-chat list [<room-id>] [--room-id <room-id>] [--include-archived] [--ephemeral <exclude|only|include>] [--kind <standard|btw>] [flags]
+List Side Chats attached to a Room.
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --include-archived  Include archived Side Chats.
+  --ephemeral <value>  Filter ephemeral Side Chats.
+  --kind <value>  Filter standard or /btw Side Chats.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Only summaries are returned; the Agent API never exposes account identifiers or latest-message plaintext.
+Examples:
+teamhub side-chat list --json
+teamhub side-chat list room_123 --kind standard --json
+
+teamhub side-chat create [<room-id>] [--room-id <room-id>] [--kind <standard|btw>] [flags]
+Create a standard Side Chat or caller-owned /btw Side Cabin.
+
+Arguments:
+  [<room-id>]  Optional Room ID; defaults to the current Room context when omitted.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --kind <value>  Side Chat kind (standard or btw).
+  --target-agent <value>  Target Agent actor ID for a /btw Side Cabin.
+  --title <value>  Optional title (1-120 characters).
+  --forked-from <value>  Message ID to fork from.
+  --branch-request-id <value>  Named idempotency key for a branch fork.
+  --initial-prompt <value>  Optional opening prompt.
+  --ephemeral  Create an unpromoted Quick Ask Side Chat.
+  --reasoning-effort <value>  Per-Side-Chat reasoning effort override.
+  --work-item-id <value>  Bind the Side Chat to a Work Item.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Writes are scoped to the Sponsor's Tenant and carry an operation ID for retry recovery; named branch_request_id is additionally persisted by the collaboration service.
+Examples:
+teamhub side-chat create room_123 --kind standard --title 'Release branch' --json
+teamhub side-chat create --kind btw --initial-prompt 'Check this quietly' --json
+
+teamhub side-chat update <side-chat-id> [--room-id <room-id>] [flags]
+Rename, archive, restore, promote, or adjust a Side Chat.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to update.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --title <value>  New title (1-120 characters).
+  --archive  Archive the Side Chat.
+  --restore  Restore the Side Chat.
+  --promote  Promote an ephemeral Quick Ask.
+  --reasoning-effort <value>  Per-Side-Chat reasoning effort override.
+  --clear-reasoning-effort  Clear the reasoning effort override.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Writes are retried with the same operation ID; archived and promoted state is validated by TeamHub.
+Examples:
+teamhub side-chat update side_123 --title 'Reviewed branch' --json
+teamhub side-chat update side_123 --archive --json
+
+teamhub side-chat recap <side-chat-id> [--room-id <room-id>] [--summary <text>] [--archive] [--steer] [flags]
+Post a reviewed Side Chat recap or bounded steer to its parent Room.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to recap.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --summary <value>  Edited recap summary (1-10000 characters).
+  --archive  Archive after posting the recap.
+  --steer  Request a mid-flight steer when permitted.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+The service preserves steer security boundaries and may downgrade an unavailable steer to queue.
+Examples:
+teamhub side-chat recap side_123 --summary 'Decision: ship the patch.' --json
+teamhub side-chat recap side_123 --archive --json
+
+teamhub side-chat compare <side-chat-id> [--room-id <room-id>] [--unredacted] [flags]
+Compare a parent Room with its Side Chat branch.
+
+Arguments:
+  <side-chat-id>  Side Chat ID to compare.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --unredacted  Request plaintext for eligible AnotherMe reads.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Comparison text is redacted by default and is never unredacted for General Agents or Task contexts.
+Examples:
+teamhub side-chat compare side_123 --json
+teamhub side-chat compare side_123 --unredacted --json
+
+teamhub side-chat delete <side-chat-id> [--room-id <room-id>] [--rationale <reason>] [flags]
+Request irreversible deletion of a caller-owned /btw Side Cabin behind Sponsor confirmation.
+
+Arguments:
+  <side-chat-id>  Explicit /btw Side Cabin ID to permanently delete.
+
+Options:
+  --room-id <value>  Target Room ID (defaults to the current Room context).
+  --rationale <value>  Optional reason shown on the Sponsor confirmation card (1-240 characters).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Always requires Sponsor approval via cli_action_confirmation and exits with code 6; standard Side Chats cannot be deleted.
+Examples:
+teamhub side-chat delete side_123 --rationale 'No longer needed' --json
 ",
   "sidebar": "exit 0
 teamhub sidebar show [flags]
