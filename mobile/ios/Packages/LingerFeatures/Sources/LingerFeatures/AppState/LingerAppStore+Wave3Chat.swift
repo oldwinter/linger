@@ -1177,4 +1177,116 @@ extension LingerAppStore {
             await loadRoomInspector(roomId: roomId)
         }
     }
+
+    // MARK: - Wave 9 Closing Parity Actions (Members, Section Rename/Move, Context Telemetry, Local Jury)
+
+    public func addRoomMember(roomId: String, actorId: String) async {
+        let cleanActor = actorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanActor.isEmpty else { return }
+        let resp = await bridge.dispatch(
+            type: "rooms.addMember",
+            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)])
+        )
+        if resp.ok || core.demoMode {
+            await loadRoomInspector(roomId: roomId)
+            await refreshAllScopes(scopes: ["rooms"])
+            showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
+        }
+    }
+
+    public func removeRoomMember(roomId: String, actorId: String) async {
+        let cleanActor = actorId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanActor.isEmpty else { return }
+        let resp = await bridge.dispatch(
+            type: "rooms.removeMember",
+            payload: .object(["room_id": .string(roomId), "actor_id": .string(cleanActor)])
+        )
+        if resp.ok || core.demoMode {
+            await loadRoomInspector(roomId: roomId)
+            await refreshAllScopes(scopes: ["rooms"])
+            showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
+        }
+    }
+
+    public func renameCustomSection(_ section: RoomCustomSectionDTO, newName: String) async {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let resp = await bridge.dispatch(
+            type: "rooms.section.rename",
+            payload: .object([
+                "section_id": .string(section.id),
+                "name": .string(clean),
+            ])
+        )
+        if resp.ok {
+            await refreshAllScopes(scopes: ["rooms"])
+        }
+    }
+
+    public func moveCustomSection(_ section: RoomCustomSectionDTO, direction: Int) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.section.move",
+            payload: .object([
+                "section_id": .string(section.id),
+                "direction": .integer(Int64(direction)),
+            ])
+        )
+        if resp.ok {
+            await refreshAllScopes(scopes: ["rooms"])
+        }
+    }
+
+    public func fetchRoomContextTelemetry(roomId: String) async -> RoomContextTelemetryResponseDTO? {
+        let resp = await bridge.dispatch(
+            type: "rooms.contextTelemetry",
+            payload: .object(["room_id": .string(roomId)])
+        )
+        if resp.ok, let decoded = try? resp.data?.decode(RoomContextTelemetryResponseDTO.self) {
+            return decoded
+        }
+        return nil
+    }
+
+    public func fetchLocalJuryGuard() async -> JuryMemoryGuardStatusDTO? {
+        let resp = await bridge.dispatch(type: "rooms.juryGuard")
+        guard resp.ok else { return nil }
+        return try? resp.data?.decode(JuryMemoryGuardStatusDTO.self)
+    }
+
+    public func runLocalJuryDebate(roomId: String, topic: String) async -> LocalArenaDebateResponseDTO? {
+        let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTopic.isEmpty else { return nil }
+        let resp = await bridge.dispatch(
+            type: "rooms.juryDebate",
+            payload: .object([
+                "room_id": .string(roomId),
+                "topic": .string(cleanTopic),
+                "rounds": .integer(2),
+            ])
+        )
+        guard resp.ok else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? "Jury debate failed", isError: true)
+            return nil
+        }
+        return try? resp.data?.decode(LocalArenaDebateResponseDTO.self)
+    }
+
+    @discardableResult
+    public func postLocalJuryVerdict(roomId: String, verdictCard: JuryVerdictCardDTO) async -> Bool {
+        guard let encoded = try? JSONValue.from(verdictCard) else { return false }
+        let resp = await bridge.dispatch(
+            type: "rooms.juryVerdict",
+            payload: .object([
+                "room_id": .string(roomId),
+                "verdict_card": encoded,
+            ])
+        )
+        if resp.ok || core.demoMode {
+            showToast(TownL10n.string("ios_w9_jury_posted_toast", language: languagePreference))
+            await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+            return true
+        }
+        showToast(CoreErrorSanitizer.sanitize(resp.message) ?? "Failed to post verdict", isError: true)
+        return false
+    }
 }

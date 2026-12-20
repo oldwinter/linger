@@ -92,6 +92,11 @@ public struct TownColors: Equatable, Sendable {
     public let attentionSurface: Color
     public let voiceAction: Color
 
+    /// High-contrast SwiftUI `Toggle` active track tint (prevents white thumb blending into white ink track in Dark mode).
+    public var switchTint: Color {
+        isDark ? Color(sRGBHex: 0x3D7D63) : ink
+    }
+
     public static let light = TownColors(
         isDark: false,
         canvasFlush: Color(sRGBHex: 0xFDFDFC),

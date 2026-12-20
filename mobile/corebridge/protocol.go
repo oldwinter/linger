@@ -6,6 +6,7 @@ package corebridge
 
 import (
 	"encoding/json"
+	"net/http"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -59,6 +60,7 @@ type StartConfig struct {
 type StartOptions struct {
 	CacheOpener    cache.Opener
 	CoalesceWindow time.Duration
+	PushHTTPClient *http.Client
 }
 
 // ActionRequest is the JSON envelope passed to Runtime.Dispatch.

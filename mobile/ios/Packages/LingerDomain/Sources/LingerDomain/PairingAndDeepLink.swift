@@ -75,7 +75,10 @@ public enum PairUriPreviewParser {
     private static let maxQueryValueLength = 2048
     private static let defaultCompanionPort = 48210
     private static let supportedNonPairHosts: Set<String> = [
-        "room", "approval", "approvals", "talk", "briefing", "widget", "helpers", "helper",
+        "room", "approval", "approvals", "talk", "quicktalk", "briefing", "widget", "widgets",
+        "helpers", "helper", "search", "doc", "document", "terminals", "workspace", "voice",
+        "radio", "world-radio", "world_radio", "pinned", "pinned-cards", "pinned_cards",
+        "settings", "share",
     ]
 
     /// Parses a `lingerx://pair?...`, `linger://pair?...`, or raw Relay QR JSON payload.

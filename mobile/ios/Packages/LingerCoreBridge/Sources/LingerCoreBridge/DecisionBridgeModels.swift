@@ -8,11 +8,24 @@ public struct ExternalConnectionDTO: Codable, Sendable, Equatable, Identifiable 
     public let status: String
     public let identityLabel: String
     public let accountLabel: String
+    public let autoReminders: Bool
+    public let connectUrl: String?
+    public let revision: Int64
+    public let statusCheckedAt: String?
+    public let statusErrorCode: String?
+    public let createdAt: String
+    public let updatedAt: String
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, status
+        case id, provider, status, revision
         case identityLabel = "identity_label"
         case accountLabel = "account_label"
+        case autoReminders = "auto_reminders"
+        case connectUrl = "connect_url"
+        case statusCheckedAt = "status_checked_at"
+        case statusErrorCode = "status_error_code"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
     }
 
     public var displayTitle: String {
@@ -23,18 +36,44 @@ public struct ExternalConnectionDTO: Codable, Sendable, Equatable, Identifiable 
         return id
     }
 
+    public var formattedProviderTitle: String {
+        let providerPretty = provider
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .split(separator: " ")
+            .map { $0.prefix(1).uppercased() + $0.dropFirst().lowercased() }
+            .joined(separator: " ")
+        let ident = identityLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ident.isEmpty { return providerPretty.isEmpty ? provider : providerPretty }
+        return "\(providerPretty.isEmpty ? provider : providerPretty) · \(ident)"
+    }
+
     public init(
         id: String = "",
         provider: String = "",
         status: String = "connected",
         identityLabel: String = "",
-        accountLabel: String = ""
+        accountLabel: String = "",
+        autoReminders: Bool = false,
+        connectUrl: String? = nil,
+        revision: Int64 = 0,
+        statusCheckedAt: String? = nil,
+        statusErrorCode: String? = nil,
+        createdAt: String = "",
+        updatedAt: String = ""
     ) {
         self.id = id
         self.provider = provider
         self.status = status
         self.identityLabel = identityLabel
         self.accountLabel = accountLabel
+        self.autoReminders = autoReminders
+        self.connectUrl = connectUrl
+        self.revision = revision
+        self.statusCheckedAt = statusCheckedAt
+        self.statusErrorCode = statusErrorCode
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -44,19 +83,57 @@ public struct ExternalConnectionDTO: Codable, Sendable, Equatable, Identifiable 
         self.status = (try? c.decode(String.self, forKey: .status)) ?? ""
         self.identityLabel = (try? c.decode(String.self, forKey: .identityLabel)) ?? ""
         self.accountLabel = (try? c.decode(String.self, forKey: .accountLabel)) ?? ""
+        self.autoReminders = (try? c.decode(Bool.self, forKey: .autoReminders)) ?? false
+        self.connectUrl = try? c.decodeIfPresent(String.self, forKey: .connectUrl)
+        self.revision = (try? c.decode(Int64.self, forKey: .revision)) ?? 0
+        self.statusCheckedAt = try? c.decodeIfPresent(String.self, forKey: .statusCheckedAt)
+        self.statusErrorCode = try? c.decodeIfPresent(String.self, forKey: .statusErrorCode)
+        self.createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
+        self.updatedAt = (try? c.decode(String.self, forKey: .updatedAt)) ?? ""
     }
 }
 
 public struct SettingsIntegrationsResponseDTO: Codable, Sendable, Equatable {
+    public let externalApps: ExternalAppListDTO
     public let connections: [ExternalConnectionDTO]
+    public let webSearch: WebSearchBackendListDTO
+    public let voicePolicy: VoiceMediaPolicyDTO?
+    public let errors: SettingsIntegrationsErrorsDTO
+    public let demo: Bool
 
-    public init(connections: [ExternalConnectionDTO] = []) {
+    enum CodingKeys: String, CodingKey {
+        case externalApps = "external_apps"
+        case connections
+        case webSearch = "web_search"
+        case voicePolicy = "voice_policy"
+        case errors
+        case demo
+    }
+
+    public init(
+        externalApps: ExternalAppListDTO = ExternalAppListDTO(),
+        connections: [ExternalConnectionDTO] = [],
+        webSearch: WebSearchBackendListDTO = WebSearchBackendListDTO(),
+        voicePolicy: VoiceMediaPolicyDTO? = nil,
+        errors: SettingsIntegrationsErrorsDTO = SettingsIntegrationsErrorsDTO(),
+        demo: Bool = false
+    ) {
+        self.externalApps = externalApps
         self.connections = connections
+        self.webSearch = webSearch
+        self.voicePolicy = voicePolicy
+        self.errors = errors
+        self.demo = demo
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.externalApps = (try? c.decode(ExternalAppListDTO.self, forKey: .externalApps)) ?? ExternalAppListDTO()
         self.connections = (try? c.decode([ExternalConnectionDTO].self, forKey: .connections)) ?? []
+        self.webSearch = (try? c.decode(WebSearchBackendListDTO.self, forKey: .webSearch)) ?? WebSearchBackendListDTO()
+        self.voicePolicy = try? c.decodeIfPresent(VoiceMediaPolicyDTO.self, forKey: .voicePolicy)
+        self.errors = (try? c.decode(SettingsIntegrationsErrorsDTO.self, forKey: .errors)) ?? SettingsIntegrationsErrorsDTO()
+        self.demo = (try? c.decode(Bool.self, forKey: .demo)) ?? false
     }
 }
 

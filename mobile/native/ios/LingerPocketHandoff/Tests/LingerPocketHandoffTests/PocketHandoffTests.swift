@@ -406,11 +406,13 @@ struct PocketHandoffTests {
         #expect(PocketRiskTier.high.requiresFullDiffReview == true)
         #expect(PocketRiskTier.high.lockScreenActionTitle == "Inspect Diff")
 
-        // Town Light / Dark backgrounds and semantic risk colors.
+        // Scheme A Graphite Workbench Light / Dark backgrounds and semantic risk colors.
         let light = PocketHandoffThemePalette.townLight
         let dark = PocketHandoffThemePalette.townDark
-        #expect(light.background.hex == "#F5F4F0")
-        #expect(dark.background.hex == "#07080A")
+        #expect(light.background.hex == "#F7F7F3")
+        #expect(light.surface.hex == "#FFFFFF")
+        #expect(dark.background.hex == "#121416")
+        #expect(dark.surface.hex == "#1A1D21")
         #expect(light.riskColor(for: .low) == light.riskLow)
         #expect(light.riskColor(for: .medium) == light.riskMedium)
         #expect(light.riskColor(for: .high) == light.riskHigh)

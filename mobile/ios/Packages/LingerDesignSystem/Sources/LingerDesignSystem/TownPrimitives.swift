@@ -344,16 +344,27 @@ public struct TownToastBar: View {
 }
 
 /// Desktop-matched blue-white settings profile cover (`profile_background.png`).
+/// Strictly displays only the current tenant-matched human display name and cached portrait,
+/// falling back gracefully to initials or the neutral person icon without leaking prior accounts.
 public struct SettingsProfileCoverView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public let displayName: String
     public let seed: String
+    public let isMatchedActor: Bool
+    public let cachedPortraitData: Data?
 
-    public init(displayName: String, seed: String) {
+    public init(
+        displayName: String,
+        seed: String,
+        isMatchedActor: Bool = false,
+        cachedPortraitData: Data? = nil
+    ) {
         self.displayName = displayName
         self.seed = seed
+        self.isMatchedActor = isMatchedActor
+        self.cachedPortraitData = cachedPortraitData
     }
 
     public var body: some View {
@@ -367,12 +378,7 @@ public struct SettingsProfileCoverView: View {
                     .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
 
                 HStack(alignment: .bottom, spacing: 12) {
-                    TownHumanInitialAvatarView(displayName: displayName, seed: seed, size: 54)
-                        .padding(3)
-                        .background(
-                            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                                .fill(colors.canvas)
-                        )
+                    avatarWell
                     Text(displayName)
                         .font(TownTypography.subScreenTitle)
                         .foregroundStyle(colors.ink)
@@ -382,7 +388,34 @@ public struct SettingsProfileCoverView: View {
                 }
                 .padding(.leading, 12)
                 .padding(.top, 60)
+                .accessibilityElement(children: .combine)
             }
         }
+    }
+
+    @ViewBuilder
+    private var avatarWell: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                .fill(colors.attentionSurface)
+                .frame(width: 54, height: 54)
+
+            if let data = cachedPortraitData, let uiImage = UIImage(data: data) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous))
+            } else if isMatchedActor {
+                TownHumanInitialAvatarView(displayName: displayName, seed: seed, size: 54)
+            } else {
+                TownIcon(.graphitePerson, size: 26, tint: colors.inkSecondary)
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                .fill(colors.canvas)
+        )
     }
 }

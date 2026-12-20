@@ -37,6 +37,9 @@ public struct RoomChatView: View {
     @State private var showSkillPicker = false
     @State private var skillPickerInitialQuery = ""
     @State private var showInspector = false
+    @State private var showContextTelemetry = false
+    @State private var showLocalJury = false
+    @State private var showInstantReplay = false
     @State private var showLeaveConfirm = false
     @State private var expandedThinkingIds: Set<String> = []
     @State private var highlightedMessageId: String?
@@ -422,6 +425,21 @@ public struct RoomChatView: View {
             .environment(\.townColors, colors)
             .environment(\.townLanguage, language)
         }
+        .sheet(isPresented: $showContextTelemetry) {
+            RoomContextTelemetrySheet(store: store, roomId: roomId)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+        }
+        .sheet(isPresented: $showLocalJury) {
+            LocalJurySheet(store: store, roomId: roomId)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+        }
+        .sheet(isPresented: $showInstantReplay) {
+            InstantReplaySheet(store: store, roomId: roomId)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+        }
         .fullScreenCover(item: $lightboxItem) { payload in
             ImageLightboxView(
                 attachment: payload.attachment,
@@ -538,6 +556,28 @@ public struct RoomChatView: View {
                     showInspector = true
                 } label: {
                     Label(TownL10n.string("room_admin_inspector_open_action", language: language), systemImage: "info.circle")
+                }
+
+                Button {
+                    showContextTelemetry = true
+                } label: {
+                    Label(TownL10n.string("ios_w9_room_context_title", language: language), systemImage: "gauge.medium")
+                }
+
+                if store.experimentalFeaturesSession.isEffectiveEnabled(.localJury, simpleMode: store.isSimpleMode) || store.core.demoMode {
+                    Button {
+                        showLocalJury = true
+                    } label: {
+                        Label(TownL10n.string("ios_w9_jury_title", language: language), systemImage: "scale.3d")
+                    }
+                }
+
+                if store.experimentalFeaturesSession.isEffectiveEnabled(.instantReplay, simpleMode: store.isSimpleMode) || store.core.demoMode {
+                    Button {
+                        showInstantReplay = true
+                    } label: {
+                        Label(TownL10n.string("ios_w9_replay_menu_title", language: language), systemImage: "arrow.counterclockwise.circle")
+                    }
                 }
 
                 Button {

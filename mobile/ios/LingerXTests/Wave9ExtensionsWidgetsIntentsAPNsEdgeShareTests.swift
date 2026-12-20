@@ -1,0 +1,313 @@
+import Foundation
+import LingerCoreBridge
+import LingerDesignSystem
+import LingerDomain
+import LingerEdgeBridge
+import LingerFeatures
+import LingerPocketHandoff
+import os
+import XCTest
+
+private final class StubLiveActivityDriver: LiveActivityDriver, @unchecked Sendable {
+    var areActivitiesEnabled: Bool { true }
+    func start(attributes: PocketHandoffAttributesPayload, contentState: PocketHandoffContentState) async throws -> String {
+        "stub_la_\(attributes.hostId)"
+    }
+    func update(activityID: String, contentState: PocketHandoffContentState) async throws {}
+    func end(activityID: String, finalState: PocketHandoffContentState?, immediate: Bool) async throws {}
+    func observePushToStartTokens() -> AsyncStream<Data> { AsyncStream { $0.finish() } }
+    func observeActivityTokens(activityID: String) -> AsyncStream<Data> { AsyncStream { $0.finish() } }
+}
+
+@MainActor
+final class Wave9ExtensionsWidgetsIntentsAPNsEdgeShareTests: XCTestCase {
+    // MARK: - 1. APNs Notification Parsing, Host Isolation & Cold-Start / Lock Deferral
+
+    func testAPNsNotificationResolverEnforcesActiveHostIsolationAndLockDeferral() {
+        let activeHost = HostProfileDTO(id: "host_studio", name: "Studio Mac", mode: "companion", primaryUrl: "https://192.168.1.5:48210")
+
+        let matchingPayload = NotificationRoutePayload.parse(userInfo: [
+            "aps": ["category": "linger.decision", "thread-id": "room_acme"],
+            "host_id": "host_studio",
+            "room_id": "room_acme",
+            "message_id": "msg_42",
+            "decision_id": "dec_99",
+        ])
+        XCTAssertEqual(matchingPayload.category, .decision)
+        XCTAssertEqual(matchingPayload.decisionId, "dec_99")
+
+        // Deferred on cold start before core ready
+        let coldRes = NotificationRouteResolver.resolve(
+            payload: matchingPayload,
+            coreReady: false,
+            biometricLocked: false,
+            activeHost: activeHost
+        )
+        XCTAssertEqual(coldRes, .deferredUntilReady(matchingPayload))
+
+        // Deferred behind Biometric App Lock
+        let lockedRes = NotificationRouteResolver.resolve(
+            payload: matchingPayload,
+            coreReady: true,
+            biometricLocked: true,
+            activeHost: activeHost
+        )
+        XCTAssertEqual(lockedRes, .deferredUntilUnlock(matchingPayload))
+
+        // Active host match routes precisely to decision + room + message
+        let matchedRes = NotificationRouteResolver.resolve(
+            payload: matchingPayload,
+            coreReady: true,
+            biometricLocked: false,
+            activeHost: activeHost
+        )
+        XCTAssertEqual(matchedRes, .route(.decision(decisionId: "dec_99", roomId: "room_acme", focusMessageId: "msg_42")))
+
+        // Cross-host notification MUST be blocked (prevents cross-host mis-navigation!)
+        let foreignPayload = NotificationRoutePayload(
+            category: .runCompleted,
+            hostId: "host_other_office",
+            roomId: "room_secret"
+        )
+        let blockedRes = NotificationRouteResolver.resolve(
+            payload: foreignPayload,
+            coreReady: true,
+            biometricLocked: false,
+            activeHost: activeHost
+        )
+        XCTAssertEqual(blockedRes, .crossHostBlocked(targetHostId: "host_other_office", activeHostId: "host_studio"))
+    }
+
+    func testHostBridgeRouterWiredPushHandlersReplaceWave1Stubs() {
+        let router = HostBridgeRouter(secretStore: InMemorySecretStore())
+        let token = "apns:" + String(repeating: "fe", count: 32)
+        let configuredFlag = OSAllocatedUnfairLock(initialState: false)
+
+        router.setPushHandlers(
+            register: { .success(token) },
+            configure: { cfg in
+                let enabled = cfg["enabled"]?.boolValue ?? false
+                configuredFlag.withLock { $0 = enabled }
+                return true
+            }
+        )
+
+        let regResp = router.handle(HostCallRequestDTO(op: "push.register"))
+        XCTAssertTrue(regResp.ok)
+        XCTAssertEqual(regResp.data?.objectValue?["token"]?.stringValue, token)
+
+        let cfgResp = router.handle(HostCallRequestDTO(op: "push.configure", args: ["enabled": .bool(true)]))
+        XCTAssertTrue(cfgResp.ok)
+        XCTAssertTrue(configuredFlag.withLock { $0 })
+    }
+
+    // MARK: - 2. WidgetKit Zero-Secret App Group Snapshot Store & Isolation Cleanup
+
+    func testWidgetSnapshotStoreWriteReadAndAtomicPurge() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linger-w9-widgets-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = AppGroupWidgetSnapshotStore(baseDirectoryURL: tempDir)
+        let workspaceSnap = WidgetWorkspaceSnapshot(
+            hostId: "host_studio",
+            hostName: "Studio Mac",
+            pendingCount: 2,
+            activeRunCount: 1,
+            blockedTerminalCount: 1,
+            topPendingTitle: "Send Weekly Update",
+            topPendingDeepLink: "lingerx://room/room_acme",
+            activeTasks: [
+                WidgetWorkspaceTaskItem(id: "r1", title: "Weekly Report", statusLabel: "running", deepLinkURI: "lingerx://room/room_acme"),
+            ]
+        )
+        try store.writeWorkspaceSnapshot(workspaceSnap)
+        XCTAssertEqual(store.readWorkspaceSnapshot(), workspaceSnap)
+
+        let pinnedSnap = PinnedCardWidgetSnapshot(
+            schemaVersion: 1,
+            hostID: "host_studio",
+            hostName: "Studio Mac",
+            generatedAt: "2026-12-20T12:00:00Z",
+            totalCount: 1,
+            desktopCount: 1,
+            cards: [
+                PinnedCardWidgetItem(
+                    id: "pin_1",
+                    title: "Release Gate",
+                    headline: "All green",
+                    metrics: [PinnedCardWidgetMetric(label: "Checks", value: "16/16", tone: .positive)],
+                    deepLinkURI: "lingerx://widget/pin_1"
+                ),
+            ]
+        )
+        try store.writePinnedCardsSnapshot(pinnedSnap)
+        XCTAssertEqual(store.readPinnedCardsSnapshot(), pinnedSnap)
+
+        // Atomic purge clears both snapshots on host switch / lock
+        store.clearAllSnapshots()
+        XCTAssertNil(store.readWorkspaceSnapshot())
+        XCTAssertNil(store.readPinnedCardsSnapshot())
+    }
+
+    // MARK: - 3. LiveActivityBridgeController -> Go Grant Actions
+
+    func testLiveActivityBridgeControllerLifecycleAndGrantSync() async {
+        var syncedTokens: [(String, String, String)] = []
+        var clearCalls = 0
+        let ctrl = LiveActivityBridgeController(
+            driver: StubLiveActivityDriver(),
+            syncGrant: { token, kind, aid in
+                syncedTokens.append((token, kind, aid))
+                return SettingsLiveActivityGrantResultDTO(
+                    synced: true,
+                    cleared: false,
+                    tokenKind: kind,
+                    activityId: aid,
+                    tokenPreview: "apns...abab",
+                    liveActivityGrantActive: true
+                )
+            },
+            clearGrant: { _, _ in
+                clearCalls += 1
+                return SettingsLiveActivityGrantResultDTO(
+                    synced: false,
+                    cleared: true,
+                    liveActivityGrantActive: false
+                )
+            }
+        )
+
+        let syncResult = await ctrl.syncPushToStartGrant(explicitToken: nil, demoFallback: true)
+        XCTAssertNotNil(syncResult)
+        XCTAssertTrue(ctrl.hasSyncedGrant)
+        XCTAssertEqual(syncedTokens.count, 1)
+        XCTAssertEqual(syncedTokens.first?.1, "push_to_start")
+
+        let activeState = PocketHandoffContentState(
+            activeCount: 1,
+            primaryAgentLabel: "Scout",
+            primaryAvatarKey: "avatar_note_01",
+            state: .needsYou,
+            progressCurrent: 2,
+            progressTotal: 3,
+            needsYouCount: 1,
+            riskTier: .high,
+            handle: PocketHandoffHandle(hostId: "host_1", roomId: "room_1", eventId: "ev_1", decisionId: "dec_1")
+        )
+        await ctrl.startOrUpdate(hostId: "host_1", hostName: "Studio Mac", state: activeState)
+        XCTAssertTrue(ctrl.isActivityActive)
+        XCTAssertEqual(ctrl.activeActivityId, "stub_la_host_1")
+
+        _ = await ctrl.revokeAllGrantsAndEnd()
+        XCTAssertFalse(ctrl.isActivityActive)
+        XCTAssertFalse(ctrl.hasSyncedGrant)
+        XCTAssertEqual(clearCalls, 1)
+    }
+
+    // MARK: - 4. Action Button & AppIntents Security Gating (Unpaired & Biometric Lock)
+
+    func testActionButtonShortcutsRespectUnpairedAndBiometricLockGates() async {
+        let mock = MockCoreBridge()
+        let store = LingerAppStore(
+            bridge: mock,
+            launchConfig: LaunchConfiguration(demoMode: true),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+        await store.ensureStarted(systemDark: true)
+
+        // Paired & unlocked -> opens Approvals cleanly
+        let openOutcome = await LingerAppIntentRouter.shared.route(.approvals)
+        XCTAssertEqual(openOutcome, .opened)
+        XCTAssertEqual(store.activeTab, .live)
+
+        // Biometric Lock active -> shortcut MUST defer behind lock (never bypasses lock!)
+        await store.triggerLockNow()
+        let lockedOutcome = await LingerAppIntentRouter.shared.route(.quickTalk)
+        XCTAssertEqual(lockedOutcome, .lockedDeferred)
+        XCTAssertFalse(store.companionSurfacesController.quickTalkOpen)
+
+        // Disconnect / unpaired -> routes user to Connect pairing guidance
+        await store.recoverUnlockByDisablingLock()
+        await store.disconnectHost()
+        store.hosts = []
+        store.settingsScope.hosts = []
+        store.settingsScope.activeHost = nil
+        store.core.activeHost = nil
+        let unpairedOutcome = await LingerAppIntentRouter.shared.route(.liveVoice)
+        XCTAssertEqual(unpairedOutcome, .requiresPairing)
+        XCTAssertEqual(store.route, .connect)
+    }
+
+    // MARK: - 5. LingerEdgeBridge Live 127.0.0.1 Loopback Server
+
+    func testEdgeBridgeHostControllerServesLoopbackHealthAndStopsCleanly() async throws {
+        let ctrl = EdgeBridgeHostController()
+        let started = await ctrl.start(port: 0)
+        XCTAssertTrue(started)
+        XCTAssertTrue(ctrl.isRunning)
+        XCTAssertGreaterThan(ctrl.listeningPort, 0)
+        let baseURL = try XCTUnwrap(ctrl.loopbackURLString)
+        XCTAssertTrue(baseURL.hasPrefix("http://127.0.0.1:"))
+
+        let (data, response) = try await URLSession.shared.data(from: URL(string: "\(baseURL)/v1/health")!)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+        let decoded = try JSONDecoder().decode(BridgeHealthResponse.self, from: data)
+        XCTAssertFalse(decoded.backend.isEmpty)
+
+        ctrl.stop()
+        XCTAssertFalse(ctrl.isRunning)
+        XCTAssertEqual(ctrl.listeningPort, 0)
+    }
+
+    // MARK: - 6. Share / App Group Handoff Validation, Security Rejection & Cleanup
+
+    func testShareHandoffValidatorRejectsUnsafePayloadsAndStoreCleansUp() throws {
+        // Reject javascript: URL
+        XCTAssertThrowsError(
+            try ShareHandoffValidator.validate(
+                ShareHandoffPayload(sharedURL: "javascript:alert(1)")
+            )
+        )
+        // Reject path traversal filename
+        XCTAssertThrowsError(
+            try ShareHandoffValidator.validate(
+                ShareHandoffPayload(files: [SharedAttachmentRef(filename: "../../etc/passwd", byteSize: 10)])
+            )
+        )
+        // Reject oversized file (> 25 MB)
+        XCTAssertThrowsError(
+            try ShareHandoffValidator.validate(
+                ShareHandoffPayload(files: [SharedAttachmentRef(filename: "huge.bin", byteSize: 30 * 1024 * 1024)])
+            )
+        )
+        // Reject empty payload
+        XCTAssertThrowsError(
+            try ShareHandoffValidator.validate(ShareHandoffPayload())
+        )
+
+        // Valid URL scheme parsing + App Group store enqueue / consume / cleanup
+        let parsed = try ShareHandoffValidator.parseShareURL(
+            "lingerx://share?title=Spec&text=Review+notes&url=https://example.com/spec&target=library"
+        )
+        XCTAssertEqual(parsed.preferredTarget, .library)
+        XCTAssertEqual(parsed.title, "Spec")
+        XCTAssertEqual(parsed.sharedURL, "https://example.com/spec")
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linger-w9-share-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ShareHandoffStore(baseDirectoryURL: tempDir)
+        let saved = try store.enqueue(parsed)
+        XCTAssertEqual(store.pendingPayloads().count, 1)
+
+        let consumed = store.consume(id: saved.id)
+        XCTAssertEqual(consumed?.id, saved.id)
+        XCTAssertTrue(store.pendingPayloads().isEmpty)
+    }
+}

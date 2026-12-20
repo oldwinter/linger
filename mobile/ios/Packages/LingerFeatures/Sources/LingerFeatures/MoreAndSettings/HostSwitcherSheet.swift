@@ -197,6 +197,7 @@ public struct HostDetailSheet: View {
     public let probe: HostProbeDTO?
     public let onSwitch: () -> Void
     public let onRename: (String, String) -> Void
+    public let onUpdateRelay: ((String) -> Void)?
     public let onSelectRoute: (String) -> Void
     public let onProbe: () -> Void
     public let onRequestUnpair: () -> Void
@@ -205,6 +206,8 @@ public struct HostDetailSheet: View {
     @State private var showRenameForm = false
     @State private var editedName: String
     @State private var editedTailscale: String
+    @State private var showRelayForm = false
+    @State private var editedRelayUrl: String
     @State private var showRoutePicker = false
 
     public init(
@@ -214,6 +217,7 @@ public struct HostDetailSheet: View {
         probe: HostProbeDTO?,
         onSwitch: @escaping () -> Void,
         onRename: @escaping (String, String) -> Void,
+        onUpdateRelay: ((String) -> Void)? = nil,
         onSelectRoute: @escaping (String) -> Void,
         onProbe: @escaping () -> Void,
         onRequestUnpair: @escaping () -> Void,
@@ -225,12 +229,14 @@ public struct HostDetailSheet: View {
         self.probe = probe
         self.onSwitch = onSwitch
         self.onRename = onRename
+        self.onUpdateRelay = onUpdateRelay
         self.onSelectRoute = onSelectRoute
         self.onProbe = onProbe
         self.onRequestUnpair = onRequestUnpair
         self.onDismiss = onDismiss
         self._editedName = State(initialValue: host.name)
         self._editedTailscale = State(initialValue: host.tailscaleUrl ?? "")
+        self._editedRelayUrl = State(initialValue: host.relayUrl ?? "")
     }
 
     public var body: some View {
@@ -341,6 +347,44 @@ public struct HostDetailSheet: View {
                                 }
                             }
                             .padding(8)
+                            .background(
+                                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                    .fill(colors.muted)
+                            )
+                        }
+                    }
+
+                    if let onUpdateRelay {
+                        TownSheetActionRow(
+                            icon: .townLink,
+                            label: TownL10n.string("ios_w9_settings_relay_url_label", language: language),
+                            trailingText: host.relayUrl?.isEmpty == false ? host.relayUrl! : TownL10n.string("sdepth_common_none", language: language),
+                            showChevron: true,
+                            enabled: !busy
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showRelayForm.toggle()
+                            }
+                        }
+
+                        if showRelayForm {
+                            VStack(spacing: 10) {
+                                TownLabeledTextField(
+                                    label: TownL10n.string("ios_w9_settings_relay_url_label", language: language),
+                                    placeholder: TownL10n.string("ios_w9_settings_relay_url_ph", language: language),
+                                    text: $editedRelayUrl,
+                                    keyboardType: .URL,
+                                    enabled: !busy
+                                )
+                                TownPrimaryButton(
+                                    label: TownL10n.string("common_save", language: language),
+                                    enabled: !busy
+                                ) {
+                                    onUpdateRelay(editedRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines))
+                                    showRelayForm = false
+                                }
+                            }
+                            .padding(12)
                             .background(
                                 RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
                                     .fill(colors.muted)

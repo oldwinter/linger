@@ -24,7 +24,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> [1/4] Checking 81 music agent SVG avatars and 58 template icons..."
+echo "==> [1/6] Checking 81 music agent SVG avatars and 58 template icons..."
 python3 - "${REPO_ROOT}" <<'PY'
 import glob, json, os, sys
 
@@ -78,7 +78,7 @@ for path in required_files:
 print(f"OK: {len(canonical_avatars)} avatars, {len(android_icons)} template icons, and all brand/font/data assets verified")
 PY
 
-echo "==> [2/4] Checking iOS EN vs zh-Hans Localizable.strings parity against Android..."
+echo "==> [2/6] Checking iOS EN vs zh-Hans Localizable.strings parity against Android..."
 python3 - "${REPO_ROOT}" <<'PY'
 import glob, os, re, sys
 import xml.etree.ElementTree as ET
@@ -140,7 +140,7 @@ for key in sorted(en):
 print(f"OK: {len(en)} iOS EN/zh-Hans strings verified in 1:1 parity with Android ({len(android_en)} catalogs)")
 PY
 
-echo "==> [3/5] Checking Wave 8 LiveKit Package.resolved & Info.plist audio/radio config..."
+echo "==> [3/6] Checking Wave 8 LiveKit Package.resolved & Info.plist audio/radio config..."
 python3 - "${REPO_ROOT}" <<'PY'
 import json, os, plistlib, sys
 
@@ -167,17 +167,47 @@ plist = plistlib.load(open(plist_path, "rb"))
 bg_modes = plist.get("UIBackgroundModes") or []
 if "audio" not in bg_modes:
     sys.exit(f"ERROR: {plist_path} UIBackgroundModes must include 'audio'")
+if "remote-notification" not in bg_modes:
+    sys.exit(f"ERROR: {plist_path} UIBackgroundModes must include 'remote-notification'")
 if not isinstance(plist.get("LingerWorldRadioPublicDirectoryEnabled"), bool):
     sys.exit(f"ERROR: {plist_path} must declare boolean LingerWorldRadioPublicDirectoryEnabled")
+if plist.get("NSSupportsLiveActivities") is not True:
+    sys.exit(f"ERROR: {plist_path} must declare NSSupportsLiveActivities = true")
 
-print(f"OK: LiveKit client-sdk-swift pinned at {ver}; Info.plist background audio & World Radio flag verified")
+widget_plist_path = os.path.join(repo, "mobile/ios/LingerXWidgets/Info.plist")
+if not os.path.isfile(widget_plist_path):
+    sys.exit(f"ERROR: Missing WidgetKit extension Info.plist: {widget_plist_path}")
+wplist = plistlib.load(open(widget_plist_path, "rb"))
+ext = wplist.get("NSExtension") or {}
+if ext.get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+    sys.exit(f"ERROR: {widget_plist_path} missing com.apple.widgetkit-extension point identifier")
+if wplist.get("NSSupportsLiveActivities") is not True:
+    sys.exit(f"ERROR: {widget_plist_path} must declare NSSupportsLiveActivities = true")
+
+widget_bundle = os.path.join(repo, "mobile/ios/LingerXWidgets/LingerXWidgetBundle.swift")
+if not os.path.isfile(widget_bundle) or os.path.getsize(widget_bundle) == 0:
+    sys.exit(f"ERROR: Missing LingerXWidgets entry point: {widget_bundle}")
+
+project_yml = open(os.path.join(repo, "mobile/ios/project.yml"), "r", encoding="utf-8").read()
+if "LingerXWidgets:" not in project_yml:
+    sys.exit("ERROR: mobile/ios/project.yml must define LingerXWidgets extension target")
+
+print(f"OK: LiveKit client-sdk-swift pinned at {ver}; Info.plist APNs/audio/Live Activities & LingerXWidgets verified")
 PY
 
-echo "==> [4/5] Checking shell script syntax..."
+echo "==> [4/6] Running SwiftPM unit tests for LingerPocketHandoff and LingerEdgeBridge..."
+if command -v swift >/dev/null 2>&1; then
+  (cd "${MOBILE_DIR}/native/ios/LingerPocketHandoff" && swift test)
+  (cd "${MOBILE_DIR}/native/ios/LingerEdgeBridge" && swift test)
+else
+  echo "INFO: swift CLI not available in PATH; skipping native SwiftPM tests"
+fi
+
+echo "==> [5/6] Checking shell script syntax..."
 bash -n "${MOBILE_DIR}/scripts/build-ios-corebridge.sh"
 bash -n "${MOBILE_DIR}/scripts/check-ios.sh"
 
-echo "==> [5/5] Checking LingerCore.xcframework (optional unless --require-xcframework)..."
+echo "==> [6/6] Checking LingerCore.xcframework (optional unless --require-xcframework)..."
 XCFW="${MOBILE_DIR}/ios/Frameworks/LingerCore.xcframework"
 if [[ -d "${XCFW}" ]]; then
   if [[ ! -f "${XCFW}/Info.plist" ]]; then

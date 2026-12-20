@@ -278,6 +278,8 @@ public struct RoomOrganizeSheet: View {
     public let unpinnedOrder: [String]
 
     @State private var newSectionName: String = ""
+    @State private var renamingSection: RoomCustomSectionDTO?
+    @State private var renameDraft: String = ""
 
     public init(store: LingerAppStore, unpinnedOrder: [String]) {
         self.store = store
@@ -393,13 +395,36 @@ public struct RoomOrganizeSheet: View {
                                             .font(TownTypography.badge)
                                             .monospacedDigit()
                                             .foregroundStyle(colors.inkMuted)
-                                        Button {
-                                            Task { await store.deleteCustomSection(section) }
+                                        Menu {
+                                            Button {
+                                                renameDraft = section.name
+                                                renamingSection = section
+                                            } label: {
+                                                Text(TownL10n.string("ios_w9_room_section_rename", language: language))
+                                            }
+                                            if idx > 0 {
+                                                Button {
+                                                    Task { await store.moveCustomSection(section, direction: -1) }
+                                                } label: {
+                                                    Text(TownL10n.string("ios_w9_room_section_move_up", language: language))
+                                                }
+                                            }
+                                            if idx < store.roomsScope.organization.customSections.count - 1 {
+                                                Button {
+                                                    Task { await store.moveCustomSection(section, direction: 1) }
+                                                } label: {
+                                                    Text(TownL10n.string("ios_w9_room_section_move_down", language: language))
+                                                }
+                                            }
+                                            Button(role: .destructive) {
+                                                Task { await store.deleteCustomSection(section) }
+                                            } label: {
+                                                Text(TownL10n.string("sdepth_common_delete", language: language))
+                                            }
                                         } label: {
-                                            TownIcon(.townTrash, size: 15, tint: colors.danger)
+                                            TownIcon(.townMore, size: 16, tint: colors.inkSecondary)
                                                 .frame(width: 34, height: 34)
                                         }
-                                        .buttonStyle(.plain)
                                     }
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
@@ -434,6 +459,23 @@ public struct RoomOrganizeSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .alert(
+            TownL10n.string("ios_w9_room_section_rename", language: language),
+            isPresented: Binding(
+                get: { renamingSection != nil },
+                set: { if !$0 { renamingSection = nil } }
+            )
+        ) {
+            TextField(TownL10n.string("room_admin_org_editor_name_placeholder", language: language), text: $renameDraft)
+            Button(TownL10n.string("common_cancel", language: language), role: .cancel) { renamingSection = nil }
+            Button(TownL10n.string("common_save", language: language)) {
+                if let sec = renamingSection {
+                    let next = renameDraft
+                    renamingSection = nil
+                    Task { await store.renameCustomSection(sec, newName: next) }
+                }
+            }
+        }
     }
 }
 

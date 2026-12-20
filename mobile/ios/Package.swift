@@ -49,6 +49,7 @@ let package = Package(
             dependencies: [
                 "LingerCoreBridge",
                 "LingerDesignSystem",
+                .product(name: "LingerPocketHandoff", package: "LingerPocketHandoff"),
             ],
             path: "Packages/LingerDomain/Sources/LingerDomain",
             linkerSettings: [

@@ -2,6 +2,7 @@ import LingerCoreBridge
 import LingerDesignSystem
 import LingerDomain
 import SwiftUI
+import UIKit
 
 private enum MoreConfirmSheet: Identifiable {
     case disconnect
@@ -22,15 +23,16 @@ private enum MoreConfirmSheet: Identifiable {
 }
 
 /// Scheme A Graphite Workbench 3-page More Hub (`HOME` / `CONNECTION` / `SETTINGS`),
-/// matching Android `MoreScreen.kt` with host switcher, device details & diagnostics,
-/// live settings search, Simple/Expert mode control, and Biometric App Lock configuration.
+/// achieving 1:1 Android Wave 9 Deep Settings parity: tenant-matched desktop blue-white
+/// profile painting, Preferences & System grouping, exact-match Settings Search surfacing
+/// collapsed tools (PR #1802), disk cache inspection, updater, licenses, and iOS extensions.
 public struct MoreShellView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
     @Bindable public var store: LingerAppStore
 
-    @State private var searchQuery = ""
+    @State private var workspaceToolsExpanded = false
     @State private var desktopToolsExpanded = false
     @State private var connectionOpenedFromSettings = false
     @State private var selectedHostDetail: HostProfileDTO?
@@ -138,12 +140,15 @@ public struct MoreShellView: View {
                     WorldRadioView(store: store)
                 case .pinnedCards:
                     PinnedCardsView(store: store)
+                case .settingsDetail(let section):
+                    settingsDetailDestination(section)
                 }
             }
         }
-        .task(id: "\(activeHost?.id ?? "")-\(store.core.phase)") {
+        .task(id: "\(activeHost?.id ?? "")-\(store.core.phase)-\(store.moreSubPage.rawValue)") {
             await store.refreshCompanionDevices()
             store.syncWave6ControllersWithCurrentScope()
+            store.refreshDiskCacheSizeNow()
             if !store.helpersController.loaded {
                 await store.helpersController.loadHelpers(refresh: false)
             }
@@ -159,6 +164,9 @@ public struct MoreShellView: View {
                 },
                 onRename: { name, ts in
                     Task { await store.renameHost(host, newName: name, tailscaleUrl: ts) }
+                },
+                onUpdateRelay: { relayUrl in
+                    Task { await store.updateHostRelay(host, relayUrl: relayUrl) }
                 },
                 onSelectRoute: { route in
                     Task { await store.setPreferredRoute(host: host, route: route) }
@@ -181,6 +189,13 @@ public struct MoreShellView: View {
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
         }
+        .sheet(isPresented: $store.showLicensesSheet) {
+            OpenSourceLicensesSheet {
+                store.showLicensesSheet = false
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, language)
+        }
         .sheet(isPresented: Binding(
             get: { store.diagnosticsReportText != nil },
             set: { if !$0 { store.diagnosticsReportText = nil } }
@@ -192,6 +207,30 @@ public struct MoreShellView: View {
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, language)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func settingsDetailDestination(_ section: SettingsDetailSection) -> some View {
+        switch section {
+        case .companion:
+            SettingsCompanionStatusView(store: store)
+        case .rules:
+            SettingsRulesView(store: store)
+        case .profile:
+            SettingsProfileView(store: store)
+        case .integrations:
+            SettingsIntegrationsView(store: store)
+        case .edgeAI:
+            SettingsEdgeAIView(store: store)
+        case .privacyRouter:
+            SettingsPrivacyRouterView(store: store)
+        case .pushNotifications:
+            SettingsPushView(store: store)
+        case .labs:
+            SettingsLabsView(store: store)
+        case .iosExtensions:
+            SettingsIOSExtensionsView(store: store)
         }
     }
 
@@ -233,7 +272,7 @@ public struct MoreShellView: View {
                 if store.moreSubPage == .settings {
                     TownLabeledTextField(
                         placeholder: TownL10n.string("graphite_find_settings", language: language),
-                        text: $searchQuery,
+                        text: $store.settingsSearchQuery,
                         leadingIcon: .townSearch
                     )
                     .padding(.horizontal, 16)
@@ -244,8 +283,8 @@ public struct MoreShellView: View {
     }
 
     private func navigateBackSubPage() {
-        if store.moreSubPage == .settings && !searchQuery.isEmpty {
-            searchQuery = ""
+        if store.moreSubPage == .settings && !store.settingsSearchQuery.isEmpty {
+            store.settingsSearchQuery = ""
         } else if store.moreSubPage == .connection && connectionOpenedFromSettings {
             connectionOpenedFromSettings = false
             store.moreSubPage = .settings
@@ -254,14 +293,13 @@ public struct MoreShellView: View {
         }
     }
 
-    // MARK: - Page 1: HOME
+    // MARK: - Page 1: HOME (Single text-labeled Settings row + clean connection summary)
 
     @ViewBuilder
     private var homePageContent: some View {
         let status = store.headerStatus(colors: colors)
         let route = store.activeRouteBadge
 
-        // ConnectionSummary card -> Connection & Diagnostics detail page
         Button {
             connectionOpenedFromSettings = false
             store.moreSubPage = .connection
@@ -342,6 +380,7 @@ public struct MoreShellView: View {
             }
             TownHairline(startInset: 38)
 
+            // Single text-labeled Settings entry (Disconnect & Diagnostics live inside Connection detail)
             workspaceRow(
                 icon: .townSettings,
                 title: TownL10n.string("graphite_settings", language: language)
@@ -361,7 +400,7 @@ public struct MoreShellView: View {
             }
         }
 
-        // Wave 8 Companion Surfaces (Voice, Morning Briefing, World Radio, Pinned Cards)
+        // Companion Surfaces (Voice, Morning Briefing, World Radio, Pinned Cards)
         sectionEyebrow(TownL10n.string("companion_more_section", language: language))
 
         VStack(spacing: 0) {
@@ -544,6 +583,17 @@ public struct MoreShellView: View {
 
             TownHairline()
 
+            SettingsDepthToggleRow(
+                title: TownL10n.string("ios_w9_settings_network_airplane_label", language: language),
+                subtitle: TownL10n.string("ios_w9_settings_network_airplane_hint", language: language),
+                isOn: Binding(
+                    get: { store.offlinePreviewEnabled },
+                    set: { store.setOfflinePreview($0) }
+                )
+            )
+
+            TownHairline()
+
             HStack(spacing: 8) {
                 TownCompactButton(
                     label: TownL10n.string("more_pair_action", language: language),
@@ -605,6 +655,13 @@ public struct MoreShellView: View {
                     }
                 }
                 TownCompactButton(
+                    label: TownL10n.string("ios_w9_settings_probe_all_btn", language: language),
+                    enabled: !store.isBusy && !store.savedHosts.isEmpty,
+                    fillWidth: true
+                ) {
+                    Task { await store.probeAllHosts() }
+                }
+                TownCompactButton(
                     label: TownL10n.string("settings_diag_export", language: language),
                     enabled: !store.isBusy,
                     fillWidth: true
@@ -616,7 +673,6 @@ public struct MoreShellView: View {
         .padding(14)
         .background(cardSurface)
 
-        // Saved computers list
         if !store.savedHosts.isEmpty {
             sectionEyebrow(TownL10n.string("settings_section_hosts", language: language))
             VStack(spacing: 0) {
@@ -630,7 +686,6 @@ public struct MoreShellView: View {
             .background(cardSurface)
         }
 
-        // Paired devices on active Companion desktop
         if !store.settingsScope.companionDevices.isEmpty {
             sectionEyebrow(TownL10n.string("settings_section_devices", language: language))
             VStack(spacing: 0) {
@@ -678,7 +733,12 @@ public struct MoreShellView: View {
                         if host.hasRelayConfig {
                             TownBadge(label: TownL10n.string("settings_host_relay_ready", language: language))
                         }
-                        if let rtt = host.lastRttMs, rtt > 0 {
+                        if let probe = store.hostProbes[host.id] {
+                            Text(probe.reachable ? "\(probe.rttMs) ms" : TownL10n.string("status_offline", language: language))
+                                .font(TownTypography.badge)
+                                .monospacedDigit()
+                                .foregroundStyle(probe.reachable ? colors.successDot : colors.danger)
+                        } else if let rtt = host.lastRttMs, rtt > 0 {
                             Text("\(rtt) ms")
                                 .font(TownTypography.badge)
                                 .monospacedDigit()
@@ -741,237 +801,164 @@ public struct MoreShellView: View {
         .padding(.vertical, 8)
     }
 
-    // MARK: - Page 3: SETTINGS
-
-    private func matchesSearch(_ keys: String...) -> Bool {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return true }
-        return keys.contains { key in
-            TownL10n.string(key, language: language).localizedCaseInsensitiveContains(q)
-        }
-    }
+    // MARK: - Page 3: DEEP SETTINGS (Scheme A + PR #1802 Searchable Collapsed Tools)
 
     @ViewBuilder
     private var settingsPageContent: some View {
-        if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let searchResult = SettingsSearchEngine.evaluate(
+            query: store.settingsSearchQuery,
+            workspaceExpanded: workspaceToolsExpanded,
+            hasModes: true,
+            lockAvailable: store.lockController.availability.isAvailable,
+            language: language
+        )
+
+        // Desktop-sourced Blue-White Profile Painting (strictly tenant-matched local human actor)
+        if searchResult.showProfileCover {
+            let resolvedProfile = SettingsActorResolver.resolveProfile(
+                core: store.core,
+                language: language,
+                portraitCache: store.isolation.profilePortraitCache,
+                activeBoundaryKey: store.activeBoundaryKey
+            )
             SettingsProfileCoverView(
-                displayName: TownL10n.string(store.core.demoMode ? "graphite_demo_profile" : "graphite_guest", language: language),
-                seed: activeHost?.id ?? "lingerx"
+                displayName: resolvedProfile.displayName,
+                seed: resolvedProfile.seed,
+                isMatchedActor: resolvedProfile.isMatchedActor,
+                cachedPortraitData: resolvedProfile.portraitData
             )
         }
 
-        let showMode = matchesSearch("mode_title", "mode_simple", "mode_expert")
-        let showTheme = matchesSearch("connect_theme_label", "connect_theme_light", "connect_theme_dark")
-        let showLang = matchesSearch("connect_language_label", "lang_en", "lang_zh")
-        let showHaptics = matchesSearch("more_haptics_label")
-        let showReturn = matchesSearch("settings_return_sends_label", "settings_return_sends_hint")
-        let showLock = matchesSearch("settings_biometric_label", "settings_biometric_hint", "ios_lock_timeout_label", "ios_lock_face_id")
-        let showPrefs = showMode || showTheme || showLang || showHaptics || showReturn || showLock
+        if searchResult.isSearching && !searchResult.hasAnyMatch {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(TownL10n.string("ios_w9_settings_search_empty_title", language: language))
+                    .font(TownTypography.rowTitle.weight(.semibold))
+                    .foregroundStyle(colors.ink)
+                Text(TownL10n.string("ios_w9_settings_search_empty_body", language: language))
+                    .font(TownTypography.meta)
+                    .foregroundStyle(colors.inkMuted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(cardSurface)
+        }
 
-        if showPrefs {
+        // GROUP 1: PREFERENCES
+        if !searchResult.visiblePreferences.isEmpty {
             sectionEyebrow(TownL10n.string("more_section_preferences", language: language))
 
             VStack(alignment: .leading, spacing: 12) {
-                if showMode {
-                    let modeDetail: String = {
-                        if store.modeSession.preview { return TownL10n.string("mode_previewing", language: language) }
-                        return TownL10n.string(store.isSimpleMode ? "mode_simple" : "mode_expert", language: language)
-                    }()
-                    workspaceRow(
-                        icon: .graphiteMonitor,
-                        title: TownL10n.string("mode_title", language: language),
-                        detail: modeDetail
-                    ) {
-                        store.showModePicker = true
-                    }
-                }
-
-                if showTheme {
-                    if showMode { TownHairline() }
-                    HStack(spacing: 8) {
-                        TownIcon(.graphiteSun, size: 18, tint: colors.inkSecondary)
-                        Text(TownL10n.string("connect_theme_label", language: language))
-                            .font(TownTypography.rowTitle)
-                            .foregroundStyle(colors.ink)
-                    }
-                    Picker(
-                        TownL10n.string("connect_theme_label", language: language),
-                        selection: Binding(
-                            get: { store.themePreference },
-                            set: { next in Task { await store.setTheme(next) } }
-                        )
-                    ) {
-                        Text(TownL10n.string("graphite_preference_system", language: language)).tag(AppThemePreference.system)
-                        Text(TownL10n.string("connect_theme_light", language: language)).tag(AppThemePreference.light)
-                        Text(TownL10n.string("connect_theme_dark", language: language)).tag(AppThemePreference.dark)
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if showLang {
-                    TownHairline()
-                    HStack(spacing: 8) {
-                        TownIcon(.townGlobe, size: 18, tint: colors.inkSecondary)
-                        Text(TownL10n.string("connect_language_label", language: language))
-                            .font(TownTypography.rowTitle)
-                            .foregroundStyle(colors.ink)
-                    }
-                    Picker(
-                        TownL10n.string("connect_language_label", language: language),
-                        selection: Binding(
-                            get: { store.languagePreference },
-                            set: { next in Task { await store.setLanguage(next) } }
-                        )
-                    ) {
-                        Text(TownL10n.string("common_auto", language: language)).tag(AppLanguagePreference.system)
-                        Text(TownL10n.string("lang_en", language: language)).tag(AppLanguagePreference.en)
-                        Text(TownL10n.string("lang_zh", language: language)).tag(AppLanguagePreference.zhHans)
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if showHaptics {
-                    TownHairline()
-                    Toggle(
-                        isOn: Binding(
-                            get: { !store.core.prefs.hapticsDisabled },
-                            set: { enabled in Task { await store.setHapticsEnabled(enabled) } }
-                        )
-                    ) {
-                        HStack(spacing: 10) {
-                            TownIcon(.townSparkles, size: 18, tint: colors.inkSecondary)
-                            Text(TownL10n.string("more_haptics_label", language: language))
-                                .font(TownTypography.rowTitle)
-                                .foregroundStyle(colors.ink)
-                        }
-                    }
-                    .tint(colors.ink)
-                }
-
-                if showReturn {
-                    TownHairline()
-                    Toggle(
-                        isOn: Binding(
-                            get: { store.core.composerReturnSends || store.core.prefs.composerReturnSends },
-                            set: { enabled in Task { await store.setComposerReturnSends(enabled) } }
-                        )
-                    ) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(TownL10n.string("settings_return_sends_label", language: language))
-                                .font(TownTypography.rowTitle)
-                                .foregroundStyle(colors.ink)
-                            Text(TownL10n.string("settings_return_sends_hint", language: language))
-                                .font(TownTypography.badge)
-                                .foregroundStyle(colors.inkMuted)
-                        }
-                    }
-                    .tint(colors.ink)
-                }
-
-                if showLock {
-                    TownHairline()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle(
-                            isOn: Binding(
-                                get: { store.lockController.isEnabled },
-                                set: { enabled in Task { await store.setBiometricLock(enabled) } }
-                            )
-                        ) {
-                            HStack(spacing: 10) {
-                                TownIcon(.townLock, size: 18, tint: colors.inkSecondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(TownL10n.string("settings_biometric_label", language: language))
-                                        .font(TownTypography.rowTitle)
-                                        .foregroundStyle(colors.ink)
-                                    Text(
-                                        TownL10n.string(
-                                            store.lockController.availability.isAvailable
-                                                ? "settings_biometric_hint"
-                                                : "settings_biometric_unavailable",
-                                            language: language
-                                        )
-                                    )
-                                    .font(TownTypography.badge)
-                                    .foregroundStyle(colors.inkMuted)
-                                }
-                            }
-                        }
-                        .tint(colors.ink)
-
-                        if store.lockController.isEnabled {
-                            HStack {
-                                Text(TownL10n.string("ios_lock_timeout_label", language: language))
-                                    .font(TownTypography.meta)
-                                    .foregroundStyle(colors.inkSecondary)
-                                Spacer()
-                                Menu {
-                                    ForEach(BiometricLockTimeout.allCases) { option in
-                                        Button {
-                                            store.lockController.timeout = option
-                                        } label: {
-                                            HStack {
-                                                Text(TownL10n.string(option.localizationKey, language: language))
-                                                if store.lockController.timeout == option {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(TownL10n.string(store.lockController.timeout.localizationKey, language: language))
-                                            .font(TownTypography.meta)
-                                            .foregroundStyle(colors.ink)
-                                        TownIcon(.townChevronDown, size: 12, tint: colors.inkMuted)
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                            .fill(colors.muted)
-                                    )
-                                }
-                            }
-
-                            TownSecondaryButton(
-                                label: TownL10n.string("ios_lock_now_action", language: language),
-                                leadingIcon: .townShield
-                            ) {
-                                Task { await store.triggerLockNow() }
-                            }
-                        }
-                    }
+                ForEach(Array(searchResult.visiblePreferences.enumerated()), id: \.element.id) { idx, item in
+                    if idx > 0 { TownHairline() }
+                    preferenceRowContent(item)
                 }
             }
             .padding(14)
             .background(cardSurface)
         }
 
-        if matchesSearch("more_section_connection", "settings_section_hosts", "settings_diag_export") {
+        // GROUP 2: WORKSPACE & AI TOOLS (with Collapsible Advanced Tools surfaced on search)
+        if !searchResult.visibleWorkspaceSections.isEmpty || searchResult.showWorkspaceDisclosure {
+            sectionEyebrow(TownL10n.string("sdepth_more_section", language: language))
+
+            VStack(spacing: 0) {
+                let directSections = searchResult.visibleWorkspaceSections.filter { !$0.isCollapsedByDefault }
+                let collapsedSections = searchResult.visibleWorkspaceSections.filter(\.isCollapsedByDefault)
+
+                ForEach(Array(directSections.enumerated()), id: \.element.id) { idx, section in
+                    if idx > 0 { TownHairline(startInset: 38) }
+                    settingsDetailRow(section, surfacedFromCollapsed: false)
+                }
+
+                if searchResult.showWorkspaceDisclosure {
+                    if !directSections.isEmpty { TownHairline(startInset: 38) }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            workspaceToolsExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            TownIcon(.townSparkles, size: 19, tint: colors.inkSecondary)
+                            Text(TownL10n.string("mode_workspace_options", language: language))
+                                .font(TownTypography.rowTitle)
+                                .foregroundStyle(colors.ink)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: 6)
+                            TownIcon(
+                                workspaceToolsExpanded ? .townChevronUp : .townChevronDown,
+                                size: 15,
+                                tint: colors.inkMuted
+                            )
+                        }
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !collapsedSections.isEmpty {
+                    ForEach(Array(collapsedSections.enumerated()), id: \.element.id) { idx, section in
+                        if idx > 0 || !directSections.isEmpty || searchResult.showWorkspaceDisclosure {
+                            TownHairline(startInset: 38)
+                        }
+                        settingsDetailRow(
+                            section,
+                            surfacedFromCollapsed: searchResult.collapsedMatchedSectionIds.contains(section)
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(cardSurface)
+        }
+
+        // GROUP 3: SYSTEM (Connection, Offline Cache, App Updates, About & Licenses)
+        let showSystemGroup = searchResult.showConnectionRow
+            || searchResult.showCacheSection
+            || searchResult.showUpdatesSection
+            || searchResult.showAboutSection
+
+        if showSystemGroup {
+            sectionEyebrow(TownL10n.string("ios_w9_settings_system_section", language: language))
+        }
+
+        if searchResult.showConnectionRow {
             workspaceRow(
                 icon: .townLink,
-                title: TownL10n.string("more_section_connection", language: language)
+                title: TownL10n.string("more_section_connection", language: language),
+                detail: activeHost?.name
             ) {
                 connectionOpenedFromSettings = true
                 store.moreSubPage = .connection
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .background(cardSurface)
         }
 
-        if matchesSearch("settings_section_cache", "settings_cache_clear", "settings_cache_items") {
-            sectionEyebrow(TownL10n.string("settings_section_cache", language: language))
+        if searchResult.showCacheSection {
             VStack(alignment: .leading, spacing: 10) {
                 let stats = store.settingsScope.cacheStats
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(TownL10n.string("settings_cache_items", language: language))
-                            .font(TownTypography.rowTitle)
+                        Text(TownL10n.string("settings_section_cache", language: language))
+                            .font(TownTypography.rowTitle.weight(.semibold))
                             .foregroundStyle(colors.ink)
                         Text(TownL10n.format("settings_cache_breakdown", language: language, stats.rooms, stats.messages, stats.documents))
                             .font(TownTypography.badge)
                             .monospacedDigit()
                             .foregroundStyle(colors.inkMuted)
+                        Text(
+                            TownL10n.format(
+                                "ios_w9_settings_cache_disk_size",
+                                language: language,
+                                formatDiskByteSize(store.settingsDepthController.diskCacheBytes)
+                            )
+                        )
+                        .font(TownTypography.badge)
+                        .monospacedDigit()
+                        .foregroundStyle(colors.inkSubtle)
                     }
                     Spacer()
                     Text("\(stats.totalRows)")
@@ -991,19 +978,315 @@ public struct MoreShellView: View {
             .background(cardSurface)
         }
 
-        if matchesSearch("more_section_about", "more_version_label", "more_engine_label") {
-            sectionEyebrow(TownL10n.string("more_section_about", language: language))
+        if searchResult.showUpdatesSection {
+            updatesCard
+        }
+
+        if searchResult.showAboutSection {
             liveCoreHealthCard
                 .id("coreHealth")
         }
+    }
+
+    @ViewBuilder
+    private func preferenceRowContent(_ item: SettingsPreferenceItem) -> some View {
+        switch item {
+        case .mode:
+            let modeDetail: String = {
+                if store.modeSession.preview { return TownL10n.string("mode_previewing", language: language) }
+                return TownL10n.string(store.isSimpleMode ? "mode_simple" : "mode_expert", language: language)
+            }()
+            workspaceRow(
+                icon: .graphiteMonitor,
+                title: TownL10n.string("mode_title", language: language),
+                detail: modeDetail
+            ) {
+                store.showModePicker = true
+            }
+
+        case .appearance:
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TownIcon(.graphiteSun, size: 18, tint: colors.inkSecondary)
+                    Text(TownL10n.string("connect_theme_label", language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                }
+                Picker(
+                    TownL10n.string("connect_theme_label", language: language),
+                    selection: Binding(
+                        get: { store.themePreference },
+                        set: { next in Task { await store.setTheme(next) } }
+                    )
+                ) {
+                    Text(TownL10n.string("graphite_preference_system", language: language)).tag(AppThemePreference.system)
+                    Text(TownL10n.string("connect_theme_light", language: language)).tag(AppThemePreference.light)
+                    Text(TownL10n.string("connect_theme_dark", language: language)).tag(AppThemePreference.dark)
+                }
+                .pickerStyle(.segmented)
+            }
+
+        case .language:
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TownIcon(.townGlobe, size: 18, tint: colors.inkSecondary)
+                    Text(TownL10n.string("connect_language_label", language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                }
+                Picker(
+                    TownL10n.string("connect_language_label", language: language),
+                    selection: Binding(
+                        get: { store.languagePreference },
+                        set: { next in Task { await store.setLanguage(next) } }
+                    )
+                ) {
+                    Text(TownL10n.string("common_auto", language: language)).tag(AppLanguagePreference.system)
+                    Text(TownL10n.string("lang_en", language: language)).tag(AppLanguagePreference.en)
+                    Text(TownL10n.string("lang_zh", language: language)).tag(AppLanguagePreference.zhHans)
+                }
+                .pickerStyle(.segmented)
+            }
+
+        case .haptics:
+            Toggle(
+                isOn: Binding(
+                    get: { !store.core.prefs.hapticsDisabled },
+                    set: { enabled in Task { await store.setHapticsEnabled(enabled) } }
+                )
+            ) {
+                HStack(spacing: 10) {
+                    TownIcon(.townSparkles, size: 18, tint: colors.inkSecondary)
+                    Text(TownL10n.string("more_haptics_label", language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                }
+            }
+            .tint(colors.switchTint)
+
+        case .returnSends:
+            Toggle(
+                isOn: Binding(
+                    get: { store.core.composerReturnSends || store.core.prefs.composerReturnSends },
+                    set: { enabled in Task { await store.setComposerReturnSends(enabled) } }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(TownL10n.string("settings_return_sends_label", language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                    Text(TownL10n.string("settings_return_sends_hint", language: language))
+                        .font(TownTypography.badge)
+                        .foregroundStyle(colors.inkMuted)
+                }
+            }
+            .tint(colors.switchTint)
+
+        case .voiceAndRadio:
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TownIcon(.townPhone, size: 18, tint: colors.inkSecondary)
+                    Text(TownL10n.string("ios_w9_settings_voice_radio_title", language: language))
+                        .font(TownTypography.rowTitle.weight(.medium))
+                        .foregroundStyle(colors.ink)
+                }
+                SettingsDepthToggleRow(
+                    title: TownL10n.string("ios_w9_settings_voice_captions_label", language: language),
+                    subtitle: TownL10n.string("ios_w9_settings_voice_captions_hint", language: language),
+                    isOn: Binding(
+                        get: { store.settingsDepthController.voiceCaptionsEnabled },
+                        set: { store.settingsDepthController.setVoiceCaptionsEnabled($0) }
+                    )
+                )
+                SettingsDepthToggleRow(
+                    title: TownL10n.string("ios_w9_settings_radio_public_dir_label", language: language),
+                    subtitle: TownL10n.string("ios_w9_settings_radio_public_dir_hint", language: language),
+                    isOn: Binding(
+                        get: { store.settingsDepthController.radioPublicDirectoryEnabled },
+                        set: { store.settingsDepthController.setRadioPublicDirectoryEnabled($0) }
+                    )
+                )
+            }
+
+        case .biometricLock:
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(
+                    isOn: Binding(
+                        get: { store.lockController.isEnabled },
+                        set: { enabled in Task { await store.setBiometricLock(enabled) } }
+                    )
+                ) {
+                    HStack(spacing: 10) {
+                        TownIcon(.townLock, size: 18, tint: colors.inkSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(TownL10n.string("settings_biometric_label", language: language))
+                                .font(TownTypography.rowTitle)
+                                .foregroundStyle(colors.ink)
+                            Text(
+                                TownL10n.string(
+                                    store.lockController.availability.isAvailable
+                                        ? "settings_biometric_hint"
+                                        : "settings_biometric_unavailable",
+                                    language: language
+                                )
+                            )
+                            .font(TownTypography.badge)
+                            .foregroundStyle(colors.inkMuted)
+                        }
+                    }
+                }
+                .tint(colors.switchTint)
+
+                if store.lockController.isEnabled {
+                    HStack {
+                        Text(TownL10n.string("ios_lock_timeout_label", language: language))
+                            .font(TownTypography.meta)
+                            .foregroundStyle(colors.inkSecondary)
+                        Spacer()
+                        Menu {
+                            ForEach(BiometricLockTimeout.allCases) { option in
+                                Button {
+                                    store.lockController.timeout = option
+                                } label: {
+                                    HStack {
+                                        Text(TownL10n.string(option.localizationKey, language: language))
+                                        if store.lockController.timeout == option {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(TownL10n.string(store.lockController.timeout.localizationKey, language: language))
+                                    .font(TownTypography.meta)
+                                    .foregroundStyle(colors.ink)
+                                TownIcon(.townChevronDown, size: 12, tint: colors.inkMuted)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                    .fill(colors.muted)
+                            )
+                        }
+                    }
+
+                    TownSecondaryButton(
+                        label: TownL10n.string("ios_lock_now_action", language: language),
+                        leadingIcon: .townShield
+                    ) {
+                        Task { await store.triggerLockNow() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func settingsDetailRow(_ section: SettingsDetailSection, surfacedFromCollapsed: Bool) -> some View {
+        let subtitle: String = {
+            if section == .pushNotifications {
+                return TownL10n.string("ios_w9_settings_apns_sub", language: language)
+            }
+            return TownL10n.string(section.subtitleKey, language: language)
+        }()
+
+        return Button {
+            store.openSettingsDetail(section)
+        } label: {
+            HStack(spacing: 12) {
+                TownIcon(section.icon, size: 20, tint: colors.inkSecondary)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(TownL10n.string(section.titleKey, language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        if surfacedFromCollapsed {
+                            TownBadge(
+                                label: TownL10n.string("ios_w9_settings_collapsed_match_badge", language: language),
+                                dotColor: colors.voiceAction
+                            )
+                        }
+                        Text(subtitle)
+                            .font(TownTypography.badge)
+                            .foregroundStyle(colors.inkMuted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                if section == .labs && store.experimentalFeaturesSession.enabledCount > 0 {
+                    TownBadge(label: "\(store.experimentalFeaturesSession.enabledCount)")
+                }
+                TownIcon(.townChevronRight, size: 14, tint: colors.inkSubtle)
+            }
+            .frame(minHeight: 54)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var updatesCard: some View {
+        let update = store.settingsScope.update
+        let phase = AppUpdatePhase.from(update?.phase)
+        let statusText: String = {
+            switch phase {
+            case .checking:
+                return TownL10n.string("settings_update_checking", language: language)
+            case .upToDate:
+                return TownL10n.string("settings_update_up_to_date", language: language)
+            case .available:
+                return TownL10n.format("settings_update_available", language: language, update?.release?.version ?? "")
+            case .error:
+                return CoreErrorSanitizer.sanitize(update?.errorMessage) ?? TownL10n.string("settings_update_error_generic", language: language)
+            default:
+                return TownL10n.string("ios_w9_about_updates_ios_note", language: language)
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(TownL10n.string("settings_section_updates", language: language))
+                    .font(TownTypography.rowTitle.weight(.semibold))
+                    .foregroundStyle(colors.ink)
+                Spacer()
+                TownBadge(label: "v\(update?.currentVersion.isEmpty == false ? update!.currentVersion : "0.1.0")")
+            }
+            Text(statusText)
+                .font(TownTypography.badge)
+                .foregroundStyle(colors.inkMuted)
+
+            HStack(spacing: 8) {
+                TownCompactButton(
+                    label: TownL10n.string("settings_update_check", language: language),
+                    loading: phase == .checking || store.settingsDepthController.busy,
+                    enabled: !store.settingsDepthController.busy,
+                    fillWidth: true
+                ) {
+                    Task { await store.settingsDepthController.checkForAppUpdates() }
+                }
+                if let htmlUrl = update?.release?.htmlUrl, let url = URL(string: htmlUrl) {
+                    TownCompactButton(
+                        label: TownL10n.string("ios_w9_about_updates_open_release", language: language),
+                        fillWidth: true
+                    ) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(cardSurface)
     }
 
     private var liveCoreHealthCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 TownIcon(.townShield, size: 18, tint: colors.successDot)
-                Text(TownL10n.string("more_engine_label", language: language))
-                    .font(TownTypography.rowTitle)
+                Text(TownL10n.string("more_section_about", language: language))
+                    .font(TownTypography.rowTitle.weight(.semibold))
                     .foregroundStyle(colors.ink)
                 Spacer()
                 TownBadge(
@@ -1017,7 +1300,7 @@ public struct MoreShellView: View {
             VStack(spacing: 6) {
                 healthRow(TownL10n.string("more_version_label", language: language), "0.1.0")
                 healthRow(
-                    TownL10n.string("more_section_connection", language: language),
+                    TownL10n.string("more_engine_label", language: language),
                     store.diagnostics.isNativeActive
                         ? "\(TownL10n.string("status_online", language: language)) · #\(store.diagnostics.lastRevision)"
                         : TownL10n.string("rooms_host_demo", language: language)
@@ -1031,6 +1314,15 @@ public struct MoreShellView: View {
                     TownL10n.string("sdepth_edge_title", language: language),
                     "\(store.extensionsStatus.edgeThermalState) · \(store.extensionsStatus.edgeMemoryBudgetMB) MB"
                 )
+            }
+
+            TownHairline()
+
+            workspaceRow(
+                icon: .townLibrary,
+                title: TownL10n.string("ios_w9_about_licenses_title", language: language)
+            ) {
+                store.showLicensesSheet = true
             }
 
             TownPrimaryButton(
