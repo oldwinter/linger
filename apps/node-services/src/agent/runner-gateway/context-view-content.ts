@@ -21,6 +21,12 @@ const MAX_FILE_COUNT = 10_000;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const SOURCE_DIGEST_CACHE_LIMIT = 200_000;
+// Match USER_MEMORY_FULL_INLINE_MAX_BYTES and AGENT_MEMORY_NOTE_MAX_BYTES so
+// pre-send estimates reflect only prompt-injected memory baselines, never
+// uninjected on-demand workspace libraries (knowledge/, timeline/, MEMORY.md,
+// topics/, journal/, session_summaries/).
+const MAX_PROMPT_INJECTED_USER_MEMORY_BYTES = 8_192;
+const MAX_PROMPT_INJECTED_AGENT_MEMORY_NOTE_BYTES = 3_072;
 // A source modified this close to its recorded read may change again within
 // timestamp granularity, so its digest is never trusted without a reread.
 const RACY_SOURCE_WINDOW_NS = 2_000_000_000n;
@@ -227,6 +233,7 @@ export function createContextViewContent(options: {
       );
       const mappings: ContextViewMapping[] = [];
       let memoryBytes = 0;
+      let injectedMemoryBytes = 0;
       let inboxViewBytes = 0;
       let playgroundBytes = 0;
       for (const mapping of input.plan.mappings) {
@@ -307,11 +314,20 @@ export function createContextViewContent(options: {
           left.relative_path < right.relative_path ? -1 : 1,
         );
         let mappingBytes = 0;
+        let mappingInjectedMemoryBytes = 0;
         for (const file of mappingFiles) {
           mappingBytes += file.size_bytes;
+          if (mapping.kind === "memory") {
+            mappingInjectedMemoryBytes += promptInjectedMemoryFileBytes(
+              targetPath,
+              file.relative_path,
+              file.size_bytes,
+            );
+          }
         }
         if (mapping.kind === "memory") {
           memoryBytes += mappingBytes;
+          injectedMemoryBytes += mappingInjectedMemoryBytes;
         } else if (mapping.kind === "inbox_view") {
           inboxViewBytes += mappingBytes;
         } else if (mapping.kind === "playground") {
@@ -337,6 +353,7 @@ export function createContextViewContent(options: {
       };
       const byteSummary: ContextViewByteSummary = Object.freeze({
         memoryBytes,
+        injectedMemoryBytes,
         inboxViewBytes,
         playgroundBytes,
         skillCount: sortedSkills.length,
@@ -554,6 +571,22 @@ async function realDirectory(sourcePath: string): Promise<string> {
   if (!metadata.isDirectory())
     throw new TypeError("Context View source must resolve to a real directory");
   return root;
+}
+
+function promptInjectedMemoryFileBytes(
+  targetPath: string,
+  relativePath: string,
+  sizeBytes: number,
+): number {
+  const normalizedTarget = targetPath.replace(/^\/+|\/+$/gu, "");
+  const normalizedFile = relativePath.replace(/^\/+/gu, "");
+  if (normalizedTarget === "memory" && normalizedFile === "me/memory.md") {
+    return Math.min(sizeBytes, MAX_PROMPT_INJECTED_USER_MEMORY_BYTES);
+  }
+  if (normalizedTarget === "agent-memory" && normalizedFile === "summary.md") {
+    return Math.min(sizeBytes, MAX_PROMPT_INJECTED_AGENT_MEMORY_NOTE_BYTES);
+  }
+  return 0;
 }
 
 function relativeRuntimeTarget(targetPath: string): string {

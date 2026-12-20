@@ -5,11 +5,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { encodeExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
+import { AGENT_MEMORY_NOTE_MAX_BYTES } from "../../../src/agent/agent-features/agent-memory/prompts.js";
+import { USER_MEMORY_FULL_INLINE_MAX_BYTES } from "../../../src/agent/agent-features/user-memory/index.js";
 import { createContextViewContent } from "../../../src/agent/runner-gateway/context-view-content.js";
 import {
   computeEstimatedContextBreakdown,
   estimateTokensFromBytes,
-} from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
+  partitionPromptMemoryBlocks,
+} from "../../../src/agent/runner-gateway/estimated-context-breakdown.js";
 import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
 import {
   acceptReadyConnection,
@@ -88,8 +91,22 @@ describe("Estimated Context Source Census", () => {
             targetPath: "/workspace/memory",
             access: "read_only",
             inlineFiles: {
-              "SOUL.md": "M".repeat(200),
-              "MEMORY.md": "N".repeat(600),
+              "me/memory.md": "M".repeat(600),
+              "me/profile.md": "P".repeat(10_000),
+              "knowledge/topics/architecture.md": "K".repeat(720_000),
+              "timeline/2026-12.md": "T".repeat(180_000),
+            },
+          },
+          {
+            kind: "memory",
+            targetPath: "/workspace/agent-memory",
+            access: "read_only",
+            inlineFiles: {
+              "summary.md": "S".repeat(200),
+              "MEMORY.md": "N".repeat(66_000),
+              "topics/release.md": "R".repeat(20_000),
+              "journal/2026-12.md": "J".repeat(6_000),
+              "session_summaries/abc.md": "E".repeat(10_000),
             },
           },
           {
@@ -110,7 +127,11 @@ describe("Estimated Context Source Census", () => {
 
     try {
       expect(snapshot.byteSummary).toBeDefined();
-      expect(snapshot.byteSummary?.memoryBytes).toBe(800);
+      // Total mounted disk bytes still tracked for view diagnostics (~1 MB)...
+      expect(snapshot.byteSummary?.memoryBytes).toBe(1_012_800);
+      // ...while injectedMemoryBytes strictly reflects prompt-injected baselines
+      // (me/memory.md + agent-memory/summary.md = 800 B), never on-demand wiki/archive files.
+      expect(snapshot.byteSummary?.injectedMemoryBytes).toBe(800);
       expect(snapshot.byteSummary?.inboxViewBytes).toBe(400);
       expect(snapshot.byteSummary?.playgroundBytes).toBe(120);
       expect(snapshot.byteSummary?.skillCount).toBe(1);
@@ -139,7 +160,7 @@ describe("Estimated Context Source Census", () => {
       expect(breakdown.estimated).toBe(true);
       expect(breakdown.method).toBe("char_estimate_v1");
       expect(breakdown.system_instructions_tokens).toBe(300); // 1200 / 4
-      expect(breakdown.memory_tokens).toBe(200); // 800 / 4
+      expect(breakdown.memory_tokens).toBe(200); // 800 / 4 (not 253,200!)
       expect(breakdown.skills_tokens).toBeGreaterThan(0);
       expect(breakdown.mcp_tools_tokens).toBeGreaterThan(0);
       expect(breakdown.history_and_inbox_tokens).toBe(103); // ceil((400 + 12) / 4)
@@ -150,6 +171,88 @@ describe("Estimated Context Source Census", () => {
           breakdown.mcp_tools_tokens +
           breakdown.history_and_inbox_tokens,
       );
+    } finally {
+      snapshot.release();
+    }
+  });
+
+  it("caps prompt-injected memory baselines and partitions inline XML memory blocks without double counting", async () => {
+    const content = createContextViewContent({
+      publicOrigin: "https://hub.example.test",
+      signingKey: "k".repeat(48),
+      isCurrentConnection: () => true,
+    });
+    const ref = {
+      kind: "meta" as const,
+      agentId: "actor-cap",
+      roomId: "room-cap",
+    };
+    const snapshot = await content.snapshot({
+      computerId: "comp-1",
+      runtimeInstanceId: "runtime-1",
+      signal: new AbortController().signal,
+      skills: [],
+      plan: {
+        ref,
+        contextKey: encodeExecutionContextRef(ref),
+        mappings: [
+          {
+            kind: "memory",
+            targetPath: "/workspace/memory",
+            access: "read_only",
+            inlineFiles: {
+              "me/memory.md": "U".repeat(16_384),
+            },
+          },
+          {
+            kind: "memory",
+            targetPath: "/workspace/agent-memory",
+            access: "read_only",
+            inlineFiles: {
+              "summary.md": "A".repeat(8_000),
+            },
+          },
+        ],
+      },
+    });
+    try {
+      expect(snapshot.byteSummary?.injectedMemoryBytes).toBe(
+        USER_MEMORY_FULL_INLINE_MAX_BYTES + AGENT_MEMORY_NOTE_MAX_BYTES,
+      );
+
+      const userMemBlock = `<user-memory version="11">\n${"X".repeat(4_000)}\n</user-memory>`;
+      const agentMemBlock = `<agent_memory>\n${"Y".repeat(1_200)}\n</agent_memory>`;
+      const userPrompt = "Continue checking concurrency config";
+      const inputText = `${userPrompt}\n\n${agentMemBlock}\n\n${userMemBlock}`;
+
+      const partitioned = partitionPromptMemoryBlocks(inputText);
+      expect(partitioned.memoryBytes).toBe(
+        Buffer.byteLength(userMemBlock, "utf8") +
+          Buffer.byteLength(agentMemBlock, "utf8"),
+      );
+      expect(partitioned.remainderBytes).toBe(
+        Buffer.byteLength(`${userPrompt}\n\n\n\n`, "utf8"),
+      );
+
+      // Memory blocks in inputText are counted under memory_tokens, never double-counted in history_and_inbox_tokens.
+      const turn1 = computeEstimatedContextBreakdown({
+        contextViewBytes: {
+          memoryBytes: 1_000_000,
+          injectedMemoryBytes: 4_000,
+          inboxViewBytes: 0,
+          playgroundBytes: 0,
+          skillCount: 0,
+          skillMetadataBytes: 0,
+        },
+        inputText,
+      });
+      expect(turn1.memory_tokens).toBe(
+        estimateTokensFromBytes(partitioned.memoryBytes),
+      );
+      expect(turn1.history_and_inbox_tokens).toBe(
+        estimateTokensFromBytes(partitioned.remainderBytes),
+      );
+      expect(turn1.history_and_inbox_tokens).toBeLessThan(20);
     } finally {
       snapshot.release();
     }

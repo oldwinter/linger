@@ -19,7 +19,11 @@ import {
   checkpointResetReason,
 } from "./exhausted-checkpoint.js";
 import type { MemoryClient } from "./client.js";
-import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
+import {
+  memoryDreamInstructions,
+  memoryInstructions,
+  memoryOutputSchema,
+} from "./prompts.js";
 import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
 import {
   MemoryTidyGate,
@@ -37,11 +41,23 @@ import {
   abortStaleConsolidateCheckpoint,
   buildConsolidateBaseShell,
   buildConsolidateCommitExtras,
+  buildDreamShell,
   parseConsolidatePromptMetadata,
   runStage0Salvage,
+  runStage0SalvageWithStats,
   verifyConsolidateCandidate,
+  verifyDreamCandidate,
   withConsolidateMemoryLimit,
 } from "./coordinator-tidyup.js";
+import {
+  AgentMemoryDreamScheduler,
+  dreamSlotAt,
+  inspectMemoryMetrics,
+  type AgentMemoryDreamConfig,
+  type DreamRunSummary,
+  type DreamTriggerReason,
+} from "./dream-schedule.js";
+export type { AgentMemoryDreamConfig, DreamRunSummary, DreamTriggerReason };
 import type {
   ApplyMemoryLineOpsResult,
   BlockedResurrection,
@@ -129,7 +145,9 @@ export function memoryBudget(
 /**
  * Preserves existing persisted memory when an Agent already holds more memory
  * than a tighter window budget allows (for example after switching to a
- * smaller local model), preventing forced deletion or repeated validation errors.
+ * smaller local model), preventing forced deletion or repeated validation
+ * errors while bounding growth headroom tightly until Dream pruning converges
+ * MEMORY.md back under the compact index budget.
  */
 function consolidationMemoryLimit(
   budgetMemory: number,
@@ -137,10 +155,11 @@ function consolidationMemoryLimit(
 ): number {
   const existingBytes = bytes(existingMemory);
   if (existingBytes <= budgetMemory) return budgetMemory;
-  return Math.min(
-    MAX_MEMORY_BYTES,
-    existingBytes + Math.max(16_384, Math.floor(budgetMemory / 2)),
+  const headroom = Math.min(
+    4_096,
+    Math.max(1_024, Math.floor(budgetMemory / 8)),
   );
+  return Math.min(MAX_MEMORY_BYTES, existingBytes + headroom);
 }
 
 function bytes(value: string): number {
@@ -149,9 +168,11 @@ function bytes(value: string): number {
 
 /**
  * `resume` only finishes a pending stage, `extract` also reads new history,
- * and `consolidate` then merges every waiting candidate once.
+ * `consolidate` then merges every waiting candidate once, and `dream` runs a
+ * zero-tool Stage-0 + ops-only pruning pass against MEMORY.md.
  */
-type PassMode = "resume" | "extract" | "consolidate";
+type PassMode = "resume" | "extract" | "consolidate" | "dream";
+type WakeTrigger = "compact" | "manual" | "daily_schedule" | "over_budget";
 /** Counts characters, not UTF-16 code units: one astral character is one. */
 function characterCount(text: string): number {
   let count = 0;
@@ -471,6 +492,8 @@ export class AgentMemoryCoordinator {
   // When an Agent with unconsolidated work last finished a succeeded Run.
   readonly #lastRunAt = new Map<string, number>();
   readonly #tidyGate = new MemoryTidyGate();
+  readonly #dream: AgentMemoryDreamScheduler;
+  readonly #dreamEligible = new Set<string>();
   readonly #timer: ReturnType<typeof setInterval>;
   constructor(
     private readonly options: {
@@ -496,15 +519,42 @@ export class AgentMemoryCoordinator {
           | "hermes",
       ) => boolean;
       readonly memoryTurnGuard?: MemoryTurnGuard;
+      readonly dream?: AgentMemoryDreamConfig;
       now?: () => number;
     },
   ) {
+    this.#dream = new AgentMemoryDreamScheduler(options.dream);
     // Run terminals (recordRun) and compaction starts (wake) arrive through
     // the Context feature ports; no self-managed subscription here.
     this.#timer = setInterval(() => {
       void this.reconcile();
     }, 30_000);
     this.#timer.unref();
+  }
+
+  /**
+   * Records observed MEMORY.md size/bloat metrics (e.g. on runtime projection
+   * or maintenance read) so scheduled daily and over-budget Dream pruning know
+   * which Agents hold non-trivial or bloated memory without redundant reads.
+   */
+  observeMemory(agentId: string, markdown: string): void {
+    const metrics = this.#dream.observeMemory(agentId, markdown, this.#now());
+    const cfg = this.#dream.config;
+    if (
+      metrics.isBloated ||
+      metrics.duplicateDurableLines > 0 ||
+      (metrics.durableLines >= cfg.minReviewLines &&
+        metrics.bytes >= cfg.minReviewBytes)
+    ) {
+      this.#dreamEligible.add(agentId);
+    } else {
+      this.#dreamEligible.delete(agentId);
+    }
+  }
+
+  /** Returns the most recent Dream pruning summary recorded for an Agent. */
+  lastDreamSummary(agentId: string): DreamRunSummary | undefined {
+    return this.#dream.lastSummary(agentId);
   }
 
   async reconcile(): Promise<void> {
@@ -523,14 +573,24 @@ export class AgentMemoryCoordinator {
           );
         inputs.set(context.ref.agent_id, positions);
       }
+      const now = this.#now();
       await Promise.all(
         [...inputs].map(([id, positions]) => {
           const signature = positions.sort().join("\n");
-          return this.#settled.get(id) === signature &&
-            !this.#extractionDue(id) &&
-            !this.#consolidationDue(id)
-            ? Promise.resolve()
-            : this.#wake(id, signature);
+          const settledMatch = this.#settled.get(id) === signature;
+          const extractDue = this.#extractionDue(id);
+          const consolidateDue = this.#consolidationDue(id);
+          const dreamDue = this.#dreamEligible.has(id)
+            ? this.#dream.evaluateDue(id, now)
+            : { due: false, slot: 0 };
+          if (settledMatch && !extractDue && !consolidateDue && !dreamDue.due) {
+            return Promise.resolve();
+          }
+          const trigger: WakeTrigger | undefined =
+            dreamDue.due && !extractDue && !consolidateDue
+              ? dreamDue.reason
+              : undefined;
+          return this.#wake(id, signature, trigger);
         }),
       );
     } catch (error) {
@@ -561,7 +621,7 @@ export class AgentMemoryCoordinator {
     this.#exhausted.activate(agentId);
   }
 
-  /** Manually triggers one Ops-Diff memory consolidation pass for agentId. */
+  /** Manually triggers one Ops-Diff memory consolidation or Dream pass for agentId. */
   tidy(agentId: string): MemoryTidyResult {
     return this.#tidyGate.evaluate({
       agentId,
@@ -571,6 +631,7 @@ export class AgentMemoryCoordinator {
       onStart: (trimmed) => {
         this.#backoff.delete(trimmed);
         this.#settled.delete(trimmed);
+        this.#dream.resetManual(trimmed);
         void this.#wake(trimmed, undefined, "manual");
       },
     });
@@ -591,7 +652,7 @@ export class AgentMemoryCoordinator {
   #wake(
     agentId: string,
     signature?: string,
-    trigger?: "compact" | "manual",
+    trigger?: WakeTrigger,
   ): Promise<void> {
     if (this.#stop.signal.aborted) return Promise.resolve();
     const backoff = this.#backoff.get(agentId);
@@ -599,32 +660,38 @@ export class AgentMemoryCoordinator {
     const runs = this.#runs.get(agentId) ?? 0;
     const lastRunAt = this.#lastRunAt.get(agentId);
     const mode: PassMode =
-      trigger || this.#consolidationDue(agentId)
-        ? "consolidate"
-        : runs >= RUNS_PER_EXTRACTION
-          ? "extract"
-          : "resume";
+      trigger === "daily_schedule" || trigger === "over_budget"
+        ? "dream"
+        : trigger === "compact" ||
+            trigger === "manual" ||
+            this.#consolidationDue(agentId)
+          ? "consolidate"
+          : runs >= RUNS_PER_EXTRACTION
+            ? "extract"
+            : "resume";
     const running = this.#running.get(agentId);
     if (running) {
       if (
         running.mode === "consolidate" ||
         running.mode === mode ||
-        mode === "resume"
+        mode === "resume" ||
+        (running.mode === "dream" && mode === "dream")
       )
         return running.work;
       // Re-enter after cleanup so overlapping upgrades share one follow-up
       // and still respect shutdown, failure backoff and the latest Run count.
       return running.work.then(() => this.#wake(agentId, signature, trigger));
     }
-    if (trigger !== "manual" && this.#exhausted.canSkip(agentId, signature))
+    const bypassExhausted = trigger === "manual" || trigger === "over_budget";
+    if (!bypassExhausted && this.#exhausted.canSkip(agentId, signature))
       return Promise.resolve();
-    const work = this.#advance(agentId, mode, trigger === "manual", signature)
+    const work = this.#advance(agentId, mode, trigger, signature)
       .then((settled) => {
         this.#backoff.delete(agentId);
         if (settled && signature !== undefined)
           this.#settled.set(agentId, signature);
         else this.#settled.delete(agentId);
-        if (settled && mode !== "resume") {
+        if (settled && mode !== "resume" && mode !== "dream") {
           // Runs that finished during this pass count toward the next one.
           const left = (this.#runs.get(agentId) ?? 0) - runs;
           if (left > 0) this.#runs.set(agentId, left);
@@ -640,6 +707,20 @@ export class AgentMemoryCoordinator {
       })
       .catch((error) => {
         this.#settled.delete(agentId);
+        if (mode === "dream") {
+          const tripped = this.#dream.recordFailed(agentId, this.#now());
+          if (tripped) {
+            this.options.logger.log(
+              "warn",
+              "agent_memory.dream_circuit_broken",
+              {
+                agentId,
+                maxConsecutiveFailures:
+                  this.#dream.config.maxConsecutiveFailures,
+              },
+            );
+          }
+        }
         const failures = (backoff?.failures ?? 0) + 1;
         this.#backoff.set(agentId, {
           failures,
@@ -668,9 +749,12 @@ export class AgentMemoryCoordinator {
   async #advance(
     agentId: string,
     mode: PassMode,
-    manual: boolean,
+    trigger: WakeTrigger | undefined,
     signature?: string,
   ): Promise<boolean> {
+    const manual = trigger === "manual";
+    const scheduledDream =
+      trigger === "daily_schedule" || trigger === "over_budget";
     const { stopped, epoch } = this.#exhausted.begin(agentId);
     const { host, runtimeState, memory } = this.options;
     const signal = this.#stop.signal;
@@ -678,6 +762,8 @@ export class AgentMemoryCoordinator {
     if (!ghost) {
       // Ghost store maps only HTTP 404 to null (teamhub-ghost-store.ts get catch + isNotFound).
       this.#exhausted.forget(agentId);
+      this.#dream.forget(agentId);
+      this.#dreamEligible.delete(agentId);
       this.#runs.delete(agentId);
       this.#lastRunAt.delete(agentId);
       this.#backoff.delete(agentId);
@@ -732,6 +818,7 @@ export class AgentMemoryCoordinator {
       );
     };
     let document = await memory.read(agentId, signal);
+    this.observeMemory(agentId, document.memory);
     // Candidates found waiting after a restart start their idle period now.
     if (
       !this.#lastRunAt.has(agentId) &&
@@ -770,6 +857,19 @@ export class AgentMemoryCoordinator {
     const limits = new Map<string, number>();
     for (;;) {
       if (!document.pending) {
+        if (mode === "dream") {
+          const dreamReason: DreamTriggerReason =
+            trigger === "over_budget" ? "over_budget" : "daily_schedule";
+          return this.#runDreamPass({
+            agentId,
+            document,
+            reason: dreamReason,
+            placement,
+            budgetOf,
+            resolvedWindowOf: () => resolvedWindow?.value,
+            signal,
+          });
+        }
         // A pending stage always resumes; new work waits until it is due.
         if (mode === "resume" && rebuildStage === undefined) {
           relaxAdaptiveCap();
@@ -975,6 +1075,25 @@ export class AgentMemoryCoordinator {
           break;
         }
         if (!extracting) {
+          // Manual `tidy` with no waiting extractions still runs an ops-only
+          // Dream pass when MEMORY.md has durable lines to prune.
+          if (
+            !waiting.length &&
+            manual &&
+            completedStages === 0 &&
+            document.memory.trim().length > 0 &&
+            rebuildStage !== "consolidate"
+          ) {
+            return this.#runDreamPass({
+              agentId,
+              document,
+              reason: "manual",
+              placement,
+              budgetOf,
+              resolvedWindowOf: () => resolvedWindow?.value,
+              signal,
+            });
+          }
           // Every consolidation clears the candidates it took, so this ends.
           if (
             !waiting.length ||
@@ -1124,6 +1243,7 @@ export class AgentMemoryCoordinator {
             targetKey,
             readable,
             manual,
+            scheduledDream,
             host,
             signal,
           });
@@ -1491,6 +1611,7 @@ export class AgentMemoryCoordinator {
           },
           signal,
         );
+        this.observeMemory(agentId, document.memory);
         this.options.memoryTurnGuard?.captureBaseline(agentId, document.memory);
         if (document.retired_entries) {
           this.options.memoryTurnGuard?.captureRetiredEntries(
@@ -1499,6 +1620,291 @@ export class AgentMemoryCoordinator {
           );
         }
       }
+    }
+  }
+
+  /**
+   * Runs one Orca-inspired Dream pruning pass on `document.memory`:
+   * 1. Busy guard: scheduled passes skip while any Meta Context has active work.
+   * 2. Stage-0 deterministic pre-prune (0 LLM tokens): exact deduplication and
+   *    ephemeral work-state salvage to monthly journals.
+   * 3. Ops-only Dream LLM pass (`edits: []`, compact line-hash `ops`), with
+   *    monotonic non-growth verification and adaptive context-overflow shrink.
+   */
+  async #runDreamPass(params: {
+    readonly agentId: string;
+    readonly document: Awaited<ReturnType<MemoryClient["read"]>>;
+    readonly reason: DreamTriggerReason;
+    readonly placement: {
+      readonly tenantId: string;
+      readonly ownerActorId: string;
+      readonly agentId: string;
+      readonly computerId: string;
+      readonly runtimeType: "codex" | "claude" | "pi" | "antigravity";
+      readonly model?: string;
+    };
+    readonly budgetOf: () => Promise<MemoryBudget>;
+    readonly resolvedWindowOf: () => number | undefined;
+    readonly signal: AbortSignal;
+  }): Promise<boolean> {
+    const { agentId, reason, placement, budgetOf, resolvedWindowOf, signal } =
+      params;
+    const { runtimeState, memory, logger } = this.options;
+    let document = params.document;
+    const now = this.#now();
+    const slot = dreamSlotAt(now, this.#dream.config.at);
+
+    // Orca busy-guard: scheduled background Dreams never compete with active foreground chats.
+    if (reason !== "manual") {
+      const contexts = await runtimeState.listContexts(agentId, signal);
+      for (const context of contexts) {
+        if (context.ref.kind !== "meta" || context.terminal_reason) continue;
+        if (
+          (await runtimeState.getWorkState(context.context_key, signal))
+            .has_pending_work
+        ) {
+          return false;
+        }
+      }
+    }
+
+    this.#dream.recordAttempt(agentId, reason, now);
+    const beforeMetrics = inspectMemoryMetrics(
+      document.memory,
+      this.#dream.config,
+    );
+
+    // Stage-0 deterministic pre-prune (0 LLM tokens).
+    const stage0 = await runStage0SalvageWithStats({
+      agentId,
+      document,
+      memory,
+      nowMs: now,
+      signal,
+      logger,
+      ...(this.options.memoryTurnGuard
+        ? { memoryTurnGuard: this.options.memoryTurnGuard }
+        : {}),
+    });
+    document = stage0.document;
+    this.observeMemory(agentId, document.memory);
+    const afterStage0Metrics = inspectMemoryMetrics(
+      document.memory,
+      this.#dream.config,
+    );
+
+    if (
+      !this.#dream.shouldInvokeDreamModel({
+        agentId,
+        reason,
+        revision: document.revision,
+        metrics: afterStage0Metrics,
+      })
+    ) {
+      if (stage0.salvagedCount > 0 || stage0.dedupedCount > 0) {
+        const summary: DreamRunSummary = {
+          at: this.#now(),
+          slot,
+          reason,
+          beforeBytes: beforeMetrics.bytes,
+          afterBytes: afterStage0Metrics.bytes,
+          beforeLines: beforeMetrics.totalLines,
+          afterLines: afterStage0Metrics.totalLines,
+          dedupedCount: stage0.dedupedCount,
+          salvagedCount: stage0.salvagedCount,
+          mergedOrRetiredCount: 0,
+          demotedCount: 0,
+        };
+        this.#dream.recordSucceeded(
+          agentId,
+          document.revision,
+          summary,
+          document.memory,
+        );
+        logger.log("info", "agent_memory.dream_completed", {
+          agentId,
+          reason,
+          llmInvoked: false,
+          beforeBytes: summary.beforeBytes,
+          afterBytes: summary.afterBytes,
+          beforeLines: summary.beforeLines,
+          afterLines: summary.afterLines,
+          bytesSaved: Math.max(0, summary.beforeBytes - summary.afterBytes),
+          dedupedCount: summary.dedupedCount,
+          salvagedCount: summary.salvagedCount,
+          mergedOrRetiredCount: 0,
+          demotedCount: 0,
+        });
+      } else {
+        this.#dream.recordChecked(agentId, slot, document.revision);
+      }
+      return true;
+    }
+
+    const instructions = memoryDreamInstructions();
+    const outputSchema = memoryOutputSchema("consolidate");
+    const dreamOverhead =
+      bytes(instructions) + bytes(JSON.stringify(outputSchema));
+
+    let shrinkSteps = 0;
+    for (;;) {
+      const currentBudget = await budgetOf();
+      const shell = buildDreamShell({
+        document,
+        targetBytes: this.#dream.config.targetIndexBytes,
+        targetLines: this.#dream.config.targetIndexLines,
+        hardLines: this.#dream.config.bloatLinesThreshold,
+        dreamOverhead,
+        inputBudget: currentBudget.input,
+        clipJsonStringToBytes,
+      });
+      if (!shell) {
+        this.#dream.recordChecked(agentId, slot, document.revision);
+        return true;
+      }
+      const sendInput = JSON.stringify(shell);
+      const checked = (candidate: Record<string, unknown>) => {
+        outputText(candidate, "summary", 8_000);
+        return verifyDreamCandidate({
+          previous: document.memory,
+          candidate,
+          expectedMemorySha256: shell.base_memory_sha256,
+          nowMs: this.#now(),
+        });
+      };
+      let output: Record<string, unknown>;
+      try {
+        ({ output } = await this.options.modelCall.call({
+          kind: "agent_memory",
+          key: `agent-memory:${agentId}:dream`,
+          placement,
+          workloadKind: "agent_memory",
+          instructions,
+          input: sendInput,
+          schemaName: "memory_consolidate",
+          outputSchema,
+          timeoutMs: STAGE_TIMEOUT_MS.consolidate,
+          validate: (candidate) => {
+            try {
+              checked(candidate);
+              return undefined;
+            } catch (error) {
+              if (error instanceof InvalidMemoryOutputError) {
+                return error.message;
+              }
+              throw error;
+            }
+          },
+          signal,
+        }));
+      } catch (error) {
+        if (
+          error instanceof ModelCallError &&
+          error.kind === "invalid_request" &&
+          shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
+        ) {
+          const totalSentBytes = dreamOverhead + bytes(sendInput);
+          const currentCap = currentBudget.input;
+          const nextCap = Math.max(
+            MIN_ADAPTIVE_INPUT_BYTES,
+            Math.min(
+              currentCap - 1,
+              Math.floor(Math.min(currentCap, totalSentBytes) / 2),
+            ),
+          );
+          if (nextCap < currentCap) {
+            this.#adaptiveInputBytes.set(agentId, {
+              bytes: nextCap,
+              window: resolvedWindowOf(),
+            });
+            shrinkSteps += 1;
+            logger.log("warn", "agent_memory.batch_shrunk", {
+              agentId,
+              stage: "dream",
+              before_bytes: bytes(sendInput),
+              target_input_bytes: nextCap,
+              reason: error.kind,
+            });
+            continue;
+          }
+        }
+        throw error;
+      }
+
+      const verified = checked(output);
+      const nextSummary = outputText(output, "summary", 8_000);
+      const opsChanged =
+        verified.ops.mergeAndRetireCount > 0 || verified.ops.demoteCount > 0;
+      const summaryChanged =
+        nextSummary.trim().length > 0 && nextSummary !== document.summary;
+
+      if (opsChanged || summaryChanged) {
+        const { pending: _dropped, ...published } = document;
+        const commitExtras = buildConsolidateCommitExtras({
+          existingRetired: document.retired_entries,
+          opsResult: verified.ops,
+          explicitForgetLines: [],
+          nowMs: this.#now(),
+        });
+        document = await memory.commit(
+          agentId,
+          {
+            ...published,
+            summary:
+              nextSummary.trim().length > 0 ? nextSummary : document.summary,
+            memory: verified.markdown,
+            ...commitExtras,
+          },
+          signal,
+        );
+        this.options.memoryTurnGuard?.captureBaseline(agentId, document.memory);
+        if (document.retired_entries) {
+          this.options.memoryTurnGuard?.captureRetiredEntries(
+            agentId,
+            document.retired_entries,
+          );
+        }
+      }
+
+      const afterMetrics = inspectMemoryMetrics(
+        document.memory,
+        this.#dream.config,
+      );
+      const summary: DreamRunSummary = {
+        at: this.#now(),
+        slot,
+        reason,
+        beforeBytes: beforeMetrics.bytes,
+        afterBytes: afterMetrics.bytes,
+        beforeLines: beforeMetrics.totalLines,
+        afterLines: afterMetrics.totalLines,
+        dedupedCount: stage0.dedupedCount,
+        salvagedCount: stage0.salvagedCount,
+        mergedOrRetiredCount: verified.ops.mergeAndRetireCount,
+        demotedCount: verified.ops.demoteCount,
+      };
+      this.#dream.recordSucceeded(
+        agentId,
+        document.revision,
+        summary,
+        document.memory,
+      );
+      this.observeMemory(agentId, document.memory);
+      logger.log("info", "agent_memory.dream_completed", {
+        agentId,
+        reason,
+        llmInvoked: true,
+        beforeBytes: summary.beforeBytes,
+        afterBytes: summary.afterBytes,
+        beforeLines: summary.beforeLines,
+        afterLines: summary.afterLines,
+        bytesSaved: Math.max(0, summary.beforeBytes - summary.afterBytes),
+        dedupedCount: summary.dedupedCount,
+        salvagedCount: summary.salvagedCount,
+        mergedOrRetiredCount: summary.mergedOrRetiredCount,
+        demotedCount: summary.demotedCount,
+      });
+      return true;
     }
   }
 

@@ -5,18 +5,49 @@ export {
 } from "./client.js";
 export {
   AgentMemoryCoordinator,
+  type AgentMemoryDreamConfig,
   type AgentMemoryHost,
+  type DreamRunSummary,
+  type DreamTriggerReason,
   type MemoryTidyResult,
   type MemoryTidyStatus,
 } from "./coordinator.js";
 export {
+  AgentMemoryDreamScheduler,
+  DREAM_BLOAT_BYTES_THRESHOLD,
+  DREAM_BLOAT_COOLDOWN_MS,
+  DREAM_BLOAT_LINES_THRESHOLD,
+  DREAM_DEFAULT_AT,
+  DREAM_MAX_CONSECUTIVE_FAILURES,
+  DREAM_MIN_REVIEW_BYTES,
+  DREAM_MIN_REVIEW_LINES,
+  DREAM_TARGET_INDEX_BYTES,
+  DREAM_TARGET_INDEX_LINES,
+  dreamSlotAt,
+  inspectMemoryMetrics,
+  parseDreamTime,
+  resolveDreamConfig,
+  type DreamDueDecision,
+  type MemoryMetrics,
+  type ResolvedDreamConfig,
+} from "./dream-schedule.js";
+export {
+  AGENT_MEMORY_NOTE_MAX_BYTES,
+  AGENT_MEMORY_NOTE_MAX_LINES,
+  AGENT_MEMORY_NOTE_MINIMAL_MAX_BYTES,
+  AGENT_MEMORY_NOTE_MINIMAL_MAX_LINES,
+  memoryDreamInstructions,
   memoryInstructions,
   memoryOutputSchema,
   renderAgentMemoryNote,
 } from "./prompts.js";
 export {
+  AGENT_MEMORY_INDEX_MAX_BYTES,
+  AGENT_MEMORY_INDEX_MAX_LINES,
   createMemoryProjection,
+  projectProgressiveAgentMemory,
   type AgentMemoryProjection,
+  type ProgressiveAgentMemoryProjection,
 } from "./projection.js";
 export {
   AGENT_MEMORY_FEATURE_ID,
@@ -48,6 +79,7 @@ export {
   annotateMemoryLines,
   ANTI_RESURRECTION_WINDOW_MS,
   applyMemoryLineOps,
+  buildBoundedAnnotatedMemory,
   canonicalSimilarityText,
   countEphemeralStatusMarkers,
   evidenceGroundingScore,

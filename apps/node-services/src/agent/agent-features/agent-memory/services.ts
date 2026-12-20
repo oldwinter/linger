@@ -4,6 +4,7 @@ import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-s
 import type { MemoryClient } from "./client.js";
 import {
   AgentMemoryCoordinator,
+  type AgentMemoryDreamConfig,
   type AgentMemoryHost,
   type MemoryTidyResult,
 } from "./coordinator.js";
@@ -54,6 +55,8 @@ export interface AgentMemoryServicesOptions {
   readonly memoryTurnGuard?: MemoryTurnGuard;
   /** Optional mutable workspace MEMORY.md store reconciled on each run terminal. */
   readonly memoryFileStore?: AgentMemoryFileStore;
+  /** Optional Dream pruning schedule configuration (defaults to nightly at 03:00 local). */
+  readonly dream?: AgentMemoryDreamConfig;
 }
 
 /**
@@ -92,8 +95,10 @@ export const createAgentMemoryServices = (
     });
   };
   let coordinator: AgentMemoryCoordinator | undefined;
-  const projection = createMemoryProjection(options.memory, (id) =>
-    coordinator?.onActivation(id),
+  const projection = createMemoryProjection(
+    options.memory,
+    (id) => coordinator?.onActivation(id),
+    (id, memory) => coordinator?.observeMemory(id, memory),
   );
   let started = false;
   let closed = false;
@@ -141,6 +146,7 @@ export const createAgentMemoryServices = (
         ...(options.canReadHistory
           ? { canReadHistory: options.canReadHistory }
           : {}),
+        ...(options.dream ? { dream: options.dream } : {}),
         ...(options.now ? { now: options.now } : {}),
       });
     },

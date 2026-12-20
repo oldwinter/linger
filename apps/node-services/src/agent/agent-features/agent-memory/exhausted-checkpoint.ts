@@ -73,6 +73,7 @@ export async function checkpointResetReason({
   targetKey,
   readable,
   manual,
+  scheduledDream,
   host,
   signal,
 }: {
@@ -80,12 +81,16 @@ export async function checkpointResetReason({
   targetKey: string;
   readable: boolean;
   manual: boolean;
+  scheduledDream?: boolean;
   host: CheckpointHistoryHost;
   signal: AbortSignal;
 }) {
   // An extract checkpoint cannot be rebuilt without access to the source.
   if (pending.stage === "extract" && !readable) return;
   if (manual) return "manual_tidy";
+  if (scheduledDream && pending.stage === "consolidate") {
+    return "scheduled_dream";
+  }
   if (pending.target !== targetKey) {
     return pending.target === undefined
       ? "legacy_target_unknown"

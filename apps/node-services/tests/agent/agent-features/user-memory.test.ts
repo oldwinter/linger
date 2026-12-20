@@ -7,7 +7,9 @@ import {
 import {
   createUserMemoryFeature,
   createUserMemoryTracker,
+  USER_MEMORY_COMPACT_INLINE_MAX_BYTES,
   USER_MEMORY_FEATURE_ID,
+  USER_MEMORY_FULL_INLINE_MAX_BYTES,
   USER_MEMORY_MINIMAL_INLINE_MAX_BYTES,
 } from "../../../src/agent/agent-features/user-memory/index.js";
 import { createUserMemoryUpdateFeature } from "../../../src/agent/agent-features/user-memory-update/index.js";
@@ -436,5 +438,85 @@ describe("memory.md delivery", () => {
     expect(delivered).toContain("Meetings in the afternoon");
     expect(delivered).not.toContain("truncated from");
     expect(delivered).not.toContain("./memory/me/memory.md");
+  });
+
+  it("enforces hard inline caps in compact and full tiers while preserving Communication & Working Style", async () => {
+    const huge = [
+      "# Memory",
+      "",
+      "## Profile",
+      ...Array.from(
+        { length: 80 },
+        (_, i) => `- Profile entry ${i}: ${"p".repeat(80)}`,
+      ),
+      "",
+      "## Communication & Working Style",
+      "- Always lead with the verdict [2026-11-01]",
+      "",
+      "## Archive",
+      ...Array.from(
+        { length: 80 },
+        (_, i) => `- Archive entry ${i}: ${"a".repeat(80)}`,
+      ),
+    ].join("\n");
+    expect(Buffer.byteLength(huge, "utf8")).toBeGreaterThan(
+      USER_MEMORY_FULL_INLINE_MAX_BYTES,
+    );
+    expect(USER_MEMORY_FULL_INLINE_MAX_BYTES).toBeGreaterThan(
+      USER_MEMORY_COMPACT_INLINE_MAX_BYTES,
+    );
+
+    const { features } = setup({ version: 12, markdown: huge });
+    await composeActivationFeatures({
+      view: makeTestActivationView(),
+      features,
+    }).prepare({
+      signal: new AbortController().signal,
+      instructionTier: "full",
+      newSession: true,
+    });
+    const context = composeContextFeatures({
+      context: makeTestFeatureContext().context,
+      features,
+    });
+    const fullDelivered = context.prepareInput(
+      makeTestMessage("hello"),
+    ).rawMessage;
+    expect(fullDelivered).toContain("truncated from");
+    expect(fullDelivered).toContain("./memory/me/memory.md");
+    expect(fullDelivered).toContain("Always lead with the verdict");
+    expect(Buffer.byteLength(fullDelivered, "utf8")).toBeLessThan(
+      USER_MEMORY_FULL_INLINE_MAX_BYTES + 2_000,
+    );
+  });
+
+  it("injects 0 duplicate bytes when resuming a session after restart while still delivering real updates", async () => {
+    const { features, memories } = setup(v1);
+    // Simulate cold process restart resuming an existing native session (newSession: false, empty held map).
+    await composeActivationFeatures({
+      view: makeTestActivationView(),
+      features,
+    }).prepare({
+      signal: new AbortController().signal,
+      instructionTier: "full",
+      newSession: false,
+    });
+    const context = composeContextFeatures({
+      context: makeTestFeatureContext().context,
+      features,
+    });
+    expect(
+      context.prepareInput({ ...makeTestMessage("continue"), messageId: "r-1" })
+        .rawMessage,
+    ).toBe("continue");
+
+    // Once user memory actually updates, delta <user-memory-update> is delivered once.
+    memories.record("agent-1", v2);
+    const afterChange = context.prepareInput({
+      ...makeTestMessage("next"),
+      messageId: "r-2",
+    }).rawMessage;
+    expect(afterChange).toContain('<user-memory-update version="2">');
+    expect(afterChange).toContain("Group weekly reports by project");
   });
 });

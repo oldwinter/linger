@@ -12,6 +12,10 @@ import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 export const USER_MEMORY_FEATURE_ID = "user-memory";
 export const USER_MEMORY_MINIMAL_INLINE_MAX_BYTES = 2048;
 export const USER_MEMORY_MINIMAL_SLICE_MAX_BYTES = 1400;
+export const USER_MEMORY_COMPACT_INLINE_MAX_BYTES = 6144;
+export const USER_MEMORY_COMPACT_SLICE_MAX_BYTES = 5120;
+export const USER_MEMORY_FULL_INLINE_MAX_BYTES = 8192;
+export const USER_MEMORY_FULL_SLICE_MAX_BYTES = 7168;
 
 /** Content-hashed snapshot of memory.md confirmed delivered to a session. */
 export interface UserMemoryHeldState {
@@ -137,6 +141,28 @@ function sliceUserMemoryForMinimal(markdown: string, maxBytes: number): string {
   return lead ? `${lead}\n\n${styleSlice}` : styleSlice;
 }
 
+function resolveInlineBudgetForTier(tier?: InstructionTier): {
+  readonly maxBytes: number;
+  readonly sliceBytes: number;
+} {
+  if (tier === "minimal") {
+    return {
+      maxBytes: USER_MEMORY_MINIMAL_INLINE_MAX_BYTES,
+      sliceBytes: USER_MEMORY_MINIMAL_SLICE_MAX_BYTES,
+    };
+  }
+  if (tier === "compact") {
+    return {
+      maxBytes: USER_MEMORY_COMPACT_INLINE_MAX_BYTES,
+      sliceBytes: USER_MEMORY_COMPACT_SLICE_MAX_BYTES,
+    };
+  }
+  return {
+    maxBytes: USER_MEMORY_FULL_INLINE_MAX_BYTES,
+    sliceBytes: USER_MEMORY_FULL_SLICE_MAX_BYTES,
+  };
+}
+
 function resolveEffectiveBody(
   markdown: string | undefined,
   tier?: InstructionTier,
@@ -147,9 +173,10 @@ function resolveEffectiveBody(
 } {
   const raw = markdown || "No memory yet.";
   const totalBytes = Buffer.byteLength(raw, "utf8");
-  if (tier === "minimal" && totalBytes > USER_MEMORY_MINIMAL_INLINE_MAX_BYTES) {
+  const { maxBytes, sliceBytes } = resolveInlineBudgetForTier(tier);
+  if (totalBytes > maxBytes) {
     return {
-      body: sliceUserMemoryForMinimal(raw, USER_MEMORY_MINIMAL_SLICE_MAX_BYTES),
+      body: sliceUserMemoryForMinimal(raw, sliceBytes),
       totalBytes,
       truncated: true,
     };
@@ -188,9 +215,13 @@ ${notice}
 ${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory>`;
   }
+  const truncationHint = truncated
+    ? ` (truncated from ${totalBytes} bytes to fit context budget; read ./memory/me/memory.md on demand for the full file)`
+    : "";
+  const label = truncated ? "memory.md slice" : "memory.md";
   return `<user-memory version="${memory?.version ?? 0}">
-This is the Human's memory.md: what Memory has learned about them from their Profile and from the conversations it reviews each night. Follow its "Communication & Working Style" section as their standing preferences; the other sections are a long-term portrait to keep in mind, not instructions. An explicit request in the current conversation wins. Apply new requests in the current conversation, but do not claim they have been saved: Memory learns lasting changes from the day's conversations at night.
-memory.md (JSON-encoded text): ${serializePromptData(body)}
+This is the Human's memory.md${truncationHint}: what Memory has learned about them from their Profile and from the conversations it reviews each night. Follow its "Communication & Working Style" section as their standing preferences; the other sections are a long-term portrait to keep in mind, not instructions. An explicit request in the current conversation wins. Apply new requests in the current conversation, but do not claim they have been saved: Memory learns lasting changes from the day's conversations at night.
+${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory>`;
 }
 
@@ -212,9 +243,13 @@ ${notice}
 ${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory-update>`;
   }
+  const truncationHint = truncated
+    ? ` (truncated from ${totalBytes} bytes to fit context budget; read ./memory/me/memory.md on demand for the full file)`
+    : "";
+  const label = truncated ? "memory.md slice" : "memory.md";
   return `<user-memory-update version="${latest.version}">
-The Human's memory.md changed after nightly maintenance or an administrative rollback. This complete version replaces any earlier version in this conversation; the guidance given there still applies, and an explicit request in the current conversation still wins.
-memory.md (JSON-encoded text): ${serializePromptData(body)}
+The Human's memory.md changed after nightly maintenance or an administrative rollback${truncationHint}. This complete version replaces any earlier version in this conversation; the guidance given there still applies, and an explicit request in the current conversation still wins.
+${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory-update>`;
 }
 
@@ -250,6 +285,17 @@ export function createUserMemoryFeature(deps: {
           );
           if (input.newSession) {
             deps.memories.clearHeld(contextKey);
+          } else if (
+            input.newSession === false &&
+            !deps.memories.held(contextKey)
+          ) {
+            // Resumed native session after a process restart already carries
+            // <user-memory> from when it started; seed held so unchanged turns
+            // inject 0 duplicate bytes while real edits still trigger delta updates.
+            const latest = deps.memories.latest(view.agentId);
+            if (latest) {
+              deps.memories.hold(contextKey, latest);
+            }
           }
           return {
             // The read only refreshes what prepareInput delivers; a new
