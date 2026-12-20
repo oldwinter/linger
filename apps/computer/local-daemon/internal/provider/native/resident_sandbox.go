@@ -15,12 +15,15 @@ import (
 // residentSandboxFingerprint hashes the persistent OS sandbox confinement of a
 // resident process so a run.start never adopts a parked process launched with a
 // weaker or mismatched sandbox boundary (for example an unsandboxed prestart or
-// different writable/read-only/denied roots). Transient per-operation temp
-// directories allocated under profile.TempBase are excluded because a reused
-// resident keeps the spawning operation's retained temp directory across turns.
+// different writable/read-only/denied roots). Unsandboxed profiles return the
+// empty string (matching Go's zero value for resident struct fields), while any
+// sandboxed profile returns a non-empty "sha256:..." digest. Transient
+// per-operation temp directories allocated under profile.TempBase are excluded
+// because a reused resident keeps the spawning operation's retained temp
+// directory across turns.
 func residentSandboxFingerprint(profile Profile) string {
 	if profile.SandboxPolicy == nil {
-		return "none"
+		return ""
 	}
 	policy := *profile.SandboxPolicy
 	tempBase := ""

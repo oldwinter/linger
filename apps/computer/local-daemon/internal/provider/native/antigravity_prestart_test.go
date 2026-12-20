@@ -610,24 +610,29 @@ func TestResidentSandboxFingerprintCrossRuntimeInvariants(t *testing.T) {
 		SandboxApplyOptions: sandbox.ApplyOptions{RequireEnforcement: true},
 	}
 
-	if got := residentSandboxFingerprint(unsandboxed); got != "none" {
-		t.Fatalf("unsandboxed fingerprint = %q, want none", got)
+	if got := residentSandboxFingerprint(unsandboxed); got != "" {
+		t.Fatalf("unsandboxed fingerprint = %q, want empty string", got)
 	}
 	fpA := residentSandboxFingerprint(sandboxedA)
 	fpB := residentSandboxFingerprint(sandboxedB)
 	fpWider := residentSandboxFingerprint(sandboxedWider)
-	if fpA == "none" || fpA != fpB {
+	if fpA == "" || fpA != fpB {
 		t.Fatalf("matching sandbox policies across transient opTemps differed: fpA=%q fpB=%q", fpA, fpB)
 	}
 	if fpA == fpWider {
 		t.Fatalf("sandbox policy with extra writable SharedTask path must produce distinct fingerprint: %q", fpA)
 	}
 
-	// Verify Codex, Claude, Pi, and Antigravity shapes all report "sandbox" mismatch.
+	// Verify zero-value unsandboxed codexProcess matches an unsandboxed profile
+	// with zero spurious mismatches, while Codex, Claude, Pi, and Antigravity
+	// shapes all report "sandbox" mismatch when promoted to a sandboxed run.
 	codexProc := &codexProcess{
 		dir: ws, executable: "/bin/codex",
-		envDigest:    codexEnvDigest(unsandboxed.Env),
-		sandboxPrint: residentSandboxFingerprint(unsandboxed),
+		envDigest: codexEnvDigest(unsandboxed.Env),
+		authPrint: codexAuthFingerprint(""),
+	}
+	if fields := codexMismatch(unsandboxed, RunSpec{Dir: ws}, "/bin/codex")(codexProc); len(fields) != 0 {
+		t.Fatalf("zero-value unsandboxed codexProcess mismatched unsandboxed profile: %v", fields)
 	}
 	if fields := codexMismatch(sandboxedA, RunSpec{Dir: ws}, "/bin/codex")(codexProc); !slices.Contains(fields, "sandbox") {
 		t.Fatalf("codexMismatch missed sandbox drift: %v", fields)
