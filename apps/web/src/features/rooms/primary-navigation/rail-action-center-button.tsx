@@ -2,6 +2,7 @@ import type { DragEvent, MouseEvent, Ref } from "react";
 
 import { useT } from "@/i18n/use-translation";
 
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { navigationMessages } from "../room-navigation.messages";
 import { PRIMARY_NAV_PRESENTATION } from "./primary-nav-icons";
 import { RoomRailGlyph } from "./terminal-rail-button";
@@ -48,7 +49,6 @@ export function RailActionCenterButton({
     runningCount > 0
       ? t(navigationMessages.actionCenterRunning, { count: runningCount })
       : label;
-  const passiveDotTone = hasBackgroundTasks ? "bg-app-success" : "bg-app-info";
 
   return (
     <button
@@ -77,14 +77,14 @@ export function RailActionCenterButton({
       <RoomRailGlyph icon={PRIMARY_NAV_PRESENTATION["action-center"].icon} />
       <span className="primary-navigation-label truncate">{label}</span>
       {runningCount > 0 ? (
-        <span
-          aria-hidden="true"
+        <CalmStatusDot
           className={
             expanded
-              ? `ml-auto mr-2.5 size-1.5 shrink-0 rounded-full motion-safe:animate-pulse ${passiveDotTone}`
-              : `room-rail-badge pointer-events-none absolute top-1.5 right-1.5 size-1.5 rounded-full motion-safe:animate-pulse ${passiveDotTone}`
+              ? "ml-auto mr-2.5"
+              : "room-rail-badge pointer-events-none absolute top-1.5 right-1.5"
           }
           data-testid="action-center-running-dot"
+          tone={hasBackgroundTasks ? "running" : "queued"}
         />
       ) : null}
     </button>

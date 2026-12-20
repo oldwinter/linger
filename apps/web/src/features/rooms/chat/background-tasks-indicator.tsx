@@ -199,9 +199,12 @@ export function BackgroundTasksPopover({
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "mt-1.5 size-2 shrink-0 rounded-full animate-pulse motion-reduce:animate-none",
-                    isWaiting ? "bg-app-warning" : "bg-app-link",
+                    "mt-1.5 inline-block size-2 shrink-0 rounded-full ring-2",
+                    isWaiting
+                      ? "bg-app-warning ring-(--app-status-warning-border)"
+                      : "bg-app-info ring-(--app-info)/25",
                   )}
+                  data-calm-status={isWaiting ? "attention" : "queued"}
                 />
                 <span className="min-w-0 flex-1">
                   <span className="flex flex-wrap items-center gap-1.5">

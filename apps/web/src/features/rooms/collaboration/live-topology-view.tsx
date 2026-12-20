@@ -47,6 +47,8 @@ import {
   type LiveTopologyNodeState,
   type LiveTopologyTaskSummary,
 } from "./live-topology-model";
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
+import type { CalmStatusTone } from "../calm-status-lingerx/calm-status-model";
 import { liveTopologyMessages as m } from "./live-topology.messages";
 
 const STATE_RING_CLASSES: Record<LiveTopologyNodeState, string> = {
@@ -56,12 +58,20 @@ const STATE_RING_CLASSES: Record<LiveTopologyNodeState, string> = {
   idle: "border-app-border bg-app-surface",
 };
 
-const STATE_DOT_CLASSES: Record<LiveTopologyNodeState, string> = {
-  needs_you: "bg-app-danger",
-  working: "bg-app-success animate-pulse motion-reduce:animate-none",
-  waiting: "bg-app-warning",
-  idle: "bg-app-border-strong",
-};
+function mapTopologyStateToCalmTone(
+  state: LiveTopologyNodeState,
+): CalmStatusTone {
+  switch (state) {
+    case "needs_you":
+      return "error";
+    case "working":
+      return "running";
+    case "waiting":
+      return "attention";
+    case "idle":
+      return "idle";
+  }
+}
 
 const STATE_BADGE_CLASSES: Record<LiveTopologyNodeState, string> = {
   needs_you: "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
@@ -579,9 +589,8 @@ export function LiveTopologyView({
                         </div>
                         <div className="flex items-center justify-between gap-1 text-[10px]">
                           <span className="inline-flex items-center gap-1 truncate font-medium text-app-body">
-                            <span
-                              aria-hidden
-                              className={`size-1.5 shrink-0 rounded-full ${STATE_DOT_CLASSES[node.state]}`}
+                            <CalmStatusDot
+                              tone={mapTopologyStateToCalmTone(node.state)}
                             />
                             {statusLabel}
                           </span>

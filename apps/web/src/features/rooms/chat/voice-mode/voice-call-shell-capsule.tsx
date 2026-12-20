@@ -85,10 +85,9 @@ export default function VoiceCallShellCapsule({
             aria-hidden="true"
             className={cn(
               "absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-app-canvas",
-              session.muted
-                ? "bg-app-muted"
-                : "bg-app-success motion-safe:animate-pulse",
+              session.muted ? "bg-app-muted" : "bg-app-success",
             )}
+            data-calm-status={session.muted ? "idle" : "online"}
           />
         </span>
 

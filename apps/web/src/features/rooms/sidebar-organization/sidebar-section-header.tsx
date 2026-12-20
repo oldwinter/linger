@@ -10,6 +10,7 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "../room-list.messages";
 import type { SidebarSection } from "./sidebar-organization";
 
@@ -67,12 +68,7 @@ export function SidebarSectionHeader({
           icon={ArrowDown01Icon}
           size={12}
         />
-        {kind === "running" ? (
-          <span
-            aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
-          />
-        ) : null}
+        {kind === "running" ? <CalmStatusDot tone="running" /> : null}
         <span className="min-w-0 truncate">{title}</span>
       </button>
 
@@ -98,14 +94,8 @@ export function SidebarSectionHeader({
                 name: title,
               })}
             >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
-                  summary.hasWaitingApproval
-                    ? "bg-app-warning"
-                    : "bg-app-success",
-                )}
+              <CalmStatusDot
+                tone={summary.hasWaitingApproval ? "attention" : "running"}
               />
               <span>
                 {summary.activeWorkCount > 99 ? "99+" : summary.activeWorkCount}

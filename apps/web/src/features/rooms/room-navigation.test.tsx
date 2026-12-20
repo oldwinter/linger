@@ -1045,7 +1045,9 @@ describe("Room navigation", () => {
     ).toBeNull();
     const calmDot = within(trigger).getByTestId("action-center-running-dot");
     expect(calmDot).toHaveTextContent("");
-    expect(calmDot.className).toContain("motion-safe:animate-pulse");
+    expect(calmDot.className).not.toContain("animate-pulse");
+    expect(calmDot).toHaveAttribute("data-calm-status", "queued");
+    expect(calmDot.className).toContain("ring-2");
   });
 
   it("shows a calm pulsing dot for passive running_tasks and tracks recently completed tasks off /rooms", async () => {
@@ -1097,7 +1099,9 @@ describe("Room navigation", () => {
     ).toBeNull();
     const dot = within(trigger).getByTestId("action-center-running-dot");
     expect(dot.className).toContain("bg-app-success");
-    expect(dot.className).toContain("motion-safe:animate-pulse");
+    expect(dot.className).not.toContain("animate-pulse");
+    expect(dot).toHaveAttribute("data-calm-status", "running");
+    expect(dot.className).toContain("ring-2");
 
     // Off /rooms standalone RoomNavigation opens the overlay drawer hosting Live Center.
     fireEvent.click(trigger);

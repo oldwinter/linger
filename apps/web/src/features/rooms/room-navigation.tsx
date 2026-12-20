@@ -76,6 +76,7 @@ import {
   type ActionCenterShellTabRequest,
   type OpenActionCenterEventDetail,
 } from "./action-center/action-center-events";
+import { CalmStatusDot } from "./calm-status-lingerx/calm-status-dot";
 import {
   computeActionCenterSummary,
   countNeedsYouOutsideRoom,
@@ -847,8 +848,6 @@ export function RoomNavigation({
         previous !== undefined &&
         PRIMARY_NAV_PRESENTATION[previous].group !== presentation.group;
       if (id === "action-center") {
-        const passiveDotTone =
-          runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
         return {
           icon: <Icon icon={presentation.icon} size={16} />,
           label,
@@ -856,8 +855,9 @@ export function RoomNavigation({
           onSelect: () => handleActionCenterRailClick(),
           trailing:
             actionCenterSummary.runningCount > 0 ? (
-              <span
-                className={`inline-block size-2 rounded-full motion-safe:animate-pulse ${passiveDotTone}`}
+              <CalmStatusDot
+                size="sm"
+                tone={runningTasks.length > 0 ? "running" : "queued"}
               />
             ) : undefined,
         };
@@ -1115,9 +1115,6 @@ export function RoomNavigation({
           count: actionCenterSummary.runningCount,
         })
       : t(navigationMessages.more);
-
-  const morePassiveDotTone =
-    runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
 
   const sidebarToggleCopy = useMemo(() => {
     switch (activeSidebarModule) {
@@ -1493,14 +1490,15 @@ export function RoomNavigation({
                     </span>
                     {actionCenterInMore &&
                     actionCenterSummary.runningCount > 0 ? (
-                      <span
-                        aria-hidden="true"
+                      <CalmStatusDot
                         className={
                           railExpanded
-                            ? `ml-auto mr-2.5 size-2 shrink-0 rounded-full motion-safe:animate-pulse ${morePassiveDotTone}`
-                            : `room-rail-badge pointer-events-none absolute top-1.5 right-1.5 size-2 rounded-full motion-safe:animate-pulse ${morePassiveDotTone}`
+                            ? "ml-auto mr-2.5"
+                            : "room-rail-badge pointer-events-none absolute top-1.5 right-1.5"
                         }
                         data-testid="more-running-dot"
+                        size="sm"
+                        tone={runningTasks.length > 0 ? "running" : "queued"}
                       />
                     ) : null}
                   </>
