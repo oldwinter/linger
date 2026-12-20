@@ -15,6 +15,10 @@ extension LingerAppStore {
     internal func enrichedRoomsScope(_ raw: RoomsScopeDTO) -> RoomsScopeDTO {
         guard core.demoMode else { return raw }
         var copy = raw
+        if !copy.rooms.contains(where: { $0.id == Wave4DemoFixtures.galleryRoomId }) {
+            let gallery = Wave4DemoFixtures.makeGalleryRoomItem(language: languagePreference)
+            copy.rooms.insert(gallery, at: 0)
+        }
         if !copy.rooms.contains(where: { $0.id == Wave3DemoFixtures.weeklyRoomId }) {
             let weekly = Wave3DemoFixtures.makeWeeklyRoomItem(language: languagePreference)
             copy.rooms.insert(weekly, at: 0)
@@ -22,7 +26,30 @@ extension LingerAppStore {
         for extra in demoExtraRooms where !copy.rooms.contains(where: { $0.id == extra.id }) {
             copy.rooms.insert(extra, at: 0)
         }
+        // Surface the Weekly Report outbound draft as the top Pending confirmation item unless already decided.
+        if demoResolvedDecisionCards[Wave4DemoFixtures.weeklyDraftDecisionId] == nil,
+           !copy.pendingDecisions.contains(where: { $0.card.decisionId == Wave4DemoFixtures.weeklyDraftDecisionId })
+        {
+            copy.pendingDecisions.insert(Wave4DemoFixtures.makeWeeklyPendingDecision(language: languagePreference), at: 0)
+        }
+        copy.pendingDecisions.removeAll { demoResolvedDecisionCards[$0.card.decisionId] != nil }
         return copy
+    }
+
+    internal func enrichedLiveScope(_ raw: LiveScopeDTO) -> LiveScopeDTO {
+        guard core.demoMode else { return raw }
+        var pending = raw.pendingDecisions.filter { demoResolvedDecisionCards[$0.card.decisionId] == nil }
+        if demoResolvedDecisionCards[Wave4DemoFixtures.weeklyDraftDecisionId] == nil,
+           !pending.contains(where: { $0.card.decisionId == Wave4DemoFixtures.weeklyDraftDecisionId })
+        {
+            pending.insert(Wave4DemoFixtures.makeWeeklyPendingDecision(language: languagePreference), at: 0)
+        }
+        return LiveScopeDTO(
+            pendingDecisions: pending,
+            blockedTerminals: raw.blockedTerminals,
+            actorAvatars: raw.actorAvatars,
+            needsYouAvailable: raw.needsYouAvailable
+        )
     }
 
     internal func enrichedLibraryScope(_ raw: LibraryScopeDTO) -> LibraryScopeDTO {
@@ -50,6 +77,9 @@ extension LingerAppStore {
         demoExtraRooms.removeAll()
         demoLocalSentMessagesByRoom.removeAll()
         demoWeeklyLoadedEarlier = false
+        demoResolvedDecisionCards.removeAll()
+        outboundDeliveryTracker.reset()
+        closeMailCanvas()
         focusCoordinator.reset()
         draftRevision &+= 1
     }
@@ -203,12 +233,31 @@ extension LingerAppStore {
             return existing
         }
         if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
-            let built = Wave3DemoFixtures.makeWeeklyRoomDetail(
+            var built = Wave3DemoFixtures.makeWeeklyRoomDetail(
                 language: languagePreference,
                 isDark: themePreference.isDark(systemColorScheme: lastResolvedSystemDark ? .dark : .light),
                 actorAvatars: roomsScope.actorAvatars,
                 includeEarlier: demoWeeklyLoadedEarlier
             )
+            var extraWave4 = Wave4DemoFixtures.makeWeeklyExtraMessages(language: languagePreference)
+            for idx in extraWave4.indices {
+                if let cid = extraWave4[idx].card?.decisionId, let resolved = demoResolvedDecisionCards[cid] {
+                    extraWave4[idx].card = resolved
+                }
+            }
+            built.messages.append(contentsOf: extraWave4)
+            return built
+        }
+        if core.demoMode && roomId == Wave4DemoFixtures.galleryRoomId {
+            var built = Wave4DemoFixtures.makeGalleryRoomDetail(
+                language: languagePreference,
+                actorAvatars: roomsScope.actorAvatars
+            )
+            for idx in built.messages.indices {
+                if let cid = built.messages[idx].card?.decisionId, let resolved = demoResolvedDecisionCards[cid] {
+                    built.messages[idx].card = resolved
+                }
+            }
             return built
         }
         let fallbackRoom = roomsScope.rooms.first { $0.id == roomId }
@@ -230,6 +279,13 @@ extension LingerAppStore {
                 actorAvatars: roomsScope.actorAvatars,
                 includeEarlier: demoWeeklyLoadedEarlier
             )
+            var extraWave4 = Wave4DemoFixtures.makeWeeklyExtraMessages(language: languagePreference)
+            for idx in extraWave4.indices {
+                if let cid = extraWave4[idx].card?.decisionId, let resolved = demoResolvedDecisionCards[cid] {
+                    extraWave4[idx].card = resolved
+                }
+            }
+            detail.messages.append(contentsOf: extraWave4)
             if let extra = demoLocalSentMessagesByRoom[roomId], !extra.isEmpty {
                 let existingIds = Set(detail.messages.map(\.id))
                 detail.messages.append(contentsOf: extra.filter { !existingIds.contains($0.id) })
@@ -241,6 +297,21 @@ extension LingerAppStore {
                     if let saved = reactionsById[detail.messages[idx].id], !saved.isEmpty {
                         detail.messages[idx].reactions = saved
                     }
+                }
+            }
+            roomDetailsById[roomId] = detail
+            isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+            return
+        }
+
+        if core.demoMode && roomId == Wave4DemoFixtures.galleryRoomId {
+            var detail = Wave4DemoFixtures.makeGalleryRoomDetail(
+                language: languagePreference,
+                actorAvatars: roomsScope.actorAvatars
+            )
+            for idx in detail.messages.indices {
+                if let cid = detail.messages[idx].card?.decisionId, let resolved = demoResolvedDecisionCards[cid] {
+                    detail.messages[idx].card = resolved
                 }
             }
             roomDetailsById[roomId] = detail

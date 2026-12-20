@@ -72,16 +72,109 @@ public func draftKey(target: String, roomId: String, hostId: String = "") -> Str
     return "\(hostDraftPrefix(hostId: trimmedHost))\(localKey(target, roomId))"
 }
 
+/// Strict in-memory isolation key for pending outbound draft review edits inside `ScopedDraftsStore`,
+/// scoped by `(device, host, account, tenant, actor, room, decision, version, digest)`.
+/// Never written to UserDefaults, SceneStorage, or disk restoration state.
+public struct DecisionReviewDraftKey: Hashable, Sendable {
+    public let deviceId: String
+    public let hostId: String
+    public let accountId: String
+    public let tenantId: String
+    public let actorId: String
+    public let roomId: String
+    public let decisionId: String
+    public let version: Int64
+    public let digest: String
+
+    public init(
+        deviceId: String,
+        hostId: String,
+        accountId: String,
+        tenantId: String,
+        actorId: String,
+        roomId: String,
+        decisionId: String,
+        version: Int64,
+        digest: String?
+    ) {
+        self.deviceId = deviceId
+        self.hostId = hostId
+        self.accountId = accountId
+        self.tenantId = tenantId
+        self.actorId = actorId
+        self.roomId = roomId
+        self.decisionId = decisionId
+        self.version = version
+        self.digest = digest ?? ""
+    }
+
+    public init(
+        deviceId: String,
+        scope: WorkIdentityScopeKey,
+        roomId: String,
+        decisionId: String,
+        version: Int64,
+        digest: String?
+    ) {
+        self.init(
+            deviceId: deviceId,
+            hostId: scope.hostId ?? (scope.demoMode ? "demo_host" : ""),
+            accountId: scope.accountId ?? (scope.demoMode ? "demo_account" : ""),
+            tenantId: scope.tenantId ?? (scope.demoMode ? "ten_demo" : ""),
+            actorId: scope.actorId ?? (scope.demoMode ? "act_alex" : ""),
+            roomId: roomId,
+            decisionId: decisionId,
+            version: version,
+            digest: digest
+        )
+    }
+}
+
+/// Strictly in-memory pending outbound draft review state preserved across appearance toggles
+/// and page round-trips within the same `(device, user, room, decision, version, digest)` scope.
+public struct DecisionReviewDraft: Equatable, Sendable {
+    public var isEditing: Bool
+    public var isArmedForConfirmation: Bool
+    public var revisedBody: String?
+    public var revisedTo: [String]?
+    public var revisedCc: [String]?
+    public var revisedBcc: [String]?
+
+    public init(
+        isEditing: Bool = false,
+        isArmedForConfirmation: Bool = false,
+        revisedBody: String? = nil,
+        revisedTo: [String]? = nil,
+        revisedCc: [String]? = nil,
+        revisedBcc: [String]? = nil
+    ) {
+        self.isEditing = isEditing
+        self.isArmedForConfirmation = isArmedForConfirmation
+        self.revisedBody = revisedBody
+        self.revisedTo = revisedTo
+        self.revisedCc = revisedCc
+        self.revisedBcc = revisedBcc
+    }
+
+    public var hasRevisions: Bool {
+        revisedBody != nil || revisedTo != nil || revisedCc != nil || revisedBcc != nil
+    }
+}
+
 // MARK: - Keychain-Backed Scoped Drafts Store (Anti-Leak Isolation)
 
 /// Isolates unsent drafts per `(host, account, tenant, room)` in `SecretStore` (iOS Keychain),
 /// with debounced persistence, per-draft length cap, bounded LRU memory cache, and atomic cleanup
 /// on host switch, unpair, and disconnect.
+/// Also keeps pending outbound decision review edits strictly in memory keyed by
+/// `(device, host, account, tenant, actor, room, decision, version, digest)` — never serialized
+/// into unsafe state restoration or disk.
 @MainActor
 public final class ScopedDraftsStore {
     public static let defaultDebounceMs: UInt64 = 400
     public static let defaultMaxDraftChars: Int = 32_768
     public static let defaultMaxEditors: Int = 64
+    public static let defaultMaxReviewDrafts: Int = 16
 
     private final class Editor {
         var text: String = ""
@@ -97,6 +190,8 @@ public final class ScopedDraftsStore {
     private let maxEditors: Int
     private var editors: [String: Editor] = [:]
     private var attachmentsByKey: [String: [ComposerUploadItem]] = [:]
+    private var reviewDrafts: [DecisionReviewDraftKey: DecisionReviewDraft] = [:]
+    private var reviewDraftOrder: [DecisionReviewDraftKey] = []
     private var accessCounter: UInt64 = 0
 
     public init(
@@ -113,6 +208,58 @@ public final class ScopedDraftsStore {
 
     public var cachedEditorCount: Int {
         editors.count
+    }
+
+    public var cachedReviewDraftCount: Int {
+        reviewDrafts.count
+    }
+
+    /// Reads an in-memory outbound review draft bound strictly to `(device, user, room, decision, version, digest)`.
+    public func reviewDraft(for key: DecisionReviewDraftKey) -> DecisionReviewDraft? {
+        guard !key.roomId.isEmpty, !key.decisionId.isEmpty, !key.actorId.isEmpty else { return nil }
+        return reviewDrafts[key]
+    }
+
+    /// Stores or updates an in-memory outbound review draft without writing to disk or scene restoration state.
+    public func saveReviewDraft(_ draft: DecisionReviewDraft?, for key: DecisionReviewDraftKey) {
+        guard !key.roomId.isEmpty, !key.decisionId.isEmpty, !key.actorId.isEmpty else { return }
+        guard let draft, draft.isEditing || draft.isArmedForConfirmation || draft.hasRevisions else {
+            reviewDrafts.removeValue(forKey: key)
+            reviewDraftOrder.removeAll { $0 == key }
+            return
+        }
+        // Evict any stale version/digest entry for the same room + decision so old edits never linger.
+        let staleKeys = reviewDrafts.keys.filter {
+            $0.roomId == key.roomId && $0.decisionId == key.decisionId && $0 != key
+        }
+        for stale in staleKeys {
+            reviewDrafts.removeValue(forKey: stale)
+            reviewDraftOrder.removeAll { $0 == stale }
+        }
+        if reviewDrafts[key] == nil {
+            if reviewDraftOrder.count >= Self.defaultMaxReviewDrafts, let oldest = reviewDraftOrder.first {
+                reviewDraftOrder.removeFirst()
+                reviewDrafts.removeValue(forKey: oldest)
+            }
+            reviewDraftOrder.append(key)
+        }
+        reviewDrafts[key] = draft
+    }
+
+    /// Atomically clears all in-memory outbound review drafts (invoked on host/account switch, lock, or disconnect).
+    public func clearReviewDrafts() {
+        reviewDrafts.removeAll()
+        reviewDraftOrder.removeAll()
+    }
+
+    /// Removes review drafts belonging to a specific unpaired host.
+    public func clearReviewDrafts(forHostId hostId: String) {
+        guard !hostId.isEmpty else { return }
+        let matching = reviewDrafts.keys.filter { $0.hostId == hostId }
+        for k in matching {
+            reviewDrafts.removeValue(forKey: k)
+            reviewDraftOrder.removeAll { $0 == k }
+        }
     }
 
     private func clampDraft(_ text: String) -> String {
@@ -287,6 +434,7 @@ public final class ScopedDraftsStore {
         }
         editors.removeAll()
         attachmentsByKey.removeAll()
+        clearReviewDrafts()
     }
 
     /// Cancels pending debounced saves and deletes both in-memory & persisted drafts for a host prefix (unpair).
@@ -302,6 +450,7 @@ public final class ScopedDraftsStore {
         for key in attachmentsByKey.keys where key.hasPrefix(prefix) {
             attachmentsByKey.removeValue(forKey: key)
         }
+        clearReviewDrafts()
         try? secretStore.deleteByPrefix(prefix)
     }
 
@@ -315,6 +464,7 @@ public final class ScopedDraftsStore {
         }
         editors.removeAll()
         attachmentsByKey.removeAll()
+        clearReviewDrafts()
         try? secretStore.clearAll()
     }
 }
@@ -463,6 +613,9 @@ public final class AccountIsolationCoordinator {
         }
 
         activeScope = nextScope
+        if biometricLocked {
+            scopedDrafts.clearReviewDrafts()
+        }
         reviewEdits.syncScope(nextScope, allowed: !biometricLocked)
         return false
     }

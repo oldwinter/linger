@@ -1699,6 +1699,7 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct DecisionCardDTO: Codable, Sendable, Equatable {
+    public let cardType: String
     public let decisionId: String
     public let kind: String
     public var status: String
@@ -1708,20 +1709,59 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
     public let payloadDigest: String?
     public var outcome: String?
     public let requester: ActorRefDTO?
+    public let decisionOwner: ActorRefDTO
+    public var decidedBy: ActorRefDTO?
+    public var decidedAt: String?
+    public let expiresAt: String?
+    public var answer: JSONValue?
+    public let agentChange: JSONValue?
+    public let browserConnection: JSONValue?
+    public let cliActionConfirmation: JSONValue?
+    public let computerPermission: JSONValue?
+    public let connectionAuth: JSONValue?
+    public let connectorWrite: JSONValue?
+    public let externalAccessRequest: JSONValue?
+    public let profileSetup: JSONValue?
+    public let providerKey: JSONValue?
+    public let question: JSONValue?
+    public let roomCreation: JSONValue?
     public let runtimePermission: JSONValue?
+    public let searchKey: JSONValue?
 
     enum CodingKeys: String, CodingKey {
+        case cardType = "card_type"
         case decisionId = "decision_id"
         case kind, status, title, intent, version
         case payloadDigest = "payload_digest"
         case outcome
         case requester
+        case decisionOwner = "decision_owner"
+        case decidedBy = "decided_by"
+        case decidedAt = "decided_at"
+        case expiresAt = "expires_at"
+        case answer
+        case agentChange = "agent_change"
+        case browserConnection = "browser_connection"
+        case cliActionConfirmation = "cli_action_confirmation"
+        case computerPermission = "computer_permission"
+        case connectionAuth = "connection_auth"
+        case connectorWrite = "connector_write"
+        case externalAccessRequest = "external_access_request"
+        case profileSetup = "profile_setup"
+        case providerKey = "provider_key"
+        case question
+        case roomCreation = "room_creation"
         case runtimePermission = "runtime_permission"
+        case searchKey = "search_key"
     }
 
-    public var isPending: Bool { status.lowercased() == "pending" }
+    public var isPending: Bool {
+        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "pending" || lower == "open" || lower == "waiting" || lower == "requested"
+    }
 
     public init(
+        cardType: String = "decision_requested",
         decisionId: String = "",
         kind: String = "",
         status: String = "pending",
@@ -1731,8 +1771,26 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         payloadDigest: String? = nil,
         outcome: String? = nil,
         requester: ActorRefDTO? = nil,
-        runtimePermission: JSONValue? = nil
+        decisionOwner: ActorRefDTO = ActorRefDTO(),
+        decidedBy: ActorRefDTO? = nil,
+        decidedAt: String? = nil,
+        expiresAt: String? = nil,
+        answer: JSONValue? = nil,
+        agentChange: JSONValue? = nil,
+        browserConnection: JSONValue? = nil,
+        cliActionConfirmation: JSONValue? = nil,
+        computerPermission: JSONValue? = nil,
+        connectionAuth: JSONValue? = nil,
+        connectorWrite: JSONValue? = nil,
+        externalAccessRequest: JSONValue? = nil,
+        profileSetup: JSONValue? = nil,
+        providerKey: JSONValue? = nil,
+        question: JSONValue? = nil,
+        roomCreation: JSONValue? = nil,
+        runtimePermission: JSONValue? = nil,
+        searchKey: JSONValue? = nil
     ) {
+        self.cardType = cardType
         self.decisionId = decisionId
         self.kind = kind
         self.status = status
@@ -1742,11 +1800,29 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         self.payloadDigest = payloadDigest
         self.outcome = outcome
         self.requester = requester
+        self.decisionOwner = decisionOwner
+        self.decidedBy = decidedBy
+        self.decidedAt = decidedAt
+        self.expiresAt = expiresAt
+        self.answer = answer
+        self.agentChange = agentChange
+        self.browserConnection = browserConnection
+        self.cliActionConfirmation = cliActionConfirmation
+        self.computerPermission = computerPermission
+        self.connectionAuth = connectionAuth
+        self.connectorWrite = connectorWrite
+        self.externalAccessRequest = externalAccessRequest
+        self.profileSetup = profileSetup
+        self.providerKey = providerKey
+        self.question = question
+        self.roomCreation = roomCreation
         self.runtimePermission = runtimePermission
+        self.searchKey = searchKey
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cardType = (try? c.decode(String.self, forKey: .cardType)) ?? "decision_requested"
         self.decisionId = (try? c.decode(String.self, forKey: .decisionId)) ?? ""
         self.kind = (try? c.decode(String.self, forKey: .kind)) ?? ""
         self.status = (try? c.decode(String.self, forKey: .status)) ?? "pending"
@@ -1756,7 +1832,24 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         self.payloadDigest = try? c.decodeIfPresent(String.self, forKey: .payloadDigest)
         self.outcome = try? c.decodeIfPresent(String.self, forKey: .outcome)
         self.requester = try? c.decodeIfPresent(ActorRefDTO.self, forKey: .requester)
+        self.decisionOwner = (try? c.decode(ActorRefDTO.self, forKey: .decisionOwner)) ?? ActorRefDTO()
+        self.decidedBy = try? c.decodeIfPresent(ActorRefDTO.self, forKey: .decidedBy)
+        self.decidedAt = try? c.decodeIfPresent(String.self, forKey: .decidedAt)
+        self.expiresAt = try? c.decodeIfPresent(String.self, forKey: .expiresAt)
+        self.answer = try? c.decodeIfPresent(JSONValue.self, forKey: .answer)
+        self.agentChange = try? c.decodeIfPresent(JSONValue.self, forKey: .agentChange)
+        self.browserConnection = try? c.decodeIfPresent(JSONValue.self, forKey: .browserConnection)
+        self.cliActionConfirmation = try? c.decodeIfPresent(JSONValue.self, forKey: .cliActionConfirmation)
+        self.computerPermission = try? c.decodeIfPresent(JSONValue.self, forKey: .computerPermission)
+        self.connectionAuth = try? c.decodeIfPresent(JSONValue.self, forKey: .connectionAuth)
+        self.connectorWrite = try? c.decodeIfPresent(JSONValue.self, forKey: .connectorWrite)
+        self.externalAccessRequest = try? c.decodeIfPresent(JSONValue.self, forKey: .externalAccessRequest)
+        self.profileSetup = try? c.decodeIfPresent(JSONValue.self, forKey: .profileSetup)
+        self.providerKey = try? c.decodeIfPresent(JSONValue.self, forKey: .providerKey)
+        self.question = try? c.decodeIfPresent(JSONValue.self, forKey: .question)
+        self.roomCreation = try? c.decodeIfPresent(JSONValue.self, forKey: .roomCreation)
         self.runtimePermission = try? c.decodeIfPresent(JSONValue.self, forKey: .runtimePermission)
+        self.searchKey = try? c.decodeIfPresent(JSONValue.self, forKey: .searchKey)
     }
 }
 

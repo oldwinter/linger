@@ -563,3 +563,244 @@ public struct TownConfirmSheet: View {
         .presentationDragIndicator(.visible)
     }
 }
+
+// MARK: - Destructive Buttons, Wrapping Flow Layout & Narrow-Screen Adaptive Action Bar
+
+public func solidDestructiveButtonColors(for colors: TownColors) -> (background: Color, foreground: Color) {
+    if colors.isDark {
+        // #FF8585 background with #07080A ink (~8.2:1 WCAG AAA contrast)
+        return (colors.danger, colors.onPrimary)
+    } else {
+        // #B8320A background with #FFFFFF ink (~6.3:1 WCAG AA+ contrast)
+        return (colors.danger, colors.onFill)
+    }
+}
+
+public struct TownDestructiveButton: View {
+    @Environment(\.townColors) private var colors
+
+    public let label: String
+    public let leadingIcon: TownIconName?
+    public let loading: Bool
+    public let enabled: Bool
+    public let maxLines: Int
+    public let action: () -> Void
+
+    public init(
+        label: String,
+        leadingIcon: TownIconName? = nil,
+        loading: Bool = false,
+        enabled: Bool = true,
+        maxLines: Int = 2,
+        action: @escaping () -> Void
+    ) {
+        self.label = label
+        self.leadingIcon = leadingIcon
+        self.loading = loading
+        self.enabled = enabled
+        self.maxLines = maxLines
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(colors.danger)
+                } else if let leadingIcon {
+                    TownIcon(leadingIcon, size: 15, tint: colors.danger)
+                }
+                Text(label)
+                    .font(TownTypography.button)
+                    .foregroundStyle(colors.danger)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(maxLines)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: TownSpacing.touchTarget)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.control + 2, style: .continuous)
+                    .fill(colors.dangerSoft)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TownRadius.control + 2, style: .continuous)
+                            .stroke(colors.danger.opacity(0.32), lineWidth: 0.75)
+                    )
+            )
+            .opacity(enabled ? 1.0 : 0.48)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || loading)
+    }
+}
+
+public struct TownSolidDestructiveButton: View {
+    @Environment(\.townColors) private var colors
+
+    public let label: String
+    public let leadingIcon: TownIconName?
+    public let loading: Bool
+    public let enabled: Bool
+    public let maxLines: Int
+    public let action: () -> Void
+
+    public init(
+        label: String,
+        leadingIcon: TownIconName? = nil,
+        loading: Bool = false,
+        enabled: Bool = true,
+        maxLines: Int = 2,
+        action: @escaping () -> Void
+    ) {
+        self.label = label
+        self.leadingIcon = leadingIcon
+        self.loading = loading
+        self.enabled = enabled
+        self.maxLines = maxLines
+        self.action = action
+    }
+
+    public var body: some View {
+        let pair = solidDestructiveButtonColors(for: colors)
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(pair.foreground)
+                } else if let leadingIcon {
+                    TownIcon(leadingIcon, size: 15, tint: pair.foreground)
+                }
+                Text(label)
+                    .font(TownTypography.button.weight(.semibold))
+                    .foregroundStyle(pair.foreground)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(maxLines)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: TownSpacing.touchTarget)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.control + 2, style: .continuous)
+                    .fill(enabled && !loading ? pair.background : pair.background.opacity(0.45))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled || loading)
+    }
+}
+
+/// Pure SwiftUI wrapping flow layout for badges, recipient pills, and connection chips.
+public struct TownFlowLayout: Layout {
+    public var spacing: CGFloat
+    public var lineSpacing: CGFloat
+
+    public init(spacing: CGFloat = 6, lineSpacing: CGFloat = 6) {
+        self.spacing = spacing
+        self.lineSpacing = lineSpacing
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, currentX + size.width)
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : totalWidth, height: currentY + rowHeight)
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+            )
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// Evaluates whether decision card action buttons should fold into stacked full-width rows
+/// so body text, recipients, and reject/don't-send controls remain clearly visible on narrow
+/// viewports or large Dynamic Type settings (1:1 with Android `shouldStackCliActionButtons`).
+public enum TownAdaptiveActionPolicy {
+    public static let minSideBySideWidth: CGFloat = 240
+    public static let stackFontScaleThreshold: CGFloat = 1.3
+
+    public static func shouldStack(
+        availableWidth: CGFloat,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> Bool {
+        if dynamicTypeSize >= .xxLarge { return true }
+        return availableWidth < minSideBySideWidth
+    }
+
+    public static func shouldStack(
+        availableWidth: CGFloat,
+        fontScale: CGFloat
+    ) -> Bool {
+        if fontScale >= stackFontScaleThreshold { return true }
+        return availableWidth < minSideBySideWidth
+    }
+}
+
+/// Adaptive two-button row that folds into stacked independent rows on narrow screens or large Dynamic Type.
+public struct TownAdaptiveActionBar<Secondary: View, Primary: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    public let forceStack: Bool
+    private let secondary: Secondary
+    private let primary: Primary
+
+    public init(
+        forceStack: Bool = false,
+        @ViewBuilder secondary: () -> Secondary,
+        @ViewBuilder primary: () -> Primary
+    ) {
+        self.forceStack = forceStack
+        self.secondary = secondary()
+        self.primary = primary()
+    }
+
+    public var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if !forceStack && dynamicTypeSize < .xxLarge {
+                HStack(spacing: 8) {
+                    secondary
+                    primary
+                }
+            }
+            VStack(spacing: 8) {
+                primary
+                secondary
+            }
+        }
+    }
+}

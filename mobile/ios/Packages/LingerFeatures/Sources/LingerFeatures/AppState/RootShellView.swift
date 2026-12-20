@@ -151,7 +151,9 @@ public struct RootShellView: View {
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave3 {
+            if store.autoplayWave4 {
+                await runWave4AutoplayWalkthrough()
+            } else if store.autoplayWave3 {
                 await runWave3AutoplayWalkthrough()
             } else if store.autoplayWave2 {
                 await runWave2AutoplayWalkthrough()
@@ -163,6 +165,80 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave4AutoplayWalkthrough() async {
+        // 1. Rooms Home showing top "Needs confirmation" item (Chinese Weekly Report Outbound Draft)
+        store.updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: "")
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // 2. Jump directly from Rooms Home pending item to the exact draft card via MessageFocusCoordinator
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId, focusMessageId: Wave4DemoFixtures.weeklyDraftMessageId)
+        try? await Task.sleep(for: .milliseconds(2000))
+
+        // 3. Edit the outbound draft body & recipients in ScopedDraftsStore, then toggle Dark -> Light -> Dark proving preservation
+        let card = Wave4DemoFixtures.makeWeeklyDraftCard(language: store.languagePreference)
+        let key = store.reviewDraftKey(roomId: Wave3DemoFixtures.weeklyRoomId, card: card)
+        let revisedBody = TownL10n.string("ios_demo_w4_weekly_draft_edited_body", language: store.languagePreference)
+        store.isolation.scopedDrafts.saveReviewDraft(
+            DecisionReviewDraft(
+                isEditing: true,
+                isArmedForConfirmation: false,
+                revisedBody: revisedBody,
+                revisedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+                revisedCc: ["product-ops@linger.dev"],
+                revisedBcc: ["weekly-archive@linger.dev"]
+            ),
+            for: key
+        )
+        // Re-focus so card hydrates live revised draft visibly
+        store.draftRevision &+= 1
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 4. Move from edit -> mandatory two-step revised confirmation review panel -> confirm send!
+        store.isolation.scopedDrafts.saveReviewDraft(
+            DecisionReviewDraft(
+                isEditing: false,
+                isArmedForConfirmation: true,
+                revisedBody: revisedBody,
+                revisedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+                revisedCc: ["product-ops@linger.dev"],
+                revisedBcc: ["weekly-archive@linger.dev"]
+            ),
+            for: key
+        )
+        store.draftRevision &+= 1
+        await store.refreshRoomDetail(roomId: Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2000))
+
+        let submission = DecisionSubmission(
+            decision: DecisionVerb.approve,
+            expectedVersion: card.version,
+            editedBody: revisedBody,
+            editedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+            editedCc: ["product-ops@linger.dev"],
+            editedBcc: ["weekly-archive@linger.dev"],
+            expectedDigest: card.payloadDigest,
+            outbound: true
+        )
+        _ = await store.submitDecision(roomId: Wave3DemoFixtures.weeklyRoomId, card: card, submission: submission)
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        // 5. Scroll to Self vs Peer multi-select Answer Receipts and expand original question & all options
+        store.debugExpandAnswerReceipts = true
+        store.requestMessageFocus(roomId: Wave3DemoFixtures.weeklyRoomId, messageId: Wave4DemoFixtures.selfReceiptMessageId)
+        try? await Task.sleep(for: .milliseconds(2200))
+
+        // 6. Focus Outcome Unknown card showing no-auto-resend guard
+        store.requestMessageFocus(roomId: Wave3DemoFixtures.weeklyRoomId, messageId: Wave4DemoFixtures.unknownOutcomeMessageId)
+        try? await Task.sleep(for: .milliseconds(1800))
+    }
+
     private func runWave3AutoplayWalkthrough() async {
         // 1. Rooms Home with Scheme A status grouping (Needs confirmation / In progress / Completed)
         store.activeTab = .rooms

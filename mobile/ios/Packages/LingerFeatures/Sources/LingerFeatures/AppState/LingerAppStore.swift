@@ -101,6 +101,17 @@ public final class LingerAppStore {
     public var debugScrollUpTrigger: UInt64 = 0
     public var debugJumpToLatestTrigger: UInt64 = 0
 
+    // Wave 4 Decision Cards, Outbound Draft Review & Receipts state
+    public var outboundDeliveryTracker: OutboundDeliveryTracker = OutboundDeliveryTracker()
+    public var mailCanvasDocumentId: String?
+    public var mailCanvasState: MailCanvasStateDTO?
+    public var mailCanvasLoading: Bool = false
+    public var mailCanvasBusy: Bool = false
+    public var mailCanvasError: String?
+    public var debugForceStackDecisionButtons: Bool = false
+    public var debugExpandAnswerReceipts: Bool = false
+    internal var demoResolvedDecisionCards: [String: DecisionCardDTO] = [:]
+
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
     public let lockController: AppLockController
@@ -112,6 +123,7 @@ public final class LingerAppStore {
     public var autoplayDemo: Bool { launchConfig.autoplayDemo }
     public var autoplayWave2: Bool { launchConfig.autoplayWave2 }
     public var autoplayWave3: Bool { launchConfig.autoplayWave3 }
+    public var autoplayWave4: Bool { launchConfig.autoplayWave4 }
 
     internal let bridge: any CoreBridgeClient
     internal let launchConfig: LaunchConfiguration
@@ -427,6 +439,7 @@ public final class LingerAppStore {
 
             applyWave2DebugLaunchConfiguration()
             await applyWave3DebugLaunchConfiguration()
+            await applyWave4DebugLaunchConfiguration()
             await flushDeepLinksIfReady()
         } catch {
             startupError = error.localizedDescription
@@ -608,7 +621,7 @@ public final class LingerAppStore {
                 roomsScope = enrichedRoomsScope(decodedRooms)
             }
             if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
-                liveScope = decodedLive
+                liveScope = enrichedLiveScope(decodedLive)
             }
             if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
                 libraryScope = enrichedLibraryScope(decodedLibrary)

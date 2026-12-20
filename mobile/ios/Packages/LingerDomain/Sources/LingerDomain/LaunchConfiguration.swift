@@ -35,6 +35,16 @@ public enum Wave3DebugDestination: Equatable, Sendable {
     case chatScrolledUp(roomId: String)
 }
 
+public enum Wave4DebugDestination: Equatable, Sendable {
+    case none
+    case weeklyDraft
+    case weeklyDraftEdited
+    case unknownOutcome
+    case gallery
+    case receipts
+    case narrowActionStack
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -44,6 +54,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let showcase: Wave1ShowcaseSection
     public let wave2Destination: Wave2DebugDestination
     public let wave3Destination: Wave3DebugDestination
+    public let wave4Destination: Wave4DebugDestination
     public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
@@ -51,6 +62,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let autoplayDemo: Bool
     public let autoplayWave2: Bool
     public let autoplayWave3: Bool
+    public let autoplayWave4: Bool
 
     public init(
         demoMode: Bool = false,
@@ -61,13 +73,15 @@ public struct LaunchConfiguration: Equatable, Sendable {
         showcase: Wave1ShowcaseSection = .none,
         wave2Destination: Wave2DebugDestination = .none,
         wave3Destination: Wave3DebugDestination = .none,
+        wave4Destination: Wave4DebugDestination = .none,
         initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
         startBiometricLocked: Bool = false,
         autoplayDemo: Bool = false,
         autoplayWave2: Bool = false,
-        autoplayWave3: Bool = false
+        autoplayWave3: Bool = false,
+        autoplayWave4: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -77,6 +91,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.showcase = showcase
         self.wave2Destination = wave2Destination
         self.wave3Destination = wave3Destination
+        self.wave4Destination = wave4Destination
         self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
@@ -84,6 +99,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.autoplayDemo = autoplayDemo
         self.autoplayWave2 = autoplayWave2
         self.autoplayWave3 = autoplayWave3
+        self.autoplayWave4 = autoplayWave4
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -164,6 +180,17 @@ public struct LaunchConfiguration: Equatable, Sendable {
             wave3Destination = .none
         }
 
+        let wave4Destination: Wave4DebugDestination
+        switch rawRoute.lowercased() {
+        case "decisions:weekly-draft": wave4Destination = .weeklyDraft
+        case "decisions:weekly-draft-edited": wave4Destination = .weeklyDraftEdited
+        case "decisions:unknown-outcome": wave4Destination = .unknownOutcome
+        case "decisions:gallery": wave4Destination = .gallery
+        case "decisions:receipts": wave4Destination = .receipts
+        case "decisions:narrow": wave4Destination = .narrowActionStack
+        default: wave4Destination = .none
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -173,13 +200,15 @@ public struct LaunchConfiguration: Equatable, Sendable {
             showcase: showcase,
             wave2Destination: wave2Destination,
             wave3Destination: wave3Destination,
+            wave4Destination: wave4Destination,
             initialDraft: value(after: "--draft"),
             simulateOffline: arguments.contains("--offline"),
             simulateMultiHost: arguments.contains("--multi-host-demo"),
             startBiometricLocked: arguments.contains("--biometric-locked") || wave2Destination == .lockOverlay,
             autoplayDemo: arguments.contains("--autoplay-demo"),
             autoplayWave2: arguments.contains("--autoplay-wave2"),
-            autoplayWave3: arguments.contains("--autoplay-wave3")
+            autoplayWave3: arguments.contains("--autoplay-wave3"),
+            autoplayWave4: arguments.contains("--autoplay-wave4")
         )
     }
 }

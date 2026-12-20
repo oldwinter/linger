@@ -869,17 +869,20 @@ private struct PendingConfirmationRowCard: View {
     let onReviewTap: () -> Void
 
     var body: some View {
-        Button(action: onReviewTap) {
+        let decoded = pending.card.decodeTyped()
+        let safeTitle = decisionCardDisplayTitle(decoded: decoded, language: language)
+        let safeRequester = decoded.safeRequesterDisplayName()
+        return Button(action: onReviewTap) {
             HStack(alignment: .center, spacing: 14) {
                 TownAgentAvatarView(spec: avatarSpec, size: 52)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(pending.card.title)
+                    Text(safeTitle)
                         .font(TownTypography.subScreenTitle)
                         .foregroundStyle(colors.ink)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    let subtitle = [pending.card.requester?.displayName ?? "", pending.roomName]
+                    let subtitle = [safeRequester, pending.roomName]
                         .filter { !$0.isEmpty }
                         .joined(separator: " · ")
                     if !subtitle.isEmpty {

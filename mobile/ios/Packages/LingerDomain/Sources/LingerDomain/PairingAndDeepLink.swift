@@ -708,9 +708,37 @@ public enum CoreErrorSanitizer {
         return TownL10n.string("ios_pair_err_generic", language: language)
     }
 
+    /// Maps structured decision error codes to calm, non-technical localized user copy.
+    /// Never matches natural-language prose; inspects structured error codes and filters jargon.
+    public static func friendlyDecisionMessage(
+        code: String?,
+        rawMessage: String?,
+        language: AppLanguagePreference
+    ) -> String {
+        let normalizedCode = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch normalizedCode {
+        case "FORBIDDEN", "UNAUTHORIZED", "NOT_DECISION_OWNER":
+            return TownL10n.string("graphite_access", language: language)
+        case "EXPIRED", "DECISION_EXPIRED", "ALREADY_DECIDED", "TASK_FINISHED", "RUN_FINISHED", "NOT_FOUND":
+            return TownL10n.string("graphite_expired", language: language)
+        case "PAYLOAD_DIGEST_MISMATCH", "VERSION_CONFLICT", "CONFLICT", "STALE_VERSION":
+            return TownL10n.string("graphite_draft_stale", language: language)
+        case "NOT_CONNECTED", "OFFLINE", "DISCONNECTED", "NETWORK_UNAVAILABLE":
+            return TownL10n.string("graphite_offline", language: language)
+        case "TIMEOUT", "DEADLINE_EXCEEDED":
+            return TownL10n.string("graphite_draft_unknown", language: language)
+        default:
+            break
+        }
+        if let cleaned = sanitize(rawMessage), !cleaned.isEmpty, !containsForbiddenUserJargon(cleaned) {
+            return cleaned
+        }
+        return TownL10n.string("chat_actions_action_failed", language: language)
+    }
+
     public static func containsForbiddenUserJargon(_ text: String) -> Bool {
         let lower = text.lowercased()
-        let forbidden = ["worktree", "daemon", "corebridge", "cgo", "git "]
+        let forbidden = ["worktree", "daemon", "corebridge", "cgo", "git ", "/git", "project_id", "local-daemon"]
         return forbidden.contains { lower.contains($0) }
     }
 }

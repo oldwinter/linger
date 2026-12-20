@@ -11,36 +11,48 @@ public enum CoreBridgeError: Error, Equatable, Sendable {
 /// Process-global opaque callback handle table matching lingercore_jni.c's slot discipline.
 /// Keeps C `void* ctx` handles decoupled from raw Swift object pointers so callbacks arriving
 /// concurrently with `linger_stop()` can never dereference a deallocated Swift instance.
+///
+/// Each handle is backed by a real non-Go C heap sentinel allocated with `Darwin.malloc(8)`
+/// (never a small integer bit-pattern like `0x5`, which Go's stack copier rejects as an
+/// invalid `unsafe.Pointer` when growing goroutine stacks inside CGo callbacks). Callbacks
+/// only hash the pointer address (`UInt(bitPattern:)`) without dereferencing it, so concurrent
+/// unregistration can never trigger a use-after-free.
 private final class BridgeCallbackRegistry: Sendable {
     struct Slot: Sendable {
         let hostRouter: HostBridgeRouter
         let onEvent: @Sendable (EventEnvelopeDTO) -> Void
     }
 
+    struct Handle: @unchecked Sendable {
+        let token: UInt
+        let pointer: UnsafeMutableRawPointer
+    }
+
     static let shared = BridgeCallbackRegistry()
 
-    private let state = OSAllocatedUnfairLock(initialState: (nextID: UInt(1), slots: [UInt: Slot]()))
+    private let state = OSAllocatedUnfairLock(initialState: [UInt: Slot]())
 
-    func register(_ slot: Slot) -> UInt {
-        state.withLock { s in
-            let id = s.nextID
-            s.nextID &+= 1
-            if s.nextID == 0 { s.nextID = 1 }
-            s.slots[id] = slot
-            return id
+    func register(_ slot: Slot) -> Handle {
+        guard let rawPtr = Darwin.malloc(MemoryLayout<UInt>.size) else {
+            preconditionFailure("Failed to allocate native callback context sentinel")
         }
+        let token = UInt(bitPattern: rawPtr)
+        state.withLock { slots in
+            slots[token] = slot
+        }
+        return Handle(token: token, pointer: rawPtr)
     }
 
-    func unregister(_ id: UInt) {
-        guard id != 0 else { return }
-        state.withLock { s in
-            _ = s.slots.removeValue(forKey: id)
+    func unregister(_ handle: Handle) {
+        state.withLock { slots in
+            _ = slots.removeValue(forKey: handle.token)
         }
+        Darwin.free(handle.pointer)
     }
 
-    func lookup(_ id: UInt) -> Slot? {
-        guard id != 0 else { return nil }
-        return state.withLock { $0.slots[id] }
+    func lookup(_ token: UInt) -> Slot? {
+        guard token != 0 else { return nil }
+        return state.withLock { $0[token] }
     }
 }
 
@@ -50,8 +62,8 @@ private func lingerCoreOnEventCallback(
     len: Int
 ) {
     guard let ctx, let data, len > 0 else { return }
-    let slotID = UInt(bitPattern: ctx)
-    guard let slot = BridgeCallbackRegistry.shared.lookup(slotID) else { return }
+    let token = UInt(bitPattern: ctx)
+    guard let slot = BridgeCallbackRegistry.shared.lookup(token) else { return }
     let bytes = Data(bytes: data, count: len)
     guard let envelope = try? CoreBridgeCodec.decoder.decode(EventEnvelopeDTO.self, from: bytes) else {
         return
@@ -67,8 +79,8 @@ private func lingerCoreCallHostCallback(
     guard let ctx else {
         return LingerBuf(ptr: nil, len: 0)
     }
-    let slotID = UInt(bitPattern: ctx)
-    guard let slot = BridgeCallbackRegistry.shared.lookup(slotID) else {
+    let token = UInt(bitPattern: ctx)
+    guard let slot = BridgeCallbackRegistry.shared.lookup(token) else {
         return LingerBuf(ptr: nil, len: 0)
     }
     let reqData: Data
@@ -113,7 +125,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         initialState: [UUID: AsyncStream<EventEnvelopeDTO>.Continuation]()
     )
 
-    private var activeSlotID: UInt = 0
+    private var activeHandle: BridgeCallbackRegistry.Handle?
     private var running = false
     private var startCount = 0
     private var dispatchCount = 0
@@ -144,8 +156,8 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
             throw CoreBridgeError.encodingFailed(error.localizedDescription)
         }
 
-        let previousSlotID = activeSlotID
-        let newSlotID = BridgeCallbackRegistry.shared.register(
+        let previousHandle = activeHandle
+        let newHandle = BridgeCallbackRegistry.shared.register(
             BridgeCallbackRegistry.Slot(
                 hostRouter: hostRouter,
                 onEvent: { [eventCounter, eventContinuations] envelope in
@@ -163,7 +175,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
             lifecycleQueue.async {
                 var errBuf = LingerBuf(ptr: nil, len: 0)
                 var mutableBytes = Array(cfgBytes)
-                let ctxPtr = UnsafeMutableRawPointer(bitPattern: newSlotID)
+                let ctxPtr = newHandle.pointer
                 let rc: Int32 = mutableBytes.withUnsafeMutableBufferPointer { buf in
                     let charPtr = buf.baseAddress.map { UnsafeMutableRawPointer($0).assumingMemoryBound(to: CChar.self) }
                     return linger_start(
@@ -191,7 +203,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         freedBufferCount += result.freed
 
         if result.rc != 0 {
-            BridgeCallbackRegistry.shared.unregister(newSlotID)
+            BridgeCallbackRegistry.shared.unregister(newHandle)
             if let errData = result.errData,
                let decoded = try? CoreBridgeCodec.decoder.decode(ActionResponseDTO.self, from: errData)
             {
@@ -203,10 +215,10 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
             throw CoreBridgeError.startFailed(code: "START_FAILED", message: "linger_start returned \(result.rc)")
         }
 
-        if previousSlotID != 0 {
-            BridgeCallbackRegistry.shared.unregister(previousSlotID)
+        if let previousHandle {
+            BridgeCallbackRegistry.shared.unregister(previousHandle)
         }
-        activeSlotID = newSlotID
+        activeHandle = newHandle
         running = true
         startCount += 1
     }
@@ -298,8 +310,8 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
     }
 
     public func stop() async -> Int32 {
-        let slotToClear = activeSlotID
-        activeSlotID = 0
+        let handleToClear = activeHandle
+        activeHandle = nil
         running = false
         let rc: Int32 = await withCheckedContinuation { cont in
             lifecycleQueue.async {
@@ -307,8 +319,8 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
                 cont.resume(returning: code)
             }
         }
-        if slotToClear != 0 {
-            BridgeCallbackRegistry.shared.unregister(slotToClear)
+        if let handleToClear {
+            BridgeCallbackRegistry.shared.unregister(handleToClear)
         }
         return rc
     }

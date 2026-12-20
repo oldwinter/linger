@@ -66,6 +66,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
 
     public var prefs = AppPreferencesDTO()
+    public var simulateNativeActive = false
     public var demoMode = true
     public var phase = "connected"
     public var online = true
@@ -82,6 +83,12 @@ public actor MockCoreBridge: CoreBridgeClient {
     public var workingRoomsByHost: [String: [String: Bool]] = [:]
     public var decisionsByHost: [String: [PendingDecisionDTO]]
     public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var externalConnections: [ExternalConnectionDTO] = [
+        ExternalConnectionDTO(id: "conn_gmail_1", provider: "gmail", status: "connected", identityLabel: "alex@linger.dev"),
+        ExternalConnectionDTO(id: "conn_slack_1", provider: "slack", status: "connected", identityLabel: "Acme HQ"),
+    ]
+    public var simulatedConnectorDeliveryStatus: String = "succeeded"
+    public var mailCanvases: [String: MailCanvasStateDTO] = [:]
     public var skills: [SkillManifestDTO] = [
         SkillManifestDTO(skillId: "sk_weekly", name: "weekly-report", packageName: "ops", description: "Draft structured weekly progress summary"),
         SkillManifestDTO(skillId: "sk_audit", name: "code-review", packageName: "dev", description: "Audit changes for safety and edge cases"),
@@ -209,6 +216,28 @@ public actor MockCoreBridge: CoreBridgeClient {
         self.phase = phase
         self.online = online
         rev += 1
+    }
+
+    public func setSimulateNativeActive(_ active: Bool) {
+        simulateNativeActive = active
+    }
+
+    public func setSimulatedConnectorDeliveryStatus(_ status: String) {
+        simulatedConnectorDeliveryStatus = status
+    }
+
+    public func setMessages(_ messages: [MessageDTO], forRoom roomId: String) {
+        messagesByRoom[roomId] = messages
+        rev += 1
+    }
+
+    public func setPendingDecisions(_ decisions: [PendingDecisionDTO], forHost hostId: String) {
+        decisionsByHost[hostId] = decisions
+        rev += 1
+    }
+
+    public func recordedActionPayloads() -> [(type: String, payload: JSONValue?)] {
+        dispatchedHistory
     }
 
     public func recordedActions() -> [String] {
@@ -532,6 +561,156 @@ public actor MockCoreBridge: CoreBridgeClient {
             let room = activeHost.flatMap { roomsByHost[$0.id]?.first(where: { $0.id == roomId }) }
             let inspect = RoomInspectDTO(roomId: roomId, room: room, pins: messagesByRoom[roomId]?.filter { pinnedMessageIdsByRoom[roomId]?.contains($0.id) == true } ?? [])
             return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(inspect))
+        case "rooms.decideCard":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let decisionId = payload?.objectValue?["decision_id"]?.stringValue ?? ""
+            let reqObj = payload?.objectValue?["request"]?.objectValue
+            let decisionVerb = (reqObj?["decision"]?.stringValue ?? payload?.objectValue?["decision"]?.stringValue ?? "approve").lowercased()
+            let actor = ActorRefDTO(
+                id: "act_\(activeHost?.accountId ?? "demo")",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "human",
+                displayName: activeHost?.name ?? "You"
+            )
+            var updatedMsg: MessageDTO?
+            if var list = messagesByRoom[roomId],
+               let idx = list.firstIndex(where: { $0.card?.decisionId == decisionId }),
+               var card = list[idx].card
+            {
+                let nextStatus: String
+                if card.kind == "connector_write" && decisionVerb == "approve" {
+                    nextStatus = simulatedConnectorDeliveryStatus
+                } else if card.kind == "question" && decisionVerb == "submit" {
+                    nextStatus = "answered"
+                } else {
+                    switch decisionVerb {
+                    case "approve": nextStatus = "approved"
+                    case "deny": nextStatus = "denied"
+                    case "connected": nextStatus = "connected"
+                    case "done": nextStatus = "done"
+                    case "skipped": nextStatus = "skipped"
+                    default: nextStatus = decisionVerb
+                    }
+                }
+                card.status = nextStatus
+                card.outcome = nextStatus
+                card.decidedBy = actor
+                card.decidedAt = ISO8601DateFormatter().string(from: Date())
+                if let reqObj {
+                    var answerMap: [String: JSONValue] = ["decision": .string(decisionVerb)]
+                    if let ans = reqObj["answers"] { answerMap["answers"] = ans }
+                    if let comment = reqObj["comment"] { answerMap["comment"] = comment }
+                    if let connId = reqObj["connection_id"] { answerMap["connection_id"] = connId }
+                    if let editedBody = reqObj["edited_body"] { answerMap["edited_body"] = editedBody }
+                    card.answer = .object(answerMap)
+                }
+                list[idx].card = card
+                messagesByRoom[roomId] = list
+                updatedMsg = list[idx]
+            }
+            if let hid = activeHost?.id {
+                decisionsByHost[hid]?.removeAll { $0.roomId == roomId && $0.card.decisionId == decisionId }
+            }
+            if let updatedMsg {
+                return ActionResponseDTO(
+                    id: id,
+                    ok: true,
+                    rev: rev,
+                    data: .object(["message": (try? JSONValue.from(updatedMsg)) ?? .null])
+                )
+            }
+        case "settings.integrations.get":
+            let resp = SettingsIntegrationsResponseDTO(connections: externalConnections)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "decisions.screenshot":
+            let decId = payload?.objectValue?["decision_id"]?.stringValue ?? ""
+            guard !decId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "missing decision_id")
+            }
+            let fetched = MediaFetchResultDTO(path: "", mime: "image/png", bytes: 0, cached: false)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(fetched))
+        case "mail.get":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let state = mailCanvases[docId] ?? MailCanvasStateDTO(
+                to: "team@linger.dev",
+                cc: "ops@linger.dev",
+                subject: "Weekly Milestone Update",
+                body: "All release checks are green.",
+                status: "draft",
+                target: "Gmail",
+                sourceDigest: "sha256:" + String(repeating: "a", count: 64),
+                canEdit: true
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: state)))
+        case "mail.send":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let existing = mailCanvases[docId] ?? MailCanvasStateDTO(to: "team@linger.dev", subject: "Weekly Milestone Update", body: "All release checks are green.", status: "draft", target: "Gmail", sourceDigest: "sha256:" + String(repeating: "a", count: 64), canEdit: true)
+            let sent = MailCanvasStateDTO(
+                to: existing.to,
+                cc: existing.cc,
+                bcc: existing.bcc,
+                subject: existing.subject,
+                body: existing.body,
+                status: "sent",
+                target: existing.target,
+                sourceDigest: existing.sourceDigest,
+                canEdit: existing.canEdit,
+                messageId: "mail_msg_\(rev)"
+            )
+            mailCanvases[docId] = sent
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: sent)))
+        case "mail.decline":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let existing = mailCanvases[docId] ?? MailCanvasStateDTO(to: "team@linger.dev", subject: "Weekly Milestone Update", body: "All release checks are green.", status: "draft", target: "Gmail", sourceDigest: "sha256:" + String(repeating: "a", count: 64), canEdit: true)
+            let declined = MailCanvasStateDTO(
+                to: existing.to,
+                cc: existing.cc,
+                bcc: existing.bcc,
+                subject: existing.subject,
+                body: existing.body,
+                status: "declined",
+                target: existing.target,
+                sourceDigest: existing.sourceDigest,
+                canEdit: false
+            )
+            mailCanvases[docId] = declined
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: declined)))
+        case "rooms.juryGuard":
+            let guardStatus = JuryMemoryGuardStatusDTO(
+                hostTotalMemoryBytes: 24 * 1024 * 1024 * 1024,
+                constrained16Gb: false,
+                constrained24Gb: true,
+                maxActiveDebates: 1,
+                activeDebates: 0,
+                maxConcurrency: 1,
+                heavyModelSingleConcurrency: true,
+                defaultMaxTokensPerTurn: 384,
+                defaultMaxTotalTokens: 4096,
+                estimatedKvBudgetCeilingMib: 2048
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(guardStatus))
+        case "rooms.juryDebate":
+            let topic = payload?.objectValue?["topic"]?.stringValue ?? "Architecture check"
+            let card = JuryVerdictCardDTO(
+                schemaVersion: 1,
+                debateId: "deb_mock_\(rev)",
+                topic: topic,
+                juryMode: "single_local_multi_persona",
+                summary: "Panel reached consensus with single-model memory guard.",
+                verdictLabel: "consensus",
+                tallies: JuryVerdictTalliesDTO(support: 2, caution: 1, oppose: 0, abstain: 0),
+                jurors: [
+                    JuryJurorVerdictDTO(personaId: "pragmatic_architect", name: "Pragmatic Architect", provider: "local", stance: "support", light: "green", headline: "Low migration overhead.", latencyMs: 320),
+                    JuryJurorVerdictDTO(personaId: "paranoid_security", name: "Security Auditor", provider: "local", stance: "caution", light: "amber", headline: "Verify payload lock before release.", latencyMs: 410),
+                ],
+                consensus: ["Keep single-flight outbound lock enabled."],
+                recommendedNextSteps: ["Verify CC-only and BCC-only regression cases."],
+                roundsCompleted: 2,
+                totalTokens: 860,
+                memoryGuard: JuryVerdictMemoryGuardDTO(constrained24Gb: true, maxActiveDebates: 1, effectiveConcurrency: 1, estimatedKvDeltaMib: 256)
+            )
+            let resp = LocalArenaDebateResponseDTO(debateId: card.debateId, topic: topic, completedRounds: 2, totalTokens: 860, verdictCard: card)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
         default:
             break
         }
@@ -668,7 +847,7 @@ public actor MockCoreBridge: CoreBridgeClient {
 
     public func diagnostics() async -> CoreBridgeDiagnostics {
         CoreBridgeDiagnostics(
-            isNativeActive: false,
+            isNativeActive: simulateNativeActive,
             isRunning: running,
             startCount: running ? 1 : 0,
             dispatchCount: dispatches,

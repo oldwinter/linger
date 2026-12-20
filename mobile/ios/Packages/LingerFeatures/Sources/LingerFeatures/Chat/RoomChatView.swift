@@ -39,6 +39,7 @@ public struct RoomChatView: View {
     @State private var showLeaveConfirm = false
     @State private var expandedThinkingIds: Set<String> = []
     @State private var highlightedMessageId: String?
+    @State private var htmlPreviewTarget: HtmlPreviewTarget?
 
     private struct LightboxPayload: Identifiable {
         let id = UUID()
@@ -384,6 +385,35 @@ public struct RoomChatView: View {
         .sheet(item: $shareFileURL) { payload in
             ActivityShareSheet(items: [payload.url])
         }
+        .sheet(item: $htmlPreviewTarget) { target in
+            SandboxedHTMLPreviewSheet(target: target) {
+                htmlPreviewTarget = nil
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, language)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { store.mailCanvasDocumentId != nil },
+                set: { if !$0 { store.closeMailCanvas() } }
+            )
+        ) {
+            if let docId = store.mailCanvasDocumentId {
+                MailCanvasReviewSheet(
+                    documentId: docId,
+                    mail: store.mailCanvasState,
+                    loading: store.mailCanvasLoading,
+                    busy: store.mailCanvasBusy,
+                    error: store.mailCanvasError,
+                    onRetry: { Task { await store.openMailCanvas(documentId: docId) } },
+                    onSend: { Task { await store.sendActiveMailCanvas() } },
+                    onDecline: { Task { await store.declineActiveMailCanvas() } },
+                    onDismiss: { store.closeMailCanvas() }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
+        }
         .confirmationDialog(
             TownL10n.format("participation_leave_title", language: language, room?.name ?? ""),
             isPresented: $showLeaveConfirm,
@@ -667,7 +697,24 @@ public struct RoomChatView: View {
                                         )
                                     }
 
-                                    if let card = msg.card {
+                                    if let actionReceipt = store.actionReceipt(for: msg) {
+                                        ActionReceiptView(
+                                            summary: actionReceipt,
+                                            initiallyExpanded: store.debugExpandAnswerReceipts
+                                        ) { targetRoomId, targetMessageId in
+                                            if targetRoomId == roomId {
+                                                store.requestMessageFocus(roomId: roomId, messageId: targetMessageId)
+                                            } else {
+                                                Task { await store.openRoom(targetRoomId, focusMessageId: targetMessageId) }
+                                            }
+                                        }
+                                    } else if let card = msg.card, let answerReceipt = card.answerReceipt(viewerId: currentActorId) {
+                                        AnswerReceiptBubbleView(
+                                            messageId: msg.id,
+                                            receipt: answerReceipt,
+                                            initiallyExpanded: store.debugExpandAnswerReceipts
+                                        )
+                                    } else if let card = msg.card {
                                         inlineDecisionRow(message: msg, card: card, justNow: justNow)
                                     } else if isOwn {
                                         ownMessageRow(
@@ -867,9 +914,15 @@ public struct RoomChatView: View {
         lastSeenMessageCount = messages.count
         scrollState.observeMessages(count: messages.count, appendedDelta: 0)
         highlightedMessageId = target.messageId
+        let isLastMessage = messages.last?.id == target.messageId
+        let isDecisionCard = messages.first(where: { $0.id == target.messageId })?.card != nil
+        let scrollAnchor: UnitPoint = isLastMessage ? .bottom : (isDecisionCard ? .top : .center)
+        if isLastMessage {
+            scrollState.setAtBottom(true)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             withAnimation(.easeInOut(duration: 0.28)) {
-                proxy.scrollTo(target.messageId, anchor: .center)
+                proxy.scrollTo(isLastMessage ? ChatScrollState.bottomAnchorID : target.messageId, anchor: scrollAnchor)
             }
         }
         return true
@@ -935,6 +988,11 @@ public struct RoomChatView: View {
                             onShareAttachment: { att in shareAttachment(att) }
                         )
                     }
+                    MessageDecisionSurfacesView(
+                        message: message,
+                        onOpenMailCanvas: { docId in Task { await store.openMailCanvas(documentId: docId) } },
+                        onOpenHtmlPreview: { target in htmlPreviewTarget = target }
+                    )
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -1042,7 +1100,9 @@ public struct RoomChatView: View {
     }
 
     private func inlineDecisionRow(message: MessageDTO, card: DecisionCardDTO, justNow: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
+        let attempt = OutboundAttempt(scope: scope, roomId: roomId, decisionId: card.decisionId, version: card.version)
+        return HStack(alignment: .top, spacing: 10) {
             actorAvatar(message.author, size: 32)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -1057,89 +1117,37 @@ public struct RoomChatView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        TownIcon(.townAlert, size: 14, tint: card.isPending ? colors.warn : colors.ok)
-                        Text(card.title)
-                            .font(TownTypography.cardTitle)
-                            .foregroundStyle(colors.ink)
-                    }
-                    if let intent = card.intent, !intent.isEmpty {
-                        Text(intent)
-                            .font(TownTypography.meta)
-                            .foregroundStyle(colors.inkSecondary)
-                    }
-                    if card.isPending {
-                        HStack(spacing: 8) {
-                            Button {
-                                Task {
-                                    let pending = PendingDecisionDTO(
-                                        roomId: roomId,
-                                        roomName: room?.name ?? roomId,
-                                        messageId: message.id,
-                                        card: card
-                                    )
-                                    await store.approvePendingDecision(pending)
-                                    await store.refreshRoomDetail(roomId: roomId)
-                                }
-                            } label: {
-                                Text(TownL10n.string("chat_approval_allow", language: language))
-                                    .font(TownTypography.button)
-                                    .foregroundStyle(colors.onPrimary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                            .fill(colors.ink)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Task {
-                                    _ = await store.bridge.dispatch(
-                                        type: "rooms.decideCard",
-                                        payload: .object([
-                                            "room_id": .string(roomId),
-                                            "decision_id": .string(card.decisionId),
-                                            "decision": .string("deny"),
-                                            "expected_version": .integer(card.version),
-                                        ])
-                                    )
-                                    store.showToast(TownL10n.string("chat_approval_skipped_toast", language: language))
-                                    await store.refreshAllScopes()
-                                    await store.refreshRoomDetail(roomId: roomId)
-                                }
-                            } label: {
-                                Text(TownL10n.string("chat_approval_skip", language: language))
-                                    .font(TownTypography.button)
-                                    .foregroundStyle(colors.inkSecondary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                            .fill(colors.muted)
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                DecisionCardView(
+                    roomId: roomId,
+                    card: card,
+                    currentActorId: currentActorId,
+                    online: store.effectiveOnline,
+                    defaultExpanded: false,
+                    hidePendingStatusBadge: false,
+                    forceStackButtons: store.debugForceStackDecisionButtons,
+                    deliveryOutcomeOverride: store.outboundDeliveryTracker.outcomesByDecisionId[card.decisionId],
+                    isOutboundAttemptLocked: store.outboundDeliveryTracker.isAttemptLocked(attempt),
+                    reviewDraftKey: store.reviewDraftKey(roomId: roomId, card: card),
+                    scopedDrafts: store.isolation.scopedDrafts,
+                    draftRevision: store.draftRevision,
+                    loadConnections: { await store.fetchExternalConnections() },
+                    fetchScreenshot: { decisionId, force in
+                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                    },
+                    onVerifyDelivery: {
+                        store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))
+                    },
+                    onJumpToSource: { sourceLabel in
+                        if roomId == Wave3DemoFixtures.weeklyRoomId {
+                            let targetId = sourceLabel.contains("PDF") || sourceLabel.contains(".pdf")
+                                ? Wave3DemoFixtures.weeklyReplyMessageId
+                                : Wave3DemoFixtures.weeklySummaryMessageId
+                            store.requestMessageFocus(roomId: roomId, messageId: targetId)
                         }
-                    } else {
-                        let approved = card.outcome?.lowercased() == "approved"
-                        TownBadge(
-                            label: TownL10n.string(approved ? "chat_approval_approved" : "chat_approval_skipped", language: language),
-                            dotColor: approved ? colors.ok : colors.inkSubtle
-                        )
+                    },
+                    onSubmit: { submission in
+                        await store.submitDecision(roomId: roomId, card: card, submission: submission)
                     }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                        .fill(colors.surface)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                                .stroke(colors.borderHairline, lineWidth: 0.75)
-                        )
                 )
             }
         }
