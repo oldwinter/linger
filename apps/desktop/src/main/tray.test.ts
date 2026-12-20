@@ -404,7 +404,7 @@ describe("TrayModule tooltip", () => {
     const idleMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
       template: MenuItemConstructorOptions[];
     };
-    const idleActionCenterItem = idleMenu.template.find(
+    const idleActionCenterItem = flattenElectronMenu(idleMenu.template).find(
       (item) => item.label === "Live Center…",
     );
     expect(idleActionCenterItem).toBeDefined();
@@ -947,9 +947,12 @@ describe("TrayModule availability", () => {
     const flat = flattenElectronMenu(lastTemplate());
 
     // macOS SF Symbols + native badge & sublabel + acceleratorWorksWhenHidden: false
-    const needsYouMenu = lastTemplate().find(
-      (item) => item.label === "Needs You",
-    );
+    const statusMenu = lastTemplate()[0];
+    expect(statusMenu?.label).toBe("Online · 3 Need You · 14 Running");
+    expect(statusMenu?.badge).toEqual({ count: 3, type: "alerts" });
+    expect(statusMenu?.icon).toBeDefined();
+
+    const needsYouMenu = flat.find((item) => item.label === "Needs You");
     expect(needsYouMenu?.badge).toEqual({ count: 3, type: "alerts" });
     expect(needsYouMenu?.icon).toBeDefined();
     expect(state.createMenuSymbol).toHaveBeenCalledWith("bell.badge");
@@ -968,7 +971,7 @@ describe("TrayModule availability", () => {
 
     // autoInstallUpdatesWhenIdle: false forwarded from config changes waiting label.
     expect(
-      lastTemplate().some(
+      flat.some(
         (item) => item.label === "Updating to 0.20.0 When Tasks Finish",
       ),
     ).toBe(true);

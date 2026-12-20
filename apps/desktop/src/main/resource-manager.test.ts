@@ -890,7 +890,7 @@ describe("ResourceManagerBridge", () => {
     }
   });
 
-  it("renders Resource Manager submenu beside Privacy & Network in tray menu", () => {
+  it("renders Resource Manager submenu beside Privacy & Network inside Safety & Modes in tray menu", () => {
     const baseHealth: DesktopResourceHealth = {
       sampledAtMs: Date.now(),
       daemonReachable: true,
@@ -925,12 +925,17 @@ describe("ResourceManagerBridge", () => {
       translator("en"),
     );
 
-    const privacyIdx = itemsNormal.findIndex(
+    const safetyNormal = itemsNormal.find(
+      (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+        i.kind === "submenu" && i.label === "Safety & Modes",
+    );
+    expect(safetyNormal).toBeDefined();
+    const privacyIdx = safetyNormal!.items.findIndex(
       (i: TrayMenuItem) =>
         i.kind === "action" && i.action === "open-network-activity",
     );
     expect(privacyIdx).toBeGreaterThan(-1);
-    const nextItem = itemsNormal[privacyIdx + 1];
+    const nextItem = safetyNormal!.items[privacyIdx + 1];
     expect(nextItem?.kind).toBe("submenu");
     if (nextItem?.kind === "submenu") {
       expect(nextItem.label).toContain("11.8 GB");
@@ -955,7 +960,13 @@ describe("ResourceManagerBridge", () => {
       },
       translator("zh-CN"),
     );
-    const highItem = itemsHigh[privacyIdx + 1];
+    const safetyHigh = itemsHigh.find(
+      (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+        i.kind === "submenu" && i.icon === "resources-alert",
+    );
+    expect(safetyHigh).toBeDefined();
+    expect(safetyHigh?.badge).toEqual({ type: "alerts", count: 2 });
+    const highItem = safetyHigh!.items[privacyIdx + 1];
     expect(highItem?.kind).toBe("submenu");
     if (highItem?.kind === "submenu") {
       expect(highItem.icon).toBe("resources-alert");

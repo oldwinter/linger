@@ -19,17 +19,24 @@ function submenuOf(
 }
 
 describe("buildMacAppMenuTemplate", () => {
-  it("builds localized macOS menus without Electron developer items and routes Quit through quitGuard", () => {
+  it("builds Apple HIG macOS menus (LingerX/File/Edit/View/Window & Devices/Help) without developer items or duplicate Evolution Atlas", () => {
     const actions = {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
       openAbout: vi.fn(),
       openEvolutionAtlas: vi.fn(),
+      openOnboarding: vi.fn(),
       openSettings: vi.fn(),
       openActionCenter: vi.fn(),
+      newHelper: vi.fn(),
+      quickAsk: vi.fn(),
       showMainWindow: vi.fn(),
       newNote: vi.fn(),
+      reconnect: vi.fn(),
+      togglePreventSleep: vi.fn(),
       mobileCompanion: vi.fn(),
+      toggleHudIsland: vi.fn(),
+      resetHudPosition: vi.fn(),
       showLogs: vi.fn(),
       saveDiagnostics: vi.fn(),
       quit: vi.fn(),
@@ -38,13 +45,18 @@ describe("buildMacAppMenuTemplate", () => {
       update: { kind: "idle" },
       actions,
       t: translator("en"),
+      enrolled: true,
+      preventSleep: true,
+      hudIslandVisible: true,
+      hudIslandCustomPosition: true,
     });
 
     expect(template.map((menu) => menu.label)).toEqual([
       "LingerX",
+      "File",
       "Edit",
       "View",
-      "Window",
+      "Window & Devices",
       "Help",
     ]);
 
@@ -54,27 +66,34 @@ describe("buildMacAppMenuTemplate", () => {
     expect(allLabels).not.toContain("Toggle Developer Tools");
     expect(allLabels).not.toContain("Force Reload");
     expect(allLabels).not.toContain("Learn More");
+    // Evolution Atlas appears exactly once across the entire menu bar (inside Help).
+    expect(
+      allLabels.filter((label) => label === "Evolution Atlas"),
+    ).toHaveLength(1);
 
+    // LingerX app menu keeps strictly Apple HIG items only.
     const appSubmenu = submenuOf(template, 0);
+    expect(
+      appSubmenu
+        .filter((item) => item.type !== "separator")
+        .map((item) => item.label),
+    ).toEqual([
+      "About LingerX",
+      "Check for Updates…",
+      "Settings…",
+      "Services",
+      "Hide LingerX",
+      "Hide Others",
+      "Show All",
+      "Quit LingerX",
+    ]);
+    expect(
+      appSubmenu.find((item) => item.label === "Evolution Atlas"),
+    ).toBeUndefined();
+
     const aboutItem = appSubmenu.find((item) => item.label === "About LingerX");
-    expect(aboutItem).toBeDefined();
     aboutItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.openAbout).toHaveBeenCalledOnce();
-
-    const atlasItem = appSubmenu.find(
-      (item) => item.label === "Evolution Atlas",
-    );
-    expect(atlasItem).toBeDefined();
-    atlasItem?.click?.(undefined as never, undefined, undefined as never);
-    expect(actions.openEvolutionAtlas).toHaveBeenCalledOnce();
-
-    const helpMenuForAtlas = submenuOf(template, 4);
-    const helpAtlasItem = helpMenuForAtlas.find(
-      (item) => item.label === "Evolution Atlas",
-    );
-    expect(helpAtlasItem).toBeDefined();
-    helpAtlasItem?.click?.(undefined as never, undefined, undefined as never);
-    expect(actions.openEvolutionAtlas).toHaveBeenCalledTimes(2);
 
     const settingsItem = appSubmenu.find((item) => item.label === "Settings…");
     expect(settingsItem?.accelerator).toBe("CommandOrControl+,");
@@ -84,7 +103,6 @@ describe("buildMacAppMenuTemplate", () => {
     const checkItem = appSubmenu.find(
       (item) => item.label === "Check for Updates…",
     );
-    expect(checkItem).toBeDefined();
     checkItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.checkForUpdates).toHaveBeenCalledOnce();
 
@@ -94,7 +112,22 @@ describe("buildMacAppMenuTemplate", () => {
     quitItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.quit).toHaveBeenCalledOnce();
 
-    const viewSubmenu = submenuOf(template, 2);
+    // File menu owns creation & quick capture entries.
+    const fileSubmenu = submenuOf(template, 1);
+    expect(fileSubmenu.map((item) => item.label)).toEqual([
+      "New Helper…",
+      "Quick Ask Another Me",
+      "New Note",
+    ]);
+    fileSubmenu[0]?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.newHelper).toHaveBeenCalledOnce();
+    fileSubmenu[1]?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.quickAsk).toHaveBeenCalledOnce();
+    fileSubmenu[2]?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.newNote).toHaveBeenCalledOnce();
+
+    // View menu (index 3).
+    const viewSubmenu = submenuOf(template, 3);
     const actionCenterItem = viewSubmenu.find(
       (item) => item.label === "Action Center",
     );
@@ -112,7 +145,8 @@ describe("buildMacAppMenuTemplate", () => {
     expect(viewSubmenu.map((item) => item.role)).toContain("zoomOut");
     expect(viewSubmenu.map((item) => item.role)).toContain("togglefullscreen");
 
-    const windowSubmenu = submenuOf(template, 3);
+    // Window & Devices menu (index 4).
+    const windowSubmenu = submenuOf(template, 4);
     const showMain = windowSubmenu.find(
       (item) => item.label === "Show Main Window",
     );
@@ -120,19 +154,48 @@ describe("buildMacAppMenuTemplate", () => {
     showMain?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.showMainWindow).toHaveBeenCalledOnce();
 
-    const helpSubmenu = submenuOf(template, 4);
+    const keepOnline = windowSubmenu.find(
+      (item) => item.label === "Keep Online",
+    );
+    expect(keepOnline).toMatchObject({ type: "checkbox", checked: true });
+    keepOnline?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.togglePreventSleep).toHaveBeenCalledOnce();
+
+    const hudToggle = windowSubmenu.find(
+      (item) => item.label === "Dynamic Island HUD",
+    );
+    expect(hudToggle).toMatchObject({ type: "checkbox", checked: true });
+    hudToggle?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.toggleHudIsland).toHaveBeenCalledOnce();
+
+    const companion = windowSubmenu.find(
+      (item) => item.label === "Mobile Companion…",
+    );
+    expect(companion).toBeDefined();
+    companion?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.mobileCompanion).toHaveBeenCalledOnce();
+
+    // Help menu (index 5) holds the sole Evolution Atlas, Onboarding Guide, and diagnostics.
+    const helpSubmenu = submenuOf(template, 5);
     expect(helpSubmenu.map((item) => item.label)).toEqual([
       "Evolution Atlas",
+      "Onboarding Guide…",
       undefined,
       "Show Logs",
       "Save Diagnostics…",
     ]);
+    helpSubmenu[0]?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openEvolutionAtlas).toHaveBeenCalledOnce();
+    helpSubmenu[1]?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openOnboarding).toHaveBeenCalledOnce();
   });
 
   it("localizes every menu in zh-CN and switches update action when ready", () => {
     const actions = {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
+      openEvolutionAtlas: vi.fn(),
+      openOnboarding: vi.fn(),
       newNote: vi.fn(),
       mobileCompanion: vi.fn(),
       showLogs: vi.fn(),
@@ -147,11 +210,19 @@ describe("buildMacAppMenuTemplate", () => {
 
     expect(template.map((menu) => menu.label)).toEqual([
       "LingerX",
+      zhCN.appMenu.file,
       zhCN.appMenu.edit,
       zhCN.appMenu.view,
-      zhCN.appMenu.window,
+      zhCN.appMenu.windowAndDevices,
       zhCN.appMenu.help,
     ]);
+
+    const allZhLabels = template.flatMap((menu) =>
+      Array.isArray(menu.submenu) ? menu.submenu.map((item) => item.label) : [],
+    );
+    expect(
+      allZhLabels.filter((label) => label === zhCN.appMenu.evolutionAtlas),
+    ).toHaveLength(1);
 
     const appSubmenu = submenuOf(template, 0);
     const restartItem = appSubmenu.find(
@@ -162,9 +233,17 @@ describe("buildMacAppMenuTemplate", () => {
     restartItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.installUpdate).toHaveBeenCalledOnce();
 
-    const viewSubmenu = submenuOf(template, 2);
+    const viewSubmenu = submenuOf(template, 3);
     expect(
       viewSubmenu.find((item) => item.label === zhCN.appMenu.actionCenter),
+    ).toBeDefined();
+
+    const helpSubmenu = submenuOf(template, 5);
+    expect(
+      helpSubmenu.find((item) => item.label === zhCN.appMenu.evolutionAtlas),
+    ).toBeDefined();
+    expect(
+      helpSubmenu.find((item) => item.label === zhCN.tray.gettingStarted),
     ).toBeDefined();
   });
 
@@ -286,16 +365,19 @@ describe("AppMenuModule", () => {
     expect(applied).toHaveLength(1);
     expect(applied[0]?.map((m) => m.label)).toEqual([
       "LingerX",
+      "File",
       "Edit",
       "View",
-      "Window",
+      "Window & Devices",
       "Help",
     ]);
 
     // Switching language rebuilds the menu in zh-CN.
     language.choose("zh-CN");
     expect(applied).toHaveLength(2);
-    expect(applied[1]?.[1]?.label).toBe(zhCN.appMenu.edit);
+    expect(applied[1]?.[1]?.label).toBe(zhCN.appMenu.file);
+    expect(applied[1]?.[2]?.label).toBe(zhCN.appMenu.edit);
+    expect(applied[1]?.[4]?.label).toBe(zhCN.appMenu.windowAndDevices);
 
     // Update readiness rebuilds the menu with Restart to Update.
     updateState = { kind: "ready", version: "0.19.0" };
@@ -531,7 +613,7 @@ describe("AppMenuModule", () => {
     );
 
     await host.start();
-    const firstQuickNote = submenuOf(applied[0]!, 0).find(
+    const firstQuickNote = submenuOf(applied[0]!, 1).find(
       (item) => item.label === "New Note",
     );
     expect(firstQuickNote?.accelerator).toBe("CommandOrControl+Alt+Shift+N");
@@ -541,14 +623,14 @@ describe("AppMenuModule", () => {
       accelerator: "CommandOrControl+Alt+K",
     };
     bus.emit("shortcuts.changed");
-    const updatedQuickNote = submenuOf(applied[1]!, 0).find(
+    const updatedQuickNote = submenuOf(applied[1]!, 1).find(
       (item) => item.label === "New Note",
     );
     expect(updatedQuickNote?.accelerator).toBe("CommandOrControl+Alt+K");
 
     shortcutState = { ...shortcutState, enabled: false };
     bus.emit("shortcuts.changed");
-    const disabledQuickNote = submenuOf(applied[2]!, 0).find(
+    const disabledQuickNote = submenuOf(applied[2]!, 1).find(
       (item) => item.label === "New Note",
     );
     expect(disabledQuickNote?.accelerator).toBeUndefined();
@@ -600,7 +682,7 @@ describe("AppMenuModule", () => {
     expect(focusApp).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenLastCalledWith("/settings");
 
-    const actionCenterItem = submenuOf(applied[0]!, 2).find(
+    const actionCenterItem = submenuOf(applied[0]!, 3).find(
       (item) => item.label === "Action Center",
     );
     actionCenterItem?.click?.(
@@ -611,6 +693,16 @@ describe("AppMenuModule", () => {
     expect(show).toHaveBeenCalledTimes(2);
     expect(focusApp).toHaveBeenCalledTimes(2);
     expect(navigate).toHaveBeenLastCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+
+    const onboardingOpened = vi.fn();
+    host.ctx.bus.on("onboarding-lx.open", onboardingOpened);
+    const onboardingItem = submenuOf(applied[0]!, 5).find(
+      (item) => item.label === "Onboarding Guide…",
+    );
+    expect(onboardingItem).toBeDefined();
+    onboardingItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(focusApp).toHaveBeenCalledTimes(3);
+    expect(onboardingOpened).toHaveBeenCalledWith({ mode: "revisit" });
 
     await host.stop("quit");
   });
@@ -852,26 +944,27 @@ describe("AppMenuModule", () => {
 
     await host.start();
 
-    // Initially hidden: toggle checkbox is unchecked and reset item is omitted.
-    const appMenu0 = submenuOf(applied[0]!, 0);
-    const hudToggle0 = appMenu0.find(
+    // Initially hidden: toggle checkbox is unchecked and reset item is omitted
+    // inside Window & Devices (index 4).
+    const windowDevices0 = submenuOf(applied[0]!, 4);
+    const hudToggle0 = windowDevices0.find(
       (item) => item.label === "Dynamic Island HUD",
     );
     expect(hudToggle0?.type).toBe("checkbox");
     expect(hudToggle0?.checked).toBe(false);
     expect(
-      appMenu0.find((item) => item.label === "Reset HUD to Top Center"),
+      windowDevices0.find((item) => item.label === "Reset HUD to Top Center"),
     ).toBeUndefined();
 
     // Toggling from the macOS app menu restores HUD and exposes Reset HUD Position.
     hudToggle0?.click?.(undefined as never, undefined, undefined as never);
     expect(toggle).toHaveBeenCalledOnce();
-    const appMenu1 = submenuOf(applied[applied.length - 1]!, 0);
-    const hudToggle1 = appMenu1.find(
+    const windowDevices1 = submenuOf(applied[applied.length - 1]!, 4);
+    const hudToggle1 = windowDevices1.find(
       (item) => item.label === "Dynamic Island HUD",
     );
     expect(hudToggle1?.checked).toBe(true);
-    const resetItem1 = appMenu1.find(
+    const resetItem1 = windowDevices1.find(
       (item) => item.label === "Reset HUD to Top Center",
     );
     expect(resetItem1).toBeDefined();
@@ -880,12 +973,12 @@ describe("AppMenuModule", () => {
 
     // Switching to zh-CN localizes both HUD items cleanly.
     language.choose("zh-CN");
-    const appMenuZh = submenuOf(applied[applied.length - 1]!, 0);
+    const windowDevicesZh = submenuOf(applied[applied.length - 1]!, 4);
     expect(
-      appMenuZh.find((item) => item.label === zhCN.tray.hudIsland),
+      windowDevicesZh.find((item) => item.label === zhCN.tray.hudIsland),
     ).toBeDefined();
     expect(
-      appMenuZh.find((item) => item.label === zhCN.tray.resetHudPosition),
+      windowDevicesZh.find((item) => item.label === zhCN.tray.resetHudPosition),
     ).toBeDefined();
 
     await host.stop("quit");

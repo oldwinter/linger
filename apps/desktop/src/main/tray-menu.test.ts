@@ -42,6 +42,23 @@ const findSubmenu = (
       item.kind === "submenu" && item.label === label,
   );
 
+const findSubmenuDeep = (
+  items: readonly TrayMenuItem[],
+  label: string,
+): Extract<TrayMenuItem, { readonly kind: "submenu" }> | undefined =>
+  flattenItems(items).find(
+    (item): item is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+      item.kind === "submenu" && item.label === label,
+  );
+
+const topLevelNonSeparators = (
+  items: readonly TrayMenuItem[],
+): Array<Exclude<TrayMenuItem, { readonly kind: "separator" }>> =>
+  items.filter(
+    (item): item is Exclude<TrayMenuItem, { readonly kind: "separator" }> =>
+      item.kind !== "separator",
+  );
+
 const baseActivity = (
   overrides: Partial<LiveTrayActivitySnapshot> = {},
 ): LiveTrayActivitySnapshot => ({
@@ -170,8 +187,8 @@ describe("trayTitle & trayToolTip", () => {
   });
 });
 
-describe("trayMenu (Plan 2 Raycast layout)", () => {
-  it("groups live status, capture, desktop synergy, app & updates, diagnostics, and quit", () => {
+describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
+  it("keeps top level <= 8 items with clear groups: live status, quick capture, Safety & Modes, Settings & Diagnostics, and Quit", () => {
     const items = menu({
       status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: true,
@@ -179,6 +196,8 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       appVersion: "0.16.20",
       quickPanelAccelerator: "CommandOrControl+Alt+Space",
       quickNoteAccelerator: "CommandOrControl+Alt+Shift+N",
+      pointChatEnabled: true,
+      pointChatAccelerator: "CommandOrControl+Alt+Shift+Space",
       update: { kind: "idle" },
       interfaceMode: "expert",
       activity: baseActivity({
@@ -194,44 +213,45 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       }),
     });
 
-    expect(items[0]).toEqual({
-      kind: "label",
-      label: "Online · 2 Need You · 5 Running",
-    });
-
-    const needsYouSub = findSubmenu(items, "Needs You");
-    expect(needsYouSub?.badge).toEqual({ type: "alerts", count: 2 });
-    expect(needsYouSub?.icon).toBe("needs-you");
-
-    const runningSub = findSubmenu(items, "Running Tasks");
-    expect(runningSub?.badge).toEqual({ type: "none", content: "5" });
-    expect(runningSub?.icon).toBe("running");
-
-    // Top-level action order (Plan 2 efficiency flat layout).
-    const topLevelLabels = items
-      .filter((i) => i.kind !== "separator")
-      .map((i) => i.label);
-    expect(topLevelLabels).toEqual([
+    const topLevel = topLevelNonSeparators(items);
+    expect(topLevel.length).toBeLessThanOrEqual(8);
+    expect(topLevel.map((i) => i.label)).toEqual([
       "Online · 2 Need You · 5 Running",
-      "Needs You",
-      "Running Tasks",
       "Open LingerX",
       "Quick Ask Linger",
+      "Point & Chat",
       "New Note",
-      "Privacy & Network",
-      "Memory & Tasks",
-      "Air-Gapped Mode",
-      "Devices & Tools",
-      "About LingerX",
-      "Evolution Atlas",
-      "Check for Updates…",
-      "Settings…",
-      "Onboarding Guide…",
-      "Logs & Diagnostics",
+      "Safety & Modes",
+      "Settings & Diagnostics",
       "Quit LingerX",
     ]);
 
-    // Raycast-style icons & right-aligned accelerators.
+    const statusSub = findSubmenu(items, "Online · 2 Need You · 5 Running");
+    expect(statusSub?.badge).toEqual({ type: "alerts", count: 2 });
+    expect(statusSub?.icon).toBe("needs-you");
+
+    const needsYouSub = findSubmenu(statusSub!.items, "Needs You");
+    expect(needsYouSub?.badge).toEqual({ type: "alerts", count: 2 });
+    expect(needsYouSub?.icon).toBe("needs-you");
+
+    const runningSub = findSubmenu(statusSub!.items, "Running Tasks");
+    expect(runningSub?.badge).toEqual({ type: "none", content: "5" });
+    expect(runningSub?.icon).toBe("running");
+
+    expect(statusSub!.items).toContainEqual({
+      kind: "action",
+      action: "quick-dispatch",
+      icon: "quick-dispatch",
+      label: "Quick Dispatch to Linger",
+    });
+    expect(statusSub!.items).toContainEqual(
+      expect.objectContaining({
+        action: "open-terminal-workspace",
+        label: "Terminal Workspace",
+      }),
+    );
+
+    // High-frequency icons & right-aligned accelerators stay at top level.
     const quickAsk = items.find(
       (i) => i.kind === "action" && i.action === "quick-panel",
     );
@@ -239,6 +259,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       label: "Quick Ask Linger",
       icon: "quick-ask",
       accelerator: "CommandOrControl+Alt+Space",
+    });
+    const pointChat = items.find(
+      (i) => i.kind === "action" && i.action === "point-chat",
+    );
+    expect(pointChat).toMatchObject({
+      label: "Point & Chat",
+      icon: "point-chat",
+      accelerator: "CommandOrControl+Alt+Shift+Space",
     });
     const newNote = items.find(
       (i) => i.kind === "action" && i.action === "quick-note",
@@ -256,55 +284,38 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       label: "Open LingerX",
     });
 
-    const aboutItem = items.find(
-      (i) => i.kind === "action" && i.action === "open-about",
-    );
-    expect(aboutItem).toMatchObject({
-      icon: "about",
-      sublabel: "v0.16.20",
-    });
-    const settingsItem = items.find(
-      (i) => i.kind === "action" && i.action === "open-settings",
-    );
-    expect(settingsItem).toMatchObject({
-      icon: "settings",
-      accelerator: "CommandOrControl+,",
-    });
-    const quitItem = items.at(-1);
-    expect(quitItem).toEqual({
-      kind: "action",
-      action: "quit",
-      icon: "quit",
-      label: "Quit LingerX",
-      accelerator: "Command+Q",
-    });
-
-    // Devices & Tools submenu holds secondary toggles & interface mode radio pair.
-    const devicesSub = findSubmenu(items, "Devices & Tools");
-    expect(devicesSub).toBeDefined();
-    expect(devicesSub!.items).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ action: "pair-phone", label: "Pair Phone…" }),
-        expect.objectContaining({
-          action: "open-terminal-workspace",
-          label: "Terminal Workspace",
-        }),
-      ]),
-    );
-    expect(devicesSub!.items).toContainEqual({
+    // Safety & Modes consolidates airgap, privacy, resources, power, surfaces,
+    // single Mobile Companion entry (no Pair Phone duplicate), and mode radios.
+    const safetySub = findSubmenu(items, "Safety & Modes");
+    expect(safetySub).toBeDefined();
+    expect(safetySub?.icon).toBe("privacy");
+    expect(findSubmenu(items, "Devices & Tools")).toBeUndefined();
+    expect(
+      flattenItems(items).filter(
+        (i) => i.kind === "action" && i.action === "mobile-companion",
+      ),
+    ).toHaveLength(1);
+    expect(
+      flattenItems(items).some(
+        (i) =>
+          (i.kind === "action" && i.label.includes("Pair Phone")) ||
+          (i.kind === "submenu" && i.label === "Devices & Tools"),
+      ),
+    ).toBe(false);
+    expect(safetySub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
       icon: "keep-online",
       label: "Keep Online",
       checked: true,
     });
-    expect(devicesSub!.items).toContainEqual({
+    expect(safetySub!.items).toContainEqual({
       kind: "action",
-      action: "quick-dispatch",
-      icon: "quick-dispatch",
-      label: "Quick Dispatch to Linger",
+      action: "mobile-companion",
+      icon: "mobile-companion",
+      label: "Mobile Companion…",
     });
-    expect(devicesSub!.items).toContainEqual({
+    expect(safetySub!.items).toContainEqual({
       kind: "action",
       action: "set-interface-mode",
       icon: "interface-simple",
@@ -313,7 +324,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       checked: false,
       interfaceMode: "simple",
     });
-    expect(devicesSub!.items).toContainEqual({
+    expect(safetySub!.items).toContainEqual({
       kind: "action",
       action: "set-interface-mode",
       icon: "interface-expert",
@@ -321,6 +332,46 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       radio: true,
       checked: true,
       interfaceMode: "expert",
+    });
+
+    // Settings & Diagnostics holds Settings, Updates, About/Atlas/Guide, and Logs.
+    const settingsDiagSub = findSubmenu(items, "Settings & Diagnostics");
+    expect(settingsDiagSub).toBeDefined();
+    expect(settingsDiagSub?.icon).toBe("settings");
+    expect(settingsDiagSub!.items).toContainEqual({
+      kind: "action",
+      action: "open-settings",
+      icon: "settings",
+      label: "Settings…",
+      accelerator: "CommandOrControl+,",
+    });
+    expect(settingsDiagSub!.items).toContainEqual({
+      kind: "action",
+      action: "open-about",
+      icon: "about",
+      label: "About LingerX",
+      sublabel: "v0.16.20",
+    });
+    expect(settingsDiagSub!.items).toContainEqual({
+      kind: "action",
+      action: "open-evolution-atlas",
+      icon: "evolution-atlas",
+      label: "Evolution Atlas",
+    });
+    expect(settingsDiagSub!.items).toContainEqual({
+      kind: "action",
+      action: "open-onboarding",
+      icon: "onboarding",
+      label: "Onboarding Guide…",
+    });
+
+    const quitItem = items.at(-1);
+    expect(quitItem).toEqual({
+      kind: "action",
+      action: "quit",
+      icon: "quit",
+      label: "Quit LingerX",
+      accelerator: "Command+Q",
     });
   });
 
@@ -348,13 +399,15 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     }
   });
 
-  it("shows Live Center single entry when idle and enrolled, and omits it before setup completes", () => {
+  it("shows Live Center single entry inside live status submenu when idle and enrolled, and omits it before setup completes", () => {
     const idleItems = menu({
       status: { tone: "online", label: "Online · Idle", running: 0 },
       preventSleep: false,
       enrolled: true,
     });
-    expect(idleItems[1]).toEqual({
+    const idleStatusSub = findSubmenu(idleItems, "Online · Idle");
+    expect(idleStatusSub?.icon).toBe("live-center");
+    expect(idleStatusSub?.items[0]).toEqual({
       kind: "action",
       action: "open-action-center",
       icon: "live-center",
@@ -372,29 +425,41 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
         (i) => i.kind === "action" && i.action === "open-action-center",
       ),
     ).toBe(false);
-    // Connection action is elevated to Group 1 when unenrolled or offline.
-    expect(setupItems[1]).toEqual({
+    // Connection action is elevated to Group 1 live status submenu when unenrolled or offline.
+    const setupStatusSub = findSubmenu(setupItems, "Not Connected");
+    expect(setupStatusSub?.icon).toBe("reconnect");
+    expect(setupStatusSub?.items[0]).toEqual({
       kind: "action",
       action: "enroll",
       icon: "reconnect",
       label: "Connect This Computer…",
     });
-    // Not duplicated inside Devices & Tools when already elevated.
-    const devicesSub = findSubmenu(setupItems, "Devices & Tools");
+    // Not duplicated inside Safety & Modes or Settings & Diagnostics when already elevated.
+    const safetySub = findSubmenu(setupItems, "Safety & Modes");
+    const settingsSub = findSubmenu(setupItems, "Settings & Diagnostics");
     expect(
-      devicesSub?.items.some(
+      safetySub?.items.some(
+        (i) => i.kind === "action" && i.action === "enroll",
+      ),
+    ).toBe(false);
+    expect(
+      settingsSub?.items.some(
         (i) => i.kind === "action" && i.action === "enroll",
       ),
     ).toBe(false);
   });
 
-  it("elevates Reconnect This Computer into Group 1 on error/offline and tucks it into Devices & Tools when healthy", () => {
+  it("elevates Reconnect This Computer into Group 1 on error/offline and tucks it into Settings & Diagnostics when healthy", () => {
     const offlineItems = menu({
       status: { tone: "offline", label: "Offline · Reconnecting", running: 0 },
       preventSleep: false,
       enrolled: true,
     });
-    expect(offlineItems[1]).toEqual({
+    const offlineStatusSub = findSubmenu(
+      offlineItems,
+      "Offline · Reconnecting",
+    );
+    expect(offlineStatusSub?.items[0]).toEqual({
       kind: "action",
       action: "enroll",
       icon: "reconnect",
@@ -406,11 +471,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       preventSleep: false,
       enrolled: true,
     });
+    const onlineStatusSub = findSubmenu(onlineItems, "Online · Idle");
     expect(
-      onlineItems.some((i) => i.kind === "action" && i.action === "enroll"),
+      onlineStatusSub?.items.some(
+        (i) => i.kind === "action" && i.action === "enroll",
+      ),
     ).toBe(false);
-    const devicesSub = findSubmenu(onlineItems, "Devices & Tools");
-    expect(devicesSub?.items).toContainEqual({
+    const settingsSub = findSubmenu(onlineItems, "Settings & Diagnostics");
+    expect(settingsSub?.items).toContainEqual({
       kind: "action",
       action: "enroll",
       icon: "reconnect",
@@ -507,7 +575,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       en,
     );
 
-    const needsSub = findSubmenu(macItems, "Needs You");
+    const needsSub = findSubmenuDeep(macItems, "Needs You");
     expect(needsSub?.items[0]).toMatchObject({
       kind: "action",
       action: "open-room",
@@ -532,7 +600,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       sublabel: "Overdue",
     });
 
-    const runSub = findSubmenu(macItems, "Running Tasks");
+    const runSub = findSubmenuDeep(macItems, "Running Tasks");
     expect(runSub?.items[0]).toMatchObject({
       kind: "action",
       action: "open-room",
@@ -540,7 +608,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       sublabel: "Linger · 34m",
     });
 
-    const termSub = findSubmenu(macItems, "Terminal Workspace");
+    const termSub = findSubmenuDeep(macItems, "Terminal Workspace");
     expect(termSub?.badge).toEqual({ type: "alerts", count: 1 });
     expect(termSub?.items[0]).toMatchObject({
       kind: "action",
@@ -548,7 +616,13 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       terminal: { computerId: "cmp-2", address: "t1" },
     });
 
-    const privacyItem = macItems.find(
+    const safetySub = findSubmenu(macItems, "Safety & Modes");
+    expect(safetySub).toMatchObject({
+      icon: "privacy-alert",
+      badge: { type: "alerts", count: 2 },
+      sublabel: "2 outbound requests awaiting approval",
+    });
+    const privacyItem = flattenItems(macItems).find(
       (i) => i.kind === "action" && i.action === "open-network-activity",
     );
     expect(privacyItem).toMatchObject({
@@ -556,14 +630,17 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       badge: { type: "alerts", count: 2 },
     });
 
-    const devicesSub = findSubmenu(macItems, "Devices & Tools");
-    expect(devicesSub?.items).toContainEqual({
+    const liveStatusSub = findSubmenu(
+      macItems,
+      "Online · 3 Need You · 2 Running",
+    );
+    expect(liveStatusSub?.items).toContainEqual({
       kind: "action",
       action: "close-all-pinned-cards",
       icon: "close-all",
       label: "Close All Pinned Cards (2)",
     });
-    expect(devicesSub?.items).toContainEqual({
+    expect(safetySub?.items).toContainEqual({
       kind: "label",
       label: "Open window to switch mode",
     });
@@ -580,12 +657,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       },
       en,
     );
-    expect(findSubmenu(winItems, "Needs You (3)")?.badge).toBeUndefined();
-    expect(findSubmenu(winItems, "Running Tasks (2)")?.badge).toBeUndefined();
+    expect(findSubmenuDeep(winItems, "Needs You (3)")?.badge).toBeUndefined();
     expect(
-      findSubmenu(winItems, "Terminal Workspace (2)")?.badge,
+      findSubmenuDeep(winItems, "Running Tasks (2)")?.badge,
     ).toBeUndefined();
-    const winPrivacy = winItems.find(
+    expect(
+      findSubmenuDeep(winItems, "Terminal Workspace (2)")?.badge,
+    ).toBeUndefined();
+    const winPrivacy = flattenItems(winItems).find(
       (i): i is Extract<TrayMenuItem, { readonly kind: "action" }> =>
         i.kind === "action" && i.action === "open-network-activity",
     );
@@ -632,16 +711,41 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     );
   });
 
-  it("preserves all 7 update states and autoInstallUpdatesWhenIdle copy in Group 4", () => {
+  it("preserves all 7 update states and autoInstallUpdatesWhenIdle copy inside Settings & Diagnostics", () => {
     const findUpdateSlice = (items: readonly TrayMenuItem[]) => {
-      const atlasIdx = items.findIndex(
-        (i) => i.kind === "action" && i.action === "open-evolution-atlas",
-      );
-      const settingsIdx = items.findIndex(
+      const settingsSub = findSubmenu(items, "Settings & Diagnostics")!;
+      const settingsIdx = settingsSub.items.findIndex(
         (i) => i.kind === "action" && i.action === "open-settings",
       );
-      return items.slice(atlasIdx + 1, settingsIdx);
+      const endIdx = settingsSub.items.findIndex(
+        (i, idx) =>
+          idx > settingsIdx &&
+          (i.kind === "separator" ||
+            (i.kind === "action" && i.action === "enroll")),
+      );
+      return settingsSub.items.slice(settingsIdx + 1, endIdx);
     };
+
+    const readyMenu = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "ready", version: "0.20.0" },
+    });
+    expect(findSubmenu(readyMenu, "Settings & Diagnostics")).toMatchObject({
+      icon: "update",
+      sublabel: "Restart to Update (0.20.0)",
+    });
+
+    const idleMenu = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "idle" },
+    });
+    const idleSettingsSub = findSubmenu(idleMenu, "Settings & Diagnostics");
+    expect(idleSettingsSub?.icon).toBe("settings");
+    expect(idleSettingsSub?.sublabel).toBeUndefined();
 
     expect(
       findUpdateSlice(
@@ -823,7 +927,11 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       enrolled: true,
       computerUseApps: [notes],
     });
-    expect(findSubmenu(single, "Computer Use")).toEqual({
+    expect(findSubmenu(single, "Online · 1 Running")).toMatchObject({
+      icon: "computer-use",
+      sublabel: "Computer Use · Notes",
+    });
+    expect(findSubmenuDeep(single, "Computer Use")).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -844,7 +952,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       enrolled: true,
       computerUseApps: [notes, safari],
     });
-    expect(findSubmenu(multi, "Computer Use")).toEqual({
+    expect(findSubmenuDeep(multi, "Computer Use")).toEqual({
       kind: "submenu",
       label: "Computer Use",
       icon: "computer-use",
@@ -874,7 +982,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     });
   });
 
-  it("offers Dynamic Island HUD toggle and Reset HUD inside Devices & Tools when visible or repositioned", () => {
+  it("offers Dynamic Island HUD toggle and Reset HUD inside Safety & Modes when visible or repositioned", () => {
     const hidden = menu({
       status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
@@ -882,7 +990,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       hudIslandVisible: false,
       hudIslandCustomPosition: false,
     });
-    expect(findSubmenu(hidden, "Devices & Tools")?.items).toContainEqual({
+    expect(findSubmenu(hidden, "Safety & Modes")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
       icon: "hud-island",
@@ -902,14 +1010,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       hudIslandVisible: true,
       hudIslandCustomPosition: true,
     });
-    expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
+    expect(findSubmenu(visible, "Safety & Modes")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
       icon: "hud-island",
       label: "Dynamic Island HUD",
       checked: true,
     });
-    expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
+    expect(findSubmenu(visible, "Safety & Modes")?.items).toContainEqual({
       kind: "action",
       action: "reset-hud-island-position",
       icon: "reset-position",
@@ -953,12 +1061,36 @@ describe("the tray in Chinese", () => {
       zh,
     );
     const all = flattenItems(items);
-    expect(items[0]).toEqual({
-      kind: "label",
+    expect(items[0]).toMatchObject({
+      kind: "submenu",
       label: zhCN.tray.statusActiveBoth
         .replace("{needsYou}", "2")
         .replace("{running}", "3"),
     });
+    expect(topLevelNonSeparators(items).length).toBeLessThanOrEqual(8);
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "submenu",
+        label: zhCN.tray.safetyAndModes,
+      }),
+    );
+    expect(all).toContainEqual(
+      expect.objectContaining({
+        kind: "submenu",
+        label: zhCN.tray.settingsAndDiagnostics,
+      }),
+    );
+    expect(
+      all.some(
+        (i) =>
+          "label" in i &&
+          (i.label.includes("\u8fde\u63a5\u624b\u673a") ||
+            i.label.includes("\u8bbe\u5907\u4e0e\u5de5\u5177")),
+      ),
+    ).toBe(false);
+    expect(
+      all.filter((i) => i.kind === "action" && i.action === "mobile-companion"),
+    ).toHaveLength(1);
     expect(all).toContainEqual(
       expect.objectContaining({
         kind: "action",
@@ -1016,14 +1148,14 @@ describe("the tray in Chinese", () => {
     });
   });
 
-  it("renders Group 3 local model checkup dynamically without ever polluting trayTitle dual counts", () => {
+  it("renders Safety & Modes local model checkup dynamically without ever polluting trayTitle dual counts", () => {
     const online = {
       tone: "online" as const,
       label: "Online · Idle",
       running: 0,
     };
 
-    // 1. Healthy / collecting / none -> item is completely absent from Group 3.
+    // 1. Healthy / collecting / none -> item is completely absent from Safety & Modes.
     for (const severity of ["none", "collecting", "healthy"] as const) {
       const items = menu({
         status: online,
@@ -1038,13 +1170,13 @@ describe("the tray in Chinese", () => {
         }),
       });
       expect(
-        items.find(
+        flattenItems(items).find(
           (i) => i.kind === "action" && i.action === "open-local-model-checkup",
         ),
       ).toBeUndefined();
     }
 
-    // 2. Advisory -> appears in Group 3 with NO macOS alert badge; trayTitle stays empty.
+    // 2. Advisory -> appears inside Safety & Modes with NO macOS alert badge; trayTitle stays empty.
     const advisoryActivity = baseActivity({
       needsYouCount: 0,
       runningCount: 0,
@@ -1062,7 +1194,7 @@ describe("the tray in Chinese", () => {
       enrolled: true,
       activity: advisoryActivity,
     });
-    const advisoryItem = macAdvisory.find(
+    const advisoryItem = flattenItems(macAdvisory).find(
       (i) => i.kind === "action" && i.action === "open-local-model-checkup",
     );
     expect(advisoryItem).toEqual({
@@ -1076,6 +1208,7 @@ describe("the tray in Chinese", () => {
     expect(
       advisoryItem && "badge" in advisoryItem ? advisoryItem.badge : undefined,
     ).toBeUndefined();
+    expect(findSubmenu(macAdvisory, "Safety & Modes")?.badge).toBeUndefined();
 
     // 3. Critical & Regressed -> carry macOS alerts badge locally, still ZERO impact on trayTitle!
     const criticalActivity = baseActivity({
@@ -1098,7 +1231,7 @@ describe("the tray in Chinese", () => {
       activity: criticalActivity,
     });
     expect(
-      macCritical.find(
+      flattenItems(macCritical).find(
         (i) => i.kind === "action" && i.action === "open-local-model-checkup",
       ),
     ).toMatchObject({
@@ -1127,7 +1260,7 @@ describe("the tray in Chinese", () => {
       activity: regressedActivity,
     });
     expect(
-      macRegressed.find(
+      flattenItems(macRegressed).find(
         (i) => i.kind === "action" && i.action === "open-local-model-checkup",
       ),
     ).toMatchObject({
@@ -1149,7 +1282,7 @@ describe("the tray in Chinese", () => {
       en,
     );
     expect(
-      winAdvisory.find(
+      flattenItems(winAdvisory).find(
         (i) => i.kind === "action" && i.action === "open-local-model-checkup",
       ),
     ).toMatchObject({
@@ -1168,7 +1301,7 @@ describe("the tray in Chinese", () => {
       zh,
     );
     expect(
-      zhRegressed.find(
+      flattenItems(zhRegressed).find(
         (i) => i.kind === "action" && i.action === "open-local-model-checkup",
       ),
     ).toMatchObject({
@@ -1276,17 +1409,18 @@ describe("the tray in Chinese", () => {
         pendingComponents: ["backend", "daemon"],
       },
     });
-    expect(pendingItems).toContainEqual({
+    const pendingFlat = flattenItems(pendingItems);
+    expect(pendingFlat).toContainEqual({
       kind: "label",
       label: "Engine 0.16.20 Ready (2 Active Tasks)",
     });
-    expect(pendingItems).toContainEqual({
+    expect(pendingFlat).toContainEqual({
       kind: "action",
       action: "drain-background-engine",
       icon: "engine-drain",
       label: "Drain & Switch Engine After Current Tasks",
     });
-    expect(pendingItems).toContainEqual({
+    expect(pendingFlat).toContainEqual({
       kind: "action",
       action: "force-switch-background-engine",
       icon: "force-switch",
@@ -1307,11 +1441,12 @@ describe("the tray in Chinese", () => {
         pendingComponents: ["daemon"],
       },
     });
-    expect(drainingItems).toContainEqual({
+    const drainingFlat = flattenItems(drainingItems);
+    expect(drainingFlat).toContainEqual({
       kind: "label",
       label: "Draining to Switch Engine (0.16.20)…",
     });
-    expect(drainingItems).toContainEqual({
+    expect(drainingFlat).toContainEqual({
       kind: "action",
       action: "cancel-background-engine-drain",
       icon: "cancel",
@@ -1331,12 +1466,13 @@ describe("the tray in Chinese", () => {
         pendingComponents: ["daemon"],
       },
     });
-    expect(switchingItems).toContainEqual({
+    const switchingFlat = flattenItems(switchingItems);
+    expect(switchingFlat).toContainEqual({
       kind: "label",
       label: "Switching Background Engine (0.16.20)…",
     });
     expect(
-      switchingItems.some(
+      switchingFlat.some(
         (i) =>
           i.kind === "action" && i.action === "force-switch-background-engine",
       ),
@@ -1359,11 +1495,12 @@ describe("the tray in Chinese", () => {
       },
       zh,
     );
-    expect(failedItems).toContainEqual({
+    const failedFlat = flattenItems(failedItems);
+    expect(failedFlat).toContainEqual({
       kind: "label",
       label: zhCN.tray.deferredEngineFailed,
     });
-    expect(failedItems).toContainEqual({
+    expect(failedFlat).toContainEqual({
       kind: "action",
       action: "drain-background-engine",
       icon: "engine-drain",
@@ -1371,7 +1508,7 @@ describe("the tray in Chinese", () => {
     });
   });
 
-  it("adds a restrained World Radio submenu inside Devices & Tools ONLY when labEnabled is true and never clutters Group 1", () => {
+  it("adds a restrained World Radio submenu inside Safety & Modes ONLY when labEnabled is true and never clutters Group 1", () => {
     const onlineStatus = {
       tone: "online" as const,
       label: "Online · Idle",
@@ -1385,15 +1522,15 @@ describe("the tray in Chinese", () => {
       enrolled: true,
       worldRadio: { ...DEFAULT_WORLD_RADIO_STATE, labEnabled: false },
     });
-    const offDevices = findSubmenu(offItems, "Devices & Tools")!;
-    expect(findSubmenu(offDevices.items, "World Radio")).toBeUndefined();
+    const offSafety = findSubmenu(offItems, "Safety & Modes")!;
+    expect(findSubmenu(offSafety.items, "World Radio")).toBeUndefined();
     expect(
       flattenItems(offItems).some(
         (item) => item.kind === "submenu" && item.label === "World Radio",
       ),
     ).toBe(false);
 
-    // Enabled & playing: submenu inside Devices & Tools only (Group 1 stays clean).
+    // Enabled & playing: submenu inside Safety & Modes only (Group 1 stays clean).
     const onItems = menu({
       status: onlineStatus,
       preventSleep: false,
@@ -1423,8 +1560,8 @@ describe("the tray in Chinese", () => {
       ),
     ).toBe(false);
 
-    const onDevices = findSubmenu(onItems, "Devices & Tools")!;
-    const radioSubmenu = findSubmenu(onDevices.items, "World Radio");
+    const onSafety = findSubmenu(onItems, "Safety & Modes")!;
+    const radioSubmenu = findSubmenu(onSafety.items, "World Radio");
     expect(radioSubmenu).toBeDefined();
     expect(radioSubmenu?.icon).toBe("world-radio");
     expect(radioSubmenu?.items).toEqual([
@@ -1469,7 +1606,7 @@ describe("the tray in Chinese", () => {
       },
     });
     const pausedRadio = findSubmenu(
-      findSubmenu(pausedItems, "Devices & Tools")!.items,
+      findSubmenu(pausedItems, "Safety & Modes")!.items,
       "World Radio",
     )!;
     expect(pausedRadio.items.some((item) => item.kind === "label")).toBe(false);
@@ -1494,12 +1631,10 @@ describe("the tray in Chinese", () => {
       activity: partialActivity,
     });
 
-    // No top-level Terminal Workspace when terminals is missing; falls back inside Devices & Tools.
-    expect(findSubmenu(items, "Terminal Workspace")).toBeUndefined();
-    const devices = findSubmenu(items, "Devices & Tools");
-    expect(devices).toBeDefined();
+    const statusSub = findSubmenu(items, "Online · Idle");
+    expect(statusSub).toBeDefined();
     expect(
-      devices?.items.some(
+      statusSub?.items.some(
         (item) =>
           item.kind === "action" && item.action === "open-terminal-workspace",
       ),
@@ -1590,6 +1725,8 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
         enrolled: true,
         now: Date.parse("2026-12-20T12:00:00Z"),
         airgapEnabled: false,
+        pointChatEnabled: true,
+        pointChatAccelerator: "CommandOrControl+Alt+Shift+Space",
         canSendDiagnostics: true,
         computerUseApps: [
           {
@@ -1782,14 +1919,63 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
     },
   ];
 
-  it("assigns a valid icon to every action and submenu across all state combinations and leaves zero dead SF Symbols", () => {
+  it("assigns a valid icon to every action and submenu across all state combinations, enforces <= 8 top-level items, eliminates duplicate Pair Phone, and leaves zero dead SF Symbols", () => {
     const observedIcons = new Set<TrayMenuIconName>();
+
+    const assertCleanSeparators = (
+      list: readonly TrayMenuItem[],
+      context: string,
+    ): void => {
+      expect(list.length, `Empty menu in ${context}`).toBeGreaterThan(0);
+      expect(list[0]?.kind, `Leading separator in ${context}`).not.toBe(
+        "separator",
+      );
+      expect(list.at(-1)?.kind, `Trailing separator in ${context}`).not.toBe(
+        "separator",
+      );
+      for (let i = 1; i < list.length; i += 1) {
+        expect(
+          list[i - 1]?.kind === "separator" && list[i]?.kind === "separator",
+          `Consecutive separator in ${context}`,
+        ).toBe(false);
+      }
+      for (const child of list) {
+        if (child.kind === "submenu") {
+          assertCleanSeparators(child.items, `${context} > ${child.label}`);
+        }
+      }
+    };
 
     for (const scenario of stateMatrix) {
       for (const platform of ["darwin", "win32", "linux"] as const) {
         for (const t of [en, zh] as const) {
           const tree = trayMenu({ ...scenario.state, platform }, t);
+          const topLevelCount = topLevelNonSeparators(tree).length;
+          expect(
+            topLevelCount,
+            `Top-level tray menu exceeded 8 items (${topLevelCount}) in "${scenario.name}" (${platform})`,
+          ).toBeLessThanOrEqual(8);
+          assertCleanSeparators(tree, `${scenario.name} (${platform})`);
+
           const all = flattenItems(tree);
+          const mobileCompanionMatches = all.filter(
+            (i) => i.kind === "action" && i.action === "mobile-companion",
+          );
+          const companionDisabled =
+            scenario.state.disabledCoreModules?.includes("companion-mesh") ??
+            false;
+          expect(mobileCompanionMatches).toHaveLength(
+            companionDisabled ? 0 : 1,
+          );
+          expect(
+            all.some(
+              (i) =>
+                "label" in i &&
+                (i.label.includes("Pair Phone") ||
+                  i.label.includes("Devices & Tools")),
+            ),
+          ).toBe(false);
+
           for (const item of all) {
             if (item.kind === "separator") continue;
             if (item.kind === "label") {

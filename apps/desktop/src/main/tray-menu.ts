@@ -66,7 +66,6 @@ export const TRAY_MENU_SF_SYMBOLS = {
   "local-model-checkup-alert": "exclamationmark.triangle",
   airgap: "airplane",
   terminal: "terminal",
-  devices: "macbook.and.iphone",
   "pinned-cards": "rectangle.on.rectangle",
   "close-all": "xmark.rectangle",
   "keep-online": "cup.and.saucer",
@@ -76,7 +75,6 @@ export const TRAY_MENU_SF_SYMBOLS = {
   "interface-expert": "slider.horizontal.3",
   reconnect: "arrow.clockwise",
   "mobile-companion": "iphone",
-  "pair-phone": "qrcode",
   "world-radio": "dot.radiowaves.left.and.right",
   "radio-play": "play.circle",
   "radio-pause": "pause.circle",
@@ -137,7 +135,6 @@ export type TrayAction =
   | "quick-dispatch"
   | "quick-note"
   | "mobile-companion"
-  | "pair-phone"
   | "world-radio-toggle"
   | "world-radio-next"
   | "world-radio-open-stage"
@@ -852,185 +849,60 @@ function airgapModeItem(state: TrayMenuState, t: Translate): TrayMenuItem {
   };
 }
 
-function devicesAndToolsSubmenu(
+function joinMenuSections(
+  sections: readonly (readonly TrayMenuItem[])[],
+): TrayMenuItem[] {
+  const result: TrayMenuItem[] = [];
+  for (const section of sections) {
+    if (section.length === 0) continue;
+    if (result.length > 0) result.push({ kind: "separator" });
+    result.push(...section);
+  }
+  return result;
+}
+
+function liveStatusSublabel(
   state: TrayMenuState,
+  t: Translate,
+): string | undefined {
+  const firstApp = state.computerUseApps?.[0];
+  if (firstApp) {
+    const appName = sanitizeTrayText(firstApp.appName || firstApp.bundleId, 24);
+    return appName ? `${t(m.computerUse)} · ${appName}` : t(m.computerUse);
+  }
+  const deferred = state.deferredUpgrade;
+  if (!deferred || deferred.phase === "idle") return undefined;
+  const version = deferred.targetVersion ?? "";
+  if (deferred.phase === "switching") {
+    return t(m.deferredEngineSwitching, { version });
+  }
+  if (deferred.phase === "failed") {
+    return t(m.deferredEngineFailed);
+  }
+  const activeCount =
+    sanitizeNonNegativeInt(deferred.activeOperations) +
+    sanitizeNonNegativeInt(deferred.activeModelInvokes);
+  return deferred.mode === "draining"
+    ? t(m.deferredEngineDraining, { version })
+    : activeCount > 0
+      ? t(m.deferredEnginePending, { version, count: activeCount })
+      : t(m.deferredEngineIdlePending, { version });
+}
+
+function liveStatusSubmenu(
+  state: TrayMenuState,
+  counts: TrayCounts,
   anotherMeName: string | undefined,
-  elevateConnectionAction: boolean,
+  needsConnectionAttention: boolean,
   isMac: boolean,
+  now: number,
   disabled: ReadonlySet<CoreModuleId>,
   t: Translate,
 ): TrayMenuItem {
-  const pinnedCount = sanitizeNonNegativeInt(state.pinnedCardCount);
-  const radioSubmenu = worldRadioSubmenu(state, t);
-  const items: TrayMenuItem[] = [
-    {
-      kind: "action",
-      action: "open-pinned-cards",
-      icon: "pinned-cards",
-      label: t(m.pinnedCardsWall),
-    },
-    ...(pinnedCount > 0
-      ? [
-          {
-            kind: "action" as const,
-            action: "close-all-pinned-cards" as const,
-            icon: "close-all" as const,
-            label: t(m.closeAllPinnedCards, { count: pinnedCount }),
-          },
-        ]
-      : []),
-    ...(!disabled.has("quick-capture")
-      ? [
-          {
-            kind: "action" as const,
-            action: "quick-dispatch" as const,
-            icon: "quick-dispatch" as const,
-            label: anotherMeName
-              ? t(m.quickDispatchNamed, { name: anotherMeName })
-              : t(m.quickDispatchDefault),
-          },
-        ]
-      : []),
-    ...(!disabled.has("terminal-workspace") &&
-    !state.activity?.terminals?.length
-      ? [terminalsMenuItem(state, isMac, t)]
-      : []),
-    ...(radioSubmenu ? [radioSubmenu] : []),
-    { kind: "separator" },
-    {
-      kind: "action",
-      action: "toggle-prevent-sleep",
-      icon: "keep-online",
-      label: t(
-        state.closedLid === "failed"
-          ? state.preventSleep
-            ? m.closedLidFailed
-            : m.powerRestoreFailed
-          : state.closedLid === "starting"
-            ? m.closedLidStarting
-            : state.closedLid
-              ? m.closedLid
-              : m.preventSleep,
-      ),
-      checked: state.preventSleep,
-    },
-    ...(!disabled.has("companion-mesh")
-      ? [
-          {
-            kind: "action" as const,
-            action: "pair-phone" as const,
-            icon: "pair-phone" as const,
-            label: t(m.pairPhone),
-          },
-        ]
-      : []),
-    ...(!disabled.has("companion-mesh")
-      ? [
-          {
-            kind: "action" as const,
-            action: "mobile-companion" as const,
-            icon: "mobile-companion" as const,
-            label: t(m.mobileCompanion),
-          },
-        ]
-      : []),
-    ...(!elevateConnectionAction
-      ? [
-          {
-            kind: "action" as const,
-            action: "enroll" as const,
-            icon: "reconnect" as const,
-            label: state.enrolled ? t(m.reconnect) : t(m.connect),
-          },
-        ]
-      : []),
-    ...(!disabled.has("hud-island")
-      ? [
-          {
-            kind: "action" as const,
-            action: "toggle-hud-island" as const,
-            icon: "hud-island" as const,
-            label: t(m.hudIsland),
-            checked: Boolean(state.hudIslandVisible),
-          },
-        ]
-      : []),
-    ...(!disabled.has("hud-island") &&
-    (state.hudIslandVisible || state.hudIslandCustomPosition)
-      ? [
-          {
-            kind: "action" as const,
-            action: "reset-hud-island-position" as const,
-            icon: "reset-position" as const,
-            label: t(m.resetHudPosition),
-          },
-        ]
-      : []),
-    { kind: "separator" },
-    ...(state.interfaceMode === "simple" || state.interfaceMode === "expert"
-      ? [
-          {
-            kind: "action" as const,
-            action: "set-interface-mode" as const,
-            icon: "interface-simple" as const,
-            label: t(m.interfaceModeSimple),
-            radio: true,
-            checked: state.interfaceMode === "simple",
-            interfaceMode: "simple" as const,
-          },
-          {
-            kind: "action" as const,
-            action: "set-interface-mode" as const,
-            icon: "interface-expert" as const,
-            label: t(m.interfaceModeExpert),
-            radio: true,
-            checked: state.interfaceMode === "expert",
-            interfaceMode: "expert" as const,
-          },
-        ]
-      : [
-          {
-            kind: "label" as const,
-            label: t(m.interfaceModeUnavailable),
-          },
-        ]),
-  ];
-
-  return {
-    kind: "submenu",
-    icon: "devices",
-    label: t(m.devicesAndTools),
-    items,
-  };
-}
-
-// Builds the Raycast-inspired native tray menu template (Plan 2: flat-footer
-// efficiency layout with unified Needs You & Running counts and submenu jumps).
-export const trayMenu = (
-  state: TrayMenuState,
-  t: Translate,
-): TrayMenuItem[] => {
-  const isMac = (state.platform ?? process.platform) === "darwin";
-  const now = sanitizeFiniteTimestamp(state.now);
-  const disabledModules = new Set<CoreModuleId>(
-    state.disabledCoreModules ?? [],
-  );
-  const counts = resolveTrayCounts(state.status, state.activity);
-  const anotherMeName = resolveAnotherMeName(state.activity);
-  const needsConnectionAttention =
-    !state.enrolled ||
-    state.status.tone === "setup" ||
-    state.status.tone === "offline" ||
-    state.status.tone === "error";
-
-  // Group 1: Live status header, connection recovery (on error/offline),
-  // Needs You preview submenu, Running Tasks preview submenu, Computer Use.
-  const group1: TrayMenuItem[] = [
-    { kind: "label", label: statusHeaderLabel(state.status, counts, t) },
-  ];
+  const statusItems: TrayMenuItem[] = [];
 
   if (needsConnectionAttention) {
-    group1.push({
+    statusItems.push({
       kind: "action",
       action: "enroll",
       icon: "reconnect",
@@ -1042,7 +914,7 @@ export const trayMenu = (
     const previewItems = (state.activity?.needsYouItems ?? []).map((item) =>
       formatNeedsYouItem(item, t),
     );
-    group1.push({
+    statusItems.push({
       kind: "submenu",
       icon: "needs-you",
       label: isMac
@@ -1080,7 +952,7 @@ export const trayMenu = (
               label: t(m.localRunningFallback, { count: counts.runningCount }),
             },
           ];
-    group1.push({
+    statusItems.push({
       kind: "submenu",
       icon: "running",
       label: isMac
@@ -1108,7 +980,7 @@ export const trayMenu = (
     state.enrolled &&
     state.status.tone !== "setup"
   ) {
-    group1.push({
+    statusItems.push({
       kind: "action",
       action: "open-action-center",
       icon: "live-center",
@@ -1117,10 +989,414 @@ export const trayMenu = (
     });
   }
 
-  group1.push(...computerUseItems(state.computerUseApps, t));
-  group1.push(...deferredUpgradeItems(state.deferredUpgrade, t));
+  statusItems.push(...computerUseItems(state.computerUseApps, t));
 
-  // Group 2: Primary launch & quick capture.
+  const deferredItems = deferredUpgradeItems(state.deferredUpgrade, t);
+
+  const pinnedCount = sanitizeNonNegativeInt(state.pinnedCardCount);
+  const liveToolsItems: TrayMenuItem[] = [
+    ...(!disabled.has("terminal-workspace")
+      ? [terminalsMenuItem(state, isMac, t)]
+      : []),
+    ...(!disabled.has("quick-capture")
+      ? [
+          {
+            kind: "action" as const,
+            action: "quick-dispatch" as const,
+            icon: "quick-dispatch" as const,
+            label: anotherMeName
+              ? t(m.quickDispatchNamed, { name: anotherMeName })
+              : t(m.quickDispatchDefault),
+          },
+        ]
+      : []),
+    {
+      kind: "action",
+      action: "open-pinned-cards",
+      icon: "pinned-cards",
+      label: t(m.pinnedCardsWall),
+    },
+    ...(pinnedCount > 0
+      ? [
+          {
+            kind: "action" as const,
+            action: "close-all-pinned-cards" as const,
+            icon: "close-all" as const,
+            label: t(m.closeAllPinnedCards, { count: pinnedCount }),
+          },
+        ]
+      : []),
+  ];
+
+  const icon: TrayMenuIconName = state.computerUseApps?.length
+    ? "computer-use"
+    : needsConnectionAttention
+      ? "reconnect"
+      : counts.needsYouCount > 0
+        ? "needs-you"
+        : counts.runningCount > 0
+          ? "running"
+          : "live-center";
+
+  const badge: TrayMenuBadge | undefined = isMac
+    ? counts.needsYouCount > 0
+      ? { type: "alerts", count: counts.needsYouCount }
+      : counts.runningCount > 0
+        ? { type: "none", content: String(counts.runningCount) }
+        : undefined
+    : undefined;
+
+  const sublabel = liveStatusSublabel(state, t);
+
+  return {
+    kind: "submenu",
+    icon,
+    label: statusHeaderLabel(state.status, counts, t),
+    ...(sublabel ? { sublabel } : {}),
+    ...(badge ? { badge } : {}),
+    items: joinMenuSections([statusItems, deferredItems, liveToolsItems]),
+  };
+}
+
+function safetyAndModesSubmenu(
+  state: TrayMenuState,
+  isMac: boolean,
+  disabled: ReadonlySet<CoreModuleId>,
+  t: Translate,
+): TrayMenuItem {
+  const radioSubmenu = worldRadioSubmenu(state, t);
+  const checkupItem = localModelCheckupItem(state, isMac, t);
+
+  const privacy = state.activity?.networkPrivacy;
+  const privacyPending = privacy?.available
+    ? sanitizeNonNegativeInt(privacy.pendingApprovals)
+    : 0;
+  const airgapEnabled = Boolean(state.airgapEnabled);
+  const airgapBlocked = sanitizeNonNegativeInt(state.airgapBlockedCount);
+  const health = state.resourceHealth;
+  const resourceOrphans = health
+    ? sanitizeNonNegativeInt(health.knownOrphanCount)
+    : 0;
+  const resourceElevated = Boolean(
+    health && (health.hostMemoryPressure !== "normal" || resourceOrphans > 0),
+  );
+  const checkup = state.activity?.localModelCheckup;
+  const checkupUrgentCount =
+    checkup?.severity === "regressed"
+      ? Math.max(1, sanitizeNonNegativeInt(checkup.regressedCount))
+      : checkup?.severity === "critical"
+        ? Math.max(1, sanitizeNonNegativeInt(checkup.actionableCount))
+        : 0;
+  const urgentAlertCount =
+    privacyPending + resourceOrphans + checkupUrgentCount;
+
+  const icon: TrayMenuIconName =
+    privacyPending > 0
+      ? "privacy-alert"
+      : airgapEnabled
+        ? "airgap"
+        : resourceElevated || checkupUrgentCount > 0
+          ? "resources-alert"
+          : "privacy";
+
+  const sublabel =
+    privacyPending > 0
+      ? t(m.privacyNetworkSublabelPending, { count: privacyPending })
+      : airgapEnabled
+        ? airgapBlocked > 0
+          ? t(m.airgapSublabelBlocked, { count: airgapBlocked })
+          : t(m.airgapSublabelActive)
+        : resourceElevated
+          ? resourceOrphans > 0
+            ? t(m.resourcesSublabelOrphans, { count: resourceOrphans })
+            : t(m.resourcesSublabelPressure)
+          : checkup?.severity === "regressed"
+            ? t(m.localModelCheckupSublabelRegressed)
+            : checkup?.severity === "critical"
+              ? t(m.localModelCheckupSublabelCritical)
+              : undefined;
+
+  const safetySection: TrayMenuItem[] = [
+    airgapModeItem(state, t),
+    privacyNetworkItem(state, isMac, t),
+    resourceManagerItem(state, isMac, t),
+    ...(checkupItem ? [checkupItem] : []),
+  ];
+
+  const devicesAndSurfacesSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "toggle-prevent-sleep",
+      icon: "keep-online",
+      label: t(
+        state.closedLid === "failed"
+          ? state.preventSleep
+            ? m.closedLidFailed
+            : m.powerRestoreFailed
+          : state.closedLid === "starting"
+            ? m.closedLidStarting
+            : state.closedLid
+              ? m.closedLid
+              : m.preventSleep,
+      ),
+      checked: state.preventSleep,
+    },
+    ...(!disabled.has("hud-island")
+      ? [
+          {
+            kind: "action" as const,
+            action: "toggle-hud-island" as const,
+            icon: "hud-island" as const,
+            label: t(m.hudIsland),
+            checked: Boolean(state.hudIslandVisible),
+          },
+        ]
+      : []),
+    ...(!disabled.has("hud-island") &&
+    (state.hudIslandVisible || state.hudIslandCustomPosition)
+      ? [
+          {
+            kind: "action" as const,
+            action: "reset-hud-island-position" as const,
+            icon: "reset-position" as const,
+            label: t(m.resetHudPosition),
+          },
+        ]
+      : []),
+    ...(!disabled.has("companion-mesh")
+      ? [
+          {
+            kind: "action" as const,
+            action: "mobile-companion" as const,
+            icon: "mobile-companion" as const,
+            label: t(m.mobileCompanion),
+          },
+        ]
+      : []),
+    ...(radioSubmenu ? [radioSubmenu] : []),
+  ];
+
+  const interfaceModeSection: TrayMenuItem[] =
+    state.interfaceMode === "simple" || state.interfaceMode === "expert"
+      ? [
+          {
+            kind: "action",
+            action: "set-interface-mode",
+            icon: "interface-simple",
+            label: t(m.interfaceModeSimple),
+            radio: true,
+            checked: state.interfaceMode === "simple",
+            interfaceMode: "simple",
+          },
+          {
+            kind: "action",
+            action: "set-interface-mode",
+            icon: "interface-expert",
+            label: t(m.interfaceModeExpert),
+            radio: true,
+            checked: state.interfaceMode === "expert",
+            interfaceMode: "expert",
+          },
+        ]
+      : [
+          {
+            kind: "label",
+            label: t(m.interfaceModeUnavailable),
+          },
+        ];
+
+  return {
+    kind: "submenu",
+    icon,
+    label: t(m.safetyAndModes),
+    ...(sublabel ? { sublabel } : {}),
+    ...(isMac && urgentAlertCount > 0
+      ? { badge: { type: "alerts", count: urgentAlertCount } }
+      : {}),
+    items: joinMenuSections([
+      safetySection,
+      devicesAndSurfacesSection,
+      interfaceModeSection,
+    ]),
+  };
+}
+
+function updateSummarySublabel(
+  update: TrayMenuState["update"],
+  autoInstallUpdatesWhenIdle: boolean | undefined,
+  t: Translate,
+): string | undefined {
+  if (!update || update.kind === "idle") return undefined;
+  const isServiceUpdate = update.scope === "web" || update.scope === "backend";
+  const autoInstallEnabled = autoInstallUpdatesWhenIdle !== false;
+  switch (update.kind) {
+    case "ready":
+      return isServiceUpdate
+        ? t(m.updateServices)
+        : t(m.restartToUpdate, { version: update.version });
+    case "available":
+      return t(m.download, { version: update.version });
+    case "waiting":
+      return isServiceUpdate
+        ? t(autoInstallEnabled ? m.serviceAutoWaiting : m.serviceWaiting)
+        : t(autoInstallEnabled ? m.autoWaiting : m.waiting, {
+            version: update.version,
+          });
+    case "downloading":
+      return isServiceUpdate
+        ? t(m.serviceDownloading)
+        : t(m.downloading, { version: update.version });
+    case "checking":
+      return t(m.checkingForUpdates);
+    case "installing":
+      return isServiceUpdate ? t(m.serviceInstalling) : undefined;
+    case "failed":
+      return t(
+        update.phase === "check" ? m.checkForUpdatesAgain : m.tryUpdatingAgain,
+      );
+  }
+}
+
+function settingsAndDiagnosticsSubmenu(
+  state: TrayMenuState,
+  elevateConnectionAction: boolean,
+  t: Translate,
+): TrayMenuItem {
+  const updateNeedsAttention =
+    state.update?.kind === "ready" ||
+    state.update?.kind === "available" ||
+    state.update?.kind === "waiting" ||
+    state.update?.kind === "failed";
+  const sublabel = updateSummarySublabel(
+    state.update,
+    state.autoInstallUpdatesWhenIdle,
+    t,
+  );
+
+  const settingsAndUpdatesSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "open-settings",
+      icon: "settings",
+      label: t(m.settings),
+      accelerator: "CommandOrControl+,",
+    },
+    ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
+    ...(!elevateConnectionAction
+      ? [
+          {
+            kind: "action" as const,
+            action: "enroll" as const,
+            icon: "reconnect" as const,
+            label: state.enrolled ? t(m.reconnect) : t(m.connect),
+          },
+        ]
+      : []),
+  ];
+
+  const aboutAndGuidesSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "open-about",
+      icon: "about",
+      label: t(m.about),
+      ...(state.appVersion ? { sublabel: `v${state.appVersion}` } : {}),
+    },
+    {
+      kind: "action",
+      action: "open-evolution-atlas",
+      icon: "evolution-atlas",
+      label: t(m.evolutionAtlas),
+    },
+    {
+      kind: "action",
+      action: "open-onboarding",
+      icon: "onboarding",
+      label: t(m.gettingStarted),
+    },
+  ];
+
+  const diagnosticsSection: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "show-logs",
+      icon: "logs",
+      label: t(m.showLogs),
+    },
+    {
+      kind: "action",
+      action: "copy-recent-logs",
+      icon: "copy-logs",
+      label: t(m.copyRecentLogs),
+    },
+    {
+      kind: "action",
+      action: "save-diagnostics",
+      icon: "diagnostics",
+      label: t(m.saveDiagnostics),
+    },
+    ...(state.canSendDiagnostics
+      ? [
+          {
+            kind: "action" as const,
+            action: "send-diagnostics" as const,
+            icon: "send-diagnostics" as const,
+            label: t(m.sendDiagnostics),
+          },
+        ]
+      : []),
+  ];
+
+  return {
+    kind: "submenu",
+    icon: updateNeedsAttention ? "update" : "settings",
+    label: t(m.settingsAndDiagnostics),
+    ...(sublabel ? { sublabel } : {}),
+    items: joinMenuSections([
+      settingsAndUpdatesSection,
+      aboutAndGuidesSection,
+      diagnosticsSection,
+    ]),
+  };
+}
+
+// Builds the slimmed native tray menu template (at most 8 top-level items):
+// 1) Live status & activity summary submenu
+// 2) High-frequency launch & quick capture (Open / Quick Ask / Point & Chat / New Note)
+// 3) Safety & Modes submenu (airgap, privacy, resources, power, surfaces, companion, mode)
+// 4) Settings & Diagnostics submenu + Quit
+export const trayMenu = (
+  state: TrayMenuState,
+  t: Translate,
+): TrayMenuItem[] => {
+  const isMac = (state.platform ?? process.platform) === "darwin";
+  const now = sanitizeFiniteTimestamp(state.now);
+  const disabledModules = new Set<CoreModuleId>(
+    state.disabledCoreModules ?? [],
+  );
+  const counts = resolveTrayCounts(state.status, state.activity);
+  const anotherMeName = resolveAnotherMeName(state.activity);
+  const needsConnectionAttention =
+    !state.enrolled ||
+    state.status.tone === "setup" ||
+    state.status.tone === "offline" ||
+    state.status.tone === "error";
+
+  // Group 1: Live status & pending activity summary (1 top-level row).
+  const group1: TrayMenuItem[] = [
+    liveStatusSubmenu(
+      state,
+      counts,
+      anotherMeName,
+      needsConnectionAttention,
+      isMac,
+      now,
+      disabledModules,
+      t,
+    ),
+  ];
+
+  // Group 2: Primary launch & quick capture (1–4 top-level rows).
   const group2: TrayMenuItem[] = [
     { kind: "action", action: "open", icon: "open-app", label: t(m.open) },
     ...(!disabledModules.has("quick-capture")
@@ -1164,92 +1440,14 @@ export const trayMenu = (
       : []),
   ];
 
-  // Group 3: Desktop synergy, privacy, local model checkup, air-gapped lock, terminal workspace & devices submenu.
-  const checkupItem = localModelCheckupItem(state, isMac, t);
+  // Group 3: Safety, privacy, power, devices & interface modes (1 top-level row).
   const group3: TrayMenuItem[] = [
-    privacyNetworkItem(state, isMac, t),
-    resourceManagerItem(state, isMac, t),
-    ...(checkupItem ? [checkupItem] : []),
-    airgapModeItem(state, t),
-    ...(!disabledModules.has("terminal-workspace") &&
-    state.activity?.terminals?.length
-      ? [terminalsMenuItem(state, isMac, t)]
-      : []),
-    devicesAndToolsSubmenu(
-      state,
-      anotherMeName,
-      needsConnectionAttention,
-      isMac,
-      disabledModules,
-      t,
-    ),
+    safetyAndModesSubmenu(state, isMac, disabledModules, t),
   ];
 
-  // Group 4: App info, updates & settings (Raycast cadence).
+  // Group 4: Settings, updates, diagnostics & quit (2 top-level rows).
   const group4: TrayMenuItem[] = [
-    {
-      kind: "action",
-      action: "open-about",
-      icon: "about",
-      label: t(m.about),
-      ...(state.appVersion ? { sublabel: `v${state.appVersion}` } : {}),
-    },
-    {
-      kind: "action",
-      action: "open-evolution-atlas",
-      icon: "evolution-atlas",
-      label: t(m.evolutionAtlas),
-    },
-    ...updateItems(state.update, state.autoInstallUpdatesWhenIdle, t),
-    {
-      kind: "action",
-      action: "open-settings",
-      icon: "settings",
-      label: t(m.settings),
-      accelerator: "CommandOrControl+,",
-    },
-    {
-      kind: "action",
-      action: "open-onboarding",
-      icon: "onboarding",
-      label: t(m.gettingStarted),
-    },
-  ];
-
-  // Group 5: Keep troubleshooting actions together.
-  const group5: TrayMenuItem[] = [
-    {
-      kind: "action",
-      action: "show-logs",
-      icon: "logs",
-      label: t(m.showLogs),
-    },
-    {
-      kind: "action",
-      action: "copy-recent-logs",
-      icon: "copy-logs",
-      label: t(m.copyRecentLogs),
-    },
-    {
-      kind: "action",
-      action: "save-diagnostics",
-      icon: "diagnostics",
-      label: t(m.saveDiagnostics),
-    },
-    ...(state.canSendDiagnostics
-      ? [
-          {
-            kind: "action" as const,
-            action: "send-diagnostics" as const,
-            icon: "send-diagnostics" as const,
-            label: t(m.sendDiagnostics),
-          },
-        ]
-      : []),
-  ];
-
-  // Group 6: Quit.
-  const group6: TrayMenuItem[] = [
+    settingsAndDiagnosticsSubmenu(state, needsConnectionAttention, t),
     {
       kind: "action",
       action: "quit",
@@ -1259,24 +1457,7 @@ export const trayMenu = (
     },
   ];
 
-  return [
-    ...group1,
-    { kind: "separator" },
-    ...group2,
-    { kind: "separator" },
-    ...group3,
-    { kind: "separator" },
-    ...group4,
-    { kind: "separator" },
-    {
-      kind: "submenu",
-      icon: "diagnostics",
-      label: t(m.logsAndDiagnostics),
-      items: group5,
-    },
-    { kind: "separator" },
-    ...group6,
-  ];
+  return joinMenuSections([group1, group2, group3, group4]);
 };
 
 // Long native errors would stretch the menu; the log has the full text.
