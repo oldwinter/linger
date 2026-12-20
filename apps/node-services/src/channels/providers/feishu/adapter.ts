@@ -1,0 +1,717 @@
+import { sleep } from "@linger/service-kit";
+import {
+  formatChannelPairedGreeting,
+  type PendingCardState,
+} from "@linger/service-kit/channel-bridge";
+import type { JsonLogger } from "@linger/service-kit/node";
+
+import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
+import type {
+  AdapterRunContext,
+  ChannelAdapter,
+  InboundChannelMessage,
+  OutboundChannelCard,
+  OutboundChannelMedia,
+  OutboundChannelMessage,
+  SendOutcome,
+  SendPreflight,
+} from "../../adapter.js";
+import { parsePendingCardState } from "../../pending-card-codec.js";
+import {
+  buildFeishuInteractiveCard,
+  cardActionValueFromEvent,
+  feishuCardDecisionTag,
+  parseFeishuCardAction,
+} from "./cards.js";
+import {
+  downloadFeishuResource,
+  FeishuApiError,
+  FeishuTransientError,
+  mapFeishuSendError,
+  sendFeishuMessage,
+  TenantAccessTokenManager,
+  updateFeishuInteractiveCard,
+  uploadFeishuMedia,
+} from "./rest.js";
+import {
+  FEISHU_CAPABILITIES,
+  FEISHU_MAX_INBOUND_QUEUE,
+  FEISHU_MAX_TEXT_CHARS,
+  type FeishuRegion,
+} from "./protocol.js";
+import {
+  extractFeishuPairingCode,
+  splitFeishuPlainText,
+  splitFeishuText,
+} from "./markdown.js";
+import {
+  FeishuPermanentError,
+  FeishuWsClient,
+  type FeishuWebSocketFactory,
+} from "./ws-client.js";
+
+export interface FeishuAdapterOptions {
+  readonly bindingId: string;
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly region: FeishuRegion;
+  readonly remoteUserId?: string;
+  readonly initialState?: Record<string, unknown>;
+  readonly initialPendingCard?: PendingCardState;
+  readonly initialCooldownUntilMs?: number;
+  readonly logger: JsonLogger;
+  readonly fetchImpl?: typeof fetch;
+  readonly webSocketFactory?: FeishuWebSocketFactory;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly baseOriginOverride?: string;
+}
+
+interface QueuedEvent {
+  readonly payload: Record<string, unknown>;
+  readonly ctx: AdapterRunContext;
+  readonly attempt: number;
+}
+
+const MAX_DEDUP_IDS = 2_000;
+const MAX_QUOTE_CACHE = 200;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function nested(value: unknown, ...keys: string[]): unknown {
+  let current: unknown = value;
+  for (const key of keys) current = record(current)?.[key];
+  return current;
+}
+
+function messageText(message: Record<string, unknown>): string {
+  const content = message.content;
+  if (typeof content !== "string") return "";
+  try {
+    const parsed = JSON.parse(content) as unknown;
+    const object = record(parsed);
+    if (object && typeof object.text === "string") return object.text;
+    if (object && Array.isArray(object.content))
+      return object.content
+        .map((part) => stringValue(record(part)?.text) ?? "")
+        .join("");
+  } catch {
+    // Feishu sends plain text content for a few legacy message types.
+  }
+  return content;
+}
+
+function postText(message: Record<string, unknown>): string {
+  const content = message.content;
+  if (typeof content !== "string") return "";
+  try {
+    const parsed = record(JSON.parse(content));
+    if (!parsed) return content;
+    const zh = record(parsed.zh_cn);
+    const parts: readonly unknown[] = Array.isArray(parsed.content)
+      ? parsed.content
+      : Array.isArray(zh?.content)
+        ? zh.content
+        : [];
+    return parts
+      .map((part) => {
+        const item = record(part);
+        if (!item) return "";
+        if (typeof item.text === "string") return item.text;
+        if (typeof item.tag === "string" && item.tag === "a")
+          return stringValue(item.text) ?? stringValue(item.href) ?? "";
+        return "";
+      })
+      .join("");
+  } catch {
+    return content;
+  }
+}
+
+function senderOpenId(payload: Record<string, unknown>): string | undefined {
+  return (
+    stringValue(nested(payload, "event", "sender", "sender_id", "open_id")) ??
+    stringValue(nested(payload, "sender", "sender_id", "open_id"))
+  );
+}
+
+function isP2PUserMessage(payload: Record<string, unknown>): boolean {
+  const message = record(nested(payload, "event", "message"));
+  return (
+    record(nested(payload, "event", "sender")) !== undefined &&
+    nested(payload, "event", "message", "chat_type") === "p2p" &&
+    nested(payload, "event", "sender", "sender_type") === "user" &&
+    Boolean(senderOpenId(payload)) &&
+    Boolean(message)
+  );
+}
+
+function mediaContent(
+  message: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  try {
+    return typeof message.content === "string"
+      ? record(JSON.parse(message.content))
+      : record(message.content);
+  } catch {
+    return undefined;
+  }
+}
+
+function mediaDescriptor(message: Record<string, unknown>):
+  | {
+      readonly key: string;
+      readonly type: "image" | "file";
+      readonly filename: string;
+    }
+  | undefined {
+  const type =
+    stringValue(message.message_type) ?? stringValue(message.msg_type);
+  if (type === "image") {
+    const key = stringValue(mediaContent(message)?.image_key);
+    return key ? { key, type: "image", filename: "image" } : undefined;
+  }
+  if (type === "file") {
+    try {
+      const content = mediaContent(message);
+      const key = stringValue(content?.file_key);
+      return key
+        ? {
+            key,
+            type: "file",
+            filename: stringValue(content?.file_name) ?? "attachment",
+          }
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** Feishu/Lark official long-connection adapter. It keeps all network work outbound. */
+export class FeishuAdapter implements ChannelAdapter {
+  readonly provider = "feishu" as const;
+  readonly capabilities = FEISHU_CAPABILITIES;
+  readonly #bindingId: string;
+  readonly #appId: string;
+  readonly #appSecret: string;
+  readonly #region: FeishuRegion;
+  readonly #logger: JsonLogger;
+  readonly #fetchImpl: typeof fetch;
+  readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #baseOriginOverride: string | undefined;
+  readonly #tokens: TenantAccessTokenManager;
+  readonly #wsFactory: FeishuWebSocketFactory | undefined;
+  readonly #seen = new Set<string>();
+  readonly #quoteCache = new Map<string, string>();
+  readonly #queue: QueuedEvent[] = [];
+  #draining = false;
+  #remoteUserId: string | undefined;
+  #runSignal: AbortSignal | undefined;
+  #cooldownUntilMs: number;
+  #pendingCard: PendingCardState | undefined;
+  #cardMessageId: string | undefined;
+  #client: FeishuWsClient | undefined;
+
+  constructor(options: FeishuAdapterOptions) {
+    this.#bindingId = options.bindingId;
+    this.#appId = options.appId.trim();
+    this.#appSecret = options.appSecret.trim();
+    this.#region = options.region;
+    this.#logger = options.logger;
+    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#sleepImpl = options.sleepImpl ?? sleep;
+    this.#baseOriginOverride = options.baseOriginOverride;
+    this.#wsFactory = options.webSocketFactory;
+    this.#tokens = new TenantAccessTokenManager({
+      region: options.region,
+      appId: this.#appId,
+      appSecret: this.#appSecret,
+      fetchImpl: this.#fetchImpl,
+      ...(this.#baseOriginOverride
+        ? { baseOriginOverride: this.#baseOriginOverride }
+        : {}),
+    });
+    this.#remoteUserId = options.remoteUserId?.trim() || undefined;
+    this.#cooldownUntilMs = options.initialCooldownUntilMs ?? 0;
+    this.#pendingCard =
+      options.initialPendingCard ??
+      parsePendingCardState(record(options.initialState?.pending_card));
+  }
+
+  splitText(text: string): readonly string[] {
+    return splitFeishuText(text, FEISHU_MAX_TEXT_CHARS);
+  }
+  splitPlainText(text: string): readonly string[] {
+    return splitFeishuPlainText(text, FEISHU_MAX_TEXT_CHARS);
+  }
+
+  canSend(): SendPreflight {
+    if (isNodeAirgapBlockingOutbound())
+      return { ok: false, errorCode: "AIRGAP_BLOCKED", runtimeStatus: "error" };
+    if (this.#cooldownUntilMs > Date.now())
+      return {
+        ok: false,
+        errorCode: "FEISHU_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+        cooldownSec: Math.ceil((this.#cooldownUntilMs - Date.now()) / 1000),
+      };
+    if (!this.#remoteUserId)
+      return { ok: false, errorCode: "FEISHU_NOT_PAIRED" };
+    return { ok: true };
+  }
+
+  syncPendingCard(card: PendingCardState | undefined): void {
+    this.#pendingCard = card;
+    if (!card) this.#cardMessageId = undefined;
+  }
+  syncAdapterCardState(state: Record<string, unknown> | undefined): void {
+    const ref = record(state?.active_card_ref);
+    const messageId = ref?.messageId ?? ref?.message_id;
+    if (typeof messageId === "string") this.#cardMessageId = messageId;
+  }
+  getPendingCardStatePatch(
+    card: PendingCardState,
+  ): Record<string, unknown> | undefined {
+    if (!this.#cardMessageId) return undefined;
+    return {
+      active_card_ref: {
+        tag: feishuCardDecisionTag(card.decisionId),
+        decisionId: card.decisionId,
+        kind: card.kind,
+        version: card.version,
+        messageId: this.#cardMessageId,
+        ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
+      },
+    };
+  }
+  recordInboundMessageId(
+    externalId: string,
+    teamHubMessageId: string,
+  ): Record<string, unknown> | undefined {
+    const id = externalId.trim();
+    const messageId = teamHubMessageId.trim();
+    if (!id || !messageId) return undefined;
+    this.#quoteCache.set(id, messageId);
+    while (this.#quoteCache.size > MAX_QUOTE_CACHE)
+      this.#quoteCache.delete(this.#quoteCache.keys().next().value as string);
+    return {
+      quote_cache: [...this.#quoteCache].map(([key, value]) => ({
+        id: key,
+        messageId: value,
+      })),
+    };
+  }
+
+  async start(ctx: AdapterRunContext): Promise<void> {
+    this.#runSignal = ctx.signal;
+    this.#client = new FeishuWsClient({
+      bindingId: this.#bindingId,
+      region: this.#region,
+      appId: this.#appId,
+      appSecret: this.#appSecret,
+      logger: this.#logger,
+      fetchImpl: this.#fetchImpl,
+      ...(this.#wsFactory ? { webSocketFactory: this.#wsFactory } : {}),
+      ...(this.#baseOriginOverride
+        ? { baseOriginOverride: this.#baseOriginOverride }
+        : {}),
+      onConnected: () => {
+        void ctx.onStatus({
+          runtimeStatus: "connected",
+          errorCode: null,
+          cooldownUntil: null,
+        });
+      },
+      onDisconnected: () => undefined,
+      onFatalError: (error) => this.#reportFatal(ctx, error),
+      onData: (frame, payload) => {
+        void frame;
+        this.#enqueue({ payload, ctx, attempt: 0 });
+      },
+    });
+    // The client owns the credentials only through this adapter instance. The
+    // token manager remains cleared when the run exits or Air-Gapped Mode cuts it.
+    try {
+      await this.#client.start(ctx.signal);
+    } finally {
+      this.#client.close();
+      this.#tokens.clear();
+      this.#runSignal = undefined;
+    }
+  }
+
+  async sendText(message: OutboundChannelMessage): Promise<SendOutcome> {
+    const blocked = this.#preflight(message.signal);
+    if (blocked) return blocked;
+    const signal = this.#signal(message.signal);
+    let lastId: string | undefined;
+    let lastAt: number | undefined;
+    try {
+      for (const chunk of splitFeishuPlainText(message.text)) {
+        const outcome = await sendFeishuMessage({
+          region: this.#region,
+          tokenManager: this.#tokens,
+          receiveId: this.#remoteUserId!,
+          content: JSON.stringify({ text: chunk }),
+          signal,
+          fetchImpl: this.#fetchImpl,
+          beforePhysicalSend: () => this.#beforePhysicalSend(message),
+          disarmPhysicalSend: message.disarmPhysicalSend,
+        });
+        lastId = outcome.messageId ?? lastId;
+        lastAt = outcome.createTimeMs ?? lastAt;
+      }
+      return {
+        ok: true,
+        ...(lastId ? { sentMessageId: lastId } : {}),
+        ...(lastAt ? { sentAtMs: lastAt } : {}),
+      };
+    } catch (error) {
+      return this.#mapSendError(error, message.signal);
+    }
+  }
+
+  async sendCard(card: OutboundChannelCard): Promise<SendOutcome> {
+    const blocked = this.#preflight(card.signal);
+    if (blocked) return blocked;
+    const signal = this.#signal(card.signal);
+    try {
+      const result = await sendFeishuMessage({
+        region: this.#region,
+        tokenManager: this.#tokens,
+        receiveId: this.#remoteUserId!,
+        content: JSON.stringify(buildFeishuInteractiveCard(card.state)),
+        messageType: "interactive",
+        signal,
+        fetchImpl: this.#fetchImpl,
+        beforePhysicalSend: () => this.#beforePhysicalSend(card),
+        disarmPhysicalSend: card.disarmPhysicalSend,
+      });
+      this.#cardMessageId = result.messageId;
+      this.#pendingCard = card.state;
+      return {
+        ok: true,
+        ...(result.messageId
+          ? {
+              sentMessageId: result.messageId,
+              adapterStatePatch: this.getPendingCardStatePatch(card.state),
+            }
+          : {}),
+        ...(result.createTimeMs ? { sentAtMs: result.createTimeMs } : {}),
+      };
+    } catch (error) {
+      return this.#mapSendError(error, card.signal);
+    }
+  }
+
+  async sendMedia(media: OutboundChannelMedia): Promise<SendOutcome> {
+    const blocked = this.#preflight(media.signal);
+    if (blocked) return blocked;
+    const signal = this.#signal(media.signal);
+    try {
+      const upload = await uploadFeishuMedia({
+        region: this.#region,
+        tokenManager: this.#tokens,
+        bytes: media.bytes,
+        filename: media.filename,
+        mediaType: media.mediaType,
+        kind: media.mediaType?.startsWith("image/") ? "image" : "file",
+        signal,
+        fetchImpl: this.#fetchImpl,
+        beforePhysicalSend: () => this.#beforePhysicalSend(media),
+        disarmPhysicalSend: media.disarmPhysicalSend,
+      });
+      const content =
+        upload.kind === "image"
+          ? JSON.stringify({ image_key: upload.key })
+          : JSON.stringify({ file_key: upload.key, file_name: media.filename });
+      const sent = await sendFeishuMessage({
+        region: this.#region,
+        tokenManager: this.#tokens,
+        receiveId: this.#remoteUserId!,
+        content,
+        messageType: upload.kind,
+        signal,
+        fetchImpl: this.#fetchImpl,
+        beforePhysicalSend: () => this.#beforePhysicalSend(media),
+        disarmPhysicalSend: media.disarmPhysicalSend,
+      });
+      return {
+        ok: true,
+        ...(sent.messageId ? { sentMessageId: sent.messageId } : {}),
+      };
+    } catch (error) {
+      return this.#mapSendError(error, media.signal);
+    }
+  }
+
+  async #reportFatal(
+    ctx: AdapterRunContext,
+    error: FeishuPermanentError,
+  ): Promise<void> {
+    await ctx.onStatus({
+      runtimeStatus: "auth_expired",
+      errorCode: error.errorCode,
+    });
+    this.#logger.log("warn", "channels.feishu_permanent_error", {
+      binding_id: this.#bindingId,
+      error_code: error.errorCode,
+    });
+  }
+
+  #enqueue(event: QueuedEvent): void {
+    if (this.#queue.length >= FEISHU_MAX_INBOUND_QUEUE) {
+      this.#queue.shift();
+      this.#logger.log("warn", "channels.feishu_inbound_queue_full", {
+        binding_id: this.#bindingId,
+      });
+    }
+    this.#queue.push(event);
+    void this.#drainQueue();
+  }
+
+  async #drainQueue(): Promise<void> {
+    if (this.#draining) return;
+    this.#draining = true;
+    try {
+      while (
+        this.#queue.length > 0 &&
+        !this.#runSignal?.aborted &&
+        !isNodeAirgapBlockingOutbound()
+      ) {
+        const item = this.#queue.shift();
+        if (item) await this.#handleEvent(item.payload, item.ctx, item.attempt);
+      }
+    } finally {
+      this.#draining = false;
+    }
+  }
+
+  async #handleEvent(
+    payload: Record<string, unknown>,
+    ctx: AdapterRunContext,
+    attempt: number,
+  ): Promise<void> {
+    const eventType =
+      stringValue(nested(payload, "header", "event_type")) ??
+      stringValue(payload.type);
+    if (eventType === "card.action.trigger")
+      return this.#handleCard(payload, ctx);
+    if (eventType !== "im.message.receive_v1" || !isP2PUserMessage(payload))
+      return;
+    const message = record(nested(payload, "event", "message"));
+    const sender = senderOpenId(payload);
+    if (!message || !sender) return;
+    const eventId = stringValue(nested(payload, "header", "event_id"));
+    const messageId = stringValue(message.message_id);
+    const dedupId = eventId ?? messageId;
+    if (!dedupId || (attempt === 0 && this.#seen.has(dedupId))) return;
+    if (attempt === 0) this.#rememberSeen(dedupId);
+    const quoteId =
+      stringValue(message.parent_id) ?? stringValue(message.root_id);
+    const type =
+      stringValue(message.message_type) ??
+      stringValue(message.msg_type) ??
+      "text";
+    const media = mediaDescriptor(message);
+    const hasMedia = Boolean(media) || type === "image" || type === "file";
+    const rawText = type === "post" ? postText(message) : messageText(message);
+    if (!this.#remoteUserId) {
+      const code = extractFeishuPairingCode(rawText);
+      if (!code || !ctx.onClaimPairing) return;
+      const claim = await ctx.onClaimPairing({
+        senderExternalId: sender,
+        code,
+        adapterStatePatch: { remote_user_id: sender },
+      });
+      if (claim.claimed) {
+        this.#remoteUserId = claim.remoteUserId ?? sender;
+        await this.sendText({
+          text: formatChannelPairedGreeting(),
+          roomSeq: 0,
+          signal: ctx.signal,
+        });
+        await ctx.onStatus({
+          runtimeStatus: "connected",
+          errorCode: null,
+          cooldownUntil: null,
+          adapterStatePatch: { remote_user_id: this.#remoteUserId },
+        });
+      }
+      return;
+    }
+    if (sender !== this.#remoteUserId) return;
+    let attachments: InboundChannelMessage["attachments"];
+    let mediaFailed = false;
+    if (media) {
+      try {
+        const bytes = await downloadFeishuResource({
+          region: this.#region,
+          tokenManager: this.#tokens,
+          messageId: messageId ?? dedupId,
+          fileKey: media.key,
+          type: media.type,
+          fetchImpl: this.#fetchImpl,
+          signal: ctx.signal,
+        });
+        attachments = [{ filename: media.filename, bytes }];
+      } catch (error) {
+        mediaFailed = true;
+        if (
+          error instanceof FeishuTransientError ||
+          (error instanceof FeishuApiError &&
+            (error.httpStatus === 429 || error.httpStatus >= 500))
+        ) {
+          if (attempt < 3) {
+            const retryDelay = Math.min(10_000, 500 * 2 ** attempt);
+            void this.#sleepImpl(retryDelay, ctx.signal)
+              .then(() => {
+                if (!ctx.signal.aborted && !isNodeAirgapBlockingOutbound())
+                  this.#enqueue({ payload, ctx, attempt: attempt + 1 });
+              })
+              .catch(() => undefined);
+            return;
+          }
+          this.#logger.log("warn", "channels.feishu_media_retryable_error", {
+            binding_id: this.#bindingId,
+            external_id: dedupId,
+          });
+        }
+      }
+    }
+    await ctx.onInbound({
+      externalId: messageId ?? dedupId,
+      senderExternalId: sender,
+      text: rawText,
+      ...(attachments ? { attachments } : {}),
+      ...(hasMedia ? { hasMedia: true, allowTextDecisionReply: false } : {}),
+      ...(quoteId
+        ? { hasQuoteReference: true, replyToExternalId: quoteId }
+        : {}),
+      receivedAtMs: Date.now(),
+      adapterStatePatch: mediaFailed
+        ? { last_media_error: "download_failed" }
+        : undefined,
+    });
+  }
+
+  async #handleCard(
+    payload: Record<string, unknown>,
+    ctx: AdapterRunContext,
+  ): Promise<void> {
+    const operator =
+      stringValue(nested(payload, "event", "operator", "open_id")) ??
+      stringValue(nested(payload, "operator", "open_id"));
+    if (!operator || !this.#remoteUserId || operator !== this.#remoteUserId)
+      return;
+    const value = cardActionValueFromEvent(
+      record(nested(payload, "event")) ?? payload,
+    );
+    const parsed = parseFeishuCardAction(value);
+    if (!parsed || !ctx.onCardAction) return;
+    const decisionId = this.#pendingCard?.decisionId;
+    if (!decisionId) return;
+    let answerText =
+      parsed.kind === "approval"
+        ? parsed.approve
+          ? "approve"
+          : "deny"
+        : parsed.kind === "checkbox_submit"
+          ? "submit"
+          : String(parsed.optionIndex + 1);
+    if (parsed.kind === "checkbox_submit") answerText = "submit";
+    const sender = operator;
+    const outcome = await ctx.onCardAction({
+      externalId:
+        stringValue(nested(payload, "header", "event_id")) ??
+        `${decisionId}:${parsed.version}`,
+      senderExternalId: sender,
+      decisionId,
+      expectedVersion: parsed.version,
+      ...(parsed.kind === "radio" ||
+      parsed.kind === "checkbox_toggle" ||
+      parsed.kind === "checkbox_submit"
+        ? { stepIndex: parsed.stepIndex }
+        : {}),
+      answerText,
+      signal: ctx.signal,
+    });
+    if (outcome === "submitted" && this.#cardMessageId && this.#pendingCard) {
+      const card = buildFeishuInteractiveCard(this.#pendingCard);
+      const disabledElements = card.elements.map((element) => {
+        if (element.tag !== "action" || !Array.isArray(element.actions))
+          return element;
+        return {
+          ...element,
+          actions: element.actions.map((action) => ({
+            ...action,
+            disabled: true,
+          })),
+        };
+      });
+      await updateFeishuInteractiveCard({
+        region: this.#region,
+        tokenManager: this.#tokens,
+        messageId: this.#cardMessageId,
+        card: { ...card, elements: disabledElements },
+        signal: ctx.signal,
+        fetchImpl: this.#fetchImpl,
+      }).catch(() => undefined);
+    }
+  }
+
+  #rememberSeen(id: string): void {
+    this.#seen.add(id);
+    if (this.#seen.size > MAX_DEDUP_IDS)
+      this.#seen.delete(this.#seen.values().next().value as string);
+  }
+  #signal(signal?: AbortSignal): AbortSignal | undefined {
+    return signal && this.#runSignal
+      ? AbortSignal.any([signal, this.#runSignal])
+      : (signal ?? this.#runSignal);
+  }
+  #preflight(signal?: AbortSignal): SendOutcome | undefined {
+    if (signal?.aborted)
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: "CHANNEL_ABORTED",
+      };
+    const preflight = this.canSend();
+    return preflight.ok
+      ? undefined
+      : { ...preflight, retryable: false, confirmedNotSent: true };
+  }
+  async #beforePhysicalSend(
+    message:
+      | OutboundChannelMessage
+      | OutboundChannelCard
+      | OutboundChannelMedia,
+  ): Promise<boolean> {
+    if (
+      message.beforeAttempt &&
+      !(await message.beforeAttempt(this.#runSignal))
+    )
+      return false;
+    if (isNodeAirgapBlockingOutbound()) return false;
+    return message.beforePhysicalSend
+      ? message.beforePhysicalSend(this.#runSignal)
+      : true;
+  }
+  #mapSendError(error: unknown, signal?: AbortSignal): SendOutcome {
+    const outcome = mapFeishuSendError(error, this.#signal(signal));
+    if (!outcome.ok && outcome.cooldownSec)
+      this.#cooldownUntilMs = Date.now() + outcome.cooldownSec * 1000;
+    return outcome;
+  }
+}

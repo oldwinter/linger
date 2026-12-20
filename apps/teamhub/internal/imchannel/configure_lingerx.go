@@ -23,11 +23,16 @@ import (
 
 const activeProviderBotUniqueIndex = "idx_im_channel_bindings_active_provider_bot"
 
-func checkAirgapBlocked(desc ProviderDescriptor, kind string) error {
+func checkAirgapBlocked(desc ProviderDescriptor, kind string, configs ...map[string]any) error {
 	if !airgap.Enabled() {
 		return nil
 	}
 	host := strings.TrimSpace(desc.AirgapTargetHost)
+	if desc.ID == "feishu" && len(configs) > 0 {
+		if region, ok := configs[0]["region"].(string); ok && strings.TrimSpace(region) == "lark" {
+			host = "open.larksuite.com"
+		}
+	}
 	if host == "" {
 		host = desc.ID
 	}
@@ -181,7 +186,7 @@ func (s *Service) TestProvider(ctx context.Context, provider string, credentials
 			return NodeTestResult{}, cfgErr
 		}
 	}
-	if err := checkAirgapBlocked(desc, "auth"); err != nil {
+	if err := checkAirgapBlocked(desc, "auth", normCfg); err != nil {
 		return NodeTestResult{}, err
 	}
 	result, err := s.node.TestChannel(ctx, provider, normCreds, normCfg)
@@ -220,7 +225,7 @@ func (s *Service) ConfigureProvider(
 		}
 	}
 
-	if err := checkAirgapBlocked(desc, "auth"); err != nil {
+	if err := checkAirgapBlocked(desc, "auth", normCfg); err != nil {
 		return PairingChallengeResult{}, err
 	}
 

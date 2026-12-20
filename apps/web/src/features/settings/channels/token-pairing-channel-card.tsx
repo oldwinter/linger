@@ -9,7 +9,14 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -106,6 +113,10 @@ export interface TokenPairingChannelCardProps {
     readonly href: string;
     readonly label: string;
   };
+  readonly config?: Record<string, unknown>;
+  readonly configFields?: ReactNode;
+  readonly credentialKey?: string;
+  readonly credentials?: Record<string, unknown>;
 }
 
 function formatCountdown(remainingMs: number): {
@@ -145,6 +156,10 @@ export function TokenPairingChannelCard({
   mapErrorCode,
   bindingErrorHint,
   externalBotLink,
+  config,
+  configFields,
+  credentialKey = "bot_token",
+  credentials,
 }: TokenPairingChannelCardProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -193,6 +208,10 @@ export function TokenPairingChannelCard({
   // Keep plaintext Bot Token strictly in a short-lived ref instead of TanStack
   // Query mutation variables so credentials never persist in MutationCache/Devtools.
   const pendingTokenRef = useRef<string | null>(null);
+
+  function credentialPayload(token: string): Record<string, unknown> {
+    return { ...(credentials ?? {}), [credentialKey]: token };
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -269,7 +288,10 @@ export function TokenPairingChannelCard({
         return await teamHubData(
           client.api.POST("/v0/channels/{provider}/test", {
             params: { path: { provider } },
-            body: { credentials: { bot_token: token } },
+            body: {
+              credentials: credentialPayload(token),
+              ...(config ? { config } : {}),
+            },
           }),
         );
       } finally {
@@ -296,7 +318,10 @@ export function TokenPairingChannelCard({
         return await teamHubData(
           client.api.PUT("/v0/channels/{provider}/config", {
             params: { path: { provider } },
-            body: { credentials: { bot_token: token } },
+            body: {
+              credentials: credentialPayload(token),
+              ...(config ? { config } : {}),
+            },
           }),
         );
       } finally {
@@ -481,6 +506,7 @@ export function TokenPairingChannelCard({
             data-testid={`${provider}-token-form`}
             onSubmit={handleConfigureSubmit}
           >
+            {configFields}
             <div className="flex flex-col gap-1.5">
               <label
                 className="text-sm font-medium text-foreground"

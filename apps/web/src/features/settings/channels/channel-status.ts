@@ -6,6 +6,7 @@ import type { ChannelStatusTone } from "../channel-card";
 import { channelsMessages } from "../channels.messages";
 import { discordChannelMessages as dm } from "./providers/discord.messages";
 import { telegramChannelMessages as tm } from "./providers/telegram.messages";
+import { feishuChannelMessages as fm } from "./providers/feishu.messages";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
@@ -26,7 +27,14 @@ export function channelBindingStatusMeta(
     return { label: t(channelsMessages.statusDisconnected), tone: "neutral" };
   }
   if (airgapEnabled || binding.runtime_error_code === "AIRGAP_BLOCKED") {
-    return { label: t(dm.statusAirgapPaused), tone: "warning" };
+    return {
+      label: t(
+        binding.provider === "feishu"
+          ? fm.statusAirgapPaused
+          : dm.statusAirgapPaused,
+      ),
+      tone: "warning",
+    };
   }
   if (binding.provider !== "wechat" && !binding.remote_user_id) {
     if (binding.runtime_status === "auth_expired") {
@@ -36,19 +44,44 @@ export function channelBindingStatusMeta(
       return { label: t(channelsMessages.statusError), tone: "danger" };
     }
     if (binding.pairing_locked) {
-      return { label: t(tm.statusPairingLocked), tone: "danger" };
+      return {
+        label: t(
+          binding.provider === "feishu"
+            ? fm.statusPairingLocked
+            : tm.statusPairingLocked,
+        ),
+        tone: "danger",
+      };
     }
     if (binding.pairing_active) {
       return {
-        label: t(tm.statusWaitingPair),
+        label: t(
+          binding.provider === "feishu"
+            ? fm.statusWaitingPair
+            : tm.statusWaitingPair,
+        ),
         pending: true,
         tone: "warning",
       };
     }
     if (binding.pairing_expires_at) {
-      return { label: t(tm.statusCodeExpired), tone: "warning" };
+      return {
+        label: t(
+          binding.provider === "feishu"
+            ? fm.statusCodeExpired
+            : tm.statusCodeExpired,
+        ),
+        tone: "warning",
+      };
     }
-    return { label: t(tm.statusPairingRequired), tone: "warning" };
+    return {
+      label: t(
+        binding.provider === "feishu"
+          ? fm.statusPairingRequired
+          : tm.statusPairingRequired,
+      ),
+      tone: "warning",
+    };
   }
   switch (binding.runtime_status) {
     case "connected":
@@ -177,5 +210,48 @@ export function discordBindingErrorHint(
   ) {
     return t(dm.errorGeneric);
   }
+  return undefined;
+}
+
+export function feishuErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "INVALID_FEISHU_CREDENTIALS":
+      return t(fm.errorInvalidCredentials);
+    case "FEISHU_UNAUTHORIZED":
+      return t(fm.errorUnauthorized);
+    case "FEISHU_PERMISSION_DENIED":
+      return t(fm.errorPermissionDenied);
+    case "FEISHU_LONG_CONNECTION_DISABLED":
+      return t(fm.errorLongConnectionDisabled);
+    case "FEISHU_RATE_LIMITED":
+      return t(fm.errorRateLimited);
+    case "AIRGAP_BLOCKED":
+      return t(fm.errorAirgapBlocked);
+    case "NO_ANOTHER_ME":
+      return t(fm.errorNoAnotherMe);
+    case "FEISHU_NETWORK_ERROR":
+      return t(fm.errorNetwork);
+    default:
+      return t(fm.errorGeneric);
+  }
+}
+
+export function feishuBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(fm.errorAirgapBlocked);
+  if (binding.runtime_error_code)
+    return feishuErrorMessage(binding.runtime_error_code, t);
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired"
+  )
+    return t(fm.errorGeneric);
   return undefined;
 }

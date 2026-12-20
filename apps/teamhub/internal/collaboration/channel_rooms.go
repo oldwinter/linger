@@ -21,6 +21,8 @@ func ChannelRoomDisplayName(channel httpapi.RoomChannel) (string, bool) {
 		return "Telegram", true
 	case "discord":
 		return "Discord", true
+	case "feishu":
+		return "Feishu / Lark", true
 	default:
 		return "", false
 	}

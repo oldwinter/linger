@@ -365,12 +365,14 @@ export async function startChannelsService(
           "Unsupported IM channel provider",
         );
       }
+      const cfg = isRecord(body.config) ? body.config : undefined;
       const blocked = await channelExternalUnavailableResponse(
-        plugin.airgapTargetHost,
+        body.provider === "feishu" && cfg?.region === "lark"
+          ? "open.larksuite.com"
+          : plugin.airgapTargetHost,
         "auth",
       );
       if (blocked) return blocked;
-      const cfg = isRecord(body.config) ? body.config : undefined;
       try {
         const result = await plugin.testConnection(
           body.credentials,

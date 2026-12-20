@@ -26878,7 +26878,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat" | "telegram" | "discord";
+    IMChannelProvider: "wechat" | "telegram" | "discord" | "feishu";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}

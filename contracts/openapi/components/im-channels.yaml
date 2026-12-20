@@ -6,6 +6,7 @@ components:
         - wechat
         - telegram
         - discord
+        - feishu
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string

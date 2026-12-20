@@ -5435,6 +5435,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 // Defines values for IMChannelProvider.
 const (
 	IMChannelProviderDiscord  IMChannelProvider = "discord"
+	IMChannelProviderFeishu   IMChannelProvider = "feishu"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -5443,6 +5444,8 @@ const (
 func (e IMChannelProvider) Valid() bool {
 	switch e {
 	case IMChannelProviderDiscord:
+		return true
+	case IMChannelProviderFeishu:
 		return true
 	case IMChannelProviderTelegram:
 		return true

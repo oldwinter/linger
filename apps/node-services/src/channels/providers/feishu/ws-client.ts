@@ -1,0 +1,523 @@
+import { sleep } from "@linger/service-kit";
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
+import type { JsonLogger } from "@linger/service-kit/node";
+
+import {
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
+  recordNodeAirgapBlocked,
+  recordNodeNetworkActivity,
+} from "../../../airgap-runtime.js";
+import {
+  assertSafeFeishuApiUrl,
+  assertSafeFeishuWsUrl,
+  decodeFeishuFrame,
+  encodeFeishuFrame,
+  FEISHU_FRAGMENT_TTL_MS,
+  FEISHU_MAX_FRAGMENT_BYTES,
+  FEISHU_MAX_FRAGMENT_ENTRIES,
+  FEISHU_WS_CONNECT_TIMEOUT_MS,
+  FEISHU_WS_DEFAULT_PING_MS,
+  FEISHU_WS_PING_MAX_MS,
+  FEISHU_WS_PING_MIN_MS,
+  framePayloadJson,
+  feishuApiOrigin,
+  type FeishuFrame,
+  type FeishuRegion,
+} from "./protocol.js";
+
+const WS_OPEN = 1;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export interface FeishuWebSocketLike {
+  readonly readyState: number;
+  onopen: ((event: unknown) => void) | null;
+  onmessage: ((event: { readonly data: unknown }) => void) | null;
+  onclose:
+    | ((event: { readonly code?: number; readonly reason?: string }) => void)
+    | null;
+  onerror: ((event: unknown) => void) | null;
+  send(data: string | ArrayBuffer | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+}
+
+export type FeishuWebSocketFactory = (url: string) => FeishuWebSocketLike;
+
+export class FeishuPermanentError extends Error {
+  readonly errorCode: string;
+  constructor(errorCode: string, message: string) {
+    super(message);
+    this.name = "FeishuPermanentError";
+    this.errorCode = errorCode;
+  }
+}
+
+export interface FeishuWsEndpointResult {
+  readonly url: string;
+  readonly clientConfig?: Record<string, unknown>;
+}
+
+export async function fetchFeishuWsEndpoint(options: {
+  readonly region: FeishuRegion;
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly baseOriginOverride?: string;
+}): Promise<FeishuWsEndpointResult> {
+  if (isNodeAirgapBlockingOutbound()) {
+    recordNodeAirgapBlocked("channel", "sync", feishuApiOrigin(options.region));
+    throw new AirgapBlockedError(
+      "Air-Gapped Mode is active: Feishu WebSocket is blocked.",
+    );
+  }
+  const origin = options.baseOriginOverride ?? feishuApiOrigin(options.region);
+  const endpoint = assertSafeFeishuApiUrl(
+    new URL("/callback/ws/endpoint", origin).toString(),
+    options.region,
+    options.baseOriginOverride,
+  );
+  const signal = options.signal
+    ? AbortSignal.any([
+        options.signal,
+        AbortSignal.timeout(FEISHU_WS_CONNECT_TIMEOUT_MS),
+      ])
+    : AbortSignal.timeout(FEISHU_WS_CONNECT_TIMEOUT_MS);
+  const body = JSON.stringify({
+    AppID: options.appId,
+    AppSecret: options.appSecret,
+  });
+  let response: Response;
+  try {
+    response = await (options.fetchImpl ?? fetch)(endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+      },
+      body,
+      signal,
+    });
+  } catch (error) {
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      state: signal.aborted ? "cancelled" : "failed",
+    });
+    if (error instanceof AirgapBlockedError) throw error;
+    throw new Error("Could not reach the Feishu long-connection endpoint", {
+      cause: error,
+    });
+  }
+  recordNodeNetworkActivity({
+    source: "channel",
+    kind: "sync",
+    targetUrlOrHost: new URL(endpoint).hostname,
+    sent: textEncoder.encode(body).byteLength,
+    state: "complete",
+  });
+  let json: Record<string, unknown>;
+  try {
+    json = (await response.json()) as Record<string, unknown>;
+  } catch {
+    throw new FeishuPermanentError(
+      "FEISHU_WS_ENDPOINT_INVALID",
+      "Feishu returned an invalid long-connection response.",
+    );
+  }
+  if (!response.ok) {
+    const code = typeof json.code === "number" ? json.code : undefined;
+    if (code === 99991663 || response.status === 401) {
+      throw new FeishuPermanentError(
+        "FEISHU_UNAUTHORIZED",
+        "Feishu rejected the App ID or App Secret.",
+      );
+    }
+    if (code === 99991671 || response.status === 403) {
+      throw new FeishuPermanentError(
+        "FEISHU_LONG_CONNECTION_DISABLED",
+        "Enable Feishu's long connection event mode and publish the app.",
+      );
+    }
+    throw new Error("Feishu could not start the long connection");
+  }
+  const url =
+    typeof json.URL === "string"
+      ? json.URL
+      : typeof json.url === "string"
+        ? json.url
+        : "";
+  if (!url)
+    throw new FeishuPermanentError(
+      "FEISHU_WS_ENDPOINT_INVALID",
+      "Feishu did not return a WebSocket URL.",
+    );
+  return {
+    url: assertSafeFeishuWsUrl(url, options.region),
+    ...(json.ClientConfig &&
+    typeof json.ClientConfig === "object" &&
+    !Array.isArray(json.ClientConfig)
+      ? { clientConfig: json.ClientConfig as Record<string, unknown> }
+      : {}),
+  };
+}
+
+function decodeSocketData(data: unknown): Uint8Array | undefined {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data))
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (typeof data === "string") return textEncoder.encode(data);
+  return undefined;
+}
+
+interface FragmentState {
+  readonly sum: number;
+  readonly chunks: Map<number, Uint8Array>;
+  readonly createdAt: number;
+  bytes: number;
+}
+
+/** Bounded and TTL-backed reassembly of Feishu's fragmented data frames. */
+export class FeishuFragmentAssembler {
+  readonly #entries = new Map<string, FragmentState>();
+  readonly #maxEntries: number;
+  readonly #maxBytes: number;
+  readonly #ttlMs: number;
+
+  constructor(
+    options: {
+      readonly maxEntries?: number;
+      readonly maxBytes?: number;
+      readonly ttlMs?: number;
+    } = {},
+  ) {
+    this.#maxEntries = options.maxEntries ?? FEISHU_MAX_FRAGMENT_ENTRIES;
+    this.#maxBytes = options.maxBytes ?? FEISHU_MAX_FRAGMENT_BYTES;
+    this.#ttlMs = options.ttlMs ?? FEISHU_FRAGMENT_TTL_MS;
+  }
+
+  add(
+    value: Record<string, unknown>,
+    now = Date.now(),
+  ): Uint8Array | undefined {
+    this.prune(now);
+    const sum = Number(value.sum ?? 1);
+    const seq = Number(value.seq ?? 0);
+    const messageId =
+      typeof value.message_id === "string"
+        ? value.message_id
+        : typeof value.messageId === "string"
+          ? value.messageId
+          : "";
+    const raw = value.payload ?? value.data;
+    const payload =
+      typeof raw === "string" ? textEncoder.encode(raw) : decodeSocketData(raw);
+    if (
+      !Number.isSafeInteger(sum) ||
+      sum < 1 ||
+      sum > 256 ||
+      !Number.isSafeInteger(seq) ||
+      seq < 0 ||
+      seq >= sum ||
+      !messageId ||
+      !payload
+    )
+      return undefined;
+    if (
+      payload.byteLength > this.#maxBytes ||
+      payload.byteLength + this.totalBytes() > this.#maxBytes
+    )
+      return undefined;
+    let state = this.#entries.get(messageId);
+    if (!state) {
+      if (this.#entries.size >= this.#maxEntries)
+        this.#entries.delete(this.#entries.keys().next().value as string);
+      state = { sum, chunks: new Map(), createdAt: now, bytes: 0 };
+      this.#entries.set(messageId, state);
+    }
+    if (state.sum !== sum) {
+      this.#entries.delete(messageId);
+      return undefined;
+    }
+    if (!state.chunks.has(seq)) {
+      state.chunks.set(seq, payload);
+      state.bytes += payload.byteLength;
+    }
+    if (state.chunks.size !== state.sum) return undefined;
+    const combined = new Uint8Array(state.bytes);
+    let offset = 0;
+    for (let index = 0; index < state.sum; index += 1) {
+      const chunk = state.chunks.get(index);
+      if (!chunk) return undefined;
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    this.#entries.delete(messageId);
+    return combined;
+  }
+
+  prune(now = Date.now()): void {
+    for (const [id, state] of this.#entries) {
+      if (now - state.createdAt > this.#ttlMs) this.#entries.delete(id);
+    }
+  }
+
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  private totalBytes(): number {
+    let total = 0;
+    for (const state of this.#entries.values()) total += state.bytes;
+    return total;
+  }
+}
+
+export interface FeishuWsClientOptions {
+  readonly bindingId: string;
+  readonly region: FeishuRegion;
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly logger: JsonLogger;
+  readonly fetchImpl: typeof fetch;
+  readonly webSocketFactory?: FeishuWebSocketFactory;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly baseOriginOverride?: string;
+  readonly onData: (
+    frame: FeishuFrame,
+    payload: Record<string, unknown>,
+  ) => Promise<void> | void;
+  readonly onFatalError: (error: FeishuPermanentError) => Promise<void> | void;
+  readonly onConnected?: () => Promise<void> | void;
+  readonly onDisconnected?: () => void;
+}
+
+function defaultWebSocketFactory(url: string): FeishuWebSocketLike {
+  return new globalThis.WebSocket(url) as unknown as FeishuWebSocketLike;
+}
+
+function payloadObject(bytes: Uint8Array): Record<string, unknown> | undefined {
+  try {
+    const value = JSON.parse(textDecoder.decode(bytes)) as unknown;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pingInterval(
+  clientConfig: Record<string, unknown> | undefined,
+): number {
+  const value = Number(
+    clientConfig?.PingInterval ??
+      clientConfig?.ping_interval ??
+      FEISHU_WS_DEFAULT_PING_MS / 1000,
+  );
+  const milliseconds = value > 1000 ? value : value * 1000;
+  return Math.min(
+    FEISHU_WS_PING_MAX_MS,
+    Math.max(
+      FEISHU_WS_PING_MIN_MS,
+      Number.isFinite(milliseconds) ? milliseconds : FEISHU_WS_DEFAULT_PING_MS,
+    ),
+  );
+}
+
+/** Feishu pbbp2 WebSocket client with bounded fragments, heartbeat and abort teardown. */
+export class FeishuWsClient {
+  readonly #options: FeishuWsClientOptions;
+  readonly #wsFactory: FeishuWebSocketFactory;
+  readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
+  readonly #assembler = new FeishuFragmentAssembler();
+  #socket: FeishuWebSocketLike | undefined;
+  #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  #lastPongAt = 0;
+  #pingMs = FEISHU_WS_DEFAULT_PING_MS;
+  #sequence = 1;
+
+  constructor(options: FeishuWsClientOptions) {
+    this.#options = options;
+    this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
+    this.#sleepImpl = options.sleepImpl ?? sleep;
+  }
+
+  async start(signal: AbortSignal): Promise<void> {
+    let failures = 0;
+    while (!signal.aborted && !isNodeAirgapBlockingOutbound()) {
+      try {
+        const endpoint = await fetchFeishuWsEndpoint({
+          region: this.#options.region,
+          appId: this.#options.appId,
+          appSecret: this.#options.appSecret,
+          fetchImpl: this.#options.fetchImpl,
+          signal,
+          ...(this.#options.baseOriginOverride
+            ? { baseOriginOverride: this.#options.baseOriginOverride }
+            : {}),
+        });
+        await this.#runSocket(endpoint.url, endpoint.clientConfig, signal);
+        failures = 0;
+      } catch (error) {
+        this.#closeSocket();
+        if (signal.aborted || error instanceof AirgapBlockedError) return;
+        if (error instanceof FeishuPermanentError) {
+          await this.#options.onFatalError(error);
+          return;
+        }
+        failures += 1;
+        this.#options.logger.log("warn", "channels.feishu_ws_reconnect", {
+          binding_id: this.#options.bindingId,
+          failures,
+        });
+        await this.#sleepImpl(
+          Math.min(60_000, 1_000 * 2 ** Math.min(failures - 1, 6)),
+          signal,
+        ).catch(() => undefined);
+      }
+    }
+  }
+
+  close(): void {
+    this.#closeSocket();
+  }
+
+  #runSocket(
+    url: string,
+    clientConfig: Record<string, unknown> | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    this.#pingMs = pingInterval(clientConfig);
+    this.#lastPongAt = Date.now();
+    return new Promise<void>((resolve, reject) => {
+      const socket = this.#wsFactory(url);
+      this.#socket = socket;
+      let settled = false;
+      const finish = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        this.#stopHeartbeat();
+        offAirgap();
+        signal.removeEventListener("abort", abort);
+        this.#options.onDisconnected?.();
+        if (error) reject(error);
+        else resolve();
+      };
+      const abort = (): void => {
+        socket.close(1000, "aborted");
+        finish();
+      };
+      const offAirgap = onNodeAirgapChange((blocking) => {
+        if (blocking) abort();
+      });
+      const sendFrame = (frame: FeishuFrame): void => {
+        if (socket.readyState === WS_OPEN)
+          socket.send(encodeFeishuFrame(frame));
+      };
+      const onMessage = (event: { readonly data: unknown }): void => {
+        const bytes = decodeSocketData(event.data);
+        if (!bytes) return;
+        let frame: FeishuFrame;
+        try {
+          frame = decodeFeishuFrame(bytes);
+        } catch {
+          return;
+        }
+        const raw = framePayloadJson(frame);
+        if (!raw) return;
+        if (frame.method === 0) {
+          const typeValue = raw.type ?? raw.Type;
+          const type =
+            typeof typeValue === "string" ? typeValue.toLowerCase() : "";
+          if (type === "pong") this.#lastPongAt = Date.now();
+          if (raw.ClientConfig && typeof raw.ClientConfig === "object") {
+            this.#pingMs = pingInterval(
+              raw.ClientConfig as Record<string, unknown>,
+            );
+            this.#startHeartbeat(sendFrame);
+          }
+          if (type === "ping") {
+            sendFrame({
+              ...frame,
+              method: 0,
+              payload: textEncoder.encode(JSON.stringify({ type: "pong" })),
+            });
+          }
+          return;
+        }
+        if (frame.method !== 1) return;
+        const combined = this.#assembler.add(raw);
+        const payload = payloadObject(combined ?? frame.payload);
+        if (!payload) return;
+        const ack = {
+          ...frame,
+          payload: textEncoder.encode(JSON.stringify({ code: 200 })),
+        };
+        sendFrame(ack);
+        void this.#options.onData(frame, payload);
+      };
+      socket.onopen = () => {
+        void this.#options.onConnected?.();
+        this.#startHeartbeat(sendFrame);
+      };
+      socket.onmessage = onMessage;
+      socket.onerror = () => finish(new Error("Feishu WebSocket error"));
+      socket.onclose = (event) => {
+        if (event.code === 4000) {
+          finish(new Error("Feishu WebSocket heartbeat timed out"));
+        } else if (event.code && event.code >= 4000) {
+          finish(
+            new FeishuPermanentError(
+              "FEISHU_WS_CLOSED",
+              "Feishu closed the long connection",
+            ),
+          );
+        } else {
+          finish();
+        }
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+  }
+
+  #startHeartbeat(sendFrame: (frame: FeishuFrame) => void): void {
+    this.#stopHeartbeat();
+    this.#heartbeatTimer = setInterval(() => {
+      if (!this.#socket || this.#socket.readyState !== WS_OPEN) return;
+      if (Date.now() - this.#lastPongAt > this.#pingMs * 2) {
+        this.#socket.close(4000, "heartbeat timeout");
+        return;
+      }
+      sendFrame({
+        seqId: this.#sequence++,
+        logId: 0,
+        service: 0,
+        method: 0,
+        headers: [],
+        payloadEncoding: "json",
+        payloadType: "ping",
+        payload: textEncoder.encode(JSON.stringify({ type: "ping" })),
+      });
+    }, this.#pingMs);
+    this.#heartbeatTimer.unref?.();
+  }
+
+  #stopHeartbeat(): void {
+    if (this.#heartbeatTimer) clearInterval(this.#heartbeatTimer);
+    this.#heartbeatTimer = undefined;
+  }
+
+  #closeSocket(): void {
+    this.#stopHeartbeat();
+    if (this.#socket) {
+      this.#socket.close(1000, "stopped");
+      this.#socket = undefined;
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import type { ChannelAdapter, ChannelProvider } from "../adapter.js";
 import type { InternalIMChannelBinding } from "../teamhub-client.js";
 import { discordChannelPlugin } from "./discord/index.js";
+import { feishuChannelPlugin } from "./feishu/index.js";
 import { telegramChannelPlugin } from "./telegram/index.js";
 import type {
   ChannelConnectivityTestResult,
@@ -107,11 +108,12 @@ export class ChannelProviderRegistry {
   }
 }
 
-/** Creates the default LingerX IM channel provider registry (WeChat + Telegram + Discord). */
+/** Creates the default LingerX IM channel provider registry. */
 export function createDefaultChannelProviderRegistry(): ChannelProviderRegistry {
   return new ChannelProviderRegistry([
     weChatChannelPlugin,
     telegramChannelPlugin,
     discordChannelPlugin,
+    feishuChannelPlugin,
   ]);
 }
