@@ -4,12 +4,16 @@ import {
   ArrowDown01Icon,
   MessageMultiple01Icon,
 } from "@hugeicons/core-free-icons";
-import type { CSSProperties, MouseEvent } from "react";
+import { type InfiniteData, QueryClientContext } from "@tanstack/react-query";
+import { type CSSProperties, type MouseEvent, useContext } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
-import type { TeamHubSideChatSummary } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubMessagePage,
+  TeamHubSideChatSummary,
+} from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -19,6 +23,8 @@ import {
   formatRelativeActivityTitle,
 } from "../relative-activity-time";
 import { roomListMessages } from "../room-list.messages";
+import { roomMessagesQueryKey } from "../room-queries";
+import { resolveSideChatDisplayTitle } from "./clarity-lingerx/side-chat-title-model";
 import { sideChatMessages } from "./side-chat.messages";
 import {
   SIDEBAR_SIDE_CHAT_ARCHIVE_BUTTON_CLASS,
@@ -132,6 +138,7 @@ export function SidebarSideChatList({
   tenantId: string;
 }) {
   const { language, t } = useTranslation();
+  const queryClient = useContext(QueryClientContext);
   const locale = formatLocale(language);
 
   const safeSideChats = Array.isArray(sideChats)
@@ -154,10 +161,19 @@ export function SidebarSideChatList({
         const hasUnread = unreadCount > 0;
         const rawTitle =
           typeof item.title === "string" ? item.title.trim() : "";
-        const title =
+        const defaultTitle =
           rawTitle === "New thread"
             ? t(sideChatMessages.newGroupThread)
-            : rawTitle || t(sideChatMessages.newSideChat);
+            : t(sideChatMessages.newSideChat);
+        const cachedMessages = queryClient?.getQueryData<
+          InfiniteData<TeamHubMessagePage>
+        >(roomMessagesQueryKey(tenantId, item.id));
+        const { title } = resolveSideChatDisplayTitle({
+          cachedMessages,
+          defaultTitle,
+          latestMessageText: item.latest_message?.raw_message,
+          rawTitle: item.title,
+        });
         const activityIso = sideChatActivityIso(item);
         const activityLabel = formatRelativeActivityTime(
           activityIso,

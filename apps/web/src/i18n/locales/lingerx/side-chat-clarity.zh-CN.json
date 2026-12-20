@@ -1,0 +1,14 @@
+{
+  "sideChatClarity": {
+    "autoTitleRedactedPlaceholder": "（已隐藏）",
+    "recapPrefillAction": "填入草稿",
+    "recapPrefillAria": "将这段建议结论填入编辑框",
+    "recapPreviewEmptyHint": "本地暂未加载到旁聊消息。留空将自动汇总，也可以直接在下方填写结论。",
+    "recapPreviewHeadingAuto": "将发回「{target}」的预览",
+    "recapPreviewHeadingCustom": "按你的编辑发回「{target}」",
+    "recapPreviewRegionAria": "主对话回流结论预览",
+    "recapSourceAgentReply": "摘自最新回复",
+    "recapSourceLatestSummary": "摘自最近一条消息",
+    "recapSourceRecentTurns": "摘自最近消息"
+  }
+}

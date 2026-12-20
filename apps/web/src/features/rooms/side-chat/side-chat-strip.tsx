@@ -11,9 +11,16 @@ import {
   Tick02Icon,
   UserGroupIcon,
 } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type InfiniteData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  lazy,
   type MouseEvent,
+  Suspense,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -33,6 +40,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
+  TeamHubMessagePage,
   TeamHubRoom,
   TeamHubRoomMember,
   TeamHubSideChatSummary,
@@ -40,6 +48,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { ActorAvatar } from "../members/actor-avatar";
 
 import {
@@ -47,6 +56,7 @@ import {
   roomMessagesQueryKey,
   roomQueryKey,
 } from "../room-queries";
+import { resolveSideChatDisplayTitle } from "./clarity-lingerx/side-chat-title-model";
 import {
   SideChatContextMenu,
   type SideChatContextMenuItem,
@@ -60,6 +70,11 @@ import {
 } from "./side-chat-queries";
 import { sideChatShortcutLabel } from "./side-chat-shortcut";
 import { resolveNextRoomIdAfterClose } from "./side-chat-strip-helpers";
+
+const LazySideChatRecapPreviewPanel = lazy(async () => ({
+  default: (await import("./clarity-lingerx/side-chat-recap-preview-panel"))
+    .SideChatRecapPreviewPanel,
+}));
 
 interface SideChatStripProps {
   canCreate: boolean;
@@ -108,6 +123,7 @@ interface RecapState {
   archive: boolean;
   directRoomId: string;
   error: string | null;
+  openedRoomId: string;
   summary: string;
   target: SideChatTarget;
 }
@@ -124,15 +140,25 @@ type StripUiAction =
   | { kind: "close-archived" }
   | { kind: "open-context-menu"; menu: SideChatContextMenuState }
   | { kind: "close-context-menu" }
-  | { kind: "begin-rename"; roomId: string; target: SideChatTarget }
+  | {
+      kind: "begin-rename";
+      initialDraft?: string;
+      roomId: string;
+      target: SideChatTarget;
+    }
   | { kind: "set-rename-draft"; draft: string }
   | { kind: "cancel-rename" }
   | { kind: "clear-rename-if-archived"; ids: ReadonlySet<string> }
-  | { kind: "open-recap"; directRoomId: string; target: SideChatTarget }
+  | {
+      kind: "open-recap";
+      directRoomId: string;
+      openedRoomId: string;
+      target: SideChatTarget;
+    }
   | { kind: "set-recap-summary"; summary: string }
   | { kind: "set-recap-archive"; archive: boolean }
-  | { kind: "set-recap-error"; error: string | null }
-  | { kind: "close-recap" };
+  | { kind: "set-recap-error"; error: string | null; sideChatId?: string }
+  | { kind: "close-recap"; sideChatId?: string };
 
 const INITIAL_STRIP_UI_STATE: StripUiState = {
   archivedMenuRoomId: null,
@@ -174,7 +200,11 @@ function stripUiReducer(
         contextMenu: null,
         rename: {
           draft:
-            typeof action.target.title === "string" ? action.target.title : "",
+            typeof action.initialDraft === "string"
+              ? action.initialDraft
+              : typeof action.target.title === "string"
+                ? action.target.title
+                : "",
           roomId: action.roomId,
           target: action.target,
         },
@@ -198,24 +228,38 @@ function stripUiReducer(
           archive: true,
           directRoomId: action.directRoomId,
           error: null,
+          openedRoomId: action.openedRoomId,
           summary: "",
           target: action.target,
         },
       };
     case "set-recap-summary":
       return state.recap
-        ? { ...state, recap: { ...state.recap, summary: action.summary } }
+        ? {
+            ...state,
+            recap: { ...state.recap, error: null, summary: action.summary },
+          }
         : state;
     case "set-recap-archive":
       return state.recap
         ? { ...state, recap: { ...state.recap, archive: action.archive } }
         : state;
     case "set-recap-error":
-      return state.recap
-        ? { ...state, recap: { ...state.recap, error: action.error } }
-        : state;
+      if (
+        !state.recap ||
+        (action.sideChatId && state.recap.target.id !== action.sideChatId)
+      ) {
+        return state;
+      }
+      return { ...state, recap: { ...state.recap, error: action.error } };
     case "close-recap":
-      return state.recap === null ? state : { ...state, recap: null };
+      if (
+        state.recap === null ||
+        (action.sideChatId && state.recap.target.id !== action.sideChatId)
+      ) {
+        return state;
+      }
+      return { ...state, recap: null };
   }
 }
 
@@ -273,14 +317,30 @@ export function SideChatStrip({
   const [ui, dispatch] = useReducer(stripUiReducer, INITIAL_STRIP_UI_STATE);
   const archivedMenuRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const recapTextareaRef = useRef<HTMLTextAreaElement>(null);
   const mountedRef = useRef(true);
   const currentRoomIdRef = useRef(currentRoom.id);
+  const directRoomIdRef = useRef(directRoomId);
+  const activeRecapTargetIdRef = useRef<string | null>(null);
   const currentPathnameRef = useRef(location.pathname);
   const activeItemsRef = useRef(activeItems);
   const renameSubmittingRef = useRef(false);
 
+  const archivedOpen = ui.archivedMenuRoomId === currentRoom.id;
+  const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
+  const activeContextMenu =
+    ui.contextMenu?.roomId === currentRoom.id ? ui.contextMenu : null;
+  const activeRecap =
+    ui.recap?.directRoomId === directRoomId &&
+    ui.recap.openedRoomId === currentRoom.id
+      ? ui.recap
+      : null;
+  const renameTargetId = activeRename?.target.id ?? null;
+
   useLayoutEffect(() => {
     currentRoomIdRef.current = currentRoom.id;
+    directRoomIdRef.current = directRoomId;
+    activeRecapTargetIdRef.current = activeRecap?.target.id ?? null;
     currentPathnameRef.current = location.pathname;
     activeItemsRef.current = activeItems;
   });
@@ -292,6 +352,10 @@ export function SideChatStrip({
     };
   }, []);
 
+  useEffect(() => {
+    dispatch({ kind: "close-recap" });
+  }, [currentRoom.id, directRoomId]);
+
   function resolveLiveRoomId(): string | null {
     if (!mountedRef.current) return null;
     const pathname = currentPathnameRef.current;
@@ -300,13 +364,6 @@ export function SideChatStrip({
     if (pathname.startsWith("/t/")) return null;
     return currentRoomIdRef.current;
   }
-
-  const archivedOpen = ui.archivedMenuRoomId === currentRoom.id;
-  const activeRename = ui.rename?.roomId === currentRoom.id ? ui.rename : null;
-  const activeContextMenu =
-    ui.contextMenu?.roomId === currentRoom.id ? ui.contextMenu : null;
-  const activeRecap = ui.recap?.directRoomId === directRoomId ? ui.recap : null;
-  const renameTargetId = activeRename?.target.id ?? null;
 
   useEffect(() => {
     if (!renameTargetId) return;
@@ -469,27 +526,36 @@ export function SideChatStrip({
   const recapMutation = useMutation({
     mutationFn: ({
       archive,
+      directRoomId: requestDirectRoomId,
       sideChatId,
       summary,
     }: {
       archive: boolean;
+      directRoomId: string;
+      openedRoomId: string;
       sideChatId: string;
       summary: string;
     }) =>
-      recapRoomSideChat(client, directRoomId, sideChatId, {
+      recapRoomSideChat(client, requestDirectRoomId, sideChatId, {
         ...(summary.trim() ? { summary: summary.trim() } : {}),
         archive,
       }),
     onSuccess: (result, variables) => {
-      dispatch({ kind: "close-recap" });
+      if (
+        mountedRef.current &&
+        variables.directRoomId === directRoomIdRef.current &&
+        variables.sideChatId === activeRecapTargetIdRef.current
+      ) {
+        dispatch({ kind: "close-recap", sideChatId: variables.sideChatId });
+      }
       invalidateRoomSideChats(
         queryClient,
         tenantId,
-        directRoomId,
+        variables.directRoomId,
         variables.sideChatId,
       );
       void queryClient.invalidateQueries({
-        queryKey: roomMessagesQueryKey(tenantId, directRoomId),
+        queryKey: roomMessagesQueryKey(tenantId, variables.directRoomId),
       });
       showToast({
         message: t(sideChatMessages.recapSuccess),
@@ -501,20 +567,29 @@ export function SideChatStrip({
         liveRoomId &&
         variables.sideChatId === liveRoomId
       ) {
-        void navigate(roomChatHref(tenantId, directRoomId));
+        void navigate(roomChatHref(tenantId, variables.directRoomId));
       }
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (
+        !mountedRef.current ||
+        variables.directRoomId !== directRoomIdRef.current ||
+        variables.sideChatId !== activeRecapTargetIdRef.current
+      ) {
+        return;
+      }
       if (error instanceof TeamHubError && error.code === "SIDE_CHAT_EMPTY") {
         dispatch({
           kind: "set-recap-error",
           error: t(sideChatMessages.recapEmptyError),
+          sideChatId: variables.sideChatId,
         });
         return;
       }
       dispatch({
         kind: "set-recap-error",
         error: t(sideChatMessages.recapFailed),
+        sideChatId: variables.sideChatId,
       });
     },
   });
@@ -533,12 +608,25 @@ export function SideChatStrip({
   const defaultTabTitle = t(
     isGroup ? sideChatMessages.newGroupThread : sideChatMessages.newSideChat,
   );
-  function resolveSideChatTitle(rawTitle: unknown): string {
-    const trimmed = typeof rawTitle === "string" ? rawTitle.trim() : "";
-    if (!trimmed) return defaultTabTitle;
-    if (isGroup && trimmed === "New thread") return defaultTabTitle;
-    return trimmed;
+  function resolveSideChatTitle(
+    item: Pick<TeamHubSideChatSummary, "id" | "latest_message" | "title">,
+  ): string {
+    const cachedMessages = queryClient.getQueryData<
+      InfiniteData<TeamHubMessagePage>
+    >(roomMessagesQueryKey(tenantId, item.id));
+    return resolveSideChatDisplayTitle({
+      cachedMessages,
+      defaultTitle: defaultTabTitle,
+      latestMessageText: item.latest_message?.raw_message,
+      rawTitle: item.title,
+    }).title;
   }
+  const currentSideChatResolvedTitle = currentSideChat
+    ? resolveSideChatTitle(currentSideChat)
+    : resolveSideChatTitle({
+        id: currentRoom.id,
+        title: currentRoom.name,
+      });
   const groupPreviewActors: TeamHubActorRef[] = isGroup
     ? [
         ...(parentMembers ?? [])
@@ -668,6 +756,8 @@ export function SideChatStrip({
     }
 
     const { archived, item } = state;
+    const resolvedItemTitle = resolveSideChatTitle(item);
+    const rawItemTitle = typeof item.title === "string" ? item.title : "";
     const items: SideChatContextMenuItem[] = [
       {
         icon: Edit02Icon,
@@ -675,11 +765,12 @@ export function SideChatStrip({
         label: t(sideChatMessages.renameAction),
         onSelect: () =>
           dispatch({
+            initialDraft: resolvedItemTitle,
             kind: "begin-rename",
             roomId: currentRoom.id,
             target: {
               id: item.id,
-              title: resolveSideChatTitle(item.title),
+              title: rawItemTitle,
             },
           }),
         testId: "side-chat-context-rename",
@@ -693,9 +784,10 @@ export function SideChatStrip({
           dispatch({
             directRoomId,
             kind: "open-recap",
+            openedRoomId: currentRoom.id,
             target: {
               id: item.id,
-              title: resolveSideChatTitle(item.title),
+              title: resolvedItemTitle,
             },
           }),
         testId: "side-chat-context-recap",
@@ -751,6 +843,14 @@ export function SideChatStrip({
   }
 
   const showRightActions = isSideChat || activeRename !== null;
+  const recapSubmittingCurrent =
+    Boolean(activeRecap) &&
+    recapMutation.isPending &&
+    recapMutation.variables?.sideChatId === activeRecap?.target.id &&
+    recapMutation.variables?.directRoomId === directRoomId;
+  const recapTargetItem = activeRecap
+    ? allItems.find((item) => item.id === activeRecap.target.id)
+    : undefined;
 
   return (
     <div
@@ -817,18 +917,15 @@ export function SideChatStrip({
               </span>
             )}
             {!isGroup || mainChatRunning ? (
-              <span
-                aria-label={
+              <CalmStatusDot
+                halo={mainChatRunning}
+                size="xs"
+                srLabel={
                   mainChatRunning
                     ? t(sideChatMessages.runningStatus)
                     : t(sideChatMessages.idleStatus)
                 }
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  mainChatRunning
-                    ? "motion-safe:animate-pulse bg-app-success"
-                    : "bg-muted-foreground/40",
-                )}
+                tone={mainChatRunning ? "running" : "idle"}
               />
             ) : null}
             <span className="max-w-36 truncate">
@@ -849,7 +946,7 @@ export function SideChatStrip({
             active={item.id === currentRoom.id}
             closing={mutating}
             directRoomId={directRoomId}
-            displayTitle={resolveSideChatTitle(item.title)}
+            displayTitle={resolveSideChatTitle(item)}
             groupPreviewActors={groupPreviewActors}
             isGroup={isGroup}
             item={item}
@@ -877,7 +974,7 @@ export function SideChatStrip({
             archived
             closing={mutating}
             directRoomId={directRoomId}
-            displayTitle={resolveSideChatTitle(currentSideChat.title)}
+            displayTitle={resolveSideChatTitle(currentSideChat)}
             groupPreviewActors={groupPreviewActors}
             isGroup={isGroup}
             item={currentSideChat}
@@ -947,7 +1044,7 @@ export function SideChatStrip({
                 data-testid="side-chat-archived-menu"
               >
                 {archivedItems.map((item) => {
-                  const itemTitle = resolveSideChatTitle(item.title);
+                  const itemTitle = resolveSideChatTitle(item);
                   return (
                     <div
                       className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
@@ -1057,6 +1154,7 @@ export function SideChatStrip({
                   data-testid="side-chat-rename-button"
                   onClick={() =>
                     dispatch({
+                      initialDraft: currentSideChatResolvedTitle,
                       kind: "begin-rename",
                       roomId: currentRoom.id,
                       target: {
@@ -1098,9 +1196,10 @@ export function SideChatStrip({
                       dispatch({
                         directRoomId,
                         kind: "open-recap",
+                        openedRoomId: currentRoom.id,
                         target: {
                           id: currentRoom.id,
-                          title: currentSideChat?.title ?? currentRoom.name,
+                          title: currentSideChatResolvedTitle,
                         },
                       })
                     }
@@ -1175,7 +1274,8 @@ export function SideChatStrip({
           footer={
             <div className="flex items-center justify-end gap-2">
               <Button
-                disabled={recapMutation.isPending}
+                data-voice-close=""
+                disabled={recapSubmittingCurrent}
                 onClick={() => dispatch({ kind: "close-recap" })}
                 tone="secondary"
               >
@@ -1183,11 +1283,14 @@ export function SideChatStrip({
               </Button>
               <Button
                 data-testid="side-chat-recap-submit"
-                disabled={recapMutation.isPending}
-                loading={recapMutation.isPending}
+                data-voice-risk="never"
+                disabled={recapSubmittingCurrent}
+                loading={recapSubmittingCurrent}
                 onClick={() => {
                   recapMutation.mutate({
                     archive: activeRecap.archive,
+                    directRoomId: activeRecap.directRoomId,
+                    openedRoomId: activeRecap.openedRoomId,
                     sideChatId: activeRecap.target.id,
                     summary: activeRecap.summary,
                   });
@@ -1210,6 +1313,20 @@ export function SideChatStrip({
             >
               {activeRecap.target.title}
             </p>
+            <Suspense fallback={null}>
+              <LazySideChatRecapPreviewPanel
+                draftSummary={activeRecap.summary}
+                isPending={recapSubmittingCurrent}
+                latestMessage={recapTargetItem?.latest_message}
+                mainChatLabel={mainChatLabel || t(sideChatMessages.mainChatTab)}
+                onPrefillDraft={(draft) => {
+                  dispatch({ kind: "set-recap-summary", summary: draft });
+                  recapTextareaRef.current?.focus();
+                }}
+                sideChatId={activeRecap.target.id}
+                tenantId={tenantId}
+              />
+            </Suspense>
             <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
               <span>{t(sideChatMessages.recapSummaryLabel)}</span>
               <textarea
@@ -1223,6 +1340,7 @@ export function SideChatStrip({
                   })
                 }
                 placeholder={t(sideChatMessages.recapSummaryPlaceholder)}
+                ref={recapTextareaRef}
                 value={activeRecap.summary}
               />
             </label>
@@ -1430,18 +1548,15 @@ function SideChatTabPill({
       >
         {isGroup ? <GroupTabMiniAvatars actors={groupPreviewActors} /> : null}
         {!isGroup || running ? (
-          <span
-            aria-label={
+          <CalmStatusDot
+            halo={running}
+            size="xs"
+            srLabel={
               running
                 ? t(sideChatMessages.runningStatus)
                 : t(sideChatMessages.idleStatus)
             }
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              running
-                ? "motion-safe:animate-pulse bg-app-success"
-                : "bg-muted-foreground/40",
-            )}
+            tone={running ? "running" : "idle"}
           />
         ) : null}
         <span className="max-w-36 truncate">{displayTitle}</span>
