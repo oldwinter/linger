@@ -1,10 +1,20 @@
-import { readdirSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const WEB_ZH_SHARD_SUFFIX = ".zh-CN.json";
+const WEB_ZH_SHARDS_DIR = "apps/web/src/i18n/locales/lingerx";
 
 type NestedCatalog = Record<
   string,
@@ -30,6 +40,47 @@ function flattenNested(catalog: NestedCatalog): [string, string][] {
     }
   }
   return entries;
+}
+
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function readWebZhShardsDir(dirPath: string): {
+  files: string[];
+  entries: [string, string][];
+} {
+  if (!existsSync(dirPath)) {
+    return { files: [], entries: [] };
+  }
+  const files = readdirSync(dirPath, { withFileTypes: true })
+    .filter(
+      (entry) => entry.isFile() && entry.name.endsWith(WEB_ZH_SHARD_SUFFIX),
+    )
+    .map((entry) => entry.name)
+    .sort(compareAscii);
+  const entries: [string, string][] = [];
+  for (const file of files) {
+    const catalog = JSON.parse(
+      readFileSync(path.join(dirPath, file), "utf8"),
+    ) as NestedCatalog;
+    for (const [id, text] of flattenNested(catalog)) {
+      entries.push([`${file}:${id}`, text]);
+    }
+  }
+  return { files, entries };
+}
+
+function collectWebZhShardViolations(dirPath: string): string[] {
+  const { entries } = readWebZhShardsDir(dirPath);
+  return collectViolations(
+    entries,
+    [...UNIVERSAL_ZH_DISALLOWED, ...WEB_DESKTOP_ZH_DOMAIN_DISALLOWED],
+    (id) => {
+      const key = id.includes(":") ? id.slice(id.indexOf(":") + 1) : id;
+      return key.startsWith("pocketNotes.");
+    },
+  );
 }
 
 function flattenMobile(catalog: FlatCatalog): [string, string][] {
@@ -183,7 +234,12 @@ function collectViolations(
 ): string[] {
   const offenders: string[] = [];
   for (const [id, text] of entries) {
-    const isUpstreamAttributionKey = id.startsWith("upstreamAttribution.");
+    const keyWithoutFile = id.includes(":")
+      ? id.slice(id.indexOf(":") + 1)
+      : id;
+    const isUpstreamAttributionKey = keyWithoutFile.startsWith(
+      "upstreamAttribution.",
+    );
     for (const [rule, pattern, options] of rules) {
       if (isUpstreamAttributionKey && rule === "bare legacy Linger brand") {
         continue;
@@ -274,6 +330,69 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(webZh.cliActionCards?.roomArchiveImpact).toContain(
       "\u81ea\u52a8\u5316",
     );
+  });
+
+  it("enforces universal and Web/Desktop domain rules across Web lingerx zh-CN shards when present", () => {
+    expect(
+      collectWebZhShardViolations(path.join(ROOT, WEB_ZH_SHARDS_DIR)),
+    ).toEqual([]);
+  });
+
+  it("scans Web lingerx zh-CN shards deterministically and catches glossary violations", () => {
+    const tempRoot = mkdtempSync(
+      path.join(os.tmpdir(), "lingerx-zh-glossary-"),
+    );
+    try {
+      const missingDir = path.join(tempRoot, "missing-lingerx");
+      expect(readWebZhShardsDir(missingDir)).toEqual({
+        files: [],
+        entries: [],
+      });
+      expect(collectWebZhShardViolations(missingDir)).toEqual([]);
+
+      writeFileSync(
+        path.join(tempRoot, "ignored.json"),
+        JSON.stringify({ ignored: { bad: "\u667a\u80fd\u4f53" } }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, "b-clean.zh-CN.json"),
+        JSON.stringify({
+          cleanFeature: {
+            title: "LingerX Agent Room \u52a0\u8f7d\u4e2d\u2026",
+          },
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, "a-bad.zh-CN.json"),
+        JSON.stringify({
+          badFeature: {
+            agentWord: "\u9009\u62e9\u667a\u80fd\u4f53",
+            roomWord: "\u8fdb\u5165\u623f\u95f4",
+            politePronoun: "\u6b22\u8fce\u60a8",
+            asciiEllipsis: "\u52a0\u8f7d\u4e2d...",
+            legacyBrand: "\u6b22\u8fce\u4f7f\u7528 Linger",
+            pluralRoom: { other: "{count} \u4e2a\u623f\u95f4" },
+          },
+        }),
+        "utf8",
+      );
+
+      const loaded = readWebZhShardsDir(tempRoot);
+      expect(loaded.files).toEqual(["a-bad.zh-CN.json", "b-clean.zh-CN.json"]);
+
+      expect(collectWebZhShardViolations(tempRoot)).toEqual([
+        "a-bad.zh-CN.json:badFeature.agentWord (non-standard Agent translation in Web/Desktop zh-CN): \u9009\u62e9\u667a\u80fd\u4f53",
+        "a-bad.zh-CN.json:badFeature.roomWord (non-standard Room translation in Web/Desktop zh-CN): \u8fdb\u5165\u623f\u95f4",
+        "a-bad.zh-CN.json:badFeature.politePronoun (polite second-person pronoun): \u6b22\u8fce\u60a8",
+        "a-bad.zh-CN.json:badFeature.asciiEllipsis (ASCII ellipsis in Simplified Chinese copy): \u52a0\u8f7d\u4e2d...",
+        "a-bad.zh-CN.json:badFeature.legacyBrand (bare legacy Linger brand): \u6b22\u8fce\u4f7f\u7528 Linger",
+        "a-bad.zh-CN.json:badFeature.pluralRoom[other] (non-standard Room translation in Web/Desktop zh-CN): {count} \u4e2a\u623f\u95f4",
+      ]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
   it("enforces universal and Web/Desktop domain rules across Desktop zh-CN.json", () => {

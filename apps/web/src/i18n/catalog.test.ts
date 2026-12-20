@@ -1,4 +1,12 @@
-import { readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,6 +15,12 @@ import { describe, expect, it } from "vitest";
 import { LANGUAGES, SOURCE_LANGUAGE } from "./language";
 import zhCN from "./locales/zh-CN.json";
 import type { Catalog, Message, MessageSource } from "./messages";
+import {
+  compareShardPaths,
+  mergeZhCnCatalogShards,
+  ZH_CN_SHARD_SUFFIX,
+  type NamedZhCnShard,
+} from "./zh-cn-shards";
 
 // Every namespace of the client, found by file name so that a new
 // `*.messages.ts` is checked without being listed here.
@@ -27,7 +41,34 @@ for (const exports of Object.values(modules)) {
   }
 }
 
-const catalogs: Record<string, Catalog> = { "zh-CN": zhCN };
+function readZhCnShardFiles(shardsDir: string): NamedZhCnShard[] {
+  if (!existsSync(shardsDir)) {
+    return [];
+  }
+  const files = readdirSync(shardsDir, { withFileTypes: true })
+    .filter(
+      (entry) => entry.isFile() && entry.name.endsWith(ZH_CN_SHARD_SUFFIX),
+    )
+    .map((entry) => entry.name)
+    .sort(compareShardPaths);
+  return files.map((file) => {
+    const catalog = JSON.parse(
+      readFileSync(path.join(shardsDir, file), "utf8"),
+    ) as Catalog;
+    return {
+      path: `apps/web/src/i18n/locales/lingerx/${file}`,
+      catalog,
+    };
+  });
+}
+
+const i18nDir = path.dirname(fileURLToPath(import.meta.url));
+const zhCnShardsDir = path.join(i18nDir, "locales", "lingerx");
+const mergedZhCN = mergeZhCnCatalogShards(
+  zhCN,
+  readZhCnShardFiles(zhCnShardsDir),
+);
+const catalogs: Record<string, Catalog> = { "zh-CN": mergedZhCN };
 
 /**
  * English messages a catalog may still lack, as `namespace.name`. A message
@@ -279,10 +320,11 @@ describe("message catalogs", () => {
       .map(([id]) => id);
     expect(englishAnotherMeOffenders).toEqual([]);
 
-    const zhEntries = Object.entries(zhCN).flatMap(([namespace, messages]) =>
-      Object.entries(messages).map(
-        ([name, text]) => [`${namespace}.${name}`, text] as const,
-      ),
+    const zhEntries = Object.entries(mergedZhCN).flatMap(
+      ([namespace, messages]) =>
+        Object.entries(messages).map(
+          ([name, text]) => [`${namespace}.${name}`, text] as const,
+        ),
     );
     const zhBrandOffenders = zhEntries
       .filter(
@@ -312,10 +354,11 @@ describe("message catalogs", () => {
   });
 
   it("enforces cross-platform zh-CN glossary terminology and blocks English copy leaks", () => {
-    const zhEntries = Object.entries(zhCN).flatMap(([namespace, messages]) =>
-      Object.entries(messages).map(
-        ([name, text]) => [`${namespace}.${name}`, text] as const,
-      ),
+    const zhEntries = Object.entries(mergedZhCN).flatMap(
+      ([namespace, messages]) =>
+        Object.entries(messages).map(
+          ([name, text]) => [`${namespace}.${name}`, text] as const,
+        ),
     );
     expect(collectZhGlossaryViolations(zhEntries)).toEqual([]);
 
@@ -419,5 +462,54 @@ describe("message catalogs", () => {
       "routines.mixedPathAndLeak (legacy Routine label in Simplified Chinese copy): \u8c03\u7528 /v0/routines/{routineId} \u5931\u8d25\uff0c\u8bf7\u91cd\u8bd5 Routine",
       "routines.urlPunctuationLeak (legacy Routine label in Simplified Chinese copy): https://example.com/v0/routines/1\uff0c\u7136\u540e\u6253\u5f00\u300cRoutines\u300d",
     ]);
+  });
+
+  it("discovers and merges zh-CN shard directories deterministically and fails fast on duplicate namespaces", () => {
+    const tempRoot = mkdtempSync(path.join(os.tmpdir(), "lingerx-zh-catalog-"));
+    try {
+      const missingDir = path.join(tempRoot, "missing-lingerx");
+      const base: Catalog = {
+        baseNs: { title: "\u8bbe\u7f6e" },
+      };
+
+      expect(readZhCnShardFiles(missingDir)).toEqual([]);
+      expect(mergeZhCnCatalogShards(base, readZhCnShardFiles(missingDir))).toBe(
+        base,
+      );
+
+      writeFileSync(path.join(tempRoot, "README.md"), "ignored\n", "utf8");
+      writeFileSync(
+        path.join(tempRoot, "z-shard.zh-CN.json"),
+        JSON.stringify({ zShard: { done: "\u5b8c\u6210" } }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, "a-shard.zh-CN.json"),
+        JSON.stringify({ aShard: { start: "\u5f00\u59cb" } }),
+        "utf8",
+      );
+
+      const loadedShards = readZhCnShardFiles(tempRoot);
+      expect(loadedShards.map((shard) => shard.path)).toEqual([
+        "apps/web/src/i18n/locales/lingerx/a-shard.zh-CN.json",
+        "apps/web/src/i18n/locales/lingerx/z-shard.zh-CN.json",
+      ]);
+
+      const merged = mergeZhCnCatalogShards(base, loadedShards);
+      expect(Object.keys(merged)).toEqual(["baseNs", "aShard", "zShard"]);
+
+      writeFileSync(
+        path.join(tempRoot, "dup-base.zh-CN.json"),
+        JSON.stringify({ baseNs: { title: "\u6807\u9898" } }),
+        "utf8",
+      );
+      expect(() =>
+        mergeZhCnCatalogShards(base, readZhCnShardFiles(tempRoot)),
+      ).toThrowError(
+        /Duplicate zh-CN i18n top-level namespace "baseNs" in "apps\/web\/src\/i18n\/locales\/lingerx\/dup-base\.zh-CN\.json"/,
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
