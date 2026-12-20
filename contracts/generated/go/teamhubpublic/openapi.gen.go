@@ -16064,6 +16064,24 @@ func (e ListLibraryDocumentsParamsView) Valid() bool {
 	}
 }
 
+// Defines values for NotifyRoomPresenceJSONBodyIntent.
+const (
+	Browse  NotifyRoomPresenceJSONBodyIntent = "browse"
+	Compose NotifyRoomPresenceJSONBodyIntent = "compose"
+)
+
+// Valid indicates whether the value is a known member of the NotifyRoomPresenceJSONBodyIntent enum.
+func (e NotifyRoomPresenceJSONBodyIntent) Valid() bool {
+	switch e {
+	case Browse:
+		return true
+	case Compose:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListAgentLookAroundSuggestionsParamsStatus.
 const (
 	ListAgentLookAroundSuggestionsParamsStatusAll       ListAgentLookAroundSuggestionsParamsStatus = "all"
@@ -19449,6 +19467,9 @@ type ConnectionAuthDecisionView struct {
 	Account *string `json:"account,omitempty"`
 	AppKey  string  `json:"app_key"`
 
+	// CanRememberActive Whether approving an already-active connection on this card may also save "always_allow" for future non-destructive workspace writes.
+	CanRememberActive *bool `json:"can_remember_active,omitempty"`
+
 	// ConnectionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ConnectionId *Id `json:"connection_id,omitempty"`
 }
@@ -20613,6 +20634,9 @@ type DecisionRequestedMessageCard struct {
 
 	// Outcome What the run returned or why it did not run, after it finished.
 	Outcome *string `json:"outcome,omitempty"`
+
+	// OutcomeCode Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user).
+	OutcomeCode *string `json:"outcome_code,omitempty"`
 
 	// PayloadDigest Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card.
 	PayloadDigest *string `json:"payload_digest,omitempty"`
@@ -27314,6 +27338,9 @@ type Message struct {
 
 	// ContextMessages Ordered immutable Room Messages explicitly selected as context for this top-level Message. This is not a Thread or reply hierarchy. Omitted on historical payloads.
 	ContextMessages *[]MessageContext `json:"context_messages,omitempty"`
+
+	// Continues Present and true on an interim Agent progress Message while the Agent is still working (such as --continuing updates or throttled Computer Use progress screenshots); Web keeps these attachments inline instead of auto-opening the side panel.
+	Continues *bool `json:"continues,omitempty"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
@@ -36435,6 +36462,14 @@ type ForwardRoomMessageParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// NotifyRoomPresenceJSONBody defines parameters for NotifyRoomPresence.
+type NotifyRoomPresenceJSONBody struct {
+	Intent *NotifyRoomPresenceJSONBodyIntent `json:"intent,omitempty"`
+}
+
+// NotifyRoomPresenceJSONBodyIntent defines parameters for NotifyRoomPresence.
+type NotifyRoomPresenceJSONBodyIntent string
+
 // ListRoomRoutinesParams defines parameters for ListRoomRoutines.
 type ListRoomRoutinesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -37396,6 +37431,9 @@ type SetRoomParticipationJSONRequestBody = RoomParticipationRequest
 
 // UpdateRoomPinJSONRequestBody defines body for UpdateRoomPin for application/json ContentType.
 type UpdateRoomPinJSONRequestBody = RoomPinUpdateRequest
+
+// NotifyRoomPresenceJSONRequestBody defines body for NotifyRoomPresence for application/json ContentType.
+type NotifyRoomPresenceJSONRequestBody NotifyRoomPresenceJSONBody
 
 // UpdateRoomReadStateJSONRequestBody defines body for UpdateRoomReadState for application/json ContentType.
 type UpdateRoomReadStateJSONRequestBody = RoomReadStateUpdateRequest

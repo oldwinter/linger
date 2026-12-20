@@ -14,6 +14,8 @@ export const cardsMessages = defineMessages("cards", {
   payloadDigestMismatch:
     "The action content changed after this approval card was shown. Review the updated request and approve again.",
   expired: "Expired",
+  withdrawn: "Withdrawn",
+  stopped: "Stopped",
   connected: "Connected",
   notConnected: "Not connected",
   connect: "Connect",
@@ -204,6 +206,12 @@ export const cardsMessages = defineMessages("cards", {
     "Your browser blocked the authorization popup. Allow popups and try again.",
   allowAgent: "Allow {name}",
   allow: "Allow",
+  allowConnectedAccount: "Allow {agent} to use your connected {app} account?",
+  allowConnectedAccountNamed:
+    "Allow {agent} to use your connected {app} account ({account})?",
+  allowAndAlwaysAllow: "Allow & Always allow writes",
+  allowAndAlwaysAllowAccount:
+    "Allow {agent} to use {app} ({account}) and always allow writes",
   accountsNotLoaded: "Accounts could not be loaded.",
   appAccount: "{app} account",
   accountPending: "{account} (pending)",
@@ -283,6 +291,8 @@ export const cardsMessages = defineMessages("cards", {
   noticeAnswered: "{who} answered “{question}” with “{answer}”",
   noticeAddedNote: "{who} added “{note}”",
   noticeExpired: "“{title}” expired",
+  noticeWithdrawn: "“{title}” was withdrawn",
+  noticeStopped: "“{title}” was stopped",
   noticeDeclined: "{who} declined “{title}”",
   noticeDeclinedWithReason: "{who} declined “{title}”: “{reason}”",
   noticeAllowedOnce: "{who} allowed “{title}” once",

@@ -108,9 +108,11 @@ import {
   SETUP_ENGINES,
   SETUP_ENGINE_DISPLAY_NAMES,
   SETUP_FITS,
+  SETUP_MEMORY_KINDS,
   SETUP_OFFLOAD_MODES,
   SETUP_QUANT_FIDELITIES,
   SETUP_QUANT_METHODS,
+  SETUP_UNAVAILABLE_CODES,
   parseRecommendationReasons,
   parseSetupModelEnum,
   sanitizeBaselineComparison,
@@ -9038,6 +9040,12 @@ export function setupModelOptions(value: unknown): SetupModelOption[] {
     const baselineComparison = sanitizeBaselineComparison(
       row.baselineComparison,
     );
+    const unavailableCode = !row.fits
+      ? parseSetupModelEnum(row.unavailableCode, SETUP_UNAVAILABLE_CODES)
+      : undefined;
+    const memoryKind = !row.fits
+      ? parseSetupModelEnum(row.memoryKind, SETUP_MEMORY_KINDS)
+      : undefined;
     return [
       {
         library: row.library,
@@ -9097,6 +9105,8 @@ export function setupModelOptions(value: unknown): SetupModelOption[] {
           ? { needsMemoryBytes: row.needsMemoryBytes }
           : {}),
         ...(row.tooLarge === true ? { tooLarge: true as const } : {}),
+        ...(unavailableCode ? { unavailableCode } : {}),
+        ...(memoryKind ? { memoryKind } : {}),
         ...(row.recommended === true ? { recommended: true as const } : {}),
         ...(row.role === "smartest" || row.role === "fastest"
           ? { role: row.role }

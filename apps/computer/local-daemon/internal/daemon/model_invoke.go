@@ -107,6 +107,9 @@ func (d *Daemon) handleModelInvoke(ctx context.Context, stream transport.Stream,
 		}
 		d.modelInvokeMu.Unlock()
 	}
+	if entry != nil {
+		d.cancelRoomPrefixWarmup()
+	}
 	d.admissionMu.Unlock()
 	if entry == nil {
 		if blockedFailureCode == "local_model_standby" {

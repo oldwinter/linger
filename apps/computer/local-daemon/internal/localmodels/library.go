@@ -122,6 +122,8 @@ type Options struct {
 	// WithPiSettingsSync coordinates managed Pi settings.json writes with an
 	// active localmodels source apply when provided.
 	WithPiSettingsSync func(func())
+	// BeforeModelTeardown runs outside Library locks before an unload or restart.
+	BeforeModelTeardown func()
 	// Now overrides the clock; nil uses time.Now.
 	Now func() time.Time
 }
@@ -201,12 +203,17 @@ type Library struct {
 	probeUnknown    map[string]probeFingerprint
 	polySlots       map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations map[string]uint64
-	prober              *concurrencyProber
-	warmupPrefix        func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	warmupOMLXPrefix    func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	prefixWarmups       map[string]*activePrefixWarmup
-	prefixWarmed        map[string]prefixWarmupFingerprint
+	polySlotGenerations   map[string]uint64
+	prober                *concurrencyProber
+	warmupPrefix          func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix      func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	beforeModelTeardown   func()
+	prefetchCancel        context.CancelFunc
+	prefetchActive        bool
+	prefetchUserPreempt   int
+	stagedPrefetchTargets map[string]string
+	prefixWarmups         map[string]*activePrefixWarmup
+	prefixWarmed          map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -357,6 +364,7 @@ func New(options Options) *Library {
 		ensureLoadTimeout:        options.EnsureLoadTimeout,
 		warmupPrefix:             options.WarmupPrefix,
 		warmupOMLXPrefix:         options.WarmupOMLXPrefix,
+		beforeModelTeardown:      options.BeforeModelTeardown,
 		idleUnloadTTL:            idleUnloadTTL,
 		idleSweepInterval:        idleSweepInterval,
 		hostTotalMemoryBytes:     options.HostTotalMemoryBytes,
@@ -434,6 +442,59 @@ func (l *Library) ToolHandle() *ToolHandle {
 // ActiveJobCount reports the number of active localmodels CLI download, load,
 // unload, pre-launch, or adopted jobs. Active LLM inference leases are
 // intentionally excluded so kit hot-swaps never wait on or interrupt chat turns.
+// ActiveInferenceLeaseCount reports active local-model inference leases.
+func (l *Library) ActiveInferenceLeaseCount() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	total := 0
+	for _, act := range l.activity {
+		if act != nil {
+			total += act.activeLeases
+		}
+	}
+	return total
+}
+
+func (l *Library) cancelBackgroundPrefetchLocked() {
+	if l.prefetchCancel != nil {
+		l.prefetchCancel()
+		l.prefetchCancel = nil
+	}
+}
+
+// CancelBackgroundEnginePrefetch cancels a background engine prefetch pass.
+func (l *Library) CancelBackgroundEnginePrefetch() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.cancelBackgroundPrefetchLocked()
+	l.mu.Unlock()
+}
+
+func (l *Library) beginUserPrefetchPreemption() func() {
+	if l == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	l.prefetchUserPreempt++
+	l.cancelBackgroundPrefetchLocked()
+	l.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if l.prefetchUserPreempt > 0 {
+				l.prefetchUserPreempt--
+			}
+			l.mu.Unlock()
+		})
+	}
+}
+
 func (l *Library) ActiveJobCount() int {
 	if l == nil {
 		return 0
@@ -482,6 +543,7 @@ func (l *Library) currentTool() *Tool {
 // directory afterwards. Running jobs (the tool's download and load
 // processes) continue.
 func (l *Library) Close() {
+	l.notifyBeforeModelTeardown()
 	l.stop()
 	l.mu.Lock()
 	l.closed = true
@@ -2392,6 +2454,7 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
 			l.mu.Unlock()
+			l.notifyBeforeModelTeardown()
 			defer releaseUnload()
 			cancelledProbe = l.cancelProbe(action.Model)
 		}
@@ -2550,6 +2613,7 @@ func (l *Library) runBackendUnloadAction(
 		delete(l.engineUpgradeNotices, modelID)
 		l.cancelPrefixWarmupLocked(modelID)
 		l.mu.Unlock()
+		l.notifyBeforeModelTeardown()
 		defer releaseUnload()
 		cancelledProbe := l.cancelProbe(modelID)
 

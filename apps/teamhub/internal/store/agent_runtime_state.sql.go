@@ -6012,7 +6012,7 @@ func (q *Queries) ReplaceAgentServiceEpoch(ctx context.Context) error {
 
 const requestAgentLocalRunCancellation = `-- name: RequestAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
-WHERE context_key=$1::text AND run_id=$2::text AND status='running'
+WHERE context_key=$1::text AND run_id=$2::text AND status IN ('queued','running')
 `
 
 type RequestAgentLocalRunCancellationParams struct {

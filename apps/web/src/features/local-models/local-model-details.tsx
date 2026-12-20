@@ -36,7 +36,6 @@ import {
   unavailableCopy,
 } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
-import { LocalModelsKitDetailsSection } from "./local-models-kit-update";
 import type {
   LocalModelAction,
   LocalModelPool,
@@ -378,19 +377,22 @@ export function modelIssue(
     model.availability?.reason?.code !== "MEMORY_INSUFFICIENT"
   )
     return { text: t(m.blockedTooLarge), tone: "danger" };
-  if (status === "unavailable")
+  if (status === "unavailable") {
+    const reclaimable = memoryReclaimable(view, model);
     return {
       text: unavailableCopy(
         model.availability?.reason,
-        memoryReclaimable(view, model),
+        reclaimable,
         t,
         engineNameCopy(model),
       ),
       tone:
-        model.availability?.reason?.code === "DRIVER_UPDATE_REQUIRED"
+        model.availability?.reason?.code === "DRIVER_UPDATE_REQUIRED" ||
+        reclaimable
           ? "warning"
           : "danger",
     };
+  }
   if (
     status === "idle" &&
     isStandbyNoRoomModel(model) &&
@@ -1402,11 +1404,9 @@ function PoolBar({
 /** Memory and hardware of one Computer, for people who want the numbers. */
 export function AdvancedDialog({
   onClose,
-  tenantId,
   view,
 }: {
   onClose: () => void;
-  tenantId?: string;
   view: LocalModelsView;
 }) {
   const t = useT();
@@ -1520,9 +1520,6 @@ export function AdvancedDialog({
               </Fact>
             </div>
           </section>
-        ) : null}
-        {tenantId ? (
-          <LocalModelsKitDetailsSection tenantId={tenantId} view={view} />
         ) : null}
       </div>
     </ModalDialog>

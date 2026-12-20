@@ -29,6 +29,18 @@ type providerPrepareBackend struct {
 	failWith error
 }
 
+type multiRuntimePrepareResolver struct {
+	specs map[string]provider.OperationSpec
+}
+
+func (r multiRuntimePrepareResolver) Resolve(_ context.Context, command protocol.Command, _ json.RawMessage) (provider.OperationSpec, error) {
+	spec, ok := r.specs[command.RuntimeType]
+	if !ok {
+		return provider.OperationSpec{}, errors.New("unexpected runtime " + command.RuntimeType)
+	}
+	return spec, nil
+}
+
 func (b *providerPrepareBackend) Start(ctx context.Context, _ string, options native.RunSpec) (*native.Run, error) {
 	b.mu.Lock()
 	b.options = append(b.options, options)

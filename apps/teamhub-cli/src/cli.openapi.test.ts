@@ -662,6 +662,11 @@ async function respond(request: Request): Promise<Response> {
     return Response.json({ connections: [autoReminders] });
   if (endpoint.endsWith("/apps/auto-reminders/set"))
     return Response.json(autoReminders);
+  if (endpoint.endsWith("/apps/confirmations/withdraw"))
+    return Response.json({
+      status: "withdrawn",
+      interaction_id: "decision_one",
+    });
   if (endpoint.endsWith("/proactive/acts"))
     return Response.json({
       work_item_id: "workitem_one",

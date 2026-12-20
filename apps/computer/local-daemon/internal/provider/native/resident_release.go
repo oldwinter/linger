@@ -363,6 +363,21 @@ func TouchParkedResidentForContext(contextKey string) bool {
 	return found
 }
 
+// TouchParkedResidentForContextRuntime reports whether a live process of
+// runtimeType is parked for a Context and renews its idle reclaim deadline.
+func TouchParkedResidentForContextRuntime(runtimeType, contextKey string) bool {
+	if contextKey == "" {
+		return false
+	}
+	found := false
+	for _, store := range residentStoresForProvider(runtimeType) {
+		if store.touchParkedFor(contextKey) {
+			found = true
+		}
+	}
+	return found
+}
+
 // PrestartIdleSeqForContext returns the idle timer generation of a live,
 // non-retiring parked prestart for a Context, or 0 when none is parked (or
 // when the parked process is run-parked), without mutating any timer.

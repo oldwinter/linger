@@ -274,6 +274,10 @@ func providerPrepareForRuntime(runtimeType string) func(*providerPrepare) bool {
 	return func(entry *providerPrepare) bool { return entry.runtimeType == runtimeType }
 }
 
+func providerPrepareParkedOnlyForContext(contextKey string) func(*providerPrepare) bool {
+	return func(entry *providerPrepare) bool { return entry.contextKey == contextKey }
+}
+
 func providerPrepareAll(*providerPrepare) bool { return true }
 
 // providerPrepareInFlight reports whether a prepare for the Context still holds

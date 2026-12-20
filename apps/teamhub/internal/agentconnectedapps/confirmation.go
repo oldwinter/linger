@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"math"
 	"net/http"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
@@ -36,14 +35,18 @@ type Result struct {
 // confirmationAction is the stored call. DraftDigest pins the content of a
 // draft that a send-draft call sends, which TeamHub read to build the card.
 type confirmationAction struct {
-	ToolSlug           string          `json:"tool_slug,omitempty"`
-	ToolVersion        string          `json:"tool_version,omitempty"`
-	Arguments          map[string]any  `json:"arguments,omitempty"`
-	DraftDigest        string          `json:"draft_digest,omitempty"`
-	CanvasSourceDigest string          `json:"canvas_source_digest,omitempty"`
-	NativeAuthMode     string          `json:"native_auth_mode,omitempty"`
-	NativeConfirmation json.RawMessage `json:"native_confirmation,omitempty"`
+	ToolSlug             string          `json:"tool_slug,omitempty"`
+	ToolVersion          string          `json:"tool_version,omitempty"`
+	Arguments            map[string]any  `json:"arguments,omitempty"`
+	DraftDigest          string          `json:"draft_digest,omitempty"`
+	CanvasSourceDigest   string          `json:"canvas_source_digest,omitempty"`
+	UpstreamConnectionID string          `json:"upstream_connection_id,omitempty"`
+	IdentityLabel        string          `json:"identity_label,omitempty"`
+	NativeAuthMode       string          `json:"native_auth_mode,omitempty"`
+	NativeConfirmation   json.RawMessage `json:"native_confirmation,omitempty"`
 }
+
+type confirmationReloadKey struct{}
 
 // prepareConfirmation builds the stored call and its card from what will run
 // for an authorized call on an active connection.
@@ -57,13 +60,13 @@ func (s *Service) prepareConfirmation(ctx context.Context, connection externalso
 		return Result{}, err
 	}
 	action.CanvasSourceDigest = canvas.digest
-	card := describeConfirmation(connection, action)
+	card, complete := describeConfirmation(connection, action)
 	card.CanRemember = canRemember
 	card.EditableBody = IsEditableOutboundMessageTool(action.ToolSlug)
 	s.attachConnectorAutonomy(ctx, connection, action, &card)
 	// A tool without its own card layout shows only its arguments, so they
 	// must fit on the card: the sponsor approves nothing they cannot see.
-	if card.Title == "Run "+action.ToolSlug && len([]rune(jsonText(action.Arguments, math.MaxInt))) > maxCardInput {
+	if !complete {
 		return Result{}, &Error{Code: "invalid_input", Message: "The call is too large to show on a confirmation card",
 			Issues: []Issue{{Path: "arguments", Code: "too_large_to_confirm", Message: "The arguments must fit on the sponsor's confirmation card"}}}
 	}
@@ -116,6 +119,37 @@ func (s *Service) ExecuteConfirmed(ctx context.Context, decisionID, tenantID, ag
 	return s.executeConfirmedWithConnection(ctx, decisionID, tenantID, connection, stored)
 }
 
+// executeConfirmed is the callback-based form used by focused confirmation
+// checks and by callers that already resolved the current grant.
+func (s *Service) executeConfirmed(
+	ctx context.Context,
+	decisionID string,
+	stored json.RawMessage,
+	loadGranted func(context.Context) (externalsource.AgentToolConnection, error),
+) (status, outcome string, data any) {
+	var action confirmationAction
+	decoder := json.NewDecoder(bytes.NewReader(stored))
+	decoder.UseNumber()
+	if err := decoder.Decode(&action); err != nil {
+		return "failed", "TeamHub could not read the stored call.", nil
+	}
+	if s == nil || s.provider == nil {
+		return "failed", "Connected app tools are unavailable.", nil
+	}
+	connection, err := loadGranted(ctx)
+	if err != nil {
+		return "failed", "The Agent can no longer use this connected account.", nil
+	}
+	if action.UpstreamConnectionID != "" && connection.UpstreamConnectionID != action.UpstreamConnectionID {
+		return "failed", "The connected account changed after the card was posted, so the call was not run.", nil
+	}
+	if action.IdentityLabel != "" && connection.IdentityLabel != action.IdentityLabel {
+		return "failed", "The connected account changed after the card was posted, so the call was not run.", nil
+	}
+	ctx = context.WithValue(ctx, confirmationReloadKey{}, loadGranted)
+	return s.executeConfirmedWithConnection(ctx, decisionID, "", connection, stored)
+}
+
 func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID, tenantID string, connection externalsource.AgentToolConnection, stored json.RawMessage) (status, outcome string, data any) {
 	var action confirmationAction
 	decoder := json.NewDecoder(bytes.NewReader(stored))
@@ -138,7 +172,11 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 		return "failed", "The connected app authentication mode changed after the card was posted, so the call was not run.", nil
 	}
 	if err := s.checkConnectionActive(ctx, connection); err != nil {
-		return "failed", "The connected account is not active.", nil
+		var domain *Error
+		if errors.As(err, &domain) && (domain.Code == "connection_not_active" || domain.Code == "provider_auth_failed") {
+			return "failed", "The connected account is not active.", nil
+		}
+		return "failed", "TeamHub could not reach the connected app to verify the account, so the call was not run.", nil
 	}
 	if _, err := s.pinnedTool(ctx, connection, action.ToolSlug, action.ToolVersion, "execute"); err != nil {
 		var domain *Error
@@ -168,6 +206,12 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 	canvas, err := s.checkedCanvasSource(ctx, connection, action)
 	if err != nil {
 		return "failed", "The email canvas changed or could not be checked. Update the Gmail draft from the current canvas and request a new confirmation; nothing was sent.", nil
+	}
+	if reload, ok := ctx.Value(confirmationReloadKey{}).(func(context.Context) (externalsource.AgentToolConnection, error)); ok {
+		current, reloadErr := reload(ctx)
+		if reloadErr != nil || current != connection {
+			return "failed", "The Agent can no longer use this connected account.", nil
+		}
 	}
 	var execution composio.ToolExecution
 	if selection != nil {

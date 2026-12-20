@@ -1,10 +1,11 @@
-export type UpdateScope = "shell" | "backend" | "web";
+export type UpdateScope = "shell" | "backend" | "web" | "localmodels";
 
 export type UpdateActionKind =
   | "reload-page"
   | "restart-services"
   | "restart-app"
-  | "download-shell";
+  | "download-shell"
+  | "hot-swap-localmodels";
 
 export type DesktopUpdateWaitingReason =
   | "active_tasks"

@@ -8,8 +8,10 @@ import { pipeline } from "node:stream/promises";
 
 import type {
   BundleModuleId,
+  OptionalBundleModuleId,
   LocalReleaseDescriptor,
   ReleaseInfraPaths,
+  ReleaseModuleEntry,
 } from "@linger/local-installation/release-descriptor";
 
 import type { DesktopUpdateFailurePhase } from "../shared/api.js";
@@ -47,6 +49,7 @@ import {
   type AppManifestV3,
   type ArtifactRef,
   type BundleId,
+  type AllBundleId,
   type UpdateChannel,
 } from "./update-manifest.js";
 
@@ -56,14 +59,14 @@ export type BundleUpdaterState =
   | {
       readonly kind: "downloading";
       readonly version: string;
-      readonly changedModules: readonly BundleId[];
+      readonly changedModules: readonly AllBundleId[];
       readonly bytesDownloaded: number;
       readonly bytesTotal: number;
     }
   | {
       readonly kind: "staged";
       readonly version: string;
-      readonly changedModules: readonly BundleId[];
+      readonly changedModules: readonly AllBundleId[];
     }
   | {
       readonly kind: "shell-required";
@@ -90,6 +93,12 @@ export interface BundleUpdaterDiagnostics {
 
 export interface DelegatedShellCheckResult {
   readonly failed?: boolean;
+}
+
+interface SignedAppManifest {
+  readonly manifest: AppManifestV3;
+  readonly rawBytes: Buffer;
+  readonly signature: string;
 }
 
 export interface BundleUpdaterOptions {
@@ -151,6 +160,8 @@ const CHECK_INTERVAL_MS = 60 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 const MANIFEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+// Constant zero-upload User-Agent carrying no host, user, OS, or install identifiers.
+const ZERO_UPLOAD_USER_AGENT = "linger-desktop";
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
@@ -264,6 +275,17 @@ export class BundleUpdaterModule implements Module {
       ctx.bus.on("release.rolled_back", () => {
         this.#staged = undefined;
         if (this.#state.kind === "staged") {
+          this.#setState({ kind: "idle" });
+        }
+      }),
+      ctx.bus.on("release.localmodels_failed", (appVersion) => {
+        if (this.#staged?.version === appVersion) {
+          this.#staged = undefined;
+        }
+        if (
+          this.#state.kind === "staged" &&
+          this.#state.version === appVersion
+        ) {
           this.#setState({ kind: "idle" });
         }
       }),
@@ -415,7 +437,7 @@ export class BundleUpdaterModule implements Module {
     try {
       const urls = channelFeedUrls(feed, channel);
       manifestTargetUrl = urls.manifest;
-      const manifest = await this.#fetchSignedManifest(
+      const signedManifest = await this.#fetchSignedManifest(
         urls.manifest,
         urls.signature,
         publicKey,
@@ -425,7 +447,7 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      if (!manifest) {
+      if (!signedManifest) {
         if (preserveDuringPoll) {
           if (await keepPriorStaged()) {
             if (stopSignal.aborted || this.#generation !== generation) {
@@ -466,14 +488,14 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      if (manifest.channel !== channel) {
+      if (signedManifest.manifest.channel !== channel) {
         throw new ManifestError(
-          `Update manifest channel mismatch: expected ${channel}, got ${manifest.channel}`,
+          `Update manifest channel mismatch: expected ${channel}, got ${signedManifest.manifest.channel}`,
         );
       }
 
       const resolution = await this.#resolveCompatibleManifest(
-        manifest,
+        signedManifest,
         publicKey,
         installId,
         stopSignal,
@@ -484,7 +506,7 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
-      if (!resolution.manifest) {
+      if (!resolution.signed) {
         this.#staged = undefined;
         if (resolution.delegatedFailure) {
           this.#consecutiveFailures += 1;
@@ -495,7 +517,8 @@ export class BundleUpdaterModule implements Module {
         }
         return;
       }
-      const resolved = resolution.manifest;
+      const resolvedSigned = resolution.signed;
+      const resolved = resolvedSigned.manifest;
       this.#options.onCompatibleManifest?.();
 
       const currentPtr = await store.readCurrent();
@@ -570,8 +593,8 @@ export class BundleUpdaterModule implements Module {
 
       failurePhase = "download";
       targetVersion = resolved.appVersion;
-      const changedModules = await this.#downloadAndStageDiff(
-        resolved,
+      const stageResult = await this.#downloadAndStageDiff(
+        resolvedSigned,
         feed,
         store,
         currentDesc,
@@ -581,6 +604,14 @@ export class BundleUpdaterModule implements Module {
         this.#setState({ kind: "idle" });
         return;
       }
+      if (stageResult.skipped) {
+        this.#consecutiveFailures = 0;
+        this.#lastCheckSucceeded = true;
+        this.#staged = undefined;
+        this.#setState({ kind: "idle" });
+        return;
+      }
+      const changedModules = stageResult.changedModules;
       const stagedState: Extract<BundleUpdaterState, { kind: "staged" }> = {
         kind: "staged",
         version: resolved.appVersion,
@@ -634,34 +665,37 @@ export class BundleUpdaterModule implements Module {
     signatureUrl: URL,
     publicKey: string,
     stopSignal?: AbortSignal,
-  ): Promise<AppManifestV3 | undefined> {
+  ): Promise<SignedAppManifest | undefined> {
     const [bytes, sig] = await Promise.all([
       this.#getBytes(manifestUrl, MAX_MANIFEST_BYTES, stopSignal),
       this.#getBytes(signatureUrl, MAX_SIGNATURE_BYTES, stopSignal),
     ]);
     if (!bytes || !sig) return undefined;
-    return verifyAppManifestV3(bytes, sig.toString("utf8"), publicKey);
+    const signature = sig.toString("utf8").trim();
+    const manifest = verifyAppManifestV3(bytes, signature, publicKey);
+    return { manifest, rawBytes: bytes, signature };
   }
 
   async #resolveCompatibleManifest(
-    manifest: AppManifestV3,
+    signed: SignedAppManifest,
     publicKey: string,
     installId: string,
     stopSignal: AbortSignal,
     generation: number,
     background: boolean,
   ): Promise<{
-    readonly manifest?: AppManifestV3;
+    readonly signed?: SignedAppManifest;
     readonly delegatedFailure?: boolean;
   }> {
     if (stopSignal.aborted) {
       throw stopSignal.reason ?? new Error("Aborted");
     }
+    const manifest = signed.manifest;
     const compat = evaluateShellCompatibility(
       manifest,
       this.#options.shellVersion,
     );
-    if (compat.status === "compatible") return { manifest };
+    if (compat.status === "compatible") return { signed };
 
     if (compat.status === "shell-upgrade-required") {
       return await this.#handleShellUpgradeRequired(
@@ -691,19 +725,19 @@ export class BundleUpdaterModule implements Module {
         background,
       );
     }
-    if (
-      fallback.appVersion !== compat.fallback.appVersion ||
-      fallback.channel !== manifest.channel
-    ) {
-      throw new ManifestError(
-        "Compatibility fallback manifest does not match compatIndex metadata",
-      );
-    }
     const recheck = evaluateShellCompatibility(
-      fallback,
+      fallback.manifest,
       this.#options.shellVersion,
     );
-    if (recheck.status !== "compatible") {
+    if (
+      recheck.status !== "compatible" ||
+      fallback.manifest.appVersion !== compat.fallback.appVersion
+    ) {
+      if (fallback.manifest.appVersion !== compat.fallback.appVersion) {
+        throw new ManifestError(
+          `compatIndex fallback appVersion mismatch: expected ${compat.fallback.appVersion}, received ${fallback.manifest.appVersion}`,
+        );
+      }
       return await this.#handleShellUpgradeRequired(
         manifest,
         compat.minShellVersion,
@@ -713,7 +747,7 @@ export class BundleUpdaterModule implements Module {
         background,
       );
     }
-    return { manifest: fallback };
+    return { signed: fallback };
   }
 
   async #handleShellUpgradeRequired(
@@ -762,15 +796,25 @@ export class BundleUpdaterModule implements Module {
     this.#setState({ kind: "shell-required", version, minShellVersion });
   }
 
-  async #downloadAndStageDiff(
+  async #planAppModuleTasks(
     manifest: AppManifestV3,
-    feed: string,
     store: BundleStoreModule,
     currentDesc: LocalReleaseDescriptor | undefined,
-    stopSignal: AbortSignal,
-  ): Promise<BundleId[]> {
+  ): Promise<{
+    readonly modules: Record<BundleModuleId, ReleaseModuleEntry> & {
+      localmodels?: ReleaseModuleEntry;
+      "localmodels-python"?: ReleaseModuleEntry;
+    };
+    readonly appTasks: Array<{
+      readonly id: BundleId;
+      readonly artifact: ArtifactRef;
+      readonly nodeDepsShortId?: string;
+    }>;
+    readonly appModulesChanged: boolean;
+    readonly nodeDepsShortId: string;
+  }> {
     const target = this.#options.target;
-    const tasks: Array<{
+    const appTasks: Array<{
       readonly id: BundleId;
       readonly artifact: ArtifactRef;
       readonly nodeDepsShortId?: string;
@@ -778,10 +822,8 @@ export class BundleUpdaterModule implements Module {
 
     const nodeDepsHash = manifest.compat.minNativeDepsHash;
     const nodeDepsShortId = shortNodeDepsId(nodeDepsHash);
-    const nodeDepsTargets = manifest.bundles["node-native-deps"].targets;
-    const nodeDepsArtifact = Object.hasOwn(nodeDepsTargets, target)
-      ? nodeDepsTargets[target]
-      : undefined;
+    const nodeDepsArtifact =
+      manifest.bundles["node-native-deps"].targets[target];
     if (!nodeDepsArtifact) {
       throw new Error(`Manifest missing node-native-deps for ${target}`);
     }
@@ -789,19 +831,16 @@ export class BundleUpdaterModule implements Module {
       currentDesc !== undefined &&
       path.basename(currentDesc.infra.nodeDeps) === nodeDepsShortId;
 
-    const modules = {} as Record<
-      BundleModuleId,
-      LocalReleaseDescriptor["modules"][BundleModuleId]
-    >;
+    const modules = {} as Record<BundleModuleId, ReleaseModuleEntry> & {
+      localmodels?: ReleaseModuleEntry;
+      "localmodels-python"?: ReleaseModuleEntry;
+    };
+    let appModulesChanged = !currentDesc || !nodeDepsMatchesCurrent;
 
     for (const modId of MODULE_IDS) {
       const entry = manifest.bundles[modId];
       const artifact =
-        entry.arch === "noarch"
-          ? entry.artifact
-          : Object.hasOwn(entry.targets, target)
-            ? entry.targets[target]
-            : undefined;
+        entry.arch === "noarch" ? entry.artifact : entry.targets[target];
       if (!artifact) {
         throw new Error(`Manifest missing module '${modId}' for ${target}`);
       }
@@ -814,6 +853,9 @@ export class BundleUpdaterModule implements Module {
       if (canInheritShell) {
         modules[modId] = { ...currentMod };
         continue;
+      }
+      if (!currentMod || currentMod.sha256 !== artifact.sha256) {
+        appModulesChanged = true;
       }
       modules[modId] = {
         artifactId: artifact.artifactId,
@@ -829,12 +871,12 @@ export class BundleUpdaterModule implements Module {
         artifact.sha256,
       );
       if (!alreadyCached) {
-        tasks.push({ id: modId, artifact });
+        appTasks.push({ id: modId, artifact });
       }
     }
 
     // When backend remains on the Shell baseline with matching native deps
-    // (e.g. first pure-Web update), skip downloading node-native-deps too (0B).
+    // (e.g. first pure-Web or pure-localmodels update), skip node-native-deps (0B).
     const backendUsesStore = modules.backend.source !== "shell";
     if (
       (backendUsesStore || !nodeDepsMatchesCurrent) &&
@@ -843,15 +885,126 @@ export class BundleUpdaterModule implements Module {
         nodeDepsArtifact.sha256,
       ))
     ) {
-      tasks.unshift({
+      appTasks.unshift({
         id: "node-native-deps",
         artifact: nodeDepsArtifact,
         nodeDepsShortId,
       });
     }
 
-    const changedModules = tasks.map((t) => t.id);
-    const bytesTotal = tasks.reduce((sum, t) => sum + t.artifact.size, 0);
+    return { modules, appTasks, appModulesChanged, nodeDepsShortId };
+  }
+
+  async #planLocalmodelsDiff(
+    manifest: AppManifestV3,
+    store: BundleStoreModule,
+    currentDesc: LocalReleaseDescriptor | undefined,
+  ): Promise<{
+    readonly lmTargetChanged: boolean;
+    readonly readyToStage: boolean;
+    readonly pythonNeedsArchive: boolean;
+    readonly lmVersion: string;
+    readonly lmTasks: Array<{
+      readonly id: OptionalBundleModuleId;
+      readonly artifact: ArtifactRef;
+    }>;
+  }> {
+    const target = this.#options.target;
+    const lmBundle = manifest.bundles.localmodels;
+    const lmArtifact = lmBundle?.targets[target];
+    const pyBundle = manifest.bundles["localmodels-python"];
+    const pyArtifact = pyBundle?.targets[target];
+    const currentLm = currentDesc?.modules.localmodels;
+    const currentPy = currentDesc?.modules["localmodels-python"];
+    const lmVersion = lmArtifact?.version ?? lmBundle?.version ?? "";
+    const lmTargetChanged = Boolean(
+      lmArtifact &&
+      (!currentLm ||
+        currentLm.sha256 !== lmArtifact.sha256 ||
+        (pyArtifact && currentPy?.sha256 !== pyArtifact.sha256)),
+    );
+    const lmTasks: Array<{
+      readonly id: OptionalBundleModuleId;
+      readonly artifact: ArtifactRef;
+    }> = [];
+    if (!lmArtifact || !lmBundle || !lmTargetChanged) {
+      return {
+        lmTargetChanged,
+        readyToStage: false,
+        pythonNeedsArchive: false,
+        lmVersion,
+        lmTasks,
+      };
+    }
+
+    const blocked = await store.isLocalmodelsBlocked(
+      lmVersion,
+      lmArtifact.sha256,
+    );
+    if (blocked) {
+      this.#ctx?.log.info("bundle_updater.localmodels_blocked_skipped", {
+        appVersion: manifest.appVersion,
+        localmodelsVersion: lmVersion,
+        sha256: lmArtifact.sha256.slice(0, 12),
+      });
+      return {
+        lmTargetChanged,
+        readyToStage: false,
+        pythonNeedsArchive: false,
+        lmVersion,
+        lmTasks,
+      };
+    }
+
+    // Even when currentPy.sha256 matches (e.g. BYOK/Subscription shell-seed
+    // that never unpacked Python), stage the localmodels-python archive unless
+    // <home>/tools/localmodels/python/<sha256>/runtime.json is on disk.
+    const pythonNeedsArchive = Boolean(
+      pyArtifact &&
+      pyBundle &&
+      (currentPy?.sha256 !== pyArtifact.sha256 ||
+        !store.hasExtractedLocalmodelsPython(pyArtifact.sha256)),
+    );
+    if (pythonNeedsArchive && pyArtifact) {
+      const pyCached = await store.hasVerifiedLocalmodelsArchive(
+        "localmodels-python",
+        pyArtifact.artifactId,
+        pyArtifact.sha256,
+      );
+      if (!pyCached) {
+        lmTasks.push({ id: "localmodels-python", artifact: pyArtifact });
+      }
+    }
+    const lmCached = await store.hasVerifiedLocalmodelsArchive(
+      "localmodels",
+      lmArtifact.artifactId,
+      lmArtifact.sha256,
+    );
+    if (!lmCached) {
+      lmTasks.push({ id: "localmodels", artifact: lmArtifact });
+    }
+    return {
+      lmTargetChanged,
+      readyToStage: true,
+      pythonNeedsArchive,
+      lmVersion,
+      lmTasks,
+    };
+  }
+
+  async #stageAppTasks(
+    manifest: AppManifestV3,
+    feed: string,
+    store: BundleStoreModule,
+    appTasks: readonly {
+      readonly id: BundleId;
+      readonly artifact: ArtifactRef;
+      readonly nodeDepsShortId?: string;
+    }[],
+    stopSignal: AbortSignal,
+  ): Promise<AllBundleId[]> {
+    const appChangedIds: AllBundleId[] = appTasks.map((t) => t.id);
+    const bytesTotal = appTasks.reduce((sum, t) => sum + t.artifact.size, 0);
     let bytesDownloaded = 0;
     const now = this.#options.now ?? (() => Date.now());
     const progressEmitIntervalMs = Math.max(
@@ -860,19 +1013,16 @@ export class BundleUpdaterModule implements Module {
     );
     let lastProgressEmitAt = 0;
     let lastProgressEmitBytes = -1;
-
     const reportDownloadProgress = (force: boolean): void => {
       const nextState: BundleUpdaterState = {
         kind: "downloading",
         version: manifest.appVersion,
-        changedModules,
+        changedModules: appChangedIds,
         bytesDownloaded,
         bytesTotal,
       };
       this.#state = nextState;
-      if (bytesDownloaded === lastProgressEmitBytes) {
-        return;
-      }
+      if (bytesDownloaded === lastProgressEmitBytes) return;
       const currentMs = now();
       const isTerminalProgress =
         bytesTotal > 0 && bytesDownloaded >= bytesTotal;
@@ -888,11 +1038,9 @@ export class BundleUpdaterModule implements Module {
       this.#ctx?.bus.emit("bundle.update_changed", nextState.kind);
     };
 
-    if (tasks.length > 0) {
-      reportDownloadProgress(true);
-    }
+    if (appTasks.length > 0) reportDownloadProgress(true);
 
-    for (const task of tasks) {
+    for (const task of appTasks) {
       if (stopSignal.aborted) {
         throw stopSignal.reason ?? new Error("Aborted");
       }
@@ -933,9 +1081,192 @@ export class BundleUpdaterModule implements Module {
         await rm(destFile, { force: true }).catch(() => undefined);
       }
     }
+    return appChangedIds;
+  }
+
+  async #stageLocalmodelsTasks(
+    signed: SignedAppManifest,
+    feed: string,
+    store: BundleStoreModule,
+    currentDesc: LocalReleaseDescriptor | undefined,
+    modules: Record<BundleModuleId, ReleaseModuleEntry> & {
+      localmodels?: ReleaseModuleEntry;
+      "localmodels-python"?: ReleaseModuleEntry;
+    },
+    lmPlan: {
+      readonly pythonNeedsArchive: boolean;
+      readonly lmVersion: string;
+      readonly lmTasks: readonly {
+        readonly id: OptionalBundleModuleId;
+        readonly artifact: ArtifactRef;
+      }[];
+    },
+    stopSignal: AbortSignal,
+  ): Promise<{ readonly staged: boolean; readonly ids: AllBundleId[] }> {
+    const manifest = signed.manifest;
+    const target = this.#options.target;
+    const lmBundle = manifest.bundles.localmodels!;
+    const lmArtifact = lmBundle.targets[target]!;
+    const pyBundle = manifest.bundles["localmodels-python"];
+    const pyArtifact = pyBundle?.targets[target];
+    const currentLm = currentDesc?.modules.localmodels;
+    const currentPy = currentDesc?.modules["localmodels-python"];
+    const stagedLocalmodelsIds: AllBundleId[] = [];
+
+    try {
+      for (const task of lmPlan.lmTasks) {
+        if (stopSignal.aborted) {
+          throw stopSignal.reason ?? new Error("Aborted");
+        }
+        const destFile = path.join(
+          store.downloadsDir,
+          `${task.artifact.artifactId}.tgz`,
+        );
+        await this.#downloadWithMirrors(
+          feed,
+          task.artifact,
+          destFile,
+          () => {},
+          stopSignal,
+        );
+        try {
+          if (stopSignal.aborted) {
+            throw stopSignal.reason ?? new Error("Aborted");
+          }
+          await store.stageLocalmodelsArchive(
+            task.id,
+            task.artifact.artifactId,
+            destFile,
+            task.artifact.sha256,
+          );
+        } finally {
+          await rm(destFile, { force: true }).catch(() => undefined);
+        }
+      }
+      if (lmPlan.pythonNeedsArchive && pyArtifact && pyBundle) {
+        modules["localmodels-python"] = {
+          artifactId: pyArtifact.artifactId,
+          originAppVersion: pyBundle.originAppVersion,
+          sha256: pyArtifact.sha256,
+          path: store.moduleRelativePath(
+            "localmodels-python",
+            pyArtifact.artifactId,
+          ),
+          inputHash: pyBundle.inputHash,
+          source: "store",
+          version: pyArtifact.version,
+        };
+        stagedLocalmodelsIds.push("localmodels-python");
+      }
+      modules.localmodels = {
+        artifactId: lmArtifact.artifactId,
+        originAppVersion: lmBundle.originAppVersion,
+        sha256: lmArtifact.sha256,
+        path: store.moduleRelativePath("localmodels", lmArtifact.artifactId),
+        inputHash: lmBundle.inputHash,
+        source: "store",
+        version: lmPlan.lmVersion,
+      };
+      stagedLocalmodelsIds.push("localmodels");
+      await store.writeSignedManifestSnapshot(
+        manifest.appVersion,
+        signed.rawBytes,
+        signed.signature,
+      );
+      return { staged: true, ids: stagedLocalmodelsIds };
+    } catch (lmError) {
+      if (stopSignal.aborted) {
+        throw lmError;
+      }
+      const reason =
+        lmError instanceof Error ? lmError.message : String(lmError);
+      this.#ctx?.log.warn("bundle_updater.localmodels_stage_failed", {
+        appVersion: manifest.appVersion,
+        localmodelsVersion: lmPlan.lmVersion,
+        error: reason,
+      });
+      await store
+        .recordLocalmodelsFailure({
+          version: lmPlan.lmVersion,
+          sha256: lmArtifact.sha256,
+          reason,
+          permanent: false,
+        })
+        .catch(() => undefined);
+      // Restore prior localmodels entries so web/backend can proceed cleanly.
+      if (currentLm) {
+        modules.localmodels = { ...currentLm };
+      } else {
+        delete modules.localmodels;
+      }
+      if (currentPy) {
+        modules["localmodels-python"] = { ...currentPy };
+      } else {
+        delete modules["localmodels-python"];
+      }
+      return { staged: false, ids: [] };
+    }
+  }
+
+  async #downloadAndStageDiff(
+    signed: SignedAppManifest,
+    feed: string,
+    store: BundleStoreModule,
+    currentDesc: LocalReleaseDescriptor | undefined,
+    stopSignal: AbortSignal,
+  ): Promise<{
+    readonly changedModules: AllBundleId[];
+    readonly skipped?: boolean;
+  }> {
+    const manifest = signed.manifest;
+    const { modules, appTasks, appModulesChanged, nodeDepsShortId } =
+      await this.#planAppModuleTasks(manifest, store, currentDesc);
+
+    if (currentDesc?.modules.localmodels) {
+      modules.localmodels = { ...currentDesc.modules.localmodels };
+    }
+    if (currentDesc?.modules["localmodels-python"]) {
+      modules["localmodels-python"] = {
+        ...currentDesc.modules["localmodels-python"],
+      };
+    }
+
+    const lmPlan = await this.#planLocalmodelsDiff(
+      manifest,
+      store,
+      currentDesc,
+    );
+    // Pure localmodels release where localmodels was suppressed/blocked:
+    // stay idle without falsely advancing current.json.
+    if (!appModulesChanged && !lmPlan.readyToStage && lmPlan.lmTargetChanged) {
+      return { changedModules: [], skipped: true };
+    }
+
+    const appChangedIds = await this.#stageAppTasks(
+      manifest,
+      feed,
+      store,
+      appTasks,
+      stopSignal,
+    );
+
+    const lmResult = lmPlan.readyToStage
+      ? await this.#stageLocalmodelsTasks(
+          signed,
+          feed,
+          store,
+          currentDesc,
+          modules,
+          lmPlan,
+          stopSignal,
+        )
+      : { staged: false, ids: [] as AllBundleId[] };
 
     if (stopSignal.aborted) {
       throw stopSignal.reason ?? new Error("Aborted");
+    }
+    if (!appModulesChanged && !lmResult.staged && lmPlan.lmTargetChanged) {
+      return { changedModules: [], skipped: true };
     }
 
     const baseInfra: ReleaseInfraPaths = currentDesc?.infra ??
@@ -960,7 +1291,9 @@ export class BundleUpdaterModule implements Module {
       modules,
     };
     await store.writeReleaseDescriptor(descriptor);
-    return changedModules;
+    return {
+      changedModules: [...appChangedIds, ...lmResult.ids],
+    };
   }
 
   async #fetchFollowingAllowedRedirects(
@@ -1021,22 +1354,45 @@ export class BundleUpdaterModule implements Module {
       let response: Response;
       try {
         response = await fetchImpl(current, {
-          redirect: "manual",
+          redirect: "follow",
           signal,
+          credentials: "omit",
+          headers: { "User-Agent": ZERO_UPLOAD_USER_AGENT },
         });
       } catch (error) {
-        if (
-          error instanceof ManifestError ||
-          error instanceof UpdateFetchError
-        ) {
-          throw error;
-        }
         const message = error instanceof Error ? error.message : String(error);
-        throw new UpdateFetchError(message, {
-          url: initialUrl,
-          finalUrl: current,
-          cause: error,
-        });
+        if (/redirect|cancel/i.test(message)) {
+          try {
+            response = await fetchImpl(current, {
+              redirect: "follow",
+              signal,
+              credentials: "omit",
+              headers: { "User-Agent": ZERO_UPLOAD_USER_AGENT },
+            });
+          } catch (fallbackError) {
+            const fallbackMessage =
+              fallbackError instanceof Error
+                ? fallbackError.message
+                : String(fallbackError);
+            throw new UpdateFetchError(fallbackMessage, {
+              url: initialUrl,
+              finalUrl: current,
+              cause: fallbackError,
+            });
+          }
+        } else {
+          if (
+            error instanceof ManifestError ||
+            error instanceof UpdateFetchError
+          ) {
+            throw error;
+          }
+          throw new UpdateFetchError(message, {
+            url: initialUrl,
+            finalUrl: current,
+            cause: error,
+          });
+        }
       }
       if (response.type === "opaqueredirect" || response.status === 0) {
         await response.body?.cancel().catch(() => undefined);

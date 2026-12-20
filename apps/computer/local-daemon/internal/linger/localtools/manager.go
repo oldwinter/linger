@@ -50,8 +50,9 @@ type Options struct {
 	// window-share watcher helper; empty auto-discovers next to the daemon.
 	WindowShareHelperPath string
 	// UIFeatures overrides rollout toggles; nil resolves from Environment.
-	UIFeatures  *computerconfig.UIFeatures
-	Environment map[string]string
+	UIFeatures     *computerconfig.UIFeatures
+	CLICredentials CLICredentialLookup
+	Environment    map[string]string
 	// CredentialVault optionally wires the Local Fill-Not-Reveal Credential
 	// Vault into browser MCP tools (vault_list, vault_fill) and direct DOM
 	// injection for Inline Secure Form cards.
@@ -161,6 +162,8 @@ type Manager struct {
 	// readLoop to exit.
 	computerUseMu      sync.Mutex
 	computerUseWindows map[*operation]map[uint32]activeComputerUseWindow
+	windowShareMu      sync.Mutex
+	windowShare        *windowShareWatcher
 	// routeMu guards persisted per-owner Domain Route Memory.
 	routeMu      sync.Mutex
 	domainRoutes map[string]map[string]domainRouteRecord

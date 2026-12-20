@@ -302,6 +302,9 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 		a.internalError(c, "update Agent", err)
 	default:
 		a.scheduleVaultMirrorSync(c)
+		if request.Runtime != nil {
+			a.prepareUpdatedRoomAgents(c, currentPrincipal(c).Session.AccountID, []string{agent.Actor.Id})
+		}
 		c.JSON(http.StatusOK, agent)
 	}
 }

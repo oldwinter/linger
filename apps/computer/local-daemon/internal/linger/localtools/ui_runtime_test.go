@@ -2839,14 +2839,18 @@ func TestUnifiedUIPostWriteExpectAttributionBudgetAndSoftCap(t *testing.T) {
 	var denseLines strings.Builder
 	denseLines.WriteString("### Page\n- Page URL: https://app.example/dense\n- Page Title: Dense\n### Snapshot\n```yaml\n")
 	for i := 1; i <= 500; i++ {
-		fmt.Fprintf(&denseLines, "- button \"Action Item Number %03d With Extra Text\" [ref=e%d]\n", i, i)
+		fmt.Fprintf(&denseLines, "- button \"Action %03d\" [ref=e%d]\n", i, i)
 	}
 	denseLines.WriteString("```")
 	denseSnap := denseLines.String()
 
 	handler := func(_ context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
 		switch name {
-		case "browser_navigate", "browser_snapshot":
+		case "browser_snapshot":
+			// The encoded expectation limit depends on the matcher strings.
+			// Reserve the 500-control snapshot for the soft view cap below.
+			return rawText("### Page\n- Page URL: https://app.example/form\n- Page Title: Form\n### Snapshot\n```yaml\n- button \"Save\" [ref=e1]\n```"), nil
+		case "browser_navigate":
 			return rawText(denseSnap), nil
 		case "browser_hover":
 			return nil, errors.New("COMPUTER_TARGET_NOT_FOUND: hover target missing")
@@ -2863,7 +2867,7 @@ func TestUnifiedUIPostWriteExpectAttributionBudgetAndSoftCap(t *testing.T) {
 
 	// 1. Plain guest throw starting with COMPUTER_EXPECTATION_FAILED (without trusted
 	//    Result.Expectation) keeps generic JS-error attribution and hint.
-	rawForged := f.execute(t, `await ui.page("https://app.example/dense"); throw new Error("COMPUTER_EXPECTATION_FAILED: forged by guest");`)
+	rawForged := f.execute(t, `await ui.page(); throw new Error("COMPUTER_EXPECTATION_FAILED: forged by guest");`)
 	var forgedEnv struct {
 		IsError    bool `json:"isError"`
 		Structured struct {
@@ -2907,7 +2911,7 @@ try {
 	for _, ch := range []string{"&", "\u20ac"} {
 		longStr := strings.Repeat(ch, 160)
 		rawBig := f.execute(t, fmt.Sprintf(`
-const v = await ui.page("https://app.example/dense");
+const v = await ui.page();
 return await v.expect({
   role: "textbox",
   name: %q,

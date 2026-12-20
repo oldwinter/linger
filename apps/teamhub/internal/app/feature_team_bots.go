@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentsendmessage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
@@ -106,7 +107,13 @@ func (a *App) attachTeamBotPublicChannelGuard() {
 	if a.agentSendMessages == nil || a.teamBots == nil {
 		return
 	}
-	a.agentSendMessages.SetPublicChannelGuard(func(ctx context.Context, tenantID, agentActorID, roomID, candidateBody string) (string, bool, bool, error) {
+	sender, ok := a.agentSendMessages.(interface {
+		SetPublicChannelGuard(agentsendmessage.PublicChannelGuard)
+	})
+	if !ok {
+		return
+	}
+	sender.SetPublicChannelGuard(func(ctx context.Context, tenantID, agentActorID, roomID, candidateBody string) (string, bool, bool, error) {
 		sanitized, modified, err := a.teamBots.CheckAgentPublicRoomMessage(ctx, tenantID, agentActorID, roomID, candidateBody)
 		if errors.Is(err, teambot.ErrPublicChannelLeakBlocked) {
 			return "", false, true, nil

@@ -2599,11 +2599,7 @@ function Library({
       )}
 
       {dialog?.kind === "advanced" ? (
-        <AdvancedDialog
-          onClose={() => setDialog(null)}
-          tenantId={tenantId}
-          view={view}
-        />
+        <AdvancedDialog onClose={() => setDialog(null)} view={view} />
       ) : null}
       {dialog?.kind === "updateDriver" ? (
         <UpdateDriverDialog

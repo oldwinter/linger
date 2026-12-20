@@ -19,6 +19,7 @@ var (
 	ErrForbidden            = errors.New("typed card decision forbidden")
 	ErrInvalid              = errors.New("typed card command invalid")
 	ErrConflict             = errors.New("typed card state conflict")
+	ErrRunStopped           = errors.New("source run was stopped")
 	ErrIdempotencyConflict  = errors.New("typed card idempotency key reused")
 	ErrRuntimeModelRequired = errors.New("typed card runtime model required")
 	// ErrAssigneeNotMember is the ErrInvalid a caller can name: the card's

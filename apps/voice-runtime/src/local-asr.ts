@@ -1517,6 +1517,7 @@ class LocalASRStream implements ASRStream {
             endOffsetMs: targetEndMs,
             committedThroughMs: targetEndMs,
             text,
+            ...(result.language ? { language: result.language } : {}),
           });
           this.maxFinalEndMs = Math.max(this.maxFinalEndMs, targetEndMs);
           this.lastProgressMs = Math.max(this.lastProgressMs, targetEndMs);

@@ -49,6 +49,26 @@ type antigravityExecutableTracker struct {
 	path string
 }
 
+func antigravityExecutablePathFromDiscovery(result provider.DiscoveryResult) string {
+	for _, diag := range result.Diagnostics {
+		if diag.Type != "antigravity" {
+			continue
+		}
+		switch diag.Status {
+		case "ready", "authentication_required":
+			if diag.ExecutablePath != "" {
+				return diag.ExecutablePath
+			}
+			return result.Installations["antigravity"].ExecutablePath
+		case "error":
+			return diag.ExecutablePath
+		default:
+			return ""
+		}
+	}
+	return result.Installations["antigravity"].ExecutablePath
+}
+
 func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
 	nextPath := next.Installations["antigravity"].ExecutablePath
 	t.mu.Lock()

@@ -24,6 +24,7 @@ import {
 import {
   type AgentInput,
   type AgentProvider,
+  type ProviderPresencePrepareOptions,
   type ProviderSessionOptions,
   type ProviderRunContext,
   type RuntimeSession,
@@ -1474,9 +1475,17 @@ class SynchronizedContextProvider implements AgentProvider {
     }
   }
 
-  prepareForPresence(session: RuntimeSession): void {
-    if (!this.#healthSignal.aborted)
-      this.#provider.prepareForPresence?.(session);
+  prepareForPresence(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void {
+    if (!this.#healthSignal.aborted) {
+      if (options !== undefined) {
+        this.#provider.prepareForPresence?.(session, options);
+      } else {
+        this.#provider.prepareForPresence?.(session);
+      }
+    }
   }
 
   async createSession(

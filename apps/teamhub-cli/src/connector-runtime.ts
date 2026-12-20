@@ -1,4 +1,5 @@
 import path from "node:path";
+import { realpath } from "node:fs/promises";
 import {
   operationHeaders,
   teamHubData,
@@ -37,6 +38,45 @@ import {
 } from "@linger/service-kit/prompt-fence";
 
 export type { Json };
+
+async function canonicalPath(filename: string): Promise<string> {
+  const missing: string[] = [];
+  let cursor = path.resolve(filename);
+  while (true) {
+    try {
+      const base = await realpath(cursor);
+      return path.join(base, ...missing);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) throw error;
+      missing.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+async function isOutputPathError(
+  error: unknown,
+  output: unknown,
+): Promise<boolean> {
+  if (
+    typeof output !== "string" ||
+    !fileSystemError(error) ||
+    error.path === undefined
+  )
+    return false;
+  const [canonicalParent, canonicalError] = await Promise.all([
+    canonicalPath(path.dirname(output)),
+    canonicalPath(error.path),
+  ]);
+  const relative = path.relative(canonicalParent, canonicalError);
+  return (
+    relative === "" ||
+    (!relative.startsWith("..") && !path.isAbsolute(relative))
+  );
+}
+
 export interface ConnectorBinding {
   slug: string;
   version: string;
@@ -467,13 +507,7 @@ export function connectorDefinition(spec: ConnectorSpec): CommandDefinition {
         // rejects the command instead of leaving its outcome unknown.
         if (!runtime.writeAttempts) {
           // A failed save names --output; any other file stays generic.
-          const output =
-            typeof input.output === "string" &&
-            fileSystemError(error) &&
-            error.path !== undefined &&
-            path
-              .resolve(error.path)
-              .startsWith(path.dirname(path.resolve(input.output)));
+          const output = await isOutputPathError(error, input.output);
           const failure = !fileSystemError(error)
             ? new CliError(
                 "internal_error",

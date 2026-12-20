@@ -37,9 +37,13 @@ type RuntimeMonitorOptions struct {
 	// to at most one per tick to avoid parallel cold-start contention. Zero
 	// disables ready-state throttling.
 	ReadyRefreshInterval time.Duration
-	OnChanged            func(DiscoveryResult) error
-	OnError              func(error)
-	Discover             func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
+	// SteadyAuthRefreshEveryTicks throttles ready-runtime auth probes when set.
+	SteadyAuthRefreshEveryTicks map[string]int
+	// OnAntigravityCredentialsChanged observes local credential fingerprint changes.
+	OnAntigravityCredentialsChanged func()
+	OnChanged                       func(DiscoveryResult) error
+	OnError                         func(error)
+	Discover                        func(context.Context, DiscoveryOptions) (DiscoveryResult, error)
 	// TerminalEnvironment caches the login-shell PATH across full discovery
 	// ticks when Discover is nil. When nil, the monitor creates its own cache.
 	TerminalEnvironment *TerminalEnvironmentCache
@@ -507,6 +511,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 						onlyUrgent,
 						stabilityWindow,
 						authStarted,
+						options.SteadyAuthRefreshEveryTicks,
+						tick,
 					)
 					if err == nil {
 						for _, kind := range authProbed {
@@ -631,15 +637,23 @@ func publishedReady(current, published DiscoveryResult, runtimeType string) bool
 	return false
 }
 
-func retainReadyRuntimesDuringTransientFailures(current, published, next DiscoveryResult, failures map[string]int, envChanged bool) DiscoveryResult {
+func retainReadyRuntimesDuringTransientFailures(current, published, next DiscoveryResult, failures map[string]int, envChanged bool, skipped ...map[string]bool) DiscoveryResult {
 	diagnostics := append([]RuntimeDiagnostic(nil), next.Diagnostics...)
+	var skippedTypes map[string]bool
+	if len(skipped) > 0 {
+		skippedTypes = skipped[0]
+	}
 	for index := range diagnostics {
+		if skippedTypes != nil && skippedTypes[diagnostics[index].Type] {
+			continue
+		}
 		previous := findRuntimeDiagnostic(current.Diagnostics, diagnostics[index].Type)
 		if previous == nil {
 			delete(failures, diagnostics[index].Type)
 			continue
 		}
-		sameExecutable := !runtimeExecutableChanged(*previous) && previous.ExecutablePath == diagnostics[index].ExecutablePath
+		antigravityVersionChanged := diagnostics[index].Type == "antigravity" && previous.Version != "" && diagnostics[index].Version != "" && previous.Version != diagnostics[index].Version
+		sameExecutable := !runtimeExecutableChanged(*previous) && previous.ExecutablePath == diagnostics[index].ExecutablePath && !antigravityVersionChanged
 		// An inconclusive probe timeout on a previously verified ready Runtime
 		// proves slowness rather than logout: retain the cached ready state
 		// with degraded provenance while backoff schedules retries. A definite
@@ -1100,7 +1114,7 @@ func RefreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, 
 }
 
 func refreshRuntimeAuthentication(ctx context.Context, current DiscoveryResult, options DiscoveryOptions, retryFailed bool) (DiscoveryResult, error) {
-	result, _, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now())
+	result, _, _, err := refreshRuntimeAuthenticationScheduled(ctx, current, options, retryFailed, nil, nil, nil, nil, nil, 0, true, false, 0, time.Now(), nil, 0)
 	return result, err
 }
 
@@ -1122,6 +1136,8 @@ func refreshRuntimeAuthenticationScheduled(
 	onlyUrgent bool,
 	stabilityWindow time.Duration,
 	now time.Time,
+	steadyAuthRefreshEveryTicks map[string]int,
+	tick int,
 ) (DiscoveryResult, []string, map[string]time.Time, error) {
 	diagnostics := append([]RuntimeDiagnostic(nil), current.Diagnostics...)
 	var (
@@ -1186,6 +1202,12 @@ func refreshRuntimeAuthenticationScheduled(
 		if !isUrgent && backoff.shouldSkip(diagnostic.Type, now) {
 			continue
 		}
+		if !isUrgent && diagnostic.Status == "ready" {
+			every := steadyAuthRefreshEveryTicks[diagnostic.Type]
+			if every > 1 && tick%every != 0 {
+				continue
+			}
+		}
 		if readyRefreshInterval > 0 && !isUrgent && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
 			if !allowRoutineReadyRefresh || index != selectedHealthyIdx {
 				continue
@@ -1235,7 +1257,11 @@ func refreshRuntimeAuthenticationScheduled(
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {
 			previousModels := diagnostic.Models
-			catalogCtx, cancel := context.WithTimeout(ctx, boundedAuthTimeout(options.Timeout))
+			catalogBudget := boundedAuthTimeout(options.Timeout)
+			if diagnostic.Type == "antigravity" {
+				catalogBudget = boundedAntigravityAuthTimeout(options.Timeout)
+			}
+			catalogCtx, cancel := context.WithTimeout(ctx, catalogBudget)
 			diagnostic.Models, diagnostic.ModelCatalogError = probedRuntimeModels(catalogCtx, diagnostic.Type, diagnostic.ExecutablePath, environment, outcome, options.TempBase)
 			if diagnostic.ModelCatalogError == "" {
 				carryOrResolveModelLinks(catalogCtx, diagnostic.Type, environment, previousModels, diagnostic.Models)

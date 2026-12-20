@@ -1,6 +1,6 @@
 # Terminal Experience Benchmark: Alma & Herdr vs. LingerX
 
-Date: 2026-12-15  
+Date: 2026-12-15
 Scope: Primary-source architecture study of **Alma** (`alma.now`), **Herdr App** (`herdrdev/herdr-app`), and **Herdr Core** (`herdrdev/herdr-core` v0.1.21), paired with live quantitative measurements of **LingerX** Web & Desktop Terminal Workspace (`apps/web/src/features/herdr-core/`, `apps/desktop/src/main/herdr-core/`, `apps/computer/local-daemon/internal/linger/herdrcore/`).
 
 ---

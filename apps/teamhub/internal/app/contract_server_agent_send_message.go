@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,12 @@ const (
 	agentSendMessageRequestMaxBytes = 5 << 20
 	duplicateMessageErrorText       = "A visibly identical message was already sent to this Inbox during the current Run. Do not repeat acknowledgements or status updates; deliver concrete work or the final answer, delegate background work with teamhub task create, or finish the turn."
 )
+
+type agentSendMessageService interface {
+	Send(context.Context, string, agentsendmessage.Input) (agentsendmessage.Result, error)
+	CreateTeamMd(context.Context, string, agentsendmessage.CreateTeamMdInput) (agentsendmessage.TeamMdResult, error)
+	PostComputerScreenshot(context.Context, string, agentsendmessage.ComputerScreenshotInput) (agentsendmessage.ComputerScreenshotResult, error)
+}
 
 func (a *App) writeInvalidAgentSendMessage(c *gin.Context) {
 	a.writeAgentAPIError(

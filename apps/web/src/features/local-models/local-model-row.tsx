@@ -32,6 +32,7 @@ import {
   type ModelIssue,
   type VariantRowControls,
 } from "./local-model-details";
+import { blockedStatusMessage } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
   LocalModel,
@@ -50,9 +51,9 @@ import {
   isModelOnComputer,
   isStandbyNoRoomModel,
   joinList,
+  memoryReclaimable,
   modelBaseName,
   quantFidelityMeta,
-  type BlockedReason,
   type ModelEntry,
   type ModelRecommendation,
   type ModelStatus,
@@ -81,16 +82,6 @@ function rowTone(status: ModelStatus, expanded: boolean): string {
   }
   return cn(expanded ? "bg-muted/[0.14]" : "bg-card hover:bg-muted/30");
 }
-
-/**
- * The status word every row shows under its name, with the dot that colors
- * it. Models not on the Computer carry no dot, like an unconnected Connector.
- */
-const blockedLabels: Record<BlockedReason, Message<string>> = {
-  disk: m.blockedDisk,
-  too_large: m.blockedTooLarge,
-  unsupported: m.blockedUnsupported,
-};
 
 const issueTone: Record<ModelIssue["tone"], string> = {
   danger: "text-app-danger",
@@ -465,6 +456,8 @@ export function ModelRow({
   // A stopped model the Agents use resumes; one no Agent uses, or one short
   // of memory (which may never have run), starts, as its info icon says.
   const resumable = status === "idle" && agentsUse && !standbyNoRoom;
+  const reclaimable =
+    status === "unavailable" && memoryReclaimable(view, model);
   const tag = ending
     ? {
         dot: statusTags[status].dot,
@@ -476,7 +469,7 @@ export function ModelRow({
       : standbyNoRoom
         ? { dot: "bg-app-warning", label: m.statusNotEnoughMemory }
         : status === "unavailable"
-          ? { label: blockedLabels[blockedReason(model)] }
+          ? { label: blockedStatusMessage(model, reclaimable) }
           : status === "idle"
             ? {
                 dot: "bg-muted-foreground/60",

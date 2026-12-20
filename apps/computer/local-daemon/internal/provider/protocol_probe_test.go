@@ -26,6 +26,7 @@ const (
 	testAgyProtocolTraceEnv        = "LINGER_TEST_AGY_PROTOCOL_TRACE"
 	testAgyPruneBaseEnv            = "LINGER_TEST_AGY_PRUNE_BASE"
 	testAgyProtocolModeFileEnv     = "LINGER_TEST_AGY_PROTOCOL_MODE_FILE"
+	testAgyProtocolVersionFileEnv  = "LINGER_TEST_AGY_PROTOCOL_VERSION_FILE"
 	testAgyProtocolSetConfigFile   = "LINGER_TEST_AGY_SET_CONFIG_FILE"
 	testAgyProtocolRewriteTokenEnv = "LINGER_TEST_AGY_REWRITE_TOKEN"
 )
@@ -49,6 +50,18 @@ func captureProbeLog(t *testing.T) *bytes.Buffer {
 
 func runAgyProtocolHelper(metaPath string, args []string) int {
 	if len(args) == 1 && args[0] == "--version" {
+		if versionFile := os.Getenv(testAgyProtocolVersionFileEnv); versionFile != "" {
+			if rawVersion, err := os.ReadFile(versionFile); err == nil {
+				version := strings.TrimSpace(string(rawVersion))
+				if version == "error" {
+					return 2
+				}
+				if version != "" {
+					fmt.Println(version)
+					return 0
+				}
+			}
+		}
 		fmt.Println("agy 1.5.12")
 		return 0
 	}

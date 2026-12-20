@@ -54,6 +54,7 @@ import {
   type RuntimeHistoryOptions,
 } from "./history.js";
 import { AgentLifecycleCoordinator } from "./lifecycle-coordinator.js";
+import type { ProviderPresencePrepareOptions } from "./provider.js";
 import {
   ConcurrencyLimiter,
   type ContextPreparationOutcome,
@@ -770,6 +771,7 @@ export class ExecutorRegistry<
   prepareContextForPresence(
     ref: Readonly<ExecutionContextRef>,
     claim: () => Promise<ExecutionContextRecord | null>,
+    options?: ProviderPresencePrepareOptions,
   ): void {
     this.#assertOpen();
     const presencePreparation = this.#presencePreparation;
@@ -798,7 +800,13 @@ export class ExecutorRegistry<
           return;
         const record = await claim();
         if (record)
-          await this.#prepareContext(record.ref, queuedAt, "room_presence");
+          await this.#prepareContext(
+            record.ref,
+            queuedAt,
+            "room_presence",
+            undefined,
+            options,
+          );
       }),
     );
     this.#trackBackground(
@@ -1514,6 +1522,7 @@ export class ExecutorRegistry<
     queuedAt = Date.now(),
     source: PreparationSource = "room_preparation",
     admitsRuntime?: (runtime: Readonly<TRuntimeSettings>) => boolean,
+    presenceOptions?: ProviderPresencePrepareOptions,
   ): Promise<ContextPreparationOutcome> {
     const preparationStartedAt = Date.now();
     const queueWaitMs = preparationStartedAt - queuedAt;
@@ -1527,14 +1536,41 @@ export class ExecutorRegistry<
     ) {
       return { status: "skipped" };
     }
-    const record = await this.#contextStore.get(ref);
-    // A presence hint may also target a used Context, or one restored as
-    // active whose Runtime was deferred; only an already warm Runtime is skipped.
-    if (presence && this.#hasReadyRuntime(key)) {
-      this.#renewIdleOnPresence(key);
-      // Advisory: the executor decides whether the Provider needs an early start.
-      this.#contexts.get(key)!.prestartProviderForPresence();
-      return { status: "skipped" };
+    let record = await this.#contextStore.get(ref);
+    // A presence hint may also target a used Context, a suspended/cold loaded
+    // Context, or one restored as active whose Runtime was deferred; only an
+    // already warm, up-to-date Runtime is skipped.
+    if (presence) {
+      const existing = this.#contexts.get(key);
+      if (existing) {
+        if (!(await this.#isSuperseded(existing))) {
+          if (this.#hasReadyRuntime(key)) {
+            this.#renewIdleOnPresence(key);
+            // Advisory: the executor decides whether the Provider needs an early start.
+            existing.prestartProviderForPresence(presenceOptions);
+            return { status: "skipped" };
+          }
+        } else {
+          if (existing.canRefreshConfiguration()) {
+            if (existing.isBusy() || existing.hasActiveTransitions) {
+              return { status: "skipped" };
+            }
+            const invalidated = await existing.invalidateAdmissionIf(
+              () =>
+                existing.canRefreshConfiguration() &&
+                !existing.isBusy() &&
+                !existing.hasActiveTransitions &&
+                existing.admissionFailure() === null,
+            );
+            if (!invalidated) return { status: "skipped" };
+            await this.#disposeLoadedContext(existing);
+          } else {
+            const replaced = await this.#replaceSupersededIdleContext(existing);
+            if (!replaced) return { status: "skipped" };
+          }
+          record = await this.#contextStore.get(ref);
+        }
+      }
     }
     if (restart && this.#hasReadyRuntime(key)) return { status: "skipped" };
     if (!record) return { status: "skipped" };
@@ -1600,7 +1636,7 @@ export class ExecutorRegistry<
         bootstrap,
         source,
       });
-      if (presence) context.prestartProviderForPresence();
+      if (presence) context.prestartProviderForPresence(presenceOptions);
       return { status: "restored" };
     } catch (error) {
       // Real input takes over the active intention synchronously. A background

@@ -3070,7 +3070,7 @@ export interface paths {
     put?: never;
     /**
      * Report that the current Human is in this Room.
-     * @description Best-effort hint that pre-activates, on their online Local Computers, the Meta Contexts that this Room's next message would wake, so the Provider process is ready before the message is sent. Nothing is persisted, repeated calls inside the per-process throttle window are ignored, and a dropped hint only means the next message starts the Runtime as usual.
+     * @description Best-effort hint that pre-activates, on their online Local Computers, the Meta Contexts that this Room's next message would wake, so the Provider process is ready before the message is sent. When intent is compose, single-Agent Rooms may also request ephemeral prefix warm-up on supporting Local Computers. Nothing is persisted, repeated calls inside the per-process throttle window are ignored, and a dropped hint only means the next message starts the Runtime as usual.
      */
     post: operations["notifyRoomPresence"];
     delete?: never;
@@ -11436,10 +11436,12 @@ export interface components {
       | "ENTERPRISE_ROLE_FORBIDDEN"
       | "ENTERPRISE_SSO_STATE_INVALID"
       | "ENTERPRISE_NOT_IMPLEMENTED";
-    /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. These packets only steer the conversation and never authorize writes. */
+    /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. language supplies the interface language for spoken notices when recognition cannot identify the language. These packets only steer the conversation and never authorize writes. */
     VoiceLiveClientEvent: {
       /** @enum {string} */
-      type: "tool_result" | "context" | "audio_stats";
+      type: "tool_result" | "context" | "audio_stats" | "language";
+      /** @enum {string} */
+      language?: "en" | "zh-CN";
       call_id?: string;
       text?: string;
       audio?: components["schemas"]["VoiceLiveAudioStats"];
@@ -11469,6 +11471,8 @@ export interface components {
       interrupted?: boolean;
       /** @description On reply_done, timeout_before_tool or timeout_after_tool asks the client to append a localized notice that speech could not deliver. A timeout after a tool call does not imply the action failed. */
       code?: string;
+      /** @description On a reply_done timeout, the localized notice that could not play. Append it once to the caption only. When absent, localize code on the client. */
+      timeout_notice?: string;
     };
     DocumentOpenResult: {
       document: components["schemas"]["Document"];
@@ -17264,6 +17268,8 @@ export interface components {
       app_key: string;
       account?: string;
       connection_id?: components["schemas"]["Id"];
+      /** @description Whether approving an already-active connection on this card may also save "always_allow" for future non-destructive workspace writes. */
+      can_remember_active?: boolean;
     };
     /** @description The view of a provider_key decision: the deployment has no Composio API key, which every Connected App needs. app_key names the app the Agent wanted, when its command said. Saving a key answers it configured. */
     ProviderKeyDecisionView: {
@@ -17401,6 +17407,8 @@ export interface components {
       status: components["schemas"]["DecisionStatus"];
       /** @description What the run returned or why it did not run, after it finished. */
       outcome?: string;
+      /** @description Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user). */
+      outcome_code?: string;
       /** @description When a pending card expires; absent for a card that waits until it is answered. For an approved runtime_permission, when the approval lapses. */
       expires_at?: components["schemas"]["Timestamp"];
       /** @description Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card. */
@@ -17556,6 +17564,8 @@ export interface components {
       routine_name?: string;
       /** @description Formal Message in this Room that this Message directly answers. */
       reply_to_message_id?: components["schemas"]["Id"];
+      /** @description Present and true on an interim Agent progress Message while the Agent is still working (such as --continuing updates or throttled Computer Use progress screenshots); Web keeps these attachments inline instead of auto-opening the side panel. */
+      continues?: boolean;
       /** @description Shared Thread rooted at this parent-timeline Message. Omitted until the Thread room exists. */
       thread?: components["schemas"]["MessageThreadSummary"];
       /** @description Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions. */
@@ -33410,7 +33420,17 @@ export interface operations {
       };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody?: {
+      content: {
+        "application/json": {
+          /**
+           * @default browse
+           * @enum {string}
+           */
+          intent?: "browse" | "compose";
+        };
+      };
+    };
     responses: {
       /** @description Hint accepted, throttled, or nothing to pre-activate. */
       204: {
@@ -33419,6 +33439,7 @@ export interface operations {
         };
         content?: never;
       };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
