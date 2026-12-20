@@ -77,7 +77,15 @@ public actor MockCoreBridge: CoreBridgeClient {
     public var discovered: [DiscoveredHostDTO]
     public var companionDevices: [CompanionDeviceDTO]
     public var roomsByHost: [String: [RoomListItemDTO]]
+    public var messagesByRoom: [String: [MessageDTO]] = [:]
+    public var organizationByHost: [String: RoomSidebarOrganizationDTO] = [:]
+    public var workingRoomsByHost: [String: [String: Bool]] = [:]
     public var decisionsByHost: [String: [PendingDecisionDTO]]
+    public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var skills: [SkillManifestDTO] = [
+        SkillManifestDTO(skillId: "sk_weekly", name: "weekly-report", packageName: "ops", description: "Draft structured weekly progress summary"),
+        SkillManifestDTO(skillId: "sk_audit", name: "code-review", packageName: "dev", description: "Audit changes for safety and edge cases"),
+    ]
     public var routeDiagnostics: RouteDiagnosticsDTO?
     public var diagnosticsText: String = "LingerX iOS Diagnostics\nRoute: LAN Direct (9 ms)\nTLS: SPKI Pinned"
     public var nextErrorByAction: [String: (code: String, message: String)] = [:]
@@ -368,6 +376,162 @@ public actor MockCoreBridge: CoreBridgeClient {
             if let deviceId = payload?.objectValue?["device_id"]?.stringValue {
                 companionDevices.removeAll { $0.deviceId == deviceId }
             }
+        case "rooms.sendMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let text = payload?.objectValue?["text"]?.stringValue ?? ""
+            let replyTo = payload?.objectValue?["reply_to_id"]?.stringValue
+            let uploadIds = payload?.objectValue?["upload_ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let seq = Int64((messagesByRoom[roomId]?.count ?? 0) + 1)
+            let attachments = uploadIds.enumerated().map { idx, upId in
+                MessageAttachmentDTO(
+                    documentId: "doc_\(upId)",
+                    documentVersionId: "dv_\(upId)",
+                    filename: "attachment_\(idx + 1).png",
+                    mediaType: "image/png",
+                    sizeBytes: 2048
+                )
+            }
+            let author = ActorRefDTO(
+                id: "act_\(activeHost?.accountId ?? "demo")",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "human",
+                displayName: activeHost?.name ?? "You"
+            )
+            let msg = MessageDTO(
+                id: "msg_mock_\(rev)",
+                tenantId: activeHost?.tenantId ?? "",
+                roomId: roomId,
+                roomSeq: seq,
+                author: author,
+                rawMessage: text,
+                attachments: attachments,
+                replyToMessageId: replyTo,
+                createdAt: ISO8601DateFormatter().string(from: Date())
+            )
+            messagesByRoom[roomId, default: []].append(msg)
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].latestMessage = LatestMessageSummaryDTO(
+                    id: msg.id,
+                    roomSeq: seq,
+                    rawMessage: text.isEmpty ? "[\(attachments.count) attachment(s)]" : text,
+                    author: author,
+                    createdAt: msg.createdAt
+                )
+                roomsByHost[hid]?[idx].unreadMessageCount = 0
+                roomsByHost[hid]?[idx].updatedAt = msg.createdAt
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["message": (try? JSONValue.from(msg)) ?? .null]))
+        case "rooms.togglePin":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let pinned = payload?.objectValue?["pinned"]?.boolValue ?? false
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].pinnedAt = pinned ? ISO8601DateFormatter().string(from: Date()) : nil
+            }
+        case "rooms.markRead":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].unreadMessageCount = 0
+            }
+        case "rooms.markAllRead":
+            if let hid = activeHost?.id, var list = roomsByHost[hid] {
+                for idx in list.indices { list[idx].unreadMessageCount = 0 }
+                roomsByHost[hid] = list
+            }
+        case "rooms.setParticipation":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let status = payload?.objectValue?["status"]?.stringValue ?? "joined"
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].participation = status
+            }
+        case "rooms.archive":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let archived = payload?.objectValue?["archived"]?.boolValue ?? false
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].archivedAt = archived ? ISO8601DateFormatter().string(from: Date()) : nil
+            }
+        case "rooms.create":
+            let name = payload?.objectValue?["name"]?.stringValue ?? "New Room"
+            let desc = payload?.objectValue?["description"]?.stringValue
+            let newRoom = RoomListItemDTO(
+                id: "room_mock_\(rev)",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "group",
+                name: name,
+                description: desc,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            if let hid = activeHost?.id {
+                roomsByHost[hid, default: []].insert(newRoom, at: 0)
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["room": (try? JSONValue.from(newRoom)) ?? .null]))
+        case "rooms.openDirect":
+            let peerId = payload?.objectValue?["peer_actor_id"]?.stringValue ?? "act_peer"
+            let newRoom = RoomListItemDTO(
+                id: "room_dm_\(peerId)",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "direct",
+                name: peerId,
+                directPeer: ActorRefDTO(id: peerId, tenantId: activeHost?.tenantId ?? "", kind: "agent", displayName: peerId),
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            if let hid = activeHost?.id,
+               !(roomsByHost[hid]?.contains(where: { $0.id == newRoom.id }) ?? false)
+            {
+                roomsByHost[hid, default: []].insert(newRoom, at: 0)
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["room": (try? JSONValue.from(newRoom)) ?? .null]))
+        case "rooms.uploadAttachment":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let filename = payload?.objectValue?["filename"]?.stringValue ?? "upload.bin"
+            let mediaType = payload?.objectValue?["media_type"]?.stringValue ?? "application/octet-stream"
+            let up = MessageAttachmentUploadDTO(
+                id: "up_mock_\(rev)",
+                roomId: roomId,
+                filename: filename,
+                mediaType: mediaType,
+                sizeBytes: 1024,
+                status: "ready"
+            )
+            return ActionResponseDTO(
+                id: id,
+                ok: true,
+                rev: rev,
+                data: try? JSONValue.from(UploadAttachmentResponseDTO(upload: up, demo: true))
+            )
+        case "rooms.pinMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            pinnedMessageIdsByRoom[roomId, default: []].insert(msgId)
+        case "rooms.unpinMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            pinnedMessageIdsByRoom[roomId, default: []].remove(msgId)
+        case "rooms.openThread":
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            let resp = OpenThreadResponseDTO(threadRoomId: "thread_\(msgId)", demo: true)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "rooms.setSortMode":
+            let mode = payload?.objectValue?["sort_mode"]?.stringValue ?? "default"
+            if let hid = activeHost?.id {
+                var org = organizationByHost[hid] ?? RoomSidebarOrganizationDTO()
+                org.sortMode = mode
+                organizationByHost[hid] = org
+            }
+        case "rooms.inspect":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let room = activeHost.flatMap { roomsByHost[$0.id]?.first(where: { $0.id == roomId }) }
+            let inspect = RoomInspectDTO(roomId: roomId, room: room, pins: messagesByRoom[roomId]?.filter { pinnedMessageIdsByRoom[roomId]?.contains($0.id) == true } ?? [])
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(inspect))
         default:
             break
         }
@@ -434,9 +598,35 @@ public actor MockCoreBridge: CoreBridgeClient {
             data["discovered"] = encoded
         }
         if scopes.contains("rooms") {
-            let scope = RoomsScopeDTO(rooms: currentRooms, pendingDecisions: currentDecisions)
+            let org = current.flatMap { organizationByHost[$0.id] } ?? RoomSidebarOrganizationDTO()
+            let working = current.flatMap { workingRoomsByHost[$0.id] } ?? [:]
+            let scope = RoomsScopeDTO(
+                rooms: currentRooms,
+                organization: org,
+                workingRoomIds: working,
+                pendingDecisions: currentDecisions
+            )
             if let encoded = try? JSONValue.from(scope) {
                 data["rooms"] = encoded
+            }
+        }
+        for scopeName in scopes where scopeName.hasPrefix("room:") {
+            let rid = String(scopeName.dropFirst("room:".count))
+            let roomObj = currentRooms.first { $0.id == rid }
+            let detail = RoomDetailScopeDTO(
+                roomId: rid,
+                room: roomObj,
+                messages: messagesByRoom[rid] ?? [],
+                hasMore: false
+            )
+            if let encoded = try? JSONValue.from(detail) {
+                data[scopeName] = encoded
+            }
+        }
+        if scopes.contains("library") {
+            let scope = LibraryScopeDTO(skillManifests: skills)
+            if let encoded = try? JSONValue.from(scope) {
+                data["library"] = encoded
             }
         }
         if scopes.contains("live") {

@@ -1570,29 +1570,58 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let tenantId: String
     public let kind: String
-    public let name: String
-    public let description: String?
+    public var name: String
+    public var description: String?
+    public let createdBy: ActorRefDTO?
     public let directPeer: ActorRefDTO?
+    public let directPeerActive: Bool?
+    public let parentRoomId: String?
+    public let rootMessageId: String?
+    public let sideChatOfRoomId: String?
+    public var participation: String?
     public let memberPreview: [ActorRefDTO]
-    public let latestMessage: LatestMessageSummaryDTO?
-    public let unreadMessageCount: Int64
-    public let pinnedAt: String?
-    public let updatedAt: String?
+    public var latestMessage: LatestMessageSummaryDTO?
+    public var latestRoomSeq: Int64
+    public var readThroughRoomSeq: Int64
+    public var unreadMessageCount: Int64
+    public var unreadMentionCount: Int64
+    public var pinnedAt: String?
+    public var archivedAt: String?
+    public let createdAt: String?
+    public var updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
         case tenantId = "tenant_id"
         case kind, name, description
+        case createdBy = "created_by"
         case directPeer = "direct_peer"
+        case directPeerActive = "direct_peer_active"
+        case parentRoomId = "parent_room_id"
+        case rootMessageId = "root_message_id"
+        case sideChatOfRoomId = "side_chat_of_room_id"
+        case participation
         case memberPreview = "member_preview"
         case latestMessage = "latest_message"
+        case latestRoomSeq = "latest_room_seq"
+        case readThroughRoomSeq = "read_through_room_seq"
         case unreadMessageCount = "unread_message_count"
+        case unreadMentionCount = "unread_mention_count"
         case pinnedAt = "pinned_at"
+        case archivedAt = "archived_at"
+        case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
 
-    public var isPinned: Bool { !(pinnedAt ?? "").isEmpty }
+    public var isPinned: Bool { !(pinnedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public var isArchived: Bool { !(archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public var isLeft: Bool { participation?.lowercased() == "left" }
     public var isDirect: Bool { kind.lowercased() == "direct" }
+    public var isGroup: Bool {
+        let lower = kind.lowercased()
+        return lower == "group" || lower == "room"
+    }
+    public var isThread: Bool { kind.lowercased() == "thread" }
 
     public init(
         id: String,
@@ -1600,11 +1629,22 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
         kind: String = "group",
         name: String,
         description: String? = nil,
+        createdBy: ActorRefDTO? = nil,
         directPeer: ActorRefDTO? = nil,
+        directPeerActive: Bool? = nil,
+        parentRoomId: String? = nil,
+        rootMessageId: String? = nil,
+        sideChatOfRoomId: String? = nil,
+        participation: String? = nil,
         memberPreview: [ActorRefDTO] = [],
         latestMessage: LatestMessageSummaryDTO? = nil,
+        latestRoomSeq: Int64 = 0,
+        readThroughRoomSeq: Int64 = 0,
         unreadMessageCount: Int64 = 0,
+        unreadMentionCount: Int64 = 0,
         pinnedAt: String? = nil,
+        archivedAt: String? = nil,
+        createdAt: String? = nil,
         updatedAt: String? = nil
     ) {
         self.id = id
@@ -1612,11 +1652,22 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
         self.kind = kind
         self.name = name
         self.description = description
+        self.createdBy = createdBy
         self.directPeer = directPeer
+        self.directPeerActive = directPeerActive
+        self.parentRoomId = parentRoomId
+        self.rootMessageId = rootMessageId
+        self.sideChatOfRoomId = sideChatOfRoomId
+        self.participation = participation
         self.memberPreview = memberPreview
         self.latestMessage = latestMessage
+        self.latestRoomSeq = latestRoomSeq
+        self.readThroughRoomSeq = readThroughRoomSeq
         self.unreadMessageCount = unreadMessageCount
+        self.unreadMentionCount = unreadMentionCount
         self.pinnedAt = pinnedAt
+        self.archivedAt = archivedAt
+        self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
 
@@ -1627,11 +1678,22 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
         self.kind = (try? c.decode(String.self, forKey: .kind)) ?? "group"
         self.name = (try? c.decode(String.self, forKey: .name)) ?? ""
         self.description = try? c.decodeIfPresent(String.self, forKey: .description)
+        self.createdBy = try? c.decodeIfPresent(ActorRefDTO.self, forKey: .createdBy)
         self.directPeer = try? c.decodeIfPresent(ActorRefDTO.self, forKey: .directPeer)
+        self.directPeerActive = try? c.decodeIfPresent(Bool.self, forKey: .directPeerActive)
+        self.parentRoomId = try? c.decodeIfPresent(String.self, forKey: .parentRoomId)
+        self.rootMessageId = try? c.decodeIfPresent(String.self, forKey: .rootMessageId)
+        self.sideChatOfRoomId = try? c.decodeIfPresent(String.self, forKey: .sideChatOfRoomId)
+        self.participation = try? c.decodeIfPresent(String.self, forKey: .participation)
         self.memberPreview = (try? c.decode([ActorRefDTO].self, forKey: .memberPreview)) ?? []
         self.latestMessage = try? c.decodeIfPresent(LatestMessageSummaryDTO.self, forKey: .latestMessage)
+        self.latestRoomSeq = (try? c.decode(Int64.self, forKey: .latestRoomSeq)) ?? 0
+        self.readThroughRoomSeq = (try? c.decode(Int64.self, forKey: .readThroughRoomSeq)) ?? 0
         self.unreadMessageCount = (try? c.decode(Int64.self, forKey: .unreadMessageCount)) ?? 0
+        self.unreadMentionCount = (try? c.decode(Int64.self, forKey: .unreadMentionCount)) ?? 0
         self.pinnedAt = try? c.decodeIfPresent(String.self, forKey: .pinnedAt)
+        self.archivedAt = try? c.decodeIfPresent(String.self, forKey: .archivedAt)
+        self.createdAt = try? c.decodeIfPresent(String.self, forKey: .createdAt)
         self.updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 }
@@ -1639,18 +1701,22 @@ public struct RoomListItemDTO: Codable, Sendable, Equatable, Identifiable {
 public struct DecisionCardDTO: Codable, Sendable, Equatable {
     public let decisionId: String
     public let kind: String
-    public let status: String
+    public var status: String
     public let title: String
     public let intent: String?
     public let version: Int64
     public let payloadDigest: String?
+    public var outcome: String?
     public let requester: ActorRefDTO?
+    public let runtimePermission: JSONValue?
 
     enum CodingKeys: String, CodingKey {
         case decisionId = "decision_id"
         case kind, status, title, intent, version
         case payloadDigest = "payload_digest"
+        case outcome
         case requester
+        case runtimePermission = "runtime_permission"
     }
 
     public var isPending: Bool { status.lowercased() == "pending" }
@@ -1663,7 +1729,9 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         intent: String? = nil,
         version: Int64 = 1,
         payloadDigest: String? = nil,
-        requester: ActorRefDTO? = nil
+        outcome: String? = nil,
+        requester: ActorRefDTO? = nil,
+        runtimePermission: JSONValue? = nil
     ) {
         self.decisionId = decisionId
         self.kind = kind
@@ -1672,7 +1740,9 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         self.intent = intent
         self.version = version
         self.payloadDigest = payloadDigest
+        self.outcome = outcome
         self.requester = requester
+        self.runtimePermission = runtimePermission
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1684,7 +1754,9 @@ public struct DecisionCardDTO: Codable, Sendable, Equatable {
         self.intent = try? c.decodeIfPresent(String.self, forKey: .intent)
         self.version = (try? c.decode(Int64.self, forKey: .version)) ?? 1
         self.payloadDigest = try? c.decodeIfPresent(String.self, forKey: .payloadDigest)
+        self.outcome = try? c.decodeIfPresent(String.self, forKey: .outcome)
         self.requester = try? c.decodeIfPresent(ActorRefDTO.self, forKey: .requester)
+        self.runtimePermission = try? c.decodeIfPresent(JSONValue.self, forKey: .runtimePermission)
     }
 }
 
@@ -1733,26 +1805,34 @@ public struct PendingDecisionDTO: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct RoomsScopeDTO: Codable, Sendable, Equatable {
-    public let rooms: [RoomListItemDTO]
-    public let workingRoomIds: [String: Bool]
-    public let pendingDecisions: [PendingDecisionDTO]
-    public let actorAvatars: [String: ResolvedAvatarDTO]
+    public var rooms: [RoomListItemDTO]
+    public var organization: RoomSidebarOrganizationDTO
+    public var workingRoomIds: [String: Bool]
+    public var runningTasksByRoom: [String: [TenantRunningTaskDTO]]
+    public var pendingDecisions: [PendingDecisionDTO]
+    public var actorAvatars: [String: ResolvedAvatarDTO]
 
     enum CodingKeys: String, CodingKey {
         case rooms
+        case organization
         case workingRoomIds = "working_room_ids"
+        case runningTasksByRoom = "running_tasks_by_room"
         case pendingDecisions = "pending_decisions"
         case actorAvatars = "actor_avatars"
     }
 
     public init(
         rooms: [RoomListItemDTO] = [],
+        organization: RoomSidebarOrganizationDTO = RoomSidebarOrganizationDTO(),
         workingRoomIds: [String: Bool] = [:],
+        runningTasksByRoom: [String: [TenantRunningTaskDTO]] = [:],
         pendingDecisions: [PendingDecisionDTO] = [],
         actorAvatars: [String: ResolvedAvatarDTO] = [:]
     ) {
         self.rooms = rooms
+        self.organization = organization
         self.workingRoomIds = workingRoomIds
+        self.runningTasksByRoom = runningTasksByRoom
         self.pendingDecisions = pendingDecisions
         self.actorAvatars = actorAvatars
     }
@@ -1760,7 +1840,9 @@ public struct RoomsScopeDTO: Codable, Sendable, Equatable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.rooms = (try? c.decode([RoomListItemDTO].self, forKey: .rooms)) ?? []
+        self.organization = (try? c.decode(RoomSidebarOrganizationDTO.self, forKey: .organization)) ?? RoomSidebarOrganizationDTO()
         self.workingRoomIds = (try? c.decode([String: Bool].self, forKey: .workingRoomIds)) ?? [:]
+        self.runningTasksByRoom = (try? c.decode([String: [TenantRunningTaskDTO]].self, forKey: .runningTasksByRoom)) ?? [:]
         self.pendingDecisions = (try? c.decode([PendingDecisionDTO].self, forKey: .pendingDecisions)) ?? []
         self.actorAvatars = (try? c.decode([String: ResolvedAvatarDTO].self, forKey: .actorAvatars)) ?? [:]
     }
@@ -1863,22 +1945,26 @@ public struct TenantAgentDTO: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct LibraryScopeDTO: Codable, Sendable, Equatable {
-    public let agents: [TenantAgentDTO]
-    public let actors: [ActorRefDTO]
-    public let actorAvatars: [String: ResolvedAvatarDTO]
+    public var agents: [TenantAgentDTO]
+    public var actors: [ActorRefDTO]
+    public var skillManifests: [SkillManifestDTO]
+    public var actorAvatars: [String: ResolvedAvatarDTO]
 
     enum CodingKeys: String, CodingKey {
         case agents, actors
+        case skillManifests = "skill_manifests"
         case actorAvatars = "actor_avatars"
     }
 
     public init(
         agents: [TenantAgentDTO] = [],
         actors: [ActorRefDTO] = [],
+        skillManifests: [SkillManifestDTO] = [],
         actorAvatars: [String: ResolvedAvatarDTO] = [:]
     ) {
         self.agents = agents
         self.actors = actors
+        self.skillManifests = skillManifests
         self.actorAvatars = actorAvatars
     }
 
@@ -1886,6 +1972,7 @@ public struct LibraryScopeDTO: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.agents = (try? c.decode([TenantAgentDTO].self, forKey: .agents)) ?? []
         self.actors = (try? c.decode([ActorRefDTO].self, forKey: .actors)) ?? []
+        self.skillManifests = (try? c.decode([SkillManifestDTO].self, forKey: .skillManifests)) ?? []
         self.actorAvatars = (try? c.decode([String: ResolvedAvatarDTO].self, forKey: .actorAvatars)) ?? [:]
     }
 }

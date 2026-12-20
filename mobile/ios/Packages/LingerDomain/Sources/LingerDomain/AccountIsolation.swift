@@ -96,6 +96,7 @@ public final class ScopedDraftsStore {
     private let maxDraftChars: Int
     private let maxEditors: Int
     private var editors: [String: Editor] = [:]
+    private var attachmentsByKey: [String: [ComposerUploadItem]] = [:]
     private var accessCounter: UInt64 = 0
 
     public init(
@@ -176,6 +177,33 @@ public final class ScopedDraftsStore {
         ensureEditor(for: key).text
     }
 
+    public func openAttachments(key: String) -> [ComposerUploadItem] {
+        if let cached = attachmentsByKey[key] {
+            return cached
+        }
+        let attKey = "\(key).attachments"
+        guard let data = try? secretStore.get(key: attKey),
+              let decoded = try? CoreBridgeCodec.decoder.decode([ComposerUploadItem].self, from: data)
+        else {
+            return []
+        }
+        attachmentsByKey[key] = decoded
+        return decoded
+    }
+
+    public func setAttachments(key: String, attachments: [ComposerUploadItem]) {
+        let attKey = "\(key).attachments"
+        if attachments.isEmpty {
+            attachmentsByKey.removeValue(forKey: key)
+            try? secretStore.delete(key: attKey)
+        } else {
+            attachmentsByKey[key] = attachments
+            if let data = try? CoreBridgeCodec.encoder.encode(attachments) {
+                try? secretStore.set(key: attKey, value: data)
+            }
+        }
+    }
+
     public func edit(key: String, text: String) {
         let bounded = clampDraft(text)
         let editor = ensureEditor(for: key)
@@ -246,7 +274,7 @@ public final class ScopedDraftsStore {
     }
 
     /// Flushes dirty drafts to secure storage and atomically drops all in-memory editor caches
-    /// (invoked on host/account switch so zero in-memory text carries across targets).
+    /// (invoked on host/account switch so zero in-memory text or attachments carry across targets).
     public func clearMemory() {
         for (key, editor) in editors {
             editor.revision &+= 1
@@ -258,6 +286,7 @@ public final class ScopedDraftsStore {
             }
         }
         editors.removeAll()
+        attachmentsByKey.removeAll()
     }
 
     /// Cancels pending debounced saves and deletes both in-memory & persisted drafts for a host prefix (unpair).
@@ -269,6 +298,9 @@ public final class ScopedDraftsStore {
             editor.saveTask = nil
             editor.pendingText = nil
             editors.removeValue(forKey: key)
+        }
+        for key in attachmentsByKey.keys where key.hasPrefix(prefix) {
+            attachmentsByKey.removeValue(forKey: key)
         }
         try? secretStore.deleteByPrefix(prefix)
     }
@@ -282,6 +314,7 @@ public final class ScopedDraftsStore {
             editor.pendingText = nil
         }
         editors.removeAll()
+        attachmentsByKey.removeAll()
         try? secretStore.clearAll()
     }
 }
