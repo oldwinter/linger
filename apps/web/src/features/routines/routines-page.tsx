@@ -30,7 +30,6 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Select, SelectItem } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
@@ -63,6 +62,10 @@ import {
 import { consumeTeachTaskAutomationPrefill } from "@/features/teach-task/teach-task-storage";
 import { teachTaskMessages } from "@/features/teach-task/teach-task.messages";
 import type { TeachTaskAutomationPrefill } from "@/features/teach-task/types";
+import {
+  RoutinesCalmSkeleton,
+  RoutinesTabCalmSkeleton,
+} from "./clarity-lingerx/routines-calm-skeleton";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
@@ -731,25 +734,11 @@ export function RoutinesPage() {
         </div>
 
         {sectionTab === "webhooks" ? (
-          <Suspense
-            fallback={
-              <div className="flex flex-col gap-3">
-                <Skeleton className="h-24 w-full rounded-xl" />
-                <Skeleton className="h-24 w-full rounded-xl" />
-              </div>
-            }
-          >
+          <Suspense fallback={<RoutinesTabCalmSkeleton layout="list" />}>
             <LazyAutomationsWebhooksTab tenantId={tenantId} />
           </Suspense>
         ) : sectionTab === "look-around" ? (
-          <Suspense
-            fallback={
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                <Skeleton className="h-40 w-full rounded-xl" />
-                <Skeleton className="h-40 w-full rounded-xl" />
-              </div>
-            }
-          >
+          <Suspense fallback={<RoutinesTabCalmSkeleton layout="grid" />}>
             <LazyAutomationsLookAroundTab
               agents={agents}
               rooms={rooms}
@@ -910,7 +899,7 @@ export function RoutinesPage() {
 
             {/* Content states */}
             {routinesQuery.isPending ? (
-              <RoutinesLoadingSkeleton label={t(m.loadingRoutines)} />
+              <RoutinesCalmSkeleton label={t(m.loadingRoutines)} />
             ) : routinesQuery.isError ? (
               <div
                 className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-12 text-center shadow-town-sm"
@@ -1224,42 +1213,5 @@ function RoutineRoomGroupSection({
         </ul>
       </div>
     </section>
-  );
-}
-
-function RoutinesLoadingSkeleton({ label }: { readonly label: string }) {
-  return (
-    <div
-      aria-busy="true"
-      aria-label={label}
-      className="flex flex-col gap-3"
-      role="status"
-    >
-      {[0, 1].map((groupIndex) => (
-        <div className="flex flex-col gap-2" key={groupIndex}>
-          <div className="flex items-center gap-2.5 px-1">
-            <span className="size-8 motion-safe:animate-pulse rounded-[20%] bg-muted" />
-            <span className="h-4 w-32 motion-safe:animate-pulse rounded bg-muted" />
-          </div>
-          <div className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border bg-card">
-            {[0, 1, 2].map((rowIndex) => (
-              <div
-                className="flex items-center justify-between gap-4 px-4 py-3.5"
-                key={rowIndex}
-              >
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="mt-1.5 size-2 rounded-full bg-muted" />
-                  <div className="flex min-w-0 flex-1 flex-col gap-2">
-                    <span className="h-4 w-48 motion-safe:animate-pulse rounded bg-muted" />
-                    <span className="h-3 w-72 max-w-full motion-safe:animate-pulse rounded bg-muted" />
-                  </div>
-                </div>
-                <span className="h-4 w-28 motion-safe:animate-pulse rounded bg-muted" />
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
-    </div>
   );
 }

@@ -1,0 +1,13 @@
+{
+  "routinesClarity": {
+    "quietPillAria": "上次静默巡检时间为 {time}，点击查看自动化详情",
+    "quietPillExpertAllClear": "静默巡检 {time} · {name}",
+    "quietPillExpertMulti": "静默巡检 {time} · {name} 等 {count} 项",
+    "quietPillFallbackName": "自动化",
+    "quietPillSimpleAllClear": "上次静默巡检 {time} · 一切正常",
+    "quietPillSourceWarning": "数据源待检查 · {time}",
+    "quietPillSourceWarningAria": "有自动化的数据源需要留意，上次静默巡检时间为 {time}，点击查看自动化",
+    "rowQuietAllClear": "上次静默巡检 {time} · 一切正常",
+    "rowTechnicalDetailsHint": "查看触发规则与详细设置"
+  }
+}
