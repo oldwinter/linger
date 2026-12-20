@@ -657,6 +657,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
 			environment[key] = operationTemp.Path
 		}
+		if spec.Provider == "claude" {
+			// Claude Code ignores TMPDIR for its /tmp/claude-<uid> bash scratch
+			// directory unless CLAUDE_CODE_TMPDIR is set; routing it into
+			// OperationTemp keeps Bash tool execution inside WritablePaths.
+			deleteCaseInsensitiveKeys(environment, "CLAUDE_CODE_TMPDIR")
+			environment["CLAUDE_CODE_TMPDIR"] = operationTemp.Path
+		}
 	}
 	var runtimeHome *localworkspace.RuntimeHome
 	if e.RuntimeHomeRoot != "" && spec.Provider == "codex" {
@@ -701,9 +708,14 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		environment["LINGER_CLAUDE_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
 	}
 	var piConfigDigest string
+	var piSourceAgentDir string
+	var piSweepAgentDir string
 	if spec.Provider == "pi" {
 		var err error
 		environment, err = localworkspace.PiSourceEnvironment(environment)
+		if err == nil {
+			piSourceAgentDir = environment["PI_CODING_AGENT_DIR"]
+		}
 		if err == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
 			var overlayBase string
 			if operationTemp != nil && operationTemp.Path != "" {
@@ -731,6 +743,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 					piExtGwOverlayDir = overlayBase
 				}
 			}
+		} else if err == nil && readOnlySweep && operationTemp != nil && operationTemp.Path != "" {
+			sweepAgentDir := filepath.Join(operationTemp.Path, "pi-sweep-agent")
+			err = localworkspace.PreparePiReadOnlySweepOverlay(sweepAgentDir, piSourceAgentDir)
+			if err == nil {
+				environment["PI_CODING_AGENT_DIR"] = sweepAgentDir
+				piSweepAgentDir = sweepAgentDir
+			}
 		}
 		if err == nil {
 			piConfigDigest, err = localworkspace.PiConfigDigest(environment)
@@ -747,7 +766,17 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			return nil, err
 		}
-		environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
+		if readOnlySweep && operationTemp != nil && operationTemp.Path != "" {
+			sweepSessions := filepath.Join(operationTemp.Path, "pi-sweep-sessions")
+			if mkErr := os.MkdirAll(sweepSessions, 0o700); mkErr != nil {
+				_ = runtimeHome.Close()
+				_ = operationTemp.Close()
+				return nil, mkErr
+			}
+			environment["LINGER_PI_SESSION_ROOT"] = sweepSessions
+		} else {
+			environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
+		}
 		for k := range environment {
 			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
 				delete(environment, k)
@@ -899,8 +928,27 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
-	if piExtGwOverlayDir != "" && sandboxPolicy != nil {
-		sandboxPolicy.ReadOnlyPaths = append(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir)
+	if spec.Provider == "pi" && sandboxPolicy != nil {
+		if piSourceAgentDir != "" {
+			if readOnlySweep || piExtGwOverlayDir != "" {
+				sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, piSourceAgentDir)
+			} else {
+				sandboxPolicy.WritablePaths = appendUniqueSandboxPath(sandboxPolicy.WritablePaths, piSourceAgentDir)
+				sandboxPolicy.ReadOnlyPaths = appendDarwinPiConfigReadOnlyPaths(sandboxPolicy.ReadOnlyPaths, piSourceAgentDir, false)
+			}
+		}
+		if piExtGwOverlayDir != "" {
+			if ownedPiOverlayDir != "" {
+				sandboxPolicy.WritablePaths = appendUniqueSandboxPath(sandboxPolicy.WritablePaths, piExtGwOverlayDir)
+			}
+			// Seal individual overlay config files on macOS Seatbelt rather than
+			// the overlay directory itself so Pi can create *.lock directories
+			// while proxy routing (models.json) and settings remain immutable.
+			sandboxPolicy.ReadOnlyPaths = appendDarwinPiConfigReadOnlyPaths(sandboxPolicy.ReadOnlyPaths, piExtGwOverlayDir, true)
+		}
+		if piSweepAgentDir != "" {
+			sandboxPolicy.ReadOnlyPaths = appendDarwinPiConfigReadOnlyPaths(sandboxPolicy.ReadOnlyPaths, piSweepAgentDir, true)
+		}
 	}
 	environment = injectOperationLineageEnv(environment, spec)
 	backend, err := newBackend(spec.Provider, native.Profile{
@@ -1623,6 +1671,10 @@ func buildOperationSandboxPolicy(
 					readOnlyPaths = append(readOnlyPaths, settings)
 				}
 			}
+		case "pi":
+			if readOnlySweep {
+				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, runtimeHomePath)
+			}
 		case "gemini", "cursor", "opencode", "hermes":
 			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
 		}
@@ -1638,6 +1690,19 @@ func buildOperationSandboxPolicy(
 		writablePaths = appendWorktreeWritablePaths(writablePaths, spec)
 		if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
 			writablePaths = append(writablePaths, runtimeHomePath)
+		}
+	}
+	if spec.Provider == "pi" {
+		if piAgentDir, ok := cleanAbsoluteSandboxCandidate(lookupEnvCaseInsensitive(spec.Environment, "PI_CODING_AGENT_DIR")); ok {
+			if readOnlySweep || (spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "") {
+				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, piAgentDir)
+			} else {
+				// Pi acquires *.lock directories inside PI_CODING_AGENT_DIR
+				// (auth.json.lock, settings.json.lock, trust.json.lock) even
+				// when reading credentials or settings.
+				writablePaths = appendUniqueSandboxPath(writablePaths, piAgentDir)
+				readOnlyPaths = appendDarwinPiConfigReadOnlyPaths(readOnlyPaths, piAgentDir, false)
+			}
 		}
 	}
 	var helperArgs []string
@@ -1754,6 +1819,35 @@ func applyBYORExternalGatewayEnv(providerType string, env map[string]string, gw 
 func pathExists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
+}
+
+func appendUniqueSandboxPath(paths []string, raw string) []string {
+	clean, ok := cleanAbsoluteSandboxCandidate(raw)
+	if !ok || slices.Contains(paths, clean) {
+		return paths
+	}
+	return append(paths, clean)
+}
+
+func appendDarwinPiConfigReadOnlyPaths(paths []string, dir string, includeAuth bool) []string {
+	if runtime.GOOS != "darwin" {
+		return paths
+	}
+	cleanDir, ok := cleanAbsoluteSandboxCandidate(dir)
+	if !ok {
+		return paths
+	}
+	files := []string{"models.json", "settings.json"}
+	if includeAuth {
+		files = append(files, "auth.json", "mcp-auth.json", "models-store.json")
+	}
+	for _, name := range files {
+		candidate := filepath.Join(cleanDir, name)
+		if pathExists(candidate) {
+			paths = appendUniqueSandboxPath(paths, candidate)
+		}
+	}
+	return paths
 }
 
 // ReviewsPermissions reports whether this Operation answers the Runtime's own

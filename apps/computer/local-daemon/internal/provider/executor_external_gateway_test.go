@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -441,8 +442,18 @@ func TestExecutorExternalGatewayReleasesOnEarlyReturn(t *testing.T) {
 		if capturedProfile.SandboxPolicy == nil {
 			t.Fatal("expected non-nil SandboxPolicy for pi external gateway run")
 		}
-		if !slices.Contains(capturedProfile.SandboxPolicy.ReadOnlyPaths, overlayDir) {
-			t.Fatalf("SandboxPolicy.ReadOnlyPaths missing overlay directory %q: %v", overlayDir, capturedProfile.SandboxPolicy.ReadOnlyPaths)
+		if !slices.Contains(capturedProfile.SandboxPolicy.ReadOnlyPaths, sharedPiDir) {
+			t.Fatalf("SandboxPolicy.ReadOnlyPaths missing shared Pi dir %q: %v", sharedPiDir, capturedProfile.SandboxPolicy.ReadOnlyPaths)
+		}
+		if slices.Contains(capturedProfile.SandboxPolicy.ReadOnlyPaths, overlayDir) {
+			t.Fatalf("SandboxPolicy.ReadOnlyPaths must not seal overlay dir %q itself (blocks Pi *.lock mkdir): %v", overlayDir, capturedProfile.SandboxPolicy.ReadOnlyPaths)
+		}
+		if runtime.GOOS == "darwin" {
+			for _, sealed := range []string{filepath.Join(overlayDir, "models.json"), filepath.Join(overlayDir, "settings.json")} {
+				if !slices.Contains(capturedProfile.SandboxPolicy.ReadOnlyPaths, sealed) {
+					t.Fatalf("SandboxPolicy.ReadOnlyPaths missing sealed overlay config %q: %v", sealed, capturedProfile.SandboxPolicy.ReadOnlyPaths)
+				}
+			}
 		}
 		if got := releaseCount.Load(); got != 1 {
 			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)

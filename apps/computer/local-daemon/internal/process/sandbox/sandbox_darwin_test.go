@@ -852,3 +852,159 @@ func TestAntigravityColdStartUnderDarwinSeatbelt(t *testing.T) {
 		})
 	}
 }
+
+func TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied(t *testing.T) {
+	caps := Probe()
+	if !caps.Available || caps.Backend != BackendSeatbelt {
+		t.Skipf("macOS Seatbelt unavailable in this environment: %+v", caps)
+	}
+	pythonBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable for Seatbelt PTY probe")
+	}
+
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	ws := filepath.Join(root, "workspace")
+	opTemp := filepath.Join(root, "op-temp")
+	stateDir := filepath.Join(root, "state")
+	outsideDir := filepath.Join(root, "outside")
+	sshDir := filepath.Join(hostHome, ".ssh")
+	codexDir := filepath.Join(hostHome, ".codex")
+	magpieDir := filepath.Join(hostHome, ".config", "magpie")
+	for _, dir := range []string{ws, opTemp, stateDir, outsideDir, sshDir, codexDir, magpieDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sshKey := filepath.Join(sshDir, "id_rsa")
+	codexAuth := filepath.Join(codexDir, "auth.json")
+	magpieProviders := filepath.Join(magpieDir, "providers.json")
+	bridgeToken := filepath.Join(stateDir, "desktop-bridge.token")
+	roFile := filepath.Join(ws, "sealed.json")
+	for path, body := range map[string]string{
+		sshKey:          "fixture-ssh-secret",
+		codexAuth:       "fixture-codex-secret",
+		magpieProviders: "fixture-magpie-secret",
+		bridgeToken:     "fixture-bridge-token",
+		roFile:          `{"sealed":true}`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	policy := StandardPolicy(hostHome, ws, opTemp, roFile).
+		WithDesktopBridgeIsolation(stateDir, "")
+	profile, err := BuildSeatbeltProfile(policy)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+	if !strings.Contains(profile, "(allow pseudo-tty)") || !strings.Contains(profile, `"/dev/ptmx"`) {
+		t.Fatalf("Seatbelt profile missing PTY allowance:\n%s", profile)
+	}
+
+	probeScript := `
+import errno, json, os, pty, subprocess, sys
+
+ws, ro_file, outside_file = sys.argv[1], sys.argv[2], sys.argv[3]
+denied_reads = sys.argv[4:]
+report = {}
+
+# 1. Allocate a real macOS PTY and execute a child attached to the slave device.
+try:
+    master_fd, slave_fd = pty.openpty()
+    tty_name = os.ttyname(slave_fd)
+    proc = subprocess.Popen(
+        ["/bin/echo", "pty-seatbelt-ok"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+    chunks = []
+    while True:
+        try:
+            data = os.read(master_fd, 1024)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+    rc = proc.wait()
+    os.close(master_fd)
+    report["pty_ok"] = (rc == 0 and b"pty-seatbelt-ok" in b"".join(chunks))
+    report["pty_name"] = tty_name
+except OSError as exc:
+    report["pty_ok"] = False
+    report["pty_err"] = f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
+
+# 2. Verify sensitive reads, read-only seals, and outside writes remain denied.
+report["denied_reads_ok"] = True
+for target in denied_reads:
+    try:
+        with open(target, "r", encoding="utf-8") as handle:
+            handle.read(16)
+        report["denied_reads_ok"] = False
+        report["leaked_path"] = target
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES):
+            report["denied_reads_ok"] = False
+            report["leaked_path"] = f"{target}:{exc}"
+
+for label, target in [("ro_write_denied", ro_file), ("outside_write_denied", outside_file)]:
+    try:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write("tampered")
+        report[label] = False
+    except OSError as exc:
+        report[label] = exc.errno in (errno.EPERM, errno.EACCES, errno.EROFS)
+
+print(json.dumps(report))
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd, err := WrapCommand(
+		ctx,
+		policy,
+		pythonBin,
+		"-c", probeScript,
+		ws,
+		roFile,
+		filepath.Join(outsideDir, "escape.txt"),
+		sshKey,
+		codexAuth,
+		magpieProviders,
+		bridgeToken,
+	)
+	if err != nil {
+		t.Fatalf("WrapCommand: %v", err)
+	}
+	cmd.Dir = ws
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("PTY Seatbelt probe failed: %v\noutput:\n%s", err, out)
+	}
+	var report struct {
+		PTYOK              bool   `json:"pty_ok"`
+		PTYName            string `json:"pty_name"`
+		PTYErr             string `json:"pty_err"`
+		DeniedReadsOK      bool   `json:"denied_reads_ok"`
+		LeakedPath         string `json:"leaked_path"`
+		ROWriteDenied      bool   `json:"ro_write_denied"`
+		OutsideWriteDenied bool   `json:"outside_write_denied"`
+	}
+	if err := json.Unmarshal(out, &report); err != nil {
+		t.Fatalf("parse PTY Seatbelt probe report: %v\nraw:\n%s", err, out)
+	}
+	if !report.PTYOK {
+		t.Fatalf("PTY allocation denied under macOS Seatbelt: err=%q report=%+v", report.PTYErr, report)
+	}
+	if !report.DeniedReadsOK {
+		t.Fatalf("sensitive credential read leaked under Seatbelt: %q", report.LeakedPath)
+	}
+	if !report.ROWriteDenied || !report.OutsideWriteDenied {
+		t.Fatalf("write confinement weakened after PTY grant: %+v", report)
+	}
+}

@@ -648,7 +648,7 @@ func modelInvokeEnvironment(source map[string]string, scratch string) map[string
 		}
 		environment[key] = value
 	}
-	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR", "CLAUDE_CODE_TMPDIR"} {
 		environment[key] = scratch
 	}
 	return environment

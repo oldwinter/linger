@@ -2211,17 +2211,25 @@ func antigravityTerminalStatus(status string) (string, bool) {
 
 // antigravityToolStatus is a tool call's terminal status. run_command reports
 // a command that exits non-zero as completed, with its exit code in the raw
-// output.
+// output, and structured tool failures may also carry an error flag or field.
 func antigravityToolStatus(update acpUpdate) string {
 	status, ok := antigravityTerminalStatus(update.Status)
 	if !ok {
 		status = update.Status
 	}
 	var output struct {
-		ExitCode *int `json:"exit_code"`
+		ExitCode *int   `json:"exit_code"`
+		Error    string `json:"error"`
+		IsError  bool   `json:"is_error"`
+		IsErrCC  bool   `json:"isError"`
 	}
-	if status == "completed" && json.Unmarshal(update.RawOutput, &output) == nil && output.ExitCode != nil && *output.ExitCode != 0 {
-		return "failed"
+	if status == "completed" && json.Unmarshal(update.RawOutput, &output) == nil {
+		if (output.ExitCode != nil && *output.ExitCode != 0) ||
+			strings.TrimSpace(output.Error) != "" ||
+			output.IsError ||
+			output.IsErrCC {
+			return "failed"
+		}
 	}
 	return status
 }

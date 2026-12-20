@@ -80,8 +80,11 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 		b.WriteString("(deny file-write*)\n")
 	}
 
-	// Stdout, stderr and the null device are needed by all child processes.
-	b.WriteString("(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\"))\n")
+	// Stdout, stderr, null, and pseudo-terminal devices are needed by child
+	// runtimes and their shell tools (for example Antigravity's run_command and
+	// Codex interactive commands allocate PTYs via /dev/ptmx and /dev/ttys*).
+	b.WriteString("(allow pseudo-tty)\n")
+	b.WriteString("(allow file-read* file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/ptmx\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\") (regex #\"^/dev/ttys[0-9]+$\"))\n")
 	// Runtime libraries and SQLite use metadata checks, file search, ioctls and
 	// executable mappings. These operations do not grant a path by themselves.
 	// The explicit file-read and file-write path rules above still decide which
