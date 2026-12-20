@@ -10,11 +10,29 @@ export type DesktopUpdateActionKind =
   | "restart-app"
   | "download-shell";
 
+export type DesktopUpdateErrorKind =
+  | "network"
+  | "verification"
+  | "http"
+  | "unknown";
+
+export interface DesktopUpdateOpenPanelPayload {
+  readonly source: "app-menu" | "tray";
+  readonly checkStarted?: boolean;
+}
+
 export interface DesktopUpdateProgress {
   readonly bytesDownloaded: number;
   readonly bytesTotal: number;
   readonly bytesPerSecond?: number;
   readonly changedModules?: readonly string[];
+  readonly resumedBytes?: number;
+  readonly retrying?: boolean;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly retryDelayMs?: number;
+  readonly errorKind?: DesktopUpdateErrorKind;
+  readonly errorMessage?: string;
 }
 
 export type DesktopChangelogModule =
@@ -307,12 +325,20 @@ export type DesktopUpdateState =
       readonly error: string;
       readonly phase?: DesktopUpdateFailurePhase;
       readonly version?: string;
+      readonly errorKind?: DesktopUpdateErrorKind;
+      readonly resumedBytes?: number;
+      readonly bytesTotal?: number;
+      readonly attempts?: number;
     };
 
 export interface DesktopUpdateApi {
   getState(): Promise<DesktopUpdateState>;
   getInfo?(): Promise<DesktopVersionInfo>;
   onState(callback: (state: DesktopUpdateState) => void): () => void;
+  onOpenPanel?(
+    callback: (payload: DesktopUpdateOpenPanelPayload) => void,
+  ): () => void;
+  consumePendingOpenPanel?(): Promise<DesktopUpdateOpenPanelPayload | null>;
   install(): Promise<void>;
   installNow?(): Promise<void>;
   cancelWait?(): Promise<void>;
@@ -365,7 +391,7 @@ export interface DesktopUpdate {
   readonly cancelDownload?: () => void;
   // Open the release download page in the system browser.
   readonly openDownloadPage?: () => void;
-  check(): void;
+  check(): Promise<void> | void;
 }
 
 export function normalizeVersion(version: string): string {
@@ -442,6 +468,6 @@ export function useDesktopUpdate(): DesktopUpdate | undefined {
             void api.openDownloadPage?.().catch(() => undefined),
         }
       : {}),
-    check: () => void api?.check().catch(() => undefined),
+    check: () => api?.check().catch(() => undefined),
   };
 }

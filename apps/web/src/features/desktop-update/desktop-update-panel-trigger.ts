@@ -8,7 +8,17 @@ export const DESKTOP_UPDATE_PANEL_OPEN_EVENT =
 
 export const DESKTOP_WHATS_NEW_OPEN_EVENT = "linger:open-desktop-whats-new";
 
-type PanelOpener = () => void;
+export interface OpenDesktopUpdatePanelOptions {
+  /**
+   * `"sheet"` opens and focuses the centered Software Update modal immediately
+   * without running a silent check or showing a top-center toast.
+   * `"check"` preserves the legacy silent-check flow.
+   */
+  readonly mode?: "sheet" | "check";
+}
+
+type PanelOpener = (options?: OpenDesktopUpdatePanelOptions) => void;
+type SimpleOpener = () => void;
 
 export function registerDesktopUpdatePanelOpener(
   opener: PanelOpener,
@@ -18,7 +28,9 @@ export function registerDesktopUpdatePanelOpener(
   }
   const onEvent = (event: Event) => {
     event.preventDefault();
-    opener();
+    const detail = (event as CustomEvent<OpenDesktopUpdatePanelOptions | null>)
+      .detail;
+    opener(detail ?? undefined);
   };
   window.addEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onEvent);
   return () => {
@@ -27,19 +39,25 @@ export function registerDesktopUpdatePanelOpener(
 }
 
 /**
- * Triggers the AccountMenu "Check for Updates" action on the mounted desktop
- * update runtime: opens the update sheet when an update/rollback is active, or
- * runs a silent update check while idle. Do not use for read-only changelog
- * views such as Settings › About › What's new.
+ * Opens the v12 software update sheet (`mode: "sheet"`) or runs the legacy
+ * silent update check (`mode: "check"`) on the mounted desktop update runtime.
+ * Do not use for read-only changelog views such as Settings › About › What's new.
  */
-export function openDesktopUpdatePanel(): boolean {
+export function openDesktopUpdatePanel(
+  options?: OpenDesktopUpdatePanelOptions,
+): boolean {
   if (typeof window === "undefined") return false;
   return !window.dispatchEvent(
-    new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, { cancelable: true }),
+    new CustomEvent(DESKTOP_UPDATE_PANEL_OPEN_EVENT, {
+      cancelable: true,
+      detail: options ?? null,
+    }),
   );
 }
 
-export function registerDesktopWhatsNewOpener(opener: PanelOpener): () => void {
+export function registerDesktopWhatsNewOpener(
+  opener: SimpleOpener,
+): () => void {
   if (typeof window === "undefined") {
     return () => {};
   }

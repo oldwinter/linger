@@ -752,4 +752,127 @@ describe("AboutSettingsPage", () => {
       within(dialog).getByTestId("about-changelog-release-0.10.4"),
     ).toBeVisible();
   });
+
+  it("delivers adjacent inline feedback for all four Check for updates states (checking, up-to-date, check failed + retry, new version found + modal)", async () => {
+    let pushState: ((next: DesktopUpdateState) => void) | undefined;
+    let resolveCheck!: () => void;
+    const check = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCheck = resolve;
+        }),
+    );
+    const openPanelListener = vi.fn((event: Event) => event.preventDefault());
+    window.addEventListener(
+      "linger:open-desktop-update-panel",
+      openPanelListener,
+    );
+
+    const info = sampleAboutInfo({
+      appVersion: "0.10.3",
+      shellVersion: "0.10.3",
+    });
+    (window as unknown as Record<string, unknown>).lingerDesktop = {
+      version: "0.10.3",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn().mockResolvedValue(info),
+        revealPath: vi.fn().mockResolvedValue(undefined),
+        openExternal: vi.fn().mockResolvedValue(undefined),
+        restartApp: vi.fn().mockResolvedValue(undefined),
+      },
+      update: {
+        getState: vi.fn().mockResolvedValue({ kind: "idle" as const }),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushState = cb;
+          return () => {};
+        },
+        check,
+        download: vi.fn().mockResolvedValue(undefined),
+        openDownloadPage: vi.fn().mockResolvedValue(undefined),
+        install: vi.fn().mockResolvedValue(undefined),
+        setPreferences: vi.fn().mockResolvedValue(info),
+      },
+    };
+
+    try {
+      renderAboutPage();
+      const heroActions = await screen.findByTestId("about-hero-actions");
+      const checkBtn = await within(heroActions).findByRole("button", {
+        name: "Check for updates",
+      });
+
+      // 1. Checking state: button disables & shows checking copy; duplicate click ignored.
+      fireEvent.click(checkBtn);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(checkBtn).toBeDisabled();
+      expect(checkBtn).toHaveTextContent("Checking for updates…");
+      fireEvent.click(checkBtn);
+      expect(check).toHaveBeenCalledTimes(1);
+
+      // 2. Up-to-date state: adjacent status card confirms version + check time cleanly.
+      act(() => {
+        pushState?.({ kind: "idle" });
+        resolveCheck();
+      });
+      const statusCard = await screen.findByTestId("about-update-status");
+      await waitFor(() =>
+        expect(statusCard).toHaveAttribute("data-check-result", "up-to-date"),
+      );
+      expect(statusCard).toHaveTextContent("You're up to date (v0.10.3)");
+      expect(statusCard).toHaveTextContent(/Checked at/i);
+      expect(openPanelListener).not.toHaveBeenCalled();
+
+      // 3. Check-failed state: adjacent error card shows readable reason + quick inline Retry.
+      fireEvent.click(
+        within(heroActions).getByRole("button", { name: "Check for updates" }),
+      );
+      act(() => {
+        pushState?.({
+          kind: "failed",
+          phase: "check",
+          errorKind: "network",
+          error: "read ECONNRESET",
+        });
+        resolveCheck();
+      });
+      const failedCard = await screen.findByTestId("about-update-status");
+      expect(failedCard).toHaveAttribute("data-check-result", "failed");
+      expect(failedCard).toHaveTextContent(
+        "Update check failed: read ECONNRESET",
+      );
+      const inlineRetry = within(failedCard).getByRole("button", {
+        name: "Try again",
+      });
+      expect(inlineRetry).toBeVisible();
+
+      // 4. New version found: automatically triggers modal open AND renders prominent upgrade card.
+      fireEvent.click(inlineRetry);
+      act(() => {
+        pushState?.({
+          kind: "ready",
+          version: "0.10.4",
+          scope: "shell",
+          action: "restart-app",
+        });
+        resolveCheck();
+      });
+      const upgradeCard = await screen.findByTestId(
+        "about-update-upgrade-card",
+      );
+      expect(upgradeCard).toHaveTextContent("Update ready: LingerX 0.10.4");
+      expect(
+        within(upgradeCard).getByRole("button", { name: "Update now" }),
+      ).toBeVisible();
+      expect(
+        within(upgradeCard).getByRole("button", { name: "View details" }),
+      ).toBeVisible();
+      expect(openPanelListener).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener(
+        "linger:open-desktop-update-panel",
+        openPanelListener,
+      );
+    }
+  });
 });

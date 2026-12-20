@@ -39,6 +39,7 @@ export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
 export type * from "./update-state-types.js";
 import type {
   DeferredBackgroundUpgradeState,
+  DesktopUpdateOpenPanelPayload,
   DesktopUpdateState,
   UpdateScope,
 } from "./update-state-types.js";
@@ -810,6 +811,10 @@ export interface LingerDesktopApi {
   readonly update: {
     getState(): Promise<DesktopUpdateState>;
     onState(callback: (state: DesktopUpdateState) => void): () => void;
+    onOpenPanel?(
+      callback: (payload: DesktopUpdateOpenPanelPayload) => void,
+    ): () => void;
+    consumePendingOpenPanel?(): Promise<DesktopUpdateOpenPanelPayload | null>;
     // Restart to Update, or open the release page of an update this
     // installation cannot apply itself.
     install(): Promise<void>;
@@ -1370,6 +1375,8 @@ export const IPC = {
   optionalPacksCancel: "optional-packs.cancel",
   updateState: "update.state",
   updateStateEvent: "update.state.event",
+  updateOpenPanelEvent: "update.open-panel.event",
+  updateConsumePendingOpenPanel: "update.consume-pending-open-panel",
   updateInstall: "update.install",
   updateInstallNow: "update.install-now",
   updateCancelWait: "update.cancel-wait",

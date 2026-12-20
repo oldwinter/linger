@@ -10,11 +10,12 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useEffect, useId, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { UpstreamAttributionInline } from "@/components/upstream-attribution";
 import { UpstreamAttributionAboutCard } from "@/components/upstream-attribution/about-card";
@@ -29,6 +30,7 @@ import type {
   DesktopUpdatePreferencesPatch,
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
+import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
 import { formatLocale } from "@/i18n/language";
@@ -174,6 +176,22 @@ function formatTimestamp(
   }
 }
 
+function formatTimeOnly(
+  iso: string | undefined,
+  locale: string,
+): string | undefined {
+  if (!iso) return undefined;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return undefined;
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      timeStyle: "medium",
+    }).format(new Date(parsed));
+  } catch {
+    return undefined;
+  }
+}
+
 async function copyText(text: string): Promise<boolean> {
   if (
     typeof navigator !== "undefined" &&
@@ -298,6 +316,15 @@ export function AboutSettingsPage() {
     readonly text: string;
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [manualChecking, setManualChecking] = useState(false);
+  const [manualCheckResult, setManualCheckResult] = useState<{
+    readonly kind: "up-to-date" | "failed" | "found";
+    readonly checkedAt: string;
+  } | null>(null);
+  const manualCheckInFlightRef = useRef(false);
+  const latestUpdateStateRef = useRef<DesktopUpdateState | undefined>(
+    undefined,
+  );
   const [restarting, setRestarting] = useState(false);
   const [restartFailed, setRestartFailed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -342,7 +369,10 @@ export function AboutSettingsPage() {
       void updateApi
         .getState()
         .then((next) => {
-          if (active && next) setUpdateState(next);
+          if (active && next) {
+            latestUpdateStateRef.current = next;
+            setUpdateState(next);
+          }
         })
         .catch(() => undefined);
     }
@@ -351,7 +381,29 @@ export function AboutSettingsPage() {
       typeof updateApi?.onState === "function"
         ? updateApi.onState((next) => {
             if (!active || !next) return;
+            latestUpdateStateRef.current = next;
             setUpdateState(next);
+            if (manualCheckInFlightRef.current) {
+              if (
+                next.kind === "available" ||
+                next.kind === "downloading" ||
+                next.kind === "ready" ||
+                next.kind === "waiting"
+              ) {
+                manualCheckInFlightRef.current = false;
+                setManualCheckResult({
+                  kind: "found",
+                  checkedAt: new Date().toISOString(),
+                });
+                openDesktopUpdatePanel({ mode: "sheet" });
+              } else if (next.kind === "failed") {
+                manualCheckInFlightRef.current = false;
+                setManualCheckResult({
+                  kind: "failed",
+                  checkedAt: new Date().toISOString(),
+                });
+              }
+            }
             if (
               next.kind === "idle" ||
               next.kind === "failed" ||
@@ -413,6 +465,65 @@ export function AboutSettingsPage() {
     } finally {
       setActionBusy(false);
     }
+  };
+
+  const handleCheckForUpdates = async () => {
+    const checkFn = host.update?.check;
+    if (!checkFn || manualChecking || updateState?.kind === "checking") return;
+    manualCheckInFlightRef.current = true;
+    setManualChecking(true);
+    setManualCheckResult(null);
+    setActionBusy(true);
+    try {
+      await checkFn();
+      let refreshed: DesktopAboutInfo | undefined;
+      if (typeof host.about?.getInfo === "function") {
+        refreshed = await host.about.getInfo().catch(() => undefined);
+        if (refreshed) setAboutInfo(refreshed);
+      }
+      if (manualCheckInFlightRef.current) {
+        const latest = latestUpdateStateRef.current;
+        const checkedAt =
+          refreshed?.updateDiagnostics.lastCheckedAt ??
+          new Date().toISOString();
+        if (
+          latest &&
+          (latest.kind === "available" ||
+            latest.kind === "downloading" ||
+            latest.kind === "ready" ||
+            latest.kind === "waiting")
+        ) {
+          manualCheckInFlightRef.current = false;
+          setManualCheckResult({ kind: "found", checkedAt });
+          openDesktopUpdatePanel({ mode: "sheet" });
+        } else if (latest?.kind === "failed") {
+          manualCheckInFlightRef.current = false;
+          setManualCheckResult({ kind: "failed", checkedAt });
+        } else if (!latest || latest.kind === "idle") {
+          manualCheckInFlightRef.current = false;
+          setManualCheckResult({ kind: "up-to-date", checkedAt });
+        }
+      }
+    } catch {
+      manualCheckInFlightRef.current = false;
+    } finally {
+      setManualChecking(false);
+      setActionBusy(false);
+    }
+  };
+
+  const handleRetryDownload = () => {
+    const retryFn =
+      updateState?.kind === "failed" &&
+      updateState.phase === "download" &&
+      typeof host.update?.download === "function"
+        ? host.update.download
+        : host.update?.check;
+    if (retryFn === host.update?.check) {
+      void handleCheckForUpdates();
+      return;
+    }
+    void runUpdateAction(retryFn);
   };
 
   const handleRevealPath = async (target: DesktopAboutPathTarget) => {
@@ -517,20 +628,38 @@ export function AboutSettingsPage() {
         )
       : null;
 
+  const isCheckingUpdates = manualChecking || updateState?.kind === "checking";
+  const isRetryingDownload = Boolean(dlProgress?.retrying);
+  const failedErrorKind =
+    updateState?.kind === "failed" ? updateState.errorKind : undefined;
+  const isDownloadFailure =
+    updateState?.kind === "failed" && updateState.phase === "download";
+  const isUpgradeActionable =
+    updateState?.kind === "available" ||
+    updateState?.kind === "downloading" ||
+    updateState?.kind === "ready" ||
+    updateState?.kind === "waiting";
+  const effectiveCheckedAt =
+    manualCheckResult?.checkedAt ?? aboutInfo?.updateDiagnostics.lastCheckedAt;
+  const formattedCheckedTime = formatTimeOnly(effectiveCheckedAt, locale);
+
   const updateStatusCopy = (() => {
+    if (isCheckingUpdates) {
+      return t(m.statusChecking);
+    }
     if (!updateState || updateState.kind === "idle") {
-      return t(m.statusUpToDate, { channel: channelLabel });
+      return manualCheckResult?.kind === "up-to-date" && displayVersion
+        ? t(m.statusUpToDateVersion, { version: displayVersion })
+        : t(m.statusUpToDate, { channel: channelLabel });
     }
     switch (updateState.kind) {
-      case "checking":
-        return t(m.statusChecking);
       case "downloading":
         return dlPercent !== null && dlProgress
           ? t(m.statusDownloadingProgress, {
               version: updateState.version,
               percent: dlPercent,
-              downloaded: formatBytes(dlProgress.bytesDownloaded),
-              total: formatBytes(dlProgress.bytesTotal),
+              downloaded: formatBytes(dlProgress.bytesDownloaded) || "0 KB",
+              total: formatBytes(dlProgress.bytesTotal) || "—",
             })
           : t(m.statusDownloading, { version: updateState.version });
       case "available":
@@ -762,21 +891,21 @@ export function AboutSettingsPage() {
                 <Button
                   disabled={
                     actionBusy ||
-                    updateState?.kind === "checking" ||
+                    isCheckingUpdates ||
                     updateState?.kind === "installing"
                   }
-                  loading={updateState?.kind === "checking"}
-                  onClick={() => void runUpdateAction(host.update?.check)}
+                  loading={isCheckingUpdates}
+                  onClick={() => void handleCheckForUpdates()}
                   size="compact"
                   tone="secondary"
                 >
-                  <Icon icon={RefreshIcon} size={14} />
+                  {!isCheckingUpdates ? (
+                    <Icon icon={RefreshIcon} size={14} />
+                  ) : null}
                   <span>
-                    {updateState?.kind === "checking"
+                    {isCheckingUpdates
                       ? t(m.checkingForUpdates)
-                      : updateState?.kind === "failed"
-                        ? t(m.tryAgain)
-                        : t(m.checkForUpdates)}
+                      : t(m.checkForUpdates)}
                   </span>
                 </Button>
               )}
@@ -832,27 +961,242 @@ export function AboutSettingsPage() {
         {hasDesktopUpdateBridge ? (
           <div
             className={cn(
-              "mt-4 rounded-xl border px-4 py-3 text-xs",
+              "mt-4 rounded-xl border px-4 py-3 text-xs transition-colors",
               updateState?.kind === "failed"
                 ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-                : "border-border bg-muted/40 text-foreground",
+                : isUpgradeActionable
+                  ? "border-primary/25 bg-card text-foreground shadow-sm"
+                  : !isCheckingUpdates &&
+                      manualCheckResult?.kind === "up-to-date"
+                    ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-foreground"
+                    : "border-border bg-muted/40 text-foreground",
             )}
-            role="status"
+            data-check-result={
+              isCheckingUpdates
+                ? "checking"
+                : updateState?.kind === "failed"
+                  ? "failed"
+                  : isUpgradeActionable
+                    ? "found"
+                    : manualCheckResult?.kind === "up-to-date"
+                      ? "up-to-date"
+                      : "idle"
+            }
+            data-testid={
+              isUpgradeActionable
+                ? "about-update-upgrade-card"
+                : "about-update-status"
+            }
+            role={updateState?.kind === "failed" ? "alert" : "status"}
           >
-            <div className="flex items-center gap-2">
-              <Icon
-                className="shrink-0"
-                icon={
-                  updateState?.kind === "failed"
-                    ? AlertCircleIcon
-                    : CheckmarkCircle02Icon
-                }
-                size={14}
-              />
-              <span className="[overflow-wrap:anywhere]">
-                {updateStatusCopy}
-              </span>
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                {isCheckingUpdates ? (
+                  <span className="mt-0.5 shrink-0">
+                    <Spinner size={14} />
+                  </span>
+                ) : (
+                  <Icon
+                    className={cn(
+                      "mt-0.5 shrink-0",
+                      updateState?.kind === "failed"
+                        ? "text-(--app-status-danger-text)"
+                        : isUpgradeActionable
+                          ? "text-primary"
+                          : "text-(--app-status-success-text)",
+                    )}
+                    icon={
+                      updateState?.kind === "failed"
+                        ? AlertCircleIcon
+                        : isUpgradeActionable
+                          ? Download01Icon
+                          : CheckmarkCircle02Icon
+                    }
+                    size={15}
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  {isUpgradeActionable &&
+                  updateState &&
+                  "version" in updateState ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-foreground">
+                        {updateState.kind === "ready"
+                          ? t(m.statusReadyTitle, {
+                              version: updateState.version,
+                            })
+                          : updateState.kind === "available"
+                            ? t(m.statusAvailableTitle, {
+                                version: updateState.version,
+                              })
+                            : updateStatusCopy}
+                      </span>
+                      <StatusPill tone="info">
+                        {t(m.versionBadge, { version: updateState.version })}
+                      </StatusPill>
+                    </div>
+                  ) : isDownloadFailure &&
+                    (failedErrorKind === "network" ||
+                      failedErrorKind === "verification" ||
+                      failedErrorKind === "http") ? (
+                    <>
+                      <p className="font-semibold">
+                        {failedErrorKind === "verification"
+                          ? t(m.statusDownloadFailedVerification)
+                          : t(m.statusDownloadFailedNetwork)}
+                      </p>
+                      <p className="mt-0.5 text-[11px] opacity-90 [overflow-wrap:anywhere]">
+                        {failedErrorKind === "verification"
+                          ? t(m.statusDownloadFailedVerificationHint)
+                          : updateState.resumedBytes &&
+                              updateState.resumedBytes > 0 &&
+                              updateState.bytesTotal
+                            ? t(m.statusDownloadFailedNetworkCached, {
+                                downloaded: formatBytes(
+                                  updateState.resumedBytes,
+                                ),
+                                total: formatBytes(updateState.bytesTotal),
+                              })
+                            : updateStatusCopy}
+                      </p>
+                      {failedErrorKind === "verification" ||
+                      (updateState.resumedBytes &&
+                        updateState.resumedBytes > 0) ? (
+                        <p className="mt-0.5 font-mono text-[11px] opacity-75 [overflow-wrap:anywhere]">
+                          {updateStatusCopy}
+                        </p>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span
+                        className={cn(
+                          "[overflow-wrap:anywhere]",
+                          !isCheckingUpdates &&
+                            (!updateState || updateState.kind === "idle") &&
+                            "font-medium",
+                        )}
+                      >
+                        {updateStatusCopy}
+                      </span>
+                      {!isCheckingUpdates &&
+                      (!updateState || updateState.kind === "idle") &&
+                      manualCheckResult?.kind === "up-to-date" ? (
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
+                          {[
+                            channelLabel,
+                            formattedCheckedTime
+                              ? t(m.statusCheckedAt, {
+                                  time: formattedCheckedTime,
+                                })
+                              : undefined,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {isUpgradeActionable &&
+                  (updateState?.kind === "ready" ||
+                    updateState?.kind === "available") ? (
+                    <p className="mt-0.5 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                      {updateStatusCopy}
+                    </p>
+                  ) : null}
+
+                  {updateState?.kind === "downloading" && isRetryingDownload ? (
+                    <p
+                      className="mt-1 font-medium text-(--app-status-warning-text)"
+                      data-testid="about-update-retry-notice"
+                    >
+                      {t(m.statusDownloadingRetrying, {
+                        attempt: Math.max(1, dlProgress?.attempt ?? 1),
+                      })}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+
+              {updateState?.kind === "failed" ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <Button
+                    disabled={actionBusy}
+                    onClick={handleRetryDownload}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={RefreshIcon} size={13} />
+                    <span>
+                      {isDownloadFailure
+                        ? failedErrorKind === "verification"
+                          ? t(m.redownload)
+                          : t(m.retryDownload)
+                        : t(m.tryAgain)}
+                    </span>
+                  </Button>
+                  {isDownloadFailure &&
+                  typeof host.update?.openDownloadPage === "function" ? (
+                    <Button
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runUpdateAction(host.update?.openDownloadPage)
+                      }
+                      size="compact"
+                      tone="ghost"
+                    >
+                      <Icon icon={ArrowUpRight01Icon} size={13} />
+                      <span>{t(m.openReleasePage)}</span>
+                    </Button>
+                  ) : null}
+                </div>
+              ) : isUpgradeActionable ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  {updateState?.kind === "ready" ? (
+                    <Button
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runUpdateAction(
+                          updateState.action === "reload-page"
+                            ? host.update?.reloadPage
+                            : host.update?.install,
+                        )
+                      }
+                      size="compact"
+                      tone="primary"
+                    >
+                      {updateState.action === "reload-page"
+                        ? t(m.reloadToUpdate)
+                        : t(m.updateNow)}
+                    </Button>
+                  ) : updateState?.kind === "available" &&
+                    updateState.downloadPending ? (
+                    <Button
+                      disabled={actionBusy}
+                      onClick={() =>
+                        void runUpdateAction(
+                          host.update?.download ?? host.update?.install,
+                        )
+                      }
+                      size="compact"
+                      tone="primary"
+                    >
+                      <Icon icon={Download01Icon} size={13} />
+                      <span>{t(m.downloadUpdate)}</span>
+                    </Button>
+                  ) : null}
+                  <Button
+                    onClick={() => openDesktopUpdatePanel({ mode: "sheet" })}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.viewUpdateDetails)}
+                  </Button>
+                </div>
+              ) : null}
             </div>
+
             {updateState?.kind === "downloading" ? (
               <div
                 aria-valuemax={100}
@@ -862,8 +1206,15 @@ export function AboutSettingsPage() {
                 role="progressbar"
               >
                 <div
-                  className="h-full w-full origin-left rounded-full bg-foreground transition-transform duration-200"
-                  style={{ transform: `scaleX(${(dlPercent ?? 15) / 100})` }}
+                  className={cn(
+                    "h-full w-full origin-left rounded-full transition-transform duration-200",
+                    isRetryingDownload
+                      ? "bg-(--app-status-warning-text)"
+                      : "bg-foreground",
+                  )}
+                  style={{
+                    transform: `scaleX(${(dlPercent ?? 0) / 100})`,
+                  }}
                 />
               </div>
             ) : null}

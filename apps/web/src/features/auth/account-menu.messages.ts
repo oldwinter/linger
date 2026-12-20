@@ -12,6 +12,8 @@ export const accountMenuMessages = defineMessages("accountMenu", {
   logOut: "Log out",
   loggingOut: "Logging out...",
   checking: "Checking for updates…",
+  upToDate: "Up to date (v{version})",
+  upToDateCheckedAt: "Up to date (v{version}) · {time}",
   downloading: "Downloading update…",
   ready: "Ready to update",
   waiting: "Will update when tasks finish",

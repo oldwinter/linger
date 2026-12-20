@@ -106,6 +106,7 @@ describe("UpdaterModule failure phase classification", () => {
         error:
           "Error: Refusing direct update connection to restricted IP address",
         phase: "check",
+        errorKind: "network",
       });
 
       mode = "up-to-date";
@@ -119,6 +120,9 @@ describe("UpdaterModule failure phase classification", () => {
         error: expect.stringContaining("returned 403"),
         phase: "download",
         version: "0.8.0",
+        errorKind: "http",
+        bytesTotal: PACKAGE.length,
+        attempts: 1,
       });
     } finally {
       await host.stop("quit");

@@ -24,6 +24,8 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   subReadyApp: "Ready to install after restarting LingerX",
   subAvailableShell: "A new installer is available to download",
   subDownloading: "Downloading in the background",
+  subDownloadingRetrying:
+    "Connection interrupted — resuming automatically from cached progress",
   subWaiting: "Ready once your active task finishes",
   subWaitingVoice: "Waiting for your active voice session to finish",
   subWaitingBreaking:
@@ -35,8 +37,13 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   subCheckFailed:
     "Currently running {version}. Could not reach the update server.",
   subFailed: "Could not complete update; staying on v{version}",
+  subFailedNetwork:
+    "Network or proxy connection interrupted; staying on v{version}",
+  subFailedVerification:
+    "Package verification or signature check failed; staying on v{version}",
   subChecking: "Checking for updates…",
   subUpToDate: "LingerX is up to date",
+  subUpToDateCheckedAt: "LingerX is up to date · Checked at {time}",
   subUpdated: "Just updated — up to date",
 
   // Lightweight top porcelain capsules (post-hot-update & manual up-to-date check)
@@ -49,12 +56,23 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   downloadingLabel: "Downloading LingerX {version}",
   downloadingPreparing: "Preparing…",
   downloadingProgress: "{percent}% — {downloaded} of {total}",
+  downloadingRetrying:
+    "Connection interrupted — resuming automatically (retry {attempt})…",
+  downloadingCachedHint: "{downloaded} of {total} cached locally",
 
   // Understated rollback / error footnote below the release notes plate
   rollbackBanner:
     "Update verification did not finish. You can retry whenever you're ready.",
   checkFailedBanner: "Update check failed: {error}",
   failedBanner: "Update failed: {error}",
+  failedNetworkTitle: "Network or proxy connection interrupted",
+  failedNetworkCachedHint:
+    "{downloaded} of {total} cached locally — retrying will resume from where it stopped.",
+  failedNetworkHint:
+    "Check your network or proxy settings and retry, or download manually from the Releases page.",
+  failedVerificationTitle: "Package verification or signature failed",
+  failedVerificationHint:
+    "The incomplete or invalid download was cleared. Redownload for a fresh copy, or download manually from the Releases page.",
 
   // Single-version dynamic release notes
   notesInstalledEyebrow: "Installed version {version} · Release notes",
@@ -76,6 +94,9 @@ export const desktopUpdateMessages = defineMessages("desktopUpdate", {
   cancelDownload: "Cancel Download",
   cancelWaiting: "Cancel Waiting",
   downloadInBrowser: "Download in Browser",
+  openReleasePage: "Download from Releases",
+  retryDownload: "Retry Download",
+  redownload: "Redownload",
   stopTasksAndUpdateNow: "Stop Tasks & Update Now",
   updateNow: "Update Now",
   download: "Download",

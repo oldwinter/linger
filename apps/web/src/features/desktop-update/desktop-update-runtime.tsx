@@ -26,6 +26,7 @@ import {
   type DesktopChangelogFeed,
   type DesktopShellUpdateHost,
   type DesktopUpdateGuardReport,
+  type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateProgress,
   type DesktopUpdateState,
   type DesktopVersionInfo,
@@ -287,6 +288,13 @@ export function DesktopUpdateRuntime() {
   const [justUpdatedVersion, setJustUpdatedVersion] = useState<string | null>(
     null,
   );
+  const [sheetCheckedAt, setSheetCheckedAt] = useState<string | null>(null);
+  const sheetCheckTrackingRef = useRef(false);
+  const runtimeMountedRef = useRef(false);
+  const consumePendingInFlightRef = useRef(false);
+  const openPanelRequestHandlerRef = useRef<
+    (payload?: DesktopUpdateOpenPanelPayload | null) => void
+  >(() => undefined);
   const [changelogResult, setChangelogResult] = useState<{
     readonly key: string;
     readonly attempt: number;
@@ -448,6 +456,21 @@ export function DesktopUpdateRuntime() {
   useEffect(() => {
     if (!api) return;
     let active = true;
+    runtimeMountedRef.current = true;
+    const handleOpenPanelRequest = (
+      payload?: DesktopUpdateOpenPanelPayload | null,
+    ) => {
+      if (payload?.checkStarted) {
+        sheetCheckTrackingRef.current = true;
+        if (stateRef.current?.kind === "idle") {
+          setSheetCheckedAt(new Date().toISOString());
+        } else {
+          setSheetCheckedAt(null);
+        }
+      }
+      openPanelAndClearToast();
+    };
+    openPanelRequestHandlerRef.current = handleOpenPanelRequest;
     const refreshInfo = () => {
       void api
         .getInfo?.()
@@ -471,18 +494,54 @@ export function DesktopUpdateRuntime() {
         if (!active || !next || typeof next !== "object") return;
         stateRef.current = next;
         setState(next);
+        if (next.kind === "idle" && sheetCheckTrackingRef.current) {
+          sheetCheckTrackingRef.current = false;
+          setSheetCheckedAt(new Date().toISOString());
+        }
       })
       .catch(() => undefined);
     refreshInfo();
     const off = api.onState((next) => {
       if (!active || !next || typeof next !== "object") return;
+      const previousKind = stateRef.current?.kind;
       stateRef.current = next;
       setState(next);
-      if (next.kind === "idle" || next.kind === "failed") {
+      if (next.kind === "checking") {
+        setSheetCheckedAt(null);
+      } else if (next.kind === "idle") {
+        if (sheetCheckTrackingRef.current || previousKind === "checking") {
+          sheetCheckTrackingRef.current = false;
+          setSheetCheckedAt(new Date().toISOString());
+        }
         refreshInfo();
+      } else if (next.kind === "failed") {
+        sheetCheckTrackingRef.current = false;
+        refreshInfo();
+      } else {
+        sheetCheckTrackingRef.current = false;
       }
       handleStateChange(next);
     });
+    const offOpenPanel = api.onOpenPanel?.((payload) => {
+      if (!active) return;
+      handleOpenPanelRequest(payload);
+    });
+    if (
+      typeof api.consumePendingOpenPanel === "function" &&
+      !consumePendingInFlightRef.current
+    ) {
+      consumePendingInFlightRef.current = true;
+      void api
+        .consumePendingOpenPanel()
+        .then((pending) => {
+          consumePendingInFlightRef.current = false;
+          if (!runtimeMountedRef.current || !pending) return;
+          openPanelRequestHandlerRef.current(pending);
+        })
+        .catch(() => {
+          consumePendingInFlightRef.current = false;
+        });
+    }
     if (api.getDeferredBackgroundUpgrade) {
       void api
         .getDeferredBackgroundUpgrade()
@@ -505,20 +564,28 @@ export function DesktopUpdateRuntime() {
     });
     return () => {
       active = false;
+      runtimeMountedRef.current = false;
       off();
+      offOpenPanel?.();
       offDeferred?.();
     };
-  }, [api, handleStateChange]);
+  }, [api, handleStateChange, openPanelAndClearToast]);
 
   useEffect(() => {
     if (!api) return;
-    const offUpdate = registerDesktopUpdatePanelOpener(triggerMenuAction);
+    const offUpdate = registerDesktopUpdatePanelOpener((options) => {
+      if (options?.mode === "sheet") {
+        openPanelAndClearToast();
+        return;
+      }
+      triggerMenuAction();
+    });
     const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
     return () => {
       offUpdate();
       offWhatsNew();
     };
-  }, [api, openWhatsNewReplay, triggerMenuAction]);
+  }, [api, openPanelAndClearToast, openWhatsNewReplay, triggerMenuAction]);
 
   const isCheckFailed = state?.kind === "failed" && state.phase === "check";
 
@@ -802,6 +869,8 @@ export function DesktopUpdateRuntime() {
   const handleClose = useCallback(() => {
     setOpen(false);
     setJustUpdatedVersion(null);
+    setSheetCheckedAt(null);
+    sheetCheckTrackingRef.current = false;
   }, []);
   const handleInstall = useCallback(() => {
     void api?.install().catch(() => undefined);
@@ -844,6 +913,20 @@ export function DesktopUpdateRuntime() {
   );
   const handleCheck = useCallback(() => {
     setJustUpdatedVersion(null);
+    sheetCheckTrackingRef.current = true;
+    void api?.check().catch(() => undefined);
+  }, [api]);
+  const handleRetryDownload = useCallback(() => {
+    setJustUpdatedVersion(null);
+    if (
+      stateRef.current?.kind === "failed" &&
+      stateRef.current.phase === "download" &&
+      typeof api?.download === "function"
+    ) {
+      void api.download().catch(() => undefined);
+      return;
+    }
+    sheetCheckTrackingRef.current = true;
     void api?.check().catch(() => undefined);
   }, [api]);
   const handleDismissRollback = useCallback(() => {
@@ -1246,6 +1329,7 @@ export function DesktopUpdateRuntime() {
           <LazyDesktopUpdateSheet
             changelogEntry={changelogEntry}
             changelogLoading={changelogLoading}
+            checkedAt={sheetCheckedAt}
             currentVersion={currentVersion}
             fallbackChangelogEntry={fallbackChangelogEntry}
             justUpdated={
@@ -1261,6 +1345,7 @@ export function DesktopUpdateRuntime() {
             onInstall={handleInstall}
             onInstallNow={handleInstallNow}
             onOpenDownloadPage={handleOpenDownloadPage}
+            onRetryDownload={handleRetryDownload}
             rollbackNotice={rollbackNotice}
             state={state}
             targetVersion={targetVersion}

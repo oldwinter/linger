@@ -1,4 +1,8 @@
-import { Cancel01Icon, ExclamationMarkIcon } from "@hugeicons/core-free-icons";
+import {
+  Cancel01Icon,
+  ExclamationMarkIcon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import {
   useCallback,
   useEffect,
@@ -17,6 +21,7 @@ import {
   type DesktopVersionInfo,
   normalizeVersion,
 } from "@/features/auth/desktop-update";
+import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { desktopUpdateMessages as m } from "./desktop-update.messages";
@@ -38,6 +43,7 @@ export interface DesktopUpdateSheetProps {
   readonly targetVersion: string;
   readonly state: DesktopUpdateState | undefined;
   readonly justUpdated?: boolean;
+  readonly checkedAt?: string | null;
   readonly rollbackNotice: DesktopVersionInfo["rollbackNotice"];
   readonly changelogEntry: DesktopChangelogEntry | null;
   readonly fallbackChangelogEntry?: DesktopChangelogEntry | null;
@@ -49,6 +55,7 @@ export interface DesktopUpdateSheetProps {
   readonly onCancelWait?: () => void;
   readonly onCancelDownload?: () => void;
   readonly onOpenDownloadPage?: () => void;
+  readonly onRetryDownload?: () => void;
   readonly onCheck: () => void;
 }
 
@@ -186,6 +193,7 @@ export function DesktopUpdateSheet({
   targetVersion,
   state,
   justUpdated = false,
+  checkedAt = null,
   rollbackNotice,
   changelogEntry,
   fallbackChangelogEntry = null,
@@ -197,10 +205,12 @@ export function DesktopUpdateSheet({
   onCancelWait,
   onCancelDownload,
   onOpenDownloadPage,
+  onRetryDownload,
   onCheck,
 }: DesktopUpdateSheetProps) {
   const { language, t } = useTranslation();
   const isZh = language === "zh-CN";
+  const locale = formatLocale(language);
   const innerRef = useRef<HTMLDivElement>(null);
   const notesBodyRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -266,6 +276,28 @@ export function DesktopUpdateSheet({
     normalizedCurrentVersion !== normalizedTargetVersion,
   );
 
+  const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
+  const isRetryingDownload = Boolean(dlProgress?.retrying);
+  const failedErrorKind =
+    state?.kind === "failed" ? state.errorKind : undefined;
+  const hasStructuredDownloadError =
+    kind === "failed" &&
+    (failedErrorKind === "network" ||
+      failedErrorKind === "verification" ||
+      failedErrorKind === "http");
+  const formattedCheckedTime = (() => {
+    if (!checkedAt) return undefined;
+    const parsed = Date.parse(checkedAt);
+    if (!Number.isFinite(parsed)) return undefined;
+    try {
+      return new Intl.DateTimeFormat(locale, {
+        timeStyle: "medium",
+      }).format(new Date(parsed));
+    } catch {
+      return undefined;
+    }
+  })();
+
   const subtitle = (() => {
     switch (kind) {
       case "ready": {
@@ -282,7 +314,9 @@ export function DesktopUpdateSheet({
       case "available":
         return t(m.subAvailableShell);
       case "downloading":
-        return t(m.subDownloading);
+        return isRetryingDownload
+          ? t(m.subDownloadingRetrying)
+          : t(m.subDownloading);
       case "waiting": {
         const reason =
           state?.kind === "waiting" ? state.waitingReason : undefined;
@@ -319,15 +353,26 @@ export function DesktopUpdateSheet({
       case "check-failed":
         return t(m.subCheckFailed, { version: normalizedCurrentVersion });
       case "failed":
+        if (failedErrorKind === "verification") {
+          return t(m.subFailedVerification, {
+            version: normalizedCurrentVersion,
+          });
+        }
+        if (failedErrorKind === "network" || failedErrorKind === "http") {
+          return t(m.subFailedNetwork, { version: normalizedCurrentVersion });
+        }
         return t(m.subFailed, { version: normalizedCurrentVersion });
       case "checking":
         return t(m.subChecking);
       case "idle":
-        return justUpdated ? t(m.subUpdated) : t(m.subUpToDate);
+        if (justUpdated) return t(m.subUpdated);
+        if (formattedCheckedTime) {
+          return t(m.subUpToDateCheckedAt, { time: formattedCheckedTime });
+        }
+        return t(m.subUpToDate);
     }
   })();
 
-  const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
   const pct = progressPercent(dlProgress);
   const safeDownloadedBytes =
     dlProgress && Number.isFinite(dlProgress.bytesDownloaded)
@@ -344,6 +389,18 @@ export function DesktopUpdateSheet({
           ? `${(safeDownloadedBytes / MB).toFixed(1)} MB`
           : `${Math.max(1, Math.round(safeDownloadedBytes / KB))} KB`
         : t(m.downloadingPreparing);
+  const failedResumedBytes =
+    state?.kind === "failed" &&
+    typeof state.resumedBytes === "number" &&
+    state.resumedBytes > 0
+      ? state.resumedBytes
+      : 0;
+  const failedBytesTotal =
+    state?.kind === "failed" &&
+    typeof state.bytesTotal === "number" &&
+    state.bytesTotal > 0
+      ? state.bytesTotal
+      : 0;
 
   const preferredBlock = normalizeNotesBlock(
     changelogEntry ? (isZh ? changelogEntry.zh : changelogEntry.en) : undefined,
@@ -443,6 +500,15 @@ export function DesktopUpdateSheet({
               >
                 <Icon icon={ExclamationMarkIcon} size={11} />
               </span>
+            ) : kind === "idle" && formattedCheckedTime ? (
+              <span
+                aria-hidden="true"
+                className="linger-upd-icon-badge"
+                data-testid="desktop-update-uptodate-badge"
+                data-tone="success"
+              >
+                <Icon icon={Tick02Icon} size={11} />
+              </span>
             ) : null}
           </div>
           <div className="linger-upd-head-copy">
@@ -473,9 +539,25 @@ export function DesktopUpdateSheet({
                 <div
                   className="linger-upd-fill"
                   data-indeterminate={pct === null ? "true" : undefined}
+                  data-retrying={isRetryingDownload ? "true" : undefined}
                   style={pct !== null ? { width: `${pct}%` } : undefined}
                 />
               </div>
+              {isRetryingDownload ? (
+                <div
+                  aria-live="polite"
+                  className="linger-upd-retry-banner"
+                  data-testid="desktop-update-retry-banner"
+                  role="status"
+                >
+                  <span aria-hidden="true" className="linger-upd-retry-dot" />
+                  <span>
+                    {t(m.downloadingRetrying, {
+                      attempt: Math.max(1, dlProgress?.attempt ?? 1),
+                    })}
+                  </span>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -558,19 +640,54 @@ export function DesktopUpdateSheet({
 
         {(kind === "failed" || kind === "check-failed") &&
         state?.kind === "failed" ? (
-          <div
-            className="linger-upd-err-footnote"
-            role="alert"
-            title={failedError || undefined}
-          >
-            <span aria-hidden="true" className="linger-upd-err-dot" />
-            <span>
-              {t(
-                kind === "check-failed" ? m.checkFailedBanner : m.failedBanner,
-                { error: failedError },
-              )}
-            </span>
-          </div>
+          hasStructuredDownloadError ? (
+            <div
+              className="linger-upd-err-card"
+              data-error-kind={failedErrorKind}
+              data-testid="desktop-update-error-callout"
+              role="alert"
+            >
+              <div className="linger-upd-err-card-head">
+                <span aria-hidden="true" className="linger-upd-err-dot" />
+                <span className="linger-upd-err-card-title">
+                  {failedErrorKind === "verification"
+                    ? t(m.failedVerificationTitle)
+                    : t(m.failedNetworkTitle)}
+                </span>
+              </div>
+              <p className="linger-upd-err-card-hint">
+                {failedErrorKind === "verification"
+                  ? t(m.failedVerificationHint)
+                  : failedResumedBytes > 0 && failedBytesTotal > 0
+                    ? t(
+                        m.failedNetworkCachedHint,
+                        formatBytePair(failedResumedBytes, failedBytesTotal),
+                      )
+                    : t(m.failedNetworkHint)}
+              </p>
+              {failedError ? (
+                <p className="linger-upd-err-card-detail" title={failedError}>
+                  {t(m.failedBanner, { error: failedError })}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <div
+              className="linger-upd-err-footnote"
+              role="alert"
+              title={failedError || undefined}
+            >
+              <span aria-hidden="true" className="linger-upd-err-dot" />
+              <span>
+                {t(
+                  kind === "check-failed"
+                    ? m.checkFailedBanner
+                    : m.failedBanner,
+                  { error: failedError },
+                )}
+              </span>
+            </div>
+          )
         ) : null}
 
         <div className="linger-upd-footer">
@@ -711,16 +828,26 @@ export function DesktopUpdateSheet({
                     onClick={onOpenDownloadPage}
                     type="button"
                   >
-                    {t(m.downloadInBrowser)}
+                    {hasStructuredDownloadError
+                      ? t(m.openReleasePage)
+                      : t(m.downloadInBrowser)}
                   </button>
                 ) : null}
                 <button
                   className="linger-upd-btn linger-upd-btn-primary"
                   data-autofocus-target
-                  onClick={onCheck}
+                  onClick={
+                    hasStructuredDownloadError && onRetryDownload
+                      ? onRetryDownload
+                      : onCheck
+                  }
                   type="button"
                 >
-                  {t(m.tryAgain)}
+                  {hasStructuredDownloadError
+                    ? failedErrorKind === "verification"
+                      ? t(m.redownload)
+                      : t(m.retryDownload)
+                    : t(m.tryAgain)}
                 </button>
               </>
             ) : kind === "available" ? (

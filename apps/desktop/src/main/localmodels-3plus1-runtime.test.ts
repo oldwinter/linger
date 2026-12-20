@@ -300,6 +300,8 @@ describe("3+1 unified localmodels runtime hot-swap", () => {
       publicKey: publicPem,
       fetch: mockFetch,
       checkDelayMs: 60_000,
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 0,
     });
     const host = new ModuleHost([configModule, store, updater], {
       config,
@@ -515,6 +517,8 @@ describe("3+1 unified localmodels runtime hot-swap", () => {
       publicKey: publicPem,
       fetch: mockFetch,
       checkDelayMs: 60_000,
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 0,
     });
     const host = new ModuleHost([configModule, store, updater], {
       config,
@@ -1511,6 +1515,8 @@ describe("3+1 unified localmodels runtime hot-swap", () => {
       publicKey: publicPem,
       fetch: mockFetch,
       checkDelayMs: 60_000,
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 0,
     });
     const host = new ModuleHost([configModule, store, updater], {
       config,
@@ -1719,6 +1725,8 @@ describe("3+1 unified localmodels runtime hot-swap", () => {
       publicKey: publicPem,
       fetch: mockFetch,
       checkDelayMs: 60_000,
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 0,
     });
     const orchestrator = new ReleaseOrchestratorModule({
       activeOperations: () => 0,

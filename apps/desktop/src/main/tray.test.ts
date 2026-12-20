@@ -1823,4 +1823,72 @@ describe("TrayModule availability", () => {
 
     await host.stop("quit");
   });
+
+  it("raises the window, emits update.open_panel, and triggers an update check from the tray Check for Updates item", async () => {
+    const bus = new EventBus();
+    const show = vi.fn();
+    const check = vi.fn().mockResolvedValue(undefined);
+    const openPanelEvents: Array<{ source: string; checkStarted?: boolean }> =
+      [];
+    bus.on("update.open_panel", (payload) => openPanelEvents.push(payload));
+
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("WindowManager"),
+          show,
+          navigate: vi.fn(),
+        } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({ trayActivity: null }),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check,
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    try {
+      const items = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const checkItem = items.find(
+        (item) => item.label === "Check for Updates…",
+      );
+      expect(checkItem).toBeDefined();
+      checkItem?.click?.(undefined as never, undefined, undefined as never);
+
+      expect(show).toHaveBeenCalledTimes(1);
+      expect(openPanelEvents).toEqual([{ source: "tray", checkStarted: true }]);
+      expect(check).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

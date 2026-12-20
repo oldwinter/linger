@@ -35,7 +35,7 @@ export interface ActionMenuItem {
   danger?: boolean;
   dataAttributes?: Readonly<Record<string, string | undefined>>;
   description?: string;
-  descriptionTone?: "danger";
+  descriptionTone?: "danger" | "success";
   disabled?: boolean;
   icon?: ReactNode;
   /** Optional stable, non-displayed React key when item labels can collide. */
@@ -1071,10 +1071,18 @@ function ActionMenuItemButton({
               className={`line-clamp-2 whitespace-normal text-[11px] leading-4 ${
                 item.descriptionTone === "danger"
                   ? "text-app-danger"
-                  : "text-muted-foreground"
+                  : item.descriptionTone === "success"
+                    ? "text-(--app-status-success-text)"
+                    : "text-muted-foreground"
               }`}
               id={descriptionId}
-              role={item.descriptionTone === "danger" ? "alert" : undefined}
+              role={
+                item.descriptionTone === "danger"
+                  ? "alert"
+                  : item.descriptionTone === "success"
+                    ? "status"
+                    : undefined
+              }
             >
               {item.description}
             </span>
@@ -1254,11 +1262,17 @@ function ActionSubmenu({
                     className={`line-clamp-2 whitespace-normal text-[11px] leading-4 ${
                       child.descriptionTone === "danger"
                         ? "text-app-danger"
-                        : "text-muted-foreground"
+                        : child.descriptionTone === "success"
+                          ? "text-(--app-status-success-text)"
+                          : "text-muted-foreground"
                     }`}
                     id={childDescriptionId}
                     role={
-                      child.descriptionTone === "danger" ? "alert" : undefined
+                      child.descriptionTone === "danger"
+                        ? "alert"
+                        : child.descriptionTone === "success"
+                          ? "status"
+                          : undefined
                     }
                   >
                     {child.description}

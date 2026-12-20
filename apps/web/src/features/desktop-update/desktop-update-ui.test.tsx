@@ -1829,4 +1829,189 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(dialog).toHaveTextContent("Downloading LingerX 0.1.17");
     expect(dialog).not.toHaveTextContent("Downloading LingerX v0.1.17");
   });
+
+  it("displays cached .part resume progress, inline auto-retry status, distinct network vs verification download failure callouts, and native menu onOpenPanel feedback", async () => {
+    let openPanelListener:
+      | ((payload: {
+          readonly source: "app-menu" | "tray";
+          readonly checkStarted?: boolean;
+        }) => void)
+      | undefined;
+    const download = vi.fn(async () => {});
+    const openDownloadPage = vi.fn(async () => {});
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.10.3", shellVersion: "0.10.3" },
+      changelog: SAMPLE_FEED,
+      openDownloadPage,
+    });
+    const updateApi = (
+      desktopWindow.lingerDesktop as { update: Record<string, unknown> }
+    ).update;
+    updateApi.download = download;
+    updateApi.onOpenPanel = vi.fn((cb: typeof openPanelListener) => {
+      openPanelListener = cb;
+      return () => {
+        openPanelListener = undefined;
+      };
+    });
+
+    render(<DesktopUpdateEntry />);
+    await waitFor(() => expect(openPanelListener).toBeDefined());
+
+    // 1. Native App Menu triggers Check for Updates -> immediately opens centered modal
+    // showing checking, then up-to-date badge with timestamp on idle.
+    act(() => {
+      openPanelListener?.({ source: "app-menu", checkStarted: true });
+    });
+    mock.push({ kind: "checking" });
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Checking for updates…");
+    mock.push({ kind: "idle" });
+    expect(
+      await within(dialog).findByTestId("desktop-update-uptodate-badge"),
+    ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(/LingerX is up to date · Checked at/);
+
+    // 2. Downloading with pre-existing .part bytes and proxy retry state shows cached %
+    // (never stuck at 0%) plus retry banner in EN and zh-CN.
+    mock.push({
+      kind: "downloading",
+      version: "0.10.4",
+      scope: "shell",
+      progress: {
+        bytesDownloaded: Math.round(84.2 * 1024 * 1024),
+        bytesTotal: Math.round(193 * 1024 * 1024),
+        resumedBytes: Math.round(84.2 * 1024 * 1024),
+        retrying: true,
+        attempt: 3,
+        maxAttempts: 64,
+        retryDelayMs: 2_000,
+        errorKind: "network",
+        errorMessage: "read ECONNRESET",
+        changedModules: ["shell"],
+      },
+    });
+    expect(dialog).toHaveTextContent("44% — 84.2 of 193 MB");
+    const retryBanner = within(dialog).getByTestId(
+      "desktop-update-retry-banner",
+    );
+    expect(retryBanner).toHaveTextContent(
+      "Connection interrupted — resuming automatically (retry 3)…",
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(retryBanner).toHaveTextContent(
+      zhCN.desktopUpdate.downloadingRetrying.replace("{attempt}", "3"),
+    );
+
+    // 3. Exhausted network retries distinguish network interruption, show cached bytes,
+    // and wire Retry Download to api.download() + Open Release Page.
+    mock.push({
+      kind: "failed",
+      phase: "download",
+      version: "0.10.4",
+      errorKind: "network",
+      resumedBytes: Math.round(84.2 * 1024 * 1024),
+      bytesTotal: Math.round(193 * 1024 * 1024),
+      attempts: 9,
+      error: "read ECONNRESET",
+    });
+    const networkCallout = within(dialog).getByTestId(
+      "desktop-update-error-callout",
+    );
+    expect(networkCallout).toHaveAttribute("data-error-kind", "network");
+    expect(networkCallout).toHaveTextContent(
+      zhCN.desktopUpdate.failedNetworkTitle,
+    );
+    expect(networkCallout).toHaveTextContent("84.2 / 193 MB");
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: zhCN.desktopUpdate.retryDownload,
+      }),
+    );
+    expect(download).toHaveBeenCalledOnce();
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: zhCN.desktopUpdate.openReleasePage,
+      }),
+    );
+    expect(openDownloadPage).toHaveBeenCalledOnce();
+
+    // 4. Verification failure clearly distinguishes checksum/signature failure with Redownload CTA.
+    mock.push({
+      kind: "failed",
+      phase: "download",
+      version: "0.10.4",
+      errorKind: "verification",
+      error: "Update package does not match its checksum",
+    });
+    const verifyCallout = within(dialog).getByTestId(
+      "desktop-update-error-callout",
+    );
+    expect(verifyCallout).toHaveAttribute("data-error-kind", "verification");
+    expect(verifyCallout).toHaveTextContent(
+      zhCN.desktopUpdate.failedVerificationTitle,
+    );
+    expect(
+      within(dialog).getByRole("button", {
+        name: zhCN.desktopUpdate.redownload,
+      }),
+    ).toBeVisible();
+  });
+
+  it("replays a cold-start or reload-buffered open_panel request once via consumePendingOpenPanel without duplicating live events (P1-4)", async () => {
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.10.3", shellVersion: "0.10.3" },
+      changelog: SAMPLE_FEED,
+    });
+    const consumePendingOpenPanel = vi
+      .fn()
+      .mockResolvedValueOnce({ source: "app-menu", checkStarted: true })
+      .mockResolvedValue(null);
+    const updateApi = (
+      desktopWindow.lingerDesktop as { update: Record<string, unknown> }
+    ).update;
+    let openPanelListener:
+      | ((payload: {
+          source: "app-menu" | "tray";
+          checkStarted?: boolean;
+        }) => void)
+      | undefined;
+    updateApi.onOpenPanel = vi.fn((cb: typeof openPanelListener) => {
+      openPanelListener = cb;
+      return () => {
+        openPanelListener = undefined;
+      };
+    });
+    updateApi.consumePendingOpenPanel = consumePendingOpenPanel;
+
+    render(<DesktopUpdateEntry />);
+
+    // Cold-start buffered event opens the dialog once with confirmed up-to-date badge.
+    const dialog = await screen.findByRole("dialog");
+    expect(consumePendingOpenPanel).toHaveBeenCalledTimes(1);
+    expect(
+      await within(dialog).findByTestId("desktop-update-uptodate-badge"),
+    ).toBeVisible();
+    expect(dialog).toHaveTextContent(/LingerX is up to date · Checked at/);
+
+    // Dismissing the dialog keeps it closed (no duplicate replay).
+    fireEvent.click(
+      within(dialog).getAllByRole("button", { name: "Close" })[0]!,
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Subsequent live native menu trigger still opens immediately via onOpenPanel.
+    act(() => {
+      openPanelListener?.({ source: "tray", checkStarted: true });
+      mock.push({ kind: "checking" });
+    });
+    const reopened = await screen.findByRole("dialog");
+    expect(reopened).toHaveTextContent("Checking for updates…");
+    expect(consumePendingOpenPanel).toHaveBeenCalledTimes(1);
+  });
 });

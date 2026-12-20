@@ -1044,6 +1044,11 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       }
       case "check-update":
+        this.#openApp();
+        ctx.bus.emit("update.open_panel", {
+          source: "tray",
+          checkStarted: true,
+        });
         void checkDesktopUpdates({
           updater: ctx.get<UpdaterModule>("Updater"),
           bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
