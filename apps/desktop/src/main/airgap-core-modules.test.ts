@@ -389,14 +389,33 @@ describe("Desktop AirgapController & CoreModulesController", () => {
         },
         t,
       );
-      const labels = items
+      const flattenTray = (
+        list: ReturnType<typeof trayMenu>,
+      ): ReturnType<typeof trayMenu> =>
+        list.flatMap((entry) =>
+          entry.kind === "submenu"
+            ? [
+                entry,
+                ...flattenTray(entry.items as ReturnType<typeof trayMenu>),
+              ]
+            : [entry],
+        );
+      const allItems = flattenTray(items);
+      const labels = allItems
         .filter((i) => i.kind !== "separator")
         .map((i) => i.label);
       expect(labels).not.toContain("Quick Ask");
       expect(labels).not.toContain("New Note");
       expect(labels).not.toContain("Dynamic Island HUD");
       expect(labels).not.toContain("Terminal Workspace");
-      const airgapItem = items.find(
+      const safetySub = items.find(
+        (i) => i.kind === "submenu" && i.label === "Safety & Modes",
+      );
+      expect(safetySub).toMatchObject({
+        icon: "airgap",
+        sublabel: "Hard-locked · 3 outbound attempts blocked",
+      });
+      const airgapItem = allItems.find(
         (i) => i.kind === "action" && i.action === "toggle-airgap",
       );
       expect(airgapItem).toMatchObject({

@@ -404,7 +404,7 @@ describe("TrayModule tooltip", () => {
     const idleMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
       template: MenuItemConstructorOptions[];
     };
-    const idleActionCenterItem = idleMenu.template.find(
+    const idleActionCenterItem = flattenElectronMenu(idleMenu.template).find(
       (item) => item.label === "Live Center…",
     );
     expect(idleActionCenterItem).toBeDefined();
@@ -947,9 +947,12 @@ describe("TrayModule availability", () => {
     const flat = flattenElectronMenu(lastTemplate());
 
     // macOS SF Symbols + native badge & sublabel + acceleratorWorksWhenHidden: false
-    const needsYouMenu = lastTemplate().find(
-      (item) => item.label === "Needs You",
-    );
+    const statusMenu = lastTemplate()[0];
+    expect(statusMenu?.label).toBe("Online · 3 Need You · 14 Running");
+    expect(statusMenu?.badge).toEqual({ count: 3, type: "alerts" });
+    expect(statusMenu?.icon).toBeDefined();
+
+    const needsYouMenu = flat.find((item) => item.label === "Needs You");
     expect(needsYouMenu?.badge).toEqual({ count: 3, type: "alerts" });
     expect(needsYouMenu?.icon).toBeDefined();
     expect(state.createMenuSymbol).toHaveBeenCalledWith("bell.badge");
@@ -968,7 +971,7 @@ describe("TrayModule availability", () => {
 
     // autoInstallUpdatesWhenIdle: false forwarded from config changes waiting label.
     expect(
-      lastTemplate().some(
+      flat.some(
         (item) => item.label === "Updating to 0.20.0 When Tasks Finish",
       ),
     ).toBe(true);
@@ -1734,5 +1737,90 @@ describe("TrayModule availability", () => {
         }));
       }
     }
+  });
+
+  it("routes unified Mobile Companion submenu actions to pair_phone onboarding and MobileCompanion.show without duplicate siblings", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    state.createMenuSymbol.mockClear();
+    const bus = new EventBus();
+    const onboardingOpened = vi.fn();
+    bus.on("onboarding-lx.open", onboardingOpened);
+    const showCompanion = vi.fn();
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("MobileCompanion"), show: showCompanion } as never,
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    const topTemplate = state.builtMenus.at(-1)!
+      .template as MenuItemConstructorOptions[];
+    expect(
+      topTemplate.filter((item) => item.type !== "separator").length,
+    ).toBeLessThanOrEqual(8);
+
+    const safetySub = topTemplate.find(
+      (item) => item.label === "Safety & Modes",
+    );
+    const safetyChildren = Array.isArray(safetySub?.submenu)
+      ? safetySub.submenu
+      : [];
+    expect(
+      safetyChildren.filter(
+        (item) =>
+          item.label === "Mobile Companion" ||
+          item.label === "Mobile Companion…" ||
+          item.label === "Pair Phone…",
+      ),
+    ).toHaveLength(1);
+
+    const flat = flattenElectronMenu(topTemplate);
+    expect(flat.some((item) => item.label?.includes("Pair Phone"))).toBe(false);
+
+    const quickPairItem = flat.find(
+      (item) => item.label === "Quick QR Pairing…",
+    );
+    expect(quickPairItem?.icon).toMatchObject({ symbol: "qrcode" });
+    quickPairItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(onboardingOpened).toHaveBeenCalledWith({
+      mode: "revisit",
+      surface: "pair_phone",
+    });
+
+    const openCompanionItem = flat.find(
+      (item) => item.label === "Open Mobile Companion…",
+    );
+    expect(openCompanionItem?.icon).toMatchObject({ symbol: "iphone" });
+    openCompanionItem?.click?.(
+      undefined as never,
+      undefined,
+      undefined as never,
+    );
+    expect(showCompanion).toHaveBeenCalledOnce();
+
+    await host.stop("quit");
   });
 });

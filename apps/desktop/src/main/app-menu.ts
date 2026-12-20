@@ -38,6 +38,7 @@ import type { WindowManagerModule } from "./window-manager.js";
 export interface AppMenuActions {
   readonly openAbout?: () => void;
   readonly openEvolutionAtlas?: () => void;
+  readonly openOnboarding?: () => void;
   readonly openSettings?: () => void;
   readonly openActionCenter?: () => void;
   readonly newHelper?: () => void;
@@ -168,8 +169,9 @@ function updateMenuItems(
   }
 }
 
-// Builds a localized native macOS Application Menu with LingerX actions and
-// standard Edit/View/Window/Help menus, omitting Electron's developer items.
+// Builds a localized native macOS Application Menu organized per Apple HIG
+// (LingerX / File / Edit / View / Window & Devices / Help), omitting Electron's
+// developer items and eliminating duplicate Evolution Atlas entries.
 export function buildMacAppMenuTemplate({
   appName = "LingerX",
   update,
@@ -182,16 +184,99 @@ export function buildMacAppMenuTemplate({
   quickPanelAccelerator = DEFAULT_QUICK_PANEL_ACCELERATOR,
   quickNoteAccelerator = DEFAULT_QUICK_NOTE_ACCELERATOR,
 }: MacAppMenuOptions): MenuItemConstructorOptions[] {
-  const helpSubmenu: MenuItemConstructorOptions[] = [
+  const fileSubmenu: MenuItemConstructorOptions[] = [
+    ...(actions.newHelper
+      ? [
+          {
+            label: t(am.newHelper),
+            click: () => actions.newHelper?.(),
+          },
+        ]
+      : []),
+    ...(actions.quickAsk
+      ? [
+          {
+            label: t(tm.quickAsk),
+            ...(quickPanelAccelerator
+              ? { accelerator: quickPanelAccelerator }
+              : {}),
+            click: () => actions.quickAsk?.(),
+          },
+        ]
+      : []),
+    {
+      label: t(tm.newNote),
+      ...(quickNoteAccelerator ? { accelerator: quickNoteAccelerator } : {}),
+      click: () => actions.newNote(),
+    },
+  ];
+
+  const deviceControlItems: MenuItemConstructorOptions[] = [
+    ...(actions.togglePreventSleep
+      ? [
+          {
+            type: "checkbox" as const,
+            label: t(tm.preventSleep),
+            checked: preventSleep,
+            click: () => actions.togglePreventSleep?.(),
+          },
+        ]
+      : []),
+    ...(actions.toggleHudIsland
+      ? [
+          {
+            type: "checkbox" as const,
+            label: t(tm.hudIsland),
+            checked: hudIslandVisible,
+            click: () => actions.toggleHudIsland?.(),
+          },
+        ]
+      : []),
+    ...(actions.resetHudPosition &&
+    (hudIslandVisible || hudIslandCustomPosition)
+      ? [
+          {
+            label: t(tm.resetHudPosition),
+            click: () => actions.resetHudPosition?.(),
+          },
+        ]
+      : []),
+    {
+      label: t(tm.mobileCompanion),
+      click: () => actions.mobileCompanion(),
+    },
+    ...(actions.reconnect
+      ? [
+          {
+            label: enrolled ? t(tm.reconnect) : t(tm.connect),
+            click: () => actions.reconnect?.(),
+          },
+        ]
+      : []),
+  ];
+
+  const helpLeadItems: MenuItemConstructorOptions[] = [
     ...(actions.openEvolutionAtlas
       ? [
           {
             label: t(am.evolutionAtlas),
             click: () => actions.openEvolutionAtlas?.(),
           },
-          { type: "separator" as const },
         ]
       : []),
+    ...(actions.openOnboarding
+      ? [
+          {
+            label: t(tm.gettingStarted),
+            click: () => actions.openOnboarding?.(),
+          },
+        ]
+      : []),
+  ];
+
+  const helpSubmenu: MenuItemConstructorOptions[] = [
+    ...helpLeadItems,
+    ...(helpLeadItems.length > 0 ? [{ type: "separator" as const }] : []),
     {
       label: t(tm.showLogs),
       click: () => actions.showLogs(),
@@ -220,89 +305,13 @@ export function buildMacAppMenuTemplate({
               click: () => actions.openAbout?.(),
             }
           : { role: "about", label: t(am.about) },
-        ...(actions.openEvolutionAtlas
-          ? [
-              {
-                label: t(am.evolutionAtlas),
-                click: () => actions.openEvolutionAtlas?.(),
-              },
-            ]
-          : []),
+        ...updateMenuItems(update, actions, t),
         { type: "separator" },
         {
           label: t(am.settings),
           accelerator: "CommandOrControl+,",
           click: () => actions.openSettings?.(),
         },
-        ...updateMenuItems(update, actions, t),
-        { type: "separator" },
-        ...(actions.newHelper
-          ? [
-              {
-                label: t(am.newHelper),
-                click: () => actions.newHelper?.(),
-              },
-            ]
-          : []),
-        ...(actions.quickAsk
-          ? [
-              {
-                label: t(tm.quickAsk),
-                ...(quickPanelAccelerator
-                  ? { accelerator: quickPanelAccelerator }
-                  : {}),
-                click: () => actions.quickAsk?.(),
-              },
-            ]
-          : []),
-        {
-          label: t(tm.newNote),
-          ...(quickNoteAccelerator
-            ? { accelerator: quickNoteAccelerator }
-            : {}),
-          click: () => actions.newNote(),
-        },
-        ...(actions.reconnect
-          ? [
-              {
-                label: enrolled ? t(tm.reconnect) : t(tm.connect),
-                click: () => actions.reconnect?.(),
-              },
-            ]
-          : []),
-        ...(actions.togglePreventSleep
-          ? [
-              {
-                type: "checkbox" as const,
-                label: t(tm.preventSleep),
-                checked: preventSleep,
-                click: () => actions.togglePreventSleep?.(),
-              },
-            ]
-          : []),
-        {
-          label: t(tm.mobileCompanion),
-          click: () => actions.mobileCompanion(),
-        },
-        ...(actions.toggleHudIsland
-          ? [
-              {
-                type: "checkbox" as const,
-                label: t(tm.hudIsland),
-                checked: hudIslandVisible,
-                click: () => actions.toggleHudIsland?.(),
-              },
-            ]
-          : []),
-        ...(actions.resetHudPosition &&
-        (hudIslandVisible || hudIslandCustomPosition)
-          ? [
-              {
-                label: t(tm.resetHudPosition),
-                click: () => actions.resetHudPosition?.(),
-              },
-            ]
-          : []),
         { type: "separator" },
         { role: "services", label: t(am.services) },
         { type: "separator" },
@@ -316,6 +325,10 @@ export function buildMacAppMenuTemplate({
           click: () => actions.quit(),
         },
       ],
+    },
+    {
+      label: t(am.file),
+      submenu: fileSubmenu,
     },
     {
       label: t(am.edit),
@@ -351,7 +364,7 @@ export function buildMacAppMenuTemplate({
       ],
     },
     {
-      label: t(am.window),
+      label: t(am.windowAndDevices),
       submenu: [
         {
           label: t(am.showMainWindow),
@@ -363,6 +376,8 @@ export function buildMacAppMenuTemplate({
         { role: "close", label: t(am.close) },
         { type: "separator" },
         { role: "front", label: t(am.bringAllToFront) },
+        { type: "separator" },
+        ...deviceControlItems,
       ],
     },
     {
@@ -482,6 +497,11 @@ export class AppMenuModule implements Module {
     this.#navigate("/evolution");
   }
 
+  #openOnboarding(): void {
+    this.#options.focusApp?.();
+    this.#ctx?.bus.emit("onboarding-lx.open", { mode: "revisit" });
+  }
+
   #openSettings(): void {
     this.#navigate("/settings");
   }
@@ -530,6 +550,7 @@ export class AppMenuModule implements Module {
       actions: {
         openAbout: () => this.#openAbout(),
         openEvolutionAtlas: () => this.#openEvolutionAtlas(),
+        openOnboarding: () => this.#openOnboarding(),
         openSettings: () => this.#openSettings(),
         openActionCenter: () => this.#openActionCenter(),
         newHelper: () => this.#openNewHelper(),
