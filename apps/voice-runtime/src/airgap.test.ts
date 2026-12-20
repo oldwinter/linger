@@ -1,8 +1,9 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   enforceVoiceAirgapOnActiveSockets,
@@ -106,6 +107,37 @@ describe("voice-runtime Air-Gapped Mode guard", () => {
       expect(terminated).toBe(1);
       unregister();
     } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the polling fallback when the state watcher emits an OS error", () => {
+    const tmpHome = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-airgap-voice-watch-"),
+    );
+    const fakeWatcher = Object.assign(new EventEmitter(), {
+      close: vi.fn(),
+      unref: vi.fn(),
+    }) as unknown as fs.FSWatcher;
+    const watchSpy = vi.spyOn(fs, "watch").mockReturnValue(fakeWatcher);
+    try {
+      fs.writeFileSync(
+        path.join(tmpHome, "airgap-state.json"),
+        JSON.stringify({ version: 1, enabled: false, source: "test" }),
+      );
+      setVoiceAirgapEnvOverrideForTest({ LINGER_HOME: tmpHome });
+      const unregister = watchVoiceCloudSocket(
+        { close: () => undefined },
+        "wss://stt-rt.soniox.com/transcribe-websocket",
+      );
+
+      expect(() =>
+        fakeWatcher.emit("error", new Error("EMFILE")),
+      ).not.toThrow();
+      expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
+      unregister();
+    } finally {
+      watchSpy.mockRestore();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
