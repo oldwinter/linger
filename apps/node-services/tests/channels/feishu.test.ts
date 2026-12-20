@@ -7,6 +7,7 @@ import {
   FeishuAdapter,
   isFeishuCardActionForActiveRef,
 } from "../../src/channels/providers/feishu/adapter.js";
+import type { AdapterRunContext } from "../../src/channels/adapter.js";
 import {
   clearNodeAirgapLedger,
   getNodeAirgapSnapshot,
@@ -44,6 +45,151 @@ import {
   feishuCardDecisionTag,
   parseFeishuCardAction,
 } from "../../src/channels/providers/feishu/cards.js";
+
+class CardTestSocket {
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+  onclose: ((event: { readonly code?: number }) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+
+  send(): void {}
+
+  close(code = 1000): void {
+    this.readyState = 3;
+    this.onclose?.({ code });
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  emit(payload: Record<string, unknown>, sequence = 1): void {
+    this.onmessage?.({
+      data: encodeFeishuFrame({
+        seqId: sequence,
+        logId: sequence + 1,
+        service: 1,
+        method: 1,
+        headers: [{ key: "type", value: "event" }],
+        payloadEncoding: "json",
+        payloadType: "event",
+        payload: new TextEncoder().encode(JSON.stringify(payload)),
+      }),
+    });
+  }
+}
+
+function cardActionEvent(
+  action: string,
+  eventId: string,
+  messageId: string,
+): Record<string, unknown> {
+  return {
+    header: { event_type: "card.action.trigger", event_id: eventId },
+    event: {
+      chat_type: "p2p",
+      operator: { open_id: "ou_owner" },
+      message: { message_id: messageId, chat_type: "p2p" },
+      action: { value: { action } },
+    },
+  };
+}
+
+function cardApiFetch(options?: {
+  readonly failPatches?: number;
+}): typeof fetch {
+  let patchFailures = options?.failPatches ?? 0;
+  return async (input: RequestInfo | URL) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (url.includes("callback/ws/endpoint"))
+      return new Response(
+        JSON.stringify({ URL: "wss://msg-frontier.feishu.cn/ws" }),
+        { status: 200 },
+      );
+    if (url.includes("tenant_access_token"))
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: { tenant_access_token: "token", expire: 7200 },
+        }),
+        { status: 200 },
+      );
+    if (url.includes("/messages/") && patchFailures > 0) {
+      patchFailures -= 1;
+      return new Response(JSON.stringify({ code: 500, msg: "temporary" }), {
+        status: 500,
+      });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+}
+
+function createCardAdapter(options: {
+  readonly pendingCard: PendingCardState;
+  readonly activeRef?: Record<string, unknown>;
+  readonly fetchImpl?: typeof fetch;
+  readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}): {
+  readonly adapter: FeishuAdapter;
+  readonly socket: () => CardTestSocket | undefined;
+} {
+  let socket: CardTestSocket | undefined;
+  const adapter = new FeishuAdapter({
+    bindingId: "binding-card-test",
+    appId: "cli_mock",
+    appSecret: "secret",
+    region: "feishu",
+    remoteUserId: "ou_owner",
+    initialPendingCard: options.pendingCard,
+    ...(options.activeRef
+      ? { initialState: { active_card_ref: options.activeRef } }
+      : {}),
+    logger: { log: () => undefined } as unknown as JsonLogger,
+    fetchImpl: options.fetchImpl ?? cardApiFetch(),
+    webSocketFactory: () => {
+      socket = new CardTestSocket();
+      return socket;
+    },
+    ...(options.sleepImpl ? { sleepImpl: options.sleepImpl } : {}),
+  });
+  return { adapter, socket: () => socket };
+}
+
+async function openCardAdapter(
+  adapter: FeishuAdapter,
+  getSocket: () => CardTestSocket | undefined,
+  context: Omit<AdapterRunContext, "signal">,
+): Promise<{
+  readonly socket: CardTestSocket;
+  readonly controller: AbortController;
+  readonly running: Promise<void>;
+}> {
+  const controller = new AbortController();
+  const running = adapter.start({ ...context, signal: controller.signal });
+  while (!getSocket()) await Promise.resolve();
+  const socket = getSocket();
+  if (!socket) throw new Error("test WebSocket was not created");
+  socket.open();
+  return { socket, controller, running };
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  message = "condition was not reached",
+): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error(message);
+}
 
 describe("Feishu protocol hardening", () => {
   it("round-trips pbbp2 frame fields and payload", () => {
@@ -459,6 +605,17 @@ describe("Feishu card reference identity", () => {
     selectionRevision: 0,
     selectedCheckboxes: [],
   };
+  const radioQuestion: PendingCardState = {
+    ...question,
+    questions: [
+      {
+        id: "q1",
+        prompt: "Choose",
+        input: "radio",
+        options: question.questions[0]?.options ?? [],
+      },
+    ],
+  };
 
   it("hydrates the persisted active card reference before pending-card callbacks", () => {
     const adapter = new FeishuAdapter({
@@ -522,17 +679,6 @@ describe("Feishu card reference identity", () => {
   });
 
   it("replays a deferred callback after cold-start card hydration", async () => {
-    const radioQuestion: PendingCardState = {
-      ...question,
-      questions: [
-        {
-          id: "q1",
-          prompt: "Choose",
-          input: "radio",
-          options: question.questions[0]?.options ?? [],
-        },
-      ],
-    };
     class MockSocket {
       readyState = 0;
       onopen: ((event: unknown) => void) | null = null;
@@ -634,6 +780,282 @@ describe("Feishu card reference identity", () => {
     expect(cardActions).toBe(1);
     controller.abort();
     await running;
+  });
+
+  it("defers a callback targeting Card B while a stale Card A ref is loaded", async () => {
+    const staleRef = {
+      ...activeRef,
+      tag: feishuCardDecisionTag("decision-old"),
+      decisionId: "decision-old",
+      version: 2,
+      messageId: "msg-old",
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let probes = 0;
+    let actions = 0;
+    const fixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      activeRef: staleRef,
+      sleepImpl: async () => gate,
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async () => true,
+      shouldDeferCardCallback: () => {
+        probes += 1;
+        return true;
+      },
+      onCardAction: async () => {
+        actions += 1;
+        return "invalid";
+      },
+    });
+    opened.socket.emit(
+      cardActionEvent(`qr:${activeRef.tag}:3:0:0`, "evt-card-b", "msg-card"),
+    );
+    await waitFor(() => probes === 1);
+    expect(actions).toBe(0);
+    fixture.adapter.syncAdapterCardState({ active_card_ref: activeRef });
+    release();
+    await waitFor(() => actions === 1);
+    expect(probes).toBe(1);
+    opened.controller.abort();
+    await opened.running;
+  });
+
+  it("increments deferred attempts and stops at the bounded retry limit", async () => {
+    let probes = 0;
+    const fixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      sleepImpl: async () => undefined,
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async () => true,
+      shouldDeferCardCallback: () => {
+        probes += 1;
+        return true;
+      },
+      onCardAction: async () => "invalid",
+    });
+    opened.socket.emit(
+      cardActionEvent(
+        `qr:${activeRef.tag}:3:0:0`,
+        "evt-never-hydrates",
+        "msg-card",
+      ),
+    );
+    await waitFor(() => probes === 6, `probes=${probes}`);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(probes).toBe(6);
+    opened.controller.abort();
+    await opened.running;
+  });
+
+  it("replays a transient card action error after the ACK", async () => {
+    let actions = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let blockFirstSleep = true;
+    const fixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      activeRef,
+      sleepImpl: async () => {
+        if (blockFirstSleep) {
+          blockFirstSleep = false;
+          await gate;
+        }
+      },
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async () => true,
+      onCardAction: async () => {
+        actions += 1;
+        return actions === 1 ? "error" : "invalid";
+      },
+    });
+    opened.socket.emit(
+      cardActionEvent(`qr:${activeRef.tag}:3:0:0`, "evt-transient", "msg-card"),
+    );
+    await waitFor(() => actions === 1);
+    release();
+    await waitFor(() => actions === 2);
+    opened.controller.abort();
+    await opened.running;
+  });
+
+  it("persists a checkbox toggle before changing local state or patching", async () => {
+    let statusWrites = 0;
+    let patchCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let blockFirstSleep = true;
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/messages/")) patchCalls += 1;
+      return cardApiFetch()(input);
+    }) as typeof fetch;
+    const fixture = createCardAdapter({
+      pendingCard: question,
+      activeRef,
+      fetchImpl,
+      sleepImpl: async () => {
+        if (blockFirstSleep) {
+          blockFirstSleep = false;
+          await gate;
+        }
+      },
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async (update) => {
+        if (!update.adapterStatePatch) return true;
+        statusWrites += 1;
+        return statusWrites > 1;
+      },
+    });
+    opened.socket.emit(
+      cardActionEvent(`qt:${activeRef.tag}:3:0:0:0`, "evt-toggle", "msg-card"),
+    );
+    await waitFor(() => statusWrites === 1);
+    expect(
+      fixture.adapter.getPendingCardStatePatch(question)?.active_card_ref,
+    ).toMatchObject({ selectedCheckboxes: [], selectionRevision: 0 });
+    expect(patchCalls).toBe(0);
+    release();
+    await waitFor(() => statusWrites === 2);
+    await waitFor(() => patchCalls === 1);
+    expect(
+      fixture.adapter.getPendingCardStatePatch(question)?.active_card_ref,
+    ).toMatchObject({ selectedCheckboxes: [0], selectionRevision: 1 });
+    opened.controller.abort();
+    await opened.running;
+  });
+
+  it("retries a failed PATCH and skips it after card identity changes", async () => {
+    let patchCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/messages/")) {
+        patchCalls += 1;
+        if (patchCalls === 1)
+          return new Response(JSON.stringify({ code: 500 }), { status: 500 });
+      }
+      return cardApiFetch()(input, init);
+    }) as typeof fetch;
+    const fixture = createCardAdapter({
+      pendingCard: question,
+      activeRef,
+      fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async () => true,
+    });
+    opened.socket.emit(
+      cardActionEvent(`qt:${activeRef.tag}:3:0:0:0`, "evt-patch", "msg-card"),
+    );
+    await waitFor(() => patchCalls === 2, `patchCalls=${patchCalls}`);
+    expect(patchCalls).toBe(2);
+    opened.controller.abort();
+    await opened.running;
+
+    let skippedCalls = 0;
+    let releaseSkippedRetry!: () => void;
+    const skippedRetryGate = new Promise<void>((resolve) => {
+      releaseSkippedRetry = resolve;
+    });
+    const skippedFixture = createCardAdapter({
+      pendingCard: question,
+      activeRef,
+      fetchImpl: async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/messages/")) skippedCalls += 1;
+        if (url.includes("/messages/"))
+          return new Response(JSON.stringify({ code: 500 }), { status: 500 });
+        return cardApiFetch()(input);
+      },
+      sleepImpl: async (ms) => {
+        if (ms >= 200) await skippedRetryGate;
+      },
+    });
+    const skippedOpened = await openCardAdapter(
+      skippedFixture.adapter,
+      skippedFixture.socket,
+      {
+        onInbound: async () => true,
+        onStatus: async () => true,
+      },
+    );
+    skippedOpened.socket.emit(
+      cardActionEvent(
+        `qt:${activeRef.tag}:3:0:0:0`,
+        "evt-patch-stale",
+        "msg-card",
+      ),
+    );
+    await waitFor(() => skippedCalls === 1);
+    skippedFixture.adapter.syncPendingCard({
+      ...question,
+      decisionId: "decision-new",
+    });
+    releaseSkippedRetry();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(skippedCalls).toBe(1);
+    skippedOpened.controller.abort();
+    await skippedOpened.running;
+  });
+
+  it("deduplicates repeated card events before invoking the action handler", async () => {
+    let actions = 0;
+    const fixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      activeRef,
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async () => true,
+      onCardAction: async () => {
+        actions += 1;
+        return "invalid";
+      },
+    });
+    const event = cardActionEvent(
+      `qr:${activeRef.tag}:3:0:0`,
+      "evt-duplicate",
+      "msg-card",
+    );
+    opened.socket.emit(event, 1);
+    opened.socket.emit(event, 2);
+    await waitFor(() => actions === 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(actions).toBe(1);
+    opened.controller.abort();
+    await opened.running;
   });
 });
 
