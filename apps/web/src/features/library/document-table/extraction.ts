@@ -104,6 +104,32 @@ function pair(text: string) {
   return { key: labelKey(label.replace(/^\*\*|\*\*$/gu, "")), value };
 }
 
+function markdownTableCells(text: string): string[] | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.includes("|")) return undefined;
+  const body = trimmed.replace(/^\|/u, "").replace(/\|$/u, "");
+  return body.split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownTableDelimiter(
+  text: string | undefined,
+  expectedCellCount?: number,
+): boolean {
+  const cells = text === undefined ? undefined : markdownTableCells(text);
+  return Boolean(
+    cells?.length &&
+    (expectedCellCount === undefined || cells.length === expectedCellCount) &&
+    cells.every((cell) => /^:?-{3,}:?$/u.test(cell)),
+  );
+}
+
+function isMarkdownTableHeader(text: string, nextLine: string | undefined) {
+  const cells = markdownTableCells(text);
+  return (
+    Boolean(cells?.length) && isMarkdownTableDelimiter(nextLine, cells?.length)
+  );
+}
+
 export function extract(
   pages: string[],
   fields: Field[],
@@ -132,7 +158,9 @@ export function extract(
         text,
       };
       lines.push(source);
-      const found = pair(text);
+      const found = isMarkdownTableHeader(text, pageLines[offset + 1])
+        ? undefined
+        : pair(text);
       if (found) byLabel.get(found.key)?.push({ source, value: found.value });
     }
   }
