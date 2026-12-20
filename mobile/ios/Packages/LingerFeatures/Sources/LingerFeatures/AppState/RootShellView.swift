@@ -82,7 +82,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.libraryNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -148,10 +148,22 @@ public struct RootShellView: View {
                 .environment(\.townLanguage, store.languagePreference)
             }
         }
+        .fullScreenCover(isPresented: $store.showGlobalSearchModal) {
+            GlobalSearchView(
+                store: store,
+                initialQuery: store.globalSearchInitialQuery,
+                isModal: true,
+                onClose: { store.showGlobalSearchModal = false }
+            )
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave6 {
+            if store.autoplayWave7 {
+                await runWave7AutoplayWalkthrough()
+            } else if store.autoplayWave6 {
                 await runWave6AutoplayWalkthrough()
             } else if store.autoplayWave5 {
                 await runWave5AutoplayWalkthrough()
@@ -169,6 +181,84 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave7AutoplayWalkthrough() async {
+        // 1. Library Files-first root (empty Recent Docs before any file is opened in this session)
+        store.syncWave7ControllersWithCurrentScope()
+        await store.docsController.loadTree(view: .my, force: true)
+        await store.workController.refreshAll()
+        await store.helpersController.loadHelpers(refresh: false)
+        store.openLibraryTab(.docs)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 2. Open full Chinese Markdown document -> inspect reader -> return to Library
+        store.openDocumentReader(docId: Wave7DemoFixtures.docReviewId, title: "", fromLibraryStack: true)
+        try? await Task.sleep(for: .milliseconds(1800))
+        store.popLibraryNavigation()
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 3. Demonstrate Recent Docs privacy & version-consistency:
+        //    matched PNG renders thumbnail while version-mismatched PNG falls back to file-type icon
+        store.docsController.seedDemoRecentShowcase()
+        try? await Task.sleep(for: .milliseconds(1800))
+
+        // 4. Unified '+' menu flow: create new Markdown note, save & open in Document Reader
+        let newNoteTitle = TownL10n.string("ios_demo_w7_autoplay_note_title", language: store.languagePreference)
+        if let created = await store.docsController.createDocument(
+            title: newNoteTitle,
+            initialContent: TownL10n.string("ios_demo_w7_doc_review_body", language: store.languagePreference)
+        ) {
+            store.openDocumentReader(docId: created.id, title: created.title, fromLibraryStack: true)
+            try? await Task.sleep(for: .milliseconds(1600))
+            store.dismissToast()
+            store.popLibraryNavigation()
+            try? await Task.sleep(for: .milliseconds(900))
+        }
+
+        // 5. Global Search across Messages, Documents, Work, and Helpers -> jump directly to hit
+        let q = TownL10n.string("ios_demo_w7_autoplay_search_query", language: store.languagePreference)
+        store.openGlobalSearch(initialQuery: q, fromLibrary: true)
+        await store.globalSearchController.runImmediateSearch(q)
+        try? await Task.sleep(for: .milliseconds(1800))
+        if let firstDocHit = store.globalSearchController.allSections.first(where: { $0.group == .documents })?.hits.first
+            ?? store.globalSearchController.allSections.first?.hits.first
+        {
+            await store.handleSearchHitSelection(firstDocHit, dismissModal: false)
+            try? await Task.sleep(for: .milliseconds(1500))
+        }
+
+        // 6. Terminals Pocket Command Center -> inspect active terminal -> Raw vs Conversation View
+        store.openTerminals()
+        await store.terminalsController.loadList(pullToRefresh: true)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        store.openTerminalDetail(
+            address: Wave7DemoFixtures.terminalCodexAddress,
+            computerId: store.terminalsController.selectedComputerId,
+            preferConversation: false
+        )
+        await store.terminalsController.openDetail(
+            address: Wave7DemoFixtures.terminalCodexAddress,
+            computerId: store.terminalsController.selectedComputerId,
+            preferConversation: false
+        )
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // Switch to PR #1597 Conversation View (collapsible tool calls) + take control & send prompt
+        store.terminalsController.detailViewMode = .conversation
+        try? await Task.sleep(for: .milliseconds(1800))
+        if store.terminalsController.detailObserve {
+            await store.terminalsController.toggleControl()
+        }
+        await store.terminalsController.sendPrompt(overrideText: "y")
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 7. Toggle Dark -> Light -> Dark demonstrating Graphite Workbench theme parity
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1700))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1100))
+    }
+
     private func runWave6AutoplayWalkthrough() async {
         // 1. More Hub showing My Helpers (overlapping 81-music faces) + Tasks & Automations
         store.syncWave6ControllersWithCurrentScope()
@@ -491,6 +581,7 @@ public struct RootShellView: View {
         let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
             || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
             || (store.activeTab == .work && !store.workNavigationPath.isEmpty)
+            || (store.activeTab == .library && !store.libraryNavigationPath.isEmpty)
             || (store.activeTab == .more && !store.moreNavigationPath.isEmpty)
         return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
@@ -587,10 +678,14 @@ public struct RootShellView: View {
         case .work:
             WorkShellView(store: store)
         case .library:
-            LibraryShowcaseView(
-                store: store,
-                initialSection: store.activeShowcaseSheet == .designSystem ? .designSystem : .avatars
-            )
+            if store.activeShowcaseSheet == .avatars || store.activeShowcaseSheet == .designSystem {
+                LibraryShowcaseView(
+                    store: store,
+                    initialSection: store.activeShowcaseSheet == .designSystem ? .designSystem : .avatars
+                )
+            } else {
+                LibraryShellView(store: store)
+            }
         case .more:
             MoreShellView(store: store)
         }
