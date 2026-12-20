@@ -5399,6 +5399,24 @@ func (e HubSearchResultHub) Valid() bool {
 	}
 }
 
+// Defines values for IMChannelBindingRegion.
+const (
+	IMChannelBindingRegionFeishu IMChannelBindingRegion = "feishu"
+	IMChannelBindingRegionLark   IMChannelBindingRegion = "lark"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelBindingRegion enum.
+func (e IMChannelBindingRegion) Valid() bool {
+	switch e {
+	case IMChannelBindingRegionFeishu:
+		return true
+	case IMChannelBindingRegionLark:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for IMChannelPairingStatus.
 const (
 	IMChannelPairingStatusConfirmed         IMChannelPairingStatus = "confirmed"
@@ -5435,6 +5453,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 // Defines values for IMChannelProvider.
 const (
 	IMChannelProviderDiscord  IMChannelProvider = "discord"
+	IMChannelProviderFeishu   IMChannelProvider = "feishu"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -5443,6 +5462,8 @@ const (
 func (e IMChannelProvider) Valid() bool {
 	switch e {
 	case IMChannelProviderDiscord:
+		return true
+	case IMChannelProviderFeishu:
 		return true
 	case IMChannelProviderTelegram:
 		return true
@@ -11338,22 +11359,22 @@ func (e RoomBackgroundTaskStatus) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
-	RoomChannelDiscord  RoomChannel = "discord"
-	RoomChannelImessage RoomChannel = "imessage"
-	RoomChannelTelegram RoomChannel = "telegram"
-	RoomChannelWechat   RoomChannel = "wechat"
+	Discord  RoomChannel = "discord"
+	Imessage RoomChannel = "imessage"
+	Telegram RoomChannel = "telegram"
+	Wechat   RoomChannel = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the RoomChannel enum.
 func (e RoomChannel) Valid() bool {
 	switch e {
-	case RoomChannelDiscord:
+	case Discord:
 		return true
-	case RoomChannelImessage:
+	case Imessage:
 		return true
-	case RoomChannelTelegram:
+	case Telegram:
 		return true
-	case RoomChannelWechat:
+	case Wechat:
 		return true
 	default:
 		return false
@@ -23822,10 +23843,13 @@ type IMChannelBinding struct {
 	PairingLocked    *bool      `json:"pairing_locked,omitempty"`
 
 	// Provider Network IM channel provider identifier.
-	Provider          IMChannelProvider `json:"provider"`
-	RemoteDisplayName *string           `json:"remote_display_name,omitempty"`
-	RemoteUserId      *string           `json:"remote_user_id,omitempty"`
-	RuntimeErrorCode  *string           `json:"runtime_error_code,omitempty"`
+	Provider IMChannelProvider `json:"provider"`
+
+	// Region Feishu China or Lark Global region for Feishu bindings.
+	Region            *IMChannelBindingRegion `json:"region,omitempty"`
+	RemoteDisplayName *string                 `json:"remote_display_name,omitempty"`
+	RemoteUserId      *string                 `json:"remote_user_id,omitempty"`
+	RuntimeErrorCode  *string                 `json:"runtime_error_code,omitempty"`
 
 	// RuntimeStatus Live operational state of one IM channel binding.
 	RuntimeStatus IMChannelRuntimeStatus `json:"runtime_status"`
@@ -23833,6 +23857,9 @@ type IMChannelBinding struct {
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
 }
+
+// IMChannelBindingRegion Feishu China or Lark Global region for Feishu bindings.
+type IMChannelBindingRegion string
 
 // IMChannelConfigureRequest defines model for IMChannelConfigureRequest.
 type IMChannelConfigureRequest struct {

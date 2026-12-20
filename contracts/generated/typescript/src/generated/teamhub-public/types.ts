@@ -26878,7 +26878,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat" | "telegram" | "discord";
+    IMChannelProvider: "wechat" | "telegram" | "discord" | "feishu";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}
@@ -26894,6 +26894,11 @@ export interface components {
     IMChannelBinding: {
       id: components["schemas"]["Id"];
       provider: components["schemas"]["IMChannelProvider"];
+      /**
+       * @description Feishu China or Lark Global region for Feishu bindings.
+       * @enum {string}
+       */
+      region?: "feishu" | "lark";
       enabled: boolean;
       display_label?: string;
       bot_username?: string;

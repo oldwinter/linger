@@ -36,6 +36,8 @@ var telegramBotTokenRe = regexp.MustCompile(`^\d{3,20}:[A-Za-z0-9_-]{10,256}$`)
 const (
 	discordBotTokenMinLen = 8
 	discordBotTokenMaxLen = 512
+	feishuAppIDMaxLen     = 256
+	feishuAppSecretMaxLen = 512
 )
 
 var registeredProviders = []ProviderDescriptor{
@@ -67,6 +69,17 @@ var registeredProviders = []ProviderDescriptor{
 		InvalidCredentialsMessage:   "Bot token is invalid. Copy the full Bot Token from the Discord Developer Portal.",
 		NormalizeCredentials:        normalizeDiscordCredentials,
 		NormalizeConfig:             normalizeDisplayLabelConfig,
+	},
+	{
+		ID:                          "feishu",
+		DisplayName:                 "Feishu / Lark",
+		AirgapTargetHost:            "open.feishu.cn",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_FEISHU_CREDENTIALS",
+		InvalidCredentialsMessage:   "Enter a non-empty Feishu App ID and App Secret.",
+		NormalizeCredentials:        normalizeFeishuCredentials,
+		NormalizeConfig:             normalizeFeishuConfig,
 	},
 }
 
@@ -144,6 +157,66 @@ func normalizeDiscordCredentials(raw map[string]any) (map[string]any, error) {
 	return map[string]any{
 		"bot_token": token,
 	}, nil
+}
+
+func normalizeFeishuCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: app_id and app_secret are required", ErrInvalid)
+	}
+	appID, ok := raw["app_id"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: app_id must be a string", ErrInvalid)
+	}
+	appSecret, ok := raw["app_secret"].(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: app_secret must be a string", ErrInvalid)
+	}
+	appID = strings.TrimSpace(appID)
+	appSecret = strings.TrimSpace(appSecret)
+	if !isValidFeishuCredential(appID, feishuAppIDMaxLen) || !isValidFeishuCredential(appSecret, feishuAppSecretMaxLen) {
+		return nil, fmt.Errorf("%w: app_id and app_secret must be printable non-empty values", ErrInvalid)
+	}
+	return map[string]any{
+		"app_id":     appID,
+		"app_secret": appSecret,
+	}, nil
+}
+
+func isValidFeishuCredential(value string, maxLen int) bool {
+	if value == "" || len(value) > maxLen {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeFeishuConfig(raw map[string]any) (map[string]any, error) {
+	out := map[string]any{"region": "feishu"}
+	if len(raw) == 0 {
+		return out, nil
+	}
+	if region, ok := raw["region"].(string); ok && strings.TrimSpace(region) != "" {
+		region = strings.ToLower(strings.TrimSpace(region))
+		if region != "feishu" && region != "lark" {
+			return nil, fmt.Errorf("%w: region must be feishu or lark", ErrInvalid)
+		}
+		out["region"] = region
+	} else if raw["region"] != nil {
+		return nil, fmt.Errorf("%w: region must be feishu or lark", ErrInvalid)
+	}
+	if label, ok := raw["display_label"].(string); ok {
+		if trimmed := strings.TrimSpace(label); trimmed != "" {
+			if len(trimmed) > 128 {
+				trimmed = trimmed[:128]
+			}
+			out["display_label"] = trimmed
+		}
+	}
+	return out, nil
 }
 
 func normalizeDisplayLabelConfig(raw map[string]any) (map[string]any, error) {

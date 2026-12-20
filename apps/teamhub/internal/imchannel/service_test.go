@@ -652,6 +652,10 @@ type fakeNode struct {
 	testResult NodeTestResult
 	testErr    error
 	testCalls  int
+	testInputs []struct {
+		provider string
+		config   map[string]any
+	}
 	reconciles int
 	revokes    []fakeRevokeCall
 	revokeErr  error
@@ -733,9 +737,17 @@ func (f *fakeNode) SubmitPairingVerifyCode(_ context.Context, pairingID, _ strin
 	return NodePairingResult{PairingID: pairingID, Provider: "wechat", Status: "scanned"}, nil
 }
 
-func (f *fakeNode) TestChannel(_ context.Context, _ string, _, _ map[string]any) (NodeTestResult, error) {
+func (f *fakeNode) TestChannel(_ context.Context, provider string, _, cfg map[string]any) (NodeTestResult, error) {
 	f.mu.Lock()
 	f.testCalls++
+	config := make(map[string]any, len(cfg))
+	for key, value := range cfg {
+		config[key] = value
+	}
+	f.testInputs = append(f.testInputs, struct {
+		provider string
+		config   map[string]any
+	}{provider: provider, config: config})
 	res := f.testResult
 	err := f.testErr
 	f.mu.Unlock()

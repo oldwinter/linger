@@ -26,6 +26,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
 import { DiscordChannelCard } from "./channels/providers/discord-channel-card";
+import { FeishuChannelCard } from "./channels/providers/feishu-channel-card";
 import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
@@ -750,16 +751,21 @@ export function ChannelsSettingsPage() {
   const discordBinding = bindings.find(
     (binding) => binding?.provider === "discord",
   );
+  const feishuBinding = bindings.find(
+    (binding) => binding?.provider === "feishu",
+  );
   const showWeChat = supportedProviders
     ? supportedProviders.has("wechat")
     : channelsQuery.isPending;
   const showTelegram = Boolean(supportedProviders?.has("telegram"));
   const showDiscord = Boolean(supportedProviders?.has("discord"));
+  const showFeishu = Boolean(supportedProviders?.has("feishu"));
   const hasVisibleChannelCard =
     Boolean(imessage && imessageStatus) ||
     showWeChat ||
     showTelegram ||
-    showDiscord;
+    showDiscord ||
+    showFeishu;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -834,6 +840,15 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={discordBinding}
                 defaultOpen={openDiscord}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+
+            {showFeishu ? (
+              <FeishuChannelCard
+                available={Boolean(data?.available)}
+                binding={feishuBinding}
+                defaultOpen={!feishuBinding}
                 loading={channelsQuery.isPending}
               />
             ) : null}

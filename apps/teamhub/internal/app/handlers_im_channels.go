@@ -659,6 +659,10 @@ func publicIMChannelBinding(b imchannel.Binding) httpapi.IMChannelBinding {
 		v := b.DisplayLabel
 		out.DisplayLabel = &v
 	}
+	if b.Region != "" {
+		v := httpapi.IMChannelBindingRegion(b.Region)
+		out.Region = &v
+	}
 	if b.BotUsername != "" {
 		v := b.BotUsername
 		out.BotUsername = &v
