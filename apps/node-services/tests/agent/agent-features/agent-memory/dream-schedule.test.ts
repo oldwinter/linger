@@ -1,0 +1,521 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  AgentMemoryCoordinator,
+  type AgentMemoryHost,
+} from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
+import type {
+  MemoryClient,
+  MemoryDocument,
+} from "../../../../src/agent/agent-features/agent-memory/client.js";
+import {
+  AgentMemoryDreamScheduler,
+  dreamSlotAt,
+  inspectMemoryMetrics,
+} from "../../../../src/agent/agent-features/agent-memory/dream-schedule.js";
+import { buildBoundedAnnotatedMemory } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
+import { encodeExecutionContextRef } from "../../../../src/agent/executor/context-ref.js";
+import {
+  ModelCallError,
+  type ModelCall,
+  type ModelCallRequest,
+} from "../../../../src/runtime-model-call.js";
+import type { TeamHubRuntimeStateClient } from "../../../../src/agent/executor/teamhub-runtime-state-client.js";
+import { modelCallPolicies } from "../../../../src/model-tasks.js";
+import { stubModelCall } from "../../../model-call-stub.js";
+
+const OWNER = { tenantId: "tenant-1", ownerActorId: "owner-1" };
+const ATTEMPTS = modelCallPolicies.agent_memory.attempts;
+
+function createDreamFixture(options: {
+  readonly startNow: number;
+  readonly hasPendingWork?: () => boolean;
+  readonly contextWindow?: () => number | undefined;
+  readonly dream?: Parameters<
+    typeof AgentMemoryDreamScheduler extends new (c?: infer C) => unknown
+      ? (c?: C) => void
+      : never
+  >[0];
+}) {
+  const clock = { now: options.startNow };
+  const documents = new Map<string, MemoryDocument>();
+  const host = {
+    getGhost: vi.fn(async () => ({
+      runtime: {
+        type: "local",
+        placement: {
+          ...OWNER,
+          computerId: "computer-1",
+          runtimeType: "codex",
+        },
+      },
+    })),
+    inspectDebugContextHistory: vi.fn(),
+  } as unknown as AgentMemoryHost;
+  const runtimeState = {
+    listContexts: async (id?: string) => [
+      {
+        ref: {
+          kind: "meta" as const,
+          agent_id: id ?? "A",
+          room_id: `room-${id ?? "A"}`,
+        },
+        context_key: encodeExecutionContextRef({
+          kind: "meta",
+          agentId: id ?? "A",
+          roomId: `room-${id ?? "A"}`,
+        }),
+        next_input_sequence: "1",
+      },
+    ],
+    getWorkState: vi.fn(async () => ({
+      has_pending_work: options.hasPendingWork?.() ?? false,
+    })),
+  } as unknown as TeamHubRuntimeStateClient;
+  const memory: MemoryClient = {
+    read: vi.fn(async (id: string) =>
+      structuredClone(
+        documents.get(id) ?? {
+          revision: 0,
+          summary: "",
+          memory: "",
+          sessions: {},
+          cursors: {},
+        },
+      ),
+    ),
+    commit: vi.fn(async (id, document) => {
+      if ((documents.get(id)?.revision ?? 0) !== document.revision) {
+        throw new Error("CAS conflict");
+      }
+      const next = structuredClone({
+        ...document,
+        revision: document.revision + 1,
+      });
+      documents.set(id, next);
+      return next;
+    }),
+  };
+  const respond = vi.fn<
+    (request: ModelCallRequest) => Promise<Record<string, unknown>>
+  >(async () => ({
+    summary: "Compact index summary",
+    edits: [],
+    ops: [],
+  }));
+  const modelCall: ModelCall = stubModelCall({
+    contextWindow: async () => options.contextWindow?.(),
+    call: async (request) => {
+      for (let attempt = 1; ; attempt += 1) {
+        const output = await respond(request);
+        const problem = await request.validate?.(output);
+        if (problem === undefined) return { output, model: "codex" };
+        if (attempt >= ATTEMPTS) {
+          throw new ModelCallError("invalid_output", problem);
+        }
+      }
+    },
+  });
+  const logger = { log: vi.fn() };
+  const coordinator = new AgentMemoryCoordinator({
+    host,
+    runtimeState,
+    memory,
+    modelCall,
+    logger,
+    canReadHistory: () => false,
+    now: () => clock.now,
+    ...(options.dream ? { dream: options.dream } : {}),
+  });
+  return {
+    coordinator,
+    documents,
+    memory,
+    logger,
+    respond,
+    advance: (ms: number) => {
+      clock.now += ms;
+    },
+    setNow: (ms: number) => {
+      clock.now = ms;
+    },
+  };
+}
+
+function makeBloatedMemory(lineCount: number, lineWidth = 220): string {
+  const lines = ["## Release History", ""];
+  for (let i = 0; i < lineCount; i += 1) {
+    lines.push(
+      `- 2026-12-${String((i % 20) + 1).padStart(2, "0")} entry-${i}: ${"x".repeat(lineWidth)}`,
+    );
+  }
+  lines.push(
+    "",
+    "## User Preferences",
+    "",
+    "- Always answer with conclusion first and keep replies concise.",
+    "",
+  );
+  return lines.join("\n");
+}
+
+describe("Orca-aligned daily Dream scheduling and pruning", () => {
+  it("computes local daily slots and catches up after host sleep", () => {
+    const before3am = new Date(2026, 11, 20, 2, 15, 0).getTime();
+    const after3am = new Date(2026, 11, 20, 9, 45, 0).getTime();
+    const prevDay3am = new Date(2026, 11, 19, 3, 0, 0).getTime();
+    const today3am = new Date(2026, 11, 20, 3, 0, 0).getTime();
+
+    expect(dreamSlotAt(before3am, "03:00")).toBe(prevDay3am);
+    expect(dreamSlotAt(after3am, "03:00")).toBe(today3am);
+
+    const scheduler = new AgentMemoryDreamScheduler({ at: "03:00" });
+    // First observation before 3 AM seeds the open slot (no startup stampede).
+    expect(scheduler.evaluateDue("A", before3am)).toEqual({
+      due: false,
+      slot: prevDay3am,
+    });
+    // Host sleeps through 03:00 and wakes at 09:45 -> catches up once.
+    expect(scheduler.evaluateDue("A", after3am)).toEqual({
+      due: true,
+      reason: "daily_schedule",
+      slot: today3am,
+    });
+    scheduler.recordChecked("A", today3am, 5);
+    expect(scheduler.evaluateDue("A", after3am + 60_000)).toEqual({
+      due: false,
+      slot: today3am,
+    });
+  });
+
+  it("runs nightly scheduled Dream after crossing 03:00, skips busy agents, and prunes via ops-only mode", async () => {
+    let busy = true;
+    const before3am = new Date(2026, 11, 20, 2, 30, 0).getTime();
+    const after3am = new Date(2026, 11, 20, 3, 15, 0).getTime();
+    const f = createDreamFixture({
+      startNow: before3am,
+      hasPendingWork: () => busy,
+    });
+    const memoryText = [
+      "## Operations",
+      "",
+      ...Array.from(
+        { length: 16 },
+        (_, i) =>
+          `- Operational note ${i}: detailed historical trace ${"a".repeat(140)}`,
+      ),
+      "- Operational note 0: detailed historical trace " + "a".repeat(140),
+      "- 2026-12-18 PR #1400 commit 9f8a2b1 CI green and merged",
+      "",
+      "## User Preferences",
+      "",
+      "- Always prefer pnpm over npm.",
+      "",
+    ].join("\n");
+
+    f.documents.set("A", {
+      revision: 10,
+      summary: "Ops and prefs",
+      memory: memoryText,
+      sessions: {},
+      cursors: {},
+    });
+
+    f.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as {
+        mode: string;
+        annotated_memory: string;
+      };
+      expect(parsed.mode).toBe("dream");
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      return {
+        summary: "Compact ops & prefs index",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: `[${refs[0]!}]`, // bracketed ref tolerated!
+            reason: null,
+            month_key: "2026-12",
+          },
+          {
+            op: "retire",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refs[1]!,
+            reason: "stale",
+            month_key: null,
+          },
+        ],
+      };
+    });
+
+    try {
+      // Boot scan observes memory and settles without running LLM.
+      await f.coordinator.reconcile();
+      expect(f.respond).not.toHaveBeenCalled();
+
+      // Advance past 03:00 while agent is busy -> defers cleanly with 0 LLM calls.
+      f.setNow(after3am);
+      await f.coordinator.reconcile();
+      expect(f.respond).not.toHaveBeenCalled();
+
+      // Agent becomes idle -> daily Dream fires, runs Stage-0 dedup+salvage, then ops-only Dream LLM.
+      busy = false;
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledOnce();
+
+      const after = f.documents.get("A")!;
+      expect(after.memory).not.toContain("PR #1400");
+      expect(after.memory).not.toContain("Operational note 0:");
+      expect(after.memory).not.toContain("Operational note 1:");
+      expect(after.memory).toContain("Always prefer pnpm over npm.");
+      expect(Buffer.byteLength(after.memory, "utf8")).toBeLessThan(
+        Buffer.byteLength(memoryText, "utf8"),
+      );
+
+      const summary = f.coordinator.lastDreamSummary("A");
+      expect(summary).toMatchObject({
+        reason: "daily_schedule",
+        dedupedCount: 1,
+        salvagedCount: 1,
+        mergedOrRetiredCount: 1,
+        demotedCount: 1,
+      });
+
+      // Another reconcile in the same daily slot is an idempotent no-op.
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledOnce();
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("triggers over-budget Dream immediately for bloated MEMORY.md, recovers exhausted checkpoints, and respects cooldown", async () => {
+    const start = new Date(2026, 11, 20, 14, 0, 0).getTime();
+    const f = createDreamFixture({
+      startNow: start,
+      contextWindow: () => 65_536,
+    });
+    const bloated = makeBloatedMemory(220, 240); // ~57 KB, > 200 lines
+    expect(inspectMemoryMetrics(bloated).isBloated).toBe(true);
+
+    f.documents.set("A", {
+      revision: 12,
+      summary: "Bloated agent",
+      memory: bloated,
+      sessions: {},
+      cursors: {},
+      // Simulate stuck exhausted consolidate checkpoint (as observed on live DB).
+      pending: {
+        stage: "consolidate",
+        prompt: JSON.stringify({
+          previous: { summary: "", memory: "" },
+          memory_sections: [],
+          extractions: [],
+        }),
+        attempt: 3,
+        target: JSON.stringify(["computer-1", "codex", ""]),
+      },
+    });
+
+    f.respond.mockImplementation(async (req) => {
+      const parsed = JSON.parse(req.input) as {
+        annotated_memory: string;
+        annotated_truncated: boolean;
+      };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      expect(refs.length).toBeGreaterThan(10);
+      // Demote 30 historical lines to monthly journal (uncapped).
+      return {
+        summary: "Trimmed release index",
+        edits: [],
+        ops: refs.slice(0, 30).map((ref) => ({
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: ref,
+          reason: null,
+          month_key: "2026-12",
+        })),
+      };
+    });
+
+    try {
+      // Tick 1 discovers the bloated memory and exhausted checkpoint.
+      await f.coordinator.reconcile();
+      expect(f.respond).not.toHaveBeenCalled();
+
+      // Tick 2 triggers over-budget Dream, resets exhausted checkpoint, and prunes cleanly.
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledOnce();
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.pending_reset",
+        expect.objectContaining({
+          agentId: "A",
+          stage: "consolidate",
+          reason: "scheduled_dream",
+        }),
+      );
+      const after = f.documents.get("A")!;
+      expect(after.pending).toBeUndefined();
+      expect(Buffer.byteLength(after.memory, "utf8")).toBeLessThan(
+        Buffer.byteLength(bloated, "utf8"),
+      );
+      expect(after.memory).toContain("Always answer with conclusion first");
+
+      // Within the 6-hour over-budget cooldown, another reconcile does not spam LLM calls.
+      f.advance(60 * 60_000);
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledOnce();
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("allows manual tidy to run ops-only Dream when no waiting extractions exist and rejects non-empty edits", async () => {
+    const start = new Date(2026, 11, 20, 15, 0, 0).getTime();
+    const f = createDreamFixture({ startNow: start });
+    f.documents.set("A", {
+      revision: 3,
+      summary: "Small summary",
+      memory: "## Notes\n\n- Old release note\n- Durable rule\n",
+      sessions: {},
+      cursors: {},
+    });
+
+    let callCount = 0;
+    f.respond.mockImplementation(async (req) => {
+      callCount += 1;
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      if (callCount === 1) {
+        // Attempted edit in ops-only dream mode must be rejected by validator.
+        return {
+          summary: "Bad rewrite",
+          edits: [{ op: "replace", heading: "Notes", content: "- Rewritten" }],
+          ops: [],
+        };
+      }
+      return {
+        summary: "Clean summary",
+        edits: [],
+        ops: [
+          {
+            op: "demote",
+            keep: null,
+            drop: null,
+            merged_text: null,
+            target: refs[0]!,
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+      };
+    });
+
+    try {
+      const result = f.coordinator.tidy("A");
+      expect(result.status).toBe("started");
+      await vi.waitFor(() =>
+        expect(f.documents.get("A")!.memory).not.toContain("Old release note"),
+      );
+      expect(callCount).toBe(2);
+      expect(f.documents.get("A")!.memory).toContain("Durable rule");
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("trips the Dream failure circuit breaker after max consecutive failures and resets on the next daily slot", async () => {
+    const start = new Date(2026, 11, 20, 10, 0, 0).getTime();
+    const f = createDreamFixture({
+      startNow: start,
+      dream: {
+        maxConsecutiveFailures: 2,
+        bloatCooldownMs: 0,
+      },
+    });
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Bloated",
+      memory: makeBloatedMemory(220, 200),
+      sessions: {},
+      cursors: {},
+    });
+    f.respond.mockRejectedValue(new ModelCallError("timed_out", "timeout"));
+
+    try {
+      await f.coordinator.reconcile(); // Observe bloated memory
+      await f.coordinator.reconcile(); // Failure 1
+      f.advance(2 * 60_000);
+      await f.coordinator.reconcile(); // Failure 2 -> trips circuit breaker
+      expect(f.respond).toHaveBeenCalledTimes(2);
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.dream_circuit_broken",
+        expect.objectContaining({ agentId: "A", maxConsecutiveFailures: 2 }),
+      );
+
+      // Subsequent ticks in the same daily slot do NOT call the model again.
+      f.advance(2 * 60 * 60_000);
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledTimes(2);
+
+      // Next day after 03:00 opens a fresh slot and resumes cleanly.
+      f.respond.mockResolvedValue({
+        summary: "Recovered",
+        edits: [],
+        ops: [],
+      });
+      f.setNow(new Date(2026, 11, 21, 3, 5, 0).getTime());
+      await f.coordinator.reconcile();
+      expect(f.respond).toHaveBeenCalledTimes(3);
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("always produces authoritative L<n>#<hash> refs for 150 KB bloated memories under tight input budgets", () => {
+    const huge = [
+      "## Small Preferences",
+      "",
+      "- Always keep output concise.",
+      "",
+      "## Giant Historical Log",
+      "",
+      ...Array.from(
+        { length: 400 },
+        (_, i) => `- 2026-12-01 log-${i}: ${"z".repeat(350)}`,
+      ),
+      "",
+    ].join("\n");
+    expect(Buffer.byteLength(huge, "utf8")).toBeGreaterThan(140_000);
+
+    const bounded = buildBoundedAnnotatedMemory(huge, 12_000);
+    expect(bounded.truncated).toBe(true);
+    expect(
+      Buffer.byteLength(JSON.stringify(bounded.text), "utf8"),
+    ).toBeLessThanOrEqual(12_000);
+    expect(bounded.text).toContain("## Giant Historical Log");
+    const refs = [...bounded.text.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu)].map(
+      (m) => m[1]!,
+    );
+    expect(refs.length).toBeGreaterThan(10);
+    // Every shown ref matches an exact authoritative line in the full 150 KB document.
+    for (const ref of refs) {
+      expect(bounded.annotated.byRef.has(ref)).toBe(true);
+    }
+  });
+});

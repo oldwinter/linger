@@ -60,6 +60,8 @@ const EPHEMERAL_MARKER_PATTERNS: readonly RegExp[] = [
   /\b(?:pending(?:\s+(?:review|merge|CI|approval|checks?))?|waiting\s+(?:on|for)\s+(?:CI|review|merge|approval|reply|checks?)|blocked\s+on\s+(?:PR|CI|review)|in[- ]progress)\b/iu,
   // 8. Dated bulleted log line (`- YYYY-MM-DD ...`)
   ISO_DATE_PREFIX,
+  // 9. LingerX execution/session runtime IDs and session summary artifact links
+  /\b(?:local-run-[a-f0-9]{8,}|room_[a-f0-9]{8,}|agent_[a-f0-9]{8,}|session_summaries\/[a-f0-9]{16,}\.md)\b/iu,
 ];
 
 /** One durable memory line salvaged deterministically to a monthly journal. */
@@ -73,10 +75,11 @@ export interface SalvagedStatusLine {
   readonly markerCount: number;
 }
 
-/** Result of Stage-0 deterministic status-line salvage on MEMORY.md. */
+/** Result of Stage-0 deterministic status-line salvage and deduplication on MEMORY.md. */
 export interface Stage0SalvageResult {
   readonly cleanedMemory: string;
   readonly salvaged: readonly SalvagedStatusLine[];
+  readonly dedupedCount: number;
 }
 
 /** One line in MEMORY.md annotated with its stable `L<n>#<hash>` reference. */
@@ -205,17 +208,18 @@ function formatSalvagedJournalLine(line: string, fallbackDate: string): string {
 }
 
 /**
- * Stage-0 deterministic status-line salvage (0 LLM tokens).
- * Scans MEMORY.md outside fenced code blocks and headings, moves ephemeral
- * work-state lines matching >= 2 markers (and no preference exemption terms)
- * into monthly journal entries, and strips them from the returned Markdown.
+ * Stage-0 deterministic pre-pruning (0 LLM tokens).
+ * Scans MEMORY.md outside fenced code blocks and headings:
+ * 1. Deduplicates exact normalized duplicate durable lines (keeping the first).
+ * 2. Moves ephemeral work-state lines matching >= 2 structural markers (and no
+ *    preference exemption terms) into monthly journal entries.
  */
 export function salvageEphemeralStatusLines(
   markdown: string,
   options: { readonly nowMs?: number; readonly maxLines?: number } = {},
 ): Stage0SalvageResult {
   if (!markdown.trim()) {
-    return { cleanedMemory: markdown, salvaged: [] };
+    return { cleanedMemory: markdown, salvaged: [], dedupedCount: 0 };
   }
   const nowMs = options.nowMs ?? Date.now();
   const maxLines = options.maxLines ?? MAX_SALVAGED_LINES_PER_PASS;
@@ -225,6 +229,10 @@ export function salvageEphemeralStatusLines(
   const lines = markdown.split("\n");
   const kept: string[] = [];
   const salvaged: SalvagedStatusLine[] = [];
+  // Deduplicate identical durable lines within the same section only; identical
+  // lines under distinct headings can carry different section-scoped meaning.
+  const seenInSection = new Map<string, Set<string>>();
+  let dedupedCount = 0;
   let fence: string | undefined;
   let section = "";
 
@@ -241,38 +249,48 @@ export function salvageEphemeralStatusLines(
       kept.push(line);
       continue;
     }
-    if (
-      salvaged.length < maxLines &&
-      isDurableLine(line, false) &&
-      isEphemeralStatusLine(line)
-    ) {
+    if (isDurableLine(line, false)) {
       const normalizedLine = normalizeMemoryLine(line);
-      const monthKey = extractMonthKey(normalizedLine, fallbackMonth);
-      const journalLine = formatSalvagedJournalLine(
-        normalizedLine,
-        fallbackDate,
-      );
-      salvaged.push({
-        section,
-        rawLine: line,
-        normalizedLine,
-        monthKey,
-        journalLine,
-        fingerprint: memoryLineFingerprint(normalizedLine),
-        markerCount: countEphemeralStatusMarkers(normalizedLine),
-      });
-      continue;
+      let sectionSet = seenInSection.get(section);
+      if (!sectionSet) {
+        sectionSet = new Set<string>();
+        seenInSection.set(section, sectionSet);
+      }
+      if (sectionSet.has(normalizedLine)) {
+        dedupedCount += 1;
+        continue;
+      }
+      if (salvaged.length < maxLines && isEphemeralStatusLine(line)) {
+        sectionSet.add(normalizedLine);
+        const monthKey = extractMonthKey(normalizedLine, fallbackMonth);
+        const journalLine = formatSalvagedJournalLine(
+          normalizedLine,
+          fallbackDate,
+        );
+        salvaged.push({
+          section,
+          rawLine: line,
+          normalizedLine,
+          monthKey,
+          journalLine,
+          fingerprint: memoryLineFingerprint(normalizedLine),
+          markerCount: countEphemeralStatusMarkers(normalizedLine),
+        });
+        continue;
+      }
+      sectionSet.add(normalizedLine);
     }
     kept.push(line);
   }
 
-  if (salvaged.length === 0) {
-    return { cleanedMemory: markdown, salvaged: [] };
+  if (salvaged.length === 0 && dedupedCount === 0) {
+    return { cleanedMemory: markdown, salvaged: [], dedupedCount: 0 };
   }
 
   return {
     cleanedMemory: kept.join("\n"),
     salvaged,
+    dedupedCount,
   };
 }
 
@@ -342,17 +360,140 @@ export function annotateMemoryLines(markdown: string): AnnotatedMemoryDocument {
   };
 }
 
+/**
+ * Produces an annotated slice of `markdown` that fits within `maxJsonBytes`
+ * while preserving exact `[L<n>#<hash>]` line refs from the full document.
+ * When `markdown` exceeds the prompt budget (e.g. a 100KB-200KB bloated
+ * MEMORY.md), selects the largest sections first so Ops-Diff Dream passes can
+ * prune bloat incrementally without ever starving of line references.
+ */
+export function buildBoundedAnnotatedMemory(
+  markdown: string,
+  maxJsonBytes: number,
+): {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly annotated: AnnotatedMemoryDocument;
+} {
+  const annotated = annotateMemoryLines(markdown);
+  if (
+    !annotated.annotatedMarkdown ||
+    maxJsonBytes <= 2 ||
+    Buffer.byteLength(JSON.stringify(annotated.annotatedMarkdown), "utf8") <=
+      maxJsonBytes
+  ) {
+    return {
+      text: annotated.annotatedMarkdown,
+      truncated: false,
+      annotated,
+    };
+  }
+
+  const marker =
+    "[selected largest sections shown with authoritative [L<n>#<hash>] refs; emit ops only for shown refs]\n\n";
+  const annotatedLines = annotated.annotatedMarkdown.split("\n");
+  interface AnnotatedSection {
+    readonly index: number;
+    readonly headingLine: string;
+    readonly bodyLines: string[];
+    totalBytes: number;
+  }
+  const sections: AnnotatedSection[] = [];
+  let fence: string | undefined;
+  for (const line of annotatedLines) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    const isHeading = !state.isFenceLine && !fence && HEADING.test(line);
+    if (isHeading) {
+      sections.push({
+        index: sections.length,
+        headingLine: line,
+        bodyLines: [],
+        totalBytes: Buffer.byteLength(line, "utf8"),
+      });
+    } else if (sections.length > 0) {
+      const current = sections.at(-1)!;
+      current.bodyLines.push(line);
+      current.totalBytes += Buffer.byteLength(line, "utf8") + 1;
+    } else {
+      sections.push({
+        index: 0,
+        headingLine: "",
+        bodyLines: [line],
+        totalBytes: Buffer.byteLength(line, "utf8"),
+      });
+    }
+  }
+
+  // Prioritize largest sections first so Dream targets the highest bloat first.
+  const bySize = [...sections].sort((a, b) => b.totalBytes - a.totalBytes);
+  const chosen: { readonly index: number; readonly text: string }[] = [];
+  let currentText = marker;
+  for (const sec of bySize) {
+    const fullSec = sec.headingLine
+      ? `${sec.headingLine}\n${sec.bodyLines.join("\n")}`
+      : sec.bodyLines.join("\n");
+    const candidate =
+      chosen.length === 0
+        ? `${currentText}${fullSec}`
+        : `${currentText}\n\n${fullSec}`;
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxJsonBytes) {
+      chosen.push({ index: sec.index, text: fullSec });
+      currentText = candidate;
+      continue;
+    }
+    // If no whole section fit yet, include a line-by-line prefix of the largest section.
+    if (chosen.length === 0) {
+      const keptLines: string[] = sec.headingLine ? [sec.headingLine] : [];
+      for (const bodyLine of sec.bodyLines) {
+        const trial = `${marker}${[...keptLines, bodyLine].join("\n")}`;
+        if (Buffer.byteLength(JSON.stringify(trial), "utf8") > maxJsonBytes) {
+          break;
+        }
+        keptLines.push(bodyLine);
+      }
+      if (keptLines.length > (sec.headingLine ? 1 : 0)) {
+        chosen.push({ index: sec.index, text: keptLines.join("\n") });
+      }
+      break;
+    }
+  }
+
+  if (chosen.length === 0) {
+    return { text: "", truncated: true, annotated };
+  }
+  chosen.sort((a, b) => a.index - b.index);
+  return {
+    text: `${marker}${chosen.map((c) => c.text).join("\n\n")}`,
+    truncated: true,
+    annotated,
+  };
+}
+
+function normalizeLineRefToken(rawRef: string): string {
+  const trimmed = rawRef.trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function resolveLineRef(
   annotated: AnnotatedMemoryDocument,
   rawRef: unknown,
   label: string,
 ): AnnotatedMemoryLine {
-  if (typeof rawRef !== "string" || !LINE_REF_PATTERN.test(rawRef.trim())) {
+  if (typeof rawRef !== "string") {
     throw new InvalidMemoryOutputError(
       `Invalid memory line ref (${label}): ${String(rawRef)}`,
     );
   }
-  const ref = rawRef.trim();
+  const ref = normalizeLineRefToken(rawRef);
+  if (!LINE_REF_PATTERN.test(ref)) {
+    throw new InvalidMemoryOutputError(
+      `Invalid memory line ref (${label}): ${String(rawRef)}`,
+    );
+  }
   const entry = annotated.byRef.get(ref);
   if (!entry) {
     throw new InvalidMemoryOutputError(

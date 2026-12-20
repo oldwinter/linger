@@ -95,6 +95,41 @@ describe("Stage-0 deterministic status-line salvage (0 LLM tokens)", () => {
       expect(isEphemeralStatusLine(line)).toBe(false);
     }
   });
+
+  it("deduplicates exact duplicate lines per section and salvages LingerX runtime-ID logs", () => {
+    const markdown = [
+      "## Ops",
+      "",
+      "- Keep workspace clean",
+      "- Keep workspace clean",
+      "- 2026-12-20 local-run-993092b68bc54038 in room_d262a4fefc424211 completed",
+      "",
+      "## Backup",
+      "",
+      "- Keep workspace clean",
+      "",
+    ].join("\n");
+    const result = salvageEphemeralStatusLines(markdown, { nowMs: NOW });
+    expect(result.dedupedCount).toBe(1);
+    expect(result.salvaged).toHaveLength(1);
+    expect(result.cleanedMemory).not.toContain("local-run-993092b68bc54038");
+    // Same line in another section is preserved (per-section deduplication only).
+    expect(result.cleanedMemory.match(/- Keep workspace clean/gu)).toHaveLength(
+      2,
+    );
+  });
+
+  it("accepts optional square brackets around L<n>#<hash> line refs", () => {
+    const md = "## Notes\n\n- Alpha\n- Beta\n- Gamma\n- Delta\n";
+    const annotated = annotateMemoryLines(md);
+    const applied = applyMemoryLineOps(
+      md,
+      [{ op: "retire", target: `[${annotated.lines[0]!.ref}]` }],
+      { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+    );
+    expect(applied.markdown).not.toContain("- Alpha");
+    expect(applied.markdown).toContain("- Beta");
+  });
 });
 
 describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {

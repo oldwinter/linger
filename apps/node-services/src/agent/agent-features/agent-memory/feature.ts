@@ -224,7 +224,9 @@ export const createAgentMemoryFeature = (
             view.ref.kind === "meta" ? view.ref.roomId : undefined,
           );
           if (deps.memoryTurnGuard) {
-            const baseline = prepared.mapping?.inlineFiles?.["MEMORY.md"];
+            const baseline =
+              prepared.authoritativeMemory ??
+              prepared.mapping?.inlineFiles?.["MEMORY.md"];
             if (typeof baseline === "string") {
               deps.memoryTurnGuard.captureBaseline(view.ref.agentId, baseline);
             }
