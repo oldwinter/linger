@@ -19,6 +19,42 @@ tenantRoomActivity:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+dismissTenantFailedRoomRuns:
+  post:
+    operationId: dismissTenantFailedRoomRuns
+    summary: Dismiss one or more failed Room Runs from the signed-in Human's room-activity and Live Center alerts
+    description: >-
+      Persists per-Human dismissals keyed by exact failed Local Run ID so the
+      specified failures no longer appear in room-activity failed_rooms or
+      failed_room_ids across refreshes, restarts, or devices. Does not alter
+      7-day failure analytics or Run logs, and any newer failed Run in the same
+      Room or Thread still surfaces automatically. Repeating the same Run IDs
+      is idempotent.
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema:
+          type: string
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/room-run-control.yaml#/components/schemas/DismissTenantFailedRoomRunsRequest"
+    responses:
+      "200":
+        description: Failed Run dismissals recorded idempotently for the signed-in Human.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/DismissTenantFailedRoomRunsResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
 backgroundTasks:
   get:
     operationId: listRoomBackgroundTasks

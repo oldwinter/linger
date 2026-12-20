@@ -1,12 +1,16 @@
 package app
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -23,6 +27,44 @@ func (a *App) getTenantRoomActivity(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, activity)
+}
+
+func (a *App) dismissTenantFailedRoomRuns(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	if c.Request.Body == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "run_ids must contain 1 to 200 valid Run IDs")
+		return
+	}
+	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	if err != nil || !utf8.Valid(rawBody) || jsonContainsNUL(rawBody) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid JSON request body")
+		return
+	}
+	var request httpapi.DismissTenantFailedRoomRunsRequest
+	if err := decodeStrictJSON(bytes.NewReader(rawBody), &request, "request body must contain one JSON object"); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid failed Run dismissal request")
+		return
+	}
+	dismissedCount, err := a.collaboration.DismissTenantFailedRoomRuns(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		tenantID,
+		request.RunIds,
+	)
+	if errors.Is(err, collaboration.ErrInvalidDismissFailedRuns) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "run_ids must contain 1 to 200 valid Run IDs")
+		return
+	}
+	if a.notFoundOrError(c, "dismiss failed Room Runs", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.DismissTenantFailedRoomRunsResponse{
+		DismissedCount: dismissedCount,
+	})
 }
 
 func (a *App) getTenantUsageSummary(c *gin.Context) {

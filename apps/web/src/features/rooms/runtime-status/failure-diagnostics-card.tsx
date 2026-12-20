@@ -13,12 +13,15 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
+import { liveCenterDismissMessages as dm } from "../action-center/live-center-dismiss.messages";
 import { openPanelTab } from "../task-sidebar/panel-tab-store";
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import {
+  formatFailedLatestActivityStage,
   formatFailureTimestamp,
   formatQuotaResetRemaining,
   formatRuntimeFailureDiagnostics,
+  isQuotaResetInPast,
   runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
@@ -196,13 +199,20 @@ export function RuntimeFailureDiagnosticsDetails({
     failure?.quota_resets_at,
     t,
   );
+  const quotaAlreadyReset = Boolean(
+    formattedQuotaReset &&
+    !quotaResetRemaining &&
+    isQuotaResetInPast(failure?.quota_resets_at),
+  );
   const quotaResetLine = formattedQuotaReset
     ? quotaResetRemaining
       ? t(m.failureQuotaResetsAtWithRemaining, {
           remaining: quotaResetRemaining,
           time: formattedQuotaReset,
         })
-      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+      : quotaAlreadyReset
+        ? t(dm.failureQuotaAlreadyResetAt, { time: formattedQuotaReset })
+        : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
     : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
@@ -216,6 +226,7 @@ export function RuntimeFailureDiagnosticsDetails({
       : t(m.failureInThreadUnnamed)
     : undefined;
   const trimmedActivity = latestActivity?.trim();
+  const displayActivity = formatFailedLatestActivityStage(trimmedActivity, t);
   const trimmedAccountEmail = failure?.account_email?.trim();
   const trimmedExecutableOverride = failure?.executable_override?.trim();
   const executableOverrideHint = runtimeExecutableOverrideHint(t, failure);
@@ -364,8 +375,16 @@ export function RuntimeFailureDiagnosticsDetails({
           ) : null}
           {quotaResetLine ? (
             <div
-              className="col-span-2 text-(--app-status-warning-text)"
+              className={cn(
+                "col-span-2",
+                quotaAlreadyReset
+                  ? "text-app-muted"
+                  : "text-(--app-status-warning-text)",
+              )}
               data-runtime-failure-quota-reset=""
+              data-runtime-failure-quota-reset-state={
+                quotaAlreadyReset ? "elapsed" : "pending"
+              }
             >
               {quotaResetLine}
             </div>
@@ -406,13 +425,13 @@ export function RuntimeFailureDiagnosticsDetails({
               </dd>
             </>
           ) : null}
-          {trimmedActivity ? (
+          {displayActivity ? (
             <>
               <dt className="shrink-0 text-app-subtle">
                 {t(m.failureLastStep)}
               </dt>
               <dd className="min-w-0 line-clamp-2 text-foreground">
-                {trimmedActivity}
+                {displayActivity}
               </dd>
             </>
           ) : null}

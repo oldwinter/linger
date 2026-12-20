@@ -262,6 +262,34 @@ func (q *Queries) GetRoomRunForControl(ctx context.Context, arg GetRoomRunForCon
 	return i, err
 }
 
+const insertHumanDismissedFailedRuns = `-- name: InsertHumanDismissedFailedRuns :execrows
+INSERT INTO human_dismissed_failed_runs(tenant_id, actor_id, run_id, room_id)
+SELECT context.tenant_id,
+       $1::text,
+       run.run_id,
+       context.room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts context ON context.context_key = run.context_key
+WHERE context.tenant_id = $2::text
+  AND run.run_id = ANY($3::text[])
+ON CONFLICT (tenant_id, actor_id, run_id) DO NOTHING
+`
+
+type InsertHumanDismissedFailedRunsParams struct {
+	ActorID  string   `json:"actor_id"`
+	TenantID string   `json:"tenant_id"`
+	RunIds   []string `json:"run_ids"`
+}
+
+// Idempotently records dismissed failed Runs for one Human in one Tenant.
+func (q *Queries) InsertHumanDismissedFailedRuns(ctx context.Context, arg InsertHumanDismissedFailedRunsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertHumanDismissedFailedRuns, arg.ActorID, arg.TenantID, arg.RunIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const insertRoomAgentMessageCancellation = `-- name: InsertRoomAgentMessageCancellation :exec
 INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
 VALUES ($1::text, $2::text, $3::text, $4::text)
@@ -395,6 +423,7 @@ WITH latest AS (
            run.status,
            coalesce(run.status_room_id, '')::text AS status_room_id,
            context.tenant_id,
+           caller.id AS caller_actor_id,
            context.agent_actor_id,
            COALESCE(run.finished_at, run.updated_at)::timestamptz AS failed_at,
            run.attempt_count,
@@ -418,6 +447,7 @@ WITH latest AS (
       AND run.created_at > clock_timestamp() - interval '7 days'
       AND context.tenant_id=$2::text
       AND status_room.deleted_at IS NULL AND status_room.deletion_started_at IS NULL
+      AND (status_room.side_chat_kind <> 'btw' OR status_room.owner_human_actor_id = caller.id)
       AND room_actor_participating(status_room.id,caller.id)
       AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
       AND NOT room.mute_notifications
@@ -497,6 +527,13 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) latest_event ON true
 WHERE latest.status='failed'
+  AND NOT EXISTS (
+    SELECT 1
+    FROM human_dismissed_failed_runs dismissed
+    WHERE dismissed.tenant_id = latest.tenant_id
+      AND dismissed.actor_id = latest.caller_actor_id
+      AND dismissed.run_id = latest.run_id
+  )
 ORDER BY latest.room_id
 `
 
@@ -1139,6 +1176,82 @@ type PublishRoomRunStatusInvalidationParams struct {
 func (q *Queries) PublishRoomRunStatusInvalidation(ctx context.Context, arg PublishRoomRunStatusInvalidationParams) error {
 	_, err := q.db.Exec(ctx, publishRoomRunStatusInvalidation, arg.TenantID, arg.RoomID)
 	return err
+}
+
+const resolveAuthorizedFailedRunsForDismissal = `-- name: ResolveAuthorizedFailedRunsForDismissal :many
+SELECT caller.id AS caller_actor_id,
+       run.run_id,
+       room.id AS room_id,
+       coalesce(run.status_room_id, '')::text AS status_room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts context ON context.context_key=run.context_key
+JOIN rooms status_room
+  ON status_room.id=COALESCE(run.status_room_id, context.room_id)
+ AND status_room.tenant_id=context.tenant_id
+JOIN rooms room
+  ON room.id=context.room_id
+ AND room.tenant_id=context.tenant_id
+JOIN actors caller
+  ON caller.tenant_id=room.tenant_id
+ AND caller.account_id=$1::text
+ AND caller.kind='human'
+JOIN active_room_members membership
+  ON membership.room_id=room.id
+ AND membership.actor_id=caller.id
+WHERE context.context_kind='meta'
+  AND context.tenant_id=$2::text
+  AND run.status='failed'
+  AND run.run_id = ANY($3::text[])
+  AND status_room.deleted_at IS NULL
+  AND status_room.deletion_started_at IS NULL
+  AND (status_room.side_chat_kind <> 'btw' OR status_room.owner_human_actor_id = caller.id)
+  AND room_actor_participating(status_room.id, caller.id)
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+  AND room_actor_participating(room.id, caller.id)
+ORDER BY run.run_id
+`
+
+type ResolveAuthorizedFailedRunsForDismissalParams struct {
+	AccountID string   `json:"account_id"`
+	TenantID  string   `json:"tenant_id"`
+	RunIds    []string `json:"run_ids"`
+}
+
+type ResolveAuthorizedFailedRunsForDismissalRow struct {
+	CallerActorID string `json:"caller_actor_id"`
+	RunID         string `json:"run_id"`
+	RoomID        string `json:"room_id"`
+	StatusRoomID  string `json:"status_room_id"`
+}
+
+// Resolves failed Meta Local Runs in the caller's Tenant that the signed-in
+// Human is authorized to see, matching ListFailedRoomRunsForTenantAccount's
+// visibility predicate (active membership, non-deleted Rooms, /btw owner check).
+func (q *Queries) ResolveAuthorizedFailedRunsForDismissal(ctx context.Context, arg ResolveAuthorizedFailedRunsForDismissalParams) ([]ResolveAuthorizedFailedRunsForDismissalRow, error) {
+	rows, err := q.db.Query(ctx, resolveAuthorizedFailedRunsForDismissal, arg.AccountID, arg.TenantID, arg.RunIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ResolveAuthorizedFailedRunsForDismissalRow{}
+	for rows.Next() {
+		var i ResolveAuthorizedFailedRunsForDismissalRow
+		if err := rows.Scan(
+			&i.CallerActorID,
+			&i.RunID,
+			&i.RoomID,
+			&i.StatusRoomID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setMessageDeliveryModeSteer = `-- name: SetMessageDeliveryModeSteer :exec

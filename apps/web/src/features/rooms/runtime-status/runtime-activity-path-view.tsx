@@ -49,9 +49,11 @@ import {
   type RuntimeActivityLifecycle,
   type RuntimeActivityPathItem,
 } from "./runtime-activity-path";
+import { liveCenterDismissMessages as dm } from "../action-center/live-center-dismiss.messages";
 import {
   formatFailureTimestamp,
   formatRuntimeFailureDiagnostics,
+  isQuotaResetInPast,
   runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
@@ -1107,13 +1109,20 @@ function OutcomeRow({
     effectiveFailure?.quota_resets_at,
     t,
   );
+  const quotaAlreadyReset = Boolean(
+    formattedQuotaReset &&
+    !quotaResetRemaining &&
+    isQuotaResetInPast(effectiveFailure?.quota_resets_at),
+  );
   const quotaResetLine = formattedQuotaReset
     ? quotaResetRemaining
       ? t(m.failureQuotaResetsAtWithRemaining, {
           remaining: quotaResetRemaining,
           time: formattedQuotaReset,
         })
-      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+      : quotaAlreadyReset
+        ? t(dm.failureQuotaAlreadyResetAt, { time: formattedQuotaReset })
+        : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
     : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
@@ -1274,8 +1283,15 @@ function OutcomeRow({
               ) : null}
               {quotaResetLine ? (
                 <div
-                  className="text-(--app-status-warning-text)"
+                  className={
+                    quotaAlreadyReset
+                      ? "text-app-muted"
+                      : "text-(--app-status-warning-text)"
+                  }
                   data-runtime-failure-quota-reset=""
+                  data-runtime-failure-quota-reset-state={
+                    quotaAlreadyReset ? "elapsed" : "pending"
+                  }
                 >
                   {quotaResetLine}
                 </div>

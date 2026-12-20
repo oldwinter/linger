@@ -1731,6 +1731,17 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       failed_room_ids: [],
       running_room_ids: [],
     }))
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/room-activity/failed-runs/dismiss",
+      ({ body }) => {
+        const input = body as { run_ids?: string[] } | undefined;
+        const unique = new Set(
+          Array.isArray(input?.run_ids) ? input.run_ids : [],
+        );
+        return { dismissed_count: unique.size };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
       counts: {
         needs_you: 0,

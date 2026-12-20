@@ -1,4 +1,4 @@
-import { Clock01Icon } from "@hugeicons/core-free-icons";
+import { Cancel01Icon, Clock01Icon } from "@hugeicons/core-free-icons";
 import type { QueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 
@@ -20,6 +20,7 @@ import { ActionCenterFailureDistribution } from "./action-center-failure-distrib
 import { InboxHerdrTerminalRow } from "./action-center-items";
 import { roomDisplayName } from "./action-center-room-avatar";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterDismissMessages as dm } from "./live-center-dismiss.messages";
 import {
   deduplicateInProgressRunningTasks,
   type LiveCenterModel,
@@ -35,6 +36,7 @@ import {
 } from "./live-center-rows";
 import { AgentTaskStatusIcon, sidebarMessages as tm } from "./live-center-ui";
 import {
+  collectDismissibleFailedRunIds,
   markReadCursorForRoom,
   type LiveCenterActions,
 } from "./use-live-center-actions";
@@ -101,6 +103,10 @@ export function LiveCenterNeedsYouGroup({
     model.dueTrackingItems.length +
     model.attentionEntries.length;
   if (count === 0) return null;
+
+  const dismissibleFailedRunIds = collectDismissibleFailedRunIds(
+    model.attentionEntries,
+  );
 
   return (
     <section
@@ -210,6 +216,35 @@ export function LiveCenterNeedsYouGroup({
                 runtime={runtime}
                 tenantId={tenantId}
               />
+              {dismissibleFailedRunIds.length >= 2 && runtime ? (
+                <div className="flex items-center justify-end">
+                  <button
+                    aria-label={t(dm.dismissAllFailedRunsAria, {
+                      count: dismissibleFailedRunIds.length,
+                    })}
+                    className="inline-flex h-6.5 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50"
+                    data-testid="dismiss-all-failed-runs-button"
+                    data-voice-risk="confirm"
+                    disabled={actions.dismissingAllFailed}
+                    onClick={() =>
+                      void actions.handleDismissFailedRuns(
+                        dismissibleFailedRunIds,
+                        { batch: true },
+                      )
+                    }
+                    type="button"
+                  >
+                    <Icon icon={Cancel01Icon} size={11} />
+                    <span>
+                      {actions.dismissingAllFailed
+                        ? t(dm.dismissingAllFailedRuns)
+                        : t(dm.dismissAllFailedRuns, {
+                            count: dismissibleFailedRunIds.length,
+                          })}
+                    </span>
+                  </button>
+                </div>
+              ) : null}
               {model.attentionEntries.map((entry) => (
                 <LiveCenterAttentionRoomRow
                   canMarkRead={(room) =>
@@ -217,9 +252,16 @@ export function LiveCenterNeedsYouGroup({
                       runtime && markReadCursorForRoom(room) !== undefined,
                     )
                   }
+                  dismissingAllFailed={actions.dismissingAllFailed}
+                  dismissingRunIds={actions.dismissingRunIds}
                   entry={entry}
                   key={`attention:${entry.room.id}`}
                   markingReadRoomIds={actions.markingReadRoomIds}
+                  onDismissFailedRun={
+                    runtime
+                      ? (runId) => void actions.handleDismissFailedRun(runId)
+                      : undefined
+                  }
                   onMarkRead={(room) => void actions.handleMarkRoomRead(room)}
                   onNavigate={onExplicitJump}
                   onOpenFailedRunLogs={onOpenFailedRunLogs}

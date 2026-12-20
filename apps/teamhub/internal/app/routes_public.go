@@ -423,6 +423,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/snooze", nil, session, a.snoozeNeedsYouInboxItem),
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/unsnooze", nil, session, a.unsnoozeNeedsYouInboxItem),
 		route(http.MethodGet, "/v0/tenants/:tenantId/room-activity", nil, session, a.getTenantRoomActivity),
+		route(http.MethodPost, "/v0/tenants/:tenantId/room-activity/failed-runs/dismiss", nil, a.rejectJSONNUL(1<<20), session, a.dismissTenantFailedRoomRuns),
 		route(http.MethodGet, "/v0/tenants/:tenantId/usage-summary", httpapi.GetTenantUsageSummaryParams{}, session, a.getTenantUsageSummary),
 		route(http.MethodGet, "/v0/tenants/:tenantId/sidebar-organization", nil, session, a.getRoomSidebarOrganization),
 		route(http.MethodPut, "/v0/tenants/:tenantId/sidebar-organization", nil, session, a.putRoomSidebarOrganization),

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -23,7 +24,43 @@ const (
 	maxTenantFailedRoomActivityRunes = 300
 	maxTenantFailedRoomNameRunes     = 500
 	maxTenantFailedRoomVisTitleRunes = 500
+
+	// MaxDismissFailedRunIDs caps one failed-Run dismissal batch so requests stay
+	// bounded and predictable.
+	MaxDismissFailedRunIDs     = 200
+	maxDismissFailedRunIDBytes = 256
 )
+
+// ErrInvalidDismissFailedRuns reports malformed or out-of-bounds run_ids.
+var ErrInvalidDismissFailedRuns = errors.New("run_ids must contain 1 to 200 valid Run IDs")
+
+// NormalizeDismissFailedRunIDs validates and deduplicates Run IDs before any
+// database query, rejecting empty batches, oversized batches, invalid UTF-8,
+// replacement characters from malformed JSON encodings, NUL/control bytes,
+// whitespace, and overlong IDs.
+func NormalizeDismissFailedRunIDs(raw []string) ([]string, error) {
+	if len(raw) == 0 || len(raw) > MaxDismissFailedRunIDs {
+		return nil, ErrInvalidDismissFailedRuns
+	}
+	seen := make(map[string]struct{}, len(raw))
+	unique := make([]string, 0, len(raw))
+	for _, id := range raw {
+		if len(id) == 0 || len(id) > maxDismissFailedRunIDBytes || !utf8.ValidString(id) {
+			return nil, ErrInvalidDismissFailedRuns
+		}
+		for _, r := range id {
+			if r <= 0x20 || r == 0x7f || r == utf8.RuneError {
+				return nil, ErrInvalidDismissFailedRuns
+			}
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique, nil
+}
 
 func normalizeBoundedSingleLine(raw string, maxRunes int) string {
 	fields := strings.Fields(raw)
@@ -288,6 +325,71 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 		FailedRooms:    &failedRooms,
 		RunningTasks:   &runningTasks,
 	}, nil
+}
+
+// DismissTenantFailedRoomRuns idempotently persists per-Human dismissals for
+// exact failed Local Run IDs visible to the caller in tenantID. Every requested
+// Run must belong to a non-deleted Room in tenantID where the caller is an
+// active participating member (and owner for /btw cabins), otherwise it returns
+// pgx.ErrNoRows without persisting any rows.
+func (s *Service) DismissTenantFailedRoomRuns(ctx context.Context, accountID, tenantID string, rawRunIDs []string) (int32, error) {
+	runIDs, err := NormalizeDismissFailedRunIDs(rawRunIDs)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, internal("begin failed Run dismissal transaction", err)
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+	authorized, err := queries.ResolveAuthorizedFailedRunsForDismissal(ctx, store.ResolveAuthorizedFailedRunsForDismissalParams{
+		TenantID:  tenantID,
+		AccountID: accountID,
+		RunIds:    runIDs,
+	})
+	if err != nil {
+		return 0, internal("authorize failed Runs for dismissal", err)
+	}
+	if len(authorized) != len(runIDs) {
+		return 0, pgx.ErrNoRows
+	}
+	actorID := authorized[0].CallerActorID
+	inserted, err := queries.InsertHumanDismissedFailedRuns(ctx, store.InsertHumanDismissedFailedRunsParams{
+		TenantID: tenantID,
+		ActorID:  actorID,
+		RunIds:   runIDs,
+	})
+	if err != nil {
+		return 0, internal("persist failed Run dismissals", err)
+	}
+	if inserted > 0 {
+		roomIDSet := make(map[string]struct{}, len(authorized)*2)
+		for _, row := range authorized {
+			roomIDSet[row.RoomID] = struct{}{}
+			if statusRoomID := strings.TrimSpace(row.StatusRoomID); statusRoomID != "" {
+				roomIDSet[statusRoomID] = struct{}{}
+			}
+		}
+		roomIDs := make([]string, 0, len(roomIDSet))
+		for roomID := range roomIDSet {
+			roomIDs = append(roomIDs, roomID)
+		}
+		slices.Sort(roomIDs)
+		for _, roomID := range roomIDs {
+			if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+				TenantID: tenantID,
+				Resource: realtime.InvalidateRoomRunStatus,
+				ID:       roomID,
+			}); err != nil {
+				return 0, internal("publish failed Run dismissal invalidation", err)
+			}
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, internal("commit failed Run dismissals", err)
+	}
+	return int32(inserted), nil
 }
 
 // RoomRunForControl finds the Run runID names in the Room after the Account's

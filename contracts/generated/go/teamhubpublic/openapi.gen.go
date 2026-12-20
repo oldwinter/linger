@@ -20951,6 +20951,18 @@ type DismissLocalHealthFindingResponse struct {
 	ReportStatus LocalHealthReportStatus `json:"report_status"`
 }
 
+// DismissTenantFailedRoomRunsRequest defines model for DismissTenantFailedRoomRunsRequest.
+type DismissTenantFailedRoomRunsRequest struct {
+	// RunIds Specific failed Local Run IDs to dismiss for the signed-in Human in this Tenant.
+	RunIds []string `json:"run_ids"`
+}
+
+// DismissTenantFailedRoomRunsResponse defines model for DismissTenantFailedRoomRunsResponse.
+type DismissTenantFailedRoomRunsResponse struct {
+	// DismissedCount Number of newly recorded failed Run dismissals for the signed-in Human (idempotent repeats are not re-counted).
+	DismissedCount int32 `json:"dismissed_count"`
+}
+
 // DistillPersonalIdeasResponse defines model for DistillPersonalIdeasResponse.
 type DistillPersonalIdeasResponse struct {
 	Counts       PersonalIdeaCounts `json:"counts"`
@@ -38246,6 +38258,9 @@ type UpdateRecoverySnapshotJSONRequestBody = RecoverySnapshotUpdateRequest
 
 // RestoreRecoverySnapshotJSONRequestBody defines body for RestoreRecoverySnapshot for application/json ContentType.
 type RestoreRecoverySnapshotJSONRequestBody = RecoverySnapshotRestoreRequest
+
+// DismissTenantFailedRoomRunsJSONRequestBody defines body for DismissTenantFailedRoomRuns for application/json ContentType.
+type DismissTenantFailedRoomRunsJSONRequestBody = DismissTenantFailedRoomRunsRequest
 
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest

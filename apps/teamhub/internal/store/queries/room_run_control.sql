@@ -131,6 +131,7 @@ WITH latest AS (
            run.status,
            coalesce(run.status_room_id, '')::text AS status_room_id,
            context.tenant_id,
+           caller.id AS caller_actor_id,
            context.agent_actor_id,
            COALESCE(run.finished_at, run.updated_at)::timestamptz AS failed_at,
            run.attempt_count,
@@ -154,6 +155,7 @@ WITH latest AS (
       AND run.created_at > clock_timestamp() - interval '7 days'
       AND context.tenant_id=sqlc.arg(tenant_id)::text
       AND status_room.deleted_at IS NULL AND status_room.deletion_started_at IS NULL
+      AND (status_room.side_chat_kind <> 'btw' OR status_room.owner_human_actor_id = caller.id)
       AND room_actor_participating(status_room.id,caller.id)
       AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
       AND NOT room.mute_notifications
@@ -233,7 +235,64 @@ LEFT JOIN LATERAL (
   LIMIT 1
 ) latest_event ON true
 WHERE latest.status='failed'
+  AND NOT EXISTS (
+    SELECT 1
+    FROM human_dismissed_failed_runs dismissed
+    WHERE dismissed.tenant_id = latest.tenant_id
+      AND dismissed.actor_id = latest.caller_actor_id
+      AND dismissed.run_id = latest.run_id
+  )
 ORDER BY latest.room_id;
+
+-- name: ResolveAuthorizedFailedRunsForDismissal :many
+-- Resolves failed Meta Local Runs in the caller's Tenant that the signed-in
+-- Human is authorized to see, matching ListFailedRoomRunsForTenantAccount's
+-- visibility predicate (active membership, non-deleted Rooms, /btw owner check).
+SELECT caller.id AS caller_actor_id,
+       run.run_id,
+       room.id AS room_id,
+       coalesce(run.status_room_id, '')::text AS status_room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts context ON context.context_key=run.context_key
+JOIN rooms status_room
+  ON status_room.id=COALESCE(run.status_room_id, context.room_id)
+ AND status_room.tenant_id=context.tenant_id
+JOIN rooms room
+  ON room.id=context.room_id
+ AND room.tenant_id=context.tenant_id
+JOIN actors caller
+  ON caller.tenant_id=room.tenant_id
+ AND caller.account_id=sqlc.arg(account_id)::text
+ AND caller.kind='human'
+JOIN active_room_members membership
+  ON membership.room_id=room.id
+ AND membership.actor_id=caller.id
+WHERE context.context_kind='meta'
+  AND context.tenant_id=sqlc.arg(tenant_id)::text
+  AND run.status='failed'
+  AND run.run_id = ANY(sqlc.arg(run_ids)::text[])
+  AND status_room.deleted_at IS NULL
+  AND status_room.deletion_started_at IS NULL
+  AND (status_room.side_chat_kind <> 'btw' OR status_room.owner_human_actor_id = caller.id)
+  AND room_actor_participating(status_room.id, caller.id)
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+  AND room_actor_participating(room.id, caller.id)
+ORDER BY run.run_id;
+
+-- name: InsertHumanDismissedFailedRuns :execrows
+-- Idempotently records dismissed failed Runs for one Human in one Tenant.
+INSERT INTO human_dismissed_failed_runs(tenant_id, actor_id, run_id, room_id)
+SELECT context.tenant_id,
+       sqlc.arg(actor_id)::text,
+       run.run_id,
+       context.room_id
+FROM agent_local_runs run
+JOIN agent_execution_contexts context ON context.context_key = run.context_key
+WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.run_id = ANY(sqlc.arg(run_ids)::text[])
+ON CONFLICT (tenant_id, actor_id, run_id) DO NOTHING;
 
 -- name: GetRoomRunForControl :one
 -- Stop finds a Run shown in the Room whatever its state. Such a Run belongs to

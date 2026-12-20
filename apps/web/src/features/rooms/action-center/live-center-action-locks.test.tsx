@@ -121,5 +121,52 @@ describe("useLiveCenterActions synchronous ref locks (#1768)", () => {
       await Promise.all([read1, read2]);
     });
     expect(readStateSpy).toHaveBeenCalledTimes(1);
+
+    let resolveSingleDismiss!: (v: unknown) => void;
+    let resolveBatchDismiss!: (v: unknown) => void;
+    const dismissSpy = vi.fn(({ body }: { body: unknown }) => {
+      const ids = (body as { run_ids?: string[] } | null)?.run_ids ?? [];
+      return new Promise((resolve) => {
+        if (ids.length > 1) resolveBatchDismiss = resolve;
+        else resolveSingleDismiss = resolve;
+      });
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/room-activity/failed-runs/dismiss",
+      dismissSpy,
+    );
+
+    let dismiss1!: Promise<void>;
+    let dismiss2!: Promise<void>;
+    act(() => {
+      dismiss1 = result.current.handleDismissFailedRun("run-fail-1");
+      dismiss2 = result.current.handleDismissFailedRun("run-fail-1");
+    });
+    await waitFor(() => expect(dismissSpy).toHaveBeenCalledTimes(1));
+    resolveSingleDismiss({ dismissed_count: 1 });
+    await act(async () => {
+      await Promise.all([dismiss1, dismiss2]);
+    });
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
+
+    let batch1!: Promise<void>;
+    let batch2!: Promise<void>;
+    act(() => {
+      batch1 = result.current.handleDismissFailedRuns(
+        ["run-fail-2", "run-fail-3"],
+        { batch: true },
+      );
+      batch2 = result.current.handleDismissFailedRuns(
+        ["run-fail-2", "run-fail-3"],
+        { batch: true },
+      );
+    });
+    await waitFor(() => expect(dismissSpy).toHaveBeenCalledTimes(2));
+    resolveBatchDismiss({ dismissed_count: 2 });
+    await act(async () => {
+      await Promise.all([batch1, batch2]);
+    });
+    expect(dismissSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -105,6 +105,18 @@ const notActions: Record<string, string> = {
     "shows or hides the secure form secret input in place; it closes nothing",
   "/src/features/settings/channels/providers/telegram-channel-card.tsx: telegramChannel.hideToken":
     "shows or hides the Bot Token in place; it closes nothing",
+  "/src/features/rooms/action-center/live-center-rows.tsx: liveCenterDismissLingerx.dismissFailedRun":
+    "dismisses a failed run alert (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/rooms/action-center/live-center-rows.tsx: liveCenterDismissLingerx.dismissingFailedRun":
+    "pending label while dismissing a failed run alert (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/rooms/action-center/live-center-rows.tsx: liveCenterDismissLingerx.dismissFailedRunAria":
+    "aria-label for dismissing a failed run alert (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/rooms/action-center/live-center-feed-groups.tsx: liveCenterDismissLingerx.dismissAllFailedRuns":
+    "batch-dismisses all failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/rooms/action-center/live-center-feed-groups.tsx: liveCenterDismissLingerx.dismissingAllFailedRuns":
+    "pending label while batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
+  "/src/features/rooms/action-center/live-center-feed-groups.tsx: liveCenterDismissLingerx.dismissAllFailedRunsAria":
+    "aria-label for batch-dismissing failed run alerts (marked data-voice-risk='confirm'); it closes no dialog or panel",
 };
 
 type Need = "confirm" | "never" | "close";
