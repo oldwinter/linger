@@ -16,6 +16,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -40,6 +41,11 @@ import {
   formatProcessRoleLabel,
 } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
+import {
+  RESOURCE_SWAP_BAR_FILL_CLASS,
+  resolveHostBarFillClass,
+  resolveProcessRoleBadgeClass,
+} from "./town-tokens-lingerx/resource-town-tokens";
 
 type FilterCategory = "all" | ResourceCategory;
 type SortKey = "memory" | "cpu" | "elapsed" | "pid";
@@ -155,29 +161,6 @@ function flattenTree(
     }
   }
   return rows;
-}
-
-function roleBadgeStyle(
-  role: ResourceProcessNode["role"],
-  isOrphan: boolean,
-): string {
-  if (isOrphan || role === "orphan") {
-    return resourceStatusToneClass("danger");
-  }
-  switch (role) {
-    case "agent":
-    case "harness":
-      return "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300";
-    case "model":
-      return "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300";
-    case "resident":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
-    case "build":
-    case "browser":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
-    default:
-      return "border-border bg-muted/60 text-muted-foreground";
-  }
 }
 
 function findProcessNodeByPid(
@@ -388,6 +371,7 @@ export function ExpertProcessTree({
             </Button>
             <Button
               data-testid="expert-export-snapshot"
+              data-voice-risk="never"
               disabled={busyKey !== null}
               loading={busyKey === "export"}
               onClick={() => void onExportSnapshot()}
@@ -401,6 +385,7 @@ export function ExpertProcessTree({
             </Button>
             <Button
               data-testid="expert-one-click-relief"
+              data-voice-risk="never"
               disabled={busyKey !== null}
               loading={busyKey === "one_click_relief"}
               onClick={() =>
@@ -432,11 +417,7 @@ export function ExpertProcessTree({
               <div
                 className={cn(
                   "h-full rounded-full",
-                  host.memoryPressure === "critical"
-                    ? "bg-red-500"
-                    : host.memoryPressure === "warning"
-                      ? "bg-amber-500"
-                      : "bg-sky-500",
+                  resolveHostBarFillClass(host.memoryPressure),
                 )}
                 style={{ width: `${ramPct}%` }}
               />
@@ -469,7 +450,10 @@ export function ExpertProcessTree({
             </div>
             <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
               <div
-                className="h-full rounded-full bg-amber-500/80"
+                className={cn(
+                  "h-full rounded-full",
+                  RESOURCE_SWAP_BAR_FILL_CLASS,
+                )}
                 style={{ width: `${swapPct}%` }}
               />
             </div>
@@ -546,6 +530,7 @@ export function ExpertProcessTree({
             <div className="flex flex-wrap items-center gap-1.5">
               {summary.orphanCount > 0 ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={busyKey !== null}
                   onClick={() =>
                     void onRunAction({ action: "reap_orphans" }, "reap_orphans")
@@ -558,6 +543,7 @@ export function ExpertProcessTree({
               ) : null}
               {summary.parkedResidentsCount > 0 ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={busyKey !== null}
                   onClick={() =>
                     void onRunAction(
@@ -573,6 +559,7 @@ export function ExpertProcessTree({
               ) : null}
               {summary.loadedModelsCount > 0 ? (
                 <Button
+                  data-voice-risk="never"
                   disabled={busyKey !== null}
                   onClick={() =>
                     void onRunAction(
@@ -598,12 +585,10 @@ export function ExpertProcessTree({
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "h-1.5 w-1.5 shrink-0 rounded-full",
-                          svc.running ? "bg-emerald-500" : "bg-red-500",
-                        )}
+                      <CalmStatusDot
+                        halo={false}
+                        size="xs"
+                        tone={svc.running ? "online" : "error"}
                       />
                       <span className="truncate text-xs font-medium text-foreground">
                         {formatCoreServiceLabel(svc, t)}
@@ -623,6 +608,7 @@ export function ExpertProcessTree({
                   {svc.canRestart && svc.restartServiceId ? (
                     <Button
                       data-testid={`restart-service-${svc.restartServiceId}`}
+                      data-voice-risk="never"
                       disabled={busyKey !== null}
                       loading={busyKey === restartKey}
                       onClick={() =>
@@ -797,7 +783,10 @@ export function ExpertProcessTree({
                               <span
                                 className={cn(
                                   "rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase",
-                                  roleBadgeStyle(node.role, node.isOrphan),
+                                  resolveProcessRoleBadgeClass(
+                                    node.role,
+                                    node.isOrphan,
+                                  ),
                                 )}
                               >
                                 {formatProcessRoleLabel(
@@ -863,6 +852,7 @@ export function ExpertProcessTree({
                           {node.killScope === "operation" &&
                           node.operationId ? (
                             <Button
+                              data-voice-risk="never"
                               disabled={busyKey !== null}
                               onClick={() =>
                                 void onRunAction(
@@ -887,6 +877,7 @@ export function ExpertProcessTree({
                               <>
                                 <Button
                                   data-testid={`confirm-kill-${node.pid}`}
+                                  data-voice-risk="never"
                                   disabled={busyKey !== null}
                                   onClick={() => {
                                     const locked = confirmKillTarget;
@@ -907,6 +898,7 @@ export function ExpertProcessTree({
                                   {t(m.expertConfirmForceKill)}
                                 </Button>
                                 <Button
+                                  data-voice-close=""
                                   onClick={() => setConfirmKillTarget(null)}
                                   size="compact"
                                   tone="ghost"
@@ -918,6 +910,7 @@ export function ExpertProcessTree({
                               <>
                                 <Button
                                   data-testid={`terminate-${node.pid}`}
+                                  data-voice-risk="never"
                                   disabled={busyKey !== null}
                                   onClick={() =>
                                     void onRunAction(
@@ -937,6 +930,7 @@ export function ExpertProcessTree({
                                 </Button>
                                 <Button
                                   data-testid={`force-kill-${node.pid}`}
+                                  data-voice-risk="never"
                                   disabled={busyKey !== null}
                                   onClick={() => {
                                     setConfirmResetNotice(null);

@@ -43,6 +43,13 @@ export function MemoryPressureBanner({
   const [dismissedAt, setDismissedAt] = useState<number>(0);
   const [relieving, setRelieving] = useState(false);
   const [reliefFailed, setReliefFailed] = useState(false);
+  const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
+
+  if (trackedTenantId !== tenantId) {
+    setTrackedTenantId(tenantId);
+    setDismissedAt(0);
+    setReliefFailed(false);
+  }
 
   if (onResourcesView || !available || !api || !health) return null;
 
@@ -99,6 +106,7 @@ export function MemoryPressureBanner({
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         <Button
+          data-voice-risk="never"
           disabled={relieving}
           loading={relieving}
           onClick={() => void handleRelief()}

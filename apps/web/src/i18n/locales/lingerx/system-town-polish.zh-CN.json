@@ -1,0 +1,9 @@
+{
+  "systemTownPolish": {
+    "applyStepActiveHint": "正在应用",
+    "serviceOfflineLabel": "已停止",
+    "serviceOnlineLabel": "运行中",
+    "telemetryBreakdownLabel": "LingerX 内存分布",
+    "verifyingIntegrityCalm": "正在校验下载文件…"
+  }
+}

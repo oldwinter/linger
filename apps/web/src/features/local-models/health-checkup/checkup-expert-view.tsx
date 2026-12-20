@@ -12,6 +12,8 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { MicroSparkline } from "@/components/ui/telemetry-viz";
+import { systemTownPolishMessages } from "@/features/resource-manager/town-tokens-lingerx/system-town-polish.messages";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -623,16 +625,17 @@ export function CheckupExpertView({
                       )}
                       key={step}
                     >
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-1.5 rounded-full",
+                      <CalmStatusDot
+                        halo={active}
+                        size="xs"
+                        srLabel={
                           active
-                            ? "bg-primary motion-safe:animate-pulse"
-                            : completed
-                              ? "bg-telemetry-ok"
-                              : "bg-border",
-                        )}
+                            ? t(systemTownPolishMessages.applyStepActiveHint)
+                            : undefined
+                        }
+                        tone={
+                          active ? "queued" : completed ? "success" : "idle"
+                        }
                       />
                       <span>{stepLabel}</span>
                     </span>
