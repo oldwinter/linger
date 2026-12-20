@@ -7,6 +7,7 @@ import {
   roomDocumentsQueryOptions,
   roomRoutinesQueryOptions,
 } from "@/features/rooms/room-queries";
+import { QuietPatrolTracePill } from "@/features/routines/clarity-lingerx/quiet-patrol-trace-pill";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -410,6 +411,16 @@ export function HelperRoomWorkspace({
         onRestore={helper.canArchive ? onOpenRestore : undefined}
         onReuseExperience={() => setReuseOpen(true)}
         pendingDecisionsCount={pendingDecisionsCount}
+        quietTraceSlot={
+          !helper.archived &&
+          helper.purpose === "ongoing" &&
+          routines.length > 0 ? (
+            <QuietPatrolTracePill
+              onInspectRoutines={onOpenRoutines}
+              routines={routines}
+            />
+          ) : undefined
+        }
         routines={routines}
         workItems={workItems.all}
       />

@@ -20,6 +20,7 @@ import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { connectedAppDisplayName } from "@/features/rooms/cards/connected-app-names";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
@@ -50,6 +51,8 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { formatQuietCheckTime } from "./clarity-lingerx/quiet-trace-model";
+import { routinesClarityMessages as cm } from "./clarity-lingerx/routines-clarity.messages";
 import {
   EventUpgradeAdvisorCard,
   EventUpgradeRollbackStrip,
@@ -307,6 +310,7 @@ export function RoutineListRow({
 }: RoutineListRowProps) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const isSimple = useInterfaceMode()?.simple === true;
   const detailsId = useId();
   const [expanded, setExpanded] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -380,6 +384,9 @@ export function RoutineListRow({
   const lastQuietAtFormatted = routine.last_quiet_run_at
     ? formatTabularDateTime(routine.last_quiet_run_at, locale)
     : null;
+  const lastQuietCompact = routine.last_quiet_run_at
+    ? formatQuietCheckTime(routine.last_quiet_run_at, locale, nowMs)
+    : "";
   const isMissingSource = routine.last_fire_status === "failed_missing_source";
   const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
   const lastFireLabel =
@@ -394,8 +401,8 @@ export function RoutineListRow({
     : !routine.enabled || done
       ? "bg-muted-foreground/50"
       : isEventWait || isEventListener
-        ? "bg-(--app-info)"
-        : "bg-(--app-status-success-text)";
+        ? "bg-(--app-info) ring-2 ring-(--app-info)/25"
+        : "bg-(--app-status-success-text) ring-2 ring-(--app-status-success-border)";
 
   const switchTitle = archived
     ? t(m.archivedSwitchHint)
@@ -426,7 +433,7 @@ export function RoutineListRow({
   return (
     <li
       className={cn(
-        "group/row transition-colors duration-150",
+        "group/row transition-colors duration-150 motion-reduce:transition-none",
         expanded ? "bg-app-surface-soft/50" : "hover:bg-muted/40",
       )}
       data-routine-id={routine.id}
@@ -448,12 +455,17 @@ export function RoutineListRow({
                 aria-controls={detailsId}
                 aria-expanded={expanded}
                 className={cn(
-                  "min-w-0 max-w-full truncate rounded-sm text-left text-sm font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "min-w-0 max-w-full truncate rounded-sm text-left text-sm font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                   routine.enabled && !archived
                     ? "text-foreground hover:text-foreground/80"
                     : "text-muted-foreground hover:text-foreground",
                 )}
                 onClick={() => setExpanded((current) => !current)}
+                title={
+                  isSimple && !expanded
+                    ? t(cm.rowTechnicalDetailsHint)
+                    : undefined
+                }
                 type="button"
               >
                 {displayName}
@@ -463,18 +475,22 @@ export function RoutineListRow({
                 <StatusPill tone={watchPr.paused_reason ? "neutral" : "info"}>
                   {t(m.badgePrWatch)}
                 </StatusPill>
-              ) : isEventListener ? (
-                <StatusPill tone="info">{t(rm.badgeEventListener)}</StatusPill>
-              ) : isEventWait ? (
-                <StatusPill tone="info">{t(rm.badgeEventWait)}</StatusPill>
-              ) : isCron ? (
-                <StatusPill tone="neutral">{t(rm.badgeCron)}</StatusPill>
-              ) : isRrule ? (
-                <StatusPill tone="neutral">{t(rm.badgeRrule)}</StatusPill>
-              ) : isListener ? (
-                <StatusPill tone="neutral">{t(m.badgeListener)}</StatusPill>
-              ) : isOnce ? (
-                <StatusPill tone="neutral">{t(m.badgeOnce)}</StatusPill>
+              ) : !isSimple ? (
+                isEventListener ? (
+                  <StatusPill tone="info">
+                    {t(rm.badgeEventListener)}
+                  </StatusPill>
+                ) : isEventWait ? (
+                  <StatusPill tone="info">{t(rm.badgeEventWait)}</StatusPill>
+                ) : isCron ? (
+                  <StatusPill tone="neutral">{t(rm.badgeCron)}</StatusPill>
+                ) : isRrule ? (
+                  <StatusPill tone="neutral">{t(rm.badgeRrule)}</StatusPill>
+                ) : isListener ? (
+                  <StatusPill tone="neutral">{t(m.badgeListener)}</StatusPill>
+                ) : isOnce ? (
+                  <StatusPill tone="neutral">{t(m.badgeOnce)}</StatusPill>
+                ) : null
               ) : null}
 
               {done ? (
@@ -489,8 +505,9 @@ export function RoutineListRow({
                 </StatusPill>
               ) : null}
 
-              {routine.results_to_mode === "external_channel" ||
-              routine.results_to_mode === "linear_issue" ? (
+              {!isSimple &&
+              (routine.results_to_mode === "external_channel" ||
+                routine.results_to_mode === "linear_issue") ? (
                 <StatusPill tone="info">
                   {resultsToModeLabel(
                     routine.results_to_mode,
@@ -500,19 +517,24 @@ export function RoutineListRow({
                 </StatusPill>
               ) : null}
 
-              {webhookProvisioning.map((entry) => {
-                const presentation = webhookProvisioningPresentation(entry, t);
-                return (
-                  <StatusPill
-                    key={`${entry.provider}:${entry.target}:${entry.status}`}
-                    tone={presentation.tone}
-                  >
-                    {presentation.label}
-                  </StatusPill>
-                );
-              })}
+              {!isSimple
+                ? webhookProvisioning.map((entry) => {
+                    const presentation = webhookProvisioningPresentation(
+                      entry,
+                      t,
+                    );
+                    return (
+                      <StatusPill
+                        key={`${entry.provider}:${entry.target}:${entry.status}`}
+                        tone={presentation.tone}
+                      >
+                        {presentation.label}
+                      </StatusPill>
+                    );
+                  })
+                : null}
 
-              {routine.model_override ? (
+              {!isSimple && routine.model_override ? (
                 <span
                   className="inline-flex max-w-48 items-center truncate rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground"
                   title={routine.model_override}
@@ -521,13 +543,13 @@ export function RoutineListRow({
                 </span>
               ) : null}
 
-              {routine.reasoning_effort_override ? (
+              {!isSimple && routine.reasoning_effort_override ? (
                 <span className="inline-flex items-center rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground">
                   {reasoningEffortLabel(routine.reasoning_effort_override, t)}
                 </span>
               ) : null}
 
-              {routine.precheck_command ? (
+              {!isSimple && routine.precheck_command ? (
                 <span
                   className="inline-flex items-center gap-1 rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground"
                   title={routine.precheck_command}
@@ -537,7 +559,9 @@ export function RoutineListRow({
                 </span>
               ) : null}
 
-              {scheduled && routine.quiet_when_unchanged !== false ? (
+              {!isSimple &&
+              scheduled &&
+              routine.quiet_when_unchanged !== false ? (
                 <span className="inline-flex items-center rounded-md border border-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-muted-foreground">
                   {t(m.badgeQuiet)}
                 </span>
@@ -575,7 +599,7 @@ export function RoutineListRow({
               ) : null}
             </div>
 
-            {isEventListener && eventRules.length > 0 ? (
+            {!isSimple && isEventListener && eventRules.length > 0 ? (
               <div
                 className="mt-1 flex min-w-0 flex-wrap items-center gap-1"
                 data-testid={`global-routine-event-rules-${routine.id}`}
@@ -648,7 +672,13 @@ export function RoutineListRow({
             )}
           </div>
 
-          {lastFireLabel || lastFireAtFormatted ? (
+          {(lastFireLabel || lastFireAtFormatted) &&
+          !(
+            isSimple &&
+            lastQuietAtFormatted &&
+            !isMissingSource &&
+            routine.last_fire_status === "skipped_quiet"
+          ) ? (
             <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span className="shrink-0">{t(m.lastRunLabel)}</span>
               {lastFireLabel ? (
@@ -684,8 +714,22 @@ export function RoutineListRow({
               className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
               data-testid={`global-routine-last-quiet-${routine.id}`}
             >
-              <span className="shrink-0">{t(m.lastQuietRunLabel)}</span>
-              <span>{lastQuietAtFormatted}</span>
+              {isSimple && !isMissingSource && lastQuietCompact ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full bg-app-success ring-2 ring-(--app-status-success-border)"
+                  />
+                  <span>
+                    {t(cm.rowQuietAllClear, { time: lastQuietCompact })}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="shrink-0">{t(m.lastQuietRunLabel)}</span>
+                  <span>{lastQuietAtFormatted}</span>
+                </>
+              )}
             </div>
           ) : null}
         </div>
@@ -714,6 +758,7 @@ export function RoutineListRow({
                 {deleting ? t(rm.deleting) : t(rm.confirmDelete)}
               </Button>
               <Button
+                data-voice-close=""
                 disabled={deleting}
                 onClick={() => setConfirmingDelete(false)}
                 size="compact"
@@ -729,7 +774,7 @@ export function RoutineListRow({
                 aria-controls={detailsId}
                 aria-expanded={expanded}
                 aria-label={t(expanded ? m.collapseAction : m.inspectAction)}
-                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-voice-close={expanded || undefined}
                 onClick={() => setExpanded((current) => !current)}
                 title={t(expanded ? m.collapseAction : m.inspectAction)}
@@ -743,7 +788,7 @@ export function RoutineListRow({
 
               <button
                 aria-label={t(rm.historyAction)}
-                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-testid={`global-routine-history-${routine.id}`}
                 onClick={() => onOpenHistory(routine)}
                 title={t(rm.historyAction)}
@@ -755,7 +800,8 @@ export function RoutineListRow({
               {runnable ? (
                 <button
                   aria-label={t(m.runNowAction)}
-                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none"
+                  data-voice-risk="never"
                   disabled={running || deleting}
                   onClick={() => onRunNow(routine)}
                   title={t(m.runNowAction)}
@@ -780,7 +826,7 @@ export function RoutineListRow({
               {editable ? (
                 <button
                   aria-label={t(m.editAction)}
-                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
                   disabled={deleting}
                   onClick={() => onEdit(routine)}
                   title={t(m.editAction)}
@@ -793,7 +839,7 @@ export function RoutineListRow({
               {deletable ? (
                 <button
                   aria-label={t(rm.deleteRoutine)}
-                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                  className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 motion-reduce:transition-none"
                   data-voice-risk="never"
                   disabled={deleting || running}
                   onClick={() => setConfirmingDelete(true)}
@@ -810,6 +856,7 @@ export function RoutineListRow({
                   routine.enabled ? rm.pauseRoutine : rm.enableRoutine,
                 )}
                 className="group relative inline-flex h-8 min-w-10 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                data-voice-risk="never"
                 disabled={toggleDisabled}
                 onClick={() => onToggle(routine)}
                 role="switch"
@@ -985,7 +1032,7 @@ export function RoutineListRow({
               </>
             ) : null}
 
-            {isEventListener && eventRules.length > 0 ? (
+            {!isSimple && isEventListener && eventRules.length > 0 ? (
               <>
                 <dt className="text-muted-foreground">
                   {t(rm.detailEventRules)}

@@ -114,6 +114,7 @@ export function HelperWorkspaceBar({
   onRestore,
   onReuseExperience,
   pendingDecisionsCount = 0,
+  quietTraceSlot,
   routines = [],
   workItems = [],
 }: {
@@ -132,6 +133,7 @@ export function HelperWorkspaceBar({
   readonly onRestore?: () => void;
   readonly onReuseExperience?: () => void;
   readonly pendingDecisionsCount?: number;
+  readonly quietTraceSlot?: ReactNode;
   readonly routines?: readonly TeamHubRoutine[];
   readonly workItems?: readonly TeamHubWorkItem[];
 }) {
@@ -246,8 +248,9 @@ export function HelperWorkspaceBar({
             ) : null}
           </div>
         </div>
-        {guardrailsSlot || onConfigureReminders ? (
-          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0">
+        {quietTraceSlot || guardrailsSlot || onConfigureReminders ? (
+          <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
+            {quietTraceSlot}
             {guardrailsSlot}
             {onConfigureReminders ? (
               <Button
