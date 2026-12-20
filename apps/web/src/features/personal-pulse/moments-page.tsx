@@ -62,6 +62,7 @@ import {
   useMarkMomentsSeen,
   useMomentsEdition,
   useRecordMomentFeedback,
+  useRefreshMomentsEdition,
   type MomentsCategoryFilter,
   type PersonalMomentFeedbackAction,
   type PersonalMomentItem,
@@ -153,12 +154,30 @@ function localizeSourceLabel(
     case "Life Alchemy":
     case "life_alchemy":
       return t(m.sourceLifeAlchemy);
+    case "Personal Wiki":
+    case "personal_wiki":
+    case "wiki_proposals":
+      return t(m.sourcePersonalWiki);
+    case "Conversations":
+    case "conversations":
+      return t(m.sourceConversations);
+    case "Documents":
+    case "documents":
+      return t(m.sourceDocuments);
+    case "Automations":
+    case "automations":
+      return t(m.sourceAutomations);
     default:
       return value;
   }
 }
 
 const DAYS_OBSERVED_PROOF_RE = /^(\d+)\s*\/\s*(\d+)\s+days?\s+observed$/i;
+const CONTRACT_REV_PROOF_RE = /^Contract\s+rev\s+#(\d+)$/i;
+const TASK_COMPLETED_PROOF_RE = /^Task\s+#(\d+)\s+completed$/i;
+const TASK_NUMBER_PROOF_RE = /^Task\s+#(\d+)$/i;
+const PROGRESS_PERCENT_PROOF_RE = /^(\d+)%\s+complete$/i;
+const SIGNAL_FIT_PROOF_RE = /^(\d+)%\s+signal\s+fit$/i;
 
 function localizeProofLabel(
   raw: string | null | undefined,
@@ -173,14 +192,56 @@ function localizeProofLabel(
       required: observedMatch[2]!,
     });
   }
+  const contractMatch = CONTRACT_REV_PROOF_RE.exec(value);
+  if (contractMatch) {
+    return t(m.proofContractRev, { revision: contractMatch[1]! });
+  }
+  const taskCompletedMatch = TASK_COMPLETED_PROOF_RE.exec(value);
+  if (taskCompletedMatch) {
+    return t(m.proofTaskCompleted, { number: taskCompletedMatch[1]! });
+  }
+  const taskNumMatch = TASK_NUMBER_PROOF_RE.exec(value);
+  if (taskNumMatch) {
+    return t(m.proofTaskNumber, { number: taskNumMatch[1]! });
+  }
+  const progressMatch = PROGRESS_PERCENT_PROOF_RE.exec(value);
+  if (progressMatch) {
+    return t(m.proofProgressPercent, { percent: progressMatch[1]! });
+  }
+  const signalFitMatch = SIGNAL_FIT_PROOF_RE.exec(value);
+  if (signalFitMatch) {
+    return t(m.proofSignalFit, { score: signalFitMatch[1]! });
+  }
   switch (value) {
     case "Local transcript":
       return t(m.proofLocalTranscript);
     case "Local scratchpad":
       return t(m.proofLocalScratchpad);
+    case "Pending wiki review":
+      return t(m.proofPendingWikiReview);
+    case "Run failed":
+      return t(m.proofRunFailed);
+    case "Run succeeded":
+      return t(m.proofRunSucceeded);
+    case "Recent discussion":
+      return t(m.proofRecentDiscussion);
     default:
       return value;
   }
+}
+
+function editionMatchesLanguage(
+  editionLocale: string | null | undefined,
+  language: string,
+): boolean {
+  if (typeof editionLocale !== "string" || !editionLocale.trim()) {
+    return false;
+  }
+  const normalizedEdition = editionLocale.trim().toLowerCase();
+  const normalizedLanguage = language.trim().toLowerCase();
+  return (
+    normalizedEdition.startsWith("zh") === normalizedLanguage.startsWith("zh")
+  );
 }
 
 function experimentalFeatureForRoutePath(
@@ -251,8 +312,14 @@ function safeEditionMetrics(
 
 function localizeEditionHeadline(
   edition: NonNullable<ReturnType<typeof useMomentsEdition>["data"]>,
+  language: string,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
+  const serverHeadline =
+    typeof edition.headline === "string" ? edition.headline.trim() : "";
+  if (serverHeadline && editionMatchesLanguage(edition.locale, language)) {
+    return serverHeadline;
+  }
   const momentsList = Array.isArray(edition.moments) ? edition.moments : [];
   const { active_goals, fresh_ideas, verified_checkpoints } =
     safeEditionMetrics(edition.metrics);
@@ -284,8 +351,16 @@ function localizeEditionNarration(
   edition: NonNullable<ReturnType<typeof useMomentsEdition>["data"]>,
   localSlot: PersonalMomentsEditionSlot,
   pendingNeedsYouCount: number,
+  language: string,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
+  const serverNarration =
+    typeof edition.summary_narration === "string"
+      ? edition.summary_narration.trim()
+      : "";
+  if (serverNarration && editionMatchesLanguage(edition.locale, language)) {
+    return serverNarration;
+  }
   const metrics = safeEditionMetrics(edition.metrics);
   const parts = [
     t(m.narrationSummary, {
@@ -342,6 +417,7 @@ export function MomentsPage() {
     ReadonlySet<string>
   >(() => new Set());
   const [markSeenError, setMarkSeenError] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const isViewingToday = selectedDay >= todayStr;
   const editionQuery = useMomentsEdition(
@@ -350,6 +426,7 @@ export function MomentsPage() {
     selectedDay,
     includeHidden,
   );
+  const refreshMoments = useRefreshMomentsEdition(tenantId);
   const markMomentsSeen = useMarkMomentsSeen(tenantId);
   const recordFeedback = useRecordMomentFeedback(tenantId);
   const needsYou = useNeedsYouInbox(tenantId, Boolean(tenantId));
@@ -452,8 +529,35 @@ export function MomentsPage() {
     }
   }
 
+  async function handleRefreshEdition() {
+    setRefreshError(null);
+    try {
+      await refreshMoments.mutateAsync({
+        category,
+        day: selectedDay,
+        includeHidden,
+        locale: language,
+      });
+    } catch {
+      const message = t(m.momentsRefreshFailed);
+      setRefreshError(message);
+      showToast({ message, tone: "danger" });
+    }
+  }
+
   const edition = editionQuery.data;
   const editionMetrics = safeEditionMetrics(edition?.metrics);
+  const editionHighlights =
+    edition &&
+    Array.isArray(edition.highlights) &&
+    (!edition.locale || editionMatchesLanguage(edition.locale, language))
+      ? edition.highlights
+          .filter(
+            (line): line is string =>
+              typeof line === "string" && line.trim().length > 0,
+          )
+          .slice(0, 3)
+      : [];
   const focusPriorities = Array.isArray(edition?.focus_priorities)
     ? edition.focus_priorities.filter(
         (item): item is NonNullable<typeof item> => Boolean(item),
@@ -583,19 +687,54 @@ export function MomentsPage() {
 
               <Button
                 className="rounded-lg"
-                loading={editionQuery.isFetching}
-                onClick={() => void editionQuery.refetch()}
+                loading={editionQuery.isFetching || refreshMoments.isPending}
+                onClick={() => void handleRefreshEdition()}
                 size="compact"
                 tone="secondary"
                 type="button"
               >
-                {editionQuery.isFetching ? null : (
+                {editionQuery.isFetching || refreshMoments.isPending ? null : (
                   <Icon icon={RefreshIcon} size={13} />
                 )}
                 {t(m.refresh)}
               </Button>
             </div>
           </div>
+
+          {refreshError ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+              role="alert"
+            >
+              <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+                <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+                {refreshError}
+              </p>
+              <div className="flex shrink-0 items-center gap-2">
+                <Button
+                  className="rounded-lg"
+                  loading={refreshMoments.isPending}
+                  onClick={() => void handleRefreshEdition()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.retry)}
+                </Button>
+                <Button
+                  aria-label={t(m.close)}
+                  className="size-6 rounded-md p-0 text-current"
+                  data-voice-close
+                  onClick={() => setRefreshError(null)}
+                  size="compact"
+                  tone="ghost"
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={13} />
+                </Button>
+              </div>
+            </div>
+          ) : null}
 
           {markSeenError ? (
             <div
@@ -642,13 +781,34 @@ export function MomentsPage() {
               ) : (
                 <h1 className="mt-1.5 font-slab text-2xl font-medium tracking-[-0.015em] text-foreground sm:text-[28px] sm:leading-[1.24]">
                   {edition
-                    ? localizeEditionHeadline(edition, t)
+                    ? localizeEditionHeadline(edition, language, t)
                     : t(m.momentsTitle)}
                 </h1>
               )}
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
                 {t(m.momentsSubtitle)}
               </p>
+              {editionHighlights.length > 0 ? (
+                <div className="mt-3 rounded-xl border border-border/80 bg-card/80 px-4 py-3">
+                  <p className="text-[11px] font-medium text-muted-foreground">
+                    {t(m.momentsHighlightsLabel)}
+                  </p>
+                  <ul className="mt-1.5 flex flex-col gap-1 text-xs leading-relaxed text-foreground">
+                    {editionHighlights.map((highlight, idx) => (
+                      <li
+                        className="flex items-start gap-2 [overflow-wrap:anywhere]"
+                        key={`${idx}-${highlight}`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="mt-1.5 size-1.5 shrink-0 rounded-full bg-lake-500"
+                        />
+                        <span>{highlight}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
             </div>
 
             {edition ? (
@@ -657,6 +817,7 @@ export function MomentsPage() {
                   edition,
                   localEditionSlot,
                   pendingNeedsYouCount,
+                  language,
                   t,
                 )}
                 tenantId={tenantId}

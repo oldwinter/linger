@@ -21,11 +21,11 @@ type stubPersonalPulseService struct {
 	recordFeedbackFn    func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error)
 	listIdeasFn         func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.IdeaListResult, error)
 	createIdeaFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error)
-	distillIdeasFn      func(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DistillIdeasResult, error)
+	distillIdeasFn      func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.DistillIdeasInput) (personalpulse.DistillIdeasResult, error)
 	updateIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error)
 	deleteIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string) error
 	promoteIdeaFn       func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error)
-	listGoalsFn         func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.GoalListResult, error)
+	listGoalsFn         func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error)
 	createGoalFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error)
 	updateGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string, input personalpulse.UpdateGoalInput) (personalpulse.Goal, error)
 	deleteGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string) error
@@ -51,8 +51,8 @@ func (s *stubPersonalPulseService) ListIdeas(ctx context.Context, tenantID, owne
 func (s *stubPersonalPulseService) CreateIdea(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error) {
 	return s.createIdeaFn(ctx, tenantID, ownerActorID, input)
 }
-func (s *stubPersonalPulseService) DistillIdeas(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DistillIdeasResult, error) {
-	return s.distillIdeasFn(ctx, tenantID, ownerActorID)
+func (s *stubPersonalPulseService) DistillIdeas(ctx context.Context, tenantID, ownerActorID string, input personalpulse.DistillIdeasInput) (personalpulse.DistillIdeasResult, error) {
+	return s.distillIdeasFn(ctx, tenantID, ownerActorID, input)
 }
 func (s *stubPersonalPulseService) UpdateIdea(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error) {
 	return s.updateIdeaFn(ctx, tenantID, ownerActorID, ideaID, input)
@@ -63,8 +63,8 @@ func (s *stubPersonalPulseService) DeleteIdea(ctx context.Context, tenantID, own
 func (s *stubPersonalPulseService) PromoteIdeaToGoal(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error) {
 	return s.promoteIdeaFn(ctx, tenantID, ownerActorID, ideaID, input)
 }
-func (s *stubPersonalPulseService) ListGoals(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.GoalListResult, error) {
-	return s.listGoalsFn(ctx, tenantID, ownerActorID, statusFilter)
+func (s *stubPersonalPulseService) ListGoals(ctx context.Context, tenantID, ownerActorID string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error) {
+	return s.listGoalsFn(ctx, tenantID, ownerActorID, input)
 }
 func (s *stubPersonalPulseService) CreateGoal(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error) {
 	return s.createGoalFn(ctx, tenantID, ownerActorID, input)
@@ -240,5 +240,158 @@ func TestPersonalPulseHandlersMomentsIdeasGoalsAndContractErrors(t *testing.T) {
 	app.getPersonalMomentsEdition(c)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("cross-tenant status=%d want 404", rec.Code)
+	}
+}
+
+func TestPersonalPulseHandlersPropagateLocaleRefreshAndRecommendations(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	var gotMomentsInput personalpulse.MomentsEditionInput
+	var gotDistillInput personalpulse.DistillIdeasInput
+	var gotGoalsInput personalpulse.ListGoalsInput
+
+	app := &App{
+		personalPulse: &stubPersonalPulseService{
+			getMomentsFn: func(_ context.Context, _, _ string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error) {
+				gotMomentsInput = input
+				return personalpulse.MomentsEditionResult{
+					EditionSlot:      "evening",
+					ReferenceDay:     "2026-12-20",
+					GeneratedAt:      now,
+					Headline:         "\u6709 1 \u9879\u5f85\u4f60\u62cd\u677f",
+					SummaryNarration: "\u4f60\u597d\uff0c\u8fd9\u662f\u4f60\u7684\u665a\u95f4\u7248\u3002",
+					Locale:           "zh-CN",
+					SynthesisMode:    personalpulse.SynthesisModeLLM,
+					Highlights:       []string{"\u5f85\u6838\u9a8c\u6210\u679c"},
+				}, nil
+			},
+			distillIdeasFn: func(_ context.Context, _, _ string, input personalpulse.DistillIdeasInput) (personalpulse.DistillIdeasResult, error) {
+				gotDistillInput = input
+				return personalpulse.DistillIdeasResult{
+					CreatedCount:   1,
+					UpdatedCount:   2,
+					ScannedSources: []string{"work_items", "conversations", "personal_wiki"},
+					Locale:         "zh-CN",
+					SynthesisMode:  personalpulse.SynthesisModeDeterministic,
+					Items: []personalpulse.Idea{{
+						ID:           "idea_zh_1",
+						TenantID:     "ten_1",
+						OwnerActorID: "actor_1",
+						OriginKind:   "wiki_collision",
+						Status:       "fresh",
+						Title:        "\u4f18\u5316\u4e2d\u6587\u63a8\u8350",
+						Locale:       "zh-CN",
+						Confidence:   88,
+						CreatedAt:    now,
+						UpdatedAt:    now,
+					}},
+				}, nil
+			},
+			listGoalsFn: func(_ context.Context, _, _ string, input personalpulse.ListGoalsInput) (personalpulse.GoalListResult, error) {
+				gotGoalsInput = input
+				return personalpulse.GoalListResult{
+					Locale:        "zh-CN",
+					SynthesisMode: personalpulse.SynthesisModeDeterministic,
+					Items: []personalpulse.Goal{{
+						ID:                    "goal_zh_1",
+						TenantID:              "ten_1",
+						OwnerActorID:          "actor_1",
+						Title:                 "\u4e2d\u6587\u76ee\u6807",
+						Status:                "active",
+						Health:                "waiting_on_you",
+						Cadence:               "weekly",
+						ContractRevision:      1,
+						RecommendedNextAction: "verify_checkpoint",
+						RecommendedNextStep:   "\u8bf7\u6838\u9a8c\u68c0\u67e5\u70b9",
+						CreatedAt:             now,
+						UpdatedAt:             now,
+					}},
+					Recommendations: []personalpulse.GoalRecommendation{{
+						SourceKey:   "idea:idea_zh_1",
+						Title:       "\u63a8\u8350\u76ee\u6807",
+						Outcome:     "\u5b8c\u6210\u9a8c\u6536",
+						Rationale:   "\u6765\u81ea\u9ad8\u5951\u5408\u70b9\u5b50",
+						Cadence:     "weekly",
+						Checkpoints: []string{"\u7b2c\u4e00\u6b65"},
+						Confidence:  86,
+						Evidence:    []personalpulse.EvidenceItem{{Label: "\u968f\u624b\u8bb0", Kind: "pocket_note"}},
+					}},
+				}, nil
+			},
+		},
+	}
+
+	// Moments with locale + refresh + tz_offset_minutes + Accept-Language
+	zh := "zh-CN"
+	refreshTrue := true
+	tz := 480
+	c, rec := newPersonalPulseTestContext(http.MethodGet, "/v0/tenants/ten_1/personal-pulse/moments?locale=zh-CN&refresh=true&tz_offset_minutes=480", "", "ten_1", "", "", "ten_1", "actor_1")
+	c.Request.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	c.Set(contractParamsKey, httpapi.GetPersonalMomentsEditionParams{
+		Locale:          &zh,
+		Refresh:         &refreshTrue,
+		TzOffsetMinutes: &tz,
+	})
+	app.getPersonalMomentsEdition(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("moments status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotMomentsInput.Locale != "zh-CN" || !gotMomentsInput.Refresh || gotMomentsInput.TZOffsetMinutes == nil || *gotMomentsInput.TZOffsetMinutes != 480 || gotMomentsInput.AcceptLanguage != "zh-CN,zh;q=0.9" {
+		t.Fatalf("unexpected moments input: %+v", gotMomentsInput)
+	}
+	var momResp httpapi.PersonalMomentsEditionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &momResp); err != nil {
+		t.Fatalf("unmarshal moments: %v", err)
+	}
+	if momResp.Locale == nil || *momResp.Locale != "zh-CN" || momResp.Highlights == nil || len(*momResp.Highlights) != 1 {
+		t.Fatalf("missing locale/highlights in moments response: %+v", momResp)
+	}
+
+	// Distill with explicit JSON locale + force_refresh
+	c, rec = newPersonalPulseTestContext(http.MethodPost, "/v0/tenants/ten_1/personal-pulse/ideas/distill", `{"locale":"zh-CN","force_refresh":true}`, "ten_1", "", "", "ten_1", "actor_1")
+	c.Request.Header.Set("Accept-Language", "zh-CN")
+	app.distillPersonalIdeas(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("distill status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotDistillInput.Locale != "zh-CN" || !gotDistillInput.ForceRefresh {
+		t.Fatalf("unexpected distill input: %+v", gotDistillInput)
+	}
+	var distillResp httpapi.DistillPersonalIdeasResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &distillResp); err != nil {
+		t.Fatalf("unmarshal distill: %v", err)
+	}
+	if distillResp.UpdatedCount == nil || *distillResp.UpdatedCount != 2 || distillResp.Locale == nil || *distillResp.Locale != "zh-CN" {
+		t.Fatalf("unexpected distill response: %+v", distillResp)
+	}
+
+	// Distill with empty body still succeeds (backward compatibility)
+	c, rec = newPersonalPulseTestContext(http.MethodPost, "/v0/tenants/ten_1/personal-pulse/ideas/distill", "", "ten_1", "", "", "ten_1", "actor_1")
+	c.Request.Header.Set("Accept-Language", "zh-CN")
+	app.distillPersonalIdeas(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty-body distill status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotDistillInput.AcceptLanguage != "zh-CN" {
+		t.Fatalf("expected Accept-Language forwarded on empty body, got %+v", gotDistillInput)
+	}
+
+	// Goals list with locale + refresh returns recommendations and next_step
+	c, rec = newPersonalPulseTestContext(http.MethodGet, "/v0/tenants/ten_1/personal-pulse/goals?locale=zh-CN&refresh=true", "", "ten_1", "", "", "ten_1", "actor_1")
+	c.Set(contractParamsKey, httpapi.ListPersonalGoalsParams{Locale: &zh, Refresh: &refreshTrue})
+	app.listPersonalGoals(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("goals status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotGoalsInput.Locale != "zh-CN" || !gotGoalsInput.Refresh {
+		t.Fatalf("unexpected goals input: %+v", gotGoalsInput)
+	}
+	var goalsResp httpapi.PersonalGoalListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &goalsResp); err != nil {
+		t.Fatalf("unmarshal goals: %v", err)
+	}
+	if goalsResp.Recommendations == nil || len(*goalsResp.Recommendations) != 1 || goalsResp.Items[0].RecommendedNextStep == nil {
+		t.Fatalf("expected recommendations and recommended_next_step in goals response: %+v", goalsResp)
 	}
 }

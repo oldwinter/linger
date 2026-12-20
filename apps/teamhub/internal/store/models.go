@@ -2443,6 +2443,7 @@ type PersonalIdea struct {
 	LastRunRoomID      string             `json:"last_run_room_id"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	Locale             string             `json:"locale"`
 }
 
 type PersonalInsight struct {
@@ -2530,11 +2531,14 @@ type PersonalProfileRevision struct {
 }
 
 type PersonalPulseState struct {
-	TenantID          string             `json:"tenant_id"`
-	OwnerActorID      string             `json:"owner_actor_id"`
-	LastMomentsSeenAt pgtype.Timestamptz `json:"last_moments_seen_at"`
-	LastDistilledAt   pgtype.Timestamptz `json:"last_distilled_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	LastMomentsSeenAt    pgtype.Timestamptz `json:"last_moments_seen_at"`
+	LastDistilledAt      pgtype.Timestamptz `json:"last_distilled_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	LastDistilledLocale  string             `json:"last_distilled_locale"`
+	LastMomentsLocale    string             `json:"last_moments_locale"`
+	MomentsSynthesisJson []byte             `json:"moments_synthesis_json"`
 }
 
 type PersonalWiki struct {

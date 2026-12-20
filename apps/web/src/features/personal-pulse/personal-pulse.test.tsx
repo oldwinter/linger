@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { dayKey } from "@/lib/date-format";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
@@ -178,6 +180,7 @@ function makeIdea(
 
 afterEach(() => {
   clearToasts();
+  resetLanguageForTest();
 });
 
 describe("Personal Pulse (Moments, Ideas, Goals)", () => {
@@ -1154,5 +1157,293 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     expect(
       nanButton.querySelector<HTMLElement>('[style*="width"]')?.style.width,
     ).toBe("0%");
+  });
+
+  it("propagates zh-CN locale, Accept-Language, tz_offset_minutes, and refresh=true on Moments and renders localized headline & highlights", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const calls: {
+      acceptLanguage: string | null;
+      locale: string | null;
+      refresh: string | null;
+      tzOffset: string | null;
+    }[] = [];
+
+    const zhHeadline =
+      "\u672c\u671f\u6709 1 \u9879\u91cd\u70b9\u8fdb\u5c55\u5f85\u4f60\u6838\u9a8c";
+    const zhHighlight =
+      "\u91cd\u70b9\uff1a\u5b8c\u6210\u4e2d\u6587\u63a8\u8350\u5f15\u64ce\u9a8c\u6536";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (request): PersonalMomentsEdition => {
+        calls.push({
+          acceptLanguage: request.request.headers.get("accept-language"),
+          locale: request.query.get("locale"),
+          refresh: request.query.get("refresh"),
+          tzOffset: request.query.get("tz_offset_minutes"),
+        });
+        return makeMomentsEdition(tenantId, {
+          headline: zhHeadline,
+          highlights: [zhHighlight],
+          locale: "zh-CN",
+          synthesis_mode: "deterministic",
+        });
+      },
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/moments`);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: zhHeadline }),
+    ).toBeVisible();
+    expect(screen.getByText(zhHighlight)).toBeVisible();
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    expect(calls[0]?.locale).toBe("zh-CN");
+    expect(calls[0]?.acceptLanguage).toBe("zh-CN");
+    expect(Number.isFinite(Number(calls[0]?.tzOffset))).toBe(true);
+    expect(calls[0]?.refresh).toBeNull();
+
+    // Clicking Refresh sends refresh=true with locale=zh-CN.
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.personalPulse.refresh }),
+    );
+    await waitFor(() =>
+      expect(calls.some((c) => c.refresh === "true")).toBe(true),
+    );
+    const refreshCall = calls.find((c) => c.refresh === "true");
+    expect(refreshCall?.locale).toBe("zh-CN");
+  });
+
+  it("sends locale and force_refresh on Ideas distill, announces created/updated counts, and links conversation evidence", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let capturedBody: Record<string, unknown> | undefined;
+
+    const zhIdeaTitle = "\u4f18\u5316\u4e2d\u6587\u805a\u7c7b\u63a8\u8350";
+    const zhEvidenceLabel = "\u5bf9\u8bdd \u00b7 \u4ea7\u54c1\u8ba8\u8bba";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [
+          makeIdea(tenantId, {
+            evidence: [
+              {
+                date: "2026-12-20",
+                kind: "conversation",
+                label: zhEvidenceLabel,
+                ref: "room_cn_1",
+              },
+            ],
+            id: "idea_cn_1",
+            locale: "zh-CN",
+            title: zhIdeaTitle,
+          }),
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
+      (request) => {
+        capturedBody = request.body as Record<string, unknown> | undefined;
+        return {
+          counts: { dismissed: 0, fresh: 2, incubating: 0, promoted: 0 },
+          created_count: 1,
+          items: [],
+          locale: "zh-CN",
+          scanned_sources: ["conversations", "wiki_proposals", "automations"],
+          synthesis_mode: "deterministic" as const,
+          updated_count: 1,
+        };
+      },
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/ideas`);
+
+    expect(await screen.findByText(zhIdeaTitle)).toBeVisible();
+
+    // Expanding evidence shows clickable conversation room link.
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.personalPulse.whyNowToggle }),
+    );
+    const evLink = screen.getByRole("link", { name: /2026-12-20/ });
+    expect(evLink).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/rooms/room_cn_1/chat`,
+    );
+
+    // Clicking Distill sends locale=zh-CN and force_refresh=true.
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.personalPulse.distillButton }),
+    );
+    await waitFor(() => expect(capturedBody).toBeDefined());
+    expect(capturedBody?.locale).toBe("zh-CN");
+    expect(capturedBody?.force_refresh).toBe(true);
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(
+      zhCN.personalPulse.sourceNameConversations,
+    );
+    expect(status).toHaveTextContent(
+      zhCN.personalPulse.sourceNameWikiProposals,
+    );
+    expect(status).toHaveTextContent(zhCN.personalPulse.sourceNameAutomations);
+  });
+
+  it("renders workspace Goal recommendations, promotes Idea-backed recommendation with locale, shows next step, and announces auto-achieved", async () => {
+    await setLanguage("zh-CN");
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let capturedGoalsLocale: string | null = null;
+    let promoteBody: Record<string, unknown> | undefined;
+
+    const zhRecTitle = "\u5b8c\u6210\u53d1\u5e03\u524d\u4e2d\u6587\u9a8c\u6536";
+    const zhRecRationale =
+      "\u6765\u81ea\u8fd1\u671f\u70b9\u5b50\u4e0e\u5f85\u529e\u4efb\u52a1\u4ea4\u53c9\u5370\u8bc1";
+    const zhNextStep =
+      "\u4efb\u52a1 #42 \u5df2\u5b8c\u6210\uff0c\u5efa\u8bae\u7acb\u5373\u6838\u9a8c\u68c0\u67e5\u70b9\u3002";
+
+    let goalStatus: PersonalGoal["status"] = "active";
+    let promotedGoal: PersonalGoal | null = null;
+    const activeGoal = () =>
+      makeGoal(tenantId, {
+        checkpoints: [
+          {
+            id: "cp_ready",
+            kind: "work_item",
+            ready_to_verify: true,
+            title: "\u6838\u9a8c\u4e2d\u6587\u63a8\u8350\u5361\u7247",
+            verified: goalStatus === "achieved",
+          },
+        ],
+        id: "goal_cn_1",
+        recommended_next_action: "verify_checkpoint",
+        recommended_next_step: zhNextStep,
+        status: goalStatus,
+        title: "\u63d0\u5347 Personal Pulse \u4f53\u9a8c",
+      });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (request): PersonalGoalListResponse => {
+        capturedGoalsLocale = request.query.get("locale");
+        const statusParam = request.query.get("status");
+        const allGoals = promotedGoal
+          ? [activeGoal(), promotedGoal]
+          : [activeGoal()];
+        const visible = allGoals.filter(
+          (g) =>
+            !statusParam || statusParam === "all" || g.status === statusParam,
+        );
+        return {
+          items: visible,
+          locale: "zh-CN",
+          recommendations: [
+            {
+              cadence: "weekly",
+              checkpoints: [
+                "\u5b8c\u6210\u9996\u8f6e\u9a8c\u6536",
+                "\u5c01\u5b58\u672c\u5730\u8bc1\u636e",
+              ],
+              confidence: 88,
+              evidence: [
+                {
+                  kind: "idea",
+                  label: "\u70b9\u5b50 \u00b7 \u4e2d\u6587\u63a8\u8350",
+                },
+              ],
+              outcome:
+                "\u786e\u4fdd\u4e09\u5927\u6a21\u5757\u4e2d\u6587\u63a8\u8350\u7a33\u5b9a\u53ef\u7528",
+              rationale: zhRecRationale,
+              source_idea_id: "idea_rec_1",
+              source_key: "rec:idea:idea_rec_1",
+              title: zhRecTitle,
+            },
+          ],
+          summary: {
+            achieved: goalStatus === "achieved" ? 1 : 0,
+            active: (goalStatus === "active" ? 1 : 0) + (promotedGoal ? 1 : 0),
+            locked_contracts: 1,
+            total_checkpoints: 1,
+            verified_checkpoints: goalStatus === "achieved" ? 1 : 0,
+          },
+          synthesis_mode: "deterministic",
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
+      (request): PromotePersonalIdeaResponse => {
+        promoteBody = request.body as Record<string, unknown> | undefined;
+        promotedGoal = makeGoal(tenantId, {
+          id: "goal_promoted_1",
+          source_idea_id: "idea_rec_1",
+          title: zhRecTitle,
+        });
+        return {
+          goal: promotedGoal,
+          idea: makeIdea(tenantId, {
+            id: "idea_rec_1",
+            promoted_goal_id: "goal_promoted_1",
+            status: "promoted",
+          }),
+        };
+      },
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (): PersonalGoal => {
+        goalStatus = "achieved";
+        return activeGoal();
+      },
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/goals`);
+
+    expect(await screen.findByText(zhNextStep)).toBeVisible();
+    expect(capturedGoalsLocale).toBe("zh-CN");
+    expect(screen.getByText(zhRecTitle)).toBeVisible();
+    expect(screen.getByText(zhRecRationale)).toBeVisible();
+
+    // Clicking next-step verify action opens verification input; confirming announces auto-achieved.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.personalPulse.goalNextStepActionVerify,
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.personalPulse.checkpointVerifyConfirm,
+      }),
+    );
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(zhCN.personalPulse.goalViewAchievedTab);
+
+    // Adopting an Idea-backed recommendation opens modal pre-filled and calls promote with locale.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.personalPulse.goalRecommendationAdoptButton,
+      }),
+    );
+    expect(await screen.findByDisplayValue(zhRecTitle)).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.personalPulse.createGoalSubmit }),
+    );
+    await waitFor(() => expect(promoteBody).toBeDefined());
+    expect(promoteBody?.locale).toBe("zh-CN");
+    expect(promoteBody?.title).toBe(zhRecTitle);
   });
 });

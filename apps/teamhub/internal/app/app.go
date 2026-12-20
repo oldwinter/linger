@@ -772,7 +772,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	a.registerVoiceCaptureAnswerer(core.models)
-	a.registerCollaboration(core.runtimeState)
+	a.registerCollaboration(core.runtimeState, core.models)
 	if err := a.registerExternalChannels(cfg); err != nil {
 		return err
 	}
@@ -891,7 +891,7 @@ func (a *App) registerVoiceCaptureAnswerer(models *roomagent.ModelCallClient) {
 
 // registerCollaboration builds Rooms, Agents and the typed cards they
 // exchange.
-func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
+func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service, models *roomagent.ModelCallClient) {
 	a.presentationSequences = agentsendmessage.NewPresentationSequenceService(a.pool)
 	a.agentRuntimeState = runtimeState
 	a.typedCards = typedcard.New(a.pool)
@@ -907,7 +907,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
 	a.registerWrappedLingerX()
-	a.registerPersonalPulse()
+	a.registerPersonalPulse(models)
 	a.restartResume = restartresume.New(a.pool, restartresume.Options{
 		ParentCtx: a.workerContext,
 		Logger:    a.logger,
