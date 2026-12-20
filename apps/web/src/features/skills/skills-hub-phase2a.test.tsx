@@ -287,12 +287,13 @@ describe("SkillsSettingsPage Phase 2A", () => {
         items: [],
       }),
     );
-    const publishedTargets: string[] = [];
+    const agentPublishTargets: string[] = [];
+    const standalonePublishSkillIds: Array<string | null> = [];
     runtime.server.on(
       "POST",
       "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages",
       ({ params }) => {
-        publishedTargets.push(params.agentId!);
+        agentPublishTargets.push(params.agentId!);
         return {
           agent_actor_id: params.agentId!,
           binding_version: 2,
@@ -309,6 +310,32 @@ describe("SkillsSettingsPage Phase 2A", () => {
         };
       },
     );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/skill-manifests",
+      ({ query }) => {
+        standalonePublishSkillIds.push(query.get("skill_id"));
+        return {
+          access_scope: "owner",
+          availability: "active",
+          config_schema: {},
+          created_at: "2026-12-12T00:00:00Z",
+          created_by_actor_id: "actor-jenny",
+          description: "Draft release notes.",
+          file_count: 1,
+          manifest_version: "1.0.1",
+          name: "release-notes",
+          owner_actor_id: "actor-jenny",
+          package_name: "release-notes",
+          package_sha256: "d".repeat(64),
+          size_bytes: 256,
+          skill_id: "skill-release-notes",
+          tenant_id: "tenant-northstar",
+          updated_at: "2026-12-12T00:00:00Z",
+          updated_by_actor_id: "actor-jenny",
+        };
+      },
+    );
 
     renderSkillsPage(runtime);
     fireEvent.click(
@@ -318,21 +345,12 @@ describe("SkillsSettingsPage Phase 2A", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Edit SKILL.md" }),
     );
-    const dialog = await screen.findByRole("dialog", {
-      name: "Choose a target Agent",
-    });
-    expect(screen.queryByLabelText("SKILL.md")).toBeNull();
-
-    fireEvent.click(
-      within(dialog).getByRole("radio", { name: /Release Manager/i }),
-    );
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Continue to edit" }),
-    );
-
+    expect(
+      screen.queryByRole("dialog", { name: "Choose a target Agent" }),
+    ).toBeNull();
     expect(
       await screen.findByText(
-        "Saving publishes a new version and binds it to Release Manager.",
+        "Saving publishes a new immutable SemVer version directly to your Skill Library.",
       ),
     ).toBeVisible();
     const editor = screen.getByLabelText<HTMLTextAreaElement>("SKILL.md");
@@ -346,10 +364,13 @@ describe("SkillsSettingsPage Phase 2A", () => {
       screen.getByRole("button", { name: "Publish new version" }),
     );
 
-    await waitFor(() => expect(publishedTargets).toEqual(["actor-release"]));
+    await waitFor(() =>
+      expect(standalonePublishSkillIds).toEqual(["skill-release-notes"]),
+    );
+    expect(agentPublishTargets).toEqual([]);
   });
 
-  it("shows a disabled Edit button with explanation when the user owns no Agents", async () => {
+  it("allows editing and publishing standalone Skills even when the user owns 0 Agents", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.seed.tenantAgents = [];
     runtime.seed.skillManifests = [
@@ -378,12 +399,11 @@ describe("SkillsSettingsPage Phase 2A", () => {
     const editBtn = await screen.findByRole("button", {
       name: "Edit SKILL.md",
     });
-    expect(editBtn).toBeDisabled();
+    expect(editBtn).toBeEnabled();
+    expect(screen.getByRole("button", { name: "New Skill" })).toBeEnabled();
     expect(
-      screen.getByText(
-        "Create or own an Agent first to edit and publish new versions.",
-      ),
-    ).toBeVisible();
+      screen.getByRole("button", { name: "Upload Package" }),
+    ).toBeEnabled();
   });
 
   it("guards Assigned Agents unbind with ConfirmDialog in SkillsSettingsPage", async () => {
@@ -609,7 +629,7 @@ describe("MessageMarkdown clickable /skill chips and SkillReferenceModal", () =>
     );
 
     expect(
-      screen.getByText("Skill details are not available here"),
+      await screen.findByText("Skill details are not available here"),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Open Agent Skills" }));
     expect(onClose).toHaveBeenCalledOnce();

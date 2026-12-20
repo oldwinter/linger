@@ -2966,6 +2966,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Local Computer management UI endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/skill-imports
+    operation_id: importLocalSkill
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Local Computer Skill import UI workflow endpoint.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts
     operation_id: listLocalComputerAntigravityAccounts
@@ -3760,6 +3767,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Skills UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/skill-manifests
+    operation_id: publishSkillManifest
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skills Library standalone publish and edit UI workflow endpoint.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}
+    operation_id: deleteSkillManifest
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skills Library custom Skill archive/delete UI workflow endpoint.
   - method: GET
     path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content
     operation_id: getSkillManifestContent

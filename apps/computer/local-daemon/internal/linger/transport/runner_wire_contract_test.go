@@ -117,7 +117,7 @@ func TestRunnerWireContractFixtures(t *testing.T) {
 		}
 		for _, kind := range []string{protocol.CommandRunnerWelcome, protocol.CommandRunnerReconciled, protocol.CommandRegistrationSnapshot,
 			protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove, protocol.CommandAgentCLICredentialPut,
-			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
+			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilitySkillsPackage, protocol.CommandCapabilityBrowserConnect,
 			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalModelsKit, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect, protocol.CommandCapabilityRuntimeSetup, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
 			protocol.CommandOperationCancel, protocol.CommandOperationAck, protocol.CommandProviderPrepare,
 			protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
@@ -241,6 +241,8 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	}
 	capability(protocol.EventCapabilitySkillsScanned, "skills_scan", "succeeded", map[string]any{"scan_id": "scan-1", "runtime_type": "codex", "items": []any{}})
 	capability(protocol.EventCapabilitySkillsFailed, "skills_scan", "failed", map[string]any{"scan_id": "scan-1", "stage": "scan", "error": failure})
+	capability(protocol.EventCapabilitySkillsPackaged, "skills_package", "succeeded", map[string]any{"runtime_type": "codex", "skill_name": "review-helper", "description": "Review helper", "package_sha256": strings.Repeat("a", 64), "file_count": 1, "size_bytes": 64, "risk_flags": []any{}, "archive_zip_base64": "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="})
+	capability(protocol.EventCapabilitySkillsPackageFailed, "skills_package", "failed", map[string]any{"skill_name": "review-helper", "stage": "package", "error": failure})
 	capability(protocol.EventCapabilityBrowserConnected, "browser_connect", "succeeded", map[string]any{"action": "status", "status": map[string]any{"mode": "isolated", "state": "isolated", "platform": "darwin"}})
 	capability(protocol.EventCapabilityBrowserFailed, "browser_connect", "failed", map[string]any{"action": "status", "error": failure})
 	permissionStatus := map[string]any{"platform": "darwin", "host": "desktop", "subjects": []any{map[string]any{"subject": "linger", "permissions": []any{

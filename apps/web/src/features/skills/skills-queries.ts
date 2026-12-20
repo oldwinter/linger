@@ -23,7 +23,10 @@ import type {
   TeamHubAgentSkillBindingPutRequest,
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
+  TeamHubLocalSkillImportRequest,
+  TeamHubLocalSkillImportResult,
   TeamHubRoomMember,
+  TeamHubSkillManifest,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
@@ -179,6 +182,67 @@ export async function uploadAgentSkillPackage(
       body: form as unknown as { package: string },
       bodySerializer: (value) => value as unknown as BodyInit,
     }),
+  );
+}
+
+export async function publishSkillManifest(
+  client: TeamHubClient,
+  tenantId: string,
+  file: File,
+  options?: {
+    readonly idempotencyKey?: string;
+    readonly skillId?: string;
+  },
+): Promise<TeamHubSkillManifest> {
+  const form = new FormData();
+  form.append("package", file, file.name);
+  return teamHubData(
+    client.api.POST("/v0/tenants/{tenantId}/skill-manifests", {
+      params: {
+        path: { tenantId },
+        header: idempotencyHeader(
+          options?.idempotencyKey ?? createTeamHubIdempotencyKey(),
+        ),
+        query: options?.skillId ? { skill_id: options.skillId } : undefined,
+      },
+      body: form as unknown as { package: string },
+      bodySerializer: (value) => value as unknown as BodyInit,
+    }),
+  );
+}
+
+export function deleteSkillManifest(
+  client: TeamHubClient,
+  tenantId: string,
+  skillId: string,
+): Promise<void> {
+  return teamHubDone(
+    client.api.DELETE("/v0/tenants/{tenantId}/skill-manifests/{skillId}", {
+      params: {
+        path: { tenantId, skillId },
+      },
+    }),
+  );
+}
+
+export function importLocalSkill(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  body: TeamHubLocalSkillImportRequest,
+  idempotencyKey = createTeamHubIdempotencyKey(),
+): Promise<TeamHubLocalSkillImportResult> {
+  return teamHubData(
+    client.api.POST(
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-imports",
+      {
+        params: {
+          path: { tenantId, computerId },
+          header: idempotencyHeader(idempotencyKey),
+        },
+        body,
+      },
+    ),
   );
 }
 

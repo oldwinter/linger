@@ -289,4 +289,132 @@ describe("RunnerGateway", () => {
     });
     newConn.disconnect();
   });
+
+  it("gates local skill packaging behind daemon version 0.85.0 and round-trips packaged archives", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    const oldPeer = new RecordingPeer();
+    const oldConn = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      {
+        ...hello(),
+        daemon_version: "0.84.0",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+      },
+      oldPeer,
+    );
+    const expiresAt = "2099-08-17T09:10:00.000Z";
+    const sentBefore = oldPeer.sent.length;
+    await expect(
+      gateway.packageLocalSkill({
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "runner-local",
+        commandId: "skill-pkg-old",
+        runtimeType: "codex",
+        skillName: "review-helper",
+        expiresAt,
+      }),
+    ).rejects.toThrow(/Upgrade Local Computer/i);
+    expect(oldPeer.sent.length).toBe(sentBefore);
+    oldConn.disconnect();
+
+    const modernPeer = new RecordingPeer();
+    const modernConn = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      {
+        ...hello(),
+        daemon_version: "0.85.0",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["codex"] }),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+      },
+      modernPeer,
+    );
+    const packaging = gateway.packageLocalSkill({
+      tenantId: "tenant-acme",
+      ownerActorId: "actor-alice",
+      computerId: "runner-local",
+      commandId: "skill-pkg-modern",
+      runtimeType: "codex",
+      skillName: "review-helper",
+      expectedPackageSha256: "a".repeat(64),
+      expiresAt,
+    });
+    const pkgCmd = modernPeer.sent.at(-1);
+    if (pkgCmd?.type !== "execute" || pkgCmd?.kind !== "skills_package") {
+      throw new Error("Expected execute:skills_package on 0.85.0");
+    }
+    expect(pkgCmd.skill_name).toBe("review-helper");
+    expect(pkgCmd.expected_package_sha256).toBe("a".repeat(64));
+    await modernConn.receive({
+      protocol_version: pkgCmd.protocol_version,
+      command_id: pkgCmd.command_id,
+      runner_id: pkgCmd.runner_id,
+      tenant_id: pkgCmd.tenant_id,
+      owner_actor_id: pkgCmd.owner_actor_id,
+      connection_epoch: pkgCmd.connection_epoch,
+      expires_at: pkgCmd.expires_at,
+      type: "executed",
+      kind: "skills_package",
+      outcome: "succeeded",
+      runtime_type: pkgCmd.runtime_type,
+      skill_name: pkgCmd.skill_name,
+      description: "Review diffs safely",
+      package_sha256: "a".repeat(64),
+      file_count: 2,
+      size_bytes: 512,
+      risk_flags: ["contains_scripts"],
+      archive_zip_base64: "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==",
+    });
+    await expect(packaging).resolves.toMatchObject({
+      computerId: "runner-local",
+      runtimeType: "codex",
+      skillName: "review-helper",
+      description: "Review diffs safely",
+      packageSha256: "a".repeat(64),
+      fileCount: 2,
+      sizeBytes: 512,
+      riskFlags: ["contains_scripts"],
+      archiveZipBase64: "UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==",
+    });
+
+    const failing = gateway.packageLocalSkill({
+      tenantId: "tenant-acme",
+      ownerActorId: "actor-alice",
+      computerId: "runner-local",
+      commandId: "skill-pkg-fail",
+      runtimeType: "codex",
+      skillName: "has-secret",
+      expiresAt,
+    });
+    const failCmd = modernPeer.sent.at(-1);
+    if (failCmd?.type !== "execute" || failCmd?.kind !== "skills_package") {
+      throw new Error("Expected execute:skills_package for failure test");
+    }
+    await modernConn.receive({
+      protocol_version: failCmd.protocol_version,
+      command_id: failCmd.command_id,
+      runner_id: failCmd.runner_id,
+      tenant_id: failCmd.tenant_id,
+      owner_actor_id: failCmd.owner_actor_id,
+      connection_epoch: failCmd.connection_epoch,
+      expires_at: failCmd.expires_at,
+      type: "executed",
+      kind: "skills_package",
+      outcome: "failed",
+      stage: "package",
+      skill_name: "has-secret",
+      error: {
+        code: "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED",
+        message: "Local Skill contains a hidden or secret file",
+        retryable: false,
+      },
+    });
+    await expect(failing).rejects.toMatchObject({
+      code: "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED",
+    });
+    modernConn.disconnect();
+  });
 });

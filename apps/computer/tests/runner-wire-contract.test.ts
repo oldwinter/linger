@@ -135,6 +135,13 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "skills_package",
+    ...localCapability,
+    runtime_type: "codex",
+    skill_name: "review-helper",
+  },
+  {
+    type: "execute",
     kind: "browser_connect",
     ...localCapability,
     action: "status",

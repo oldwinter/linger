@@ -216,6 +216,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"AgentCliCredentialPut":               func() wire.Shape { return &wire.AgentCliCredentialPut{} },
 	"DebugInspect":                        func() wire.Shape { return &wire.DebugInspect{} },
 	"CapabilitySkillsScan":                func() wire.Shape { return &wire.CapabilitySkillsScan{} },
+	"CapabilitySkillsPackage":             func() wire.Shape { return &wire.CapabilitySkillsPackage{} },
 	"CapabilityBrowserConnect":            func() wire.Shape { return &wire.CapabilityBrowserConnect{} },
 	"CapabilityComputerPermission":        func() wire.Shape { return &wire.CapabilityComputerPermission{} },
 	"CapabilityLocalModelsExecute":        func() wire.Shape { return &wire.CapabilityLocalModelsExecute{} },
@@ -368,7 +369,7 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandLocalTtsStreamCancel,
 		protocol.CommandComputerToolCall,
 		protocol.CommandDebugInspect, protocol.CommandAgentCLICredentialPut,
-		protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
+		protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilitySkillsPackage, protocol.CommandCapabilityBrowserConnect,
 		protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels,
 		protocol.CommandCapabilityLocalModelsKit,
 		protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe,
@@ -567,6 +568,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		}
 		value = frame
 	case event.Type == protocol.EventCapabilitySkillsScanned || event.Type == protocol.EventCapabilitySkillsFailed ||
+		event.Type == protocol.EventCapabilitySkillsPackaged || event.Type == protocol.EventCapabilitySkillsPackageFailed ||
 		event.Type == protocol.EventCapabilityBrowserConnected || event.Type == protocol.EventCapabilityBrowserFailed ||
 		event.Type == protocol.EventCapabilityComputerPermissionSucceeded || event.Type == protocol.EventCapabilityComputerPermissionFailed ||
 		event.Type == protocol.EventCapabilityLocalModelsAccepted || event.Type == protocol.EventCapabilityLocalModelsRefused ||

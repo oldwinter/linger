@@ -123,6 +123,7 @@ const (
 	CommandAgentCLICredentialPut        = wire.TypeExecute + ":" + wire.KindCLICredential
 	CommandDebugInspect                 = wire.TypeExecute + ":" + wire.KindDebugHistory
 	CommandCapabilitySkillsScan         = wire.TypeExecute + ":" + wire.KindSkillsScan
+	CommandCapabilitySkillsPackage      = wire.TypeExecute + ":" + wire.KindSkillsPackage
 	CommandCapabilityBrowserConnect     = wire.TypeExecute + ":" + wire.KindBrowserConnect
 	CommandCapabilityComputerPermission = wire.TypeExecute + ":" + wire.KindComputerPermission
 	CommandCapabilityLocalModels        = wire.TypeExecute + ":" + wire.KindLocalModels
@@ -174,6 +175,8 @@ const (
 	EventDebugInspected                        = wire.TypeExecuted + ":" + wire.KindDebugHistory
 	EventCapabilitySkillsScanned               = wire.TypeExecuted + ":" + wire.KindSkillsScan + ":" + wire.OutcomeSucceeded
 	EventCapabilitySkillsFailed                = wire.TypeExecuted + ":" + wire.KindSkillsScan + ":" + wire.OutcomeFailed
+	EventCapabilitySkillsPackaged              = wire.TypeExecuted + ":" + wire.KindSkillsPackage + ":" + wire.OutcomeSucceeded
+	EventCapabilitySkillsPackageFailed         = wire.TypeExecuted + ":" + wire.KindSkillsPackage + ":" + wire.OutcomeFailed
 	EventCapabilityBrowserConnected            = wire.TypeExecuted + ":" + wire.KindBrowserConnect + ":" + wire.OutcomeSucceeded
 	EventCapabilityBrowserFailed               = wire.TypeExecuted + ":" + wire.KindBrowserConnect + ":" + wire.OutcomeFailed
 	EventCapabilityComputerPermissionSucceeded = wire.TypeExecuted + ":" + wire.KindComputerPermission + ":" + wire.OutcomeSucceeded

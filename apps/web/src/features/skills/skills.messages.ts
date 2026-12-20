@@ -58,12 +58,28 @@ export const skillsMessages = defineMessages("skills", {
   editSkillMd: "Edit SKILL.md",
   editingSkillMdHint:
     "Saving publishes a new immutable SemVer version and updates the bound Agent atomically.",
+  editingStandaloneSkillHint:
+    "Saving publishes a new immutable SemVer version directly to your Skill Library.",
   editingBindTargetNotice:
     "Saving publishes a new version and binds it to {agent}.",
   editingSharedSkillForkNotice:
     "Saving creates and binds a private version for you without changing the shared original.",
+  editingSharedSkillForkStandaloneNotice:
+    "Saving creates a private copy in your Skill Library without changing the shared original.",
   editRequiresOwnedAgentHint:
     "Create or own an Agent first to edit and publish new versions.",
+  deleteSkillButton: "Delete Skill",
+  deleteSkillConfirmTitle: "Delete /{name}?",
+  deleteSkillConfirmDescriptionUnbound:
+    "This removes /{name} and archives all of its versions from your Skill Library. Existing historical records are preserved.",
+  deleteSkillConfirmDescriptionBound: {
+    one: "/{name} is currently bound to {count} Agent. Deleting it removes that binding and archives all versions from your Skill Library.",
+    other:
+      "/{name} is currently bound to {count} Agents. Deleting it removes those bindings and archives all versions from your Skill Library.",
+  },
+  deleteSkillConfirmAction: "Delete Skill",
+  deleteSkillSucceeded: "Deleted /{name} from your Skill Library.",
+  deleteSkillFailed: "Skill could not be deleted.",
   selectEditTargetTitle: "Choose a target Agent",
   selectEditTargetDescription:
     "/{name} is not bound to any Agent yet. Select a target Agent to save and bind the new version.",
@@ -107,7 +123,7 @@ export const skillsMessages = defineMessages("skills", {
   dialogCreateTitle: "New Skill",
   dialogUploadTitle: "Upload Skill Package",
   dialogDescription:
-    "Publish a SKILL.md or ZIP package and bind it immediately to selected Agents.",
+    "Publish a SKILL.md or ZIP package to your Skill Library, and optionally bind it to Agents.",
   uploadModeTabsLabel: "How to add a Skill",
   modeWriteTab: "Write SKILL.md",
   modeUploadTab: "Upload File",
@@ -129,15 +145,20 @@ export const skillsMessages = defineMessages("skills", {
   dropzoneHint: "Or click anywhere in this box to browse from your computer.",
   choosePackageFile: "Choose Skill file",
   selectedFileMeta: "{name} ({size})",
-  targetAgentsLabel: "Bind to Agents",
+  targetAgentsLabel: "Bind to Agents (optional)",
   targetAgentsHint:
-    "TeamHub publishes the package to the first selected Agent and binds the same immutable version to the rest.",
+    "Leave unselected to save only to your Skill Library, or choose Agents to bind immediately.",
+  noOwnedAgentsOptionalHint:
+    "You have no Agents yet — this Skill will be saved directly to your Library and can be assigned later.",
   targetAgentRequired: "Select at least one Agent to bind this Skill.",
   createAndBindButton: "Create & Bind",
+  createLibrarySkillButton: "Create Skill",
   uploadAndBindButton: "Upload & Bind",
+  uploadToLibraryButton: "Upload to Library",
   uploadSuccess: 'Skill "{name}" published and bound.',
+  uploadLibrarySuccess: 'Skill "/{name}" published to your Skill Library.',
   uploadPartialBindWarning:
-    "Published to the primary Agent, but binding to some additional Agents failed: {detail}",
+    "Published to your Skill Library, but binding to some selected Agents failed: {detail}",
 
   // Agent Skills manager.
   selectAgentLabel: "Agent",
@@ -214,7 +235,7 @@ export const skillsMessages = defineMessages("skills", {
     "{computer} is offline — bring it online to view inherited Skills",
   localSummaryUnavailable: "Could not scan local Skills right now",
   localSkillsSubtitle:
-    "Read-only scan of user Skills and plugins already installed on your Local Computer across supported harnesses.",
+    "Scan user Skills and plugins installed on your Local Computer and import ready Skills into your TeamHub Library.",
   localComputerSelectLabel: "Local Computer",
   noComputersConnected:
     "No Local Computers found. Connect a Local Computer in Settings → Computers to scan local Skills.",
@@ -236,6 +257,47 @@ export const skillsMessages = defineMessages("skills", {
   localNativeEnabled: "Active",
   localNativeDisabled: "Disabled in host config",
   localNativeOnly: "Inherited natively (read-only)",
+  localImportButton: "Import to Library",
+  localImportingButton: "Importing…",
+  localInLibraryBadge: "In Library",
+  localUpdateLibraryButton: "Update version",
+  localImportSucceeded:
+    'Imported "/{name}" (v{version}) to your Skill Library.',
+  localImportUpdatedSucceeded:
+    'Updated "/{name}" to v{version} in your Skill Library.',
+  localImportFailed: "Local Skill could not be imported.",
+  localImportBindToAgentButton: "Bind to {agent}",
+  localImportBindingToAgent: "Binding…",
+  localImportBoundToAgentSuccess: 'Bound "/{name}" to {agent}.',
+  localImportScriptConfirmTitle: "Import /{name} with scripts?",
+  localImportScriptConfirmDescription:
+    "This local Skill includes runnable script files under scripts/. Only import it into your Skill Library if you trust its source.",
+  localImportScriptConfirmAction: "Import to Library",
+  localImportUpdateConfirmTitle: "Publish a new version of /{name}?",
+  localImportUpdateConfirmDescription:
+    "/{name} is already in your personal Skill Library. Importing publishes a new immutable version from this computer without overwriting earlier versions.",
+  localImportUpdateConfirmAction: "Publish new version",
+  localImportUpgradeRequired:
+    "Upgrade your Local Computer before importing local Skills.",
+  localImportConflictError:
+    "A personal Skill named /{name} already exists in your Library. Use Update version to publish a new version.",
+  localImportScriptsRequiredError:
+    "Confirm the script risk prompt before importing /{name}.",
+  localImportChangedError:
+    "/{name} changed on disk since it was scanned. Rescan and try again.",
+  localImportTooLargeError:
+    "/{name} exceeds the maximum Skill package archive size limit.",
+  localReasonBinary:
+    "Contains a compiled binary executable (read-only; cannot be imported).",
+  localReasonSecretFile:
+    "Contains hidden or secret files such as .env or keys (read-only; cannot be imported).",
+  localReasonSymlink:
+    "Contains symbolic links (read-only; cannot be imported).",
+  localReasonUnsafePath:
+    "Resolves outside allowed Skill directories (read-only; cannot be imported).",
+  localReasonNativeOnly:
+    "Inherited natively from this harness; no Library import needed.",
+  localReasonReadOnly: "Read-only; cannot be imported.",
   riskScripts: "Contains scripts",
   riskExecutables: "Contains executables",
   showExcerpt: "Preview SKILL.md",

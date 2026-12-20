@@ -87,6 +87,69 @@ func (q *Queries) CreateTenantSkill(ctx context.Context, arg CreateTenantSkillPa
 	return err
 }
 
+const findActiveOwnedSkillByNameForUpdate = `-- name: FindActiveOwnedSkillByNameForUpdate :one
+SELECT skill.skill_id,
+       skill.name
+FROM skills skill
+WHERE skill.owner_kind='tenant'
+  AND skill.tenant_id=$1::text
+  AND skill.access_scope='owner'
+  AND skill.owner_actor_id=$2::text
+  AND skill.name=$3::text
+  AND EXISTS (
+      SELECT 1 FROM skill_manifests manifest
+      WHERE manifest.skill_id=skill.skill_id
+        AND manifest.package_state='sealed'
+        AND manifest.state IN ('active','disabled')
+  )
+ORDER BY skill.created_at DESC, skill.skill_id COLLATE "C" DESC
+LIMIT 1
+FOR UPDATE OF skill
+`
+
+type FindActiveOwnedSkillByNameForUpdateParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	Name         string `json:"name"`
+}
+
+type FindActiveOwnedSkillByNameForUpdateRow struct {
+	SkillID string `json:"skill_id"`
+	Name    string `json:"name"`
+}
+
+func (q *Queries) FindActiveOwnedSkillByNameForUpdate(ctx context.Context, arg FindActiveOwnedSkillByNameForUpdateParams) (FindActiveOwnedSkillByNameForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, findActiveOwnedSkillByNameForUpdate, arg.TenantID, arg.OwnerActorID, arg.Name)
+	var i FindActiveOwnedSkillByNameForUpdateRow
+	err := row.Scan(&i.SkillID, &i.Name)
+	return i, err
+}
+
+const getLatestActiveSkillManifestVersion = `-- name: GetLatestActiveSkillManifestVersion :one
+SELECT manifest.manifest_version,
+       manifest.config_schema,
+       manifest.state
+FROM skill_manifests manifest
+WHERE manifest.skill_id=$1::text
+  AND manifest.package_state='sealed'
+  AND manifest.state IN ('active','disabled')
+ORDER BY manifest.created_at DESC, manifest.manifest_version COLLATE "C" DESC
+LIMIT 1
+`
+
+type GetLatestActiveSkillManifestVersionRow struct {
+	ManifestVersion string `json:"manifest_version"`
+	ConfigSchema    []byte `json:"config_schema"`
+	State           string `json:"state"`
+}
+
+func (q *Queries) GetLatestActiveSkillManifestVersion(ctx context.Context, skillID string) (GetLatestActiveSkillManifestVersionRow, error) {
+	row := q.db.QueryRow(ctx, getLatestActiveSkillManifestVersion, skillID)
+	var i GetLatestActiveSkillManifestVersionRow
+	err := row.Scan(&i.ManifestVersion, &i.ConfigSchema, &i.State)
+	return i, err
+}
+
 const getReadableSkillManifest = `-- name: GetReadableSkillManifest :one
 SELECT skill.skill_id,
        manifest.manifest_version,
@@ -162,6 +225,129 @@ func (q *Queries) GetReadableSkillManifest(ctx context.Context, arg GetReadableS
 		&i.AccessScope,
 	)
 	return i, err
+}
+
+const getSkillManagementIdentityForUpdate = `-- name: GetSkillManagementIdentityForUpdate :one
+SELECT owner_kind,
+       COALESCE(tenant_id,'')::text AS tenant_id,
+       name,
+       access_scope,
+       COALESCE(owner_actor_id,'')::text AS owner_actor_id,
+       COALESCE(created_by_actor_id,'')::text AS created_by_actor_id,
+       cardinality(default_agent_types)::integer AS default_agent_type_count
+FROM skills
+WHERE skill_id=$1::text
+FOR UPDATE
+`
+
+type GetSkillManagementIdentityForUpdateRow struct {
+	OwnerKind             string `json:"owner_kind"`
+	TenantID              string `json:"tenant_id"`
+	Name                  string `json:"name"`
+	AccessScope           string `json:"access_scope"`
+	OwnerActorID          string `json:"owner_actor_id"`
+	CreatedByActorID      string `json:"created_by_actor_id"`
+	DefaultAgentTypeCount int32  `json:"default_agent_type_count"`
+}
+
+func (q *Queries) GetSkillManagementIdentityForUpdate(ctx context.Context, skillID string) (GetSkillManagementIdentityForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getSkillManagementIdentityForUpdate, skillID)
+	var i GetSkillManagementIdentityForUpdateRow
+	err := row.Scan(
+		&i.OwnerKind,
+		&i.TenantID,
+		&i.Name,
+		&i.AccessScope,
+		&i.OwnerActorID,
+		&i.CreatedByActorID,
+		&i.DefaultAgentTypeCount,
+	)
+	return i, err
+}
+
+const getSkillManifestRow = `-- name: GetSkillManifestRow :one
+SELECT skill.skill_id,
+       manifest.manifest_version,
+       skill.name,
+       manifest.description,
+       manifest.config_schema,
+       manifest.content_hash,
+       manifest.file_count,
+       manifest.size_bytes,
+       CASE WHEN manifest.state='active' THEN 'active' ELSE 'disabled' END AS availability,
+       skill.access_scope,
+       skill.owner_actor_id,
+       COALESCE(manifest.created_by_actor_id,$1::text) AS created_by_actor_id,
+       manifest.created_at,
+       manifest.sealed_at
+FROM skills skill
+JOIN skill_manifests manifest
+  ON manifest.skill_id=skill.skill_id
+ AND manifest.manifest_version=$2::text
+ AND manifest.package_state='sealed'
+ AND manifest.state IN ('active','disabled')
+WHERE skill.skill_id=$3::text
+`
+
+type GetSkillManifestRowParams struct {
+	CallerActorID   string `json:"caller_actor_id"`
+	ManifestVersion string `json:"manifest_version"`
+	SkillID         string `json:"skill_id"`
+}
+
+type GetSkillManifestRowRow struct {
+	SkillID          string             `json:"skill_id"`
+	ManifestVersion  string             `json:"manifest_version"`
+	Name             string             `json:"name"`
+	Description      string             `json:"description"`
+	ConfigSchema     []byte             `json:"config_schema"`
+	ContentHash      []byte             `json:"content_hash"`
+	FileCount        int32              `json:"file_count"`
+	SizeBytes        int64              `json:"size_bytes"`
+	Availability     string             `json:"availability"`
+	AccessScope      string             `json:"access_scope"`
+	OwnerActorID     pgtype.Text        `json:"owner_actor_id"`
+	CreatedByActorID pgtype.Text        `json:"created_by_actor_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	SealedAt         pgtype.Timestamptz `json:"sealed_at"`
+}
+
+func (q *Queries) GetSkillManifestRow(ctx context.Context, arg GetSkillManifestRowParams) (GetSkillManifestRowRow, error) {
+	row := q.db.QueryRow(ctx, getSkillManifestRow, arg.CallerActorID, arg.ManifestVersion, arg.SkillID)
+	var i GetSkillManifestRowRow
+	err := row.Scan(
+		&i.SkillID,
+		&i.ManifestVersion,
+		&i.Name,
+		&i.Description,
+		&i.ConfigSchema,
+		&i.ContentHash,
+		&i.FileCount,
+		&i.SizeBytes,
+		&i.Availability,
+		&i.AccessScope,
+		&i.OwnerActorID,
+		&i.CreatedByActorID,
+		&i.CreatedAt,
+		&i.SealedAt,
+	)
+	return i, err
+}
+
+const hasNonRevokedSkillManifest = `-- name: HasNonRevokedSkillManifest :one
+SELECT EXISTS (
+    SELECT 1 FROM skill_manifests
+    WHERE skill_id=$1::text
+      AND package_state='sealed'
+      AND state IN ('active','disabled')
+)
+`
+
+func (q *Queries) HasNonRevokedSkillManifest(ctx context.Context, skillID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasNonRevokedSkillManifest, skillID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const listBindableSkillManifests = `-- name: ListBindableSkillManifests :many
@@ -406,6 +592,39 @@ func (q *Queries) ListEffectiveExplicitSkills(ctx context.Context, arg ListEffec
 		return nil, err
 	}
 	return items, nil
+}
+
+const platformDefaultSkillNameExists = `-- name: PlatformDefaultSkillNameExists :one
+SELECT EXISTS (
+    SELECT 1 FROM skills skill
+    JOIN skill_manifests manifest
+      ON manifest.manifest_id=skill.latest_manifest_id
+     AND manifest.skill_id=skill.skill_id
+    WHERE skill.owner_kind='platform'
+      AND cardinality(skill.default_agent_types)>0
+      AND skill.name=$1::text
+      AND manifest.package_state='sealed'
+      AND manifest.state='active'
+)
+`
+
+func (q *Queries) PlatformDefaultSkillNameExists(ctx context.Context, name string) (bool, error) {
+	row := q.db.QueryRow(ctx, platformDefaultSkillNameExists, name)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const revokeSkillManifests = `-- name: RevokeSkillManifests :exec
+UPDATE skill_manifests
+SET state='revoked'
+WHERE skill_id=$1::text
+  AND state<>'revoked'
+`
+
+func (q *Queries) RevokeSkillManifests(ctx context.Context, skillID string) error {
+	_, err := q.db.Exec(ctx, revokeSkillManifests, skillID)
+	return err
 }
 
 const sealSkillManifest = `-- name: SealSkillManifest :exec

@@ -1,9 +1,12 @@
 package localskills
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -25,17 +28,19 @@ const (
 )
 
 type Command struct {
-	Type            string    `json:"type"`
-	Kind            string    `json:"kind"`
-	ProtocolVersion string    `json:"protocol_version"`
-	CommandID       string    `json:"command_id"`
-	RunnerID        string    `json:"runner_id"`
-	TenantID        string    `json:"tenant_id"`
-	OwnerActorID    string    `json:"owner_actor_id"`
-	ConnectionEpoch uint64    `json:"connection_epoch"`
-	ExpiresAt       time.Time `json:"expires_at"`
-	ScanID          string    `json:"scan_id"`
-	RuntimeType     string    `json:"runtime_type,omitempty"`
+	Type                  string    `json:"type"`
+	Kind                  string    `json:"kind"`
+	ProtocolVersion       string    `json:"protocol_version"`
+	CommandID             string    `json:"command_id"`
+	RunnerID              string    `json:"runner_id"`
+	TenantID              string    `json:"tenant_id"`
+	OwnerActorID          string    `json:"owner_actor_id"`
+	ConnectionEpoch       uint64    `json:"connection_epoch"`
+	ExpiresAt             time.Time `json:"expires_at"`
+	ScanID                string    `json:"scan_id,omitempty"`
+	RuntimeType           string    `json:"runtime_type,omitempty"`
+	SkillName             string    `json:"skill_name,omitempty"`
+	ExpectedPackageSHA256 string    `json:"expected_package_sha256,omitempty"`
 }
 
 type Candidate struct {
@@ -75,14 +80,30 @@ type scannedOutcome struct {
 	Items       []Candidate `json:"items"`
 }
 
+type packagedOutcome struct {
+	commandIdentity
+	Type             string   `json:"type"`
+	Kind             string   `json:"kind"`
+	Outcome          string   `json:"outcome"`
+	RuntimeType      string   `json:"runtime_type"`
+	SkillName        string   `json:"skill_name"`
+	Description      string   `json:"description"`
+	PackageSHA256    string   `json:"package_sha256"`
+	FileCount        int      `json:"file_count"`
+	SizeBytes        int64    `json:"size_bytes"`
+	RiskFlags        []string `json:"risk_flags"`
+	ArchiveZIPBase64 string   `json:"archive_zip_base64"`
+}
+
 type failedOutcome struct {
 	commandIdentity
-	Type    string       `json:"type"`
-	Kind    string       `json:"kind"`
-	Outcome string       `json:"outcome"`
-	Stage   string       `json:"stage"`
-	ScanID  string       `json:"scan_id,omitempty"`
-	Error   outcomeError `json:"error"`
+	Type      string       `json:"type"`
+	Kind      string       `json:"kind"`
+	Outcome   string       `json:"outcome"`
+	Stage     string       `json:"stage"`
+	ScanID    string       `json:"scan_id,omitempty"`
+	SkillName string       `json:"skill_name,omitempty"`
+	Error     outcomeError `json:"error"`
 }
 
 type outcomeError struct {
@@ -144,14 +165,144 @@ func (c *Catalog) Handle(ctx context.Context, encoded json.RawMessage) (json.Raw
 	if err := validateCommand(command, c.now()); err != nil {
 		outcome = failure(command, err)
 	} else {
-		value, scanErr := c.scan(ctx, command)
-		if scanErr != nil {
-			outcome = failure(command, scanErr)
-		} else {
-			outcome = value
+		switch command.Kind {
+		case wire.KindSkillsScan:
+			value, scanErr := c.scan(ctx, command)
+			if scanErr != nil {
+				outcome = failure(command, scanErr)
+			} else {
+				outcome = value
+			}
+		case wire.KindSkillsPackage:
+			value, packageErr := c.packageSkill(ctx, command)
+			if packageErr != nil {
+				outcome = failure(command, packageErr)
+			} else {
+				outcome = value
+			}
+		default:
+			outcome = failure(command, &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill command kind is invalid"})
 		}
 	}
 	return json.Marshal(outcome)
+}
+
+func (c *Catalog) skillRootsForRuntime(runtimeType string) []string {
+	if runtimeType == "codex" && c.codexHome != "" {
+		return []string{filepath.Join(c.home, ".agents", "skills"), filepath.Join(c.codexHome, "skills")}
+	}
+	return skillRoots(c.home, runtimeType, c.piAgentDir)
+}
+
+func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutcome, error) {
+	if !validPackageName(command.SkillName) {
+		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill name is invalid"}
+	}
+	if command.ExpectedPackageSHA256 != "" && !isLowerHexSHA256(command.ExpectedPackageSHA256) {
+		return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Expected Skill package digest is invalid"}
+	}
+	roots := c.skillRootsForRuntime(command.RuntimeType)
+	for _, root := range roots {
+		directories, err := immediateDirectories(root)
+		if err != nil {
+			return packagedOutcome{}, err
+		}
+		for _, source := range directories {
+			if filepath.Base(source) != command.SkillName {
+				continue
+			}
+			sourceInfo, sourceInfoErr := os.Lstat(source)
+			if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
+				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			}
+			canonicalRoot, rootErr := filepath.EvalSymlinks(root)
+			canonicalSource, sourceErr := filepath.EvalSymlinks(source)
+			if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
+				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+			}
+			if err := assertOwnedAndPrivate(canonicalRoot, canonicalSource, c.currentUID); err != nil {
+				return packagedOutcome{}, err
+			}
+			inspected, err := inspectSkill(canonicalSource, c.currentUID)
+			if err != nil {
+				return packagedOutcome{}, err
+			}
+			if inspected.Name != command.SkillName {
+				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
+			}
+			if command.ExpectedPackageSHA256 != "" && inspected.PackageSHA256 != command.ExpectedPackageSHA256 {
+				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_CHANGED", Message: "Local Skill changed since it was scanned; rescan and try again"}
+			}
+			archive, err := archiveInspectedSkillZIP(inspected.Name, inspected.Files)
+			if err != nil {
+				return packagedOutcome{}, err
+			}
+			if len(archive) > maxImportArchiveBytes {
+				return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_LIMIT_EXCEEDED", Message: "Local Skill archive exceeds the import size limit"}
+			}
+			riskFlags := make([]string, len(inspected.RiskFlags))
+			copy(riskFlags, inspected.RiskFlags)
+			return packagedOutcome{
+				commandIdentity:  identity(command),
+				Type:             wire.TypeExecuted,
+				Kind:             wire.KindSkillsPackage,
+				Outcome:          wire.OutcomeSucceeded,
+				RuntimeType:      command.RuntimeType,
+				SkillName:        inspected.Name,
+				Description:      inspected.Description,
+				PackageSHA256:    inspected.PackageSHA256,
+				FileCount:        len(inspected.Files),
+				SizeBytes:        inspected.SizeBytes,
+				RiskFlags:        riskFlags,
+				ArchiveZIPBase64: base64.StdEncoding.EncodeToString(archive),
+			}, nil
+		}
+	}
+	return packagedOutcome{}, &catalogError{Code: "LOCAL_SKILL_NOT_FOUND", Message: "Local Skill was not found in allowed runtime directories"}
+}
+
+func archiveInspectedSkillZIP(packageName string, files []SkillFile) ([]byte, error) {
+	ordered := append([]SkillFile(nil), files...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return bytes.Compare([]byte(ordered[i].RelativePath), []byte(ordered[j].RelativePath)) < 0
+	})
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	fixedTime := time.Date(1980, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for _, file := range ordered {
+		header := &zip.FileHeader{
+			Name:     packageName + "/" + file.RelativePath,
+			Method:   zip.Deflate,
+			Modified: fixedTime,
+		}
+		header.SetMode(0o644)
+		entry, err := writer.CreateHeader(header)
+		if err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+		if _, err := entry.Write(file.Content); err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
+
+func isLowerHexSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for index := range len(value) {
+		ch := value[index]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, error) {
@@ -192,10 +343,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			}
 		}
 	}
-	roots := skillRoots(c.home, command.RuntimeType, c.piAgentDir)
-	if command.RuntimeType == "codex" && c.codexHome != "" {
-		roots = []string{filepath.Join(c.home, ".agents", "skills"), filepath.Join(c.codexHome, "skills")}
-	}
+	roots := c.skillRootsForRuntime(command.RuntimeType)
 	seenDirs := map[string]bool{}
 	for _, root := range roots {
 		directories, err := immediateDirectories(root)
@@ -293,15 +441,21 @@ func newCandidateRef() (string, error) {
 }
 
 func validateCommand(command Command, now time.Time) error {
-	if command.Type != wire.TypeExecute || command.Kind != wire.KindSkillsScan {
+	if command.Type != wire.TypeExecute || (command.Kind != wire.KindSkillsScan && command.Kind != wire.KindSkillsPackage) {
 		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill command type is invalid"}
 	}
 	if command.ProtocolVersion == "" || command.CommandID == "" || command.RunnerID == "" || command.TenantID == "" ||
-		command.OwnerActorID == "" || command.ConnectionEpoch < 1 || command.ScanID == "" || !command.ExpiresAt.After(now) {
+		command.OwnerActorID == "" || command.ConnectionEpoch < 1 || !command.ExpiresAt.After(now) {
 		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill command identity is invalid"}
 	}
 	if !isSupportedLocalSkillRuntime(command.RuntimeType) {
 		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill Runtime type is invalid"}
+	}
+	if command.Kind == wire.KindSkillsScan && command.ScanID == "" {
+		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill scan command identity is invalid"}
+	}
+	if command.Kind == wire.KindSkillsPackage && !validPackageName(command.SkillName) {
+		return &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill name is invalid"}
 	}
 	return nil
 }
@@ -336,9 +490,21 @@ func failure(command Command, err error) failedOutcome {
 	if errors.As(err, &typed) {
 		failure = typed
 	}
+	kind := wire.KindSkillsScan
+	stage := "scan"
+	scanID := command.ScanID
+	skillName := ""
+	if command.Kind == wire.KindSkillsPackage {
+		kind = wire.KindSkillsPackage
+		stage = "package"
+		scanID = ""
+		if len(command.SkillName) <= 64 {
+			skillName = command.SkillName
+		}
+	}
 	return failedOutcome{
-		commandIdentity: identity(command), Type: wire.TypeExecuted, Kind: wire.KindSkillsScan,
-		Outcome: wire.OutcomeFailed, Stage: "scan", ScanID: command.ScanID,
+		commandIdentity: identity(command), Type: wire.TypeExecuted, Kind: kind,
+		Outcome: wire.OutcomeFailed, Stage: stage, ScanID: scanID, SkillName: skillName,
 		Error: outcomeError{Code: failure.Code, Message: failure.Message, Retryable: failure.Retryable},
 	}
 }

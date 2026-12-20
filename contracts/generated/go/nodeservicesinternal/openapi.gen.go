@@ -1574,6 +1574,78 @@ func (e LocalSkillCandidateImportability) Valid() bool {
 	}
 }
 
+// Defines values for LocalSkillPackageArchiveRuntimeType.
+const (
+	LocalSkillPackageArchiveRuntimeAntigravity LocalSkillPackageArchiveRuntimeType = "antigravity"
+	LocalSkillPackageArchiveRuntimeClaude      LocalSkillPackageArchiveRuntimeType = "claude"
+	LocalSkillPackageArchiveRuntimeCodex       LocalSkillPackageArchiveRuntimeType = "codex"
+	LocalSkillPackageArchiveRuntimeCursor      LocalSkillPackageArchiveRuntimeType = "cursor"
+	LocalSkillPackageArchiveRuntimeGemini      LocalSkillPackageArchiveRuntimeType = "gemini"
+	LocalSkillPackageArchiveRuntimeHermes      LocalSkillPackageArchiveRuntimeType = "hermes"
+	LocalSkillPackageArchiveRuntimeOpencode    LocalSkillPackageArchiveRuntimeType = "opencode"
+	LocalSkillPackageArchiveRuntimePi          LocalSkillPackageArchiveRuntimeType = "pi"
+)
+
+// Valid indicates whether the value is a known member of the LocalSkillPackageArchiveRuntimeType enum.
+func (e LocalSkillPackageArchiveRuntimeType) Valid() bool {
+	switch e {
+	case LocalSkillPackageArchiveRuntimeAntigravity:
+		return true
+	case LocalSkillPackageArchiveRuntimeClaude:
+		return true
+	case LocalSkillPackageArchiveRuntimeCodex:
+		return true
+	case LocalSkillPackageArchiveRuntimeCursor:
+		return true
+	case LocalSkillPackageArchiveRuntimeGemini:
+		return true
+	case LocalSkillPackageArchiveRuntimeHermes:
+		return true
+	case LocalSkillPackageArchiveRuntimeOpencode:
+		return true
+	case LocalSkillPackageArchiveRuntimePi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalSkillPackageCommandRequestRuntimeType.
+const (
+	LocalSkillPackageCommandRuntimeAntigravity LocalSkillPackageCommandRequestRuntimeType = "antigravity"
+	LocalSkillPackageCommandRuntimeClaude      LocalSkillPackageCommandRequestRuntimeType = "claude"
+	LocalSkillPackageCommandRuntimeCodex       LocalSkillPackageCommandRequestRuntimeType = "codex"
+	LocalSkillPackageCommandRuntimeCursor      LocalSkillPackageCommandRequestRuntimeType = "cursor"
+	LocalSkillPackageCommandRuntimeGemini      LocalSkillPackageCommandRequestRuntimeType = "gemini"
+	LocalSkillPackageCommandRuntimeHermes      LocalSkillPackageCommandRequestRuntimeType = "hermes"
+	LocalSkillPackageCommandRuntimeOpencode    LocalSkillPackageCommandRequestRuntimeType = "opencode"
+	LocalSkillPackageCommandRuntimePi          LocalSkillPackageCommandRequestRuntimeType = "pi"
+)
+
+// Valid indicates whether the value is a known member of the LocalSkillPackageCommandRequestRuntimeType enum.
+func (e LocalSkillPackageCommandRequestRuntimeType) Valid() bool {
+	switch e {
+	case LocalSkillPackageCommandRuntimeAntigravity:
+		return true
+	case LocalSkillPackageCommandRuntimeClaude:
+		return true
+	case LocalSkillPackageCommandRuntimeCodex:
+		return true
+	case LocalSkillPackageCommandRuntimeCursor:
+		return true
+	case LocalSkillPackageCommandRuntimeGemini:
+		return true
+	case LocalSkillPackageCommandRuntimeHermes:
+		return true
+	case LocalSkillPackageCommandRuntimeOpencode:
+		return true
+	case LocalSkillPackageCommandRuntimePi:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalSkillScanRuntimeType.
 const (
 	LocalSkillScanRuntimeAntigravity LocalSkillScanRuntimeType = "antigravity"
@@ -4189,6 +4261,40 @@ type LocalSkillCandidate struct {
 // LocalSkillCandidateImportability defines model for LocalSkillCandidate.Importability.
 type LocalSkillCandidateImportability string
 
+// LocalSkillPackageArchive defines model for LocalSkillPackageArchive.
+type LocalSkillPackageArchive struct {
+	ArchiveZipBase64 string `json:"archive_zip_base64"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId    Id                                  `json:"computer_id"`
+	Description   string                              `json:"description"`
+	FileCount     int                                 `json:"file_count"`
+	PackageSha256 string                              `json:"package_sha256"`
+	RiskFlags     []string                            `json:"risk_flags"`
+	RuntimeType   LocalSkillPackageArchiveRuntimeType `json:"runtime_type"`
+	SizeBytes     int64                               `json:"size_bytes"`
+	SkillName     string                              `json:"skill_name"`
+}
+
+// LocalSkillPackageArchiveRuntimeType defines model for LocalSkillPackageArchive.RuntimeType.
+type LocalSkillPackageArchiveRuntimeType string
+
+// LocalSkillPackageCommandRequest defines model for LocalSkillPackageCommandRequest.
+type LocalSkillPackageCommandRequest struct {
+	ExpectedPackageSha256 *string `json:"expected_package_sha256,omitempty"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt Timestamp `json:"expires_at"`
+
+	// RequestId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RequestId   Id                                         `json:"request_id"`
+	RuntimeType LocalSkillPackageCommandRequestRuntimeType `json:"runtime_type"`
+	SkillName   string                                     `json:"skill_name"`
+}
+
+// LocalSkillPackageCommandRequestRuntimeType defines model for LocalSkillPackageCommandRequest.RuntimeType.
+type LocalSkillPackageCommandRequestRuntimeType string
+
 // LocalSkillScan defines model for LocalSkillScan.
 type LocalSkillScan struct {
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -6038,6 +6144,9 @@ type ExecuteLocalComputerRoutinePrecheckJSONRequestBody = LocalComputerRoutinePr
 // ActOnLocalComputerRuntimeSetupJSONRequestBody defines body for ActOnLocalComputerRuntimeSetup for application/json ContentType.
 type ActOnLocalComputerRuntimeSetupJSONRequestBody = RuntimeSetupRequest
 
+// PackageLocalComputerSkillJSONRequestBody defines body for PackageLocalComputerSkill for application/json ContentType.
+type PackageLocalComputerSkillJSONRequestBody = LocalSkillPackageCommandRequest
+
 // ScanLocalComputerSkillsJSONRequestBody defines body for ScanLocalComputerSkills for application/json ContentType.
 type ScanLocalComputerSkillsJSONRequestBody = LocalSkillScanCommandRequest
 
@@ -7421,6 +7530,11 @@ type ClientInterface interface {
 
 	// GetLocalComputerRuntimeSetup request
 	GetLocalComputerRuntimeSetup(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, runtimeType ManagedSetupRuntime, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// PackageLocalComputerSkillWithBody request with any body
+	PackageLocalComputerSkillWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	PackageLocalComputerSkill(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body PackageLocalComputerSkillJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ScanLocalComputerSkillsWithBody request with any body
 	ScanLocalComputerSkillsWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -8855,6 +8969,30 @@ func (c *Client) ActOnLocalComputerRuntimeSetup(ctx context.Context, tenantId Te
 
 func (c *Client) GetLocalComputerRuntimeSetup(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, runtimeType ManagedSetupRuntime, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetLocalComputerRuntimeSetupRequest(c.Server, tenantId, ownerActorId, computerId, runtimeType)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) PackageLocalComputerSkillWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPackageLocalComputerSkillRequestWithBody(c.Server, tenantId, ownerActorId, computerId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) PackageLocalComputerSkill(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body PackageLocalComputerSkillJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewPackageLocalComputerSkillRequest(c.Server, tenantId, ownerActorId, computerId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -12329,6 +12467,67 @@ func NewGetLocalComputerRuntimeSetupRequest(server string, tenantId TenantId, ow
 	return req, nil
 }
 
+// NewPackageLocalComputerSkillRequest calls the generic PackageLocalComputerSkill builder with application/json body
+func NewPackageLocalComputerSkillRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body PackageLocalComputerSkillJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewPackageLocalComputerSkillRequestWithBody(server, tenantId, ownerActorId, computerId, "application/json", bodyReader)
+}
+
+// NewPackageLocalComputerSkillRequestWithBody generates requests for PackageLocalComputerSkill with any type of body
+func NewPackageLocalComputerSkillRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/skill-packages", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewScanLocalComputerSkillsRequest calls the generic ScanLocalComputerSkills builder with application/json body
 func NewScanLocalComputerSkillsRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ScanLocalComputerSkillsJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -12843,6 +13042,11 @@ type ClientWithResponsesInterface interface {
 
 	// GetLocalComputerRuntimeSetupWithResponse request
 	GetLocalComputerRuntimeSetupWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, runtimeType ManagedSetupRuntime, reqEditors ...RequestEditorFn) (*GetLocalComputerRuntimeSetupResponse, error)
+
+	// PackageLocalComputerSkillWithBodyWithResponse request with any body
+	PackageLocalComputerSkillWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PackageLocalComputerSkillResponse, error)
+
+	PackageLocalComputerSkillWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body PackageLocalComputerSkillJSONRequestBody, reqEditors ...RequestEditorFn) (*PackageLocalComputerSkillResponse, error)
 
 	// ScanLocalComputerSkillsWithBodyWithResponse request with any body
 	ScanLocalComputerSkillsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ScanLocalComputerSkillsResponse, error)
@@ -15276,6 +15480,42 @@ func (r GetLocalComputerRuntimeSetupResponse) ContentType() string {
 	return ""
 }
 
+type PackageLocalComputerSkillResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalSkillPackageArchive
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON404      *NotFound
+	JSON409      *Conflict
+	JSON413      *PayloadTooLarge
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r PackageLocalComputerSkillResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r PackageLocalComputerSkillResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r PackageLocalComputerSkillResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type ScanLocalComputerSkillsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -16430,6 +16670,23 @@ func (c *ClientWithResponses) GetLocalComputerRuntimeSetupWithResponse(ctx conte
 		return nil, err
 	}
 	return ParseGetLocalComputerRuntimeSetupResponse(rsp)
+}
+
+// PackageLocalComputerSkillWithBodyWithResponse request with arbitrary body returning *PackageLocalComputerSkillResponse
+func (c *ClientWithResponses) PackageLocalComputerSkillWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PackageLocalComputerSkillResponse, error) {
+	rsp, err := c.PackageLocalComputerSkillWithBody(ctx, tenantId, ownerActorId, computerId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePackageLocalComputerSkillResponse(rsp)
+}
+
+func (c *ClientWithResponses) PackageLocalComputerSkillWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body PackageLocalComputerSkillJSONRequestBody, reqEditors ...RequestEditorFn) (*PackageLocalComputerSkillResponse, error) {
+	rsp, err := c.PackageLocalComputerSkill(ctx, tenantId, ownerActorId, computerId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePackageLocalComputerSkillResponse(rsp)
 }
 
 // ScanLocalComputerSkillsWithBodyWithResponse request with arbitrary body returning *ScanLocalComputerSkillsResponse
@@ -20279,6 +20536,74 @@ func ParseGetLocalComputerRuntimeSetupResponse(rsp *http.Response) (*GetLocalCom
 			return nil, err
 		}
 		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParsePackageLocalComputerSkillResponse parses an HTTP response from a PackageLocalComputerSkillWithResponse call
+func ParsePackageLocalComputerSkillResponse(rsp *http.Response) (*PackageLocalComputerSkillResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &PackageLocalComputerSkillResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalSkillPackageArchive
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest PayloadTooLarge
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest ServiceUnavailable

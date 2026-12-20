@@ -3,6 +3,7 @@ package roomagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -188,5 +189,79 @@ func TestHTTPGatewayNotifiesAgentRegistrationChange(t *testing.T) {
 	}
 	if err := gateway.NotifyAgentRegistrationChanged(context.Background(), "not a valid id"); err == nil {
 		t.Fatal("an invalid Agent ID was sent")
+	}
+}
+
+func TestHTTPGatewayPackagesLocalSkillAndMapsErrors(t *testing.T) {
+	expiresAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	expectedDigest := strings.Repeat("a", 64)
+	mode := "ok"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/tenants/tenant_1/owners/actor_owner/local-computers/computer_1/skill-packages" {
+			t.Fatalf("unexpected request=%s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer service-secret" {
+			t.Fatalf("authorization=%q", r.Header.Get("Authorization"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "ok":
+			_, _ = w.Write([]byte(`{"computer_id":"computer_1","runtime_type":"codex","skill_name":"review-skill","description":"Review changes","package_sha256":"` + expectedDigest + `","file_count":2,"size_bytes":128,"risk_flags":["contains_scripts"],"archive_zip_base64":"UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA=="}`))
+		case "not_found":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_SKILL_NOT_FOUND","message":"Local Skill was not found"}}`))
+		case "secret":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_SKILL_SECRET_FILE_UNSUPPORTED","message":"Local Skill contains a hidden or secret file"}}`))
+		case "too_large":
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_SKILL_LIMIT_EXCEEDED","message":"Archive too large"}}`))
+		case "upgrade":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"local_skill_capability_unavailable","message":"Upgrade Local Computer"}}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	gateway, err := NewHTTPGateway(server.URL, "service-secret", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := LocalSkillPackageCommand{
+		TenantID: "tenant_1", OwnerActorID: "actor_owner", ComputerID: "computer_1",
+		CommandID: "cmd_pkg_1", RuntimeType: "codex", SkillName: "review-skill",
+		ExpectedPackageSHA256: expectedDigest, ExpiresAt: expiresAt,
+	}
+	archive, err := gateway.PackageLocalSkill(context.Background(), cmd)
+	if err != nil || archive.SkillName != "review-skill" || archive.PackageSHA256 != expectedDigest ||
+		strings.Join(archive.RiskFlags, ",") != "contains_scripts" {
+		t.Fatalf("archive=%+v err=%v", archive, err)
+	}
+
+	mode = "not_found"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalSkillNotFound) {
+		t.Fatalf("expected ErrLocalSkillNotFound, got %v", err)
+	}
+
+	mode = "secret"
+	var pkgErr *LocalSkillPackageError
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.As(err, &pkgErr) || pkgErr.Code != "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED" {
+		t.Fatalf("expected LocalSkillPackageError secret code, got %v", err)
+	}
+
+	mode = "too_large"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalSkillPackageTooLarge) {
+		t.Fatalf("expected ErrLocalSkillPackageTooLarge, got %v", err)
+	}
+
+	mode = "upgrade"
+	if _, err := gateway.PackageLocalSkill(context.Background(), cmd); !errors.Is(err, ErrLocalSkillCapabilityUnavailable) {
+		t.Fatalf("expected ErrLocalSkillCapabilityUnavailable, got %v", err)
+	}
+
+	invalid := cmd
+	invalid.ComputerID = "../escape"
+	if _, err := gateway.PackageLocalSkill(context.Background(), invalid); !errors.Is(err, ErrLocalComputerNotFound) {
+		t.Fatalf("expected ErrLocalComputerNotFound on invalid opaque ID, got %v", err)
 	}
 }

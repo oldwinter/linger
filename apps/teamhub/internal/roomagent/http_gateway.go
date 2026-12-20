@@ -2,6 +2,7 @@ package roomagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -337,6 +338,80 @@ func localSkillGatewayError(status int, body []byte) error {
 		return ErrLocalComputerNotFound
 	default:
 		return fmt.Errorf("AgentManagement returned status %d: %s", status, truncateUTF8(string(body), 2000))
+	}
+}
+
+// PackageLocalSkill asks the owner-scoped Computer to validate and package one
+// whitelisted local Runtime Skill directory for import into TeamHub.
+func (g *HTTPGateway) PackageLocalSkill(ctx context.Context, command LocalSkillPackageCommand) (LocalSkillPackageArchive, error) {
+	if !opaqueIDPattern.MatchString(command.TenantID) || !opaqueIDPattern.MatchString(command.OwnerActorID) || !opaqueIDPattern.MatchString(command.ComputerID) {
+		return LocalSkillPackageArchive{}, ErrLocalComputerNotFound
+	}
+	request := agentapi.LocalSkillPackageCommandRequest{
+		RequestId:   command.CommandID,
+		RuntimeType: agentapi.LocalSkillPackageCommandRequestRuntimeType(command.RuntimeType),
+		SkillName:   command.SkillName,
+		ExpiresAt:   command.ExpiresAt,
+	}
+	if command.ExpectedPackageSHA256 != "" {
+		sha := command.ExpectedPackageSHA256
+		request.ExpectedPackageSha256 = &sha
+	}
+	response, err := g.client.PackageLocalComputerSkillWithResponse(
+		ctx, command.TenantID, command.OwnerActorID, command.ComputerID, request,
+	)
+	if err != nil {
+		return LocalSkillPackageArchive{}, fmt.Errorf("package Local Skill: %w", err)
+	}
+	if response.StatusCode() != http.StatusOK || response.JSON200 == nil {
+		return LocalSkillPackageArchive{}, localSkillPackageGatewayError(response.StatusCode(), response.Body)
+	}
+	result := response.JSON200
+	if result.ComputerId != command.ComputerID ||
+		string(result.RuntimeType) != command.RuntimeType ||
+		result.SkillName != command.SkillName ||
+		len(result.PackageSha256) != 64 ||
+		strings.TrimSpace(result.ArchiveZipBase64) == "" {
+		return LocalSkillPackageArchive{}, errors.New("AgentManagement returned invalid Local Skill package archive")
+	}
+	riskFlags := make([]string, len(result.RiskFlags))
+	copy(riskFlags, result.RiskFlags)
+	return LocalSkillPackageArchive{
+		ComputerID:       result.ComputerId,
+		RuntimeType:      string(result.RuntimeType),
+		SkillName:        result.SkillName,
+		Description:      result.Description,
+		PackageSHA256:    result.PackageSha256,
+		FileCount:        result.FileCount,
+		SizeBytes:        result.SizeBytes,
+		RiskFlags:        riskFlags,
+		ArchiveZIPBase64: result.ArchiveZipBase64,
+	}, nil
+}
+
+func localSkillPackageGatewayError(status int, body []byte) error {
+	var envelope struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &envelope)
+	code := envelope.Error.Code
+	message := envelope.Error.Message
+	switch {
+	case code == "local_skill_capability_unavailable":
+		return ErrLocalSkillCapabilityUnavailable
+	case code == "local_computer_not_found" || code == "local_computer_offline":
+		return ErrLocalComputerNotFound
+	case code == "LOCAL_SKILL_NOT_FOUND":
+		return ErrLocalSkillNotFound
+	case code == "LOCAL_SKILL_LIMIT_EXCEEDED" || status == http.StatusRequestEntityTooLarge:
+		return ErrLocalSkillPackageTooLarge
+	case code != "" && (status == http.StatusBadRequest || status == http.StatusConflict):
+		return &LocalSkillPackageError{Status: status, Code: code, Message: message}
+	default:
+		return localSkillGatewayError(status, body)
 	}
 }
 

@@ -100,7 +100,7 @@ func writeAgentSkillBindingInTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	if !manifest.CurrentVersion.Bool {
 		return store.AgentSkillBinding{}, ErrSkillManifestNotCurrent
 	}
-	if request.Enabled && manifest.State != "active" {
+	if manifest.State == "revoked" || (request.Enabled && manifest.State != "active") {
 		return store.AgentSkillBinding{}, ErrSkillManifestInactive
 	}
 	config, err := json.Marshal(request.Config)

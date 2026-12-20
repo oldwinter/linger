@@ -1104,6 +1104,45 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Conflict'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/skill-imports:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers, Skills]
+      operationId: importLocalSkill
+      summary: Import one scanned user-level local Runtime Skill into the caller's TeamHub Skill Library.
+      description: >-
+        Asks the owned online Local Computer to validate and package one whitelisted local Skill directory,
+        then verifies and publishes it as a personal Skill Manifest version in TeamHub. Optionally binds
+        the imported Skill to a Sponsor-owned Agent atomically.
+      parameters:
+        - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-skills.yaml#/components/schemas/LocalSkillImportRequest'
+      responses:
+        '201':
+          description: Local Skill imported into the caller's Skill Library.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-skills.yaml#/components/schemas/LocalSkillImportResult'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/browser-connection:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -4820,6 +4859,72 @@ paths:
                 $ref: '../components/skills.yaml#/components/schemas/SkillManifestPage'
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+    post:
+      tags: [Skills]
+      operationId: publishSkillManifest
+      summary: Publish a standalone personal Skill Manifest version without requiring an Agent binding.
+      description: >-
+        Validates a Skill ZIP or SKILL.md upload and publishes a new immutable version directly into
+        the caller's Skill Library. When skill_id is supplied, updates that personal Skill or forks
+        a shared optional platform or workspace Skill into the caller's private identity.
+      parameters:
+        - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+        - name: skill_id
+          in: query
+          required: false
+          description: Optional existing Skill identity to publish a new version for or fork privately.
+          schema:
+            $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '../components/skills.yaml#/components/schemas/AgentSkillPackageUploadRequest'
+      responses:
+        '201':
+          description: Immutable Skill Manifest published in the caller's Skill Library.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillManifest'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
+  /v0/tenants/{tenantId}/skill-manifests/{skillId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+    delete:
+      tags: [Skills]
+      operationId: deleteSkillManifest
+      summary: Archive and revoke a custom Skill from the Skill Library and remove its active Agent bindings.
+      description: >-
+        Soft-deletes active Agent bindings referencing this custom Skill and marks all of its
+        immutable Manifest versions as revoked so it no longer appears in the Library, Agent
+        bindings, or slash selectors. Built-in and platform Skills cannot be deleted.
+      responses:
+        '204':
+          description: Custom Skill archived and unbound from active Agents.
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
   /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content:
     parameters:
       - $ref: '#/components/parameters/TenantId'

@@ -1054,11 +1054,14 @@ export function AgentSkillsManager({
           </button>
           {effectiveLocalExpanded ? (
             <LocalSkillsPanel
+              boundSkillIds={explicitIds}
               compact
               embedded
               externalSearchQuery={filterQuery}
               fixedComputerId={localPlacement.computerId}
               fixedRuntimeType={localPlacement.runtimeType}
+              targetAgentId={canEdit ? agentId : undefined}
+              targetAgentName={agent?.actor.display_name}
               tenantId={tenantId}
             />
           ) : null}

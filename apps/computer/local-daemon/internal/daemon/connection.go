@@ -308,7 +308,7 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 		}); err != nil {
 			return err
 		}
-	case protocol.CommandCapabilitySkillsScan:
+	case protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilitySkillsPackage:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Local Skill command uses a stale connection epoch")
 		}
@@ -985,14 +985,23 @@ func (d *Daemon) handleLocalSkillCommand(ctx context.Context, stream transport.S
 		return err
 	}
 	var header struct {
+		Kind    string `json:"kind"`
 		Outcome string `json:"outcome"`
 	}
 	if err := json.Unmarshal(outcome, &header); err != nil || header.Outcome == "" {
 		return errors.New("Local Skill catalog returned an invalid outcome")
 	}
 	route := protocol.EventCapabilitySkillsScanned
-	if header.Outcome == wire.OutcomeFailed {
-		route = protocol.EventCapabilitySkillsFailed
+	switch header.Kind {
+	case wire.KindSkillsPackage:
+		route = protocol.EventCapabilitySkillsPackaged
+		if header.Outcome == wire.OutcomeFailed {
+			route = protocol.EventCapabilitySkillsPackageFailed
+		}
+	default:
+		if header.Outcome == wire.OutcomeFailed {
+			route = protocol.EventCapabilitySkillsFailed
+		}
 	}
 	return stream.Send(ctx, protocol.Event{
 		Type: route, ProtocolVersion: command.ProtocolVersion,

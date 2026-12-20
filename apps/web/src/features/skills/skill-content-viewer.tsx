@@ -17,7 +17,10 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubAgentSkillBinding } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubAgentSkillBinding,
+  TeamHubSkillManifest,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -30,6 +33,7 @@ import {
 import { SkillMarkdownPreview } from "./skill-markdown-preview";
 import {
   invalidateSkillQueries,
+  publishSkillManifest,
   skillManifestContentQueryOptions,
   uploadAgentSkillPackage,
 } from "./skills-queries";
@@ -46,6 +50,7 @@ type ContentViewMode = "preview" | "source";
  * `SKILL.md` inline and publish a new immutable SemVer version.
  */
 export function SkillContentViewer({
+  allowStandalonePublish = false,
   editDisabledReason,
   editRequestNonce,
   editTargetAgentName,
@@ -55,11 +60,13 @@ export function SkillContentViewer({
   rehearsal,
   manifestVersion,
   onCancelEdit,
+  onManifestPublished,
   onPublished,
   onRequestEditTarget,
   skillId,
   tenantId,
 }: {
+  readonly allowStandalonePublish?: boolean;
   readonly editDisabledReason?: string;
   readonly editRequestNonce?: number;
   readonly editTargetAgentName?: string;
@@ -69,6 +76,7 @@ export function SkillContentViewer({
   readonly rehearsal?: Target;
   readonly manifestVersion: string;
   readonly onCancelEdit?: () => void;
+  readonly onManifestPublished?: (manifest: TeamHubSkillManifest) => void;
   readonly onPublished?: (binding: TeamHubAgentSkillBinding) => void;
   readonly onRequestEditTarget?: () => void;
   readonly skillId: string;
@@ -102,7 +110,7 @@ export function SkillContentViewer({
       ? contentQuery.data.skill_md
       : "";
   const loadedCanEdit =
-    Boolean(editableAgentId) &&
+    (Boolean(editableAgentId) || allowStandalonePublish) &&
     Boolean(contentQuery.data && !contentQuery.data.is_default);
 
   useEffect(() => {
@@ -135,7 +143,7 @@ export function SkillContentViewer({
 
   const publishMutation = useMutation({
     mutationFn: async (nextMarkdown: string) => {
-      if (!editableAgentId) {
+      if (!editableAgentId && !allowStandalonePublish) {
         throw new Error(t(m.readOnlyAgentHint));
       }
       const preview = parseSkillFrontmatterPreview(nextMarkdown);
@@ -149,20 +157,36 @@ export function SkillContentViewer({
       const file = new File([nextMarkdown], "SKILL.md", {
         type: "text/markdown",
       });
-      const binding = await uploadAgentSkillPackage(
-        client,
-        tenantId,
-        editableAgentId,
-        file,
-      );
+      if (editableAgentId) {
+        const binding = await uploadAgentSkillPackage(
+          client,
+          tenantId,
+          editableAgentId,
+          file,
+        );
+        await invalidateSkillQueries(queryClient, tenantId);
+        return {
+          binding,
+          manifest: undefined as TeamHubSkillManifest | undefined,
+          version: binding.skill.manifest_version,
+        };
+      }
+      const manifest = await publishSkillManifest(client, tenantId, file, {
+        skillId,
+      });
       await invalidateSkillQueries(queryClient, tenantId);
-      return binding;
+      return {
+        binding: undefined as TeamHubAgentSkillBinding | undefined,
+        manifest,
+        version: manifest.manifest_version,
+      };
     },
-    onSuccess: (binding) => {
+    onSuccess: ({ binding, manifest, version }) => {
       setEditing(false);
       setEditError(null);
-      setPublishedVersion(binding.skill.manifest_version);
-      onPublished?.(binding);
+      setPublishedVersion(version);
+      if (binding) onPublished?.(binding);
+      if (manifest) onManifestPublished?.(manifest);
     },
     onError: (error) => {
       setEditError(
@@ -214,7 +238,9 @@ export function SkillContentViewer({
         Boolean(file && typeof file.path === "string"),
       )
     : [];
-  const canEdit = Boolean(editableAgentId) && !content.is_default;
+  const canEdit =
+    (Boolean(editableAgentId) || allowStandalonePublish) && !content.is_default;
+  const isStandaloneEdit = canEdit && !editableAgentId;
   const editsSharedOriginal =
     canEdit &&
     Boolean(content.access_scope) &&
@@ -443,10 +469,22 @@ export function SkillContentViewer({
                 icon={AlertCircleIcon}
                 size={14}
               />
-              <span>{t(m.editingSharedSkillForkNotice)}</span>
+              <span>
+                {t(
+                  isStandaloneEdit
+                    ? m.editingSharedSkillForkStandaloneNotice
+                    : m.editingSharedSkillForkNotice,
+                )}
+              </span>
             </div>
           ) : null}
-          <p className="text-xs text-app-muted">{t(m.editingSkillMdHint)}</p>
+          <p className="text-xs text-app-muted">
+            {t(
+              isStandaloneEdit
+                ? m.editingStandaloneSkillHint
+                : m.editingSkillMdHint,
+            )}
+          </p>
           <textarea
             aria-label="SKILL.md"
             className="min-h-72 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"

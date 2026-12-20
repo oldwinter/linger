@@ -204,6 +204,41 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/skill-packages:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - $ref: "#/components/parameters/OwnerActorId"
+      - $ref: "#/components/parameters/ComputerId"
+    post:
+      summary: Ask an owned Local Computer to validate and package one local Runtime Skill
+      operationId: packageLocalComputerSkill
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/local-skills.yaml#/components/schemas/LocalSkillPackageCommandRequest
+      responses:
+        "200":
+          description: Validated ZIP package archive and canonical metadata.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/local-skills.yaml#/components/schemas/LocalSkillPackageArchive
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "409":
+          $ref: ../components/common.yaml#/components/responses/Conflict
+        "413":
+          $ref: ../components/common.yaml#/components/responses/PayloadTooLarge
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+      security:
+        - agentManagementBearer: []
   /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/local-model-actions:
     parameters:
       - $ref: "#/components/parameters/TenantId"

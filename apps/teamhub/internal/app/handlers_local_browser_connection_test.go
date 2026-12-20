@@ -131,6 +131,10 @@ func (f *fakeLocalComputerManagement) ScanLocalSkills(context.Context, roomagent
 	return roomagent.LocalSkillScan{}, nil
 }
 
+func (f *fakeLocalComputerManagement) PackageLocalSkill(context.Context, roomagent.LocalSkillPackageCommand) (roomagent.LocalSkillPackageArchive, error) {
+	return roomagent.LocalSkillPackageArchive{}, roomagent.ErrLocalSkillCapabilityUnavailable
+}
+
 func (f *fakeLocalComputerManagement) ConnectLocalBrowser(_ context.Context, command roomagent.LocalBrowserConnectionCommand) (roomagent.LocalBrowserConnectionStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

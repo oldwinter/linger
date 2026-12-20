@@ -18,7 +18,6 @@ import { useParams, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
@@ -56,6 +55,7 @@ import {
 import {
   agentSkillBindingsQueryOptions,
   deleteAgentSkillBinding,
+  deleteSkillManifest,
   invalidateSkillQueries,
   putAgentSkillBinding,
   skillManifestsQueryOptions,
@@ -69,10 +69,12 @@ type LibraryFilter = "all" | LibraryCategory;
 interface CatalogSkillGroup {
   readonly accessScope: "platform" | "tenant" | "owner";
   readonly boundAgentCount: number;
+  readonly createdByActorId?: string;
   readonly description: string;
   readonly isDefault: boolean;
   readonly latestVersion: string;
   readonly name: string;
+  readonly ownerActorId?: string;
   readonly packageName: string;
   readonly skillId: string;
   readonly versions: readonly {
@@ -91,9 +93,9 @@ interface PendingAgentUnbind {
   readonly skillName: string;
 }
 
-interface ExplicitEditTarget {
-  readonly agentId: string;
-  readonly nonce: number;
+interface PendingSkillDelete {
+  readonly boundAgentCount: number;
+  readonly packageName: string;
   readonly skillId: string;
 }
 
@@ -141,15 +143,14 @@ export function SkillsSettingsPage() {
   const [uploadDialogMode, setUploadDialogMode] =
     useState<SkillUploadDialogMode | null>(null);
   const [matrixError, setMatrixError] = useState<string | null>(null);
+  const [hubStatus, setHubStatus] = useState<string | null>(null);
   const [pendingUnbind, setPendingUnbind] = useState<PendingAgentUnbind | null>(
     null,
   );
   const [unbindError, setUnbindError] = useState<string | null>(null);
-  const [editTargetPickerOpen, setEditTargetPickerOpen] = useState(false);
-  const [pendingEditAgentId, setPendingEditAgentId] = useState("");
-  const [explicitEditTarget, setExplicitEditTarget] =
-    useState<ExplicitEditTarget | null>(null);
-  const editRequestNonceRef = useRef(0);
+  const [pendingSkillDelete, setPendingSkillDelete] =
+    useState<PendingSkillDelete | null>(null);
+  const [deleteSkillError, setDeleteSkillError] = useState<string | null>(null);
 
   function updateHubSearchParams(patch: {
     readonly agent?: string | null;
@@ -237,9 +238,11 @@ export function SkillsSettingsPage() {
       {
         accessScope: "platform" | "tenant" | "owner";
         boundAgentIds: Set<string>;
+        createdByActorId?: string;
         description: string;
         isDefault: boolean;
         name: string;
+        ownerActorId?: string;
         packageName: string;
         skillId: string;
         versions: Map<
@@ -270,9 +273,11 @@ export function SkillsSettingsPage() {
         group = {
           accessScope: manifest.access_scope,
           boundAgentIds: new Set<string>(),
+          createdByActorId: manifest.created_by_actor_id,
           description: manifest.description,
           isDefault: false,
           name: manifest.name,
+          ownerActorId: manifest.owner_actor_id,
           packageName: manifest.package_name,
           skillId: manifest.skill_id,
           versions: new Map(),
@@ -353,10 +358,12 @@ export function SkillsSettingsPage() {
       result.push({
         accessScope: group.accessScope,
         boundAgentCount: group.boundAgentIds.size,
+        createdByActorId: group.createdByActorId,
         description: latestManifest?.description ?? group.description,
         isDefault: group.isDefault,
         latestVersion: latest.manifestVersion,
         name: group.name,
+        ownerActorId: group.ownerActorId,
         packageName: group.packageName,
         skillId: group.skillId,
         versions: versions.map(({ createdAt: _createdAt, ...rest }) => rest),
@@ -416,8 +423,9 @@ export function SkillsSettingsPage() {
       ? selectedAgentParam
       : (ownedAgents[0]?.actor.id ?? allAgents[0]?.actor.id ?? "");
 
-  // Only resolve an automatic edit target when the Skill is already bound to an owned Agent.
-  // Never silently fall back to ownedAgents[0] for an unbound Skill.
+  // When a Skill is already bound to an owned Agent, keep updating that binding
+  // atomically on edit; otherwise SkillContentViewer publishes directly to the
+  // standalone Skill Library without forcing Agent selection.
   const boundOwnedAgentForActiveSkill = useMemo(() => {
     if (!activeSkill || activeSkill.isDefault) return undefined;
     for (const agent of ownedAgents) {
@@ -434,21 +442,25 @@ export function SkillsSettingsPage() {
     return undefined;
   }, [activeSkill, bindingsByAgentId, ownedAgents]);
 
-  const chosenUnboundEditTarget =
-    activeSkill &&
-    !boundOwnedAgentForActiveSkill &&
-    explicitEditTarget?.skillId === activeSkill.skillId
-      ? explicitEditTarget
-      : null;
-
-  const editableAgentForActiveSkill =
-    boundOwnedAgentForActiveSkill ?? chosenUnboundEditTarget?.agentId;
-
-  const chosenEditAgentDisplayName = chosenUnboundEditTarget
-    ? ownedAgents.find(
-        (agent) => agent.actor.id === chosenUnboundEditTarget.agentId,
-      )?.actor.display_name
-    : undefined;
+  const canDeleteActiveSkill = useMemo(() => {
+    if (!activeSkill || activeSkill.isDefault) return false;
+    if (activeSkill.accessScope === "platform") return false;
+    if (activeSkill.accessScope === "owner") {
+      return (
+        !activeSkill.ownerActorId ||
+        !currentActorId ||
+        activeSkill.ownerActorId === currentActorId
+      );
+    }
+    if (activeSkill.accessScope === "tenant") {
+      return (
+        !activeSkill.createdByActorId ||
+        !currentActorId ||
+        activeSkill.createdByActorId === currentActorId
+      );
+    }
+    return false;
+  }, [activeSkill, currentActorId]);
 
   const rehearsalAgent = boundOwnedAgentForActiveSkill
     ? ownedAgents.find(
@@ -579,27 +591,36 @@ export function SkillsSettingsPage() {
     agentBindingMutation.mutate(input);
   }
 
+  const deleteSkillMutation = useMutation({
+    mutationFn: async (target: PendingSkillDelete) => {
+      await deleteSkillManifest(client, tenantId, target.skillId);
+      await invalidateSkillQueries(queryClient, tenantId);
+      return target;
+    },
+    onSuccess: (target) => {
+      setDeleteSkillError(null);
+      setPendingSkillDelete(null);
+      setHubStatus(t(m.deleteSkillSucceeded, { name: target.packageName }));
+      const nextSkill = filteredCatalog.find(
+        (group) => group.skillId !== target.skillId,
+      );
+      updateHubSearchParams({
+        skill: nextSkill?.skillId ?? null,
+        tab: "library",
+      });
+    },
+    onError: (error) => {
+      setDeleteSkillError(
+        error instanceof Error ? error.message : t(m.deleteSkillFailed),
+      );
+    },
+  });
+
   function scopeLabel(group: CatalogSkillGroup): string {
     if (group.isDefault) return t(m.scopePlatform);
     if (group.accessScope === "platform") return t(m.scopePlatformLibrary);
     if (group.accessScope === "owner") return t(m.scopePersonal);
     return t(m.scopeWorkspace);
-  }
-
-  function handleOpenEditTargetPicker() {
-    setPendingEditAgentId(ownedAgents[0]?.actor.id ?? "");
-    setEditTargetPickerOpen(true);
-  }
-
-  function handleConfirmEditTarget() {
-    if (!activeSkill || !pendingEditAgentId) return;
-    editRequestNonceRef.current += 1;
-    setExplicitEditTarget({
-      agentId: pendingEditAgentId,
-      nonce: editRequestNonceRef.current,
-      skillId: activeSkill.skillId,
-    });
-    setEditTargetPickerOpen(false);
   }
 
   const hubTabs = useMemo(
@@ -632,7 +653,6 @@ export function SkillsSettingsPage() {
         />
         <div className="flex shrink-0 items-center gap-2">
           <Button
-            disabled={ownedAgents.length === 0}
             onClick={() => setUploadDialogMode("upload")}
             size="compact"
             tone="secondary"
@@ -642,7 +662,6 @@ export function SkillsSettingsPage() {
             {t(m.uploadPackageButton)}
           </Button>
           <Button
-            disabled={ownedAgents.length === 0}
             onClick={() => setUploadDialogMode("write")}
             size="compact"
             tone="primary"
@@ -653,6 +672,12 @@ export function SkillsSettingsPage() {
           </Button>
         </div>
       </div>
+
+      {hubStatus ? (
+        <p className="text-xs text-app-ink" role="status">
+          {hubStatus}
+        </p>
+      ) : null}
 
       <UnderlineTabs
         className="border-b border-app-border"
@@ -765,7 +790,7 @@ export function SkillsSettingsPage() {
                               : "hover:bg-app-hover/70"
                           }`}
                           onClick={() => {
-                            setExplicitEditTarget(null);
+                            setHubStatus(null);
                             updateHubSearchParams({
                               skill: group.skillId,
                               tab: "library",
@@ -856,32 +881,54 @@ export function SkillsSettingsPage() {
                       </div>
                     </div>
 
-                    {activeSkill.versions.length > 1 ? (
-                      <div className="flex shrink-0 items-center gap-1.5 text-xs text-app-muted">
-                        <span>{t(m.versionLabel)}</span>
-                        <Select
-                          aria-label={t(m.versionLabel)}
-                          className="font-mono text-xs tabular-nums"
-                          onValueChange={(nextVersion) =>
-                            setSelectedVersionBySkill((current) => ({
-                              ...current,
-                              [activeSkill.skillId]: nextVersion,
-                            }))
-                          }
-                          value={activeVersion.manifestVersion}
-                          variant="subtle"
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {activeSkill.versions.length > 1 ? (
+                        <div className="flex shrink-0 items-center gap-1.5 text-xs text-app-muted">
+                          <span>{t(m.versionLabel)}</span>
+                          <Select
+                            aria-label={t(m.versionLabel)}
+                            className="font-mono text-xs tabular-nums"
+                            onValueChange={(nextVersion) =>
+                              setSelectedVersionBySkill((current) => ({
+                                ...current,
+                                [activeSkill.skillId]: nextVersion,
+                              }))
+                            }
+                            value={activeVersion.manifestVersion}
+                            variant="subtle"
+                          >
+                            {activeSkill.versions.map((version) => (
+                              <SelectItem
+                                key={version.manifestVersion}
+                                value={version.manifestVersion}
+                              >
+                                v{version.manifestVersion}
+                              </SelectItem>
+                            ))}
+                          </Select>
+                        </div>
+                      ) : null}
+                      {canDeleteActiveSkill ? (
+                        <Button
+                          data-voice-risk="never"
+                          disabled={deleteSkillMutation.isPending}
+                          onClick={() => {
+                            setDeleteSkillError(null);
+                            setPendingSkillDelete({
+                              boundAgentCount: activeSkill.boundAgentCount,
+                              packageName: activeSkill.packageName,
+                              skillId: activeSkill.skillId,
+                            });
+                          }}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
                         >
-                          {activeSkill.versions.map((version) => (
-                            <SelectItem
-                              key={version.manifestVersion}
-                              value={version.manifestVersion}
-                            >
-                              v{version.manifestVersion}
-                            </SelectItem>
-                          ))}
-                        </Select>
-                      </div>
-                    ) : null}
+                          <Icon icon={Delete02Icon} size={13} />
+                          <span>{t(m.deleteSkillButton)}</span>
+                        </Button>
+                      ) : null}
+                    </div>
                   </header>
 
                   <div className="-mx-1.5 flex flex-col gap-2">
@@ -1044,23 +1091,27 @@ export function SkillsSettingsPage() {
 
                   <section className="border-t border-app-border/70 pt-4">
                     <SkillContentViewer
+                      allowStandalonePublish={!activeSkill.isDefault}
                       key={JSON.stringify([
                         tenantId,
                         currentActorId,
                         activeSkill.skillId,
                       ])}
-                      editDisabledReason={
-                        !activeSkill.isDefault && ownedAgents.length === 0
-                          ? t(m.editRequiresOwnedAgentHint)
-                          : undefined
-                      }
-                      editRequestNonce={chosenUnboundEditTarget?.nonce}
-                      editTargetAgentName={chosenEditAgentDisplayName}
-                      editableAgentId={editableAgentForActiveSkill}
+                      editableAgentId={boundOwnedAgentForActiveSkill}
                       manifestVersion={activeVersion.manifestVersion}
-                      onCancelEdit={() => setExplicitEditTarget(null)}
+                      onManifestPublished={(manifest) => {
+                        setHubStatus(null);
+                        updateHubSearchParams({
+                          skill: manifest.skill_id,
+                          tab: "library",
+                        });
+                        setSelectedVersionBySkill((current) => ({
+                          ...current,
+                          [manifest.skill_id]: manifest.manifest_version,
+                        }));
+                      }}
                       onPublished={(binding) => {
-                        setExplicitEditTarget(null);
+                        setHubStatus(null);
                         updateHubSearchParams({
                           skill: binding.skill.skill_id,
                           tab: "library",
@@ -1071,13 +1122,6 @@ export function SkillsSettingsPage() {
                             binding.skill.manifest_version,
                         }));
                       }}
-                      onRequestEditTarget={
-                        !activeSkill.isDefault &&
-                        !editableAgentForActiveSkill &&
-                        ownedAgents.length > 0
-                          ? handleOpenEditTargetPicker
-                          : undefined
-                      }
                       rehearsal={
                         currentActorId &&
                         rehearsalAgent &&
@@ -1189,17 +1233,54 @@ export function SkillsSettingsPage() {
           agents={ownedAgents}
           initialMode={uploadDialogMode}
           onClose={() => setUploadDialogMode(null)}
-          onUploaded={(binding) => {
+          onManifestPublished={(manifest, meta) => {
+            setHubStatus(
+              t(m.uploadLibrarySuccess, {
+                name: meta?.name || manifest.package_name || manifest.name,
+              }),
+            );
             updateHubSearchParams({
-              skill: binding.skill.skill_id,
+              skill: manifest.skill_id,
               tab: "library",
             });
             setSelectedVersionBySkill((current) => ({
               ...current,
-              [binding.skill.skill_id]: binding.skill.manifest_version,
+              [manifest.skill_id]: manifest.manifest_version,
             }));
           }}
           tenantId={tenantId}
+        />
+      ) : null}
+
+      {pendingSkillDelete ? (
+        <ConfirmDialog
+          confirmLabel={t(m.deleteSkillConfirmAction)}
+          confirmTone="danger"
+          description={
+            pendingSkillDelete.boundAgentCount > 0
+              ? t(m.deleteSkillConfirmDescriptionBound, {
+                  count: pendingSkillDelete.boundAgentCount,
+                  name: pendingSkillDelete.packageName,
+                })
+              : t(m.deleteSkillConfirmDescriptionUnbound, {
+                  name: pendingSkillDelete.packageName,
+                })
+          }
+          error={deleteSkillError}
+          onCancel={() => {
+            if (!deleteSkillMutation.isPending) {
+              setDeleteSkillError(null);
+              setPendingSkillDelete(null);
+            }
+          }}
+          onConfirm={() => {
+            if (deleteSkillMutation.isPending) return;
+            deleteSkillMutation.mutate(pendingSkillDelete);
+          }}
+          pending={deleteSkillMutation.isPending}
+          title={t(m.deleteSkillConfirmTitle, {
+            name: pendingSkillDelete.packageName,
+          })}
         />
       ) : null}
 
@@ -1229,91 +1310,6 @@ export function SkillsSettingsPage() {
             skill: pendingUnbind.skillName,
           })}
         />
-      ) : null}
-
-      {editTargetPickerOpen && activeSkill ? (
-        <ModalDialog
-          closeOnBackdrop
-          description={t(m.selectEditTargetDescription, {
-            name: activeSkill.packageName,
-          })}
-          footer={
-            <>
-              <Button
-                onClick={() => setEditTargetPickerOpen(false)}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(m.cancelEdit)}
-              </Button>
-              <Button
-                disabled={!pendingEditAgentId}
-                onClick={handleConfirmEditTarget}
-                size="compact"
-                tone="primary"
-                type="button"
-              >
-                {t(m.continueToEditButton)}
-              </Button>
-            </>
-          }
-          onClose={() => setEditTargetPickerOpen(false)}
-          size="sm"
-          title={t(m.selectEditTargetTitle)}
-        >
-          <div className="px-5 py-4">
-            <div
-              aria-label={t(m.selectEditTargetListLabel)}
-              className="divide-y divide-app-border/70 overflow-hidden rounded-xl bg-app-surface shadow-outline"
-              role="radiogroup"
-            >
-              {ownedAgents.map((agent) => {
-                const selected = pendingEditAgentId === agent.actor.id;
-                const runtimeType = agent.runtime?.placement?.runtime_type;
-                return (
-                  <button
-                    aria-checked={selected}
-                    className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
-                      selected ? "bg-app-selected" : "hover:bg-app-hover/70"
-                    }`}
-                    key={agent.actor.id}
-                    onClick={() => setPendingEditAgentId(agent.actor.id)}
-                    role="radio"
-                    type="button"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`grid size-4 shrink-0 place-items-center rounded-full border ${
-                        selected
-                          ? "border-app-ink bg-app-ink"
-                          : "border-app-border-strong bg-app-surface"
-                      }`}
-                    >
-                      {selected ? (
-                        <span className="size-1.5 rounded-full bg-primary-foreground" />
-                      ) : null}
-                    </span>
-                    <ActorAvatar
-                      actorId={agent.actor.id}
-                      kind="agent"
-                      name={agent.actor.display_name}
-                      size="xs"
-                    />
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-app-ink">
-                      {agent.actor.display_name}
-                    </span>
-                    {runtimeType ? (
-                      <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-app-muted">
-                        {formatLocalSkillRuntimeLabel(runtimeType)}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </ModalDialog>
       ) : null}
     </div>
   );

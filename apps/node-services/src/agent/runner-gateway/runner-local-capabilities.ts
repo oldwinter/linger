@@ -13,6 +13,7 @@ import type {
   CapabilityModelSourceSucceeded,
   CapabilityRuntimeSetupFailed,
   CapabilityRuntimeSetupSucceeded,
+  CapabilitySkillsPackaged,
   CapabilitySkillsScanned,
   CapabilitySystemTelemetryFailed,
   CapabilitySystemTelemetrySucceeded,
@@ -31,6 +32,7 @@ import {
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
   FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
+  FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
@@ -58,6 +60,8 @@ import {
   type LocalModelSourceCommand,
   type LocalRuntimeSetupCommand,
   type LocalRuntimeSetupStatus,
+  type LocalSkillPackageArchive,
+  type LocalSkillPackageCommand,
   type LocalSkillScanCommand,
   type LocalSkillScanResult,
   type LocalSystemTelemetryCommand,
@@ -79,7 +83,9 @@ export class RunnerLocalCapabilities {
       readonly connection: ConnectedRunner;
       readonly tenantId: string;
       readonly ownerActorId: string;
-      readonly scanId: string;
+      readonly kind: "skills_scan" | "skills_package";
+      readonly scanId?: string;
+      readonly skillName?: string;
       readonly runtimeType: LocalSkillScanCommand["runtimeType"];
       resolve(outcome: LocalSkillOutcome): void;
       reject(error: unknown): void;
@@ -1005,7 +1011,19 @@ export class RunnerLocalCapabilities {
     if (envelope.type !== "execute" || envelope.kind !== "skills_scan") {
       throw new RunnerGatewayProtocolError("Invalid Local Skill scan command");
     }
-    const outcome = this.#waitForLocalSkillOutcome(command, connection);
+    const outcome = this.#waitForLocalSkillOutcome(
+      {
+        commandId: command.commandId,
+        expiresAt: command.expiresAt,
+        kind: "skills_scan",
+        ownerActorId: command.ownerActorId,
+        runtimeType: command.runtimeType,
+        scanId: command.scanId,
+        signal: command.signal,
+        tenantId: command.tenantId,
+      },
+      connection,
+    );
     await this.owners
       .connections()
       .sendToCurrentRunner(envelope)
@@ -1041,6 +1059,78 @@ export class RunnerLocalCapabilities {
     };
   }
 
+  async packageLocalSkill(
+    command: LocalSkillPackageCommand,
+  ): Promise<LocalSkillPackageArchive> {
+    command.signal?.throwIfAborted();
+    const connection = this.#requireLocalSkillConnection(command);
+    if (!connection.hello.runtimes.includes(command.runtimeType)) {
+      throw new LocalComputerCapabilityError(
+        `Local Computer does not support Runtime "${command.runtimeType}"`,
+      );
+    }
+    if (
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_SKILL_IMPORT_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Upgrade Local Computer to import local Skills",
+      );
+    }
+    const envelope = parseAgentToDaemonEnvelope({
+      type: "execute",
+      kind: "skills_package",
+      protocol_version: RUNNER_GATEWAY_PROTOCOL_VERSION,
+      command_id: command.commandId,
+      runner_id: command.computerId,
+      tenant_id: command.tenantId,
+      owner_actor_id: command.ownerActorId,
+      connection_epoch: connection.connectionEpoch,
+      expires_at: command.expiresAt,
+      runtime_type: command.runtimeType,
+      skill_name: command.skillName,
+      ...(command.expectedPackageSha256
+        ? { expected_package_sha256: command.expectedPackageSha256 }
+        : {}),
+    });
+    if (envelope.type !== "execute" || envelope.kind !== "skills_package") {
+      throw new RunnerGatewayProtocolError(
+        "Invalid Local Skill package command",
+      );
+    }
+    const outcome = this.#waitForLocalSkillOutcome(
+      {
+        commandId: command.commandId,
+        expiresAt: command.expiresAt,
+        kind: "skills_package",
+        ownerActorId: command.ownerActorId,
+        runtimeType: command.runtimeType,
+        skillName: command.skillName,
+        signal: command.signal,
+        tenantId: command.tenantId,
+      },
+      connection,
+    );
+    await this.owners
+      .connections()
+      .sendToCurrentRunner(envelope)
+      .catch(() => undefined);
+    const result = requireLocalSkillPackage(await outcome);
+    return {
+      computerId: result.runner_id,
+      runtimeType: result.runtime_type,
+      skillName: result.skill_name,
+      description: result.description,
+      packageSha256: result.package_sha256,
+      fileCount: result.file_count,
+      sizeBytes: result.size_bytes,
+      riskFlags: [...result.risk_flags],
+      archiveZipBase64: result.archive_zip_base64,
+    };
+  }
+
   receiveLocalSkillOutcome(
     connection: ConnectedRunner,
     outcome: LocalSkillOutcome,
@@ -1056,15 +1146,30 @@ export class RunnerLocalCapabilities {
     }
     const waiters = this.#localSkillWaiters.get(outcome.command_id);
     if (!waiters) return;
-    const matched = [...waiters].filter(
-      (waiter) =>
-        waiter.connection === connection &&
-        waiter.tenantId === outcome.tenant_id &&
-        waiter.ownerActorId === outcome.owner_actor_id &&
-        waiter.scanId === outcome.scan_id &&
+    const matched = [...waiters].filter((waiter) => {
+      if (
+        waiter.connection !== connection ||
+        waiter.tenantId !== outcome.tenant_id ||
+        waiter.ownerActorId !== outcome.owner_actor_id ||
+        waiter.kind !== outcome.kind
+      ) {
+        return false;
+      }
+      if (outcome.kind === "skills_scan") {
+        return (
+          waiter.scanId === outcome.scan_id &&
+          (!("runtime_type" in outcome) ||
+            waiter.runtimeType === outcome.runtime_type)
+        );
+      }
+      return (
+        (!("skill_name" in outcome) ||
+          !outcome.skill_name ||
+          waiter.skillName === outcome.skill_name) &&
         (!("runtime_type" in outcome) ||
-          waiter.runtimeType === outcome.runtime_type),
-    );
+          waiter.runtimeType === outcome.runtime_type)
+      );
+    });
     if (matched.length === 0) {
       throw new RunnerGatewayProtocolError(
         "Runner Local Skill command identity mismatch",
@@ -1074,7 +1179,17 @@ export class RunnerLocalCapabilities {
   }
 
   #waitForLocalSkillOutcome(
-    command: LocalSkillScanCommand,
+    command: {
+      readonly commandId: string;
+      readonly expiresAt: string;
+      readonly kind: "skills_scan" | "skills_package";
+      readonly ownerActorId: string;
+      readonly runtimeType: LocalSkillScanCommand["runtimeType"];
+      readonly scanId?: string;
+      readonly skillName?: string;
+      readonly signal?: AbortSignal;
+      readonly tenantId: string;
+    },
     connection: ConnectedRunner,
   ): Promise<LocalSkillOutcome> {
     const { commandId, expiresAt, signal } = command;
@@ -1094,9 +1209,11 @@ export class RunnerLocalCapabilities {
       };
       const waiter = {
         connection,
+        kind: command.kind,
         tenantId: command.tenantId,
         ownerActorId: command.ownerActorId,
         scanId: command.scanId,
+        skillName: command.skillName,
         runtimeType: command.runtimeType,
         resolve: (outcome: LocalSkillOutcome) => finish({ outcome }),
         reject: (error: unknown) => finish({ error }),
@@ -1359,7 +1476,8 @@ export class RunnerLocalCapabilities {
 export const isLocalSkillOutcome = (
   envelope: DaemonToAgentEnvelope,
 ): envelope is LocalSkillOutcome =>
-  envelope.type === "executed" && envelope.kind === "skills_scan";
+  envelope.type === "executed" &&
+  (envelope.kind === "skills_scan" || envelope.kind === "skills_package");
 
 // The Computer verifies a configure by connecting through the extension.
 const BROWSER_CONNECTION_TIMEOUT_MS = 60_000;
@@ -1387,6 +1505,29 @@ const RUNTIME_SETUP_TIMEOUT_MS = 35_000;
 const requireLocalSkillScan = (
   outcome: LocalSkillOutcome,
 ): CapabilitySkillsScanned => {
+  if (outcome.kind !== "skills_scan") {
+    throw new RunnerGatewayProtocolError(
+      "Unexpected Local Skill scan outcome kind",
+    );
+  }
+  if (outcome.outcome === "failed") {
+    throw new LocalSkillOperationError(
+      outcome.error.code,
+      outcome.error.message,
+      outcome.error.retryable,
+    );
+  }
+  return outcome;
+};
+
+const requireLocalSkillPackage = (
+  outcome: LocalSkillOutcome,
+): CapabilitySkillsPackaged => {
+  if (outcome.kind !== "skills_package") {
+    throw new RunnerGatewayProtocolError(
+      "Unexpected Local Skill package outcome kind",
+    );
+  }
   if (outcome.outcome === "failed") {
     throw new LocalSkillOperationError(
       outcome.error.code,

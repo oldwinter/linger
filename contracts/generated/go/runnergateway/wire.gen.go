@@ -60,6 +60,7 @@ const (
 	KindCLICredential      = "cli_credential"
 	KindDebugHistory       = "debug_history"
 	KindSkillsScan         = "skills_scan"
+	KindSkillsPackage      = "skills_package"
 	KindBrowserConnect     = "browser_connect"
 	KindComputerPermission = "computer_permission"
 	KindLocalModels        = "local_models"
@@ -114,6 +115,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "AgentCliCredentialPut", Type: "execute", Match: map[string]string{"kind": "cli_credential"}},
 	{Name: "DebugInspect", Type: "execute", Match: map[string]string{"kind": "debug_history"}},
 	{Name: "CapabilitySkillsScan", Type: "execute", Match: map[string]string{"kind": "skills_scan"}},
+	{Name: "CapabilitySkillsPackage", Type: "execute", Match: map[string]string{"kind": "skills_package"}},
 	{Name: "CapabilityBrowserConnect", Type: "execute", Match: map[string]string{"kind": "browser_connect"}},
 	{Name: "CapabilityComputerPermission", Type: "execute", Match: map[string]string{"kind": "computer_permission"}},
 	{Name: "CapabilityLocalModelsExecute", Type: "execute", Match: map[string]string{"kind": "local_models"}},
@@ -165,6 +167,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "DebugInspected", Type: "executed", Match: map[string]string{"kind": "debug_history"}},
 	{Name: "CapabilitySkillsScanned", Type: "executed", Match: map[string]string{"kind": "skills_scan", "outcome": "succeeded"}},
 	{Name: "CapabilitySkillsFailed", Type: "executed", Match: map[string]string{"kind": "skills_scan", "outcome": "failed"}},
+	{Name: "CapabilitySkillsPackaged", Type: "executed", Match: map[string]string{"kind": "skills_package", "outcome": "succeeded"}},
+	{Name: "CapabilitySkillsPackageFailed", Type: "executed", Match: map[string]string{"kind": "skills_package", "outcome": "failed"}},
 	{Name: "CapabilityBrowserConnected", Type: "executed", Match: map[string]string{"kind": "browser_connect", "outcome": "succeeded"}},
 	{Name: "CapabilityBrowserFailed", Type: "executed", Match: map[string]string{"kind": "browser_connect", "outcome": "failed"}},
 	{Name: "CapabilityComputerPermissionSucceeded", Type: "executed", Match: map[string]string{"kind": "computer_permission", "outcome": "succeeded"}},
@@ -850,6 +854,64 @@ func (CapabilitySkillsScanned) FixedFields() map[string]string {
 // RequiredFields lists the keys a CapabilitySkillsScanned must carry.
 func (CapabilitySkillsScanned) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "scan_id", "runtime_type", "items", "kind", "outcome"}
+}
+
+// CapabilitySkillsPackage mirrors the CapabilitySkillsPackage schema shape.
+type CapabilitySkillsPackage struct {
+	ProtocolVersion       string `json:"protocol_version"`
+	CommandID             string `json:"command_id"`
+	RunnerID              string `json:"runner_id"`
+	TenantID              string `json:"tenant_id"`
+	OwnerActorID          string `json:"owner_actor_id"`
+	ConnectionEpoch       uint64 `json:"connection_epoch"`
+	ExpiresAt             string `json:"expires_at"`
+	Type                  string `json:"type"`
+	Kind                  string `json:"kind"`
+	RuntimeType           string `json:"runtime_type"`
+	SkillName             string `json:"skill_name"`
+	ExpectedPackageSHA256 string `json:"expected_package_sha256,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySkillsPackage.
+func (CapabilitySkillsPackage) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "skills_package"}
+}
+
+// RequiredFields lists the keys a CapabilitySkillsPackage must carry.
+func (CapabilitySkillsPackage) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "runtime_type", "skill_name"}
+}
+
+// CapabilitySkillsPackaged mirrors the CapabilitySkillsPackaged schema shape.
+type CapabilitySkillsPackaged struct {
+	ProtocolVersion  string   `json:"protocol_version"`
+	CommandID        string   `json:"command_id"`
+	RunnerID         string   `json:"runner_id"`
+	TenantID         string   `json:"tenant_id"`
+	OwnerActorID     string   `json:"owner_actor_id"`
+	ConnectionEpoch  uint64   `json:"connection_epoch"`
+	ExpiresAt        string   `json:"expires_at"`
+	Type             string   `json:"type"`
+	Kind             string   `json:"kind"`
+	Outcome          string   `json:"outcome"`
+	RuntimeType      string   `json:"runtime_type"`
+	SkillName        string   `json:"skill_name"`
+	Description      string   `json:"description"`
+	PackageSHA256    string   `json:"package_sha256"`
+	FileCount        uint64   `json:"file_count"`
+	SizeBytes        uint64   `json:"size_bytes"`
+	RiskFlags        []string `json:"risk_flags"`
+	ArchiveZipBase64 string   `json:"archive_zip_base64"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySkillsPackaged.
+func (CapabilitySkillsPackaged) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "skills_package", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilitySkillsPackaged must carry.
+func (CapabilitySkillsPackaged) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "runtime_type", "skill_name", "description", "package_sha256", "file_count", "size_bytes", "risk_flags", "archive_zip_base64"}
 }
 
 // BrowserPairingState mirrors the BrowserPairingState schema shape.
@@ -2523,6 +2585,33 @@ func (CapabilitySkillsFailed) FixedFields() map[string]string {
 
 // RequiredFields lists the keys a CapabilitySkillsFailed must carry.
 func (CapabilitySkillsFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "stage", "error", "kind", "outcome"}
+}
+
+// CapabilitySkillsPackageFailed mirrors the CapabilitySkillsPackageFailed schema shape.
+type CapabilitySkillsPackageFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Stage           string           `json:"stage"`
+	SkillName       string           `json:"skill_name,omitempty"`
+	Error           AgentRunnerError `json:"error"`
+	Kind            string           `json:"kind"`
+	Outcome         string           `json:"outcome"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilitySkillsPackageFailed.
+func (CapabilitySkillsPackageFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "skills_package", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilitySkillsPackageFailed must carry.
+func (CapabilitySkillsPackageFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "stage", "error", "kind", "outcome"}
 }
 

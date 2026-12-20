@@ -2,22 +2,33 @@ import {
   AlertCircleIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
+  CheckmarkCircle02Icon,
+  Download01Icon,
   LaptopIcon,
   RefreshIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import {
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalRuntimeType,
   TeamHubLocalSkillCandidate,
+  TeamHubSkillManifest,
 } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -26,7 +37,14 @@ import {
   isLocalSkillRuntime,
   LOCAL_SKILL_RUNTIMES,
 } from "./skill-frontmatter";
-import { localSkillsScanQueryOptions } from "./skills-queries";
+import {
+  agentSkillBindingsQueryOptions,
+  importLocalSkill,
+  invalidateSkillQueries,
+  localSkillsScanQueryOptions,
+  putAgentSkillBinding,
+  skillManifestsQueryOptions,
+} from "./skills-queries";
 import { skillsMessages as m } from "./skills.messages";
 
 interface ScannedLocalSkillEntry {
@@ -34,9 +52,78 @@ interface ScannedLocalSkillEntry {
   readonly runtimeType: TeamHubLocalRuntimeType;
 }
 
+interface PendingLocalImportConfirm {
+  readonly candidate: TeamHubLocalSkillCandidate;
+  readonly hasScripts: boolean;
+  readonly isUpdate: boolean;
+  readonly rowKey: string;
+  readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+interface ImportedSkillBanner {
+  readonly boundToAgent: boolean;
+  readonly manifestVersion: string;
+  readonly name: string;
+  readonly skillId: string;
+  readonly updatedExisting: boolean;
+}
+
 export interface LocalInheritedSkillPlacement {
   readonly computerId: string;
   readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+function localizedUnsupportedReason(
+  candidate: TeamHubLocalSkillCandidate,
+  t: Translate,
+): string {
+  switch (candidate.error_code) {
+    case "LOCAL_SKILL_BINARY_UNSUPPORTED":
+      return t(m.localReasonBinary);
+    case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
+      return t(m.localReasonSecretFile);
+    case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
+      return t(m.localReasonSymlink);
+    case "LOCAL_SKILL_UNSAFE_PATH":
+      return t(m.localReasonUnsafePath);
+    case "LOCAL_SKILL_NATIVE_ONLY":
+      return t(m.localReasonNativeOnly);
+    default:
+      return candidate.error_detail || t(m.localReasonReadOnly);
+  }
+}
+
+function localizedImportError(
+  error: unknown,
+  skillName: string,
+  t: Translate,
+): string {
+  if (error instanceof TeamHubError) {
+    switch (error.code) {
+      case "LOCAL_SKILL_CAPABILITY_UNAVAILABLE":
+        return t(m.localImportUpgradeRequired);
+      case "SKILL_ALREADY_EXISTS":
+        return t(m.localImportConflictError, { name: skillName });
+      case "LOCAL_SKILL_SCRIPTS_CONFIRMATION_REQUIRED":
+        return t(m.localImportScriptsRequiredError, { name: skillName });
+      case "LOCAL_SKILL_CHANGED":
+        return t(m.localImportChangedError, { name: skillName });
+      case "PAYLOAD_TOO_LARGE":
+      case "LOCAL_SKILL_LIMIT_EXCEEDED":
+        return t(m.localImportTooLargeError, { name: skillName });
+      case "LOCAL_SKILL_BINARY_UNSUPPORTED":
+        return t(m.localReasonBinary);
+      case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
+        return t(m.localReasonSecretFile);
+      case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
+        return t(m.localReasonSymlink);
+      case "LOCAL_SKILL_UNSAFE_PATH":
+        return t(m.localReasonUnsafePath);
+      default:
+        return error.message || t(m.localImportFailed);
+    }
+  }
+  return error instanceof Error ? error.message : t(m.localImportFailed);
 }
 
 /**
@@ -94,17 +181,22 @@ export function useLocalInheritedSkillsSummary(
 
 /**
  * Scans and displays inherited local Skills on a connected Local Computer across
- * Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor, OpenCode, and Hermes.
- * All local Skills are strictly read-only native inheritances in Phase 1.
+ * Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor, OpenCode, and Hermes,
+ * and allows importing validated ready Skills directly into the caller's TeamHub
+ * Skill Library (with script risk confirmation and optional 1-click Agent binding).
  */
 export function LocalSkillsPanel({
+  boundSkillIds,
   compact = false,
   embedded = false,
   externalSearchQuery,
   fixedComputerId,
   fixedRuntimeType,
+  targetAgentId,
+  targetAgentName,
   tenantId,
 }: {
+  readonly boundSkillIds?: ReadonlySet<string>;
   readonly compact?: boolean;
   /** When true, renders hairline-divided rows directly inside a parent SettingsGroup card. */
   readonly embedded?: boolean;
@@ -112,11 +204,16 @@ export function LocalSkillsPanel({
   readonly externalSearchQuery?: string;
   readonly fixedComputerId?: string;
   readonly fixedRuntimeType?: TeamHubLocalRuntimeType;
+  /** Optional Sponsor-owned Agent context for 1-click binding after import. */
+  readonly targetAgentId?: string;
+  readonly targetAgentName?: string;
   readonly tenantId: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const computersQuery = useQuery(localComputersQueryOptions(client, tenantId));
+  const manifestsQuery = useQuery(skillManifestsQueryOptions(client, tenantId));
   const computers = useMemo(
     () => computersQuery.data?.items ?? [],
     [computersQuery.data?.items],
@@ -130,11 +227,46 @@ export function LocalSkillsPanel({
   >(fixedRuntimeType ?? "all");
   const [internalSearchQuery, setInternalSearchQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [importingRowKey, setImportingRowKey] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] =
+    useState<PendingLocalImportConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importedBanner, setImportedBanner] =
+    useState<ImportedSkillBanner | null>(null);
 
   const hasExternalSearch = externalSearchQuery !== undefined;
   const effectiveSearchQuery = hasExternalSearch
     ? externalSearchQuery
     : internalSearchQuery;
+
+  const ownedManifestBySlug = useMemo(() => {
+    const map = new Map<string, TeamHubSkillManifest>();
+    for (const manifest of Array.isArray(manifestsQuery.data)
+      ? manifestsQuery.data
+      : []) {
+      if (
+        !manifest ||
+        manifest.access_scope !== "owner" ||
+        manifest.availability !== "active"
+      ) {
+        continue;
+      }
+      const slug = (manifest.package_name || manifest.name)
+        .trim()
+        .toLocaleLowerCase();
+      if (!slug) continue;
+      const existing = map.get(slug);
+      if (
+        !existing ||
+        (Date.parse(manifest.created_at) || 0) >=
+          (Date.parse(existing.created_at) || 0)
+      ) {
+        map.set(slug, manifest);
+      }
+    }
+    return map;
+  }, [manifestsQuery.data]);
 
   const activeComputer = useMemo(() => {
     const id = fixedComputerId || selectedComputerId;
@@ -186,6 +318,94 @@ export function LocalSkillsPanel({
   });
 
   const isScanning = scanQueries.some((query) => query.isFetching);
+
+  const importMutation = useMutation({
+    mutationFn: async (input: {
+      readonly candidate: TeamHubLocalSkillCandidate;
+      readonly confirmScripts: boolean;
+      readonly onConflict: "error" | "new_version";
+      readonly rowKey: string;
+      readonly runtimeType: TeamHubLocalRuntimeType;
+    }) => {
+      if (!activeComputer) throw new Error(t(m.noComputersConnected));
+      const result = await importLocalSkill(
+        client,
+        tenantId,
+        activeComputer.computer_id,
+        {
+          confirm_scripts: input.confirmScripts,
+          expected_package_sha256: input.candidate.package_sha256,
+          on_conflict: input.onConflict,
+          runtime_type: input.runtimeType,
+          skill_name: input.candidate.name,
+        },
+      );
+      await invalidateSkillQueries(queryClient, tenantId, targetAgentId);
+      return result;
+    },
+    onMutate: (variables) => {
+      setImportingRowKey(variables.rowKey);
+      setImportError(null);
+      setConfirmError(null);
+    },
+    onSuccess: (result) => {
+      setPendingConfirm(null);
+      setConfirmError(null);
+      const skillName = result.manifest.package_name || result.manifest.name;
+      setImportedBanner({
+        boundToAgent: Boolean(
+          targetAgentId && boundSkillIds?.has(result.manifest.skill_id),
+        ),
+        manifestVersion: result.manifest.manifest_version,
+        name: skillName,
+        skillId: result.manifest.skill_id,
+        updatedExisting: result.updated_existing,
+      });
+    },
+    onError: (error, variables) => {
+      const message = localizedImportError(error, variables.candidate.name, t);
+      if (pendingConfirm) {
+        setConfirmError(message);
+      } else {
+        setImportError(message);
+      }
+    },
+    onSettled: () => {
+      setImportingRowKey(null);
+    },
+  });
+
+  const bindImportedMutation = useMutation({
+    mutationFn: async (banner: ImportedSkillBanner) => {
+      if (!targetAgentId) return banner;
+      const current = await queryClient.fetchQuery(
+        agentSkillBindingsQueryOptions(client, tenantId, targetAgentId),
+      );
+      await putAgentSkillBinding(
+        client,
+        tenantId,
+        targetAgentId,
+        banner.skillId,
+        {
+          config: {},
+          enabled: true,
+          expected_binding_version: current.binding_version,
+          manifest_version: banner.manifestVersion,
+        },
+      );
+      await invalidateSkillQueries(queryClient, tenantId, targetAgentId);
+      return banner;
+    },
+    onSuccess: (banner) => {
+      setImportError(null);
+      setImportedBanner({ ...banner, boundToAgent: true });
+    },
+    onError: (error) => {
+      setImportError(
+        error instanceof Error ? error.message : t(m.bindingActionFailed),
+      );
+    },
+  });
 
   const { entries, runtimeErrors } = useMemo(() => {
     const collected: ScannedLocalSkillEntry[] = [];
@@ -242,6 +462,35 @@ export function LocalSkillsPanel({
     for (const query of scanQueries) {
       void query.refetch();
     }
+  }
+
+  function handleImportClick({
+    candidate,
+    hasScripts,
+    isUpdate,
+    rowKey,
+    runtimeType,
+  }: PendingLocalImportConfirm) {
+    if (importMutation.isPending) return;
+    setImportError(null);
+    if (hasScripts || isUpdate) {
+      setConfirmError(null);
+      setPendingConfirm({
+        candidate,
+        hasScripts,
+        isUpdate,
+        rowKey,
+        runtimeType,
+      });
+      return;
+    }
+    importMutation.mutate({
+      candidate,
+      confirmScripts: false,
+      onConflict: "error",
+      rowKey,
+      runtimeType,
+    });
   }
 
   if (computersQuery.isPending) {
@@ -414,6 +663,76 @@ export function LocalSkillsPanel({
             </div>
           ) : null}
 
+          {importedBanner ? (
+            <div
+              className={
+                embedded
+                  ? "flex flex-wrap items-center justify-between gap-2 border-t border-app-border/70 bg-muted/30 px-3.5 py-2.5 text-xs text-app-ink"
+                  : "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-app-border bg-app-surface-soft px-3.5 py-2.5 text-xs text-app-ink"
+              }
+              role="status"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <Icon
+                  className="shrink-0 text-app-success"
+                  icon={CheckmarkCircle02Icon}
+                  size={15}
+                />
+                <span className="min-w-0">
+                  {importedBanner.boundToAgent && targetAgentName
+                    ? t(m.localImportBoundToAgentSuccess, {
+                        agent: targetAgentName,
+                        name: importedBanner.name,
+                      })
+                    : importedBanner.updatedExisting
+                      ? t(m.localImportUpdatedSucceeded, {
+                          name: importedBanner.name,
+                          version: importedBanner.manifestVersion,
+                        })
+                      : t(m.localImportSucceeded, {
+                          name: importedBanner.name,
+                          version: importedBanner.manifestVersion,
+                        })}
+                </span>
+              </div>
+              {targetAgentId &&
+              targetAgentName &&
+              !importedBanner.boundToAgent ? (
+                <Button
+                  disabled={bindImportedMutation.isPending}
+                  onClick={() => bindImportedMutation.mutate(importedBanner)}
+                  size="compact"
+                  tone="primary"
+                  type="button"
+                >
+                  {bindImportedMutation.isPending
+                    ? t(m.localImportBindingToAgent)
+                    : t(m.localImportBindToAgentButton, {
+                        agent: targetAgentName,
+                      })}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {importError ? (
+            <div
+              className={
+                embedded
+                  ? "flex items-start gap-2 border-t border-app-danger-border bg-app-status-danger-surface px-3.5 py-2 text-xs text-app-danger"
+                  : "flex items-start gap-2 rounded-xl border border-app-danger-border bg-app-status-danger-surface px-3.5 py-2.5 text-xs text-app-danger"
+              }
+              role="alert"
+            >
+              <Icon
+                className="mt-0.5 shrink-0"
+                icon={AlertCircleIcon}
+                size={14}
+              />
+              <span>{importError}</span>
+            </div>
+          ) : null}
+
           {!hasExternalSearch && (!compact || entries.length > 5) ? (
             <div
               className={
@@ -505,6 +824,14 @@ export function LocalSkillsPanel({
                   const riskFlags = Array.isArray(candidate.risk_flags)
                     ? candidate.risk_flags
                     : [];
+                  const hasScripts =
+                    riskFlags.includes("contains_scripts") ||
+                    riskFlags.includes("contains_executables");
+                  const isReady = candidate.importability === "ready";
+                  const existingOwned = ownedManifestBySlug.get(
+                    candidate.name.trim().toLocaleLowerCase(),
+                  );
+                  const isImportingThisRow = importingRowKey === rowKey;
                   const showSourceText =
                     Boolean(candidate.native_source) &&
                     candidate.native_source?.toLocaleLowerCase() !==
@@ -532,6 +859,11 @@ export function LocalSkillsPanel({
                                 {formatLocalSkillRuntimeLabel(runtimeType)}
                               </span>
                             ) : null}
+                            {existingOwned ? (
+                              <span className="town-badge town-badge-success">
+                                {t(m.localInLibraryBadge)}
+                              </span>
+                            ) : null}
                             {disabledInHost ? (
                               <span className="town-badge town-badge-neutral">
                                 {t(m.localNativeDisabled)}
@@ -555,6 +887,11 @@ export function LocalSkillsPanel({
                               {candidate.description}
                             </p>
                           ) : null}
+                          {!isReady ? (
+                            <p className="mt-1 text-[11px] leading-4 text-app-muted">
+                              {localizedUnsupportedReason(candidate, t)}
+                            </p>
+                          ) : null}
                           <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] tabular-nums text-app-subtle">
                             {showSourceText ? (
                               <>
@@ -573,7 +910,7 @@ export function LocalSkillsPanel({
                             <span>
                               {formatSkillBytes(candidate.size_bytes)}
                             </span>
-                            {!embedded ? (
+                            {!embedded && !isReady ? (
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span>{t(m.localNativeOnly)}</span>
@@ -581,24 +918,55 @@ export function LocalSkillsPanel({
                             ) : null}
                           </div>
                         </div>
-                        {candidate.manifest_excerpt ? (
-                          <button
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            data-voice-close={isExpanded ? "true" : undefined}
-                            onClick={() =>
-                              setExpandedKey(isExpanded ? null : rowKey)
-                            }
-                            type="button"
-                          >
-                            <Icon
-                              icon={
-                                isExpanded ? ArrowDown01Icon : ArrowRight01Icon
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isReady ? (
+                            <Button
+                              disabled={importMutation.isPending}
+                              onClick={() =>
+                                handleImportClick({
+                                  candidate,
+                                  hasScripts,
+                                  isUpdate: Boolean(existingOwned),
+                                  rowKey,
+                                  runtimeType,
+                                })
                               }
-                              size={12}
-                            />
-                            {t(isExpanded ? m.hideExcerpt : m.showExcerpt)}
-                          </button>
-                        ) : null}
+                              size="compact"
+                              tone={existingOwned ? "ghost" : "secondary"}
+                              type="button"
+                            >
+                              <Icon icon={Download01Icon} size={12} />
+                              <span>
+                                {isImportingThisRow
+                                  ? t(m.localImportingButton)
+                                  : existingOwned
+                                    ? t(m.localUpdateLibraryButton)
+                                    : t(m.localImportButton)}
+                              </span>
+                            </Button>
+                          ) : null}
+                          {candidate.manifest_excerpt ? (
+                            <button
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              data-voice-close={isExpanded ? "true" : undefined}
+                              onClick={() =>
+                                setExpandedKey(isExpanded ? null : rowKey)
+                              }
+                              type="button"
+                            >
+                              <Icon
+                                icon={
+                                  isExpanded
+                                    ? ArrowDown01Icon
+                                    : ArrowRight01Icon
+                                }
+                                size={12}
+                              />
+                              {t(isExpanded ? m.hideExcerpt : m.showExcerpt)}
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
                       {isExpanded && candidate.manifest_excerpt ? (
                         <pre className="workspace-scrollbar mt-2 max-h-56 overflow-auto rounded-lg border border-app-border bg-muted/30 p-2.5 font-mono text-[11px] leading-5 whitespace-pre-wrap text-app-ink">
@@ -613,6 +981,50 @@ export function LocalSkillsPanel({
           )}
         </>
       )}
+
+      {pendingConfirm ? (
+        <ConfirmDialog
+          confirmLabel={
+            pendingConfirm.hasScripts
+              ? t(m.localImportScriptConfirmAction)
+              : t(m.localImportUpdateConfirmAction)
+          }
+          description={
+            pendingConfirm.hasScripts
+              ? t(m.localImportScriptConfirmDescription)
+              : t(m.localImportUpdateConfirmDescription, {
+                  name: pendingConfirm.candidate.name,
+                })
+          }
+          error={confirmError}
+          onCancel={() => {
+            if (!importMutation.isPending) {
+              setPendingConfirm(null);
+              setConfirmError(null);
+            }
+          }}
+          onConfirm={() => {
+            if (importMutation.isPending) return;
+            importMutation.mutate({
+              candidate: pendingConfirm.candidate,
+              confirmScripts: pendingConfirm.hasScripts,
+              onConflict: pendingConfirm.isUpdate ? "new_version" : "error",
+              rowKey: pendingConfirm.rowKey,
+              runtimeType: pendingConfirm.runtimeType,
+            });
+          }}
+          pending={importMutation.isPending}
+          title={
+            pendingConfirm.hasScripts
+              ? t(m.localImportScriptConfirmTitle, {
+                  name: pendingConfirm.candidate.name,
+                })
+              : t(m.localImportUpdateConfirmTitle, {
+                  name: pendingConfirm.candidate.name,
+                })
+          }
+        />
+      ) : null}
     </div>
   );
 }

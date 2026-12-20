@@ -39,6 +39,9 @@
           "$ref": "#/$defs/CapabilitySkillsScan"
         },
         {
+          "$ref": "#/$defs/CapabilitySkillsPackage"
+        },
+        {
           "$ref": "#/$defs/CapabilityBrowserConnect"
         },
         {
@@ -182,6 +185,12 @@
         },
         {
           "$ref": "#/$defs/CapabilitySkillsFailed"
+        },
+        {
+          "$ref": "#/$defs/CapabilitySkillsPackaged"
+        },
+        {
+          "$ref": "#/$defs/CapabilitySkillsPackageFailed"
         },
         {
           "$ref": "#/$defs/CapabilityBrowserConnected"
@@ -1911,6 +1920,138 @@
             },
             "outcome": {
               "const": "succeeded"
+            }
+          }
+        }
+      ]
+    },
+    "CapabilitySkillsPackage": {
+      "description": "Ask an owned Local Computer to validate and package one user-level Runtime Skill directory as a bounded ZIP archive for import into the TeamHub Skill Library. Sent only to Computer 0.85.0 and later.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "runtime_type", "skill_name"],
+          "properties": {
+            "type": {
+              "const": "execute"
+            },
+            "kind": {
+              "const": "skills_package"
+            },
+            "runtime_type": {
+              "enum": [
+                "codex",
+                "claude",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes"
+              ]
+            },
+            "skill_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+            },
+            "expected_package_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "CapabilitySkillsPackaged": {
+      "description": "Validated ZIP package bytes and canonical metadata for one imported local Runtime Skill.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "kind",
+            "outcome",
+            "runtime_type",
+            "skill_name",
+            "description",
+            "package_sha256",
+            "file_count",
+            "size_bytes",
+            "risk_flags",
+            "archive_zip_base64"
+          ],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "skills_package"
+            },
+            "outcome": {
+              "const": "succeeded"
+            },
+            "runtime_type": {
+              "enum": [
+                "codex",
+                "claude",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes"
+              ]
+            },
+            "skill_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "package_sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "file_count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256
+            },
+            "size_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 33554432
+            },
+            "risk_flags": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "archive_zip_base64": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 3600000
             }
           }
         }
@@ -4386,6 +4527,42 @@
             },
             "kind": {
               "const": "skills_scan"
+            },
+            "outcome": {
+              "const": "failed"
+            }
+          }
+        }
+      ]
+    },
+    "CapabilitySkillsPackageFailed": {
+      "description": "Local Skill packaging failed safety, size, or availability checks on the Computer.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "stage", "error", "outcome"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "stage": {
+              "enum": ["package"]
+            },
+            "skill_name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "error": {
+              "$ref": "#/$defs/AgentRunnerError"
+            },
+            "kind": {
+              "const": "skills_package"
             },
             "outcome": {
               "const": "failed"

@@ -208,3 +208,11 @@ JOIN skill_manifests manifest
 WHERE registration.actor_id=sqlc.arg(agent_actor_id)::text
   AND registration.status<>'revoked'
 ORDER BY manifest.skill_id COLLATE "C",manifest.manifest_version COLLATE "C";
+
+-- name: ListActiveAgentSkillBindingAgentIDsBySkill :many
+SELECT agent_actor_id
+FROM agent_skill_bindings
+WHERE tenant_id=sqlc.arg(tenant_id)::text
+  AND skill_id=sqlc.arg(skill_id)::text
+  AND deleted_at IS NULL
+ORDER BY agent_actor_id COLLATE "C";

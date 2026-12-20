@@ -17,6 +17,7 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentSkillBinding,
+  TeamHubSkillManifest,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -31,6 +32,7 @@ import {
 import {
   agentSkillBindingsQueryOptions,
   invalidateSkillQueries,
+  publishSkillManifest,
   putAgentSkillBinding,
   uploadAgentSkillPackage,
 } from "./skills-queries";
@@ -47,6 +49,7 @@ export function SkillUploadDialog({
   fixedAgentId,
   initialMode = "write",
   onClose,
+  onManifestPublished,
   onUploaded,
   tenantId,
 }: {
@@ -54,6 +57,10 @@ export function SkillUploadDialog({
   readonly fixedAgentId?: string;
   readonly initialMode?: SkillUploadDialogMode;
   readonly onClose: () => void;
+  readonly onManifestPublished?: (
+    manifest: TeamHubSkillManifest,
+    meta?: SkillUploadResultMeta,
+  ) => void;
   readonly onUploaded?: (
     binding: TeamHubAgentSkillBinding,
     meta?: SkillUploadResultMeta,
@@ -71,19 +78,14 @@ export function SkillUploadDialog({
   const [body, setBody] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(() => {
-    if (fixedAgentId) return [fixedAgentId];
-    return agents[0]?.actor.id ? [agents[0].actor.id] : [];
-  });
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(() =>
+    fixedAgentId ? [fixedAgentId] : [],
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [partialWarning, setPartialWarning] = useState<string | null>(null);
 
   const submitMutation = useMutation({
     mutationFn: async () => {
-      const targetIds = fixedAgentId ? [fixedAgentId] : selectedAgentIds;
-      if (targetIds.length === 0) {
-        throw new Error(t(m.targetAgentRequired));
-      }
       let fileToUpload: File;
       let displayName: string;
       if (mode === "write") {
@@ -113,32 +115,47 @@ export function SkillUploadDialog({
           selectedFile.name;
       }
 
-      const [primaryAgentId, ...extraAgentIds] = targetIds;
-      const binding = await uploadAgentSkillPackage(
+      if (fixedAgentId) {
+        const binding = await uploadAgentSkillPackage(
+          client,
+          tenantId,
+          fixedAgentId,
+          fileToUpload,
+        );
+        await invalidateSkillQueries(queryClient, tenantId, fixedAgentId);
+        return {
+          binding,
+          displayName,
+          failedExtras: [] as string[],
+          manifest: undefined as TeamHubSkillManifest | undefined,
+        };
+      }
+
+      const manifest = await publishSkillManifest(
         client,
         tenantId,
-        primaryAgentId!,
         fileToUpload,
       );
-
+      let firstBinding: TeamHubAgentSkillBinding | undefined;
       const failedExtras: string[] = [];
-      for (const extraAgentId of extraAgentIds) {
+      for (const extraAgentId of selectedAgentIds) {
         try {
           const current = await queryClient.fetchQuery(
             agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
           );
-          await putAgentSkillBinding(
+          const createdBinding = await putAgentSkillBinding(
             client,
             tenantId,
             extraAgentId,
-            binding.skill.skill_id,
+            manifest.skill_id,
             {
               config: {},
               enabled: true,
               expected_binding_version: current.binding_version,
-              manifest_version: binding.skill.manifest_version,
+              manifest_version: manifest.manifest_version,
             },
           );
+          if (!firstBinding) firstBinding = createdBinding;
         } catch (error) {
           const label =
             agents.find((agent) => agent.actor.id === extraAgentId)?.actor
@@ -150,10 +167,20 @@ export function SkillUploadDialog({
       }
 
       await invalidateSkillQueries(queryClient, tenantId);
-      return { binding, displayName, failedExtras };
+      return {
+        binding: firstBinding,
+        displayName: manifest.package_name || displayName,
+        failedExtras,
+        manifest,
+      };
     },
-    onSuccess: ({ binding, displayName, failedExtras }) => {
-      onUploaded?.(binding, { name: displayName });
+    onSuccess: ({ binding, displayName, failedExtras, manifest }) => {
+      if (manifest) {
+        onManifestPublished?.(manifest, { name: displayName });
+      }
+      if (binding) {
+        onUploaded?.(binding, { name: displayName });
+      }
       if (failedExtras.length > 0) {
         setPartialWarning(
           t(m.uploadPartialBindWarning, { detail: failedExtras.join(", ") }),
@@ -226,10 +253,7 @@ export function SkillUploadDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
-            disabled={
-              submitMutation.isPending ||
-              (!fixedAgentId && selectedAgentIds.length === 0)
-            }
+            disabled={submitMutation.isPending}
             onClick={() => {
               setValidationError(null);
               setPartialWarning(null);
@@ -240,9 +264,13 @@ export function SkillUploadDialog({
           >
             {submitMutation.isPending
               ? t(m.publishing)
-              : mode === "write"
-                ? t(m.createAndBindButton)
-                : t(m.uploadAndBindButton)}
+              : fixedAgentId || selectedAgentIds.length > 0
+                ? mode === "write"
+                  ? t(m.createAndBindButton)
+                  : t(m.uploadAndBindButton)
+                : mode === "write"
+                  ? t(m.createLibrarySkillButton)
+                  : t(m.uploadToLibraryButton)}
           </Button>
         </div>
       }
@@ -451,7 +479,7 @@ export function SkillUploadDialog({
               </div>
             ) : (
               <p className="text-xs text-app-muted" role="status">
-                {t(m.noOwnedAgents)}
+                {t(m.noOwnedAgentsOptionalHint)}
               </p>
             )}
           </section>
