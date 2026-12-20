@@ -199,8 +199,14 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		}
 	}
 	if codexAuthRequired(settings, opts.CodexCustomArgs) {
-		if err := projectAuthentication(root, opts.SharedHome); err != nil {
-			return CodexProjection{}, err
+		var authErr error
+		if opts.probeOnly {
+			authErr = projectAuthentication(root, opts.SharedHome)
+		} else {
+			authErr = projectAuthenticationCopy(root, opts.SharedHome)
+		}
+		if authErr != nil {
+			return CodexProjection{}, authErr
 		}
 	} else {
 		if logger != nil {
@@ -386,9 +392,9 @@ func collectConfigAssets(table map[string]any, home string, opts CodexHomeOption
 		return fmt.Errorf("Codex %s references a missing file", key)
 	}
 	references[scope+"/"+key] = data
-	if filepath.IsAbs(path) || strings.HasPrefix(path, "~") {
-		return nil
-	}
+	// Always copy referenced catalog files into the isolated runtime home so
+	// sandboxed Codex subprocesses can read them even when the source path
+	// lives inside a host-denied directory (e.g. ~/.codex/magpie-models.json).
 	digest := sha256.Sum256([]byte(scope + "\x00" + key))
 	name := filepath.Join(projectionAssets, hex.EncodeToString(digest[:12]))
 	files[name] = data
@@ -517,7 +523,10 @@ func codexAuthRequired(settings map[string]any, customArgs []string) bool {
 	return false
 }
 
-func projectAuthentication(root *os.Root, source string) error {
+// projectAuthenticationCopy projects auth.json as a confined regular file copy
+// inside root so sandboxed Context Runtime homes remain readable when host
+// ~/.codex is denied by macOS Seatbelt or Linux Landlock.
+func projectAuthenticationCopy(root *os.Root, source string) error {
 	path := filepath.Join(source, "auth.json")
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -532,12 +541,6 @@ func projectAuthentication(root *os.Root, source string) error {
 	if err := removeProjectionFile(root, "auth.json"); err != nil {
 		return err
 	}
-	if runtime.GOOS != "windows" {
-		return root.Symlink(path, "auth.json")
-	}
-	// Go's Windows (*os.Root).Symlink writes non-relative targets without the
-	// \??\ NT prefix, producing unreadable symlinks when symlink privilege is
-	// available. Project a confined copy through *os.Root instead.
 	data, err := readProjectionSource(path)
 	if err != nil {
 		return err
@@ -546,4 +549,25 @@ func projectAuthentication(root *os.Root, source string) error {
 		return errors.New("Codex authentication source disappeared")
 	}
 	return replaceProjectionFile(root, "auth.json", data)
+}
+
+func projectAuthentication(root *os.Root, source string) error {
+	if runtime.GOOS == "windows" {
+		return projectAuthenticationCopy(root, source)
+	}
+	path := filepath.Join(source, "auth.json")
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return removeProjectionFile(root, "auth.json")
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("Codex authentication source is not a regular file")
+	}
+	if err := removeProjectionFile(root, "auth.json"); err != nil {
+		return err
+	}
+	return root.Symlink(path, "auth.json")
 }

@@ -54,8 +54,11 @@ func probeDarwinSeatbelt() Capabilities {
 
 // BuildSeatbeltProfile compiles Policy into a macOS Seatbelt SBPL profile.
 // Seatbelt evaluates rules in last-match-wins order. This profile starts from
-// deny default and places credential and control-plane denies after any broad
-// ancestor grants so a child cannot recover access through a parent rule.
+// deny default so filesystem writes remain strictly scoped to WritablePaths
+// (matching Codex's externalSandbox contract), allows non-sensitive host reads
+// (matching Linux Landlock so bundled CLIs, Xcode, Homebrew, and toolchains
+// remain usable), and places ReadOnlyPaths and DeniedPaths denies last so a
+// child cannot recover access through an earlier grant.
 func BuildSeatbeltProfile(policy Policy) (string, error) {
 	if err := policy.Validate(); err != nil {
 		return "", err
@@ -64,22 +67,11 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	b.WriteString("(version 1)\n")
 	b.WriteString("(deny default)\n")
 
-	// A process needs read access to system runtime files and the exact path
-	// ancestors leading to each explicitly scoped workspace or executable. No
-	// broad user-home or private-data subtree is granted here.
-	for _, root := range []string{"/", "/usr", "/System", "/Library", "/private", "/private/var", "/private/etc", "/var", "/etc", "/dev", "/bin", "/sbin"} {
-		fmt.Fprintf(&b, "(allow file-read* (literal %q))\n", sbplEscape(root))
-	}
-	for _, root := range []string{"/usr", "/System", "/Library", "/private/var", "/private/etc", "/var", "/etc", "/dev", "/bin", "/sbin"} {
-		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", sbplEscape(root))
-	}
-	for _, p := range expandDarwinPaths(append(append(
-		append([]string(nil), policy.ReadablePaths...), policy.ReadOnlyPaths...), policy.WritablePaths...)) {
-		for _, ancestor := range pathAncestors(p) {
-			fmt.Fprintf(&b, "(allow file-read* (literal %q))\n", sbplEscape(ancestor))
-		}
-		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", sbplEscape(p))
-	}
+	// Allow reading non-sensitive host paths (system libraries, Homebrew,
+	// Xcode, bundled teamhub/node runtimes, and user repos). Sensitive host
+	// credential directories and control-plane sockets are explicitly denied
+	// last below.
+	b.WriteString("(allow file-read*)\n")
 
 	if policy.ReadOnlySweep {
 		// Keep the sweep invariant explicit for auditing. Specific writable
@@ -143,19 +135,6 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	}
 
 	return b.String(), nil
-}
-
-func pathAncestors(path string) []string {
-	clean := filepath.Clean(path)
-	var out []string
-	for current := clean; current != "." && current != string(filepath.Separator); current = filepath.Dir(current) {
-		out = append(out, current)
-	}
-	out = append(out, string(filepath.Separator))
-	for left, right := 0, len(out)-1; left < right; left, right = left+1, right-1 {
-		out[left], out[right] = out[right], out[left]
-	}
-	return out
 }
 
 // WrapCommand constructs an exec.Cmd running name with args under macOS
