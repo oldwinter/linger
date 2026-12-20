@@ -70,6 +70,10 @@ import {
   clearAllRecentWikiPages,
   hasRecentWikiPages,
 } from "@/features/wiki/recent-wiki-pages";
+import {
+  clearProfileReviewCards,
+  hasProfileReviewCards,
+} from "@/features/review-cards/profile-review-cards";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -196,6 +200,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRecentWikiPages,
     label: "Recently opened Wiki pages",
     module: "features/wiki/recent-wiki-pages.ts",
+  },
+  {
+    clear: clearProfileReviewCards,
+    hasAnything: hasProfileReviewCards,
+    label: "Profile review cards",
+    module: "features/review-cards/profile-review-cards.ts",
   },
   {
     clear: clearAllRecentSkills,

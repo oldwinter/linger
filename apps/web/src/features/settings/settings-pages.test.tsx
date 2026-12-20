@@ -807,6 +807,7 @@ describe("Browser preferences", () => {
       "Meeting listening positions",
       "Meeting playback speed",
       "Recently opened Wiki pages",
+      "Profile review cards",
       "Recently used Skills",
       "Skill test cases for this account",
     ]);

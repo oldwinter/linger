@@ -10,6 +10,7 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   lastRoom: "last-room.v1:",
   meetingPlaybackSpeed: "meeting-playback-speed.v1:",
   meetingResume: "meeting-resume.v1:",
+  profileReviewCards: "linger.profile-review-cards.v1:",
   primaryNavigation: "primary-navigation.v1:",
   roomDeckPreferences: "room-deck-preferences.v1:",
   roomMentionMute: "room-mention-mute.v1:",

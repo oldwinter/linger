@@ -441,6 +441,7 @@ function UnifiedDocumentHeader({
           exportPending={exportPending}
           onExport={onExport}
           onOpenEvolutionTimeline={() => setWikiTimelineOpen(true)}
+          sourceRevision={document.updated_at}
           tenantId={tenantId}
           title={documentLogicalTitle(document)}
         />

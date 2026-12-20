@@ -21,6 +21,7 @@ import { subscribeGlobalSearchHistory } from "@/features/search/global-search-re
 import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
+import { subscribeProfileReviewCards } from "@/features/review-cards/profile-review-cards";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -51,6 +52,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/memory/meeting-resume.ts": m.prefMeetingResume,
   "features/memory/meeting-playback-speed.ts": m.prefMeetingPlaybackSpeed,
   "features/wiki/recent-wiki-pages.ts": m.prefRecentWikiPages,
+  "features/review-cards/profile-review-cards.ts": m.prefProfileReviewCards,
   "features/skills/skill-recent-storage.ts": m.prefRecentSkills,
   "features/skills/rehearsal/cases.ts": m.prefSkillCases,
 };
@@ -95,6 +97,7 @@ export function BrowserPreferencesSettings({
       subscribeMeetingResume(refresh),
       subscribeMeetingPlaybackSpeed(refresh),
       subscribeRecentWikiPages(refresh),
+      subscribeProfileReviewCards(refresh),
       subscribeRecentSkills(refresh),
       subscribeRehearsalCases(refresh),
     ];

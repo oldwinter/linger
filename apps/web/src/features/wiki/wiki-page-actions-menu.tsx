@@ -1,15 +1,19 @@
 import {
+  Brain02Icon,
   Clock01Icon,
   Copy01Icon,
   Download04Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useState } from "react";
+import { useNavigate } from "react-router";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { libraryMessages } from "@/features/library/library.messages";
+import { writeReviewSelection } from "@/features/review-cards/profile-review-cards";
+import { profileReviewCardsMessages as reviewM } from "@/features/review-cards/profile-review-cards.messages";
 import { workItemsMessages } from "@/features/work-items/work-items.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -36,6 +40,7 @@ export function WikiPageActionsMenu({
   onOpenEvolutionTimeline,
   tenantId,
   title,
+  sourceRevision,
 }: {
   documentId: string;
   exportPending: boolean;
@@ -43,8 +48,10 @@ export function WikiPageActionsMenu({
   onOpenEvolutionTimeline?: () => void;
   tenantId?: string;
   title?: string;
+  sourceRevision?: string;
 }) {
   const t = useT();
+  const navigate = useNavigate();
   const copy = useWikiCopyMarkdown(documentId);
   const [gardenOpen, setGardenOpen] = useState(false);
   const items: ActionMenuItem[] = [
@@ -59,6 +66,22 @@ export function WikiPageActionsMenu({
       : []),
     ...(tenantId
       ? [
+          {
+            icon: <Icon icon={Brain02Icon} size={14} />,
+            label: t(reviewM.createFromSelection),
+            onSelect: () => {
+              const excerpt = window.getSelection()?.toString().trim() ?? "";
+              writeReviewSelection(tenantId, {
+                documentId,
+                excerpt,
+                revision: sourceRevision ?? "unknown",
+                title: title ?? documentId,
+              });
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/library/review-cards`,
+              );
+            },
+          },
           {
             icon: <Icon icon={Shield01Icon} size={14} />,
             label: t(livingM.gardenExportAction),
