@@ -53,6 +53,8 @@ import { roomDisplayName } from "./action-center-room-avatar";
 import { isRoomArchivedOrInactiveDirectPeer } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
+  LIVE_CENTER_HOVER_ACTION_FADE,
+  LIVE_CENTER_HOVER_ACTION_TRAY,
   LIVE_CENTER_HOVER_ICON_BTN,
   sidebarMessages as tm,
 } from "./live-center-ui";
@@ -474,7 +476,7 @@ function LiveCenterAutomationsSectionConnected({
 
             return (
               <div
-                className="group/routine relative flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent/70 has-[:focus-visible]:bg-accent/70"
+                className="group/routine relative flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent focus-within:bg-accent"
                 data-testid={`live-center-routine-${routine.id}`}
                 key={routine.id}
                 role="listitem"
@@ -527,47 +529,57 @@ function LiveCenterAutomationsSectionConnected({
                   ) : null}
                 </button>
 
-                <span className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
-                  {scheduled && routine.enabled && runtime ? (
+                <span
+                  className={cn(
+                    "pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-lg pr-1.5 opacity-0 transition-opacity duration-150 motion-reduce:transition-none",
+                    LIVE_CENTER_HOVER_ACTION_FADE,
+                    "group-hover/routine:pointer-events-auto group-hover/routine:opacity-100",
+                    "group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100",
+                  )}
+                  data-testid={`live-center-routine-actions-${routine.id}`}
+                >
+                  <span className={LIVE_CENTER_HOVER_ACTION_TRAY}>
+                    {scheduled && routine.enabled && runtime ? (
+                      <button
+                        aria-label={t(tm.routineRunNow)}
+                        className={LIVE_CENTER_HOVER_ICON_BTN}
+                        disabled={isBusy}
+                        onClick={() => handleRunRoutineNow(entry)}
+                        title={t(tm.routineRunNow)}
+                        type="button"
+                      >
+                        <Icon icon={PlayIcon} size={11} />
+                      </button>
+                    ) : null}
+                    {runtime ? (
+                      <button
+                        aria-label={t(
+                          routine.enabled ? tm.routinePause : tm.routineResume,
+                        )}
+                        className={LIVE_CENTER_HOVER_ICON_BTN}
+                        disabled={isBusy}
+                        onClick={() => handleToggleRoutine(entry)}
+                        title={t(
+                          routine.enabled ? tm.routinePause : tm.routineResume,
+                        )}
+                        type="button"
+                      >
+                        <Icon
+                          icon={routine.enabled ? PauseIcon : PlayIcon}
+                          size={11}
+                        />
+                      </button>
+                    ) : null}
                     <button
-                      aria-label={t(tm.routineRunNow)}
+                      aria-label={t(m.openRoomAria, { name: roomName })}
                       className={LIVE_CENTER_HOVER_ICON_BTN}
-                      disabled={isBusy}
-                      onClick={() => handleRunRoutineNow(entry)}
-                      title={t(tm.routineRunNow)}
+                      onClick={() => onJumpToRoom(roomId)}
+                      title={t(m.openRoomAria, { name: roomName })}
                       type="button"
                     >
-                      <Icon icon={PlayIcon} size={11} />
+                      <Icon icon={ArrowUpRight01Icon} size={12} />
                     </button>
-                  ) : null}
-                  {runtime ? (
-                    <button
-                      aria-label={t(
-                        routine.enabled ? tm.routinePause : tm.routineResume,
-                      )}
-                      className={LIVE_CENTER_HOVER_ICON_BTN}
-                      disabled={isBusy}
-                      onClick={() => handleToggleRoutine(entry)}
-                      title={t(
-                        routine.enabled ? tm.routinePause : tm.routineResume,
-                      )}
-                      type="button"
-                    >
-                      <Icon
-                        icon={routine.enabled ? PauseIcon : PlayIcon}
-                        size={11}
-                      />
-                    </button>
-                  ) : null}
-                  <button
-                    aria-label={t(m.openRoomAria, { name: roomName })}
-                    className={LIVE_CENTER_HOVER_ICON_BTN}
-                    onClick={() => onJumpToRoom(roomId)}
-                    title={t(m.openRoomAria, { name: roomName })}
-                    type="button"
-                  >
-                    <Icon icon={ArrowUpRight01Icon} size={12} />
-                  </button>
+                  </span>
                 </span>
               </div>
             );

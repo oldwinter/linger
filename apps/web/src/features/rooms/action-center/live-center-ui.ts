@@ -13,9 +13,19 @@ export const LIVE_CENTER_MONO_META =
 export const LIVE_CENTER_ACTION_HEIGHT =
   "min-h-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10";
 
+export const LIVE_CENTER_HOVER_ACTION_FADE =
+  "bg-[linear-gradient(to_right,transparent,hsl(var(--town-accent))_18px)] pl-6";
+
+export const LIVE_CENTER_HOVER_ACTION_TRAY = [
+  "inline-flex items-center gap-0.5 rounded-md bg-popover p-px",
+  "shadow-sm ring-1 ring-border",
+].join(" ");
+
 export const LIVE_CENTER_HOVER_ICON_BTN = [
-  "flex size-6 items-center justify-center rounded-md text-muted-foreground",
-  "transition-colors hover:bg-background/80 hover:text-foreground disabled:opacity-40",
+  "flex size-6 items-center justify-center rounded-[5px] text-muted-foreground",
+  "transition-colors hover:bg-secondary hover:text-foreground",
+  "focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+  "disabled:opacity-40",
 ].join(" ");
 
 export const LIVE_CENTER_TOOLBAR_ICON_BTN = [

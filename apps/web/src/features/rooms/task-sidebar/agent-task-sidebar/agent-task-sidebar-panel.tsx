@@ -1269,7 +1269,7 @@ function WorkItemSidebarRow({
 
   return (
     <div
-      className="group/item relative flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 transition-colors hover:bg-accent has-[:focus-visible]:bg-accent"
+      className="group/item relative flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 transition-colors hover:bg-accent focus-within:bg-accent has-[[aria-expanded=true]]:bg-accent"
       data-item-number={item.number}
       data-testid={`agent-task-row-${item.id}`}
       role="listitem"
@@ -1308,7 +1308,7 @@ function WorkItemSidebarRow({
           className={cn(
             "ml-2 flex shrink-0 items-center gap-1.5",
             !isClosed &&
-              "group-hover/item:invisible group-focus-within/item:invisible",
+              "group-hover/item:invisible group-focus-within/item:invisible group-has-[[aria-expanded=true]]/item:invisible",
           )}
         >
           {showDot ? (
@@ -1332,37 +1332,39 @@ function WorkItemSidebarRow({
       </button>
 
       {!isClosed ? (
-        <span className="pointer-events-none absolute top-0.5 right-1 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_16px)] pl-5 opacity-0 transition-opacity group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100">
-          {!isRunningTask ? (
-            <button
-              aria-label={t(m.rowActionDone)}
-              className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground"
-              onClick={onDone}
-              title={t(m.rowActionDone)}
-              type="button"
-            >
-              <Icon icon={CheckmarkCircle02Icon} size={13} />
-            </button>
-          ) : null}
-          <ActionMenu
-            buttonClassName="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            items={snoozeItems}
-            label={t(m.rowActionSnooze)}
-            placement="bottom-end"
-            trigger={<Icon icon={AlarmClockIcon} size={13} />}
-          />
-          {!isRunningTask ? (
-            <button
-              aria-label={t(m.rowActionClose)}
-              className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground"
-              data-voice-close="true"
-              onClick={onClose}
-              title={t(m.rowActionClose)}
-              type="button"
-            >
-              <Icon icon={Cancel01Icon} size={13} />
-            </button>
-          ) : null}
+        <span className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-sm bg-[linear-gradient(to_right,transparent,hsl(var(--town-accent))_18px)] pr-1 pl-6 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100 group-has-[[aria-expanded=true]]/item:pointer-events-auto group-has-[[aria-expanded=true]]/item:opacity-100">
+          <span className="inline-flex items-center gap-0.5 rounded-md bg-popover p-px shadow-sm ring-1 ring-border">
+            {!isRunningTask ? (
+              <button
+                aria-label={t(m.rowActionDone)}
+                className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                onClick={onDone}
+                title={t(m.rowActionDone)}
+                type="button"
+              >
+                <Icon icon={CheckmarkCircle02Icon} size={13} />
+              </button>
+            ) : null}
+            <ActionMenu
+              buttonClassName="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              items={snoozeItems}
+              label={t(m.rowActionSnooze)}
+              placement="bottom-end"
+              trigger={<Icon icon={AlarmClockIcon} size={13} />}
+            />
+            {!isRunningTask ? (
+              <button
+                aria-label={t(m.rowActionClose)}
+                className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                data-voice-close="true"
+                onClick={onClose}
+                title={t(m.rowActionClose)}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={13} />
+              </button>
+            ) : null}
+          </span>
         </span>
       ) : null}
     </div>
