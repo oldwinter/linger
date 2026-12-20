@@ -5,15 +5,34 @@ package resourcemanager
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
-	"time"
+	"strconv"
+	"strings"
 
+	winprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winprocess"
 	"golang.org/x/sys/windows"
 
 	winproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-var windowsDaemonStartedNS = time.Now().UTC().UnixNano()
+const windowsFiletimeUnixOffsetTicks = 116444736000000000
+
+func windowsStartTokenToNS(token string) (int64, bool) {
+	ticks, err := strconv.ParseUint(strings.TrimPrefix(token, "windows:"), 10, 64)
+	if err != nil || ticks <= windowsFiletimeUnixOffsetTicks {
+		return 0, false
+	}
+	return int64(ticks-windowsFiletimeUnixOffsetTicks) * 100, true
+}
+
+func windowsStartNSToToken(startNS int64) (string, bool) {
+	if startNS <= 0 {
+		return "", false
+	}
+	ticks := uint64(startNS/100) + windowsFiletimeUnixOffsetTicks
+	return strconv.FormatUint(ticks, 10), ticks > windowsFiletimeUnixOffsetTicks
+}
 
 func sampleHostExtrasPlatform() hostExtras {
 	return hostExtras{
@@ -22,52 +41,127 @@ func sampleHostExtrasPlatform() hostExtras {
 }
 
 func scanHostProcessesPlatform() ([]rawOSProcess, error) {
-	exePath, _ := os.Executable()
-	cwd, _ := os.Getwd()
-	return []rawOSProcess{
-		{
-			PID:         os.Getpid(),
-			PPID:        os.Getppid(),
-			StartTimeNS: windowsDaemonStartedNS,
-			Name:        "linger-computer-daemon.exe",
-			ExecPath:    exePath,
-			CWD:         cwd,
-		},
-	}, nil
+	snapshot, err := winprocess.Snapshot(false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]rawOSProcess, 0, len(snapshot.Processes))
+	for _, entry := range snapshot.Processes {
+		identity, inspectErr := winprocess.Inspect(entry.PID)
+		if inspectErr != nil || identity == nil {
+			// Inspect filters out processes owned by another Windows SID and
+			// rejects exited/reused PIDs. Resource Manager is same-user only.
+			continue
+		}
+		startToken := strings.TrimPrefix(identity.StartTime, "windows:")
+		startNS, ok := windowsStartTokenToNS(startToken)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			name = filepath.Base(strings.TrimSpace(entry.Command))
+		}
+		rec := rawOSProcess{
+			PID:            entry.PID,
+			PPID:           entry.PPID,
+			PGID:           entry.PID,
+			StartTimeNS:    startNS,
+			StartToken:     startToken,
+			Name:           name,
+			MemoryBytes:    max(entry.MemoryBytes, 0),
+			CPUTimeNS:      entry.CPUTimeNS,
+			Env:            entry.Environment,
+			EnvReadFailed:  !entry.EnvironmentKnown,
+			EnvTagConflict: entry.EnvironmentConflict,
+		}
+		if entry.Command != "" {
+			rec.Args = []string{entry.Command}
+		}
+		out = append(out, rec)
+	}
+	return out, nil
 }
 
 func isPIDAlivePlatform(pid int) bool {
 	if pid <= 1 {
 		return false
 	}
-	proc, err := os.FindProcess(pid)
-	return err == nil && proc != nil
+	identity, err := winprocess.Inspect(pid)
+	if err == nil && identity != nil {
+		return true
+	}
+	present, presentErr := winprocess.Exists(pid)
+	if presentErr != nil {
+		// A process-table read failure is not proof of exit. Keep foreign
+		// daemon protection enabled rather than risking a sibling kill.
+		return true
+	}
+	return present
 }
 
 func lookupProcessStartTimeMsPlatform(pid int) (int64, bool) {
-	if pid != os.Getpid() {
-		return 0, false
-	}
-	var creation, exit, kernel, user windows.Filetime
-	if err := windows.GetProcessTimes(windows.CurrentProcess(), &creation, &exit, &kernel, &user); err == nil {
-		if ns := creation.Nanoseconds(); ns > 0 {
-			return ns / 1_000_000, true
+	identity, err := winprocess.Inspect(pid)
+	if err == nil && identity != nil {
+		if startNS, ok := windowsStartTokenToNS(identity.StartTime); ok {
+			return startNS / 1_000_000, true
 		}
-	}
-	if windowsDaemonStartedNS > 0 {
-		return windowsDaemonStartedNS / 1_000_000, true
 	}
 	return 0, false
 }
 
 func lookupSingleProcessBasicPlatform(pid int) (int64, string, int64, bool) {
-	if pid == os.Getpid() {
-		return windowsDaemonStartedNS, "", 0, true
+	identity, err := winprocess.Inspect(pid)
+	if err != nil || identity == nil {
+		return 0, "", 0, false
 	}
-	return 0, "", 0, false
+	startNS, ok := windowsStartTokenToNS(identity.StartTime)
+	if !ok {
+		return 0, "", 0, false
+	}
+	return startNS, strings.TrimPrefix(identity.StartTime, "windows:"), 0, true
 }
 
-func inspectLiveProcessPlatform(int) (rawOSProcess, bool) {
+func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
+	snapshot, err := winprocess.Snapshot(false)
+	if err != nil {
+		return rawOSProcess{}, false
+	}
+	for _, entry := range snapshot.Processes {
+		if entry.PID != pid {
+			continue
+		}
+		identity, inspectErr := winprocess.Inspect(pid)
+		if inspectErr != nil || identity == nil {
+			return rawOSProcess{}, false
+		}
+		startToken := strings.TrimPrefix(identity.StartTime, "windows:")
+		startNS, ok := windowsStartTokenToNS(startToken)
+		if !ok || entry.Created != "" && entry.Created != startToken {
+			return rawOSProcess{}, false
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			name = filepath.Base(strings.TrimSpace(entry.Command))
+		}
+		rec := rawOSProcess{
+			PID:            entry.PID,
+			PPID:           entry.PPID,
+			PGID:           entry.PID,
+			StartTimeNS:    startNS,
+			StartToken:     startToken,
+			Name:           name,
+			MemoryBytes:    max(entry.MemoryBytes, 0),
+			CPUTimeNS:      entry.CPUTimeNS,
+			Env:            entry.Environment,
+			EnvReadFailed:  !entry.EnvironmentKnown,
+			EnvTagConflict: entry.EnvironmentConflict,
+		}
+		if entry.Command != "" {
+			rec.Args = []string{entry.Command}
+		}
+		return rec, true
+	}
 	return rawOSProcess{}, false
 }
 
@@ -75,24 +169,27 @@ func probeProcessIdentityPlatform(pid int, expectedStartNS int64) winproc.Proces
 	if pid <= 1 || expectedStartNS <= 0 {
 		return winproc.ProbeUnknown
 	}
-	if pid == os.Getpid() {
-		if expectedStartNS == windowsDaemonStartedNS {
-			return winproc.ProbeAlive
+	identity, err := winprocess.Inspect(pid)
+	if err != nil || identity == nil {
+		present, presentErr := winprocess.Exists(pid)
+		if presentErr != nil || present {
+			return winproc.ProbeUnknown
 		}
 		return winproc.ProbeExited
 	}
-	return winproc.ProbeUnknown
+	actual, ok := windowsStartTokenToNS(identity.StartTime)
+	if !ok {
+		return winproc.ProbeUnknown
+	}
+	if actual == expectedStartNS {
+		return winproc.ProbeAlive
+	}
+	return winproc.ProbeExited
 }
 
 func verifyProcessIdentityPlatform(pid int, expectedStartNS int64) bool {
-	if pid <= 1 || expectedStartNS <= 0 {
-		return false
-	}
-	if pid == os.Getpid() {
-		return expectedStartNS == windowsDaemonStartedNS
-	}
-	proc, err := os.FindProcess(pid)
-	return err == nil && proc != nil
+	status := probeProcessIdentityPlatform(pid, expectedStartNS)
+	return status == winproc.ProbeAlive
 }
 
 func signalVerifiedProcessAtomicPlatform(
@@ -101,11 +198,22 @@ func signalVerifiedProcessAtomicPlatform(
 	force bool,
 	runCritical func(send func() error) error,
 ) error {
-	if !verifyProcessIdentityPlatform(pid, startNS) {
+	startToken, ok := windowsStartNSToToken(startNS)
+	if !ok {
 		return ErrIdentityMismatch
 	}
+	handle, identity, err := winprocess.OpenMatching(winprocess.Identity{
+		PID:            pid,
+		ProcessGroupID: pid,
+		StartTime:      "windows:" + startToken,
+	}, windows.PROCESS_TERMINATE)
+	if err != nil || identity == nil || handle == 0 {
+		return ErrIdentityMismatch
+	}
+	defer windows.CloseHandle(handle)
 	send := func() error {
-		return signalProcessPlatform(pid, force)
+		_ = force // Windows termination is always forceful at the process boundary.
+		return windows.TerminateProcess(handle, 1)
 	}
 	if runCritical != nil {
 		return runCritical(send)
@@ -117,9 +225,14 @@ func signalProcessPlatform(pid int, _ bool) error {
 	if pid <= 1 || pid == os.Getpid() {
 		return errors.New("refusing to terminate protected pid")
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return err
+	identity, err := winprocess.Inspect(pid)
+	if err != nil || identity == nil {
+		return errors.New("process is unavailable or not owned by the current user")
 	}
-	return proc.Kill()
+	handle, matched, err := winprocess.OpenMatching(*identity, windows.PROCESS_TERMINATE)
+	if err != nil || matched == nil || handle == 0 {
+		return errors.New("process identity changed before termination")
+	}
+	defer windows.CloseHandle(handle)
+	return windows.TerminateProcess(handle, 1)
 }
