@@ -11,9 +11,18 @@ import { lazy, Suspense, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { openKitchenHandoffMessages as hm } from "./handoff-lingerx/open-kitchen-handoff.messages";
+import { resolveWaitingAnchorIso } from "./handoff-lingerx/takeover-elapsed";
+import {
+  OpenKitchenErrorRecoveryCard,
+  TakeoverElapsedPill,
+  TakeoverHandoffBar,
+  TakeoverResumingBanner,
+} from "./handoff-lingerx/takeover-handoff-controls";
 import { openKitchenMessages as m } from "./open-kitchen.messages";
 import {
   blockerDescription,
@@ -21,8 +30,8 @@ import {
   OpenKitchenCursorOverlay,
 } from "./open-kitchen-shared";
 import {
+  dismissOpenKitchenError,
   refreshOpenKitchenSnapshot,
-  resumeOpenKitchenTakeover,
   sanitizeOpenKitchenFrameDataUrl,
   selectOpenKitchenSession,
   startOpenKitchenTakeover,
@@ -50,6 +59,7 @@ export interface OpenKitchenInlineViewportProps {
   readonly agentId?: string;
   readonly className?: string;
   readonly onEmergencyStop?: () => Promise<void> | void;
+  readonly onSendHandoffNote?: (note: string) => Promise<void> | void;
   readonly roomId?: string;
   readonly runRef?: string;
   readonly variant: "dock" | "panel";
@@ -65,6 +75,7 @@ export function OpenKitchenInlineViewport({
   agentId,
   className,
   onEmergencyStop,
+  onSendHandoffNote,
   roomId,
   runRef,
   variant,
@@ -84,6 +95,7 @@ export function OpenKitchenInlineViewport({
       airgapEnabled={snapshot.airgapEnabled}
       className={className}
       onEmergencyStop={onEmergencyStop}
+      onSendHandoffNote={onSendHandoffNote}
       session={session}
       variant={variant}
     />
@@ -94,26 +106,27 @@ export function OpenKitchenViewportCard({
   airgapEnabled,
   className,
   onEmergencyStop,
+  onSendHandoffNote,
   session,
   variant,
 }: {
   readonly airgapEnabled: boolean;
   readonly className?: string;
   readonly onEmergencyStop?: () => Promise<void> | void;
+  readonly onSendHandoffNote?: (note: string) => Promise<void> | void;
   readonly session: OpenKitchenSessionView;
   readonly variant: "dock" | "panel";
 }) {
   const t = useT();
+  const simple = Boolean(useInterfaceMode()?.simple);
   const [expanded, setExpanded] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [takeoverPending, setTakeoverPending] = useState(false);
-  const [resumePending, setResumePending] = useState(false);
   const [installSize, setInstallSize] = useState<number | null>(null);
   const [installingPack, setInstallingPack] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const stoppingRef = useRef(false);
   const takeoverPendingRef = useRef(false);
-  const resumePendingRef = useRef(false);
   const installingPackRef = useRef(false);
 
   const isActive =
@@ -123,8 +136,10 @@ export function OpenKitchenViewportCard({
     session.state === "resuming";
   const isNeedsTakeover = session.state === "needs_takeover";
   const isTakingOver = session.state === "user_taking_over";
+  const isResuming = session.state === "resuming";
   const isPackRequired = session.state === "pack_required";
   const isAirgapBlocked = session.state === "airgap_blocked";
+  const isError = session.state === "error";
 
   const optionalPacks =
     typeof window !== "undefined"
@@ -167,22 +182,6 @@ export function OpenKitchenViewportCard({
     } finally {
       takeoverPendingRef.current = false;
       setTakeoverPending(false);
-    }
-  }
-
-  async function handleResumeTakeover() {
-    if (resumePendingRef.current || resumePending) return;
-    resumePendingRef.current = true;
-    setResumePending(true);
-    setErrorText(null);
-    try {
-      const res = await resumeOpenKitchenTakeover(session.sessionId);
-      if (!res.ok) {
-        setErrorText(t(m.actionErrorGeneric));
-      }
-    } finally {
-      resumePendingRef.current = false;
-      setResumePending(false);
     }
   }
 
@@ -325,14 +324,38 @@ export function OpenKitchenViewportCard({
     );
   }
 
+  if (isError) {
+    return (
+      <OpenKitchenErrorRecoveryCard
+        className={className}
+        errorMessage={session.errorMessage}
+        onDismiss={() =>
+          dismissOpenKitchenError(session.sessionId, session.updatedAt)
+        }
+        onRetry={async () => {
+          await refreshOpenKitchenSnapshot();
+        }}
+        simple={simple}
+        variant={variant}
+      />
+    );
+  }
+
   const displayTitle = session.pageTitle || t(m.defaultPageTitle);
   const displayDomain = session.domain || session.displayUrl || "";
+  const waitingAnchorIso = resolveWaitingAnchorIso(session);
+  const takeoverCount =
+    !simple &&
+    typeof session.takeoverCount === "number" &&
+    session.takeoverCount > 0
+      ? session.takeoverCount
+      : null;
 
   return (
     <>
       <div
         className={cn(
-          "overflow-hidden rounded-xl border bg-card shadow-xs transition-colors",
+          "overflow-hidden rounded-xl border bg-card shadow-xs transition-colors motion-reduce:transition-none",
           isNeedsTakeover
             ? "border-(--app-status-warning-border)/60"
             : "border-border",
@@ -349,12 +372,14 @@ export function OpenKitchenViewportCard({
             <span
               aria-hidden="true"
               className={cn(
-                "size-2 shrink-0 rounded-full",
+                "size-2 shrink-0 rounded-full transition-colors motion-reduce:transition-none",
                 isTakingOver
                   ? "bg-emerald-500"
                   : isNeedsTakeover
-                    ? "bg-amber-500 motion-safe:animate-pulse"
-                    : "bg-emerald-500 motion-safe:animate-pulse",
+                    ? "bg-amber-500"
+                    : isResuming
+                      ? "bg-app-muted"
+                      : "bg-emerald-500",
               )}
             />
             <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground ring-1 ring-border">
@@ -370,20 +395,30 @@ export function OpenKitchenViewportCard({
                 {displayDomain || t(m.liveViewTitle)}
               </span>
             </span>
-            <span
-              className="hidden min-w-0 truncate text-2xs text-app-muted sm:inline"
-              data-testid="open-kitchen-title"
-              title={displayTitle}
-            >
-              {displayTitle}
-            </span>
+            {!simple ? (
+              <span
+                className="hidden min-w-0 truncate text-2xs text-app-muted sm:inline"
+                data-testid="open-kitchen-title"
+                title={displayTitle}
+              >
+                {displayTitle}
+              </span>
+            ) : null}
+            {takeoverCount !== null ? (
+              <span
+                className="hidden shrink-0 rounded-md bg-card px-1.5 py-0.5 font-mono text-[10px] text-app-subtle tabular-nums ring-1 ring-border sm:inline"
+                data-testid="open-kitchen-takeover-count"
+              >
+                {t(hm.takeoverCountBadge, { count: takeoverCount })}
+              </span>
+            ) : null}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
             {isActive ? (
               <button
                 aria-label={t(m.emergencyStopAria)}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-destructive px-2 text-2xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-60"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-destructive px-2 text-2xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-60 motion-reduce:transition-none"
                 data-testid="open-kitchen-emergency-stop"
                 disabled={stopping}
                 onClick={() => void handleStop()}
@@ -416,6 +451,7 @@ export function OpenKitchenViewportCard({
                 : "aspect-video w-full",
             )}
             data-testid="open-kitchen-pip-expand"
+            data-voice-risk="never"
             onClick={() => setExpanded(true)}
             type="button"
           >
@@ -433,7 +469,7 @@ export function OpenKitchenViewportCard({
               </div>
             )}
             <OpenKitchenCursorOverlay compact cursor={session.cursor} />
-            <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-md bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground opacity-0 shadow-sm ring-1 ring-border transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
+            <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-md bg-card px-1.5 py-0.5 text-2xs font-medium text-foreground opacity-0 shadow-sm ring-1 ring-border transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
               <Icon icon={ArrowExpand01Icon} size={10} />
               <span>{t(m.expandViewHint)}</span>
             </span>
@@ -448,7 +484,7 @@ export function OpenKitchenViewportCard({
               >
                 {session.stepSummary || t(m.defaultStepBrowsing)}
               </p>
-              {session.displayUrl ? (
+              {!simple && session.displayUrl ? (
                 <p
                   className="mt-0.5 truncate text-2xs text-app-muted"
                   data-testid="open-kitchen-sanitized-url"
@@ -469,9 +505,15 @@ export function OpenKitchenViewportCard({
                     <Icon icon={blockerIcon(session.blocker)} size={12} />
                   </span>
                   <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-foreground">
-                      {t(m.takeoverCardTitle)}
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <p className="text-xs font-semibold text-foreground">
+                        {t(m.takeoverCardTitle)}
+                      </p>
+                      <TakeoverElapsedPill
+                        anchorIso={waitingAnchorIso}
+                        mode="waiting"
+                      />
+                    </div>
                     <p className="mt-0.5 text-2xs leading-4 text-app-muted">
                       {blockerDescription(t, session.blocker)}
                     </p>
@@ -480,6 +522,7 @@ export function OpenKitchenViewportCard({
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                   <Button
                     data-testid="open-kitchen-takeover-start"
+                    data-voice-risk="never"
                     disabled={takeoverPending}
                     onClick={() => void handleStartTakeover()}
                     size="compact"
@@ -490,6 +533,7 @@ export function OpenKitchenViewportCard({
                       : t(m.takeoverAction)}
                   </Button>
                   <Button
+                    data-voice-risk="never"
                     onClick={() => setExpanded(true)}
                     size="compact"
                     tone="ghost"
@@ -501,42 +545,52 @@ export function OpenKitchenViewportCard({
               </div>
             ) : isTakingOver ? (
               <div
-                className="rounded-lg border border-border bg-app-status-success-surface p-2.5"
+                className="rounded-lg border border-(--app-status-success-border)/50 bg-app-status-success-surface p-2.5"
                 data-testid="open-kitchen-taking-over-card"
                 role="status"
               >
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-                  <Icon
-                    className="text-app-status-success-text"
-                    icon={CheckmarkCircle02Icon}
-                    size={14}
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <Icon
+                      className="text-app-status-success-text"
+                      icon={CheckmarkCircle02Icon}
+                      size={14}
+                    />
+                    <span>{t(m.takeoverActiveTitle)}</span>
+                  </div>
+                  <TakeoverElapsedPill
+                    anchorIso={waitingAnchorIso}
+                    mode="taking_over"
                   />
-                  <span>{t(m.takeoverActiveTitle)}</span>
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  <Button
-                    data-testid="open-kitchen-takeover-resume"
-                    disabled={resumePending}
-                    onClick={() => void handleResumeTakeover()}
-                    size="compact"
-                    tone="primary"
-                  >
-                    {resumePending
-                      ? t(m.takeoverResuming)
-                      : t(m.takeoverResumeAction)}
-                  </Button>
-                  <Button
-                    onClick={() => setExpanded(true)}
-                    size="compact"
-                    tone="subtle"
-                  >
-                    {t(m.takeoverOpenInteractive)}
-                  </Button>
-                </div>
+                <TakeoverHandoffBar
+                  extraAction={
+                    <Button
+                      data-voice-risk="never"
+                      onClick={() => setExpanded(true)}
+                      size="compact"
+                      tone="subtle"
+                    >
+                      {t(m.takeoverOpenInteractive)}
+                    </Button>
+                  }
+                  layout="dock"
+                  onSendHandoffNote={onSendHandoffNote}
+                  primaryButtonTestId="open-kitchen-takeover-resume"
+                  sessionId={session.sessionId}
+                  sessionState={session.state}
+                  simple={simple}
+                />
               </div>
+            ) : isResuming ? (
+              <TakeoverResumingBanner
+                domain={displayDomain || undefined}
+                simple={simple}
+              />
             ) : (
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
+                  data-voice-risk="never"
                   onClick={() => setExpanded(true)}
                   size="compact"
                   tone="subtle"
@@ -547,6 +601,7 @@ export function OpenKitchenViewportCard({
                 {session.canTakeOver ? (
                   <Button
                     data-testid="open-kitchen-voluntary-takeover"
+                    data-voice-risk="never"
                     disabled={takeoverPending}
                     onClick={() => void handleStartTakeover()}
                     size="compact"
@@ -573,6 +628,7 @@ export function OpenKitchenViewportCard({
             airgapEnabled={airgapEnabled}
             onClose={() => setExpanded(false)}
             onEmergencyStop={onEmergencyStop}
+            onSendHandoffNote={onSendHandoffNote}
             session={session}
           />
         </Suspense>

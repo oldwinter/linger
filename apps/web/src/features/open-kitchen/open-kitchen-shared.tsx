@@ -85,11 +85,11 @@ export function OpenKitchenCursorOverlay({
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-1/2 transition-all duration-200 ease-out"
+      className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-1/2 transition-all duration-200 ease-out motion-reduce:transition-none"
       data-testid="open-kitchen-cursor-highlight"
       style={{ left: `${leftPct}%`, top: `${topPct}%` }}
     >
-      <span className="absolute -inset-2 rounded-full bg-amber-500/20 ring-2 ring-amber-500 motion-safe:animate-ping" />
+      <span className="absolute -inset-1.5 rounded-full bg-amber-500/15 ring-2 ring-amber-500/80" />
       <span className="relative flex size-5 items-center justify-center rounded-full bg-card text-amber-500 shadow-md ring-2 ring-amber-500">
         <Icon icon={Cursor01Icon} size={compact ? 11 : 12} />
       </span>

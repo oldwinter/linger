@@ -8,7 +8,7 @@ import {
 import { OpenKitchenInlineViewport } from "./open-kitchen-viewport";
 
 export interface RoomOpenKitchenDockEntry {
-  readonly agent: { readonly id: string };
+  readonly agent: { readonly display_name?: string; readonly id: string };
   readonly runId?: string;
   readonly runtimeStatus?: {
     readonly runStatus: TeamHubRunStatus;
@@ -34,6 +34,10 @@ export interface RoomOpenKitchenDockContext {
     idempotencyKey: string,
   ) => Promise<unknown>;
   readonly entries: readonly RoomOpenKitchenDockEntry[];
+  readonly onSendHandoffNote?: (
+    note: string,
+    agent?: { readonly display_name: string; readonly id: string },
+  ) => Promise<void> | void;
   readonly roomId?: string;
   readonly standalone: boolean;
 }
@@ -48,7 +52,8 @@ export function RoomOpenKitchenDockSlot({
 }: {
   readonly dock: RoomOpenKitchenDockContext;
 }) {
-  const { cancelRoomRun, entries, roomId, standalone } = dock;
+  const { cancelRoomRun, entries, onSendHandoffNote, roomId, standalone } =
+    dock;
   const { snapshot } = useOpenKitchenSnapshot();
   const activeRun = entries.find(isLiveEntry);
   const session = selectOpenKitchenSession(snapshot, {
@@ -69,6 +74,21 @@ export function RoomOpenKitchenDockSlot({
         }
       : undefined;
 
+  const targetAgentEntry =
+    (session.agentId
+      ? entries.find((entry) => entry.agent.id === session.agentId)
+      : undefined) ?? activeRun;
+  const targetAgent =
+    targetAgentEntry?.agent.display_name !== undefined
+      ? {
+          display_name: targetAgentEntry.agent.display_name,
+          id: targetAgentEntry.agent.id,
+        }
+      : undefined;
+  const handleSendHandoffNote = onSendHandoffNote
+    ? (note: string) => onSendHandoffNote(note, targetAgent)
+    : undefined;
+
   return (
     <div
       className="@container relative room-readable pb-1"
@@ -77,6 +97,7 @@ export function RoomOpenKitchenDockSlot({
       <OpenKitchenInlineViewport
         agentId={activeRun?.agent.id}
         onEmergencyStop={handleEmergencyStop}
+        onSendHandoffNote={handleSendHandoffNote}
         roomId={roomId}
         runRef={activeRun?.runId}
         variant="dock"
