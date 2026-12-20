@@ -643,13 +643,27 @@ describe("Wave 2B/3 desktop release integration", () => {
 
     expect(actionYml.inputs["package-profile"]?.default).toBe("offline-full");
     expect(actionYml.inputs["emit-offline-full"]?.default).toBe("false");
+    expect(actionYml.inputs["companion-offline-full"]?.default).toBe("false");
 
     for (const jobName of ["build", "build-linux", "build-win32"]) {
       const buildStep = releaseYml.jobs[jobName]?.steps?.find(
         (step) => step.uses === "./.github/actions/desktop-build",
       );
       expect(buildStep?.with?.["package-profile"]).toBe("slim");
-      expect(buildStep?.with?.["emit-offline-full"]).toBe("true");
+    }
+    const linuxStep = releaseYml.jobs["build-linux"]?.steps?.find(
+      (step) => step.uses === "./.github/actions/desktop-build",
+    );
+    expect(linuxStep?.with?.["emit-offline-full"]).toBe("true");
+    for (const jobName of [
+      "build-darwin-offline-full",
+      "build-win32-offline-full",
+    ]) {
+      const companionStep = releaseYml.jobs[jobName]?.steps?.find(
+        (step) => step.uses === "./.github/actions/desktop-build",
+      );
+      expect(companionStep?.with?.["package-profile"]).toBe("offline-full");
+      expect(companionStep?.with?.["companion-offline-full"]).toBe("true");
     }
 
     const webInstallerJob = releaseYml.jobs["build-web-installer"];
@@ -687,6 +701,8 @@ describe("Wave 2B/3 desktop release integration", () => {
     );
 
     const releaseJob = releaseYml.jobs.release;
+    expect(releaseJob?.needs).toContain("build-darwin-offline-full");
+    expect(releaseJob?.needs).toContain("build-win32-offline-full");
     expect(releaseJob?.needs).toContain("build-web-installer");
     expect(releaseJob?.needs).toContain("build-android");
     expect(releaseJob?.needs).toContain("build-android-offline-full");

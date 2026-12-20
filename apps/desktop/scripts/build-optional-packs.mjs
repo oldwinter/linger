@@ -14,7 +14,7 @@
 //     [--output DIR] \
 //     [--voice-dir DIR] [--computer-use-dir DIR] [--windows-shell-dir DIR] \
 //     [--from-workspace] [--compare]
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import {
@@ -152,9 +152,23 @@ async function listSortedFiles(rootDir, rel = "") {
   return out;
 }
 
+let cachedZstdCliAvailable;
+
+async function hasZstdCli() {
+  if (cachedZstdCliAvailable !== undefined) return cachedZstdCliAvailable;
+  try {
+    await execFileAsync("zstd", ["--version"], { windowsHide: true });
+    cachedZstdCliAvailable = true;
+  } catch {
+    cachedZstdCliAvailable = false;
+  }
+  return cachedZstdCliAvailable;
+}
+
 /**
  * Streams `sourceDir` deterministically into a `.tar.zst` or `.tar.gz` archive
- * without requiring external `tar` or `zstd` CLI tools.
+ * using multi-threaded `zstd` CLI when available, falling back to Node's
+ * built-in `node:zlib` streams with zero external dependencies.
  */
 export async function createDeterministicPackArchive(
   sourceDir,
@@ -194,19 +208,6 @@ export async function createDeterministicPackArchive(
     yield Buffer.alloc(1024, 0);
   }
 
-  // Omit ZSTD_c_nbWorkers here: Node 26.5.0's ZstdCompress can throw
-  // ERR_STREAM_PUSH_AFTER_EOF when flushing multi-worker streams concurrently.
-  // Parallelism across packs is handled by Promise.all() in the caller.
-  const encoder =
-    format === "tar.zst"
-      ? createZstdCompress({
-          params: {
-            [zlib.constants.ZSTD_c_compressionLevel]: 12,
-            [zlib.constants.ZSTD_c_windowLog]: 24,
-          },
-        })
-      : createGzip({ level: 6 });
-
   const digest = createHash("sha256");
   let packedBytes = 0;
   const hashMeter = new Transform({
@@ -218,7 +219,55 @@ export async function createDeterministicPackArchive(
     },
   });
   const sink = createWriteStream(destinationPath, { mode: 0o644 });
-  await pipeline(Readable.from(generateTarStream()), encoder, hashMeter, sink);
+
+  if (format === "tar.zst" && (await hasZstdCli())) {
+    const zstdProc = spawn("zstd", ["-12", "--long=24", "-T0", "-q", "-c"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stderrText = "";
+    zstdProc.stderr.on("data", (chunk) => {
+      stderrText += chunk.toString("utf8");
+    });
+    const exitPromise = new Promise((resolve, reject) => {
+      zstdProc.once("error", reject);
+      zstdProc.once("close", (code, signal) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `zstd CLI exited with ${signal ? `signal ${signal}` : `code ${code}`}: ${stderrText.trim()}`,
+            ),
+          );
+        }
+      });
+    });
+    await Promise.all([
+      pipeline(Readable.from(generateTarStream()), zstdProc.stdin),
+      pipeline(zstdProc.stdout, hashMeter, sink),
+      exitPromise,
+    ]);
+  } else {
+    // Omit ZSTD_c_nbWorkers here: Node 26.5.0's ZstdCompress can throw
+    // ERR_STREAM_PUSH_AFTER_EOF when flushing multi-worker streams concurrently.
+    // Parallelism across packs is handled by Promise.all() in the caller.
+    const encoder =
+      format === "tar.zst"
+        ? createZstdCompress({
+            params: {
+              [zlib.constants.ZSTD_c_compressionLevel]: 12,
+              [zlib.constants.ZSTD_c_windowLog]: 24,
+            },
+          })
+        : createGzip({ level: 6 });
+    await pipeline(
+      Readable.from(generateTarStream()),
+      encoder,
+      hashMeter,
+      sink,
+    );
+  }
   return {
     filePath: destinationPath,
     sha256: digest.digest("hex"),

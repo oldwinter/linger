@@ -326,10 +326,14 @@ class FastPackagingHelpersTest(unittest.TestCase):
                 out_idx = cmd.index("-o") + 1
                 with open(cmd[out_idx], "wb") as out:
                     out.write(b"ULMO")
+            elif cmd[:4] == ("diskutil", "image", "create", "from"):
+                with open(cmd[-1], "wb") as out:
+                    out.write(b"ULMO")
 
         with (
             mock.patch.object(self.mac, "hdiutil_available", return_value=True),
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/venv/python3"),
+            mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
             mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
@@ -343,6 +347,21 @@ class FastPackagingHelpersTest(unittest.TestCase):
         self.assertEqual(len(dsstore_calls[0]), 6)
         self.assertTrue(dsstore_calls[0][4].isdigit())
         self.assertTrue(dsstore_calls[0][5].isdigit())
+        self.assertTrue(
+            any(c[:4] == ("diskutil", "image", "create", "from") and "ULMO" in c for c in calls)
+        )
+
+        calls.clear()
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/venv/python3"),
+            mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=False),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount"),
+            mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
+        ):
+            self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
         self.assertTrue(any(c[:2] == ("hdiutil", "convert") and "ULMO" in c for c in calls))
 
 

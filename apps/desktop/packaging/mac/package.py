@@ -784,6 +784,49 @@ def _detach_dmg_mount(mountpoint, attempts=5):
         time.sleep(attempt)
 
 
+def _diskutil_supports_image_create():
+    """Returns True on macOS 26+ where DiskImages2 `diskutil image create` exists."""
+    if sys.platform != "darwin" or not shutil.which("diskutil"):
+        return False
+    probe = subprocess.run(
+        ["diskutil", "image", "create", "--help"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
+def _convert_to_ulmo(source, output):
+    """Converts a DMG image to ULMO using fast DiskImages2 diskutil when available."""
+    if os.path.exists(output):
+        os.remove(output)
+    if _diskutil_supports_image_create():
+        run(
+            "diskutil",
+            "image",
+            "create",
+            "from",
+            "--format",
+            "ULMO",
+            source,
+            output,
+            stdout=subprocess.DEVNULL,
+        )
+        return
+    run(
+        "hdiutil",
+        "convert",
+        source,
+        "-format",
+        "ULMO",
+        "-ov",
+        "-o",
+        output,
+        stdout=subprocess.DEVNULL,
+    )
+
+
 def build_dmg_ulmo(stage, workdir, output, volume_name):
     """Builds an LZMA-compressed ULMO DMG natively with macOS hdiutil.
 
@@ -812,7 +855,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
             for f in files
             if not os.path.islink(os.path.join(root, f))
         )
-        size_mb = max(64, (size * 15 // 10) // (1024 * 1024) + 128)
+        size_mb = max(64, (size * 12 // 10) // (1024 * 1024) + 64)
         rw_dmg = os.path.join(workdir, "rw-layout.dmg")
         mountpoint = tempfile.mkdtemp(prefix="linger-dmg-mnt-", dir=workdir)
         try:
@@ -865,17 +908,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                 )
             finally:
                 _detach_dmg_mount(mountpoint)
-            run(
-                "hdiutil",
-                "convert",
-                rw_dmg,
-                "-format",
-                "ULMO",
-                "-ov",
-                "-o",
-                output,
-                stdout=subprocess.DEVNULL,
-            )
+            _convert_to_ulmo(rw_dmg, output)
         finally:
             if os.path.exists(rw_dmg):
                 os.remove(rw_dmg)

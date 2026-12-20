@@ -50,6 +50,9 @@ inputs:
   emit-offline-full:
     description: When true with package-profile=slim, also emit companion offline-full installers without recompiling.
     default: "false"
+  companion-offline-full:
+    description: When true with package-profile=offline-full, emit only the companion -offline-full installer in a dedicated parallel job.
+    default: "false"
 
 runs:
   using: composite
@@ -120,7 +123,8 @@ runs:
           packages/*/node_modules
           contracts/generated/typescript/node_modules
         key: node-modules-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'patches/**', 'package.json', 'apps/*/package.json', 'packages/*/package.json', 'contracts/generated/typescript/package.json') }}
-    - uses: actions/cache/restore@v6
+    - id: pnpm-verified
+      uses: actions/cache/restore@v6
       with:
         path: ${{ steps.versions.outputs.pnpm-verified }}
         key: pnpm-verified-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', '.npmrc', 'package.json') }}
@@ -183,9 +187,10 @@ runs:
           --fetch-timeout=120000 \
           --fetch-retry-mintimeout=5000 \
           --fetch-retry-maxtimeout=60000
-    # Populate the macOS node_modules cache when missing (CI only seeds Linux).
+    # Populate macOS node_modules and pnpm-verified caches when missing
+    # (CI only seeds Linux); only primary slim jobs write to avoid races.
     - uses: actions/cache/save@v6
-      if: runner.os == 'macOS' && steps.node-modules.outputs.cache-hit != 'true'
+      if: runner.os == 'macOS' && inputs.companion-offline-full != 'true' && steps.node-modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules
@@ -193,6 +198,11 @@ runs:
           packages/*/node_modules
           contracts/generated/typescript/node_modules
         key: ${{ steps.node-modules.outputs.cache-primary-key }}
+    - uses: actions/cache/save@v6
+      if: runner.os == 'macOS' && inputs.companion-offline-full != 'true' && steps.pnpm-verified.outputs.cache-hit != 'true'
+      with:
+        path: ${{ steps.versions.outputs.pnpm-verified }}
+        key: ${{ steps.pnpm-verified.outputs.cache-primary-key }}
     # Dedicated prod-only pnpm store for `pnpm --filter @linger/node-services deploy`
     # so cross-target native runtime externals resolve offline in seconds.
     - uses: actions/cache@v6
@@ -374,16 +384,17 @@ runs:
         LINGER_MACOS_DMG_FORMAT: ${{ runner.os == 'macOS' && 'ulmo' || 'auto' }}
         LINGER_PACKAGE_PROFILE: ${{ inputs.package-profile }}
         LINGER_EMIT_OFFLINE_FULL: ${{ inputs.emit-offline-full }}
+        LINGER_COMPANION_OFFLINE_FULL: ${{ inputs.companion-offline-full }}
       run: scripts/ci/desktop-release.sh build ${{ inputs.target }}
     - name: Prune unused Go build cache entries
-      if: success() && steps.gobuild.outputs.cache-hit != 'true'
+      if: success() && inputs.companion-offline-full != 'true' && steps.gobuild.outputs.cache-hit != 'true'
       shell: bash
       run: |
         if [ -d ~/.cache/go-build ]; then
           find ~/.cache/go-build -type f -mmin +60 -delete
         fi
     - uses: actions/cache/save@v6
-      if: ${{ !cancelled() && steps.gobuild.outputs.cache-hit != 'true' }}
+      if: ${{ !cancelled() && inputs.companion-offline-full != 'true' && steps.gobuild.outputs.cache-hit != 'true' }}
       with:
         path: ~/.cache/go-build
         key: ${{ steps.gobuild.outputs.cache-primary-key }}
@@ -393,17 +404,19 @@ runs:
       run: |
         set -euo pipefail
         cd "$RELEASE_OUT/assets"
-        files=("LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz")
-        if [ -f "LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" ]; then
-          files+=("LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg")
-        fi
-        if [ -f "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" ]; then
-          files+=("LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst")
-        fi
-        if command -v sha256sum >/dev/null 2>&1; then
-          sha256sum "${files[@]}" > macos-arm64.sha256
-        else
-          shasum -a 256 "${files[@]}" > macos-arm64.sha256
+        if [ "${{ inputs.companion-offline-full }}" != "true" ]; then
+          files=("LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz")
+          if [ -f "LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" ]; then
+            files+=("LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg")
+          fi
+          if [ -f "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" ]; then
+            files+=("LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst")
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${files[@]}" > macos-arm64.sha256
+          else
+            shasum -a 256 "${files[@]}" > macos-arm64.sha256
+          fi
         fi
         if [ "$RUNNER_OS" = "macOS" ]; then
           for dmg in "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg"; do
@@ -417,7 +430,7 @@ runs:
           done
         fi
     - name: Record Linux package digest
-      if: inputs.target == 'linux-x64'
+      if: inputs.target == 'linux-x64' && inputs.companion-offline-full != 'true'
       shell: bash
       run: |
         cd "$RELEASE_OUT/assets"
@@ -427,7 +440,7 @@ runs:
         fi
         sha256sum "${files[@]}" > linux-x64.sha256
     - name: Record Windows Setup digest
-      if: inputs.target == 'win32-x64'
+      if: inputs.target == 'win32-x64' && inputs.companion-offline-full != 'true'
       shell: bash
       run: |
         cd "$RELEASE_OUT/assets"
@@ -440,70 +453,70 @@ runs:
     # testers download the bare installer directly and downstream jobs
     # download the exact same artifact by filename.
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.dmg
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.gz
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/macos-arm64.sha256
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'linux-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64.tar.gz
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'linux-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64.tar.zst
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'linux-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/linux-x64.sha256
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'win32-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'win32-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-windows-x64-setup.exe
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'win32-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'win32-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-windows-x64-portable.zip
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.target == 'win32-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'win32-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/windows-setup.sha256
         archive: false
@@ -559,23 +572,24 @@ runs:
         archive: false
         if-no-files-found: error
         retention-days: 14
-    # Wave 2B companion offline-full installers (overlaid from the same compiled dist/).
+    # Wave 2B companion offline-full installers (overlaid inline or built in a
+    # dedicated parallel companion-offline-full job).
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && ((inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true') || inputs.companion-offline-full == 'true') && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64-offline-full.dmg
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'linux-x64'
+      if: inputs.upload-artifacts == 'true' && ((inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true') || inputs.companion-offline-full == 'true') && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64-offline-full.tar.zst
         archive: false
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true' && inputs.target == 'win32-x64'
+      if: inputs.upload-artifacts == 'true' && ((inputs.package-profile == 'slim' && inputs.emit-offline-full == 'true') || inputs.companion-offline-full == 'true') && inputs.target == 'win32-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-windows-x64-offline-full-setup.exe
         archive: false

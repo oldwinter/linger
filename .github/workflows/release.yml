@@ -126,12 +126,12 @@ jobs:
           fi
           echo "Release repository: $RELEASE_REPO (dry_run=$DRY_RUN, publish=$PUBLISH)"
 
-  # Build, sign, and package darwin-arm64 natively on Apple Silicon in a single
-  # job: compiles the ScreenCaptureKit Swift helper inline (~4s), produces
-  # native ULMO DMGs with full Finder HFS+ layout directly via hdiutil, and
-  # eliminates the slow/flaky 3-job Linux UDBZ -> macos-26-intel ULMO hop.
+  # Build, sign, and package darwin-arm64 natively on Apple Silicon.
+  # Slim + optional packs and companion offline-full ULMO DMG run in parallel
+  # on separate Apple Silicon runners so the two ~100s ULMO compressions never
+  # serialize on a single 3-vCPU runner.
   build:
-    name: build (darwin-arm64)
+    name: build (darwin-arm64, slim)
     needs: prepare
     runs-on: ${{ vars.RELEASE_MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 60
@@ -184,7 +184,78 @@ jobs:
           macos-self-signed-p12-base64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
           macos-self-signed-password: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
           package-profile: slim
-          emit-offline-full: "true"
+          emit-offline-full: "false"
+          upload-artifacts: "true"
+      - name: Verify ScreenCaptureKit helper was compiled natively
+        run: |
+          set -euo pipefail
+          helper="apps/desktop/dist/computer/darwin-arm64/LingerWindowShare.app/Contents/MacOS/linger-window-share"
+          if [ ! -x "$helper" ]; then
+            echo "::error::Native macOS build did not produce executable $helper"
+            exit 1
+          fi
+          helper_info="$(file "$helper")"
+          grep -q 'arm64' <<<"$helper_info" || {
+            echo "::error::$helper is not an arm64 Mach-O binary ($helper_info)"
+            exit 1
+          }
+
+  build-darwin-offline-full:
+    name: build (darwin-arm64, offline-full)
+    needs: prepare
+    runs-on: ${{ vars.RELEASE_MACOS_RUNNER || 'macos-26' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_OUT: ${{ github.workspace }}/.linger-runtime/desktop-release
+      LINGER_NATIVE_POSTGRES_DIR: ${{ github.workspace }}/.linger-runtime/native-deps
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure external download timeouts and retries
+        run: |
+          set -euo pipefail
+          guards="$RUNNER_TEMP/download-guards"
+          mkdir -p "$guards"
+          cat >"$guards/.curlrc" <<'EOF'
+          connect-timeout = 30
+          max-time = 600
+          speed-time = 60
+          speed-limit = 1024
+          retry = 3
+          retry-delay = 5
+          retry-connrefused
+          EOF
+          cat >"$guards/sitecustomize.py" <<'EOF'
+          import os
+          import socket
+
+          try:
+              _timeout = float(os.environ.get("LINGER_DOWNLOAD_SOCKET_TIMEOUT", "60"))
+              if _timeout > 0:
+                  socket.setdefaulttimeout(_timeout)
+          except Exception:
+              pass
+          EOF
+          echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
+          echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
+      - uses: ./.github/actions/desktop-build
+        with:
+          target: darwin-arm64
+          docker-image: ""
+          require-macos-signing: "false"
+          ghcr-token: ${{ github.token }}
+          diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
+          macos-developer-id-p12-base64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          macos-developer-id-password: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          macos-notary-key-json: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+          macos-self-signed-p12-base64: ${{ secrets.MACOS_SELF_SIGNED_P12_BASE64 }}
+          macos-self-signed-password: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
+          package-profile: offline-full
+          emit-offline-full: "false"
+          companion-offline-full: "true"
           upload-artifacts: "true"
       - name: Verify ScreenCaptureKit helper was compiled natively
         run: |
@@ -252,7 +323,7 @@ jobs:
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
 
   build-win32:
-    name: build (win32-x64)
+    name: build (win32-x64, slim)
     needs: prepare
     runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
@@ -297,7 +368,60 @@ jobs:
           target: win32-x64
           docker-image: wintool
           package-profile: slim
-          emit-offline-full: "true"
+          emit-offline-full: "false"
+          ghcr-token: ${{ github.token }}
+          diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
+          windows-signing-p12-base64: ${{ secrets.WINDOWS_SIGNING_P12_BASE64 }}
+          windows-signing-password: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+
+  build-win32-offline-full:
+    name: build (win32-x64, offline-full)
+    needs: prepare
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_OUT: ${{ github.workspace }}/.linger-runtime/desktop-release
+      LINGER_NATIVE_POSTGRES_DIR: ${{ github.workspace }}/.linger-runtime/native-deps
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure external download timeouts and retries
+        run: |
+          set -euo pipefail
+          guards="$RUNNER_TEMP/download-guards"
+          mkdir -p "$guards"
+          cat >"$guards/.curlrc" <<'EOF'
+          connect-timeout = 30
+          max-time = 600
+          speed-time = 60
+          speed-limit = 1024
+          retry = 3
+          retry-delay = 5
+          retry-connrefused
+          EOF
+          cat >"$guards/sitecustomize.py" <<'EOF'
+          import os
+          import socket
+
+          try:
+              _timeout = float(os.environ.get("LINGER_DOWNLOAD_SOCKET_TIMEOUT", "60"))
+              if _timeout > 0:
+                  socket.setdefaulttimeout(_timeout)
+          except Exception:
+              pass
+          EOF
+          echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
+          echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
+      - uses: ./.github/actions/desktop-build
+        with:
+          target: win32-x64
+          docker-image: wintool
+          package-profile: offline-full
+          emit-offline-full: "false"
+          companion-offline-full: "true"
           ghcr-token: ${{ github.token }}
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
           windows-signing-p12-base64: ${{ secrets.WINDOWS_SIGNING_P12_BASE64 }}
@@ -838,8 +962,10 @@ jobs:
       [
         prepare,
         build,
+        build-darwin-offline-full,
         build-linux,
         build-win32,
+        build-win32-offline-full,
         windows-smoke,
         build-web-installer,
         build-android,
@@ -1249,13 +1375,15 @@ jobs:
     needs:
       [
         build,
+        build-darwin-offline-full,
         build-linux,
         build-win32,
+        build-win32-offline-full,
         build-android,
         build-android-offline-full,
         build-web-installer,
       ]
-    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-android.result != 'skipped' || needs.build-android-offline-full.result != 'skipped' || needs.build-web-installer.result != 'skipped') }}
+    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-darwin-offline-full.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-win32-offline-full.result != 'skipped' || needs.build-android.result != 'skipped' || needs.build-android-offline-full.result != 'skipped' || needs.build-web-installer.result != 'skipped') }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:

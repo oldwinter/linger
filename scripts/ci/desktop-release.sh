@@ -612,24 +612,32 @@ cmd_package() {
   rm -rf "$pkg"
   mkdir -p "$assets"
   set_package_version "$version"
-  case "$target" in
-    darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
-    linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
-    win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
-  esac
-  if [[ "$profile" == "slim" ]]; then
-    build_optional_packs "$target" "$version" "$assets"
-    if [[ "${LINGER_EMIT_OFFLINE_FULL:-false}" == "true" ]]; then
-      echo "desktop-release: overlaying offline-full companion payload for $target (no recompilation)"
-      node "$desktop/scripts/overlay-offline-full.mjs" \
-        --target "$target" \
-        --native-dir "$(native_dir)"
-      rm -rf "$pkg"
-      case "$target" in
-        darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
-        linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
-        win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
-      esac
+  if [[ "${LINGER_COMPANION_OFFLINE_FULL:-false}" == "true" ]]; then
+    case "$target" in
+      darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
+      linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
+      win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
+    esac
+  else
+    case "$target" in
+      darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
+      linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
+      win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
+    esac
+    if [[ "$profile" == "slim" ]]; then
+      build_optional_packs "$target" "$version" "$assets"
+      if [[ "${LINGER_EMIT_OFFLINE_FULL:-false}" == "true" ]]; then
+        echo "desktop-release: overlaying offline-full companion payload for $target (no recompilation)"
+        node "$desktop/scripts/overlay-offline-full.mjs" \
+          --target "$target" \
+          --native-dir "$(native_dir)"
+        rm -rf "$pkg"
+        case "$target" in
+          darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
+          linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
+          win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
+        esac
+      fi
     fi
   fi
   rm -rf "$pkg"
