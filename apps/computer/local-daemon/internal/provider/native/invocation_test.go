@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,33 @@ func TestChildEnvironmentUsesOnlyProfileEnv(t *testing.T) {
 	})
 	if !reflect.DeepEqual(got, []string{"CLAUDE_CONFIG_DIR=/keep"}) {
 		t.Fatalf("filtered environment = %q", got)
+	}
+}
+
+func TestChildEnvironmentNonInteractiveGitDefaultsForManagedOperations(t *testing.T) {
+	managed := childEnvironment(map[string]string{
+		"PATH":            "/usr/bin",
+		"LINGERX_MANAGED": "1",
+	})
+	if !slices.Contains(managed, "GIT_TERMINAL_PROMPT=0") {
+		t.Fatalf("managed childEnvironment missing GIT_TERMINAL_PROMPT=0: %v", managed)
+	}
+	if !slices.Contains(managed, "GIT_PAGER=cat") {
+		t.Fatalf("managed childEnvironment missing GIT_PAGER=cat: %v", managed)
+	}
+
+	// Explicit caller overrides (including case-insensitive keys) must be preserved.
+	overridden := childEnvironment(map[string]string{
+		"PATH":                "/usr/bin",
+		"LINGERX_MANAGED":     "1",
+		"git_terminal_prompt": "1",
+		"GIT_PAGER":           "less",
+	})
+	if !slices.Contains(overridden, "git_terminal_prompt=1") || slices.Contains(overridden, "GIT_TERMINAL_PROMPT=0") {
+		t.Fatalf("expected caller git_terminal_prompt override preserved: %v", overridden)
+	}
+	if !slices.Contains(overridden, "GIT_PAGER=less") || slices.Contains(overridden, "GIT_PAGER=cat") {
+		t.Fatalf("expected caller GIT_PAGER override preserved: %v", overridden)
 	}
 }
 

@@ -240,6 +240,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       }),
       ...(host.flashback ? { flashback: host.flashback } : {}),
       disableMemoryMaintenance: config.disableMemoryMaintenance,
+      waitingBackgroundIdleTimeoutMs: config.waitingBackgroundIdleTimeoutMs,
       ...(modelCall ? { modelCall } : {}),
       serviceToken,
       inboundServiceToken,

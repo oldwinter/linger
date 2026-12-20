@@ -22,6 +22,7 @@ export interface OpenPanelTabInput {
   activityRunStatusId?: string;
   activityRunId?: string;
   activityRoomId?: string;
+  focusActivityId?: string;
   taskId?: string;
   actorId?: string;
   anchorMessageId?: string;

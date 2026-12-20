@@ -11,6 +11,7 @@ import {
 
 const prefix = "linger.panel-tabs.v3:";
 let nextAgentInfoTabRequestId = 0;
+let nextFocusActivityNonce = 0;
 
 function key(scope: PanelTabScope) {
   return `${prefix}${[scope.accountId, scope.tenantId, scope.roomId]
@@ -59,6 +60,7 @@ export function openPanelTab(
     activityRunStatusId?: string;
     activityRunId?: string;
     activityRoomId?: string;
+    focusActivityId?: string;
     taskId?: string;
     actorId?: string;
     anchorMessageId?: string;
@@ -114,6 +116,16 @@ export function openPanelTab(
         ? (input.activityRunStatusId ??
           (preserveActivity ? existing.activityRunStatusId : undefined))
         : undefined,
+      focusActivityId: storesActivity
+        ? (input.focusActivityId ??
+          (preserveActivity ? existing.focusActivityId : undefined))
+        : undefined,
+      focusActivityNonce:
+        storesActivity && input.focusActivityId
+          ? ++nextFocusActivityNonce
+          : preserveActivity
+            ? existing.focusActivityNonce
+            : undefined,
       actorId: ownedByAgent ? input.actorId : undefined,
       taskId: input.kind === "taskActivity" ? input.taskId : undefined,
       anchorMessageId: storesActivity
@@ -146,6 +158,11 @@ export function openPanelTab(
       activityRunStatusId: storesActivity
         ? input.activityRunStatusId
         : undefined,
+      focusActivityId: storesActivity ? input.focusActivityId : undefined,
+      focusActivityNonce:
+        storesActivity && input.focusActivityId
+          ? ++nextFocusActivityNonce
+          : undefined,
       actorId: ownedByAgent ? input.actorId : undefined,
       taskId: input.kind === "taskActivity" ? input.taskId : undefined,
       anchorMessageId:

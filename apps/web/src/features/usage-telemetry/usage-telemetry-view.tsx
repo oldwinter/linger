@@ -75,6 +75,7 @@ const FAILURE_CODE_MESSAGES: Record<string, Message<string>> = {
   response_too_large: m.failureCodeResponseTooLarge,
   session_not_found: m.failureCodeSessionNotFound,
   timeout: m.failureCodeTimeout,
+  waiting_background_timeout: m.failureCodeWaitingBackgroundTimeout,
   unclassified: m.failureCodeUnclassified,
   unknown_error: m.failureCodeUnknownError,
 };

@@ -187,4 +187,77 @@ describe("TeamHub Context Runtime state failure payload compatibility", () => {
       await state.close();
     }
   });
+
+  it("downgrades waiting_background_timeout to timeout while preserving detail on HTTP 400 from an older TeamHub", async () => {
+    const finishCalls: unknown[] = [];
+    const client = createTeamHubRuntimeStateClientFake({
+      getContext: async () => compatContext(),
+      getSession: async () => ({ available: false }),
+      getWorkState: async () => ({
+        has_pending_work: false,
+        has_queued_runs: false,
+      }),
+      finishRun: async (input) => {
+        finishCalls.push(structuredClone(input.terminal));
+        if (finishCalls.length === 1) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            'invalid failure code "waiting_background_timeout"',
+          );
+        }
+        return {
+          run: {
+            attempt_count: 1,
+            context_key: input.context_key,
+            initial_input_ids: ["input-compat-2"],
+            run_id: input.run_id,
+            status: "failed",
+            steer_input_ids: [],
+          },
+        };
+      },
+    });
+    const state = await createTeamHubContextRuntimeState({
+      client,
+      configurationRevision: "1",
+      providerKind: "antigravity",
+      ref: {
+        agentId: "agent-compat-reviewer",
+        kind: "meta",
+        roomId: "room-compat",
+      },
+    });
+    try {
+      await state.finishLocalRun("run-waiting-bg-legacy", {
+        type: "failed",
+        error: "waiting_background timed out",
+        failure: {
+          code: "waiting_background_timeout",
+          runtime_type: "antigravity",
+          detail:
+            "Background command timed out after 15m with no progress; activities=activity-1 (git show)",
+        },
+      });
+      expect(finishCalls).toHaveLength(2);
+      expect(finishCalls[0]).toMatchObject({
+        type: "failed",
+        failure: {
+          code: "waiting_background_timeout",
+          runtime_type: "antigravity",
+        },
+      });
+      expect(finishCalls[1]).toEqual({
+        type: "failed",
+        error: "waiting_background timed out",
+        failure: {
+          code: "timeout",
+          runtime_type: "antigravity",
+          detail:
+            "Background command timed out after 15m with no progress; activities=activity-1 (git show)",
+        },
+      });
+    } finally {
+      await state.close();
+    }
+  });
 });

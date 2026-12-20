@@ -33,6 +33,7 @@ func TestTerminalRuntimeFailure(t *testing.T) {
 		{"invalid version", `{"type":"failed","failure":{"code":"session_not_found","runtime_type":"codex","runtime_version":"/private/token"}}`, false},
 		{"Service-observed failure names no Runtime", `{"type":"failed","error":"process_interrupted","failure":{"code":"interrupted"}}`, true},
 		{"Computer deadline", `{"type":"failed","failure":{"code":"timeout","runtime_type":"codex"}}`, true},
+		{"waiting_background idle timeout", `{"type":"failed","failure":{"code":"waiting_background_timeout","runtime_type":"antigravity","detail":"Background command timed out after 15m with no progress (activity_id=activity-1)"}}`, true},
 		{"unknown Runtime", `{"type":"failed","failure":{"code":"timeout","runtime_type":"secret"}}`, false},
 		{"unknown code", `{"type":"failed","failure":{"code":"secret","runtime_type":"codex"}}`, false},
 		{"success", `{"type":"succeeded","failure":{"code":"execution_failed","runtime_type":"codex"}}`, false},

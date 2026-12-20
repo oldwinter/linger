@@ -22,6 +22,7 @@ const messages: Record<RuntimeExecutionFailure["code"], Message<string>> = {
   context_too_long: m.failureContextTooLong,
   model_service_error: m.failureModelServiceError,
   timeout: m.failureTimeout,
+  waiting_background_timeout: m.failureWaitingBackgroundTimeout,
   execution_failed: m.failureExecutionFailed,
   execution_outcome_unknown: m.failureExecutionOutcomeUnknown,
   reply_undelivered: m.failureReplyUndelivered,

@@ -18,6 +18,11 @@ import {
   createdTaskId,
   type TaskCommand,
 } from "./task-command";
+import {
+  buildWaitingBackgroundSummary,
+  extractWaitingBackgroundTiming,
+  type WaitingBackgroundSummary,
+} from "./waiting-background-presentation";
 import { isTeamHubActivityEntries } from "./teamhub-error";
 
 export type RuntimeActivityLifecycle =
@@ -39,6 +44,7 @@ interface RuntimeActivityNotice {
     | "queued"
     | "waiting_background";
   queueAhead?: number;
+  waitingBackground?: WaitingBackgroundSummary;
 }
 
 export type RuntimeActivityPathItem =
@@ -309,10 +315,20 @@ export function projectRuntimeActivityPath(
         });
       else pushActivity(items, frontier);
     } else if (notice) {
+      const resolvedNotice: RuntimeActivityNotice =
+        notice.stateKind === "waiting_background"
+          ? {
+              ...notice,
+              waitingBackground: buildWaitingBackgroundSummary(
+                [...activities.values()],
+                extractWaitingBackgroundTiming(records),
+              ),
+            }
+          : notice;
       if (waiting) {
-        return [...items.map(downgradeInProgressPlanSteps), notice];
+        return [...items.map(downgradeInProgressPlanSteps), resolvedNotice];
       }
-      items.push(notice);
+      items.push(resolvedNotice);
     }
     return items;
   }

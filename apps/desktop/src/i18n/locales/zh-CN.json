@@ -518,7 +518,7 @@
     "statusFailed": "运行失败。",
     "statusQueued": "排队中…",
     "statusThinking": "思考中…",
-    "statusWaitingBackground": "等待后台任务…",
+    "statusWaitingBackground": "等待后台操作…",
     "statusWorking": "处理中…",
     "tooLong": "这条随手记太长了。",
     "tooLongForToday": "今日随手记字数已达上限，请精简后再保存。"

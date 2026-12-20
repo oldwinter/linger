@@ -369,13 +369,21 @@ function ThreadPanelContent({
     enabled: participating,
     messages,
     messagesQueryKey: roomMessagesQueryKey(tenantId, threadRoomId ?? ""),
-    openLiveActivity: (agent, runStatusId, runId) =>
+    openLiveActivity: (
+      agent,
+      runStatusId,
+      runId,
+      _activityRoomId,
+      _sourceMessageId,
+      focusActivityId,
+    ) =>
       navigation.openLiveActivity(
         agent,
         runStatusId,
         runId,
         threadRoomId,
         rootMessage.id,
+        focusActivityId,
       ),
     outboxScope: { accountId, roomId: threadRoomId ?? "", tenantId },
     roomId: threadRoomId ?? "",

@@ -28,6 +28,12 @@ export type AgentStatusLineContent =
       activityId?: string;
       /** Stable identity for in-place numeric progress updates without rolling or turn-stealing. */
       progressKey?: string;
+      /** Compact secondary hint (such as a running background command preview) shown beside text. */
+      detail?: string;
+      /** Extended tooltip text (such as a full background command line). */
+      tooltip?: string;
+      /** Renders a restrained amber unresponsive warning instead of a shimmering live status. */
+      staleWarning?: true;
     };
 
 /** One entry of an Agent's queue, keyed stably across renders. */
@@ -117,12 +123,12 @@ const isTerminalOrWaiting = (content: AgentStatusLineContent) =>
 const contentKey = (content: AgentStatusLineContent) =>
   content.tone === "wait"
     ? `wait:${content.queueAhead ?? 0}`
-    : `${content.tone}:${content.indicator ?? ""}:${content.progressKey ?? content.text}`;
+    : `${content.tone}:${content.staleWarning ? "stale" : ""}:${content.indicator ?? ""}:${content.progressKey ?? content.text}:${content.detail ?? ""}`;
 
 const lineKey = (content: AgentStatusLineContent) =>
   content.tone === "wait"
     ? contentKey(content)
-    : `${contentKey(content)}|${content.text}|${content.iconKind ?? ""}|${content.activityId ?? ""}|${content.transient ?? ""}|${content.phase ?? ""}`;
+    : `${contentKey(content)}|${content.text}|${content.detail ?? ""}|${content.iconKind ?? ""}|${content.activityId ?? ""}|${content.transient ?? ""}|${content.phase ?? ""}|${content.staleWarning ? "1" : ""}`;
 
 function activityFinished(
   content: AgentStatusLineContent,

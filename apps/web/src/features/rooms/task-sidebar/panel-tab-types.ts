@@ -40,6 +40,8 @@ export interface PanelTab {
   activityRunStatusId?: string;
   activityRunId?: string;
   activityRoomId?: string;
+  focusActivityId?: string;
+  focusActivityNonce?: number;
   taskId?: string;
   anchorMessageId?: string;
   actorId?: string;

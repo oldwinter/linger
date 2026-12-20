@@ -290,6 +290,10 @@ func (s *Service) RuntimePresentationEvents(ctx context.Context, run store.GetRo
 			messageRoomID := row.MessageRoomID
 			record.MessageRoomId = &messageRoomID
 		}
+		if row.CreatedAt.Valid {
+			createdAt := row.CreatedAt.Time.UTC()
+			record.CreatedAt = &createdAt
+		}
 		items = append(items, record)
 	}
 	return httpapi.RuntimePresentationEventPage{

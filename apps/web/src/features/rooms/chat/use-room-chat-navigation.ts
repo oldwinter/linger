@@ -142,12 +142,14 @@ export function useRoomChatNavigation(
         runId?: string,
         activityRoomId = roomId,
         sourceMessageId?: string,
+        focusActivityId?: string,
       ) {
         openPanelTab({
           kind: "agentActivity",
           activityRunStatusId: runStatusId || undefined,
           activityRunId: runId,
           activityRoomId,
+          ...(focusActivityId ? { focusActivityId } : {}),
           anchorMessageId: sourceMessageId,
           actorId: agent.id,
           title: agent.display_name,

@@ -571,6 +571,9 @@ export function activityPhaseLabel(
   const { kind, title, activityId, entries, progress } = activity;
   if (kind === "recovery") {
     if (title === "context_compaction") return t(m.compactingContext);
+    if (title === "waiting_background_timeout") {
+      return t(m.waitingBackgroundTimedOutNotice);
+    }
     if (title === "kv_cache_degraded") {
       const info = parseKvCacheDegradedInfo(entries);
       if (info?.kvDegradedReason === "kv_cache_evicted") {

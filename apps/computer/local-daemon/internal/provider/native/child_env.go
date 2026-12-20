@@ -97,7 +97,23 @@ func childEnvironment(env map[string]string) []string {
 		kept["no_proxy"] = "*"
 	}
 	ApplyChildResourceGuardEnv(kept)
+	applyNonInteractiveGitEnv(kept)
 	return renderEnvironment(kept)
+}
+
+// applyNonInteractiveGitEnv ensures managed provider operation child processes
+// never block waiting on interactive git credential prompts or pagers when the
+// caller has not explicitly configured them.
+func applyNonInteractiveGitEnv(env map[string]string) {
+	if !isManagedOperationEnv(env) {
+		return
+	}
+	if !hasEnvKey(env, "GIT_TERMINAL_PROMPT") {
+		env["GIT_TERMINAL_PROMPT"] = "0"
+	}
+	if !hasEnvKey(env, "GIT_PAGER") {
+		env["GIT_PAGER"] = "cat"
+	}
 }
 
 func isProxyEnvKey(key string) bool {

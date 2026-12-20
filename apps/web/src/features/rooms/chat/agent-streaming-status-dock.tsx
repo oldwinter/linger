@@ -73,6 +73,17 @@ import {
   resumableAbortFallback,
   type ResumeRoomRunFn,
 } from "../runtime-status/restart-resume-button";
+import {
+  buildWaitingBackgroundSummary,
+  evaluateWaitingBackgroundElapsed,
+  extractWaitingBackgroundTiming,
+  waitingBackgroundCommandPreview,
+  waitingBackgroundPrimaryLabel,
+  waitingBackgroundUnresponsiveLabel,
+  type WaitingBackgroundElapsedState,
+  type WaitingBackgroundSummary,
+  type WaitingBackgroundTiming,
+} from "../runtime-status/waiting-background-presentation";
 import type { AgentAvatarStatus } from "../members/agent-avatar-status-context";
 import { ActorAvatar } from "../members/actor-avatar";
 import type { TenantRunningTask } from "../use-room-activity";
@@ -201,7 +212,15 @@ function runtimeTimelineView(
   const presentation = records
     ? projectRuntimeChatPresentation(records)
     : undefined;
-  const history = resolveAgentRunStatusHistory({ runStatus, presentation, t });
+  const waitingBackgroundTiming = records
+    ? extractWaitingBackgroundTiming(records)
+    : undefined;
+  const history = resolveAgentRunStatusHistory({
+    runStatus,
+    presentation,
+    t,
+    waitingBackgroundTiming,
+  });
   if (history.length === 0) return undefined;
   return createAgentRunStatusView(runStatus, history, history.at(-1)!.key);
 }
@@ -226,7 +245,8 @@ type AgentRuntimeState =
   | "Responding"
   | "Stopped"
   | "Thinking"
-  | "Waiting for background task"
+  | "Waiting for background command"
+  | "Waiting for background work"
   | "Waiting for your input"
   | "Working";
 
@@ -240,7 +260,8 @@ const stateLabels: Record<AgentRuntimeState, Message<string>> = {
   Responding: m.stateTyping,
   Stopped: m.stateStopped,
   Thinking: m.stateThinking,
-  "Waiting for background task": m.stateWaitingBackground,
+  "Waiting for background command": m.stateWaitingBackgroundCommand,
+  "Waiting for background work": m.stateWaitingBackground,
   "Waiting for your input": m.stateWaitingForInput,
   Working: m.stateWorking,
 };
@@ -258,6 +279,8 @@ interface AgentRuntimeStatusSegment {
   state: AgentRuntimeState;
   /** The Run ended with follow-ups whose delivery is unconfirmed. */
   unconfirmedFollowUps?: true;
+  /** Summary of open background command/work when in `waiting_background`. */
+  waitingBackground?: WaitingBackgroundSummary;
 }
 
 export type AgentRunStatusView = AgentRuntimeStatusSegment & {
@@ -281,6 +304,7 @@ function resolveAgentRunStatusHistory({
   runStatus,
   presentation,
   t,
+  waitingBackgroundTiming,
 }: {
   runStatus: Pick<
     TeamHubRunStatus,
@@ -295,6 +319,7 @@ function resolveAgentRunStatusHistory({
   >;
   presentation?: RuntimeChatPresentation;
   t: Translate;
+  waitingBackgroundTiming?: WaitingBackgroundTiming;
 }): readonly AgentRuntimeStatusSegment[] {
   if (presentation) {
     const statusItems = presentation.items.filter(
@@ -313,6 +338,9 @@ function resolveAgentRunStatusHistory({
         stage: item.stage,
         status: item.status,
         t,
+        ...(index === statusItems.length - 1 && waitingBackgroundTiming
+          ? { waitingBackgroundTiming }
+          : {}),
         ...resumableAbortFallback(
           runStatus,
           index === statusItems.length - 1,
@@ -342,6 +370,7 @@ function resolveAgentRunStatusHistory({
         status: presentation.currentStatus,
         t,
         title: presentation.currentTitle,
+        ...(waitingBackgroundTiming ? { waitingBackgroundTiming } : {}),
       }),
     ];
   }
@@ -457,6 +486,7 @@ function resolveAgentRuntimeStatusSegment({
   title,
   unconfirmedInputIds,
   failure,
+  waitingBackgroundTiming,
 }: {
   activities?: readonly RuntimeActivityPresentation[];
   /** The Run's first Segment, before which the Agent has done nothing. */
@@ -484,6 +514,7 @@ function resolveAgentRuntimeStatusSegment({
   /** The thinking summary while the status is thinking. */
   title?: string;
   unconfirmedInputIds?: readonly string[];
+  waitingBackgroundTiming?: WaitingBackgroundTiming;
 }): AgentRuntimeStatusSegment {
   const activeActivities = activities
     .filter((activity) => activity.outcome === undefined)
@@ -498,6 +529,13 @@ function resolveAgentRuntimeStatusSegment({
       continue;
     if (priority > (phase ? livePhasePriority(phase) : 0)) phase = activity;
   }
+  const waitingBackground =
+    !terminalOutcome && !phase && status === "waiting_background"
+      ? buildWaitingBackgroundSummary(activities, waitingBackgroundTiming)
+      : undefined;
+  const waitingCommandHint = waitingBackground
+    ? waitingBackgroundCommandPreview(t, waitingBackground, "dock")
+    : undefined;
   const unconfirmed = Boolean(terminalOutcome && unconfirmedInputIds?.length);
   const state: AgentRuntimeState =
     unconfirmed && terminalOutcome !== "failed"
@@ -521,7 +559,9 @@ function resolveAgentRuntimeStatusSegment({
                   : phase
                     ? "Working"
                     : status === "waiting_background"
-                      ? "Waiting for background task"
+                      ? waitingBackground?.hasCommand
+                        ? "Waiting for background command"
+                        : "Waiting for background work"
                       : status === "thinking"
                         ? "Thinking"
                         : "Working";
@@ -616,7 +656,16 @@ function resolveAgentRuntimeStatusSegment({
                     ? {
                         tone: "live",
                         indicator: "clock",
-                        text: t(m.stateWaitingBackground),
+                        text: waitingBackgroundPrimaryLabel(
+                          t,
+                          waitingBackground,
+                        ),
+                        ...(waitingCommandHint
+                          ? { detail: waitingCommandHint }
+                          : {}),
+                        ...(waitingBackground?.fullCommandTooltip
+                          ? { tooltip: waitingBackground.fullCommandTooltip }
+                          : {}),
                         phase: true,
                         transient: "fallback",
                       }
@@ -671,6 +720,7 @@ function resolveAgentRuntimeStatusSegment({
     plan,
     state,
     ...(unconfirmed ? { unconfirmedFollowUps: true as const } : {}),
+    ...(waitingBackground ? { waitingBackground } : {}),
   };
 }
 
@@ -967,6 +1017,8 @@ export interface RoomExecutionDockProps {
   ) => Promise<TeamHubRoomRunCancelResult>;
   /** Enables the in-place expandable plan checklist and quick steer drawer. */
   liveRunControls?: AgentStreamingLiveRunControls;
+  /** Optional clock override (unix ms) for deterministic wait-duration tests. */
+  now?: number;
   /** Resends a finished Run's unconfirmed follow-ups to its Agent. */
   redeliverRoomRun?: (runId: string) => Promise<TeamHubRoomRunRedeliverResult>;
   resumeRoomRun?: ResumeRoomRunFn;
@@ -979,6 +1031,7 @@ export interface RoomExecutionDockProps {
       kind: "agent";
     },
     runId?: string,
+    focusActivityId?: string,
   ) => void;
   runtimePresentationEventsByRunStatusId?: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
@@ -987,6 +1040,8 @@ export interface RoomExecutionDockProps {
   scopeKey?: readonly string[];
   /** Shown only while that Agent has no Run status; it offers no Stop. */
   typingAgent?: AgentStreamingTypingAgent;
+  /** Optional override for the silent waiting_background soft-warning threshold. */
+  waitingBackgroundStaleThresholdMs?: number;
   /**
    * For each Agent with a decision card still waiting on the current Human,
    * when its newest one was posted.
@@ -1006,11 +1061,13 @@ export function RoomExecutionDock({
   cache,
   cancelRoomRun,
   liveRunControls,
+  now,
   runStatuses = EMPTY_RUN_STATUSES,
   onViewActivity,
   runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
   scopeKey = EMPTY_SCOPE_KEY,
   typingAgent,
+  waitingBackgroundStaleThresholdMs,
   waitingDecisionSince,
 }: RoomExecutionDockProps) {
   const t = useT();
@@ -1175,6 +1232,7 @@ export function RoomExecutionDock({
           cancelRoomRun={cancelRoomRun}
           entries={entries}
           liveRunControls={liveRunControls}
+          nowOverride={now ?? backgroundTaskControls?.now}
           onCancelTask={handleCancelTask}
           onOpenTask={handleOpenTask}
           onViewActivity={onViewActivity}
@@ -1183,6 +1241,7 @@ export function RoomExecutionDock({
           }
           scopeKey={scopeKey}
           t={t}
+          waitingBackgroundStaleThresholdMs={waitingBackgroundStaleThresholdMs}
         />
       )}
       {taskDialog}
@@ -1199,12 +1258,14 @@ function RoomExecutionDockBody({
   cancelRoomRun,
   entries,
   liveRunControls,
+  nowOverride,
   onCancelTask,
   onOpenTask,
   onViewActivity,
   runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
+  waitingBackgroundStaleThresholdMs,
 }: {
   backgroundTaskControls?: RoomExecutionBackgroundTaskControls;
   backgroundTasks: readonly TenantRunningTask[];
@@ -1214,6 +1275,7 @@ function RoomExecutionDockBody({
   ) => Promise<TeamHubRoomRunCancelResult>;
   entries: readonly AgentStreamingDockEntry[];
   liveRunControls?: AgentStreamingLiveRunControls;
+  nowOverride?: number;
   onCancelTask?: (task: TenantRunningTask) => Promise<void>;
   onOpenTask?: (task: TenantRunningTask) => void;
   onViewActivity?: (
@@ -1224,12 +1286,14 @@ function RoomExecutionDockBody({
       kind: "agent";
     },
     runId?: string,
+    focusActivityId?: string,
   ) => void;
   runtimePresentationEventsByRunStatusId: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
   scopeKey: readonly string[];
   t: Translate;
+  waitingBackgroundStaleThresholdMs?: number;
 }) {
   const [hovered, setHovered] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -1427,7 +1491,7 @@ function RoomExecutionDockBody({
           <ForegroundExecutionSection
             backgroundChip={backgroundChip}
             cancelRoomRun={cancelRoomRun}
-            clockNowOverride={backgroundTaskControls?.now}
+            clockNowOverride={nowOverride}
             detailsOpen={detailsOpen}
             entries={entries}
             hasBackground={hasBackground}
@@ -1440,6 +1504,9 @@ function RoomExecutionDockBody({
             }
             scopeKey={scopeKey}
             t={t}
+            waitingBackgroundStaleThresholdMs={
+              waitingBackgroundStaleThresholdMs
+            }
           />
         ) : (
           <BackgroundOnlyExecutionRow
@@ -1687,6 +1754,7 @@ function ForegroundExecutionSection({
   runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
+  waitingBackgroundStaleThresholdMs,
 }: {
   backgroundChip: ReactNode;
   cancelRoomRun?: (
@@ -1707,6 +1775,7 @@ function ForegroundExecutionSection({
       kind: "agent";
     },
     runId?: string,
+    focusActivityId?: string,
   ) => void;
   pauseRotation: boolean;
   runtimePresentationEventsByRunStatusId: Readonly<
@@ -1714,11 +1783,26 @@ function ForegroundExecutionSection({
   >;
   scopeKey: readonly string[];
   t: Translate;
+  waitingBackgroundStaleThresholdMs?: number;
 }) {
   // Mounted only while foreground entries exist, so dismissing the last entry
   // resets menu/selection state automatically without leaving rotation paused.
   const [menuOpen, setMenuOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [waitingNowMs, setWaitingNowMs] = useState(
+    () => clockNowOverride ?? Date.now(),
+  );
+  const observedWaitingRef = useRef<
+    Map<
+      string,
+      {
+        waitingOrdinal: string;
+        progressOrdinal: string;
+        waitingSinceMs: number;
+        lastProgressAtMs: number;
+      }
+    >
+  >(new Map());
   const menuWrapperRef = useRef<HTMLSpanElement>(null);
   const workingEntries = useMemo(
     () =>
@@ -1729,6 +1813,80 @@ function ForegroundExecutionSection({
       ),
     [entries],
   );
+  const hasAnyWaitingBackground = useMemo(
+    () =>
+      entries.some((entry) =>
+        Boolean(
+          !entry.waitingForDecision &&
+          entry.runtimeStatus &&
+          isLiveAgentRunStatus(entry.runtimeStatus) &&
+          entry.runtimeStatus.waitingBackground,
+        ),
+      ),
+    [entries],
+  );
+  useEffect(() => {
+    if (!hasAnyWaitingBackground || clockNowOverride !== undefined) return;
+    setWaitingNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setWaitingNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [clockNowOverride, hasAnyWaitingBackground]);
+
+  const effectiveWaitingNowMs = clockNowOverride ?? waitingNowMs;
+  const waitingElapsedByEntryKey = useMemo(() => {
+    const result = new Map<string, WaitingBackgroundElapsedState>();
+    const activeKeys = new Set<string>();
+    for (const entry of entries) {
+      const wb =
+        !entry.waitingForDecision &&
+        entry.runtimeStatus &&
+        isLiveAgentRunStatus(entry.runtimeStatus)
+          ? entry.runtimeStatus.waitingBackground
+          : undefined;
+      if (!wb) continue;
+      const key = `${entry.key}:${entry.runKey ?? ""}`;
+      activeKeys.add(key);
+      let observed = observedWaitingRef.current.get(key);
+      if (wb.timing) {
+        if (
+          !observed ||
+          observed.waitingOrdinal !== wb.timing.waitingEventOrdinal
+        ) {
+          observed = {
+            waitingOrdinal: wb.timing.waitingEventOrdinal,
+            progressOrdinal: wb.timing.latestProgressOrdinal,
+            waitingSinceMs: effectiveWaitingNowMs,
+            lastProgressAtMs: effectiveWaitingNowMs,
+          };
+          observedWaitingRef.current.set(key, observed);
+        } else if (
+          observed.progressOrdinal !== wb.timing.latestProgressOrdinal
+        ) {
+          observed.progressOrdinal = wb.timing.latestProgressOrdinal;
+          observed.lastProgressAtMs = effectiveWaitingNowMs;
+        }
+      }
+      result.set(
+        entry.key,
+        evaluateWaitingBackgroundElapsed({
+          timing: wb.timing,
+          fallbackWaitingSinceMs: observed?.waitingSinceMs,
+          fallbackLastProgressAtMs: observed?.lastProgressAtMs,
+          nowMs: effectiveWaitingNowMs,
+          staleThresholdMs: waitingBackgroundStaleThresholdMs,
+          t,
+        }),
+      );
+    }
+    for (const staleKey of observedWaitingRef.current.keys()) {
+      if (!activeKeys.has(staleKey)) {
+        observedWaitingRef.current.delete(staleKey);
+      }
+    }
+    return result;
+  }, [entries, effectiveWaitingNowMs, t, waitingBackgroundStaleThresholdMs]);
   const hasMultipleWorking = workingEntries.length > 1;
   const selectedEntry =
     hasMultipleWorking && selectedAgentId
@@ -1754,18 +1912,54 @@ function ForegroundExecutionSection({
   }, [hasMultipleWorking]);
   const lineTargets = useMemo(
     () =>
-      entries.map((entry) => ({
-        id: entry.key,
-        runKey: entry.runKey,
-        content: dockEntryLine(entry, t),
-        activeActivityIds: entry.runtimeStatus?.activities
-          .filter((activity) => activity.outcome === undefined)
-          .map((activity) => activity.activityId),
-        ...(!entry.waitingForDecision && entry.runtimeStatus?.lineQueue
-          ? { queue: entry.runtimeStatus.lineQueue }
-          : {}),
-      })),
-    [entries, t],
+      entries.map((entry) => {
+        const waitingBg =
+          !entry.waitingForDecision &&
+          entry.runtimeStatus &&
+          isLiveAgentRunStatus(entry.runtimeStatus)
+            ? entry.runtimeStatus.waitingBackground
+            : undefined;
+        const waitingElapsed = waitingBg
+          ? waitingElapsedByEntryKey.get(entry.key)
+          : undefined;
+        const content =
+          waitingBg && waitingElapsed?.isStale
+            ? {
+                tone: "live" as const,
+                text: waitingBackgroundUnresponsiveLabel(
+                  t,
+                  waitingBg,
+                  waitingElapsed.durationLabel,
+                ),
+                ...(waitingBackgroundCommandPreview(t, waitingBg, "dock")
+                  ? {
+                      detail: waitingBackgroundCommandPreview(
+                        t,
+                        waitingBg,
+                        "dock",
+                      ),
+                    }
+                  : {}),
+                ...(waitingBg.fullCommandTooltip
+                  ? { tooltip: waitingBg.fullCommandTooltip }
+                  : {}),
+                phase: true as const,
+                staleWarning: true as const,
+              }
+            : dockEntryLine(entry, t);
+        return {
+          id: entry.key,
+          runKey: entry.runKey,
+          content,
+          activeActivityIds: entry.runtimeStatus?.activities
+            .filter((activity) => activity.outcome === undefined)
+            .map((activity) => activity.activityId),
+          ...(!entry.waitingForDecision && entry.runtimeStatus?.lineQueue
+            ? { queue: entry.runtimeStatus.lineQueue }
+            : {}),
+        };
+      }),
+    [entries, t, waitingElapsedByEntryKey],
   );
   const activeLineTargets = useMemo(
     () =>
@@ -1802,24 +1996,74 @@ function ForegroundExecutionSection({
   const tuckActivityOnNarrow = Boolean(
     hasBackground && liveRunControls && shownLiveRun,
   );
+  const shownWaitingBackground =
+    shownEntry && shownLiveRun
+      ? shownEntry.runtimeStatus?.waitingBackground
+      : undefined;
+  const shownWaitingElapsed =
+    shownEntry && shownWaitingBackground
+      ? waitingElapsedByEntryKey.get(shownEntry.key)
+      : undefined;
+  const shownWaitingStale = Boolean(shownWaitingElapsed?.isStale);
   const shownActivity = shownEntry?.runtimeStatus
     ? {
         runStatusId: shownEntry.runtimeStatus.runStatus.id,
         runId: shownEntry.runtimeStatus.runStatus.run_id,
       }
     : undefined;
-  const openShownActivity = () => {
+  const openShownActivity = (focusActivityId?: string) => {
     if (!shownActivity || !shownEntry) return;
+    const resolvedFocusId =
+      typeof focusActivityId === "string"
+        ? focusActivityId
+        : shownWaitingBackground?.primaryActivityId;
     if (shownActivity.runId) {
+      if (resolvedFocusId) {
+        onViewActivity?.(
+          shownActivity.runStatusId,
+          shownEntry.agent,
+          shownActivity.runId,
+          resolvedFocusId,
+        );
+      } else {
+        onViewActivity?.(
+          shownActivity.runStatusId,
+          shownEntry.agent,
+          shownActivity.runId,
+        );
+      }
+    } else if (resolvedFocusId) {
       onViewActivity?.(
         shownActivity.runStatusId,
         shownEntry.agent,
-        shownActivity.runId,
+        undefined,
+        resolvedFocusId,
       );
     } else {
       onViewActivity?.(shownActivity.runStatusId, shownEntry.agent);
     }
   };
+  const statusButtonTitle = (() => {
+    if (!shownEntry || !line.current) return undefined;
+    const baseText = statusLineText(line.current.content, t);
+    const parts: string[] = [
+      t(m.labeled, {
+        label: shownEntry.agent.display_name,
+        value: baseText,
+      }),
+    ];
+    if (shownWaitingElapsed?.durationLabel && !shownWaitingStale) {
+      parts.push(
+        t(m.waitingBackgroundWaitedFor, {
+          duration: shownWaitingElapsed.durationLabel,
+        }),
+      );
+    }
+    if (shownWaitingBackground?.fullCommandTooltip) {
+      parts.push(shownWaitingBackground.fullCommandTooltip);
+    }
+    return parts.join(" · ");
+  })();
   const agentSelectorItems: ActionMenuItem[] = hasMultipleWorking
     ? [
         ...workingEntries.map((entry) => ({
@@ -1854,20 +2098,28 @@ function ForegroundExecutionSection({
 
   return (
     <div>
-      <div className="flex min-h-8 max-w-full flex-wrap items-center gap-x-1 gap-y-1">
+      <div
+        className={cn(
+          "flex min-h-8 max-w-full flex-wrap items-center gap-x-1 gap-y-1",
+          shownWaitingStale &&
+            "rounded-lg border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-2 py-1 text-(--app-status-warning-text) @min-[540px]:py-0.5",
+        )}
+        data-testid={
+          shownWaitingStale ? "room-execution-waiting-bg-stale" : undefined
+        }
+        data-waiting-background-stale={shownWaitingStale ? "true" : undefined}
+      >
         <button
           aria-label={openActivityLabel}
-          className="flex min-h-7 min-w-[140px] flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent"
+          className={cn(
+            "flex min-h-7 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent",
+            shownWaitingStale
+              ? "min-w-[260px] text-(--app-status-warning-text) hover:brightness-95"
+              : "min-w-[140px] text-app-muted hover:bg-app-hover",
+          )}
           disabled={!shownActivity}
-          onClick={openShownActivity}
-          title={
-            shownEntry && line.current
-              ? t(m.labeled, {
-                  label: shownEntry.agent.display_name,
-                  value: statusLineText(line.current.content, t),
-                })
-              : undefined
-          }
+          onClick={() => openShownActivity()}
+          title={statusButtonTitle}
           type="button"
         >
           <StatusLineRoll
@@ -1894,7 +2146,12 @@ function ForegroundExecutionSection({
             previous={line.previous}
           />
         </button>
-        <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-1">
+        <div
+          className={cn(
+            "flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-1",
+            shownWaitingStale && "ml-auto",
+          )}
+        >
           <RestartResumePill run={shownLiveRun} />
           <DockQueueAndElapsedBadges
             clockNowOverride={clockNowOverride}
@@ -1969,7 +2226,7 @@ function ForegroundExecutionSection({
                 "shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
                 tuckActivityOnNarrow && "@max-[520px]:hidden",
               )}
-              onClick={openShownActivity}
+              onClick={() => openShownActivity()}
               title={t(m.openAgentActivity, {
                 name: shownEntry.agent.display_name,
               })}
@@ -1991,6 +2248,7 @@ function ForegroundExecutionSection({
         <Suspense fallback={null}>
           <LiveRunDetailsPanel
             client={liveRunControls.client}
+            now={clockNowOverride}
             onSendSteer={liveRunControls.onSendSteer}
             onViewActivity={
               onViewActivity && shownActivity && shownEntry
@@ -2005,6 +2263,9 @@ function ForegroundExecutionSection({
               runtimePresentationEventsByRunStatusId[shownLiveRun.id]
             }
             tenantId={liveRunControls.tenantId}
+            waitingBackgroundStaleThresholdMs={
+              waitingBackgroundStaleThresholdMs
+            }
           />
         </Suspense>
       ) : null}
@@ -2226,7 +2487,11 @@ function StatusLineText({
       className={cn(
         "block min-w-0 truncate leading-4",
         content.progressKey && "tabular-nums",
-        content.tone === "live" && !settled && "town-status-shimmer",
+        content.tone === "live" &&
+          !settled &&
+          !content.staleWarning &&
+          "town-status-shimmer",
+        content.staleWarning && "font-medium text-(--app-status-warning-text)",
         content.tone === "muted" && "text-app-subtle",
         content.tone === "danger" && "text-app-ink",
         (content.tone === "warn" || content.tone === "waiting") &&
@@ -2283,6 +2548,26 @@ function StatusLineText({
       </span>
     );
   }
+  if (content.tone === "live" && content.detail) {
+    return (
+      <span className="flex min-w-0 items-center gap-1.5">
+        <span className={cn("min-w-0", !content.staleWarning && "shrink-0")}>
+          {text}
+        </span>
+        <span
+          className={cn(
+            "min-w-0 truncate font-mono text-[11px] leading-4",
+            content.staleWarning
+              ? "hidden shrink-0 max-w-[200px] rounded bg-(--app-status-warning-border)/20 px-1.5 py-0.5 leading-3.5 text-(--app-status-warning-text) @min-[620px]:inline-block"
+              : "text-app-subtle",
+          )}
+          data-testid="dock-waiting-bg-command"
+        >
+          {content.staleWarning ? content.detail : `· ${content.detail}`}
+        </span>
+      </span>
+    );
+  }
   if (!minutes) return text;
   return (
     <span className="flex min-w-0 items-center gap-1">
@@ -2308,13 +2593,18 @@ function StatusLineTextRoll({
 }) {
   const currentKey = current ? `${current.id}:${current.key}` : undefined;
   const previousKey = previous ? `${previous.id}:${previous.key}` : undefined;
+  const currentStaleWarning = Boolean(
+    current?.content.tone === "live" && current.content.staleWarning,
+  );
   const currentLiveIcon =
     current?.content.tone === "live"
-      ? current.content.iconKind
-        ? toolAppearance(current.content.iconKind).glyph
-        : current.content.indicator === "clock"
-          ? Clock01Icon
-          : Loading03Icon
+      ? currentStaleWarning
+        ? Alert02Icon
+        : current.content.iconKind
+          ? toolAppearance(current.content.iconKind).glyph
+          : current.content.indicator === "clock"
+            ? Clock01Icon
+            : Loading03Icon
       : undefined;
 
   return (
@@ -2326,7 +2616,12 @@ function StatusLineTextRoll({
       {currentLiveIcon ? (
         <span
           aria-hidden="true"
-          className="inline-flex size-[15px] shrink-0 items-center justify-center text-app-activity-muted"
+          className={cn(
+            "inline-flex size-[15px] shrink-0 items-center justify-center",
+            currentStaleWarning
+              ? "text-(--app-status-warning-text)"
+              : "text-app-activity-muted",
+          )}
         >
           <Icon icon={currentLiveIcon} size={14} />
         </span>

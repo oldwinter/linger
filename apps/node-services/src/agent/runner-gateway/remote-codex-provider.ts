@@ -1287,7 +1287,9 @@ class RemoteAgentRun implements AgentRun {
       () => {
         const { reason } = this.#streamAbortController.signal;
         void this.#cancelOperation(
-          reason === "cancelled" || reason === "user_stop"
+          reason === "cancelled" ||
+            reason === "user_stop" ||
+            reason === "waiting_background_timeout"
             ? reason
             : "run stream aborted",
         ).catch(() => undefined);
@@ -1312,7 +1314,7 @@ class RemoteAgentRun implements AgentRun {
     return this.#result;
   }
 
-  cancel(reason?: "user_stop"): void {
+  cancel(reason?: "user_stop" | "waiting_background_timeout"): void {
     this.#streamAbortController.abort(reason ?? "cancelled");
   }
 

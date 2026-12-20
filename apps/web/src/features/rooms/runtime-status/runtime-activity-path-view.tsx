@@ -1,8 +1,10 @@
 import {
+  Alert02Icon,
   ArrowDown01Icon,
   ArrowDown02Icon,
   BubbleChatIcon,
   Clock01Icon,
+  CommandLineIcon,
   Loading03Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -82,6 +84,13 @@ import {
   teamHubErrorBadgeKind,
   teamHubOperationKey,
 } from "./teamhub-error";
+import {
+  useWaitingBackgroundLiveElapsed,
+  waitingBackgroundCommandPreview,
+  waitingBackgroundPrimaryLabel,
+  waitingBackgroundUnresponsiveLabel,
+  type WaitingBackgroundSummary,
+} from "./waiting-background-presentation";
 
 const EMPTY_MESSAGES: readonly TeamHubMessage[] = [];
 const RECENT_BLOCK_LIMIT = 8;
@@ -118,13 +127,17 @@ export function RuntimeActivityPath({
   embedded = false,
   emptyLiveStatus,
   emptyLiveStatusWarning = false,
+  focusActivityId,
+  focusActivityNonce,
   hideWaitingStatusNotice = false,
+  now,
   queueAhead,
   roomId,
   runMetadata,
   startedAt,
   updatedAt,
   useTaskQueueStatus = false,
+  waitingBackgroundStaleThresholdMs,
   waitingForDecision = false,
   onSelectMessage,
 }: {
@@ -133,7 +146,11 @@ export function RuntimeActivityPath({
   embedded?: boolean;
   emptyLiveStatus?: string;
   emptyLiveStatusWarning?: boolean;
+  focusActivityId?: string;
+  focusActivityNonce?: number;
   hideWaitingStatusNotice?: boolean;
+  /** Optional clock override (unix ms) for deterministic wait-duration tests. */
+  now?: number;
   queueAhead?: number;
   roomId?: string;
   records: readonly TeamHubRuntimePresentationEventRecord[];
@@ -141,6 +158,8 @@ export function RuntimeActivityPath({
   startedAt?: string;
   updatedAt?: string;
   useTaskQueueStatus?: boolean;
+  /** Optional override for the silent waiting_background soft-warning threshold. */
+  waitingBackgroundStaleThresholdMs?: number;
   waitingForDecision?: boolean;
   onSelectMessage?: (messageId: string, roomId?: string) => void;
 }) {
@@ -182,6 +201,44 @@ export function RuntimeActivityPath({
   const shouldFollowLatestRef = useRef(true);
   const [showEarlier, setShowEarlier] = useState(false);
   const [showScrollFab, setShowScrollFab] = useState(false);
+  const [localFocus, setLocalFocus] = useState<{
+    activityId: string;
+    nonce: number;
+    baseExternalKey?: string;
+  } | null>(null);
+  const [highlightedActivityId, setHighlightedActivityId] = useState<
+    string | null
+  >(null);
+  const localFocusNonceRef = useRef(0);
+
+  const externalFocusKey = focusActivityId
+    ? `ext:${focusActivityId}:${focusActivityNonce ?? 0}`
+    : undefined;
+
+  const locateActivity = useCallback(
+    (activityId: string) => {
+      localFocusNonceRef.current += 1;
+      setLocalFocus({
+        activityId,
+        nonce: localFocusNonceRef.current,
+        baseExternalKey: externalFocusKey,
+      });
+    },
+    [externalFocusKey],
+  );
+
+  const effectiveLocalFocus =
+    localFocus && localFocus.baseExternalKey === externalFocusKey
+      ? localFocus
+      : null;
+  const activeFocus = effectiveLocalFocus
+    ? {
+        activityId: effectiveLocalFocus.activityId,
+        key: `loc:${effectiveLocalFocus.activityId}:${effectiveLocalFocus.nonce}`,
+      }
+    : focusActivityId && externalFocusKey
+      ? { activityId: focusActivityId, key: externalFocusKey }
+      : undefined;
 
   const conciseBlocks = useMemo(
     () =>
@@ -266,8 +323,14 @@ export function RuntimeActivityPath({
   const bodyBlocks = hasTrailingLiveBlock
     ? visibleBlocks.slice(0, -1)
     : visibleBlocks;
-  const trailingLiveNotice =
-    trailingBlock?.kind === "phase" || trailingBlock?.kind === "status_notice"
+  const trailingWaitingBackground =
+    trailingBlock?.kind === "status_notice" &&
+    trailingBlock.stateKind === "waiting_background"
+      ? trailingBlock
+      : undefined;
+  const trailingLiveNotice = trailingWaitingBackground
+    ? undefined
+    : trailingBlock?.kind === "phase" || trailingBlock?.kind === "status_notice"
       ? liveNoticePresentation(t, trailingBlock, queueAhead, useTaskQueueStatus)
       : showLiveNotice && emptyLiveStatus
         ? {
@@ -277,6 +340,56 @@ export function RuntimeActivityPath({
           }
         : undefined;
   const latestKey = blocks.at(-1)?.key;
+
+  const focusTargetActivityId = activeFocus?.activityId;
+  const focusTargetKey = activeFocus?.key;
+  const targetNeedsEarlier = useMemo(() => {
+    if (!focusTargetActivityId || showEarlier) return false;
+    const inVisible = visibleBlocks.some(
+      (block) =>
+        block.kind === "action_cluster" &&
+        block.steps.some((step) => step.id === focusTargetActivityId),
+    );
+    if (inVisible) return false;
+    return fullBlocks.some(
+      (block) =>
+        block.kind === "action_cluster" &&
+        block.steps.some((step) => step.id === focusTargetActivityId),
+    );
+  }, [focusTargetActivityId, fullBlocks, showEarlier, visibleBlocks]);
+
+  useEffect(() => {
+    if (targetNeedsEarlier) {
+      setShowEarlier(true);
+    }
+  }, [targetNeedsEarlier]);
+
+  useEffect(() => {
+    if (!focusTargetActivityId || !focusTargetKey) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const targetNode = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-activity-id]"),
+    ).find((node) => node.dataset.activityId === focusTargetActivityId);
+    if (!targetNode) return;
+    shouldFollowLatestRef.current = false;
+    const reduceMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof targetNode.scrollIntoView === "function") {
+      targetNode.scrollIntoView({
+        behavior: reduceMotion ? "auto" : "smooth",
+        block: "center",
+      });
+    }
+    setHighlightedActivityId(focusTargetActivityId);
+    const timer = window.setTimeout(() => {
+      setHighlightedActivityId((current) =>
+        current === focusTargetActivityId ? null : current,
+      );
+    }, 2_200);
+    return () => window.clearTimeout(timer);
+  }, [focusTargetActivityId, focusTargetKey, showEarlier, blocks.length]);
 
   const updateScrollState = useCallback(() => {
     const container = containerRef.current;
@@ -379,6 +492,9 @@ export function RuntimeActivityPath({
       {bodyBlocks.map((block) => (
         <RuntimeActivityDisplayRow
           block={block}
+          focusActivityId={focusTargetActivityId}
+          focusTargetKey={focusTargetKey}
+          highlightedActivityId={highlightedActivityId}
           key={block.key}
           message={
             block.kind === "reply" && block.messageId
@@ -402,7 +518,17 @@ export function RuntimeActivityPath({
           {t(m.waitingForDecision)}
         </li>
       ) : null}
-      {trailingLiveNotice ? (
+      {trailingWaitingBackground ? (
+        <WaitingBackgroundActivityNotice
+          active={isRunActive}
+          clockNowOverride={now}
+          key="live-waiting-background-notice"
+          noticeKey={trailingWaitingBackground.key}
+          onLocateActivity={locateActivity}
+          staleThresholdMs={waitingBackgroundStaleThresholdMs}
+          summary={trailingWaitingBackground.waitingBackground}
+        />
+      ) : trailingLiveNotice ? (
         <ActivityStatusNotice
           key="live-status-notice"
           morphKey={trailingLiveNotice.morphKey}
@@ -513,6 +639,141 @@ function ActivityStatusNotice({
   );
 }
 
+function WaitingBackgroundActivityNotice({
+  active,
+  clockNowOverride,
+  noticeKey,
+  onLocateActivity,
+  staleThresholdMs,
+  summary,
+}: {
+  active: boolean;
+  clockNowOverride?: number;
+  noticeKey: string;
+  onLocateActivity?: (activityId: string) => void;
+  staleThresholdMs?: number;
+  summary?: WaitingBackgroundSummary;
+}) {
+  const t = useT();
+  const elapsed = useWaitingBackgroundLiveElapsed({
+    active,
+    clockNowOverride,
+    scopeKey: noticeKey,
+    staleThresholdMs,
+    t,
+    timing: summary?.timing,
+  });
+  const primaryLabel = waitingBackgroundPrimaryLabel(t, summary);
+  const commandPreview = waitingBackgroundCommandPreview(t, summary, "panel");
+  const primaryActivityId = summary?.primaryActivityId;
+  const commandTooltip = summary?.fullCommandTooltip ?? commandPreview;
+
+  if (elapsed.isStale) {
+    return (
+      <li
+        className="mb-5 last:mb-0"
+        data-testid="activity-waiting-background-stale"
+      >
+        <div className="rounded-lg border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-3 py-2 text-(--app-status-warning-text)">
+          <div className="flex items-start gap-2">
+            <span className="mt-0.5 inline-flex size-[15px] shrink-0 items-center justify-center">
+              <Icon icon={Alert02Icon} size={14} />
+            </span>
+            <span className="min-w-0 flex-1 text-[12.5px] leading-[18px] font-medium">
+              {waitingBackgroundUnresponsiveLabel(
+                t,
+                summary,
+                elapsed.durationLabel,
+              )}
+            </span>
+          </div>
+          {commandPreview ? (
+            <div className="mt-1.5 pl-[23px]">
+              {primaryActivityId && onLocateActivity ? (
+                <button
+                  aria-label={t(m.waitingBackgroundLocateCommand)}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-(--app-status-warning-border)/45 bg-card/70 px-2 py-0.5 text-left text-[11.5px] leading-4 text-(--app-status-warning-text) transition-colors hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  data-testid="activity-waiting-bg-locate"
+                  onClick={() => onLocateActivity(primaryActivityId)}
+                  title={commandTooltip}
+                  type="button"
+                >
+                  <Icon className="shrink-0" icon={CommandLineIcon} size={12} />
+                  <code className="min-w-0 truncate font-mono">
+                    {commandPreview}
+                  </code>
+                </button>
+              ) : (
+                <span
+                  className="inline-flex max-w-full items-center gap-1.5 text-[11.5px] leading-4 opacity-90"
+                  title={commandTooltip}
+                >
+                  <Icon className="shrink-0" icon={CommandLineIcon} size={12} />
+                  <code className="min-w-0 truncate font-mono">
+                    {commandPreview}
+                  </code>
+                </span>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </li>
+    );
+  }
+
+  return (
+    <li className="mb-5 last:mb-0" data-testid="activity-waiting-background">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <ActivityMorphLine icon={Clock01Icon} shimmer text={primaryLabel} />
+        {elapsed.durationLabel ? (
+          <span
+            className="shrink-0 text-[12px] leading-[21px] text-app-activity-muted tabular-nums"
+            data-testid="activity-waiting-bg-duration"
+          >
+            ·{" "}
+            {t(m.waitingBackgroundWaitedFor, {
+              duration: elapsed.durationLabel,
+            })}
+          </span>
+        ) : null}
+      </div>
+      {commandPreview ? (
+        <div className="mt-1.5 pl-[22px]">
+          {primaryActivityId && onLocateActivity ? (
+            <button
+              aria-label={t(m.waitingBackgroundLocateCommand)}
+              className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border/70 bg-app-surface-soft/70 px-2 py-0.5 text-left text-[12px] leading-4 text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              data-testid="activity-waiting-bg-locate"
+              onClick={() => onLocateActivity(primaryActivityId)}
+              title={commandTooltip}
+              type="button"
+            >
+              <Icon
+                className="shrink-0 text-app-muted"
+                icon={CommandLineIcon}
+                size={12}
+              />
+              <code className="min-w-0 truncate font-mono text-[11.5px]">
+                {commandPreview}
+              </code>
+            </button>
+          ) : (
+            <span
+              className="inline-flex max-w-full items-center gap-1.5 text-[12px] leading-4 text-app-activity-muted"
+              title={commandTooltip}
+            >
+              <Icon className="shrink-0" icon={CommandLineIcon} size={12} />
+              <code className="min-w-0 truncate font-mono text-[11.5px]">
+                {commandPreview}
+              </code>
+            </span>
+          )}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 function liveNoticePresentation(
   t: ReturnType<typeof useT>,
   block: Extract<
@@ -561,6 +822,9 @@ function liveNoticePresentation(
 
 function RuntimeActivityDisplayRow({
   block,
+  focusActivityId,
+  focusTargetKey,
+  highlightedActivityId,
   message,
   onSelectMessage,
   queueAhead,
@@ -569,6 +833,9 @@ function RuntimeActivityDisplayRow({
   useTaskQueueStatus = false,
 }: {
   block: RuntimeActivityDisplayBlock;
+  focusActivityId?: string;
+  focusTargetKey?: string;
+  highlightedActivityId?: string | null;
   message?: TeamHubMessage;
   onSelectMessage?: (messageId: string, roomId?: string) => void;
   queueAhead?: number;
@@ -603,7 +870,14 @@ function RuntimeActivityDisplayRow({
     );
   }
   if (block.kind === "action_cluster") {
-    return <ActionClusterRow block={block} />;
+    return (
+      <ActionClusterRow
+        block={block}
+        focusActivityId={focusActivityId}
+        focusTargetKey={focusTargetKey}
+        highlightedActivityId={highlightedActivityId}
+      />
+    );
   }
   if (block.kind === "task") {
     return (
@@ -633,12 +907,27 @@ function RuntimeActivityDisplayRow({
 
 function ActionClusterRow({
   block,
+  focusActivityId,
+  focusTargetKey,
+  highlightedActivityId,
 }: {
   block: Extract<RuntimeActivityDisplayBlock, { kind: "action_cluster" }>;
+  focusActivityId?: string;
+  focusTargetKey?: string;
+  highlightedActivityId?: string | null;
 }) {
   const t = useT();
   const panelId = useId();
-  const [open, setOpen] = useState(false);
+  const containsFocusTarget = Boolean(
+    focusActivityId && block.steps.some((step) => step.id === focusActivityId),
+  );
+  const [open, setOpen] = useState(containsFocusTarget);
+
+  useEffect(() => {
+    if (containsFocusTarget && focusTargetKey) {
+      setOpen(true);
+    }
+  }, [containsFocusTarget, focusTargetKey]);
 
   const presentedSteps = block.steps.map((step) => ({
     step,
@@ -674,17 +963,33 @@ function ActionClusterRow({
     const frontierEntry = activeSteps.at(-1) ?? presentedSteps.at(-1)!;
     const singleStep =
       presentedSteps.length === 1 ? presentedSteps[0] : undefined;
+    const singleStepFocused = Boolean(
+      singleStep && focusActivityId === singleStep.step.id,
+    );
     const canPeek =
       presentedSteps.length > 1 ||
       (singleStep !== undefined &&
-        hasActivityDetails(
+        (hasActivityDetails(
           singleStep.step.entries,
           singleStep.step.kind,
           singleStep.step.outcome,
-        ));
+        ) ||
+          (singleStepFocused && singleStep.step.entries.length > 0)));
+
+    const singleStepHighlighted = Boolean(
+      singleStep && highlightedActivityId === singleStep.step.id,
+    );
 
     return (
-      <li className="mb-5 last:mb-0" data-activity-live="true">
+      <li
+        className={cn(
+          "mb-5 last:mb-0",
+          singleStepHighlighted &&
+            "-mx-1.5 rounded-lg bg-(--app-status-warning-surface)/50 px-1.5 py-0.5 ring-1 ring-(--app-status-warning-border)/60 transition-colors",
+        )}
+        data-activity-id={singleStep?.step.id}
+        data-activity-live="true"
+      >
         <button
           aria-controls={canPeek ? panelId : undefined}
           aria-expanded={canPeek ? open : undefined}
@@ -725,6 +1030,9 @@ function ActionClusterRow({
               <ul className="flex flex-col gap-2 pt-1.5">
                 {presentedSteps.map(({ step, presentation }, index) => (
                   <SettledStepRow
+                    focusActivityId={focusActivityId}
+                    focusTargetKey={focusTargetKey}
+                    highlightedActivityId={highlightedActivityId}
                     key={step.id}
                     presentation={presentation}
                     retried={isRetriedTeamHubStep(index)}
@@ -745,6 +1053,9 @@ function ActionClusterRow({
     return (
       <SettledStepRow
         className="mb-5 last:mb-0"
+        focusActivityId={focusActivityId}
+        focusTargetKey={focusTargetKey}
+        highlightedActivityId={highlightedActivityId}
         presentation={only.presentation}
         step={only.step}
       />
@@ -806,6 +1117,9 @@ function ActionClusterRow({
         <ul className="flex flex-col gap-2 pt-1.5">
           {presentedSteps.map(({ step, presentation }, index) => (
             <SettledStepRow
+              focusActivityId={focusActivityId}
+              focusTargetKey={focusTargetKey}
+              highlightedActivityId={highlightedActivityId}
               key={step.id}
               presentation={presentation}
               retried={isRetriedTeamHubStep(index)}
@@ -820,19 +1134,35 @@ function ActionClusterRow({
 
 function SettledStepRow({
   className,
+  focusActivityId,
+  focusTargetKey,
+  highlightedActivityId,
   presentation,
   retried = false,
   step,
 }: {
   className?: string;
+  focusActivityId?: string;
+  focusTargetKey?: string;
+  highlightedActivityId?: string | null;
   presentation: ReturnType<typeof toolPresentation>;
   retried?: boolean;
   step: ActivityClusterStep;
 }) {
   const t = useT();
   const panelId = useId();
-  const [open, setOpen] = useState(false);
-  const expandable = hasActivityDetails(step.entries, step.kind, step.outcome);
+  const isFocusTarget = focusActivityId === step.id;
+  const isHighlighted = highlightedActivityId === step.id;
+  const [open, setOpen] = useState(isFocusTarget);
+
+  useEffect(() => {
+    if (isFocusTarget && focusTargetKey) {
+      setOpen(true);
+    }
+  }, [isFocusTarget, focusTargetKey]);
+  const expandable =
+    hasActivityDetails(step.entries, step.kind, step.outcome) ||
+    (isFocusTarget && step.entries.length > 0);
   const labeledName = t(m.labeled, {
     label: presentation.label,
     value: step.tool,
@@ -851,10 +1181,17 @@ function SettledStepRow({
     <ActivityStatusBadge label={outcomeLabel} />
   ) : null;
 
+  const highlightClass = isHighlighted
+    ? "-mx-1.5 rounded-lg bg-(--app-status-warning-surface)/50 px-1.5 py-0.5 ring-1 ring-(--app-status-warning-border)/60 transition-colors"
+    : undefined;
+
   const messageDelivery = step.kind === "message";
   if (!expandable) {
     return (
-      <li className={cn("min-w-0", className)}>
+      <li
+        className={cn("min-w-0", highlightClass, className)}
+        data-activity-id={step.id}
+      >
         <div
           className={cn(
             "-ml-0.5 inline-flex max-w-full cursor-default items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] font-normal",
@@ -882,7 +1219,10 @@ function SettledStepRow({
   }
 
   return (
-    <li className={cn("min-w-0", className)}>
+    <li
+      className={cn("min-w-0", highlightClass, className)}
+      data-activity-id={step.id}
+    >
       <button
         aria-controls={panelId}
         aria-expanded={open}

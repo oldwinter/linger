@@ -42,6 +42,8 @@ export function AgentLiveActivityPanelTab({
   actorId,
   actorName,
   currentActorId,
+  focusActivityId,
+  focusActivityNonce,
   runStatusId,
   runId,
   hidden,
@@ -58,6 +60,8 @@ export function AgentLiveActivityPanelTab({
   actorId: string;
   actorName: string;
   currentActorId?: string;
+  focusActivityId?: string;
+  focusActivityNonce?: number;
   runStatusId?: string;
   runId?: string;
   hidden: boolean;
@@ -249,6 +253,8 @@ export function AgentLiveActivityPanelTab({
           <RuntimeActivityPath
             key={`${activationKey}:${hidden}:${runId ?? runStatusId}`}
             emptyLiveStatus={emptyLiveStatus}
+            focusActivityId={focusActivityId}
+            focusActivityNonce={focusActivityNonce}
             lifecycle={lifecycle}
             queueAhead={runStatus?.queue_ahead}
             messages={activityMessages}

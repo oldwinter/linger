@@ -1088,6 +1088,8 @@ function AgentActivityTab({
         actorId={actorId}
         actorName={actorName}
         currentActorId={currentActorId}
+        focusActivityId={tab.focusActivityId}
+        focusActivityNonce={tab.focusActivityNonce}
         runStatusId={tab.activityRunStatusId}
         runId={tab.activityRunId}
         hidden={hidden}

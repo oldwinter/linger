@@ -42,6 +42,11 @@
       "linger-production": "./dist/channel-bridge.js",
       "default": "./src/channel-bridge.ts"
     },
+    "./command-redaction": {
+      "types": "./src/command-redaction.ts",
+      "linger-production": "./dist/command-redaction.js",
+      "default": "./src/command-redaction.ts"
+    },
     "./executable-artifact": {
       "types": "./src/executable-artifact.ts",
       "linger-production": "./dist/executable-artifact.js",
