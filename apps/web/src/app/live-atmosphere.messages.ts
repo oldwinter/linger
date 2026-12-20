@@ -19,7 +19,16 @@ export const liveAtmosphereMessages = defineMessages("liveAtmosphere", {
   localClockOption: "Local time (offline)",
   syncWorldRadioLabel: "Sync with World Radio",
   syncWorldRadioHint:
-    "Gently shift the sky glow to match the tuned World Radio city while playing.",
+    "Automatically syncs the sky glow to the tuned World Radio city while a station is playing.",
+  syncWorldRadioActiveHint:
+    "Automatically follows the tuned World Radio station's city sky while playing.",
+  syncWorldRadioAutoOnlyHint:
+    "Only available when Sky phase is set to Auto; a pinned phase overrides World Radio sync.",
+  previewLabel: "Live sky preview",
+  previewLiveBadge: "Live",
+  previewPausedBadge: "Paused",
+  previewOffBadge: "Off",
+  previewOffCaption: "Ambient sky glow is turned off",
   worldRadioSyncPill: "Sky sync · {phase}",
   worldRadioSyncOffPill: "Sky sync off",
   sourceLocal: "Local time",

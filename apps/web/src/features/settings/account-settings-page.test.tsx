@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   ATMOSPHERE_STORAGE_KEY,
+  getLiveAtmosphereSnapshot,
+  initLiveAtmosphere,
   resetLiveAtmosphereForTest,
   setLiveAtmosphereCity,
 } from "@/app/live-atmosphere";
@@ -240,5 +242,141 @@ describe("AccountSettingsPage appearance", () => {
     );
     expect(row).toHaveTextContent(`${zhCN.liveAtmosphere.cityTokyo} (UTC+9)`);
     expect(row.textContent).not.toContain("Tokyo (UTC+9)");
+  });
+
+  it("renders the live sky preview bar across active, off, and Pure Black paused states", async () => {
+    initLiveAtmosphere();
+    renderAccountSettings();
+
+    const row = await screen.findByTestId("live-atmosphere-setting-row");
+    const preview = within(row).getByTestId("live-atmosphere-preview-bar");
+    expect(preview).toHaveAttribute("data-atmosphere-state", "active");
+    expect(preview).toHaveTextContent("Live");
+
+    // Switching phase updates the preview immediately.
+    const phaseSelect = within(row).getByRole("combobox", {
+      name: "Sky phase",
+    });
+    fireEvent.click(phaseSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Dusk" }));
+    expect(preview).toHaveAttribute("data-atmosphere-phase", "dusk");
+    expect(preview).toHaveTextContent("Dusk · Pinned");
+
+    // Switching to Pure Black pauses atmosphere and shows the neutral paused state.
+    const appearanceGroup = screen.getByRole("radiogroup", {
+      name: "Appearance",
+    });
+    fireEvent.click(
+      within(appearanceGroup).getByRole("radio", { name: "Black" }),
+    );
+    expect(preview).toHaveAttribute("data-atmosphere-state", "paused-black");
+    expect(preview).toHaveTextContent("Paused on Pure Black theme");
+    expect(preview).toHaveTextContent("Paused");
+
+    // Returning to Light restores active state; turning the switch off renders off state.
+    fireEvent.click(
+      within(appearanceGroup).getByRole("radio", { name: "Light" }),
+    );
+    expect(preview).toHaveAttribute("data-atmosphere-state", "active");
+
+    const toggle = within(row).getByTestId("live-atmosphere-toggle");
+    fireEvent.click(toggle);
+    expect(preview).toHaveAttribute("data-atmosphere-state", "off");
+    expect(preview).toHaveTextContent("Ambient sky glow is turned off");
+    expect(preview).toHaveTextContent("Off");
+  });
+
+  it("disables Sync with World Radio when a manual phase is pinned and toggles cleanly in Auto mode", async () => {
+    initLiveAtmosphere();
+    renderAccountSettings();
+
+    const row = await screen.findByTestId("live-atmosphere-setting-row");
+    const syncBtn = within(row).getByTestId("live-atmosphere-world-radio-sync");
+    expect(syncBtn).toBeEnabled();
+    expect(syncBtn).toHaveAttribute("aria-pressed", "true");
+    expect(syncBtn).toHaveAttribute("data-sync-state", "on");
+    expect(
+      within(row).getByTestId("live-atmosphere-world-radio-note"),
+    ).toHaveTextContent(
+      "Automatically follows the tuned World Radio station's city sky while playing.",
+    );
+
+    // Toggling off in Auto mode updates aria-pressed, data-sync-state, and persisted preference.
+    fireEvent.click(syncBtn);
+    expect(syncBtn).toHaveAttribute("aria-pressed", "false");
+    expect(syncBtn).toHaveAttribute("data-sync-state", "off");
+    expect(getLiveAtmosphereSnapshot().preferences.syncWorldRadio).toBe(false);
+    expect(
+      within(row).queryByTestId("live-atmosphere-world-radio-note"),
+    ).toBeNull();
+
+    // Re-enabling sync in Auto mode restores active state.
+    fireEvent.click(syncBtn);
+    expect(syncBtn).toHaveAttribute("aria-pressed", "true");
+    expect(syncBtn).toHaveAttribute("data-sync-state", "on");
+    expect(getLiveAtmosphereSnapshot().preferences.syncWorldRadio).toBe(true);
+
+    // Selecting a manual phase disables the button and explains Auto-only precedence.
+    const phaseSelect = within(row).getByRole("combobox", {
+      name: "Sky phase",
+    });
+    fireEvent.click(phaseSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Dawn" }));
+
+    expect(syncBtn).toBeDisabled();
+    expect(syncBtn).toHaveAttribute("aria-pressed", "false");
+    expect(syncBtn).toHaveAttribute("data-sync-state", "disabled-manual");
+    expect(
+      within(row).getByTestId("live-atmosphere-world-radio-note"),
+    ).toHaveTextContent(
+      "Only available when Sky phase is set to Auto; a pinned phase overrides World Radio sync.",
+    );
+
+    // Clicking while disabled must not mutate syncWorldRadio.
+    fireEvent.click(syncBtn);
+    expect(getLiveAtmosphereSnapshot().preferences.syncWorldRadio).toBe(true);
+
+    // Returning to Auto re-enables the button with the saved sync preference intact.
+    fireEvent.click(phaseSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Auto" }));
+    expect(syncBtn).toBeEnabled();
+    expect(syncBtn).toHaveAttribute("aria-pressed", "true");
+    expect(syncBtn).toHaveAttribute("data-sync-state", "on");
+  });
+
+  it("localizes the preview bar and World Radio sync hints in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    initLiveAtmosphere();
+    renderAccountSettings();
+
+    const row = await screen.findByTestId("live-atmosphere-setting-row");
+    const preview = within(row).getByTestId("live-atmosphere-preview-bar");
+    expect(preview).toHaveAttribute(
+      "aria-label",
+      zhCN.liveAtmosphere.previewLabel,
+    );
+    expect(preview).toHaveTextContent(zhCN.liveAtmosphere.previewLiveBadge);
+    expect(
+      within(row).getByTestId("live-atmosphere-world-radio-note"),
+    ).toHaveTextContent(zhCN.liveAtmosphere.syncWorldRadioActiveHint);
+
+    const phaseSelect = within(row).getByRole("combobox", {
+      name: zhCN.liveAtmosphere.phaseLabel,
+    });
+    fireEvent.click(phaseSelect);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: zhCN.liveAtmosphere.phaseNight,
+      }),
+    );
+    const syncBtn = within(row).getByTestId("live-atmosphere-world-radio-sync");
+    expect(syncBtn).toBeDisabled();
+    expect(syncBtn).toHaveAttribute(
+      "title",
+      zhCN.liveAtmosphere.syncWorldRadioAutoOnlyHint,
+    );
+    expect(
+      within(row).getByTestId("live-atmosphere-world-radio-note"),
+    ).toHaveTextContent(zhCN.liveAtmosphere.syncWorldRadioAutoOnlyHint);
   });
 });

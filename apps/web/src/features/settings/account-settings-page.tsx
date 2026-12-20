@@ -475,6 +475,15 @@ function LiveAtmosphereSettingRow() {
   const t = useT();
   const atmosphere = useLiveAtmosphere();
   const phaseLabel = atmospherePhaseLabel(atmosphere.phase, t);
+  const manualPhasePinned = atmosphere.preferences.phaseOverride !== "auto";
+  const worldRadioSyncActive =
+    !manualPhasePinned && atmosphere.preferences.syncWorldRadio;
+  const previewState: "active" | "paused-black" | "off" = !atmosphere
+    .preferences.enabled
+    ? "off"
+    : atmosphere.suppressedByBlackTheme
+      ? "paused-black"
+      : "active";
   const sourceCaption = atmosphere.suppressedByBlackTheme
     ? t(liveAtmosphereMessages.suppressedByBlack)
     : atmosphere.source === "world-radio" && atmosphere.worldRadioStation
@@ -486,6 +495,25 @@ function LiveAtmosphereSettingRow() {
         : atmosphere.source === "manual"
           ? t(liveAtmosphereMessages.sourceManual)
           : t(liveAtmosphereMessages.sourceLocal);
+  const syncNote = !atmosphere.preferences.enabled
+    ? null
+    : manualPhasePinned
+      ? t(liveAtmosphereMessages.syncWorldRadioAutoOnlyHint)
+      : atmosphere.preferences.syncWorldRadio &&
+          atmosphere.source !== "world-radio" &&
+          !atmosphere.suppressedByBlackTheme
+        ? t(liveAtmosphereMessages.syncWorldRadioActiveHint)
+        : null;
+  const previewBadgeLabel =
+    previewState === "active"
+      ? t(liveAtmosphereMessages.previewLiveBadge)
+      : previewState === "paused-black"
+        ? t(liveAtmosphereMessages.previewPausedBadge)
+        : t(liveAtmosphereMessages.previewOffBadge);
+  const previewPrimaryText =
+    previewState === "off"
+      ? t(liveAtmosphereMessages.previewOffCaption)
+      : `${phaseLabel} · ${sourceCaption}`;
 
   return (
     <SettingRow
@@ -494,9 +522,80 @@ function LiveAtmosphereSettingRow() {
         <span className="flex flex-col gap-1">
           <span>{t(liveAtmosphereMessages.hint)}</span>
           <span className="text-[11px] text-muted-foreground">
-            {`${phaseLabel} · ${sourceCaption} · ${t(liveAtmosphereMessages.offlineNotice)}`}
+            {t(liveAtmosphereMessages.offlineNotice)}
           </span>
         </span>
+      }
+      footer={
+        <div
+          aria-label={t(liveAtmosphereMessages.previewLabel)}
+          className={cn(
+            "relative mt-3 overflow-hidden rounded-xl border transition-[border-color,background-color] duration-300 motion-reduce:transition-none",
+            previewState === "active"
+              ? "border-border/85 bg-card"
+              : "border-border/65 bg-muted/45",
+          )}
+          data-atmosphere-phase={atmosphere.phase}
+          data-atmosphere-state={previewState}
+          data-testid="live-atmosphere-preview-bar"
+        >
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-[2.5px]"
+            style={
+              previewState === "active"
+                ? {
+                    backgroundImage:
+                      "linear-gradient(90deg, rgb(var(--atmo-a) / 0.9) 0%, rgb(var(--atmo-b) / 0.78) 100%)",
+                  }
+                : {
+                    backgroundColor: "hsl(var(--town-border))",
+                  }
+            }
+          />
+          <div
+            className="relative flex flex-col gap-1 px-3 py-2"
+            style={
+              previewState === "active"
+                ? { backgroundImage: "var(--app-atmosphere-preview)" }
+                : undefined
+            }
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex min-w-0 items-center gap-2 text-xs font-medium text-foreground">
+                <span
+                  aria-hidden="true"
+                  className="size-2 shrink-0 rounded-full"
+                  style={{
+                    backgroundColor:
+                      previewState === "active"
+                        ? "var(--app-atmosphere-dot)"
+                        : "hsl(var(--town-muted-foreground) / 0.4)",
+                  }}
+                />
+                <span className="truncate">{previewPrimaryText}</span>
+              </span>
+              <span
+                className={cn(
+                  "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-medium",
+                  previewState === "active"
+                    ? "border-foreground/15 bg-card/75 text-foreground"
+                    : "border-border/70 bg-card/50 text-muted-foreground",
+                )}
+              >
+                {previewBadgeLabel}
+              </span>
+            </div>
+            {syncNote ? (
+              <p
+                className="text-[11px] text-muted-foreground"
+                data-testid="live-atmosphere-world-radio-note"
+              >
+                {syncNote}
+              </p>
+            ) : null}
+          </div>
+        </div>
       }
       label={
         <span className="inline-flex items-center gap-2">
@@ -558,7 +657,7 @@ function LiveAtmosphereSettingRow() {
                 {t(liveAtmosphereMessages.phaseNight)}
               </SelectItem>
             </Select>
-            {atmosphere.preferences.phaseOverride === "auto" ? (
+            {!manualPhasePinned ? (
               <Select
                 align="right"
                 aria-label={t(liveAtmosphereMessages.locationLabel)}
@@ -579,24 +678,52 @@ function LiveAtmosphereSettingRow() {
               </Select>
             ) : null}
             <button
-              aria-pressed={atmosphere.preferences.syncWorldRadio}
+              aria-pressed={worldRadioSyncActive}
               className={cn(
-                "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                atmosphere.preferences.syncWorldRadio
-                  ? "border-border bg-card text-foreground shadow-xs"
-                  : "border-border/70 bg-transparent text-muted-foreground hover:text-foreground",
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                manualPhasePinned
+                  ? "cursor-not-allowed border-border/60 bg-muted/45 text-muted-foreground/65"
+                  : worldRadioSyncActive
+                    ? "border-foreground/85 bg-foreground text-background shadow-xs hover:bg-foreground/90"
+                    : "border-border bg-transparent text-muted-foreground hover:border-border-hover hover:bg-muted/50 hover:text-foreground",
               )}
+              data-sync-state={
+                manualPhasePinned
+                  ? "disabled-manual"
+                  : worldRadioSyncActive
+                    ? "on"
+                    : "off"
+              }
               data-testid="live-atmosphere-world-radio-sync"
               data-voice-risk="never"
-              onClick={() =>
+              disabled={manualPhasePinned}
+              onClick={() => {
+                if (manualPhasePinned) return;
                 atmosphere.setSyncWorldRadio(
                   !atmosphere.preferences.syncWorldRadio,
-                )
+                );
+              }}
+              title={
+                manualPhasePinned
+                  ? t(liveAtmosphereMessages.syncWorldRadioAutoOnlyHint)
+                  : t(liveAtmosphereMessages.syncWorldRadioHint)
               }
-              title={t(liveAtmosphereMessages.syncWorldRadioHint)}
               type="button"
             >
-              {t(liveAtmosphereMessages.syncWorldRadioLabel)}
+              {worldRadioSyncActive ? (
+                <Icon icon={Tick02Icon} size={12} />
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    manualPhasePinned
+                      ? "bg-muted-foreground/45"
+                      : "border border-current opacity-70",
+                  )}
+                />
+              )}
+              <span>{t(liveAtmosphereMessages.syncWorldRadioLabel)}</span>
             </button>
           </>
         ) : null}

@@ -1,4 +1,8 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -122,6 +126,45 @@ describe("Subtle Live Atmosphere (offline solar & World Radio sync)", () => {
     );
     expect(tokyo && offlineAtmosphereCityLabel(tokyo, translate)).toBe(
       zhCN.liveAtmosphere.cityTokyo,
+    );
+  });
+
+  it("renders the glow as a non-blocking top overlay above work surfaces while suppressing World Radio and Pure Black", () => {
+    const css = readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "visual-theme.css",
+      ),
+      "utf8",
+    );
+
+    // Must render via .app-shell::after (not occluded .app-shell::before) at z-index 35.
+    expect(css).not.toMatch(/\.app-shell::before\b/u);
+    const afterBlock = css.match(/\.app-shell::after\s*\{([^}]*)\}/u)?.[1];
+    expect(afterBlock).toBeDefined();
+    expect(afterBlock).toMatch(/position:\s*fixed;/u);
+    expect(afterBlock).toMatch(/inset:\s*0 0 auto 0;/u);
+    expect(afterBlock).toMatch(/height:\s*240px;/u);
+    expect(afterBlock).toMatch(/pointer-events:\s*none;/u);
+    expect(afterBlock).toMatch(/z-index:\s*35;/u);
+
+    // Gradient centers sit on the top viewport edge instead of clipped off-screen negative y.
+    expect(css).toMatch(/at 22% 0%/u);
+    expect(css).toMatch(/at 80% 0%/u);
+    expect(css).not.toMatch(/at \d+% -\d+%/u);
+
+    // World Radio full-screen stage and Pure Black OLED stay completely clean.
+    expect(css).toMatch(
+      /:root\[data-atmosphere="on"\]\s+\.app-shell:has\(\.wr-stage\)::after[\s\S]*?opacity:\s*0;/u,
+    );
+    expect(css).toMatch(
+      /:root\[data-theme="dark"\]\[data-theme-variant="black"\]\s+\.app-shell::after[\s\S]*?opacity:\s*0;/u,
+    );
+    expect(css).toMatch(
+      /:root\[data-theme="dark"\]\[data-theme-variant="black"\][\s\S]*--app-atmosphere-glow:\s*none;/u,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.app-shell::after\s*\{\s*transition:\s*none;\s*\}\s*\}/u,
     );
   });
 });
