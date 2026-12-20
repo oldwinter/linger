@@ -37,6 +37,10 @@ LingerX 通过本地守护进程桥接 **Herdr Core（`hc`）**，在聊天旁�
   - 通过 **Open in…** 菜单一键在 **VS Code / Cursor / Finder / Explorer / Files** 中打开该工作树目录或复制路径。
   - 审查完毕后可直接移除 Worktree（有未提交变更时需强制移除二次确认，并可勾选同步删除 `linger/*` 分支）。
 
+### 终端实时状态与编码助手跟随
+
+近期版本的终端工作台会通过实时事件流更新终端状态，减少手动刷新。终端列表可按机器、状态、房间和 Work Item 筛选，打开一个终端后可以查看连续输出、在终端内用 `Cmd/Ctrl+F` 搜索，并使用鼠标选择、复制、滚动和上下文菜单。对正在终端中工作的 Claude Code、Codex 或 Pi，可从 Conversation 视图跟随其输出；终端渲染支持可见窗格 WebGL、网格尺寸同步、紧凑分屏和内置等宽字体。默认仍以旁观模式连接，只有点击 **Take Over** 后才会把键盘控制权交给你。
+
 ## 跨设备协同与外部通道
 
 ### Multi-Device Network（局域网 / Tailscale Hub 互连）
@@ -68,6 +72,8 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 2. **一行胶囊切换三种方式**：二维码下方支持一键切换 **LAN Direct（Same Wi-Fi，推荐）**、**Encrypted Relay（离开 Wi-Fi 也能连）** 与 **6-Digit Code（6 位 PIN 码 + 桌面地址与 TLS 指纹）**。桌面端自动生成 ECDSA P-256 证书，并在二维码中嵌入 **SHA-256 SPKI 指纹**；配对窗口有效 5 分钟，连续失败 5 次自动锁定（`PAIRING_LOCKED`）。若通过 Relay 配对，弹层内可直接核对 6 位确认码并原地点击 **Approve phone** 完成授权。
 3. **三层透明路由角标与 Companion 状态**：Android 端每次连接均严格校验 TLS 1.3 SPKI 或 Noise_XK 密钥锁定，并在连接页与 **More** 首页实时展示透明路由角标——**`LAN 直连`** / **`Tailscale`** / **`E2EE 中继`**（附实时往返延迟 `ms`、端到端加密锁图标、中继域名及静态公钥/SPKI 锁定标识）；当前走中继时还提供一键尝试升级回 LAN 直连按钮。前往 **More › Companion 同步与权益** 可只读查看当前方案、部署模式、端到端保险库解锁状态、云端快照数与保留期（修改同步与恢复短语需在桌面端操作）。已配对设备随时可在桌面端 **Settings › Phones** 或 **Settings › Companion** 中轮换或撤销访问令牌。
 
+Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留搜索与电脑切换，底部提供 **Messages、Live、Work、Library、More** 入口；**More** 集中连接状态、助手、任务、语音与可搜索设置。待处理请求可以直接回到原消息，Library 先打开文件列表，Live 显示运行概览。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
+
 ### 外部消息通道（WeChat 与 macOS iMessage）
 
 前往 **Settings › Channels**（`/t/:tenantId/settings/channels`），可将外部聊天通道桥接到 Another Me（每个通道在独立房间中与 Another Me 对话）：
@@ -82,6 +88,10 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 
 - **Chrome 扩展（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，让授权助手直接在你现有的浏览器会话中协作（无需重复登录）。可在 **Settings › Computers** 中连接与管理。
 - **语音设置与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制与朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。
+
+### Open Kitchen 浏览器协作与人工接管
+
+当助手需要在隔离浏览器中操作网页时，房间运行区会显示 **Open Kitchen** 实时视口。你可以看到经过脱敏的域名、页面标题、光标和当前步骤，并在遇到登录、二维码、验证码、Passkey 或双重验证时点击 **Take Over**，在隔离窗口中完成这一步后点击 **Hand Back** 让助手继续。Open Kitchen 不会绕过验证，也不会把 Cookie 或完整 URL 展示给房间。**Stop** 会取消当前操作并关闭隔离标签页。前往 **Settings › Computers** 可逐站退出登录或清除隔离浏览器会话。打开 Air-Gapped Mode 后，外部浏览会被阻断并记录为 0 B。
 
 ## LingerXCompanion零知识同步与远程接入
 
@@ -131,6 +141,10 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 - **全自动前置快照**：每次编辑 `SOUL.md`、Working Memory、Profile、My Rules、Routines、MCP、Look Around、Skill、导入/归档/删除助手、回写本地编辑以及夜间 Dreaming 前，系统均会自动捕获点位快照；你也可以随时点击 **Save Backup Now** 创建带备注的手动快照，并将重要节点 **Pin（固定，免受自动清理）**。
 - **保留策略与专家调节**：默认启用变更自动镜像（防抖 `1500 ms`），快照默认保留 **30 天**（可调 7–365 天）、上限 **200 份**（可调 20–2000 份）、存储上限 **100 MiB**，可在专家模式下按需调整。
 - **连回滚本身都可一键撤销**：选择任意历史快照对比文件级差异并点击 **Restore This Snapshot** 时，系统会**先自动拍下当前状态的安全预回滚快照（Safety Pre-Rollback）**；恢复完成后顶部会出现 **Undo This Rollback** 一键撤销横幅，误操作零心理负担。
+
+### 批量整理本地文件
+
+桌面端前往 **Settings › Computers › 当前电脑 › System › Organize local files**，选择一个临时文件夹后先预览移动计划。可按组修改子目录和重命名规则、排除文件、保存规则并确认系统对话框。重新打开同一文件夹可以查看批次、继续中断的移动或撤销已完成的批次。每个文件在移动前会再次核验，遇到内容变化或目标已被占用时会跳过该文件并保留其余结果。初始范围是一层目录、最多 100 个普通文件和 512 MiB，建议先关闭其他编辑器。
 
 ## 智能体导出导入与整机迁移
 
