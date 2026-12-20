@@ -25,7 +25,14 @@ const (
 	MaxEvidencePerIdea     = 12
 	MaxMomentsPerEdition   = 40
 	MaxDreamingRulesInFeed = 6
+	MaxGoalRecommendations = 3
 	DefaultSnoozeHours     = 8
+)
+
+// Synthesis mode labels returned to callers for transparency.
+const (
+	SynthesisModeLLM           = "llm"
+	SynthesisModeDeterministic = "deterministic"
 )
 
 // Domain sentinel errors mapped cleanly to HTTP envelopes in internal/app.
@@ -108,6 +115,7 @@ type Idea struct {
 	Confidence         int
 	PromotedGoalID     string
 	LastRunRoomID      string
+	Locale             string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -127,13 +135,23 @@ type IdeaListResult struct {
 	LastDistilledAt *time.Time
 }
 
+// DistillIdeasInput carries optional locale and refresh directives for distillation.
+type DistillIdeasInput struct {
+	Locale         string
+	AcceptLanguage string
+	ForceRefresh   bool
+}
+
 // DistillIdeasResult reports newly distilled sparks and scanned local sources.
 type DistillIdeasResult struct {
 	CreatedCount    int
+	UpdatedCount    int
 	Items           []Idea
 	Counts          IdeaCounts
 	ScannedSources  []string
 	LastDistilledAt *time.Time
+	Locale          string
+	SynthesisMode   string
 }
 
 // CreateIdeaInput carries validated fields for capturing a manual spark.
@@ -214,28 +232,30 @@ type GoalBoundaries struct {
 
 // Goal is a long-running brief with a host-owned acceptance contract.
 type Goal struct {
-	ID                string
-	TenantID          string
-	OwnerActorID      string
-	SourceIdeaID      string
-	Title             string
-	Outcome           string
-	Status            string
-	Health            string
-	HealthReason      string
-	Cadence           string
-	TargetDate        string
-	ContractLocked    bool
-	ContractRevision  int
-	ContractLockedAt  *time.Time
-	Checkpoints       []GoalCheckpoint
-	Boundaries        GoalBoundaries
-	LinkedWorkItemIDs []string
-	LinkedWorkItems   []LinkedWorkItemSummary
-	ProgressPercent   int
-	LastCheckinAt     *time.Time
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	ID                    string
+	TenantID              string
+	OwnerActorID          string
+	SourceIdeaID          string
+	Title                 string
+	Outcome               string
+	Status                string
+	Health                string
+	HealthReason          string
+	Cadence               string
+	TargetDate            string
+	ContractLocked        bool
+	ContractRevision      int
+	ContractLockedAt      *time.Time
+	Checkpoints           []GoalCheckpoint
+	Boundaries            GoalBoundaries
+	LinkedWorkItemIDs     []string
+	LinkedWorkItems       []LinkedWorkItemSummary
+	ProgressPercent       int
+	RecommendedNextAction string
+	RecommendedNextStep   string
+	LastCheckinAt         *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 // GoalSummary aggregates high-level Goal progress metrics for the owner.
@@ -247,10 +267,34 @@ type GoalSummary struct {
 	VerifiedCheckpoints int
 }
 
-// GoalListResult bundles filtered Goals with aggregate summary counters.
+// GoalRecommendation is a workspace-grounded Goal suggestion generated in the user's locale.
+type GoalRecommendation struct {
+	SourceKey    string         `json:"source_key"`
+	Title        string         `json:"title"`
+	Outcome      string         `json:"outcome"`
+	Rationale    string         `json:"rationale"`
+	Cadence      string         `json:"cadence"`
+	Checkpoints  []string       `json:"checkpoints"`
+	Confidence   int            `json:"confidence"`
+	SourceIdeaID string         `json:"source_idea_id,omitempty"`
+	Evidence     []EvidenceItem `json:"evidence"`
+}
+
+// ListGoalsInput filters Goals and carries locale/refresh directives for recommendations.
+type ListGoalsInput struct {
+	StatusFilter   string
+	Locale         string
+	AcceptLanguage string
+	Refresh        bool
+}
+
+// GoalListResult bundles filtered Goals with aggregate summary counters and recommendations.
 type GoalListResult struct {
-	Items   []Goal
-	Summary GoalSummary
+	Items           []Goal
+	Summary         GoalSummary
+	Recommendations []GoalRecommendation
+	Locale          string
+	SynthesisMode   string
 }
 
 // CreateGoalInput carries fields for creating a structured Goal brief.
@@ -291,6 +335,8 @@ type PromoteIdeaInput struct {
 	ContractLocked *bool
 	Checkpoints    *[]GoalCheckpointInput
 	Boundaries     *GoalBoundaries
+	Locale         string
+	AcceptLanguage string
 }
 
 // PromoteIdeaResult returns both the promoted Idea and its newly created Goal.
@@ -308,6 +354,8 @@ type SpawnGoalWorkItemInput struct {
 	CheckpointID    string
 	AssignAnotherMe bool
 	OriginRoomID    string
+	Locale          string
+	AcceptLanguage  string
 }
 
 // SpawnGoalWorkItemResult bundles the refreshed Goal and newly created Work Item.
@@ -374,11 +422,15 @@ type MomentsMetrics struct {
 	ActiveProactiveRule int
 }
 
-// MomentsEditionInput filters a Moments edition request by category, day, and hidden visibility.
+// MomentsEditionInput filters a Moments edition request by category, day, locale, and visibility.
 type MomentsEditionInput struct {
-	Category      string
-	Day           string
-	IncludeHidden bool
+	Category        string
+	Day             string
+	IncludeHidden   bool
+	Locale          string
+	AcceptLanguage  string
+	Refresh         bool
+	TZOffsetMinutes *int
 }
 
 // MomentsEditionResult is the assembled private editorial edition for one Human.
@@ -396,18 +448,23 @@ type MomentsEditionResult struct {
 	HiddenCount      int
 	NewCount         int
 	CluesCount       int
+	Locale           string
+	SynthesisMode    string
+	Highlights       []string
 }
 
 // RecordMomentFeedbackInput carries one preference action taken on a Moment card.
 type RecordMomentFeedbackInput struct {
-	MomentKey     string
-	Action        string
-	SubjectTitle  string
-	MomentKind    string
-	Note          string
-	PromoteToRule bool
-	RuleText      string
-	SnoozeHours   int
+	MomentKey      string
+	Action         string
+	SubjectTitle   string
+	MomentKind     string
+	Note           string
+	PromoteToRule  bool
+	RuleText       string
+	SnoozeHours    int
+	Locale         string
+	AcceptLanguage string
 }
 
 // RecordMomentFeedbackResult reports persisted feedback and any clue, snooze, mute, rule, or Pocket Note write.

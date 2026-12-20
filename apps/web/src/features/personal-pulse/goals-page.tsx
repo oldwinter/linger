@@ -11,6 +11,7 @@ import {
   LockIcon,
   PencilEdit01Icon,
   PlusSignIcon,
+  RefreshIcon,
   SentIcon,
   Shield01Icon,
   ShieldCheckIcon,
@@ -20,7 +21,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -40,6 +41,7 @@ import {
   useCreatePersonalGoal,
   useDeletePersonalGoal,
   usePersonalGoals,
+  usePromoteIdeaToGoal,
   useSendToAnotherMe,
   useSpawnGoalWorkItem,
   useUpdatePersonalGoal,
@@ -49,6 +51,7 @@ import {
   type PersonalGoalCheckpoint,
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
+  type PersonalGoalRecommendation,
 } from "./queries";
 
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
@@ -90,6 +93,8 @@ function healthReasonMessage(reason: string | undefined) {
       return m.goalHealthReasonCadenceOverdue;
     case "behind_schedule":
       return m.goalHealthReasonBehindSchedule;
+    case "stagnant":
+      return m.goalHealthReasonStagnant;
     default:
       return null;
   }
@@ -199,15 +204,20 @@ export function GoalsPage() {
   const [initialTemplateIdx, setInitialTemplateIdx] = useState<number | null>(
     null,
   );
+  const [initialRecommendation, setInitialRecommendation] =
+    useState<PersonalGoalRecommendation | null>(null);
   const [banner, setBanner] = useState<{
     text: string;
     isError?: boolean;
     linkTo?: string;
     linkLabel?: string;
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
 
   const goalsQuery = usePersonalGoals(tenantId, statusFilter);
   const createGoal = useCreatePersonalGoal(tenantId);
+  const promoteIdea = usePromoteIdeaToGoal(tenantId);
   const updateGoal = useUpdatePersonalGoal(tenantId);
   const deleteGoal = useDeletePersonalGoal(tenantId);
   const spawnWorkItem = useSpawnGoalWorkItem(tenantId);
@@ -216,6 +226,10 @@ export function GoalsPage() {
   const goals = useMemo(
     () => safeList(goalsQuery.data?.items),
     [goalsQuery.data?.items],
+  );
+  const recommendations = useMemo(
+    () => safeList(goalsQuery.data?.recommendations),
+    [goalsQuery.data?.recommendations],
   );
   const rawSummary = goalsQuery.data?.summary;
   const summary = {
@@ -320,19 +334,35 @@ export function GoalsPage() {
             </p>
           </div>
 
-          <Button
-            className="rounded-lg"
-            onClick={() => {
-              setInitialTemplateIdx(null);
-              setCreateOpen(true);
-            }}
-            size="default"
-            tone="primary"
-            type="button"
-          >
-            <Icon icon={PlusSignIcon} size={14} />
-            {t(m.newGoalButton)}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              className="rounded-lg"
+              loading={goalsQuery.isFetching}
+              onClick={() => void goalsQuery.refetch()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {goalsQuery.isFetching ? null : (
+                <Icon icon={RefreshIcon} size={13} />
+              )}
+              {t(m.refresh)}
+            </Button>
+            <Button
+              className="rounded-lg"
+              onClick={() => {
+                setInitialTemplateIdx(null);
+                setInitialRecommendation(null);
+                setCreateOpen(true);
+              }}
+              size="default"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={14} />
+              {t(m.newGoalButton)}
+            </Button>
+          </div>
         </header>
 
         {/* Stationery Summary Ledger */}
@@ -372,6 +402,19 @@ export function GoalsPage() {
               {banner.text}
             </span>
             <div className="flex items-center gap-2">
+              {banner.actionLabel && banner.onAction ? (
+                <button
+                  className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => {
+                    banner.onAction?.();
+                    setBanner(null);
+                  }}
+                  type="button"
+                >
+                  {banner.actionLabel}
+                  <Icon icon={ArrowRight01Icon} size={12} />
+                </button>
+              ) : null}
               {banner.linkTo && banner.linkLabel ? (
                 <Link
                   className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -580,11 +623,31 @@ export function GoalsPage() {
               }}
               onUpdate={async (body) => {
                 setBanner(null);
+                const previousStatus = selectedGoal.status;
                 try {
-                  await updateGoal.mutateAsync({
+                  const updated = await updateGoal.mutateAsync({
                     body,
                     goalId: selectedGoal.id,
                   });
+                  if (
+                    previousStatus === "active" &&
+                    updated.status === "achieved" &&
+                    body.checkpoint_verification?.verified &&
+                    statusFilter === "active"
+                  ) {
+                    setBanner({
+                      actionLabel: t(m.goalViewAchievedTab),
+                      onAction: () => {
+                        setStatusFilter("achieved");
+                        selectGoal(updated.id);
+                      },
+                      text: t(m.goalAutoAchievedBanner, {
+                        title: updated.title,
+                      }),
+                    });
+                  } else if (body.record_checkin) {
+                    setBanner({ text: t(m.goalCheckinRecorded) });
+                  }
                   return true;
                 } catch (err) {
                   handleGoalMutationError(err);
@@ -608,6 +671,7 @@ export function GoalsPage() {
               <Button
                 onClick={() => {
                   setInitialTemplateIdx(null);
+                  setInitialRecommendation(null);
                   setCreateOpen(true);
                 }}
                 size="compact"
@@ -618,6 +682,17 @@ export function GoalsPage() {
                 {t(m.newGoalButton)}
               </Button>
             </div>
+
+            {recommendations.length > 0 ? (
+              <GoalRecommendationsSection
+                onAdopt={(rec) => {
+                  setInitialTemplateIdx(null);
+                  setInitialRecommendation(rec);
+                  setCreateOpen(true);
+                }}
+                recommendations={recommendations}
+              />
+            ) : null}
 
             <section className="flex flex-col gap-3">
               <h2 className="text-xs font-medium text-muted-foreground">
@@ -645,6 +720,7 @@ export function GoalsPage() {
                     className="group flex flex-col items-start justify-between gap-3 rounded-xl border border-border bg-card p-4 text-left transition-colors hover:border-border-hover hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     key={tpl.index}
                     onClick={() => {
+                      setInitialRecommendation(null);
                       setInitialTemplateIdx(tpl.index);
                       setCreateOpen(true);
                     }}
@@ -671,18 +747,41 @@ export function GoalsPage() {
             </section>
           </div>
         )}
+
+        {goals.length > 0 && recommendations.length > 0 ? (
+          <GoalRecommendationsSection
+            onAdopt={(rec) => {
+              setInitialTemplateIdx(null);
+              setInitialRecommendation(rec);
+              setCreateOpen(true);
+            }}
+            recommendations={recommendations}
+          />
+        ) : null}
       </div>
 
       {createOpen ? (
         <CreateGoalModal
+          initialRecommendation={initialRecommendation}
           initialTemplateIdx={initialTemplateIdx}
-          isSubmitting={createGoal.isPending}
-          onClose={() => setCreateOpen(false)}
+          isSubmitting={createGoal.isPending || promoteIdea.isPending}
+          onClose={() => {
+            setCreateOpen(false);
+            setInitialRecommendation(null);
+          }}
           onSubmit={async (body) => {
             setBanner(null);
             try {
-              const created = await createGoal.mutateAsync(body);
+              const created = initialRecommendation?.source_idea_id
+                ? (
+                    await promoteIdea.mutateAsync({
+                      body,
+                      ideaId: initialRecommendation.source_idea_id,
+                    })
+                  ).goal
+                : await createGoal.mutateAsync(body);
               setCreateOpen(false);
+              setInitialRecommendation(null);
               setStatusFilter("active");
               selectGoal(created.id);
             } catch (err) {
@@ -1169,6 +1268,127 @@ function GoalInspectorPanel({
           </p>
         </div>
       )}
+
+      {/* Recommended Next Step Callout */}
+      {goal.status === "active" &&
+      typeof goal.recommended_next_step === "string" &&
+      goal.recommended_next_step.trim() ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-lake-500/25 bg-lake-500/5 px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-medium text-muted-foreground">
+              {t(m.goalNextStepLabel)}
+            </p>
+            <p className="mt-0.5 text-xs leading-relaxed text-foreground [overflow-wrap:anywhere]">
+              {goal.recommended_next_step}
+            </p>
+          </div>
+          {goal.recommended_next_action === "verify_checkpoint" ? (
+            (() => {
+              const targetCp =
+                checkpoints.find((cp) => !cp.verified && cp.ready_to_verify) ??
+                checkpoints.find((cp) => !cp.verified);
+              if (!targetCp) return null;
+              return (
+                <Button
+                  className="shrink-0 rounded-lg"
+                  disabled={isMutating}
+                  onClick={() => startVerifyCheckpoint(targetCp)}
+                  size="compact"
+                  tone="primary"
+                  type="button"
+                >
+                  <Icon icon={Tick02Icon} size={13} />
+                  {t(m.goalNextStepActionVerify)}
+                </Button>
+              );
+            })()
+          ) : goal.recommended_next_action === "spawn_task" ? (
+            (() => {
+              const targetCp = checkpoints.find(
+                (cp) => !cp.verified && !cp.work_item_id,
+              );
+              return (
+                <Button
+                  className="shrink-0 rounded-lg"
+                  disabled={isDeleting}
+                  loading={isSpawning}
+                  onClick={() =>
+                    void onSpawnWorkItem(
+                      targetCp
+                        ? targetCp.title
+                        : t(m.goalSpawnWorkTitle, { title: goal.title }),
+                      goal.outcome || goal.title,
+                      targetCp?.id,
+                    )
+                  }
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {isSpawning ? null : <Icon icon={TaskAdd01Icon} size={13} />}
+                  {t(m.goalNextStepActionSpawn)}
+                </Button>
+              );
+            })()
+          ) : goal.recommended_next_action === "lock_contract" &&
+            !goal.contract_locked ? (
+            <Button
+              className="shrink-0 rounded-lg"
+              disabled={isMutating}
+              onClick={() =>
+                void onUpdate({
+                  contract_locked: true,
+                  expected_contract_revision: goal.contract_revision,
+                })
+              }
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={LockIcon} size={13} />
+              {t(m.goalNextStepActionLock)}
+            </Button>
+          ) : goal.recommended_next_action === "mark_achieved" ? (
+            <Button
+              className="shrink-0 rounded-lg"
+              disabled={isMutating}
+              onClick={() => void onUpdate({ status: "achieved" })}
+              size="compact"
+              tone="primary"
+              type="button"
+            >
+              <Icon icon={CheckmarkCircle02Icon} size={13} />
+              {t(m.goalNextStepActionAchieve)}
+            </Button>
+          ) : goal.recommended_next_action === "approve_task" ||
+            goal.recommended_next_action === "review_failed_task" ||
+            goal.recommended_next_action === "unblock_task" ? (
+            <Link
+              className={buttonClassName({
+                className: "shrink-0 rounded-lg",
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={`/t/${encodeURIComponent(tenantId)}/dashboard?goal=${encodeURIComponent(goal.id)}`}
+            >
+              {t(m.goalNextStepActionOpenTasks)}
+              <Icon icon={ArrowRight01Icon} size={12} />
+            </Link>
+          ) : goal.recommended_next_action === "checkin" ? (
+            <Button
+              className="shrink-0 rounded-lg"
+              disabled={isMutating}
+              onClick={() => void onUpdate({ record_checkin: true })}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={CheckmarkCircle02Icon} size={13} />
+              {t(m.goalNextStepActionCheckin)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Acceptance Criteria Panel */}
       <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
@@ -1663,12 +1883,108 @@ function GoalInspectorPanel({
   );
 }
 
+function GoalRecommendationsSection({
+  onAdopt,
+  recommendations,
+}: {
+  readonly onAdopt: (rec: PersonalGoalRecommendation) => void;
+  readonly recommendations: readonly PersonalGoalRecommendation[];
+}) {
+  const { t } = useTranslation();
+  return (
+    <section
+      aria-label={t(m.goalRecommendationsTitle)}
+      className="flex flex-col gap-3"
+    >
+      <div>
+        <h2 className="text-xs font-medium text-foreground">
+          {t(m.goalRecommendationsTitle)}
+        </h2>
+        <p className="mt-0.5 text-xs text-muted-foreground">
+          {t(m.goalRecommendationsSubtitle)}
+        </p>
+      </div>
+      <div className="grid gap-3 md:grid-cols-3">
+        {recommendations.map((rec, idx) => {
+          const checkpoints = safeList(rec.checkpoints);
+          const evidence = safeList(rec.evidence);
+          return (
+            <article
+              className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
+              key={rec.source_key || `${rec.title}-${idx}`}
+            >
+              <div className="flex min-w-0 flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <StatusPill tone="info">
+                    {t(cadenceMessage(rec.cadence))}
+                  </StatusPill>
+                  {typeof rec.confidence === "number" &&
+                  Number.isFinite(rec.confidence) ? (
+                    <span className="text-[11px] tabular-nums text-muted-foreground">
+                      {t(m.confidenceFit, { score: rec.confidence })}
+                    </span>
+                  ) : null}
+                </div>
+                <h3 className="text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                  {rec.title}
+                </h3>
+                {rec.outcome ? (
+                  <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {rec.outcome}
+                  </p>
+                ) : null}
+                {rec.rationale ? (
+                  <p className="rounded-lg bg-muted/45 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+                    {rec.rationale}
+                  </p>
+                ) : null}
+                {checkpoints.length > 0 || evidence.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    {checkpoints.length > 0 ? (
+                      <span>
+                        {t(m.goalRecommendationCheckpointsPreview, {
+                          count: checkpoints.length,
+                        })}
+                      </span>
+                    ) : null}
+                    {evidence.slice(0, 2).map((ev, evIdx) => (
+                      <span
+                        className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 text-[10px] text-foreground"
+                        key={`${ev.kind}-${evIdx}`}
+                      >
+                        {ev.label}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              <Button
+                className="self-start rounded-lg"
+                onClick={() => onAdopt(rec)}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <Icon icon={Flag01Icon} size={12} />
+                {t(m.goalRecommendationAdoptButton)}
+              </Button>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function CreateGoalModal({
+  initialRecommendation,
   initialTemplateIdx,
   isSubmitting,
   onClose,
   onSubmit,
 }: {
+  readonly initialRecommendation?: PersonalGoalRecommendation | null;
   readonly initialTemplateIdx?: number | null;
   readonly isSubmitting: boolean;
   readonly onClose: () => void;
@@ -1700,12 +2016,21 @@ function CreateGoalModal({
     typeof initialTemplateIdx === "number"
       ? templates[initialTemplateIdx]
       : undefined;
-  const [title, setTitle] = useState(initialTemplate?.title ?? "");
-  const [outcome, setOutcome] = useState(initialTemplate?.outcome ?? "");
-  const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
+  const initialRecCheckpoints = initialRecommendation
+    ? safeList(initialRecommendation.checkpoints).join("\n")
+    : "";
+  const [title, setTitle] = useState(
+    initialRecommendation?.title ?? initialTemplate?.title ?? "",
+  );
+  const [outcome, setOutcome] = useState(
+    initialRecommendation?.outcome ?? initialTemplate?.outcome ?? "",
+  );
+  const [cadence, setCadence] = useState<PersonalGoalCadence>(
+    initialRecommendation?.cadence ?? "weekly",
+  );
   const [targetDate, setTargetDate] = useState("");
   const [checkpointsText, setCheckpointsText] = useState(
-    initialTemplate?.checkpoints ?? "",
+    initialRecCheckpoints || initialTemplate?.checkpoints || "",
   );
   const [writePolicy, setWritePolicy] = useState(
     t(m.boundaryWritePolicyDefault),

@@ -30,6 +30,28 @@ tenantPersonalMomentsEdition:
         schema:
           type: boolean
           default: false
+      - name: locale
+        in: query
+        required: false
+        description: Preferred output language tag (e.g. zh-CN or en). Falls back to Accept-Language and workspace content language.
+        schema:
+          type: string
+          maxLength: 32
+      - name: refresh
+        in: query
+        required: false
+        description: When true, bypass cached Moments editorial synthesis and regenerate for the current locale.
+        schema:
+          type: boolean
+          default: false
+      - name: tz_offset_minutes
+        in: query
+        required: false
+        description: Client timezone offset east of UTC in minutes (e.g. 480 for UTC+8, -480 for UTC-8) for accurate local day boundaries and edition slot.
+        schema:
+          type: integer
+          minimum: -720
+          maximum: 840
     responses:
       "200":
         description: Live Moments edition payload for the signed-in Human.
@@ -119,6 +141,13 @@ tenantPersonalIdeas:
           type: string
           enum: [all, fresh, incubating, promoted, dismissed]
           default: all
+      - name: locale
+        in: query
+        required: false
+        description: Preferred output language tag (e.g. zh-CN or en).
+        schema:
+          type: string
+          maxLength: 32
     responses:
       "200":
         description: Personal Ideas list and status counters.
@@ -169,6 +198,12 @@ tenantPersonalIdeasDistill:
     tags: [Personal Pulse]
     operationId: distillPersonalIdeas
     summary: Distill actionable Idea sparks from the signed-in Human's local records.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/personal-pulse.yaml#/components/schemas/DistillPersonalIdeasRequest"
     responses:
       "200":
         description: Newly distilled and existing Ideas.
@@ -289,6 +324,20 @@ tenantPersonalGoals:
           type: string
           enum: [all, active, paused, achieved, archived]
           default: all
+      - name: locale
+        in: query
+        required: false
+        description: Preferred output language tag (e.g. zh-CN or en) for recommended goals and next steps.
+        schema:
+          type: string
+          maxLength: 32
+      - name: refresh
+        in: query
+        required: false
+        description: When true, trigger fresh recommendation synthesis for the current locale.
+        schema:
+          type: boolean
+          default: false
     responses:
       "200":
         description: Personal Goals list and summary counters.

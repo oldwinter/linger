@@ -177,7 +177,8 @@ SELECT
     promoted_goal_id,
     last_run_room_id,
     created_at,
-    updated_at
+    updated_at,
+    locale
 FROM public.personal_ideas
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -211,6 +212,7 @@ func (q *Queries) GetPersonalIdeaByIDForOwner(ctx context.Context, arg GetPerson
 		&i.LastRunRoomID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Locale,
 	)
 	return i, err
 }
@@ -233,7 +235,8 @@ SELECT
     promoted_goal_id,
     last_run_room_id,
     created_at,
-    updated_at
+    updated_at,
+    locale
 FROM public.personal_ideas
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -267,6 +270,7 @@ func (q *Queries) GetPersonalIdeaBySourceKeyForOwner(ctx context.Context, arg Ge
 		&i.LastRunRoomID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Locale,
 	)
 	return i, err
 }
@@ -326,7 +330,10 @@ SELECT
     owner_actor_id,
     last_moments_seen_at,
     last_distilled_at,
-    updated_at
+    updated_at,
+    last_distilled_locale,
+    last_moments_locale,
+    moments_synthesis_json
 FROM public.personal_pulse_state
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -346,6 +353,9 @@ func (q *Queries) GetPersonalPulseState(ctx context.Context, arg GetPersonalPuls
 		&i.LastMomentsSeenAt,
 		&i.LastDistilledAt,
 		&i.UpdatedAt,
+		&i.LastDistilledLocale,
+		&i.LastMomentsLocale,
+		&i.MomentsSynthesisJson,
 	)
 	return i, err
 }
@@ -490,7 +500,8 @@ INSERT INTO public.personal_ideas (
     suggested_first_step,
     evidence_json,
     tags_json,
-    confidence
+    confidence,
+    locale
 )
 VALUES (
     $1::text,
@@ -505,7 +516,8 @@ VALUES (
     $10::text,
     $11::jsonb,
     $12::jsonb,
-    $13::integer
+    $13::integer,
+    $14::text
 )
 RETURNING
     id,
@@ -524,7 +536,8 @@ RETURNING
     promoted_goal_id,
     last_run_room_id,
     created_at,
-    updated_at
+    updated_at,
+    locale
 `
 
 type InsertPersonalIdeaParams struct {
@@ -541,6 +554,7 @@ type InsertPersonalIdeaParams struct {
 	EvidenceJson       []byte `json:"evidence_json"`
 	TagsJson           []byte `json:"tags_json"`
 	Confidence         int32  `json:"confidence"`
+	Locale             string `json:"locale"`
 }
 
 func (q *Queries) InsertPersonalIdea(ctx context.Context, arg InsertPersonalIdeaParams) (PersonalIdea, error) {
@@ -558,6 +572,7 @@ func (q *Queries) InsertPersonalIdea(ctx context.Context, arg InsertPersonalIdea
 		arg.EvidenceJson,
 		arg.TagsJson,
 		arg.Confidence,
+		arg.Locale,
 	)
 	var i PersonalIdea
 	err := row.Scan(
@@ -578,6 +593,7 @@ func (q *Queries) InsertPersonalIdea(ctx context.Context, arg InsertPersonalIdea
 		&i.LastRunRoomID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Locale,
 	)
 	return i, err
 }
@@ -636,6 +652,70 @@ func (q *Queries) ListActivePersonalGoalsForHealthSweep(ctx context.Context, lim
 			&i.BoundariesJson,
 			&i.LinkedWorkItemIdsJson,
 			&i.LastCheckinAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingOwnerWikiProposalsForPulse = `-- name: ListPendingOwnerWikiProposalsForPulse :many
+SELECT
+    id,
+    page_key,
+    kind,
+    title,
+    target_section,
+    content,
+    created_at,
+    updated_at
+FROM public.wiki_proposals
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND status = 'pending'
+ORDER BY created_at DESC, id DESC
+LIMIT $3::integer
+`
+
+type ListPendingOwnerWikiProposalsForPulseParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	LimitRows    int32  `json:"limit_rows"`
+}
+
+type ListPendingOwnerWikiProposalsForPulseRow struct {
+	ID            string             `json:"id"`
+	PageKey       string             `json:"page_key"`
+	Kind          string             `json:"kind"`
+	Title         string             `json:"title"`
+	TargetSection string             `json:"target_section"`
+	Content       string             `json:"content"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListPendingOwnerWikiProposalsForPulse(ctx context.Context, arg ListPendingOwnerWikiProposalsForPulseParams) ([]ListPendingOwnerWikiProposalsForPulseRow, error) {
+	rows, err := q.db.Query(ctx, listPendingOwnerWikiProposalsForPulse, arg.TenantID, arg.OwnerActorID, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPendingOwnerWikiProposalsForPulseRow{}
+	for rows.Next() {
+		var i ListPendingOwnerWikiProposalsForPulseRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PageKey,
+			&i.Kind,
+			&i.Title,
+			&i.TargetSection,
+			&i.Content,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
@@ -787,7 +867,8 @@ SELECT
     promoted_goal_id,
     last_run_room_id,
     created_at,
-    updated_at
+    updated_at,
+    locale
 FROM public.personal_ideas
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -837,6 +918,7 @@ func (q *Queries) ListPersonalIdeasByOwner(ctx context.Context, arg ListPersonal
 			&i.LastRunRoomID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Locale,
 		); err != nil {
 			return nil, err
 		}
@@ -1074,6 +1156,244 @@ func (q *Queries) ListPulseWorkItemsByGoalOrIDs(ctx context.Context, arg ListPul
 	return items, nil
 }
 
+const listRecentHumanConversationMessagesForPulse = `-- name: ListRecentHumanConversationMessagesForPulse :many
+SELECT
+    msg.id,
+    msg.room_id,
+    coalesce(room.name, '')::text AS room_name,
+    msg.author_actor_id,
+    msg.body,
+    msg.created_at
+FROM public.messages msg
+JOIN public.rooms room
+  ON room.id = msg.room_id
+ AND room.tenant_id = msg.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.archived_at IS NULL
+ AND NOT room.memory_excluded
+JOIN public.room_members membership
+  ON membership.tenant_id = msg.tenant_id
+ AND membership.room_id = public.collaboration_membership_room_id(msg.room_id)
+ AND membership.actor_id = $1::text
+WHERE msg.tenant_id = $2::text
+  AND msg.author_actor_id = $1::text
+  AND msg.message_kind = 'conversation'
+  AND msg.card_context_message_id IS NULL
+  AND char_length(btrim(msg.body)) >= 6
+  AND msg.created_at >= $3::timestamptz
+  AND msg.created_at < $4::timestamptz
+ORDER BY msg.created_at DESC, msg.id DESC
+LIMIT $5::integer
+`
+
+type ListRecentHumanConversationMessagesForPulseParams struct {
+	OwnerActorID string             `json:"owner_actor_id"`
+	TenantID     string             `json:"tenant_id"`
+	StartAt      pgtype.Timestamptz `json:"start_at"`
+	EndAt        pgtype.Timestamptz `json:"end_at"`
+	LimitRows    int32              `json:"limit_rows"`
+}
+
+type ListRecentHumanConversationMessagesForPulseRow struct {
+	ID            string             `json:"id"`
+	RoomID        string             `json:"room_id"`
+	RoomName      string             `json:"room_name"`
+	AuthorActorID string             `json:"author_actor_id"`
+	Body          string             `json:"body"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListRecentHumanConversationMessagesForPulse(ctx context.Context, arg ListRecentHumanConversationMessagesForPulseParams) ([]ListRecentHumanConversationMessagesForPulseRow, error) {
+	rows, err := q.db.Query(ctx, listRecentHumanConversationMessagesForPulse,
+		arg.OwnerActorID,
+		arg.TenantID,
+		arg.StartAt,
+		arg.EndAt,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentHumanConversationMessagesForPulseRow{}
+	for rows.Next() {
+		var i ListRecentHumanConversationMessagesForPulseRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RoomID,
+			&i.RoomName,
+			&i.AuthorActorID,
+			&i.Body,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentOwnerDocumentsForPulse = `-- name: ListRecentOwnerDocumentsForPulse :many
+SELECT
+    doc.id,
+    doc.title,
+    coalesce(nullif(body.markdown, ''), body.search_text)::text AS content,
+    doc.updated_at
+FROM public.documents doc
+JOIN public.document_texts body
+  ON body.document_id = doc.id
+ AND body.source_id = doc.current_version_id
+ AND body.status = 'ready'
+ AND (body.markdown <> '' OR body.search_text <> '')
+WHERE doc.tenant_id = $1::text
+  AND doc.owner_actor_id = $2::text
+  AND doc.status = 'active'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.document_wiki_pages wp
+      WHERE wp.document_id = doc.id
+        AND wp.tenant_id = doc.tenant_id
+  )
+  AND doc.updated_at >= $3::timestamptz
+  AND doc.updated_at < $4::timestamptz
+ORDER BY doc.updated_at DESC, doc.id DESC
+LIMIT $5::integer
+`
+
+type ListRecentOwnerDocumentsForPulseParams struct {
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	StartAt      pgtype.Timestamptz `json:"start_at"`
+	EndAt        pgtype.Timestamptz `json:"end_at"`
+	LimitRows    int32              `json:"limit_rows"`
+}
+
+type ListRecentOwnerDocumentsForPulseRow struct {
+	ID        string             `json:"id"`
+	Title     string             `json:"title"`
+	Content   string             `json:"content"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListRecentOwnerDocumentsForPulse(ctx context.Context, arg ListRecentOwnerDocumentsForPulseParams) ([]ListRecentOwnerDocumentsForPulseRow, error) {
+	rows, err := q.db.Query(ctx, listRecentOwnerDocumentsForPulse,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.StartAt,
+		arg.EndAt,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentOwnerDocumentsForPulseRow{}
+	for rows.Next() {
+		var i ListRecentOwnerDocumentsForPulseRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Title,
+			&i.Content,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRecentOwnerRoutineRunsForPulse = `-- name: ListRecentOwnerRoutineRunsForPulse :many
+SELECT
+    run.id,
+    run.routine_id,
+    run.room_id,
+    reminder.name AS routine_name,
+    run.status,
+    run.summary,
+    run.error_message,
+    coalesce(run.finished_at, run.started_at)::timestamptz AS event_at
+FROM public.routine_runs run
+JOIN public.room_reminders reminder
+  ON reminder.id = run.routine_id
+ AND reminder.tenant_id = run.tenant_id
+JOIN public.rooms room
+  ON room.id = run.room_id
+ AND room.tenant_id = run.tenant_id
+ AND room.deleted_at IS NULL
+JOIN public.room_members membership
+  ON membership.tenant_id = run.tenant_id
+ AND membership.room_id = public.collaboration_membership_room_id(run.room_id)
+ AND membership.actor_id = $1::text
+WHERE run.tenant_id = $2::text
+  AND run.status IN ('succeeded', 'failed')
+  AND (run.status = 'failed' OR char_length(btrim(run.summary)) >= 10)
+  AND coalesce(run.finished_at, run.started_at) >= $3::timestamptz
+  AND coalesce(run.finished_at, run.started_at) < $4::timestamptz
+ORDER BY coalesce(run.finished_at, run.started_at) DESC, run.id DESC
+LIMIT $5::integer
+`
+
+type ListRecentOwnerRoutineRunsForPulseParams struct {
+	OwnerActorID string             `json:"owner_actor_id"`
+	TenantID     string             `json:"tenant_id"`
+	StartAt      pgtype.Timestamptz `json:"start_at"`
+	EndAt        pgtype.Timestamptz `json:"end_at"`
+	LimitRows    int32              `json:"limit_rows"`
+}
+
+type ListRecentOwnerRoutineRunsForPulseRow struct {
+	ID           string             `json:"id"`
+	RoutineID    string             `json:"routine_id"`
+	RoomID       string             `json:"room_id"`
+	RoutineName  string             `json:"routine_name"`
+	Status       string             `json:"status"`
+	Summary      string             `json:"summary"`
+	ErrorMessage string             `json:"error_message"`
+	EventAt      pgtype.Timestamptz `json:"event_at"`
+}
+
+func (q *Queries) ListRecentOwnerRoutineRunsForPulse(ctx context.Context, arg ListRecentOwnerRoutineRunsForPulseParams) ([]ListRecentOwnerRoutineRunsForPulseRow, error) {
+	rows, err := q.db.Query(ctx, listRecentOwnerRoutineRunsForPulse,
+		arg.OwnerActorID,
+		arg.TenantID,
+		arg.StartAt,
+		arg.EndAt,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRecentOwnerRoutineRunsForPulseRow{}
+	for rows.Next() {
+		var i ListRecentOwnerRoutineRunsForPulseRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RoutineID,
+			&i.RoomID,
+			&i.RoutineName,
+			&i.Status,
+			&i.Summary,
+			&i.ErrorMessage,
+			&i.EventAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRecentOwnerWorkItemsForPulse = `-- name: ListRecentOwnerWorkItemsForPulse :many
 SELECT
     wi.id,
@@ -1213,6 +1533,100 @@ func (q *Queries) SetWorkItemGoalIDForTenant(ctx context.Context, arg SetWorkIte
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const updateDistilledPersonalIdeaByIDForOwner = `-- name: UpdateDistilledPersonalIdeaByIDForOwner :one
+UPDATE public.personal_ideas
+SET origin_kind = $1::text,
+    title = $2::text,
+    summary = $3::text,
+    why_now = $4::text,
+    suggested_first_step = $5::text,
+    evidence_json = $6::jsonb,
+    tags_json = $7::jsonb,
+    confidence = $8::integer,
+    locale = $9::text,
+    updated_at = $10::timestamptz
+WHERE id = $11::text
+  AND tenant_id = $12::text
+  AND owner_actor_id = $13::text
+  AND status = 'fresh'
+  AND source_key <> ''
+RETURNING
+    id,
+    tenant_id,
+    owner_actor_id,
+    source_key,
+    origin_kind,
+    status,
+    title,
+    summary,
+    why_now,
+    suggested_first_step,
+    evidence_json,
+    tags_json,
+    confidence,
+    promoted_goal_id,
+    last_run_room_id,
+    created_at,
+    updated_at,
+    locale
+`
+
+type UpdateDistilledPersonalIdeaByIDForOwnerParams struct {
+	OriginKind         string             `json:"origin_kind"`
+	Title              string             `json:"title"`
+	Summary            string             `json:"summary"`
+	WhyNow             string             `json:"why_now"`
+	SuggestedFirstStep string             `json:"suggested_first_step"`
+	EvidenceJson       []byte             `json:"evidence_json"`
+	TagsJson           []byte             `json:"tags_json"`
+	Confidence         int32              `json:"confidence"`
+	Locale             string             `json:"locale"`
+	NowAt              pgtype.Timestamptz `json:"now_at"`
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	OwnerActorID       string             `json:"owner_actor_id"`
+}
+
+func (q *Queries) UpdateDistilledPersonalIdeaByIDForOwner(ctx context.Context, arg UpdateDistilledPersonalIdeaByIDForOwnerParams) (PersonalIdea, error) {
+	row := q.db.QueryRow(ctx, updateDistilledPersonalIdeaByIDForOwner,
+		arg.OriginKind,
+		arg.Title,
+		arg.Summary,
+		arg.WhyNow,
+		arg.SuggestedFirstStep,
+		arg.EvidenceJson,
+		arg.TagsJson,
+		arg.Confidence,
+		arg.Locale,
+		arg.NowAt,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+	)
+	var i PersonalIdea
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.SourceKey,
+		&i.OriginKind,
+		&i.Status,
+		&i.Title,
+		&i.Summary,
+		&i.WhyNow,
+		&i.SuggestedFirstStep,
+		&i.EvidenceJson,
+		&i.TagsJson,
+		&i.Confidence,
+		&i.PromotedGoalID,
+		&i.LastRunRoomID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Locale,
+	)
+	return i, err
 }
 
 const updatePersonalGoalByIDForOwner = `-- name: UpdatePersonalGoalByIDForOwner :one
@@ -1372,7 +1786,8 @@ RETURNING
     promoted_goal_id,
     last_run_room_id,
     created_at,
-    updated_at
+    updated_at,
+    locale
 `
 
 type UpdatePersonalIdeaByIDForOwnerParams struct {
@@ -1424,6 +1839,7 @@ func (q *Queries) UpdatePersonalIdeaByIDForOwner(ctx context.Context, arg Update
 		&i.LastRunRoomID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Locale,
 	)
 	return i, err
 }
@@ -1529,16 +1945,19 @@ INSERT INTO public.personal_pulse_state (
     tenant_id,
     owner_actor_id,
     last_distilled_at,
+    last_distilled_locale,
     updated_at
 )
 VALUES (
     $1::text,
     $2::text,
     $3::timestamptz,
+    $4::text,
     $3::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
 SET last_distilled_at = excluded.last_distilled_at,
+    last_distilled_locale = excluded.last_distilled_locale,
     updated_at = excluded.updated_at
 `
 
@@ -1546,10 +1965,16 @@ type UpsertPersonalPulseLastDistilledParams struct {
 	TenantID     string             `json:"tenant_id"`
 	OwnerActorID string             `json:"owner_actor_id"`
 	DistilledAt  pgtype.Timestamptz `json:"distilled_at"`
+	Locale       string             `json:"locale"`
 }
 
 func (q *Queries) UpsertPersonalPulseLastDistilled(ctx context.Context, arg UpsertPersonalPulseLastDistilledParams) error {
-	_, err := q.db.Exec(ctx, upsertPersonalPulseLastDistilled, arg.TenantID, arg.OwnerActorID, arg.DistilledAt)
+	_, err := q.db.Exec(ctx, upsertPersonalPulseLastDistilled,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.DistilledAt,
+		arg.Locale,
+	)
 	return err
 }
 
@@ -1574,7 +1999,10 @@ RETURNING
     owner_actor_id,
     last_moments_seen_at,
     last_distilled_at,
-    updated_at
+    updated_at,
+    last_distilled_locale,
+    last_moments_locale,
+    moments_synthesis_json
 `
 
 type UpsertPersonalPulseMomentsSeenParams struct {
@@ -1592,6 +2020,49 @@ func (q *Queries) UpsertPersonalPulseMomentsSeen(ctx context.Context, arg Upsert
 		&i.LastMomentsSeenAt,
 		&i.LastDistilledAt,
 		&i.UpdatedAt,
+		&i.LastDistilledLocale,
+		&i.LastMomentsLocale,
+		&i.MomentsSynthesisJson,
 	)
 	return i, err
+}
+
+const upsertPersonalPulseMomentsSynthesis = `-- name: UpsertPersonalPulseMomentsSynthesis :exec
+INSERT INTO public.personal_pulse_state (
+    tenant_id,
+    owner_actor_id,
+    last_moments_locale,
+    moments_synthesis_json,
+    updated_at
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::jsonb,
+    $5::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
+SET last_moments_locale = excluded.last_moments_locale,
+    moments_synthesis_json = excluded.moments_synthesis_json,
+    updated_at = excluded.updated_at
+`
+
+type UpsertPersonalPulseMomentsSynthesisParams struct {
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	Locale               string             `json:"locale"`
+	MomentsSynthesisJson []byte             `json:"moments_synthesis_json"`
+	NowAt                pgtype.Timestamptz `json:"now_at"`
+}
+
+func (q *Queries) UpsertPersonalPulseMomentsSynthesis(ctx context.Context, arg UpsertPersonalPulseMomentsSynthesisParams) error {
+	_, err := q.db.Exec(ctx, upsertPersonalPulseMomentsSynthesis,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.Locale,
+		arg.MomentsSynthesisJson,
+		arg.NowAt,
+	)
+	return err
 }

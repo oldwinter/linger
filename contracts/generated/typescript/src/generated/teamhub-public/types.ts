@@ -25732,6 +25732,11 @@ export interface components {
       source: string;
       created_at?: components["schemas"]["Timestamp"];
     };
+    /**
+     * @description Whether recommendations were refined by an available model or generated purely deterministically.
+     * @enum {string}
+     */
+    PersonalPulseSynthesisMode: "llm" | "deterministic";
     PersonalMomentsEditionResponse: {
       edition_slot: components["schemas"]["PersonalMomentsEditionSlot"];
       reference_day: string;
@@ -25749,6 +25754,10 @@ export interface components {
       new_count?: number;
       /** @description Number of quiet learning clues waiting for nightly Dreaming. */
       clues_count?: number;
+      locale?: string;
+      synthesis_mode?: components["schemas"]["PersonalPulseSynthesisMode"];
+      /** @description Actionable localized editorial takeaways, blockers, and next-step cues. */
+      highlights?: string[];
     };
     PersonalMomentFeedbackRequest: {
       moment_key: string;
@@ -25765,6 +25774,7 @@ export interface components {
       rule_text?: string;
       /** @description Optional snooze duration in hours for follow_up_later (defaults to 8 hours). */
       snooze_hours?: number;
+      locale?: string;
     };
     PersonalMomentFeedbackResponse: {
       moment_key: string;
@@ -25819,6 +25829,8 @@ export interface components {
       confidence: number;
       promoted_goal_id?: components["schemas"]["Id"];
       last_run_room_id?: string;
+      /** @description Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en). */
+      locale?: string;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -25842,12 +25854,25 @@ export interface components {
       tags?: string[];
       evidence?: components["schemas"]["PersonalIdeaEvidenceItem"][];
     };
+    DistillPersonalIdeasRequest: {
+      /** @description Preferred output language tag (e.g. zh-CN or en). */
+      locale?: string;
+      /**
+       * @description When true, re-synthesize existing fresh auto-distilled sparks in the requested locale.
+       * @default false
+       */
+      force_refresh: boolean;
+    };
     DistillPersonalIdeasResponse: {
       created_count: number;
+      /** @description Number of existing fresh auto-distilled sparks refreshed or re-localized in place. */
+      updated_count?: number;
       items: components["schemas"]["PersonalIdea"][];
       counts: components["schemas"]["PersonalIdeaCounts"];
       scanned_sources: string[];
       last_distilled_at?: components["schemas"]["Timestamp"];
+      locale?: string;
+      synthesis_mode?: components["schemas"]["PersonalPulseSynthesisMode"];
     };
     UpdatePersonalIdeaRequest: {
       status?: components["schemas"]["PersonalIdeaStatus"];
@@ -25884,6 +25909,7 @@ export interface components {
       contract_locked?: boolean;
       checkpoints?: components["schemas"]["PersonalGoalCheckpointInput"][];
       boundaries?: components["schemas"]["PersonalGoalBoundaries"];
+      locale?: string;
     };
     /** @enum {string} */
     PersonalGoalStatus: "active" | "paused" | "achieved" | "archived";
@@ -25920,6 +25946,17 @@ export interface components {
       ready_to_verify?: boolean;
       linked_work_item?: components["schemas"]["PersonalGoalLinkedWorkItem"];
     };
+    /** @enum {string} */
+    PersonalGoalNextAction:
+      | "verify_checkpoint"
+      | "approve_task"
+      | "review_failed_task"
+      | "unblock_task"
+      | "mark_achieved"
+      | "lock_contract"
+      | "spawn_task"
+      | "checkin"
+      | "monitor";
     PersonalGoal: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -25942,6 +25979,9 @@ export interface components {
       linked_work_item_ids: components["schemas"]["Id"][];
       linked_work_items?: components["schemas"]["PersonalGoalLinkedWorkItem"][];
       progress_percent: number;
+      recommended_next_action?: components["schemas"]["PersonalGoalNextAction"];
+      /** @description Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence. */
+      recommended_next_step?: string;
       last_checkin_at?: components["schemas"]["Timestamp"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -25957,9 +25997,23 @@ export interface components {
       total_checkpoints: number;
       verified_checkpoints: number;
     };
+    PersonalGoalRecommendation: {
+      source_key: string;
+      title: string;
+      outcome: string;
+      rationale: string;
+      cadence: components["schemas"]["PersonalGoalCadence"];
+      checkpoints: string[];
+      confidence: number;
+      source_idea_id?: components["schemas"]["Id"];
+      evidence: components["schemas"]["PersonalIdeaEvidenceItem"][];
+    };
     PersonalGoalListResponse: {
       items: components["schemas"]["PersonalGoal"][];
       summary: components["schemas"]["PersonalGoalSummary"];
+      recommendations?: components["schemas"]["PersonalGoalRecommendation"][];
+      locale?: string;
+      synthesis_mode?: components["schemas"]["PersonalPulseSynthesisMode"];
     };
     CreatePersonalGoalRequest: {
       title: string;
@@ -26002,6 +26056,7 @@ export interface components {
       /** @default true */
       assign_another_me: boolean;
       origin_room_id?: components["schemas"]["Id"];
+      locale?: string;
     };
     SpawnPersonalGoalWorkItemResponse: {
       goal: components["schemas"]["PersonalGoal"];
@@ -44792,6 +44847,12 @@ export interface operations {
         day?: string;
         /** @description When true, include snoozed and muted Moment cards in the returned stream. */
         include_hidden?: boolean;
+        /** @description Preferred output language tag (e.g. zh-CN or en). Falls back to Accept-Language and workspace content language. */
+        locale?: string;
+        /** @description When true, bypass cached Moments editorial synthesis and regenerate for the current locale. */
+        refresh?: boolean;
+        /** @description Client timezone offset east of UTC in minutes (e.g. 480 for UTC+8, -480 for UTC-8) for accurate local day boundaries and edition slot. */
+        tz_offset_minutes?: number;
       };
       header?: never;
       path: {
@@ -44873,6 +44934,8 @@ export interface operations {
     parameters: {
       query?: {
         status?: "all" | "fresh" | "incubating" | "promoted" | "dismissed";
+        /** @description Preferred output language tag (e.g. zh-CN or en). */
+        locale?: string;
       };
       header?: never;
       path: {
@@ -44935,7 +44998,11 @@ export interface operations {
       };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["DistillPersonalIdeasRequest"];
+      };
+    };
     responses: {
       /** @description Newly distilled and existing Ideas. */
       200: {
@@ -45040,6 +45107,10 @@ export interface operations {
     parameters: {
       query?: {
         status?: "all" | "active" | "paused" | "achieved" | "archived";
+        /** @description Preferred output language tag (e.g. zh-CN or en) for recommended goals and next steps. */
+        locale?: string;
+        /** @description When true, trigger fresh recommendation synthesis for the current locale. */
+        refresh?: boolean;
       };
       header?: never;
       path: {

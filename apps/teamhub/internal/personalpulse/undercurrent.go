@@ -26,6 +26,16 @@ func buildUndercurrentIdeaCandidates(
 	now time.Time,
 	alignedWithActiveGoal func(string) bool,
 ) []candidateIdea {
+	return buildUndercurrentIdeaCandidatesLocalized(undercurrents, now, alignedWithActiveGoal, LocaleEn)
+}
+
+func buildUndercurrentIdeaCandidatesLocalized(
+	undercurrents []store.LifeUndercurrentExperiment,
+	now time.Time,
+	alignedWithActiveGoal func(string) bool,
+	locale Locale,
+) []candidateIdea {
+	c := pulseCopy(locale)
 	candidates := make([]candidateIdea, 0, 2)
 	for _, u := range undercurrents {
 		if !isUndercurrentReadyForPulse(u) {
@@ -46,16 +56,16 @@ func buildUndercurrentIdeaCandidates(
 			OriginKind:         "undercurrent",
 			Title:              uTitle,
 			Summary:            uHyp,
-			WhyNow:             fmt.Sprintf("Observed across %d/%d active days in Life Alchemy.", u.EvidenceDays, requiredDays),
-			SuggestedFirstStep: "Promote to a quiet weekly Goal with calm review boundaries.",
+			WhyNow:             fmt.Sprintf(c.ideaUndercurrentWhyNow, u.EvidenceDays, requiredDays),
+			SuggestedFirstStep: c.ideaUndercurrentFirstStep,
 			Evidence: []EvidenceItem{{
-				Label: fmt.Sprintf("Undercurrent · %s", u.PatternKey),
+				Label: fmt.Sprintf(c.ideaUndercurrentEvidenceLabel, u.PatternKey),
 				Kind:  "undercurrent",
 				Ref:   u.ID,
 				Date:  u.UpdatedAt.Time.UTC().Format(dateLayout),
 			}},
-			Tags:       []string{"rhythm", "undercurrent"},
-			Confidence: computeIdeaSignalScore(2, now.Sub(u.UpdatedAt.Time.UTC()), 10, aligned),
+			Tags:       []string{c.tagRhythm, c.tagUndercurrent},
+			Confidence: computeIdeaSignalScoreV2(2, 2, now.Sub(u.UpdatedAt.Time.UTC()), 10, actionableIntentBoost(uTitle+" "+uHyp), aligned),
 		})
 		if len(candidates) >= 2 {
 			break
@@ -69,6 +79,16 @@ func buildUndercurrentMoments(
 	undercurrents []store.LifeUndercurrentExperiment,
 	withinRefDay func(time.Time) bool,
 ) []MomentItem {
+	return buildUndercurrentMomentsLocalized(tenantID, undercurrents, withinRefDay, LocaleEn)
+}
+
+func buildUndercurrentMomentsLocalized(
+	tenantID string,
+	undercurrents []store.LifeUndercurrentExperiment,
+	withinRefDay func(time.Time) bool,
+	locale Locale,
+) []MomentItem {
+	c := pulseCopy(locale)
 	moments := make([]MomentItem, 0, 1)
 	for _, u := range undercurrents {
 		if !isUndercurrentReadyForPulse(u) {
@@ -90,11 +110,11 @@ func buildUndercurrentMoments(
 			Title:       uTitle,
 			Summary:     uHyp,
 			Timestamp:   u.UpdatedAt.Time.UTC(),
-			SourceLabel: "Life Alchemy",
+			SourceLabel: c.sourceLifeAlchemy,
 			SourceRef:   u.ID,
 			RoutePath:   fmt.Sprintf("/t/%s/library/life-alchemy", tenantID),
 			Proof: &MomentProof{
-				Label:  fmt.Sprintf("%d/%d days observed", u.EvidenceDays, requiredDays),
+				Label:  fmt.Sprintf(c.momentDaysObserved, u.EvidenceDays, requiredDays),
 				Status: u.Status,
 			},
 		})

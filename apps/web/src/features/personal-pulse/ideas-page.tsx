@@ -66,7 +66,13 @@ function routeForEvidence(
     case "pocket_note":
       return `/t/${t}/library/day`;
     case "wiki":
+    case "wiki_proposal":
       return `/t/${t}/library/wiki`;
+    case "conversation":
+    case "automation":
+      return `/t/${t}/rooms/${encodeURIComponent(ref)}/chat`;
+    case "document":
+      return `/t/${t}/library`;
     case "undercurrent":
       return lifeAlchemyEnabled ? `/t/${t}/library/life-alchemy` : null;
     default:
@@ -90,6 +96,14 @@ function localizeScannedSource(
       return t(m.sourceNameUndercurrents);
     case "personal_wiki":
       return t(m.sourceNamePersonalWiki);
+    case "conversations":
+      return t(m.sourceNameConversations);
+    case "documents":
+      return t(m.sourceNameDocuments);
+    case "wiki_proposals":
+      return t(m.sourceNameWikiProposals);
+    case "automations":
+      return t(m.sourceNameAutomations);
     default:
       return normalized.replace(/_/g, " ");
   }
@@ -320,7 +334,10 @@ export function IdeasPage() {
   async function handleDistill() {
     setBanner(null);
     try {
-      const res = await distillIdeas.mutateAsync();
+      const res = await distillIdeas.mutateAsync({
+        forceRefresh: true,
+        locale: language,
+      });
       const scannedSources = Array.isArray(res?.scanned_sources)
         ? res.scanned_sources
         : [];
@@ -329,16 +346,27 @@ export function IdeasPage() {
         .filter(Boolean)
         .join(", ");
       const createdCount = res?.created_count ?? 0;
-      setBanner({
-        text:
-          createdCount > 0
-            ? t(m.distillResultCreated, {
-                count: createdCount,
-                sources: sourceText,
-              })
-            : t(m.distillResultNone, { sources: sourceText }),
-      });
-      if (createdCount > 0 && statusFilter !== "fresh") {
+      const updatedCount = res?.updated_count ?? 0;
+      let text = t(m.distillResultNone, { sources: sourceText });
+      if (createdCount > 0 && updatedCount > 0) {
+        text = t(m.distillResultCreatedAndUpdated, {
+          created: createdCount,
+          sources: sourceText,
+          updated: updatedCount,
+        });
+      } else if (createdCount > 0) {
+        text = t(m.distillResultCreated, {
+          count: createdCount,
+          sources: sourceText,
+        });
+      } else if (updatedCount > 0) {
+        text = t(m.distillResultUpdated, {
+          sources: sourceText,
+          updated: updatedCount,
+        });
+      }
+      setBanner({ text });
+      if ((createdCount > 0 || updatedCount > 0) && statusFilter !== "fresh") {
         setStatusFilter("fresh");
       }
     } catch {
@@ -1112,7 +1140,10 @@ export function IdeasPage() {
                       firstStep: t(m.ideaStarterWikiFirstStep),
                       origin: "wiki_collision" as const,
                       summary: t(m.ideaStarterWikiSummary),
-                      tags: ["local-first", "wiki", "weekly"],
+                      tags: t(m.ideaStarterWikiTags)
+                        .split(",")
+                        .map((tag) => tag.trim())
+                        .filter(Boolean),
                       title: t(m.ideaStarterWikiTitle),
                       whyNow: t(m.ideaStarterWikiWhyNow),
                     },
@@ -1120,7 +1151,10 @@ export function IdeasPage() {
                       firstStep: t(m.ideaStarterFollowupsFirstStep),
                       origin: "unmet_promise" as const,
                       summary: t(m.ideaStarterFollowupsSummary),
-                      tags: ["proactive", "follow-up"],
+                      tags: t(m.ideaStarterFollowupsTags)
+                        .split(",")
+                        .map((tag) => tag.trim())
+                        .filter(Boolean),
                       title: t(m.ideaStarterFollowupsTitle),
                       whyNow: t(m.ideaStarterFollowupsWhyNow),
                     },
@@ -1128,7 +1162,10 @@ export function IdeasPage() {
                       firstStep: t(m.ideaStarterDeepWorkFirstStep),
                       origin: "local_pattern" as const,
                       summary: t(m.ideaStarterDeepWorkSummary),
-                      tags: ["focus", "quiet-hours"],
+                      tags: t(m.ideaStarterDeepWorkTags)
+                        .split(",")
+                        .map((tag) => tag.trim())
+                        .filter(Boolean),
                       title: t(m.ideaStarterDeepWorkTitle),
                       whyNow: t(m.ideaStarterDeepWorkWhyNow),
                     },

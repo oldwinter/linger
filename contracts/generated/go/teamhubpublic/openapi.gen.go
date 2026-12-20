@@ -10154,6 +10154,45 @@ func (e PersonalGoalHealth) Valid() bool {
 	}
 }
 
+// Defines values for PersonalGoalNextAction.
+const (
+	PersonalGoalNextActionApproveTask      PersonalGoalNextAction = "approve_task"
+	PersonalGoalNextActionCheckin          PersonalGoalNextAction = "checkin"
+	PersonalGoalNextActionLockContract     PersonalGoalNextAction = "lock_contract"
+	PersonalGoalNextActionMarkAchieved     PersonalGoalNextAction = "mark_achieved"
+	PersonalGoalNextActionMonitor          PersonalGoalNextAction = "monitor"
+	PersonalGoalNextActionReviewFailedTask PersonalGoalNextAction = "review_failed_task"
+	PersonalGoalNextActionSpawnTask        PersonalGoalNextAction = "spawn_task"
+	PersonalGoalNextActionUnblockTask      PersonalGoalNextAction = "unblock_task"
+	PersonalGoalNextActionVerifyCheckpoint PersonalGoalNextAction = "verify_checkpoint"
+)
+
+// Valid indicates whether the value is a known member of the PersonalGoalNextAction enum.
+func (e PersonalGoalNextAction) Valid() bool {
+	switch e {
+	case PersonalGoalNextActionApproveTask:
+		return true
+	case PersonalGoalNextActionCheckin:
+		return true
+	case PersonalGoalNextActionLockContract:
+		return true
+	case PersonalGoalNextActionMarkAchieved:
+		return true
+	case PersonalGoalNextActionMonitor:
+		return true
+	case PersonalGoalNextActionReviewFailedTask:
+		return true
+	case PersonalGoalNextActionSpawnTask:
+		return true
+	case PersonalGoalNextActionUnblockTask:
+		return true
+	case PersonalGoalNextActionVerifyCheckpoint:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalGoalStatus.
 const (
 	PersonalGoalStatusAchieved PersonalGoalStatus = "achieved"
@@ -10493,6 +10532,24 @@ func (e PersonalProfileTimelineEntryKind) Valid() bool {
 	case Education:
 		return true
 	case Employment:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalPulseSynthesisMode.
+const (
+	PersonalPulseSynthesisModeDeterministic PersonalPulseSynthesisMode = "deterministic"
+	PersonalPulseSynthesisModeLLM           PersonalPulseSynthesisMode = "llm"
+)
+
+// Valid indicates whether the value is a known member of the PersonalPulseSynthesisMode enum.
+func (e PersonalPulseSynthesisMode) Valid() bool {
+	switch e {
+	case PersonalPulseSynthesisModeDeterministic:
+		return true
+	case PersonalPulseSynthesisModeLLM:
 		return true
 	default:
 		return false
@@ -20969,6 +21026,15 @@ type DismissTenantFailedRoomRunsResponse struct {
 	DismissedCount int32 `json:"dismissed_count"`
 }
 
+// DistillPersonalIdeasRequest defines model for DistillPersonalIdeasRequest.
+type DistillPersonalIdeasRequest struct {
+	// ForceRefresh When true, re-synthesize existing fresh auto-distilled sparks in the requested locale.
+	ForceRefresh *bool `json:"force_refresh,omitempty"`
+
+	// Locale Preferred output language tag (e.g. zh-CN or en).
+	Locale *string `json:"locale,omitempty"`
+}
+
 // DistillPersonalIdeasResponse defines model for DistillPersonalIdeasResponse.
 type DistillPersonalIdeasResponse struct {
 	Counts       PersonalIdeaCounts `json:"counts"`
@@ -20977,7 +21043,14 @@ type DistillPersonalIdeasResponse struct {
 
 	// LastDistilledAt UTC timestamp in RFC 3339 format with an explicit offset.
 	LastDistilledAt *Timestamp `json:"last_distilled_at,omitempty"`
+	Locale          *string    `json:"locale,omitempty"`
 	ScannedSources  []string   `json:"scanned_sources"`
+
+	// SynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
+	SynthesisMode *PersonalPulseSynthesisMode `json:"synthesis_mode,omitempty"`
+
+	// UpdatedCount Number of existing fresh auto-distilled sparks refreshed or re-localized in place.
+	UpdatedCount *int `json:"updated_count,omitempty"`
 }
 
 // Document defines model for Document.
@@ -28446,8 +28519,12 @@ type PersonalGoal struct {
 	Outcome           string                        `json:"outcome"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OwnerActorId    Id  `json:"owner_actor_id"`
-	ProgressPercent int `json:"progress_percent"`
+	OwnerActorId          Id                      `json:"owner_actor_id"`
+	ProgressPercent       int                     `json:"progress_percent"`
+	RecommendedNextAction *PersonalGoalNextAction `json:"recommended_next_action,omitempty"`
+
+	// RecommendedNextStep Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence.
+	RecommendedNextStep *string `json:"recommended_next_step,omitempty"`
 
 	// SourceIdeaId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	SourceIdeaId *Id                `json:"source_idea_id,omitempty"`
@@ -28542,8 +28619,31 @@ type PersonalGoalLinkedWorkItem struct {
 
 // PersonalGoalListResponse defines model for PersonalGoalListResponse.
 type PersonalGoalListResponse struct {
-	Items   []PersonalGoal      `json:"items"`
-	Summary PersonalGoalSummary `json:"summary"`
+	Items           []PersonalGoal                `json:"items"`
+	Locale          *string                       `json:"locale,omitempty"`
+	Recommendations *[]PersonalGoalRecommendation `json:"recommendations,omitempty"`
+	Summary         PersonalGoalSummary           `json:"summary"`
+
+	// SynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
+	SynthesisMode *PersonalPulseSynthesisMode `json:"synthesis_mode,omitempty"`
+}
+
+// PersonalGoalNextAction defines model for PersonalGoalNextAction.
+type PersonalGoalNextAction string
+
+// PersonalGoalRecommendation defines model for PersonalGoalRecommendation.
+type PersonalGoalRecommendation struct {
+	Cadence     PersonalGoalCadence        `json:"cadence"`
+	Checkpoints []string                   `json:"checkpoints"`
+	Confidence  int                        `json:"confidence"`
+	Evidence    []PersonalIdeaEvidenceItem `json:"evidence"`
+	Outcome     string                     `json:"outcome"`
+	Rationale   string                     `json:"rationale"`
+
+	// SourceIdeaId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceIdeaId *Id    `json:"source_idea_id,omitempty"`
+	SourceKey    string `json:"source_key"`
+	Title        string `json:"title"`
 }
 
 // PersonalGoalStatus defines model for PersonalGoalStatus.
@@ -28569,6 +28669,9 @@ type PersonalIdea struct {
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id            Id      `json:"id"`
 	LastRunRoomId *string `json:"last_run_room_id,omitempty"`
+
+	// Locale Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en).
+	Locale *string `json:"locale,omitempty"`
 
 	// OriginKind Local context source that sparked an Idea.
 	OriginKind PersonalIdeaOriginKind `json:"origin_kind"`
@@ -28660,6 +28763,7 @@ type PersonalMomentFeedbackAction string
 // PersonalMomentFeedbackRequest defines model for PersonalMomentFeedbackRequest.
 type PersonalMomentFeedbackRequest struct {
 	Action     PersonalMomentFeedbackAction `json:"action"`
+	Locale     *string                      `json:"locale,omitempty"`
 	MomentKey  string                       `json:"moment_key"`
 	MomentKind *string                      `json:"moment_kind,omitempty"`
 	Note       *string                      `json:"note,omitempty"`
@@ -28757,8 +28861,12 @@ type PersonalMomentsEditionResponse struct {
 	// HiddenCount Number of snoozed or muted Moment cards omitted from the default stream.
 	HiddenCount *int `json:"hidden_count,omitempty"`
 
+	// Highlights Actionable localized editorial takeaways, blockers, and next-step cues.
+	Highlights *[]string `json:"highlights,omitempty"`
+
 	// LastSeenAt UTC timestamp in RFC 3339 format with an explicit offset.
 	LastSeenAt *Timestamp             `json:"last_seen_at,omitempty"`
+	Locale     *string                `json:"locale,omitempty"`
 	Metrics    PersonalMomentsMetrics `json:"metrics"`
 	Moments    []PersonalMomentItem   `json:"moments"`
 
@@ -28766,6 +28874,9 @@ type PersonalMomentsEditionResponse struct {
 	NewCount         *int   `json:"new_count,omitempty"`
 	ReferenceDay     string `json:"reference_day"`
 	SummaryNarration string `json:"summary_narration"`
+
+	// SynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
+	SynthesisMode *PersonalPulseSynthesisMode `json:"synthesis_mode,omitempty"`
 }
 
 // PersonalMomentsEditionSlot defines model for PersonalMomentsEditionSlot.
@@ -28980,6 +29091,9 @@ type PersonalProfileTimelineEntry struct {
 
 // PersonalProfileTimelineEntryKind Whether a timeline entry represents formal employment (jobs, internships, founding or running a company, faculty or research appointments, or ongoing consulting/independent practice — never individual papers, projects, or conference reviewing/submissions) or education (schools, degrees, academic programs).
 type PersonalProfileTimelineEntryKind string
+
+// PersonalPulseSynthesisMode Whether recommendations were refined by an available model or generated purely deterministically.
+type PersonalPulseSynthesisMode string
 
 // PersonalStyleProfile defines model for PersonalStyleProfile.
 type PersonalStyleProfile struct {
@@ -29707,6 +29821,7 @@ type PromotePersonalIdeaRequest struct {
 	Cadence        *PersonalGoalCadence           `json:"cadence,omitempty"`
 	Checkpoints    *[]PersonalGoalCheckpointInput `json:"checkpoints,omitempty"`
 	ContractLocked *bool                          `json:"contract_locked,omitempty"`
+	Locale         *string                        `json:"locale,omitempty"`
 	Outcome        *string                        `json:"outcome,omitempty"`
 	TargetDate     *string                        `json:"target_date,omitempty"`
 	Title          *string                        `json:"title,omitempty"`
@@ -32244,6 +32359,7 @@ type SpawnPersonalGoalWorkItemRequest struct {
 	AssignAnotherMe *bool   `json:"assign_another_me,omitempty"`
 	CheckpointId    *string `json:"checkpoint_id,omitempty"`
 	Description     *string `json:"description,omitempty"`
+	Locale          *string `json:"locale,omitempty"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OriginRoomId *Id               `json:"origin_room_id,omitempty"`
@@ -37123,6 +37239,12 @@ type SearchTenantMessagesParams struct {
 // ListPersonalGoalsParams defines parameters for ListPersonalGoals.
 type ListPersonalGoalsParams struct {
 	Status *ListPersonalGoalsParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+
+	// Locale Preferred output language tag (e.g. zh-CN or en) for recommended goals and next steps.
+	Locale *string `form:"locale,omitempty" json:"locale,omitempty"`
+
+	// Refresh When true, trigger fresh recommendation synthesis for the current locale.
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
 }
 
 // ListPersonalGoalsParamsStatus defines parameters for ListPersonalGoals.
@@ -37131,6 +37253,9 @@ type ListPersonalGoalsParamsStatus string
 // ListPersonalIdeasParams defines parameters for ListPersonalIdeas.
 type ListPersonalIdeasParams struct {
 	Status *ListPersonalIdeasParamsStatus `form:"status,omitempty" json:"status,omitempty"`
+
+	// Locale Preferred output language tag (e.g. zh-CN or en).
+	Locale *string `form:"locale,omitempty" json:"locale,omitempty"`
 }
 
 // ListPersonalIdeasParamsStatus defines parameters for ListPersonalIdeas.
@@ -37143,6 +37268,15 @@ type GetPersonalMomentsEditionParams struct {
 
 	// IncludeHidden When true, include snoozed and muted Moment cards in the returned stream.
 	IncludeHidden *bool `form:"include_hidden,omitempty" json:"include_hidden,omitempty"`
+
+	// Locale Preferred output language tag (e.g. zh-CN or en). Falls back to Accept-Language and workspace content language.
+	Locale *string `form:"locale,omitempty" json:"locale,omitempty"`
+
+	// Refresh When true, bypass cached Moments editorial synthesis and regenerate for the current locale.
+	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
+
+	// TzOffsetMinutes Client timezone offset east of UTC in minutes (e.g. 480 for UTC+8, -480 for UTC-8) for accurate local day boundaries and edition slot.
+	TzOffsetMinutes *int `form:"tz_offset_minutes,omitempty" json:"tz_offset_minutes,omitempty"`
 }
 
 // GetPersonalMomentsEditionParamsCategory defines parameters for GetPersonalMomentsEdition.
@@ -38186,6 +38320,9 @@ type SpawnPersonalGoalWorkItemJSONRequestBody = SpawnPersonalGoalWorkItemRequest
 
 // CreatePersonalIdeaJSONRequestBody defines body for CreatePersonalIdea for application/json ContentType.
 type CreatePersonalIdeaJSONRequestBody = CreatePersonalIdeaRequest
+
+// DistillPersonalIdeasJSONRequestBody defines body for DistillPersonalIdeas for application/json ContentType.
+type DistillPersonalIdeasJSONRequestBody = DistillPersonalIdeasRequest
 
 // UpdatePersonalIdeaJSONRequestBody defines body for UpdatePersonalIdea for application/json ContentType.
 type UpdatePersonalIdeaJSONRequestBody = UpdatePersonalIdeaRequest

@@ -66,6 +66,8 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
               query: {
                 category: "all",
                 day: effectiveDay,
+                locale: language,
+                tz_offset_minutes: -new Date().getTimezoneOffset(),
               },
             },
             signal,
@@ -73,7 +75,13 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
         ),
       );
     },
-    queryKey: momentsEditionQueryKey(tenantId, "all", effectiveDay, false),
+    queryKey: momentsEditionQueryKey(
+      tenantId,
+      "all",
+      effectiveDay,
+      false,
+      language,
+    ),
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 60_000,

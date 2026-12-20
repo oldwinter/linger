@@ -7,6 +7,8 @@ import createClient, {
 } from "openapi-fetch";
 import type { paths } from "@linger/wire-contracts/teamhub-public/types";
 
+import { getLanguage } from "@/i18n/language";
+
 import { observeApi } from "./network-observation";
 import type { TeamHubAuthenticationReason } from "./teamhub-authentication";
 import { readTeamHubError, TeamHubTransportError } from "./teamhub-error";
@@ -60,6 +62,12 @@ export function createTeamHubApi(options: {
     baseUrl: options.baseUrl.href,
     credentials: "include",
     fetch: (request) => {
+      if (!request.headers.has("Accept-Language")) {
+        const language = getLanguage();
+        if (language) {
+          request.headers.set("Accept-Language", language);
+        }
+      }
       if (silentAuthenticationDepth > 0) {
         silentAuthenticationRequests.add(request);
       }

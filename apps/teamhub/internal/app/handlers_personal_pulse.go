@@ -28,10 +28,19 @@ func (a *App) getPersonalMomentsEdition(c *gin.Context) {
 		day = *params.Day
 	}
 	includeHidden := params.IncludeHidden != nil && *params.IncludeHidden
+	locale := ""
+	if params.Locale != nil {
+		locale = *params.Locale
+	}
+	refresh := params.Refresh != nil && *params.Refresh
 	res, err := a.personalPulse.GetMomentsEdition(c.Request.Context(), tenantID, ownerID, personalpulse.MomentsEditionInput{
-		Category:      category,
-		Day:           day,
-		IncludeHidden: includeHidden,
+		Category:        category,
+		Day:             day,
+		IncludeHidden:   includeHidden,
+		Locale:          locale,
+		AcceptLanguage:  c.GetHeader("Accept-Language"),
+		Refresh:         refresh,
+		TZOffsetMinutes: params.TzOffsetMinutes,
 	})
 	if a.writePersonalPulseError(c, "get personal moments edition", err) {
 		return
@@ -84,15 +93,21 @@ func (a *App) recordPersonalMomentFeedback(c *gin.Context) {
 	if req.SnoozeHours != nil {
 		snoozeHours = *req.SnoozeHours
 	}
+	locale := ""
+	if req.Locale != nil {
+		locale = *req.Locale
+	}
 	res, err := a.personalPulse.RecordMomentFeedback(c.Request.Context(), tenantID, ownerID, personalpulse.RecordMomentFeedbackInput{
-		MomentKey:     req.MomentKey,
-		Action:        string(req.Action),
-		SubjectTitle:  subject,
-		MomentKind:    momentKind,
-		Note:          note,
-		PromoteToRule: req.PromoteToRule != nil && *req.PromoteToRule,
-		RuleText:      ruleText,
-		SnoozeHours:   snoozeHours,
+		MomentKey:      req.MomentKey,
+		Action:         string(req.Action),
+		SubjectTitle:   subject,
+		MomentKind:     momentKind,
+		Note:           note,
+		PromoteToRule:  req.PromoteToRule != nil && *req.PromoteToRule,
+		RuleText:       ruleText,
+		SnoozeHours:    snoozeHours,
+		Locale:         locale,
+		AcceptLanguage: c.GetHeader("Accept-Language"),
 	})
 	if a.writePersonalPulseError(c, "record personal moment feedback", err) {
 		return
@@ -183,18 +198,42 @@ func (a *App) distillPersonalIdeas(c *gin.Context) {
 	if !ok {
 		return
 	}
-	res, err := a.personalPulse.DistillIdeas(c.Request.Context(), tenantID, ownerID)
+	var req httpapi.DistillPersonalIdeasRequest
+	if !a.decodePersonalPulseJSON(c, &req, true) {
+		return
+	}
+	locale := ""
+	if req.Locale != nil {
+		locale = *req.Locale
+	}
+	forceRefresh := req.ForceRefresh != nil && *req.ForceRefresh
+	res, err := a.personalPulse.DistillIdeas(c.Request.Context(), tenantID, ownerID, personalpulse.DistillIdeasInput{
+		Locale:         locale,
+		AcceptLanguage: c.GetHeader("Accept-Language"),
+		ForceRefresh:   forceRefresh,
+	})
 	if a.writePersonalPulseError(c, "distill personal ideas", err) {
 		return
 	}
-	setPersonalPulseSecurityHeaders(c)
-	c.JSON(http.StatusOK, httpapi.DistillPersonalIdeasResponse{
+	updatedCount := res.UpdatedCount
+	out := httpapi.DistillPersonalIdeasResponse{
 		CreatedCount:    res.CreatedCount,
+		UpdatedCount:    &updatedCount,
 		Items:           toPublicPersonalIdeas(res.Items),
 		Counts:          toPublicPersonalIdeaCounts(res.Counts),
 		ScannedSources:  res.ScannedSources,
 		LastDistilledAt: res.LastDistilledAt,
-	})
+	}
+	if res.Locale != "" {
+		loc := res.Locale
+		out.Locale = &loc
+	}
+	if res.SynthesisMode != "" {
+		mode := httpapi.PersonalPulseSynthesisMode(res.SynthesisMode)
+		out.SynthesisMode = &mode
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, out)
 }
 
 func (a *App) updatePersonalIdea(c *gin.Context) {
@@ -253,6 +292,10 @@ func (a *App) promotePersonalIdeaToGoal(c *gin.Context) {
 		Outcome:        req.Outcome,
 		TargetDate:     req.TargetDate,
 		ContractLocked: req.ContractLocked,
+		AcceptLanguage: c.GetHeader("Accept-Language"),
+	}
+	if req.Locale != nil {
+		input.Locale = *req.Locale
 	}
 	if req.Cadence != nil {
 		cad := string(*req.Cadence)
@@ -287,12 +330,22 @@ func (a *App) listPersonalGoals(c *gin.Context) {
 	if params.Status != nil {
 		statusFilter = string(*params.Status)
 	}
-	res, err := a.personalPulse.ListGoals(c.Request.Context(), tenantID, ownerID, statusFilter)
+	locale := ""
+	if params.Locale != nil {
+		locale = *params.Locale
+	}
+	refresh := params.Refresh != nil && *params.Refresh
+	res, err := a.personalPulse.ListGoals(c.Request.Context(), tenantID, ownerID, personalpulse.ListGoalsInput{
+		StatusFilter:   statusFilter,
+		Locale:         locale,
+		AcceptLanguage: c.GetHeader("Accept-Language"),
+		Refresh:        refresh,
+	})
 	if a.writePersonalPulseError(c, "list personal goals", err) {
 		return
 	}
-	setPersonalPulseSecurityHeaders(c)
-	c.JSON(http.StatusOK, httpapi.PersonalGoalListResponse{
+	recs := toPublicGoalRecommendations(res.Recommendations)
+	out := httpapi.PersonalGoalListResponse{
 		Items: toPublicPersonalGoals(res.Items),
 		Summary: httpapi.PersonalGoalSummary{
 			Active:              res.Summary.Active,
@@ -301,7 +354,18 @@ func (a *App) listPersonalGoals(c *gin.Context) {
 			TotalCheckpoints:    res.Summary.TotalCheckpoints,
 			VerifiedCheckpoints: res.Summary.VerifiedCheckpoints,
 		},
-	})
+		Recommendations: &recs,
+	}
+	if res.Locale != "" {
+		loc := res.Locale
+		out.Locale = &loc
+	}
+	if res.SynthesisMode != "" {
+		mode := httpapi.PersonalPulseSynthesisMode(res.SynthesisMode)
+		out.SynthesisMode = &mode
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, out)
 }
 
 func (a *App) createPersonalGoal(c *gin.Context) {
@@ -430,6 +494,10 @@ func (a *App) spawnPersonalGoalWorkItem(c *gin.Context) {
 	input := personalpulse.SpawnGoalWorkItemInput{
 		Title:           req.Title,
 		AssignAnotherMe: assignAnotherMe,
+		AcceptLanguage:  c.GetHeader("Accept-Language"),
+	}
+	if req.Locale != nil {
+		input.Locale = *req.Locale
 	}
 	if req.Description != nil {
 		input.Description = *req.Description
@@ -469,7 +537,10 @@ func (a *App) queryAgentPersonalGoals(c *gin.Context) {
 	if request.Status != nil {
 		status = string(*request.Status)
 	}
-	res, err := a.personalPulse.ListGoals(c.Request.Context(), tenantID, ownerActorID, status)
+	res, err := a.personalPulse.ListGoals(c.Request.Context(), tenantID, ownerActorID, personalpulse.ListGoalsInput{
+		StatusFilter:   status,
+		AcceptLanguage: c.GetHeader("Accept-Language"),
+	})
 	if err != nil {
 		if errors.Is(err, personalpulse.ErrInvalidInput) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidInput, err.Error())
@@ -729,6 +800,49 @@ func toPublicPersonalIdea(item personalpulse.Idea) httpapi.PersonalIdea {
 		rid := item.LastRunRoomID
 		out.LastRunRoomId = &rid
 	}
+	if item.Locale != "" {
+		loc := item.Locale
+		out.Locale = &loc
+	}
+	return out
+}
+
+func toPublicGoalRecommendations(items []personalpulse.GoalRecommendation) []httpapi.PersonalGoalRecommendation {
+	out := make([]httpapi.PersonalGoalRecommendation, 0, len(items))
+	for _, rec := range items {
+		ev := make([]httpapi.PersonalIdeaEvidenceItem, 0, len(rec.Evidence))
+		for _, it := range rec.Evidence {
+			pubEv := httpapi.PersonalIdeaEvidenceItem{Label: it.Label, Kind: it.Kind}
+			if it.Ref != "" {
+				r := it.Ref
+				pubEv.Ref = &r
+			}
+			if it.Date != "" {
+				d := it.Date
+				pubEv.Date = &d
+			}
+			ev = append(ev, pubEv)
+		}
+		cps := rec.Checkpoints
+		if cps == nil {
+			cps = []string{}
+		}
+		pub := httpapi.PersonalGoalRecommendation{
+			SourceKey:   rec.SourceKey,
+			Title:       rec.Title,
+			Outcome:     rec.Outcome,
+			Rationale:   rec.Rationale,
+			Cadence:     httpapi.PersonalGoalCadence(rec.Cadence),
+			Checkpoints: cps,
+			Confidence:  rec.Confidence,
+			Evidence:    ev,
+		}
+		if rec.SourceIdeaID != "" {
+			sid := rec.SourceIdeaID
+			pub.SourceIdeaId = &sid
+		}
+		out = append(out, pub)
+	}
 	return out
 }
 
@@ -851,6 +965,14 @@ func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 		td := item.TargetDate
 		out.TargetDate = &td
 	}
+	if item.RecommendedNextAction != "" {
+		act := httpapi.PersonalGoalNextAction(item.RecommendedNextAction)
+		out.RecommendedNextAction = &act
+	}
+	if item.RecommendedNextStep != "" {
+		step := item.RecommendedNextStep
+		out.RecommendedNextStep = &step
+	}
 	return out
 }
 
@@ -944,7 +1066,7 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 	hiddenCount := res.HiddenCount
 	newCount := res.NewCount
 	cluesCount := res.CluesCount
-	return httpapi.PersonalMomentsEditionResponse{
+	out := httpapi.PersonalMomentsEditionResponse{
 		EditionSlot:      httpapi.PersonalMomentsEditionSlot(res.EditionSlot),
 		ReferenceDay:     res.ReferenceDay,
 		GeneratedAt:      res.GeneratedAt,
@@ -966,4 +1088,17 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 		NewCount:        &newCount,
 		CluesCount:      &cluesCount,
 	}
+	if res.Locale != "" {
+		loc := res.Locale
+		out.Locale = &loc
+	}
+	if res.SynthesisMode != "" {
+		mode := httpapi.PersonalPulseSynthesisMode(res.SynthesisMode)
+		out.SynthesisMode = &mode
+	}
+	if len(res.Highlights) > 0 {
+		hl := append([]string(nil), res.Highlights...)
+		out.Highlights = &hl
+	}
+	return out
 }

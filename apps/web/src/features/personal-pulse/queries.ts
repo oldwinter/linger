@@ -14,6 +14,8 @@ import {
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { getLanguage } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
 
 export type PersonalMomentsEdition =
@@ -49,6 +51,12 @@ export type PersonalGoalBoundaries =
   components["schemas"]["PersonalGoalBoundaries"];
 export type PersonalGoalListResponse =
   components["schemas"]["PersonalGoalListResponse"];
+export type PersonalGoalRecommendation =
+  components["schemas"]["PersonalGoalRecommendation"];
+export type PersonalGoalNextAction =
+  components["schemas"]["PersonalGoalNextAction"];
+export type PersonalPulseSynthesisMode =
+  components["schemas"]["PersonalPulseSynthesisMode"];
 export type PromotePersonalIdeaResponse =
   components["schemas"]["PromotePersonalIdeaResponse"];
 export type SpawnPersonalGoalWorkItemRequest =
@@ -67,12 +75,18 @@ export function momentsEditionQueryKey(
   category: MomentsCategoryFilter = "all",
   day?: string,
   includeHidden = false,
+  locale?: string,
 ) {
   return [
     "personal-pulse",
     "moments",
     tenantId,
-    { category, day: day ?? "today", includeHidden },
+    {
+      category,
+      day: day ?? "today",
+      includeHidden,
+      ...(locale ? { locale } : {}),
+    },
   ] as const;
 }
 
@@ -86,8 +100,18 @@ export function personalIdeasQueryKey(
 export function personalGoalsQueryKey(
   tenantId: string,
   status: GoalStatusFilter = "all",
+  locale?: string,
 ) {
-  return ["personal-pulse", "goals", tenantId, { status }] as const;
+  return [
+    "personal-pulse",
+    "goals",
+    tenantId,
+    { status, ...(locale ? { locale } : {}) },
+  ] as const;
+}
+
+function localTimezoneOffsetMinutes(): number {
+  return -new Date().getTimezoneOffset();
 }
 
 export function useMomentsEdition(
@@ -97,6 +121,7 @@ export function useMomentsEdition(
   includeHidden = false,
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const { language } = useTranslation();
   const effectiveDay = day ?? dayKey(new Date());
   return useQuery({
     enabled: Boolean(runtime && tenantId),
@@ -115,14 +140,72 @@ export function useMomentsEdition(
                 category,
                 day: effectiveDay,
                 include_hidden: includeHidden || undefined,
+                locale: language,
+                tz_offset_minutes: localTimezoneOffsetMinutes(),
               },
             },
           },
         ),
       );
     },
-    queryKey: momentsEditionQueryKey(tenantId, category, day, includeHidden),
+    queryKey: momentsEditionQueryKey(
+      tenantId,
+      category,
+      day,
+      includeHidden,
+      language,
+    ),
     staleTime: 20_000,
+  });
+}
+
+export function useRefreshMomentsEdition(tenantId: string) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      category?: MomentsCategoryFilter;
+      day?: string;
+      includeHidden?: boolean;
+      locale?: string;
+    }): Promise<PersonalMomentsEdition> => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      const category = input.category ?? "all";
+      const effectiveDay = input.day ?? dayKey(new Date());
+      const includeHidden = Boolean(input.includeHidden);
+      const locale = input.locale ?? getLanguage();
+      const edition = await teamHubData(
+        runtime.client.api.GET(
+          "/v0/tenants/{tenantId}/personal-pulse/moments",
+          {
+            params: {
+              path: { tenantId },
+              query: {
+                category,
+                day: effectiveDay,
+                include_hidden: includeHidden || undefined,
+                locale,
+                refresh: true,
+                tz_offset_minutes: localTimezoneOffsetMinutes(),
+              },
+            },
+          },
+        ),
+      );
+      queryClient.setQueryData(
+        momentsEditionQueryKey(
+          tenantId,
+          category,
+          input.day,
+          includeHidden,
+          locale,
+        ),
+        edition,
+      );
+      return edition;
+    },
   });
 }
 
@@ -174,6 +257,7 @@ export function useRecordMomentFeedback(tenantId: string) {
           {
             body: {
               action: input.action,
+              locale: getLanguage(),
               moment_key: input.momentKey,
               moment_kind: input.momentKind,
               note: input.note,
@@ -259,7 +343,10 @@ export function useDistillPersonalIdeas(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (): Promise<DistillPersonalIdeasResponse> => {
+    mutationFn: async (input?: {
+      forceRefresh?: boolean;
+      locale?: string;
+    }): Promise<DistillPersonalIdeasResponse> => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
@@ -267,6 +354,10 @@ export function useDistillPersonalIdeas(tenantId: string) {
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
           {
+            body: {
+              force_refresh: Boolean(input?.forceRefresh),
+              locale: input?.locale ?? getLanguage(),
+            },
             params: { path: { tenantId } },
           },
         ),
@@ -358,7 +449,10 @@ export function usePromoteIdeaToGoal(tenantId: string) {
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
           {
-            body: input.body,
+            body: {
+              ...input.body,
+              locale: input.body?.locale ?? getLanguage(),
+            },
             params: { path: { ideaId: input.ideaId, tenantId } },
           },
         ),
@@ -383,6 +477,7 @@ export function usePersonalGoals(
   status: GoalStatusFilter = "all",
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const { language } = useTranslation();
   return useQuery({
     enabled: Boolean(runtime && tenantId),
     placeholderData: keepPreviousData,
@@ -394,12 +489,15 @@ export function usePersonalGoals(
         runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/goals", {
           params: {
             path: { tenantId },
-            query: { status },
+            query: {
+              locale: language,
+              status,
+            },
           },
         }),
       );
     },
-    queryKey: personalGoalsQueryKey(tenantId, status),
+    queryKey: personalGoalsQueryKey(tenantId, status, language),
     staleTime: 15_000,
   });
 }
@@ -559,6 +657,7 @@ export function useSpawnGoalWorkItem(tenantId: string) {
               assign_another_me: input.assignAnotherMe ?? true,
               checkpoint_id: input.checkpointId,
               description: input.description,
+              locale: getLanguage(),
               priority: input.priority ?? "medium",
               title: input.title,
             },

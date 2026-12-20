@@ -1,5 +1,13 @@
 components:
   schemas:
+    PersonalPulseSynthesisMode:
+      type: string
+      enum: [llm, deterministic]
+      x-enum-varnames:
+        - PersonalPulseSynthesisModeLLM
+        - PersonalPulseSynthesisModeDeterministic
+      description: Whether recommendations were refined by an available model or generated purely deterministically.
+
     PersonalIdeaOriginKind:
       type: string
       enum:
@@ -118,6 +126,10 @@ components:
         last_run_room_id:
           type: string
           maxLength: 128
+        locale:
+          type: string
+          maxLength: 32
+          description: Normalized language tag used when auto-distilling this Idea (e.g. zh-CN or en).
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
@@ -218,6 +230,19 @@ components:
           type: string
           maxLength: 128
 
+    DistillPersonalIdeasRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        locale:
+          type: string
+          maxLength: 32
+          description: Preferred output language tag (e.g. zh-CN or en).
+        force_refresh:
+          type: boolean
+          default: false
+          description: When true, re-synthesize existing fresh auto-distilled sparks in the requested locale.
+
     DistillPersonalIdeasResponse:
       type: object
       additionalProperties: false
@@ -226,6 +251,10 @@ components:
         created_count:
           type: integer
           minimum: 0
+        updated_count:
+          type: integer
+          minimum: 0
+          description: Number of existing fresh auto-distilled sparks refreshed or re-localized in place.
         items:
           type: array
           items:
@@ -238,6 +267,11 @@ components:
             type: string
         last_distilled_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        locale:
+          type: string
+          maxLength: 32
+        synthesis_mode:
+          $ref: "#/components/schemas/PersonalPulseSynthesisMode"
 
     PersonalGoalStatus:
       type: string
@@ -471,6 +505,12 @@ components:
           type: integer
           minimum: 0
           maximum: 100
+        recommended_next_action:
+          $ref: "#/components/schemas/PersonalGoalNextAction"
+        recommended_next_step:
+          type: string
+          maxLength: 280
+          description: Localized concrete next-step recommendation derived from live Goal checkpoints, linked tasks, and cadence.
         last_checkin_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         created_at:
@@ -504,6 +544,81 @@ components:
           type: integer
           minimum: 0
 
+    PersonalGoalNextAction:
+      type: string
+      enum:
+        [
+          verify_checkpoint,
+          approve_task,
+          review_failed_task,
+          unblock_task,
+          mark_achieved,
+          lock_contract,
+          spawn_task,
+          checkin,
+          monitor,
+        ]
+      x-enum-varnames:
+        - PersonalGoalNextActionVerifyCheckpoint
+        - PersonalGoalNextActionApproveTask
+        - PersonalGoalNextActionReviewFailedTask
+        - PersonalGoalNextActionUnblockTask
+        - PersonalGoalNextActionMarkAchieved
+        - PersonalGoalNextActionLockContract
+        - PersonalGoalNextActionSpawnTask
+        - PersonalGoalNextActionCheckin
+        - PersonalGoalNextActionMonitor
+
+    PersonalGoalRecommendation:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          source_key,
+          title,
+          outcome,
+          rationale,
+          cadence,
+          checkpoints,
+          confidence,
+          evidence,
+        ]
+      properties:
+        source_key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 140
+        outcome:
+          type: string
+          maxLength: 800
+        rationale:
+          type: string
+          maxLength: 400
+        cadence:
+          $ref: "#/components/schemas/PersonalGoalCadence"
+        checkpoints:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 180
+        confidence:
+          type: integer
+          minimum: 0
+          maximum: 100
+        source_idea_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        evidence:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/PersonalIdeaEvidenceItem"
+
     PersonalGoalListResponse:
       type: object
       additionalProperties: false
@@ -515,6 +630,16 @@ components:
             $ref: "#/components/schemas/PersonalGoal"
         summary:
           $ref: "#/components/schemas/PersonalGoalSummary"
+        recommendations:
+          type: array
+          maxItems: 6
+          items:
+            $ref: "#/components/schemas/PersonalGoalRecommendation"
+        locale:
+          type: string
+          maxLength: 32
+        synthesis_mode:
+          $ref: "#/components/schemas/PersonalPulseSynthesisMode"
 
     CreatePersonalGoalRequest:
       type: object
@@ -613,6 +738,9 @@ components:
             $ref: "#/components/schemas/PersonalGoalCheckpointInput"
         boundaries:
           $ref: "#/components/schemas/PersonalGoalBoundaries"
+        locale:
+          type: string
+          maxLength: 32
 
     PromotePersonalIdeaResponse:
       type: object
@@ -647,6 +775,9 @@ components:
           default: true
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        locale:
+          type: string
+          maxLength: 32
 
     SpawnPersonalGoalWorkItemResponse:
       type: object
@@ -933,6 +1064,18 @@ components:
           type: integer
           minimum: 0
           description: Number of quiet learning clues waiting for nightly Dreaming.
+        locale:
+          type: string
+          maxLength: 32
+        synthesis_mode:
+          $ref: "#/components/schemas/PersonalPulseSynthesisMode"
+        highlights:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+            maxLength: 280
+          description: Actionable localized editorial takeaways, blockers, and next-step cues.
 
     PersonalMomentFeedbackRequest:
       type: object
@@ -967,6 +1110,9 @@ components:
           minimum: 1
           maximum: 168
           description: Optional snooze duration in hours for follow_up_later (defaults to 8 hours).
+        locale:
+          type: string
+          maxLength: 32
 
     PersonalMomentFeedbackResponse:
       type: object
