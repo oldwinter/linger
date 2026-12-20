@@ -48,6 +48,7 @@ export class SlackApiError extends Error {
   readonly retryAfterSec: number | undefined;
   readonly confirmedNotSent: boolean;
   readonly ambiguousDelivery: boolean;
+  readonly intentCasConflict: boolean;
 
   constructor(options: {
     readonly endpoint: string;
@@ -57,6 +58,7 @@ export class SlackApiError extends Error {
     readonly retryAfterSec?: number;
     readonly confirmedNotSent?: boolean;
     readonly ambiguousDelivery?: boolean;
+    readonly intentCasConflict?: boolean;
   }) {
     super(
       options.message?.trim() ||
@@ -68,6 +70,7 @@ export class SlackApiError extends Error {
     this.slackCode = options.slackCode;
     this.retryAfterSec = options.retryAfterSec;
     this.ambiguousDelivery = options.ambiguousDelivery ?? false;
+    this.intentCasConflict = options.intentCasConflict ?? false;
     this.confirmedNotSent = this.ambiguousDelivery
       ? false
       : (options.confirmedNotSent ?? options.httpStatus >= 400);
@@ -282,6 +285,16 @@ export function slackResponseOk(value: unknown): boolean {
     value &&
     typeof value === "object" &&
     (value as { ok?: unknown }).ok === true,
+  );
+}
+
+export function slackResponseRejected(value: unknown): boolean {
+  return Boolean(
+    value &&
+    typeof value === "object" &&
+    (value as { ok?: unknown }).ok === false &&
+    typeof (value as { error?: unknown }).error === "string" &&
+    Boolean((value as { error?: string }).error?.trim()),
   );
 }
 

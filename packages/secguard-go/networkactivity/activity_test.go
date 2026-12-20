@@ -93,6 +93,8 @@ func TestPeerClassification(t *testing.T) {
 		"us-east1-b.gateway.discord.gg",
 		"cdn.discordapp.com",
 		"media.discordapp.net",
+		"wss-primary.slack.com",
+		"wss-backup.slack.com",
 	} {
 		if got := target(allowed); got != allowed {
 			t.Errorf("target(%q) = %q, want %q", allowed, got, allowed)
@@ -105,6 +107,8 @@ func TestPeerClassification(t *testing.T) {
 		"-bad.discord.gg",
 		"evil-discord.com",
 		"cdn.discordapp.com.evil.com",
+		"wss-tenant.slack.com",
+		"wss-evil.slack.com",
 	} {
 		if got := target(rejected); got != "…" {
 			t.Errorf("target(%q) = %q, want ellipsis", rejected, got)
