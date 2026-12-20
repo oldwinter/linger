@@ -1,4 +1,5 @@
 import {
+  Activity01Icon,
   CheckListIcon,
   ComputerTerminal01Icon,
   File01Icon,
@@ -12,16 +13,19 @@ import {
   TimeScheduleIcon,
   WorkflowCircle06Icon,
 } from "@hugeicons/core-free-icons";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { PanelEmptyState } from "./panel-empty-state";
-import { resolvePanelCreateIcon, resolvePanelTabIcon } from "./panel-tab-icons";
+import {
+  PANEL_CREATE_ICONS,
+  resolvePanelCreateIcon,
+  resolvePanelTabIcon,
+} from "./panel-tab-icons";
 import { PanelTabStrip } from "./panel-tab-strip";
 import {
   computeDragTargetIndex,
   computeDragTranslateOffsets,
-  getCollidingTabIds,
   measureDragGeometry,
 } from "./panel-tab-strip-helpers";
 import type { PanelTab } from "./panel-tab-types";
@@ -62,10 +66,11 @@ describe("PanelTabStrip", () => {
 
     const tablist = screen.getByRole("tablist", { name: "Panel tabs" });
     const strip = tablist.parentElement?.parentElement;
-    expect(strip).toHaveClass("h-11", "bg-sidebar", "pl-1");
+    expect(strip).toHaveClass("min-h-11", "bg-sidebar", "pl-0.5");
     expect(strip).not.toHaveClass("border-b");
     expect(tablist.parentElement).not.toHaveClass("pl-1");
-    expect(tablist).toHaveClass("overflow-x-auto", "overflow-y-hidden");
+    expect(tablist).not.toHaveClass("overflow-x-auto");
+    expect(tablist).toHaveClass("flex-wrap");
     expect(tablist).toHaveClass("items-center", "gap-1");
 
     const firstTab = within(tablist).getByRole("tab", { name: /Alpha task/ });
@@ -76,9 +81,10 @@ describe("PanelTabStrip", () => {
       "data-tab-presentation",
       "icon",
     );
+    expect(firstTab).toHaveClass("min-w-6");
     expect(firstTab.parentElement).toHaveClass(
-      "size-8",
-      "shrink-0",
+      "basis-6",
+      "max-w-8",
       "rounded-full",
     );
     expect(firstTab.textContent).toBe("");
@@ -98,9 +104,7 @@ describe("PanelTabStrip", () => {
     );
     expect(selectedTab.parentElement).toHaveClass(
       "h-8",
-      "min-w-[88px]",
-      "max-w-44",
-      "shrink",
+      "shrink-0",
       "rounded-full",
       "bg-popover",
       "shadow-sm",
@@ -112,7 +116,7 @@ describe("PanelTabStrip", () => {
     expect(selectedTab).toHaveClass(
       "focus-visible:outline-none",
       "focus-visible:ring-1",
-      "pl-2",
+      "px-2",
       "text-xs",
     );
     expect(selectedTab.textContent).toContain("notes.md");
@@ -131,16 +135,16 @@ describe("PanelTabStrip", () => {
     const reset = screen.getByRole("button", { name: "Maximize sidebar" });
     expect(add.parentElement).toBe(tablist.parentElement);
     expect(add.previousElementSibling).toBe(tablist);
-    expect(add).toHaveClass("size-8");
+    expect(add).toHaveClass("h-8", "w-7");
     expect(add.querySelector("svg")).toHaveAttribute("width", "16");
     expect(add.querySelector("svg")).toHaveAttribute("stroke-width", "2");
     expect(reset.parentElement).not.toBe(add.parentElement);
     expect(reset.parentElement).not.toHaveClass("border-l");
-    expect(reset).toHaveClass("size-8");
+    expect(reset).toHaveClass("h-8", "w-7");
     expect(reset.querySelector("svg")).toHaveAttribute("width", "16");
 
     const hide = screen.getByRole("button", { name: "Hide sidebar" });
-    expect(hide).toHaveClass("size-8", "rounded-lg", "bg-card");
+    expect(hide).toHaveClass("h-8", "w-7", "rounded-lg", "bg-card");
     expect(
       hide.querySelector('[data-testid="sidebar-visibility-fill"]'),
     ).toBeTruthy();
@@ -156,135 +160,132 @@ describe("PanelTabStrip", () => {
     expect(onCreate).toHaveBeenCalledWith("file");
   });
 
-  it("disambiguates same-group multi-instance tabs with compact labels while keeping Files library distinct from single documents", () => {
-    const libraryTab: PanelTab = {
-      id: "file:library",
-      kind: "file",
-      title: "Files",
-      lastActivatedAt: 1,
-    };
-    const docOne: PanelTab = {
-      id: "file:doc-1",
-      kind: "file",
-      documentId: "doc-1",
-      title: "architecture.md",
-      lastActivatedAt: 2,
-    };
-    const docTwo: PanelTab = {
-      id: "file:doc-2",
-      kind: "file",
-      documentId: "doc-2",
-      title: "release-notes.md",
-      lastActivatedAt: 3,
-    };
-    const tasksTab: PanelTab = {
-      id: "agentTasks:current",
-      kind: "agentTasks",
-      title: "Tasks",
-      lastActivatedAt: 4,
-    };
-
-    // Case 1: 1 Files library + 1 single doc have distinct icons -> both collapse to pure icons when inactive.
-    const { rerender } = render(
-      <PanelTabStrip
-        activeTabId={tasksTab.id}
-        launcherOpen={false}
-        onActivate={vi.fn()}
-        onClose={vi.fn()}
-        onCollapse={vi.fn()}
-        onCreate={vi.fn()}
-        onToggleMaximize={vi.fn()}
-        tabs={[libraryTab, docOne, tasksTab]}
-      />,
+  it("measures all names, then keeps just the active name, then icons without losing the focused tab", () => {
+    const observers = new Map<Element, () => void>();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private callback: () => void) {}
+        observe(element: Element) {
+          observers.set(element, this.callback);
+        }
+        disconnect = disconnect;
+      },
     );
-
-    expect(
-      screen.getByRole("tab", { name: "Files" }).parentElement,
-    ).toHaveAttribute("data-tab-presentation", "icon");
-    expect(
-      screen.getByRole("tab", { name: "architecture.md" }).parentElement,
-    ).toHaveAttribute("data-tab-presentation", "icon");
-
-    // Case 2: 1 Files library + 2 single docs -> single docs keep compact short labels, library stays pure icon.
-    rerender(
-      <PanelTabStrip
-        activeTabId={docOne.id}
-        launcherOpen={false}
-        onActivate={vi.fn()}
-        onClose={vi.fn()}
-        onCollapse={vi.fn()}
-        onCreate={vi.fn()}
-        onToggleMaximize={vi.fn()}
-        tabs={[libraryTab, docOne, docTwo, tasksTab]}
-      />,
-    );
-
-    expect(
-      screen.getByRole("tab", { name: "Files" }).parentElement,
-    ).toHaveAttribute("data-tab-presentation", "icon");
-    expect(
-      screen.getByRole("tab", { name: "architecture.md" }).parentElement,
-    ).toHaveAttribute("data-tab-presentation", "active");
-    const compactDoc = screen.getByRole("tab", { name: "release-notes.md" });
-    expect(compactDoc.parentElement).toHaveAttribute(
-      "data-tab-presentation",
-      "compact",
-    );
-    expect(compactDoc.parentElement).toHaveClass("max-w-[92px]");
-    expect(compactDoc.textContent).toContain("release-notes.md");
-    expect(
-      screen.queryByRole("button", { name: "Close release-notes.md" }),
-    ).toBeNull();
-    expect(
-      screen.getByRole("tab", { name: "Tasks" }).parentElement,
-    ).toHaveAttribute("data-tab-presentation", "icon");
-
-    // Case 3: Agent tabs with distinct ActorAvatars stay icon-only even when multiple exist.
-    const agentTabs: PanelTab[] = [
-      {
-        id: "agentInfo:actor-1",
-        kind: "agentInfo",
-        actorId: "actor-1",
-        title: "Codex",
-        lastActivatedAt: 1,
-      },
-      {
-        id: "agentInfo:actor-2",
-        kind: "agentInfo",
-        actorId: "actor-2",
-        title: "Reviewer",
-        lastActivatedAt: 2,
-      },
-      {
-        id: "agentActivity:actor-1",
-        kind: "agentActivity",
-        actorId: "actor-1",
-        title: "Codex",
-        lastActivatedAt: 3,
-      },
-      {
-        id: "thread:t1",
-        kind: "thread",
-        anchorMessageId: "t1",
-        title: "Thread A",
-        lastActivatedAt: 4,
-      },
-      {
-        id: "thread:t2",
-        kind: "thread",
-        anchorMessageId: "t2",
-        title: "Thread B",
-        lastActivatedAt: 5,
-      },
-    ];
-    expect([...getCollidingTabIds(agentTabs)]).toEqual([
-      "thread:t1",
-      "thread:t2",
-    ]);
+    try {
+      const { rerender } = render(
+        <PanelTabStrip
+          activeTabId={tabs[1]!.id}
+          launcherOpen={false}
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onCollapse={vi.fn()}
+          onCreate={vi.fn()}
+          onToggleMaximize={vi.fn()}
+          tabs={tabs}
+        />,
+      );
+      const list = screen.getByRole("tablist");
+      const [full, active] = [...observers.keys()].filter(
+        (node) => node !== list,
+      );
+      const measure = (node: Element, width: number) =>
+        vi
+          .spyOn(node, "getBoundingClientRect")
+          .mockReturnValue(new DOMRect(0, 0, width, 32));
+      measure(full!, 234.5);
+      measure(active!, 154);
+      const resize = (width: number) => {
+        measure(list, width);
+        act(() => observers.get(list)!());
+      };
+      const [thread, file] = within(list).getAllByRole("tab");
+      file!.focus();
+      resize(234.5);
+      expect(thread).toHaveTextContent("Alpha task");
+      expect(file).toHaveTextContent("notes.md");
+      expect(thread!.querySelector("svg")).toBeInTheDocument();
+      expect(thread!.parentElement).toHaveAttribute(
+        "data-tab-presentation",
+        "full",
+      );
+      // A wider translation or font load can change the fit without a panel resize.
+      measure(full!, 235);
+      act(() => observers.get(full!)!());
+      expect(thread!.textContent).toBe("");
+      expect(file).toHaveTextContent("notes.md");
+      resize(153.5);
+      expect(file!.textContent).toBe("");
+      expect(file).toHaveFocus();
+      expect(file).toHaveAttribute("aria-selected", "true");
+      expect(file).toHaveAccessibleName("notes.md");
+      expect(file!.parentElement).toHaveClass("bg-popover");
+      expect(
+        screen.getByRole("button", { name: "Close notes.md" }),
+      ).toBeVisible();
+      fireEvent.mouseEnter(file!);
+      expect(screen.getByRole("tooltip")).toHaveTextContent("notes.md");
+      fireEvent.mouseLeave(file!);
+      resize(400);
+      expect(thread).toHaveTextContent("Alpha task");
+      expect(file).toHaveFocus();
+      rerender(
+        <PanelTabStrip
+          activeTabId={null}
+          launcherOpen
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onCollapse={vi.fn()}
+          onCreate={vi.fn()}
+          onToggleMaximize={vi.fn()}
+          tabs={tabs}
+        />,
+      );
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  it("maps every tab kind, launcher entry, and agent activity avatar badge to the upgraded 16px icons", () => {
-    expect(resolvePanelTabIcon({ kind: "taskActivity" })).toEqual(Pulse01Icon);
+  it("keeps two icon-only documents distinguishable by accessible names and tooltips", () => {
+    render(
+      <PanelTabStrip
+        activeTabId={tabs[0]!.id}
+        launcherOpen={false}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onCollapse={vi.fn()}
+        onCreate={vi.fn()}
+        onToggleMaximize={vi.fn()}
+        tabs={[
+          ...tabs,
+          {
+            ...tabs[1]!,
+            id: "file:doc-2",
+            documentId: "doc-2",
+            title: "release-notes.md",
+          },
+        ]}
+      />,
+    );
+    for (const name of ["notes.md", "release-notes.md"]) {
+      const doc = screen.getByRole("tab", { name });
+      expect(doc).toHaveAttribute("title", name);
+      fireEvent.focus(doc);
+      expect(screen.getByRole("tooltip")).toHaveTextContent(name);
+      fireEvent.blur(doc);
+    }
+  });
+
+  it("uses distinct SVG paths for every panel kind and the document variant across entry points", () => {
+    const glyphs = [...Object.values(PANEL_CREATE_ICONS), File01Icon];
+    expect(new Set(glyphs.map((icon) => JSON.stringify(icon))).size).toBe(
+      glyphs.length,
+    );
+    expect(resolvePanelTabIcon({ kind: "taskActivity" })).toEqual(
+      Activity01Icon,
+    );
     expect(resolvePanelTabIcon({ kind: "agentActivity" })).toEqual(Pulse01Icon);
     expect(resolvePanelTabIcon({ kind: "collaboration" })).toEqual(
       WorkflowCircle06Icon,
@@ -358,63 +359,25 @@ describe("PanelTabStrip", () => {
     );
 
     const agentInfoTab = screen.getByRole("tab", { name: "Agent · Codex" });
-    expect(
-      agentInfoTab.querySelector('[data-panel-tab-icon="agentInfo-avatar"]'),
-    ).toBeTruthy();
-    expect(
-      within(agentInfoTab).queryByTestId("panel-tab-activity-badge"),
-    ).toBeNull();
-
     const agentActivityTab = screen.getByRole("tab", {
       name: "Activity · Codex",
     });
-    const activityGlyph = agentActivityTab.querySelector(
-      '[data-panel-tab-icon="agentActivity-avatar"]',
+    for (const [button, kind, label] of [
+      [agentInfoTab, "agentInfo", "Agent · Codex"],
+      [agentActivityTab, "agentActivity", "Activity · Codex"],
+    ] as const) {
+      expect(button).toHaveAttribute("title", label);
+      expect(
+        button.querySelector(`[data-panel-tab-icon="${kind}"] svg`),
+      ).toHaveAttribute("width", "16");
+      expect(button.querySelector("img")).toBeNull();
+    }
+    expect(agentInfoTab.querySelector("svg")!.innerHTML).not.toEqual(
+      agentActivityTab.querySelector("svg")!.innerHTML,
     );
-    expect(activityGlyph).toBeTruthy();
-    expect(activityGlyph).toHaveClass("mr-1");
-    expect(agentActivityTab).toHaveClass("gap-1.5");
-    expect(
-      within(agentActivityTab).getByTestId("panel-tab-activity-badge"),
-    ).toBeInTheDocument();
-
-    // When agentActivity is an inactive icon-only tab, keep the avatar centered without label margin.
-    const { unmount: unmountInactive } = render(
-      <PanelTabStrip
-        activeTabId="file:library"
-        launcherOpen={false}
-        onActivate={vi.fn()}
-        onClose={vi.fn()}
-        onCollapse={vi.fn()}
-        onCreate={vi.fn()}
-        onToggleMaximize={vi.fn()}
-        tabs={[
-          {
-            id: "agentActivity:actor-inactive",
-            kind: "agentActivity",
-            actorId: "actor-inactive",
-            title: "InactiveAgent",
-            lastActivatedAt: 1,
-          },
-          {
-            id: "file:library",
-            kind: "file",
-            title: "Files",
-            lastActivatedAt: 2,
-          },
-        ]}
-      />,
-    );
-    const inactiveActivityTab = screen.getByRole("tab", {
-      name: "Activity · InactiveAgent",
-    });
-    const inactiveActivityGlyph = inactiveActivityTab.querySelector(
-      '[data-panel-tab-icon="agentActivity-avatar"]',
-    );
-    expect(inactiveActivityGlyph).toBeTruthy();
-    expect(inactiveActivityGlyph).not.toHaveClass("mr-1");
-    unmountInactive();
-
+    fireEvent.mouseEnter(agentInfoTab);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Agent · Codex");
+    fireEvent.mouseLeave(agentInfoTab);
     expect(
       screen
         .getByRole("tab", { name: "Files" })
@@ -788,14 +751,11 @@ describe("PanelTabStrip", () => {
 
   it("computes accurate drag targets and translate offsets across mixed active-pill and 32px icon widths", () => {
     // Tab 0 (wide active pill: 140px), Tab 1 (icon: 32px), Tab 2 (icon: 32px), gap = 4px.
-    const geometry = measureDragGeometry(
-      [
-        { left: 0, width: 140 },
-        { left: 144, width: 32 },
-        { left: 180, width: 32 },
-      ],
-      0,
-    );
+    const geometry = measureDragGeometry([
+      { left: 0, width: 140 },
+      { left: 144, width: 32 },
+      { left: 180, width: 32 },
+    ]);
     expect(geometry.gap).toBe(4);
     expect(geometry.centers).toEqual([70, 160, 196]);
 
@@ -817,7 +777,7 @@ describe("PanelTabStrip", () => {
   });
 });
 
-it("scrolls with a mouse wheel and reorders only local tab drags", () => {
+it("leaves wheel input alone and reorders only local tab drags", () => {
   const onReorder = vi.fn();
   render(
     <PanelTabStrip
@@ -837,12 +797,12 @@ it("scrolls with a mouse wheel and reorders only local tab drags", () => {
     scrollWidth: { value: 600 },
     clientWidth: { value: 200 },
   });
-  fireEvent.wheel(strip, { deltaY: 80 });
-  expect(strip.scrollLeft).toBe(80);
+  expect(fireEvent.wheel(strip, { deltaY: 80 })).toBe(true);
+  expect(strip.scrollLeft).toBe(0);
   fireEvent.wheel(strip, { deltaX: 30, deltaY: 2 });
-  expect(strip.scrollLeft).toBe(110);
+  expect(strip.scrollLeft).toBe(0);
   fireEvent.wheel(strip, { deltaY: 50, ctrlKey: true });
-  expect(strip.scrollLeft).toBe(110);
+  expect(strip.scrollLeft).toBe(0);
   const [first, second] = screen.getAllByRole("tab");
   // Simulate mixed widths: active capsule (140px) + inactive icon (32px), 4px gap.
   vi.spyOn(first!.parentElement!, "getBoundingClientRect").mockReturnValue({
@@ -897,35 +857,4 @@ it("scrolls with a mouse wheel and reorders only local tab drags", () => {
     shiftKey: true,
   });
   expect(onReorder).toHaveBeenCalledWith(tabs[0]!.id, tabs[1]!.id);
-});
-
-it("keeps the wheel listener stable across tab changes and removes it when hidden", () => {
-  const props = {
-    activeTabId: tabs[0]!.id,
-    launcherOpen: false,
-    onActivate: vi.fn(),
-    onClose: vi.fn(),
-    onCollapse: vi.fn(),
-    onCreate: vi.fn(),
-    onToggleMaximize: vi.fn(),
-    tabs,
-  };
-  const { rerender, unmount } = render(<PanelTabStrip {...props} />);
-  const strip = screen.getByRole("tablist");
-  const add = vi.spyOn(strip, "addEventListener");
-  const remove = vi.spyOn(strip, "removeEventListener");
-  rerender(
-    <PanelTabStrip
-      {...props}
-      activeTabId={tabs[1]!.id}
-      tabs={[...tabs].reverse()}
-    />,
-  );
-  expect(add).not.toHaveBeenCalled();
-  expect(remove).not.toHaveBeenCalled();
-  rerender(<PanelTabStrip {...props} launcherOpen />);
-  expect(remove).toHaveBeenCalledTimes(1);
-  expect(remove).toHaveBeenCalledWith("wheel", expect.any(Function));
-  unmount();
-  expect(remove).toHaveBeenCalledTimes(1);
 });

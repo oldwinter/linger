@@ -96,7 +96,9 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   segCoreEngine: "Core Engine",
   segLeftovers: "Leftovers",
   // Topbar capsule & popover
-  capsuleAriaLabel: "Computer memory health",
+  capsuleAriaLabel: "Computer memory health · {memory} · {pressure}",
+  capsuleAriaWithLeftovers:
+    "Computer memory health · {memory} · {pressure} · {count} Leftover(s)",
   capsuleSimpleHigh: "Memory High",
   capsuleSimpleLeftovers: "{count} Leftover(s)",
   popoverTitle: "Memory Health",

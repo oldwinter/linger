@@ -1,4 +1,5 @@
 import {
+  Activity01Icon,
   CheckListIcon,
   ComputerTerminal01Icon,
   File01Icon,
@@ -16,11 +17,7 @@ import WorkflowCircle06Icon from "@hugeicons/core-free-icons/WorkflowCircle06Ico
 
 import type { IconSvgElement } from "@/components/ui/icon";
 
-import {
-  isPanelCollectionTab,
-  type PanelTab,
-  type PanelTabKind,
-} from "./panel-tab-types";
+import type { PanelTab, PanelTabKind } from "./panel-tab-types";
 
 /**
  * Shared iconography for the right sidebar tab strip, the "+" add-view menu,
@@ -29,7 +26,7 @@ import {
  */
 export const PANEL_CREATE_ICONS: Record<PanelTabKind, IconSvgElement> = {
   agentActivity: Pulse01Icon,
-  taskActivity: Pulse01Icon,
+  taskActivity: Activity01Icon,
   agentInfo: RoboticIcon,
   agentTasks: CheckListIcon,
   file: Files01Icon,
@@ -57,15 +54,10 @@ export function resolvePanelTabIcon(
 }
 
 export function resolvePanelTabIconName(
-  tab: Pick<PanelTab, "actorId" | "documentId" | "kind">,
+  tab: Pick<PanelTab, "documentId" | "kind">,
 ): string {
-  if (tab.kind === "agentInfo" && tab.actorId) return "agentInfo-avatar";
-  if (tab.kind === "agentActivity" && tab.actorId)
-    return "agentActivity-avatar";
   if (tab.kind === "file") {
-    return isPanelCollectionTab(tab as PanelTab)
-      ? "files-collection"
-      : "file-document";
+    return tab.documentId ? "file-document" : "files-collection";
   }
   return tab.kind;
 }

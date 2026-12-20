@@ -286,6 +286,17 @@ describe("Side Chat UI", () => {
     );
     const button = screen.getByTestId("side-chat-create-button");
     expect(button.textContent).toContain("Side Chat");
+    expect(button).toHaveClass(
+      "bg-transparent",
+      "px-1.5!",
+      "gap-1!",
+      "focus-visible:ring-2",
+    );
+    expect(button).toHaveAccessibleName("Open a new Side Chat");
+    expect(button).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Meta+Alt+S Control+Alt+S",
+    );
     expect(button.getAttribute("title")).toMatch(
       /^Open a persistent Side Chat \(.+\)$/,
     );
@@ -297,6 +308,11 @@ describe("Side Chat UI", () => {
     );
     const compactButton = screen.getByTestId("side-chat-create-button");
     expect(compactButton.textContent).toBe("");
+    expect(compactButton).toHaveAccessibleName("Open a new Side Chat");
+    expect(compactButton).toHaveClass(
+      "ui-button-icon-compact",
+      "bg-transparent",
+    );
     expect(compactButton.querySelector("svg")).not.toBeNull();
     expect(compactButton.getAttribute("title")).toMatch(
       /^Open a persistent Side Chat \(.+\)$/,

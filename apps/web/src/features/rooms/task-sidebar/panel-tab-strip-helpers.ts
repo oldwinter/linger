@@ -1,5 +1,3 @@
-import { isPanelCollectionTab, type PanelTab } from "./panel-tab-types";
-
 export const PANEL_TAB_FLOATING_MARGIN = 8;
 export const PANEL_TAB_CONTEXT_MENU_WIDTH = 188;
 
@@ -17,65 +15,15 @@ export interface FloatingPosition {
 }
 
 /**
- * Logical visual group for deciding when inactive tabs need a short inline
- * label to stay distinguishable.
- *
- * - Agent tabs with an `actorId` render a distinct `ActorAvatar` (and
- *   `agentActivity` adds a micro pulse badge), so they stay unique as icons.
- * - The Files collection library (`Files01Icon`) and an opened single document
- *   (`File01Icon`) use distinct icons and belong to separate groups.
- * - `taskActivity` and an actorless `agentActivity` share `Pulse01Icon`.
- */
-export function panelTabCollisionGroup(tab: PanelTab): string | null {
-  if (
-    (tab.kind === "agentInfo" || tab.kind === "agentActivity") &&
-    Boolean(tab.actorId)
-  ) {
-    return null;
-  }
-  if (tab.kind === "file") {
-    return isPanelCollectionTab(tab) ? "file:collection" : "file:document";
-  }
-  if (tab.kind === "taskActivity" || tab.kind === "agentActivity") {
-    return "activity:pulse";
-  }
-  return tab.kind;
-}
-
-/**
- * Returns the IDs of tabs whose icon group appears at least twice among open
- * tabs, so inactive members keep a compact label instead of identical icons.
- */
-export function getCollidingTabIds(
-  tabs: readonly PanelTab[],
-): ReadonlySet<string> {
-  const counts = new Map<string, number>();
-  for (const tab of tabs) {
-    const group = panelTabCollisionGroup(tab);
-    if (!group) continue;
-    counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
-  const colliding = new Set<string>();
-  for (const tab of tabs) {
-    const group = panelTabCollisionGroup(tab);
-    if (group && (counts.get(group) ?? 0) >= 2) {
-      colliding.add(tab.id);
-    }
-  }
-  return colliding;
-}
-
-/**
- * Measures each tab wrapper in the scroll strip to support accurate drag
+ * Measures each tab wrapper in the strip to support accurate drag
  * previews across mixed widths (expanded active pill vs 32px icon buttons).
  */
 export function measureDragGeometry(
   rects: readonly Pick<DOMRect, "left" | "width">[],
-  scrollLeft: number,
 ): PanelTabDragGeometry {
-  const lefts = rects.map((rect) => rect.left + scrollLeft);
+  const lefts = rects.map((rect) => rect.left);
   const widths = rects.map((rect) => rect.width);
-  const centers = rects.map((rect) => rect.left + rect.width / 2 + scrollLeft);
+  const centers = rects.map((rect) => rect.left + rect.width / 2);
   const gap =
     rects.length > 1 ? Math.max(0, lefts[1]! - (lefts[0]! + widths[0]!)) : 0;
   return { centers, gap, lefts, widths };

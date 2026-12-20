@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -33,7 +32,6 @@ import {
   computeDragTargetIndex,
   computeDragTranslateOffsets,
   computeTabTooltipPosition,
-  getCollidingTabIds,
   measureDragGeometry,
   type FloatingPosition,
   type PanelTabDragGeometry,
@@ -45,7 +43,7 @@ export type { PanelCreateChoice };
 
 export type PanelTabStatus = "running" | "awaitingConfirm" | "failed";
 
-type TabPresentation = "active" | "compact" | "icon";
+type TabPresentation = "active" | "full" | "icon";
 
 interface TabTooltipState {
   anchor: HTMLElement;
@@ -87,6 +85,44 @@ function formatTabTitleWithStatus(
   return label;
 }
 
+function usePanelTabLayout(
+  stripRef: RefObject<HTMLDivElement | null>,
+  launcherOpen: boolean,
+) {
+  const fullRow = useRef<HTMLDivElement>(null);
+  const activeRow = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<TabPresentation>("active");
+
+  // Both intrinsic rows stay independent of the current layout. Font changes,
+  // translations, status dots and the active close button all affect the fit.
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    const full = fullRow.current;
+    const active = activeRow.current;
+    if (!strip || !full || !active) return;
+    const measure = () => {
+      const available = strip.getBoundingClientRect().width;
+      if (!available) return;
+      setLayout(
+        full.getBoundingClientRect().width <= available
+          ? "full"
+          : active.getBoundingClientRect().width <= available
+            ? "active"
+            : "icon",
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(strip);
+    observer.observe(full);
+    observer.observe(active);
+    return () => observer.disconnect();
+  }, [launcherOpen, stripRef]);
+
+  return { fullRow, activeRow, layout };
+}
+
 export function PanelTabStrip({
   activeTabId,
   launcherOpen,
@@ -126,14 +162,25 @@ export function PanelTabStrip({
   );
   const pointerDownTabRef = useRef<string | null>(null);
   const { scrollRef, preview, clearDrag, onDragOver, onDrop, onDragStart } =
-    usePanelTabDrag({ activeTabId, launcherOpen, onReorder, tabs });
+    usePanelTabDrag({ onReorder, tabs });
+  const { fullRow, activeRow, layout } = usePanelTabLayout(
+    scrollRef,
+    launcherOpen,
+  );
+
+  const entries = tabs.map((tab) => ({
+    tab,
+    selected: tab.id === activeTabId,
+    status: statusByTabId[tab.id] ?? undefined,
+    ...panelTabText(tab, t),
+  }));
 
   const visibleTooltip =
     tooltip &&
     !contextMenu &&
     !preview &&
     !launcherOpen &&
-    tooltip.tabId !== activeTabId &&
+    (tooltip.tabId !== activeTabId || layout === "icon") &&
     tabs.some((candidate) => candidate.id === tooltip.tabId)
       ? tooltip
       : null;
@@ -144,13 +191,6 @@ export function PanelTabStrip({
     tabs.some((candidate) => candidate.id === contextMenu.tabId)
       ? contextMenu
       : null;
-
-  useEffect(() => {
-    if (!activeTabId || launcherOpen) return;
-    document
-      .getElementById(`panel-tab-${activeTabId}`)
-      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [activeTabId, launcherOpen]);
 
   const dismissOverlays = () => {
     setTooltip(null);
@@ -216,7 +256,6 @@ export function PanelTabStrip({
     );
   }
 
-  const collidingTabIds = getCollidingTabIds(tabs);
   const dragOffsets = preview
     ? computeDragTranslateOffsets(
         preview.geometry,
@@ -227,29 +266,53 @@ export function PanelTabStrip({
 
   return (
     <div
-      className="flex h-11 shrink-0 items-center bg-sidebar pl-1"
+      className="flex min-h-11 shrink-0 items-center bg-sidebar pl-0.5"
       data-testid="panel-tab-toolbar"
     >
       <div className="flex min-w-0 flex-1 items-center gap-0.5">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none invisible absolute size-0 overflow-clip"
+        >
+          {[fullRow, activeRow].map((row, index) => (
+            <div key={index} ref={row} className="flex w-max gap-1">
+              {entries.map(({ tab, selected, status, label, name }) =>
+                row === activeRow && !selected ? (
+                  <span key={tab.id} className="w-8" />
+                ) : (
+                  <span className="flex" key={tab.id}>
+                    <span className={tabContentClass}>
+                      <span className="w-[16px]" />
+                      {status && <span className="size-1.5" />}
+                      <span
+                        data-label={row === fullRow ? label : name}
+                        className="before:content-[attr(data-label)]"
+                      />
+                    </span>
+                    {selected && <span className="w-6" />}
+                  </span>
+                ),
+              )}
+            </div>
+          ))}
+        </div>
         {/* eslint-disable-next-line jsx-a11y/interactive-supports-focus -- composite widget: focus is managed on its child items */}
         <div
           aria-label={t(m.panelTabs)}
-          className="panel-tab-scroll flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden pr-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className={`panel-tab-scroll flex min-w-0 flex-1 flex-wrap items-center ${layout === "icon" ? "gap-0" : "gap-1"}`}
+          data-layout={layout}
           ref={scrollRef}
           role="tablist"
           onDragOver={onDragOver}
           onDrop={onDrop}
-          onScroll={() => setTooltip(null)}
         >
-          {tabs.map((tab, index) => {
-            const selected = tab.id === activeTabId;
-            const presentation: TabPresentation = selected
-              ? "active"
-              : collidingTabIds.has(tab.id)
-                ? "compact"
-                : "icon";
-            const status = statusByTabId[tab.id] ?? undefined;
-            const { label, name: visibleLabel } = panelTabText(tab, t);
+          {entries.map(({ tab, selected, label, name, status }, index) => {
+            const presentation =
+              selected && layout !== "icon"
+                ? "active"
+                : layout === "full"
+                  ? "full"
+                  : "icon";
             return (
               <PanelTabStripItem
                 canReorder={Boolean(onReorder)}
@@ -285,13 +348,13 @@ export function PanelTabStrip({
                 tab={tab}
                 tabs={tabs}
                 tooltipId={tooltipId}
-                visibleLabel={visibleLabel}
+                visibleLabel={layout === "full" ? label : name}
               />
             );
           })}
         </div>
         <ActionMenu
-          buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          buttonClassName="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           items={createItems}
           label={t(m.addPanelView)}
           placement="bottom-start"
@@ -299,11 +362,11 @@ export function PanelTabStrip({
         />
       </div>
 
-      <div className="flex shrink-0 items-center justify-center gap-0.5 px-1">
+      <div className="flex shrink-0 items-center justify-center gap-0.5 px-0.5">
         <button
           aria-label={resizeLabel}
           aria-pressed={maximized}
-          className="panel-maximize-control flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="panel-maximize-control flex h-8 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           onClick={onToggleMaximize}
           title={resizeLabel}
           type="button"
@@ -313,7 +376,7 @@ export function PanelTabStrip({
         <button
           data-voice-close
           aria-label={hideLabel}
-          className="flex size-8 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
+          className="flex h-8 w-7 items-center justify-center rounded-lg bg-card text-foreground shadow-outline transition-colors hover:bg-muted"
           onClick={onCollapse}
           title={hideLabel}
           type="button"
@@ -346,6 +409,9 @@ export function PanelTabStrip({
     </div>
   );
 }
+
+const tabContentClass =
+  "flex items-center gap-1.5 px-2 text-xs font-medium leading-4 whitespace-nowrap";
 
 function PanelTabStripItem({
   canReorder,
@@ -402,20 +468,22 @@ function PanelTabStripItem({
 }) {
   const t = useT();
   const titleText = formatTabTitleWithStatus(label, status, t);
-  const wrapperPresentationClass =
-    presentation === "active"
-      ? "shrink min-w-[88px] max-w-44 bg-popover text-foreground shadow-sm"
-      : presentation === "compact"
-        ? "shrink min-w-16 max-w-[92px] bg-muted/50 text-muted-foreground shadow-outline hover:bg-muted hover:text-foreground"
-        : "size-8 shrink-0 bg-transparent text-muted-foreground hover:bg-muted hover:text-foreground";
+  const wrapperPresentationClass = selected
+    ? "bg-popover text-foreground shadow-sm"
+    : "text-muted-foreground hover:bg-muted hover:text-foreground";
+  // Share spare room between icon targets. Six 24px targets and the
+  // selected tab's 24px close action still fit in the 272px panel.
+  const sizeClass =
+    presentation !== "icon"
+      ? "shrink-0"
+      : selected
+        ? "basis-12 max-w-14 grow"
+        : "basis-6 max-w-8 grow";
   const buttonPresentationClass =
-    presentation === "active"
-      ? "flex min-w-0 flex-1 items-center gap-1.5 rounded-l-full pl-2 pr-0.5 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
-      : presentation === "compact"
-        ? "flex min-w-0 flex-1 items-center gap-1.5 rounded-full px-2 text-left text-xs leading-4 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
-        : "flex size-full items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus";
-  const badgeRingClassName =
-    presentation === "active" ? "ring-popover" : "ring-sidebar";
+    presentation === "icon"
+      ? "relative flex min-w-6 flex-1 items-center justify-center"
+      : tabContentClass;
+  const showTooltip = !selected || presentation === "icon";
 
   const handleAuxClick = (event: MouseEvent<HTMLButtonElement>) => {
     if (event.button !== 1) return;
@@ -485,7 +553,7 @@ function PanelTabStripItem({
 
   return (
     <div
-      className={`group relative flex h-8 items-stretch rounded-full transition-colors motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "bg-app-hover outline outline-1 outline-dashed outline-app-focus [&>button]:opacity-25" : ""} ${wrapperPresentationClass}`}
+      className={`group relative flex h-8 ${sizeClass} items-stretch rounded-full transition-colors motion-safe:transition-transform motion-safe:duration-150 motion-safe:ease-out ${isGhost ? "bg-app-hover outline outline-1 outline-dashed outline-app-focus [&>button]:opacity-25" : ""} ${wrapperPresentationClass}`}
       data-drag-placeholder={isGhost ? "true" : undefined}
       data-tab-presentation={presentation}
       style={
@@ -499,7 +567,7 @@ function PanelTabStripItem({
         aria-describedby={showingTooltip ? tooltipId : undefined}
         aria-label={label}
         aria-selected={selected}
-        className={buttonPresentationClass}
+        className={`${buttonPresentationClass} rounded-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus`}
         data-active={selected ? "true" : undefined}
         draggable={canReorder}
         id={`panel-tab-${tab.id}`}
@@ -517,7 +585,7 @@ function PanelTabStripItem({
           onDragStart(event, tab, index);
         }}
         onFocus={(event) => {
-          if (selected || pointerDownTabRef.current === tab.id) {
+          if (!showTooltip || pointerDownTabRef.current === tab.id) {
             pointerDownTabRef.current = null;
             return;
           }
@@ -538,7 +606,7 @@ function PanelTabStripItem({
           }
         }}
         onMouseEnter={(event) => {
-          if (selected) return;
+          if (!showTooltip) return;
           onShowTooltip({
             anchor: event.currentTarget,
             label,
@@ -552,13 +620,7 @@ function PanelTabStripItem({
         title={showingTooltip ? undefined : titleText}
         type="button"
       >
-        <PanelTabGlyph
-          badgeRingClassName={badgeRingClassName}
-          hasLabel={presentation !== "icon"}
-          name={visibleLabel}
-          size={16}
-          tab={tab}
-        />
+        <PanelTabGlyph size={16} tab={tab} />
         {status && presentation === "icon" ? (
           <span
             aria-hidden="true"
@@ -575,16 +637,12 @@ function PanelTabStripItem({
             data-testid={`panel-tab-status-${tab.id}`}
           />
         ) : null}
-        {presentation !== "icon" ? (
-          <span className="min-w-0 flex-1 truncate font-medium">
-            {visibleLabel}
-          </span>
-        ) : null}
+        {presentation !== "icon" ? <span>{visibleLabel}</span> : null}
       </button>
       {selected ? (
         <button
           aria-label={t(m.closeTab, { title: label })}
-          className="mr-1 flex size-6 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
+          className="flex size-6 shrink-0 self-center items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-app-focus"
           data-voice-close
           onClick={() => {
             onDismissOverlays();
@@ -662,7 +720,7 @@ function PanelTabTooltip({
       role="tooltip"
       style={{ left: position.left, top: position.top }}
     >
-      <span className="truncate font-medium">{label}</span>
+      <span className="wrap-anywhere font-medium">{label}</span>
       {status ? (
         <span className="inline-flex shrink-0 items-center gap-1 opacity-85">
           <span
@@ -690,13 +748,9 @@ function SidebarVisibilityIcon() {
 }
 
 function usePanelTabDrag({
-  activeTabId,
-  launcherOpen,
   onReorder,
   tabs,
 }: {
-  activeTabId: string | null;
-  launcherOpen: boolean;
   onReorder?: (tabId: string, targetId: string) => void;
   tabs: PanelTab[];
 }) {
@@ -718,53 +772,15 @@ function usePanelTabDrag({
     dropIndex.current = null;
     setPreview(null);
   };
-  useEffect(() => {
-    const strip = scrollRef.current;
-    if (!strip) return;
-    const wheel = (event: WheelEvent) => {
-      if (event.ctrlKey || strip.scrollWidth <= strip.clientWidth) return;
-      const delta =
-        Math.abs(event.deltaX) > Math.abs(event.deltaY)
-          ? event.deltaX
-          : event.deltaY;
-      const scale =
-        event.deltaMode === 1
-          ? 16
-          : event.deltaMode === 2
-            ? strip.clientWidth
-            : 1;
-      strip.scrollLeft += delta * scale;
-      event.preventDefault();
-    };
-    strip.addEventListener("wheel", wheel, { passive: false });
-    return () => strip.removeEventListener("wheel", wheel);
-  }, [launcherOpen]);
-  useEffect(() => {
-    const strip = scrollRef.current;
-    const active = strip?.querySelector<HTMLElement>(
-      '[aria-selected="true"]',
-    )?.parentElement;
-    if (!strip || !active) return;
-    const bounds = strip.getBoundingClientRect();
-    const tabBounds = active.getBoundingClientRect();
-    if (tabBounds.left < bounds.left)
-      strip.scrollLeft += tabBounds.left - bounds.left;
-    else if (tabBounds.right > bounds.right)
-      strip.scrollLeft += tabBounds.right - bounds.right;
-  }, [activeTabId, launcherOpen]);
   const onDragOver = (event: DragEvent<HTMLDivElement>) => {
     if (!draggedTab.current || !dragGeometry.current) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
-    const strip = event.currentTarget;
-    const bounds = strip.getBoundingClientRect();
-    if (event.clientX < bounds.left + 32) strip.scrollLeft -= 20;
-    else if (event.clientX > bounds.right - 32) strip.scrollLeft += 20;
-    const x = event.clientX + strip.scrollLeft;
+
     const target = computeDragTargetIndex(
       dragGeometry.current.geometry,
       dragGeometry.current.source,
-      x,
+      event.clientX,
     );
     dropIndex.current = target;
     setPreview((current) =>
@@ -789,7 +805,7 @@ function usePanelTabDrag({
     const bounds = Array.from(strip.children).map((child) =>
       child.getBoundingClientRect(),
     );
-    const geometry = measureDragGeometry(bounds, strip.scrollLeft);
+    const geometry = measureDragGeometry(bounds);
     dragGeometry.current = { geometry, source: index };
     dropIndex.current = index;
     setPreview({ geometry, source: index, target: index });

@@ -33,6 +33,20 @@ describe("panel tab text", () => {
     );
   });
 
+  it("distinguishes task and Agent activity for identical names in both languages", async () => {
+    const task = tab({ kind: "taskActivity", title: "Nova", taskId: "t1" });
+    const agent = tab({ kind: "agentActivity", title: "Nova", actorId: "a1" });
+    expect(panelTabText(task)).toEqual({
+      label: "Task activity · Nova",
+      name: "Nova",
+    });
+    await setLanguage("zh-CN");
+    expect(panelTabText(task).label).toBe(
+      zhCN.sidePanel.taskActivityTab.replace("{name}", "Nova"),
+    );
+    expect(panelTabText(task).label).not.toBe(panelTabText(agent).label);
+  });
+
   it("reads titles saved with the English wording", async () => {
     const info = tab({ kind: "agentInfo", title: "Agent · Codex" });
     const activity = tab({ kind: "agentActivity", title: "Activity · Codex" });

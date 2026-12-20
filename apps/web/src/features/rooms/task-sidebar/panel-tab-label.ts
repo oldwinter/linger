@@ -33,8 +33,8 @@ const savedUntitled = "Untitled";
  * Agent, a Document, a page, the start of a Message), never with wording, so
  * a saved tab reads in the language on screen.
  *
- * `label` is the full name of the tab; `name` is the short text beside its
- * icon, which already tells an Agent tab from an Activity tab.
+ * The full label is shared by expanded tabs, tooltips and accessible names.
+ * Only the active tab uses the shorter name in the intermediate layout.
  */
 export function panelTabText(
   tab: PanelTab,
@@ -66,5 +66,8 @@ export function panelTabText(
     : !tab.title || (tab.kind === "thread" && tab.title === savedUntitled)
       ? t(m.untitledTab)
       : tab.title;
+  if (tab.kind === "taskActivity") {
+    return { label: t(m.taskActivityTab, { name: label }), name: label };
+  }
   return { label, name: label };
 }

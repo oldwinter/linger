@@ -25,16 +25,17 @@ export function SideChatHeaderButton({
   return (
     <Button
       aria-label={t(sideChatMessages.newSideChatAria)}
-      className="!rounded-full"
+      aria-keyshortcuts="Meta+Alt+S Control+Alt+S"
+      className={compact ? undefined : "gap-1! px-1.5!"}
       data-testid="side-chat-create-button"
       disabled={creating}
       loading={creating}
       onClick={onCreate}
       size={compact ? "compactIcon" : "compact"}
       title={tooltip}
-      tone="subtle"
+      tone="ghost"
     >
-      <Icon icon={GitBranchIcon} size={14} />
+      {!creating && <Icon icon={GitBranchIcon} size={14} />}
       {!compact ? <span>{t(sideChatMessages.newSideChat)}</span> : null}
     </Button>
   );

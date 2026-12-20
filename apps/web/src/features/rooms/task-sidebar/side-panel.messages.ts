@@ -27,6 +27,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   agentTab: "Agent · {name}",
   agentTasksTab: "Tasks · {name}",
   activityTab: "Activity · {name}",
+  taskActivityTab: "Task activity · {name}",
   agentFallbackName: "Agent",
   tasksTab: "Tasks",
   filesTab: "Files",
