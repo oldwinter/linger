@@ -75,7 +75,14 @@ const buildOnce = (): Promise<{
     const results = await Promise.allSettled([
       execFileAsync(
         "go",
-        ["build", "-trimpath", "-o", daemon, "./cmd/linger-computer-daemon"],
+        [
+          "build",
+          "-trimpath",
+          "-tags=linger_daemon_fixture",
+          "-o",
+          daemon,
+          "./cmd/linger-computer-daemon",
+        ],
         {
           cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
           env: goEnv,

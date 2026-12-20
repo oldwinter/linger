@@ -158,9 +158,11 @@ func cancelAfterAttempts(ctx context.Context, cancel context.CancelFunc, path st
 }
 
 func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
+	const wait = `PROBE_WAIT=version "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'`
+	const rpcWait = `PROBE_WAIT=rpc "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'`
 	for _, tc := range []struct{ name, version, rpc string }{
-		{name: "version timeout", version: "/bin/sleep 30", rpc: "exit 2"},
-		{name: "handshake timeout", version: "echo 1.5.2", rpc: "/bin/sleep 30"},
+		{name: "version timeout", version: wait, rpc: "exit 2"},
+		{name: "handshake timeout", version: "echo 1.5.2", rpc: rpcWait},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -175,7 +177,7 @@ func TestDiscoveryKeepsPreferredCandidateAfterTimeout(t *testing.T) {
 				Runtimes:     []string{"pi"},
 				ManagedPaths: map[string]string{"pi": slow},
 				BundledPaths: map[string]string{"pi": bundled},
-				Environment:  map[string]string{"PATH": "/usr/bin:/bin", "HOME": root},
+				Environment:  map[string]string{"PATH": "/usr/bin:/bin", "HOME": root, "PROBE_CHILD": probeChildExecutable(t)},
 				Timeout:      300 * time.Millisecond,
 			})
 			if err != nil {

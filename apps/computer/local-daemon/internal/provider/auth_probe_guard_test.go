@@ -351,7 +351,7 @@ func TestProbeTimeoutChild(t *testing.T) {
 	switch os.Getenv("PROBE_WAIT") {
 	case "auth":
 		time.Sleep(5 * time.Second)
-	case "version":
+	case "version", "rpc":
 		time.Sleep(30 * time.Second)
 	default:
 		return
