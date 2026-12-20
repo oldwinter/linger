@@ -63,6 +63,15 @@ afterEach(() => {
   resetLanguageForTest();
 });
 describe("Task budget", () => {
+  it("keeps the budget summary usable when the source list is null", async () => {
+    mount({ ...budget, sources: null as never });
+
+    fireEvent.click(await screen.findByText("Usage budget"));
+
+    expect(screen.getByText("No limit")).toBeVisible();
+    expect(screen.queryByText(/waiting/iu)).not.toBeInTheDocument();
+  });
+
   it("opts in to seconds and selected sibling Tasks, including their prior usage", async () => {
     const save = mount({
       ...budget,

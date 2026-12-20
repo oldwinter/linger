@@ -35,6 +35,10 @@ function fixture() {
     note: { status: "ok", content: original } as VaultSourceResult,
     report: "Verified. " + original,
     page: original + " [vault:lvlt_pricing_1|Rates.md|L1]",
+    identityActors: undefined as
+      | { id: string; tenant_id: string }[]
+      | null
+      | undefined,
     pinned: false,
     hidden: false,
     actor: scope.actorId,
@@ -73,7 +77,10 @@ function fixture() {
         return {
           data: {
             account: { id: scope.accountId },
-            actors: [{ id: state.actor, tenant_id: scope.tenantId }],
+            actors:
+              state.identityActors === undefined
+                ? [{ id: state.actor, tenant_id: scope.tenantId }]
+                : state.identityActors,
           },
         };
       case "/v0/tenants/{tenantId}/memory/{entryId}":
@@ -159,6 +166,18 @@ beforeEach(() => {
 });
 
 describe("local source review", () => {
+  it("shows a recoverable failure instead of crashing when identity actors are null", async () => {
+    const { state, open } = fixture();
+    state.identityActors = null;
+    open(daily);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Track sources" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not complete the check",
+    );
+  });
+
   it("links a report through scoped search and saves, defers, locks and undoes an attributed revision across reloads", async () => {
     const { state, open, readSource, search, get } = fixture();
     const view = open(daily);
