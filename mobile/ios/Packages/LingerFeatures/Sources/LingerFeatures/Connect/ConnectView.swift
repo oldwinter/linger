@@ -39,6 +39,7 @@ public struct ConnectView: View {
     @State private var autoProbePin = false
     @State private var scanNotice: QrScanNotice = .none
     @State private var scanNoticeToken = 0
+    @State private var showPhotoPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var waitElapsedForIcebreaker = false
     @State private var sweepPhase = false
@@ -305,7 +306,9 @@ public struct ConnectView: View {
                         }
                     }
 
-                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
                         ZStack {
                             Circle()
                                 .fill(colors.viewfinderInk.opacity(0.14))
@@ -314,7 +317,9 @@ public struct ConnectView: View {
                         }
                         .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel(TownL10n.string("ios_qr_import_photo", language: language))
+                    .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
 
                     viewfinderCircleButton(
                         icon: .townLink,

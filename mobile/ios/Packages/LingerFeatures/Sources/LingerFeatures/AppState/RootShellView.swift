@@ -82,7 +82,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -151,7 +151,9 @@ public struct RootShellView: View {
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave4 {
+            if store.autoplayWave5 {
+                await runWave5AutoplayWalkthrough()
+            } else if store.autoplayWave4 {
                 await runWave4AutoplayWalkthrough()
             } else if store.autoplayWave3 {
                 await runWave3AutoplayWalkthrough()
@@ -165,6 +167,62 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave5AutoplayWalkthrough() async {
+        // 1. Live Ops Overview showing all 4 status buckets + real tab counts
+        store.activeTab = .live
+        store.route = .main(.live)
+        store.liveSubTab = .overview
+        store.liveScope = store.enrichWave5LiveScope(store.liveScope)
+        await store.opsController.refreshAgents(silent: true)
+        await store.opsController.refreshCompute(silent: true)
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        // 2. Apply Status + Room filter on Live Overview
+        store.updateLiveFilter { filter in
+            filter.roomIdFilter = Wave3DemoFixtures.weeklyRoomId
+            filter.statusFilter = .inProgress
+        }
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 3. FIRST Source Message Jump -> highlights exact source message #2 in Weekly Product Report
+        let anchorId = "run_\(Wave5DemoFixtures.activeRunId)"
+        let source = MessageSource(roomId: Wave3DemoFixtures.weeklyRoomId, messageId: Wave3DemoFixtures.weeklySummaryMessageId)
+        _ = await store.openSourceFromLive(source, scrollAnchorId: anchorId)
+        try? await Task.sleep(for: .milliseconds(1900))
+
+        // 4. Return to Live Ops -> filters (Weekly Product Report + In progress) & scroll position strictly preserved!
+        store.popLiveNavigation()
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 5. SECOND Source Message Jump to the EXACT SAME message -> verifies repeatable highlight fires again!
+        _ = await store.openSourceFromLive(source, scrollAnchorId: anchorId)
+        try? await Task.sleep(for: .milliseconds(1900))
+
+        // 6. Return to Live Ops, clear filter, open Run Watch (L2 Restart-Resume interrupted run), then trigger Resume!
+        store.popLiveNavigation()
+        try? await Task.sleep(for: .milliseconds(900))
+        store.resetLiveFilters()
+        store.openRunWatchFromLive(roomId: "room_acme", runId: Wave5DemoFixtures.interruptedRunId)
+        try? await Task.sleep(for: .milliseconds(1800))
+        _ = await store.resumeInterruptedRun(roomId: "room_acme", runId: Wave5DemoFixtures.interruptedRunId)
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // 7. Return to Live Ops -> Assistants tab -> Compute tab (Memory Ledger + Local Health Checkup)
+        store.popLiveNavigation()
+        try? await Task.sleep(for: .milliseconds(600))
+        store.selectLiveSubTab(.agents)
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.selectLiveSubTab(.compute)
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.debugScrollComputeToModelsTrigger &+= 1
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // 8. Switch Dark -> Light -> Dark demonstrating full Graphite Workbench theme symmetry
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1600))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+    }
     private func runWave4AutoplayWalkthrough() async {
         // 1. Rooms Home showing top "Needs confirmation" item (Chinese Weekly Report Outbound Draft)
         store.updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: "")
@@ -348,7 +406,8 @@ public struct RootShellView: View {
     #endif
 
     private var compactBottomBarShell: some View {
-        let hideBottomBar = store.activeTab == .rooms && !store.chatNavigationPath.isEmpty
+        let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
+            || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
         return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

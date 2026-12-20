@@ -45,6 +45,22 @@ public enum Wave4DebugDestination: Equatable, Sendable {
     case narrowActionStack
 }
 
+public enum Wave5DebugDestination: Equatable, Sendable {
+    case none
+    case overview
+    case overviewFiltered
+    case needsYou
+    case runs
+    case runWatch(runId: String)
+    case runWatchRecovery
+    case agents
+    case agentsAvatar
+    case compute
+    case computeModels
+    case computeCheckup
+    case offline
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -55,6 +71,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let wave2Destination: Wave2DebugDestination
     public let wave3Destination: Wave3DebugDestination
     public let wave4Destination: Wave4DebugDestination
+    public let wave5Destination: Wave5DebugDestination
     public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
@@ -63,6 +80,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let autoplayWave2: Bool
     public let autoplayWave3: Bool
     public let autoplayWave4: Bool
+    public let autoplayWave5: Bool
 
     public init(
         demoMode: Bool = false,
@@ -74,6 +92,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         wave2Destination: Wave2DebugDestination = .none,
         wave3Destination: Wave3DebugDestination = .none,
         wave4Destination: Wave4DebugDestination = .none,
+        wave5Destination: Wave5DebugDestination = .none,
         initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
@@ -81,7 +100,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
         autoplayDemo: Bool = false,
         autoplayWave2: Bool = false,
         autoplayWave3: Bool = false,
-        autoplayWave4: Bool = false
+        autoplayWave4: Bool = false,
+        autoplayWave5: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -92,6 +112,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.wave2Destination = wave2Destination
         self.wave3Destination = wave3Destination
         self.wave4Destination = wave4Destination
+        self.wave5Destination = wave5Destination
         self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
@@ -100,6 +121,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.autoplayWave2 = autoplayWave2
         self.autoplayWave3 = autoplayWave3
         self.autoplayWave4 = autoplayWave4
+        self.autoplayWave5 = autoplayWave5
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -191,6 +213,30 @@ public struct LaunchConfiguration: Equatable, Sendable {
         default: wave4Destination = .none
         }
 
+        let wave5Destination: Wave5DebugDestination
+        switch rawRoute.lowercased() {
+        case "live:overview": wave5Destination = .overview
+        case "live:overview-filtered": wave5Destination = .overviewFiltered
+        case "live:needs-you": wave5Destination = .needsYou
+        case "live:runs": wave5Destination = .runs
+        case "live:run-watch-recovery": wave5Destination = .runWatchRecovery
+        case "live:agents": wave5Destination = .agents
+        case "live:agents-avatar": wave5Destination = .agentsAvatar
+        case "live:compute": wave5Destination = .compute
+        case "live:compute-models": wave5Destination = .computeModels
+        case "live:compute-checkup": wave5Destination = .computeCheckup
+        case "live:offline": wave5Destination = .offline
+        default:
+            if routeParts.first?.lowercased() == "live",
+               routeParts.count >= 3,
+               routeParts[1].lowercased() == "run-watch"
+            {
+                wave5Destination = .runWatch(runId: routeParts[2])
+            } else {
+                wave5Destination = .none
+            }
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -201,14 +247,16 @@ public struct LaunchConfiguration: Equatable, Sendable {
             wave2Destination: wave2Destination,
             wave3Destination: wave3Destination,
             wave4Destination: wave4Destination,
+            wave5Destination: wave5Destination,
             initialDraft: value(after: "--draft"),
-            simulateOffline: arguments.contains("--offline"),
+            simulateOffline: arguments.contains("--offline") || wave5Destination == .offline,
             simulateMultiHost: arguments.contains("--multi-host-demo"),
             startBiometricLocked: arguments.contains("--biometric-locked") || wave2Destination == .lockOverlay,
             autoplayDemo: arguments.contains("--autoplay-demo"),
             autoplayWave2: arguments.contains("--autoplay-wave2"),
             autoplayWave3: arguments.contains("--autoplay-wave3"),
-            autoplayWave4: arguments.contains("--autoplay-wave4")
+            autoplayWave4: arguments.contains("--autoplay-wave4"),
+            autoplayWave5: arguments.contains("--autoplay-wave5")
         )
     }
 }
