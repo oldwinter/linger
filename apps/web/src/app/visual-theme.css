@@ -444,6 +444,7 @@
   --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.32);
   --composer-send-queue-disabled-foreground: hsl(213 55% 70%);
   --app-atmosphere-glow: none;
+  --app-atmosphere-preview: none;
   --app-atmosphere-rim: transparent;
   --app-atmosphere-dot: transparent;
 }
@@ -451,32 +452,53 @@
 /* Subtle Raycast-grade Live Atmosphere micro-glow (100% offline solar phases). */
 :root {
   --app-atmosphere-glow: none;
+  --app-atmosphere-preview: none;
   --app-atmosphere-rim: transparent;
   --app-atmosphere-dot: hsl(var(--town-muted-foreground) / 0.45);
   --atmo-a: 130 172 216;
   --atmo-b: 164 198 224;
-  --atmo-alpha-a: 0.064;
-  --atmo-alpha-b: 0.044;
-  --atmo-rim-alpha: 0.13;
+  --atmo-alpha-a: 0.145;
+  --atmo-alpha-b: 0.1;
+  --atmo-rim-alpha: 0.22;
+  --atmo-preview-alpha-a: 0.28;
+  --atmo-preview-alpha-b: 0.2;
 }
 
 :root[data-theme="dark"] {
-  --atmo-alpha-a: 0.082;
-  --atmo-alpha-b: 0.058;
-  --atmo-rim-alpha: 0.16;
+  --atmo-alpha-a: 0.13;
+  --atmo-alpha-b: 0.09;
+  --atmo-rim-alpha: 0.24;
+  --atmo-preview-alpha-a: 0.3;
+  --atmo-preview-alpha-b: 0.22;
 }
 
 :root[data-atmosphere="on"] {
   --app-atmosphere-glow:
     radial-gradient(
-      920px 380px at 20% -10%,
+      920px 250px at 22% 0%,
       rgb(var(--atmo-a) / var(--atmo-alpha-a)) 0%,
-      transparent 76%
+      transparent 84%
     ),
     radial-gradient(
-      780px 350px at 82% -8%,
+      780px 230px at 80% 0%,
       rgb(var(--atmo-b) / var(--atmo-alpha-b)) 0%,
+      transparent 82%
+    );
+  --app-atmosphere-preview:
+    radial-gradient(
+      120% 180% at 14% 0%,
+      rgb(var(--atmo-a) / var(--atmo-preview-alpha-a)) 0%,
+      transparent 72%
+    ),
+    radial-gradient(
+      110% 170% at 88% 100%,
+      rgb(var(--atmo-b) / var(--atmo-preview-alpha-b)) 0%,
       transparent 74%
+    ),
+    linear-gradient(
+      90deg,
+      rgb(var(--atmo-a) / calc(var(--atmo-preview-alpha-a) * 0.55)) 0%,
+      rgb(var(--atmo-b) / calc(var(--atmo-preview-alpha-b) * 0.5)) 100%
     );
   --app-atmosphere-rim: rgb(var(--atmo-a) / var(--atmo-rim-alpha));
 }
@@ -507,26 +529,34 @@
 
 :root[data-theme="dark"][data-theme-variant="black"] {
   --app-atmosphere-glow: none;
+  --app-atmosphere-preview: none;
   --app-atmosphere-rim: transparent;
+  --app-atmosphere-dot: transparent;
 }
 
-.app-shell::before {
+.app-shell::after {
   content: "";
   position: fixed;
-  inset: 0;
+  inset: 0 0 auto 0;
+  height: 240px;
   pointer-events: none;
-  z-index: 0;
+  z-index: 35;
   background-image: var(--app-atmosphere-glow);
   opacity: 0;
   transition: opacity 600ms ease;
 }
 
-:root[data-atmosphere="on"] .app-shell::before {
+:root[data-atmosphere="on"] .app-shell::after {
   opacity: 1;
 }
 
+:root[data-atmosphere="on"] .app-shell:has(.wr-stage)::after,
+:root[data-theme="dark"][data-theme-variant="black"] .app-shell::after {
+  opacity: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .app-shell::before {
+  .app-shell::after {
     transition: none;
   }
 }
