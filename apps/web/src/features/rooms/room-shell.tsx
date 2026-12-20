@@ -1183,9 +1183,11 @@ function RoomShellContent({
                     <ShellTopbarCapsules compact tenantId={tenantId} />
                   </div>
                 )}
-                {/* Pages without their own header row put their title in this bar
-                  on the desktop window frame; Room and Library hide it. Keep it
-                  pinned above shell banners so top window dragging never shifts down. */}
+                {/* Non-Room pages share this bar on the desktop window frame;
+                  only Room hides it for column-aligned headers. Keeping it
+                  pinned above shell banners prevents top-bar controls and
+                  window dragging from overlapping banners on Library and other
+                  pages. */}
                 {desktopShell ? (
                   <div className="desktop-frame-bar flex items-center justify-between gap-2">
                     <div

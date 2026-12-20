@@ -10,7 +10,6 @@ import {
   sharedDocumentTreeQueryKey,
 } from "./library-queries";
 import { DesktopBarSlot } from "@/app/desktop-frame";
-import { isDesktopShell } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
 import { NavigationDrawer } from "@/components/ui/navigation-drawer";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
@@ -142,12 +141,11 @@ export function LibraryLayout() {
 
   return (
     <WorkspaceTreeContext value={treeContext}>
-      {/* The desktop app shows the same Library as the browser, as one card
-          under an empty grey bar on the window frame. Titles stay in the
-          card rather than moving into the frame's bar. */}
+      {/* The desktop app shows Library inside the shared shell frame bar and
+          page card; titles stay in the card rather than moving into the frame
+          bar. */}
       <DesktopBarSlot value={null}>
         <div className="library-layout flex min-h-0 flex-1 flex-col overflow-hidden bg-app-surface">
-          {isDesktopShell() ? <div className="library-desktop-bar" /> : null}
           <div className="library-layout-body relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
             {sidebarVisible ? (
               <NavigationDrawer
