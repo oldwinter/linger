@@ -468,7 +468,10 @@ export function AboutSettingsPage() {
     setRestartFailed(false);
     setRestarting(true);
     try {
-      await host.about.restartApp();
+      const restarted = await host.about.restartApp();
+      if (restarted === false) {
+        setRestarting(false);
+      }
     } catch {
       setRestarting(false);
       setRestartFailed(true);

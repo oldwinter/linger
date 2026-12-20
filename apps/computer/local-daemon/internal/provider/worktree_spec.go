@@ -48,6 +48,9 @@ func appendWorktreeWritablePaths(writablePaths []string, spec OperationSpec) []s
 	if contextWorkspace != "" && filepath.IsAbs(contextWorkspace) && contextWorkspace != spec.WorkingDirectory {
 		writablePaths = append(writablePaths, contextWorkspace)
 	}
+	if spec.SharedTask.WritableTaskRoot != "" && filepath.IsAbs(spec.SharedTask.WritableTaskRoot) {
+		writablePaths = append(writablePaths, spec.SharedTask.WritableTaskRoot)
+	}
 	if spec.WorktreeIsolation != nil && spec.WorktreeIsolation.RepoPath != "" && filepath.IsAbs(spec.WorktreeIsolation.RepoPath) {
 		gitDir := filepath.Join(spec.WorktreeIsolation.RepoPath, ".git")
 		if _, err := os.Lstat(gitDir); err == nil {
@@ -55,4 +58,11 @@ func appendWorktreeWritablePaths(writablePaths []string, spec OperationSpec) []s
 		}
 	}
 	return writablePaths
+}
+
+func appendContextReadablePaths(spec OperationSpec) []string {
+	if spec.SharedTask.ReadableTasksRoot != "" && filepath.IsAbs(spec.SharedTask.ReadableTasksRoot) {
+		return []string{spec.SharedTask.ReadableTasksRoot}
+	}
+	return nil
 }

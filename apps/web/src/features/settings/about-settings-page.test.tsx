@@ -267,6 +267,43 @@ describe("AboutSettingsPage", () => {
     await waitFor(() => expect(restartApp).toHaveBeenCalledOnce());
   });
 
+  it("re-enables the Restart app button without error when the busy confirmation dialog is cancelled", async () => {
+    const restartApp = vi.fn(async () => false);
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => sampleAboutInfo()),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp,
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        download: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => sampleAboutInfo()),
+      },
+    };
+    renderAboutPage();
+
+    const heroActions = await screen.findByTestId("about-hero-actions");
+    const restartBtn = await within(heroActions).findByRole("button", {
+      name: "Restart app",
+    });
+    fireEvent.click(restartBtn);
+    await waitFor(() => expect(restartApp).toHaveBeenCalledOnce());
+    await waitFor(() => expect(restartBtn).not.toBeDisabled());
+    expect(restartBtn).toHaveTextContent("Restart app");
+    expect(
+      screen.queryByText(
+        "Could not restart LingerX. Try quitting and reopening.",
+      ),
+    ).toBeNull();
+  });
+
   it("formats a structured secret-free troubleshooting summary", () => {
     const text = buildTroubleshootingSummary({
       aboutInfo: sampleAboutInfo({

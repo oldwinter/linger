@@ -205,3 +205,104 @@ func TestCodex0179TurnStartExternalSandboxProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinSeatbeltAllowsExternalToolsWhileDenyingCredentialsAndWrites(t *testing.T) {
+	caps := Probe()
+	if !caps.Available {
+		t.Skipf("macOS Seatbelt unavailable: %s", caps.DegradedReason)
+	}
+
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "host-home")
+	ws := filepath.Join(root, "workspace")
+	opTemp := filepath.Join(root, "tmp")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	assetsDir := filepath.Join(runtimeHome, ".linger-config")
+	externalToolDir := filepath.Join(root, "store", "teamhub-cli")
+	outsideTarget := filepath.Join(root, "outside.txt")
+	for _, dir := range []string{
+		filepath.Join(hostHome, ".codex"),
+		filepath.Join(hostHome, ".ssh"),
+		filepath.Join(hostHome, ".config", "magpie"),
+		filepath.Join(hostHome, "Library", "Keychains"),
+		ws, opTemp, assetsDir, externalToolDir,
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secretCodexAuth := filepath.Join(hostHome, ".codex", "auth.json")
+	secretCodexCatalog := filepath.Join(hostHome, ".codex", "magpie-models.json")
+	secretSSH := filepath.Join(hostHome, ".ssh", "id_rsa")
+	secretMagpie := filepath.Join(hostHome, ".config", "magpie", "providers.json")
+	secretKeychain := filepath.Join(hostHome, "Library", "Keychains", "login.keychain-db")
+	projectedCatalog := filepath.Join(assetsDir, "catalog")
+	projectedConfig := filepath.Join(runtimeHome, "config.toml")
+	externalScript := filepath.Join(externalToolDir, "teamhub")
+	for file, body := range map[string]string{
+		secretCodexAuth:    `{"secret":"codex"}`,
+		secretCodexCatalog: `{"models":[]}`,
+		secretSSH:          "PRIVATE-SSH-KEY",
+		secretMagpie:       `{"secret":"magpie"}`,
+		secretKeychain:     "KEYCHAIN-BYTES",
+		projectedCatalog:   `{"models":[{"slug":"gpt-5.4"}]}`,
+		projectedConfig:    "model = \"gpt-5.4\"\n",
+		externalScript:     "#!/bin/sh\necho EXTERNAL_TOOL_OK\n",
+	} {
+		mode := os.FileMode(0o600)
+		if file == externalScript {
+			mode = 0o700
+		}
+		if err := os.WriteFile(file, []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	policy := StandardPolicy(hostHome, ws, opTemp, projectedConfig, assetsDir)
+	policy.WritablePaths = append(policy.WritablePaths, runtimeHome)
+
+	runSandboxed := func(command string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd, err := WrapCommand(ctx, policy, "/bin/sh", "-c", command)
+		if err != nil {
+			return "", err
+		}
+		cmd.Dir = ws
+		out, err := cmd.CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+
+	// External non-sensitive CLI scripts and projected runtime assets remain readable/executable.
+	if out, err := runSandboxed(externalScript); err != nil || out != "EXTERNAL_TOOL_OK" {
+		t.Fatalf("external CLI script under Seatbelt = %q (%v), want EXTERNAL_TOOL_OK", out, err)
+	}
+	if out, err := runSandboxed("cat " + projectedCatalog); err != nil || !strings.Contains(out, "gpt-5.4") {
+		t.Fatalf("projected catalog read under Seatbelt = %q (%v)", out, err)
+	}
+	if _, err := runSandboxed("printf OK > " + filepath.Join(ws, "ok.txt")); err != nil {
+		t.Fatalf("workspace write under Seatbelt failed: %v", err)
+	}
+
+	// Sensitive host credentials, read-only projected files, and outside writes remain blocked.
+	for _, blocked := range []struct {
+		name string
+		cmd  string
+	}{
+		{"host .codex auth", "cat " + secretCodexAuth},
+		{"host .codex catalog", "cat " + secretCodexCatalog},
+		{"host .ssh key", "cat " + secretSSH},
+		{"host magpie providers", "cat " + secretMagpie},
+		{"host keychain", "cat " + secretKeychain},
+		{"outside write", "printf BAD > " + outsideTarget},
+		{"read-only config.toml write", "printf BAD > " + projectedConfig},
+		{"read-only .linger-config write", "printf BAD > " + projectedCatalog},
+	} {
+		if out, err := runSandboxed(blocked.cmd); err == nil {
+			t.Fatalf("%s unexpectedly succeeded under Seatbelt: %q", blocked.name, out)
+		}
+	}
+	if _, err := os.Stat(outsideTarget); !os.IsNotExist(err) {
+		t.Fatalf("outside write created %s: %v", outsideTarget, err)
+	}
+}

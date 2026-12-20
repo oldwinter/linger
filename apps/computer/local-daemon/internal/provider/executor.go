@@ -1602,7 +1602,7 @@ func buildOperationSandboxPolicy(
 			if readOnlySweep {
 				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
 			} else if spec.Provider == "codex" {
-				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
+				for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
 					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
 						readOnlyPaths = append(readOnlyPaths, candidate)
 					}
@@ -1634,11 +1634,9 @@ func buildOperationSandboxPolicy(
 		helperArgs = []string{"sandbox-exec"}
 	}
 	basePolicy := sandbox.Policy{
-		ReadOnlySweep:        readOnlySweep,
-		ReadOnlyPaths:        readOnlyPaths,
-		WritablePaths:        writablePaths,
-		DeniedPaths:          sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment),
-		AllowNetworkOutbound: true,
+		ReadOnlySweep: readOnlySweep, ReadOnlyPaths: readOnlyPaths,
+		ReadablePaths: appendContextReadablePaths(spec), WritablePaths: writablePaths,
+		DeniedPaths: sandbox.DefaultSensitivePathsWithEnv(hostHome, spec.Environment), AllowNetworkOutbound: true,
 	}.WithDesktopBridgeIsolation(stateDir, desktopBridgeSocket)
 	policy := &basePolicy
 	opts := sandbox.ApplyOptions{

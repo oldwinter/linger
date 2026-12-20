@@ -124,6 +124,46 @@ func TestProjectionCopiesRelativeReferencesAndRetiresThem(t *testing.T) {
 		t.Fatal("retired reference still stored")
 	}
 }
+func TestProjectionCopiesAbsoluteAndTildeModelCatalogAndRetiresThem(t *testing.T) {
+	home, opts := projectionFixture(t)
+	absCatalog := filepath.Join(opts.SharedHome, "magpie-models.json")
+	tildeCatalog := filepath.Join(opts.UserHome, "custom-models.json")
+	projectionWrite(t, absCatalog, `{"models":[{"slug":"gpt-5.4"}]}`)
+	projectionWrite(t, tildeCatalog, `{"models":[{"slug":"gpt-5.4-mini"}]}`)
+	config := "model_catalog_json='" + filepath.ToSlash(absCatalog) + "'\n[profiles.alt]\nmodel_catalog_json='~/custom-models.json'\n"
+	projectionWrite(t, filepath.Join(opts.SharedHome, "config.toml"), config)
+
+	settings := preparedSettings(t, home, opts)
+	rootProjected := settings["model_catalog_json"].(string)
+	if !strings.HasPrefix(rootProjected, filepath.Join(home, projectionAssets)+string(filepath.Separator)) {
+		t.Fatalf("absolute model_catalog_json was not projected into runtime home: %q", rootProjected)
+	}
+	if projectionRead(t, rootProjected) != `{"models":[{"slug":"gpt-5.4"}]}` {
+		t.Fatalf("projected absolute catalog mismatch: %q", projectionRead(t, rootProjected))
+	}
+	profiles := settings["profiles"].(map[string]any)
+	altProjected := profiles["alt"].(map[string]any)["model_catalog_json"].(string)
+	if !strings.HasPrefix(altProjected, filepath.Join(home, projectionAssets)+string(filepath.Separator)) {
+		t.Fatalf("tilde model_catalog_json was not projected into runtime home: %q", altProjected)
+	}
+	if projectionRead(t, altProjected) != `{"models":[{"slug":"gpt-5.4-mini"}]}` {
+		t.Fatalf("projected tilde catalog mismatch: %q", projectionRead(t, altProjected))
+	}
+
+	// Updating the source catalog refreshes the projected copy; removing it retires the asset.
+	projectionWrite(t, absCatalog, `{"models":[{"slug":"gpt-6"}]}`)
+	preparedSettings(t, home, opts)
+	if projectionRead(t, rootProjected) != `{"models":[{"slug":"gpt-6"}]}` {
+		t.Fatalf("updated absolute catalog was not refreshed: %q", projectionRead(t, rootProjected))
+	}
+	projectionWrite(t, filepath.Join(opts.SharedHome, "config.toml"), "model='gpt-6'\n")
+	preparedSettings(t, home, opts)
+	for _, retired := range []string{rootProjected, altProjected} {
+		if _, err := os.Stat(retired); !os.IsNotExist(err) {
+			t.Fatalf("retired projected catalog still exists: %s", retired)
+		}
+	}
+}
 func TestProjectionFailsBeforeLaunchOnInvalidConfiguration(t *testing.T) {
 	for _, config := range []string{"broken=[", "model_catalog_json='../outside'", "model_catalog_json='missing'"} {
 		t.Run(config, func(t *testing.T) {
@@ -267,7 +307,7 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 	want := `{"auth_mode":"chatgpt","tokens":{"account_id":"acct-1"}}`
 	projectionWrite(t, sourceAuth, want)
 
-	assertProjectedAuth := func(t *testing.T, targetHome, expected string) {
+	assertProjectedAuth := func(t *testing.T, targetHome, expected string, expectRegularFile bool) {
 		t.Helper()
 		projected := filepath.Join(targetHome, "auth.json")
 		got, err := os.ReadFile(projected)
@@ -281,9 +321,9 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("lstat projected auth.json: %v", err)
 		}
-		if runtime.GOOS == "windows" {
+		if expectRegularFile || runtime.GOOS == "windows" {
 			if !info.Mode().IsRegular() {
-				t.Fatalf("Windows auth.json mode = %v, want regular file", info.Mode())
+				t.Fatalf("auth.json mode = %v, want regular file", info.Mode())
 			}
 			return
 		}
@@ -296,10 +336,21 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 		}
 	}
 
+	// Pre-seed a legacy symlink in the Context Runtime home to verify PrepareCodexHome
+	// replaces it with a confined regular file copy without touching sourceAuth.
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(sourceAuth, filepath.Join(home, "auth.json")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if _, err := PrepareCodexHome(home, opts, nil); err != nil {
 		t.Fatal(err)
 	}
-	assertProjectedAuth(t, home, want)
+	assertProjectedAuth(t, home, want, true)
 
 	invokeHome := filepath.Join(t.TempDir(), "invoke-home")
 	result, err := PrepareCodexInvokeHome(invokeHome, opts.SharedHome, "", CodexModelsCachePeers{})
@@ -309,16 +360,16 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 	if result.AuthenticationMissing {
 		t.Fatal("PrepareCodexInvokeHome reported missing authentication")
 	}
-	assertProjectedAuth(t, invokeHome, want)
+	assertProjectedAuth(t, invokeHome, want, false)
 
 	updated := `{"auth_mode":"chatgpt","tokens":{"account_id":"acct-2"}}`
 	projectionWrite(t, sourceAuth, updated)
 	if _, err := PrepareCodexHome(home, opts, nil); err != nil {
 		t.Fatal(err)
 	}
-	assertProjectedAuth(t, home, updated)
+	assertProjectedAuth(t, home, updated, true)
 	if _, err := PrepareCodexInvokeHome(invokeHome, opts.SharedHome, "", CodexModelsCachePeers{}); err != nil {
 		t.Fatal(err)
 	}
-	assertProjectedAuth(t, invokeHome, updated)
+	assertProjectedAuth(t, invokeHome, updated, false)
 }

@@ -635,4 +635,59 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       }
     }
   });
+
+  it("defers a non-forced clean_restart_update back to waiting when enterUpdateDrainConfirmed reports racing active work", async () => {
+    const feed = signedRelease("0.26.0", { requiresCleanRestart: true });
+    let drainAttempts = 0;
+    let racingOps = 1;
+    const exitDrain = vi.fn();
+    const enterDrainConfirmed = vi.fn(async () => {
+      drainAttempts += 1;
+      return {
+        activeOperations: racingOps,
+        activeModelInvokes: 0,
+      };
+    });
+    const { updater, host, setRunning, restartCalls, bundle } = await setup(
+      feed,
+      {
+        canSurviveShellRestart: () => ({ eligible: true }),
+        enterUpdateDrainConfirmed: enterDrainConfirmed,
+        exitUpdateDrain: exitDrain,
+        idleDebounceMs: 10,
+      },
+    );
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.26.0" });
+
+      // Simulate cached daemon counter lagging at 0 while a background_routine
+      // already started on the Go Daemon before drain_enter arrived.
+      await updater.install({ userInitiated: true });
+
+      expect(enterDrainConfirmed).toHaveBeenCalledWith("update_install");
+      expect(exitDrain).toHaveBeenCalled();
+      expect(restartCalls).toEqual([]);
+      expect(updater.state()).toMatchObject({
+        kind: "waiting",
+        version: "0.26.0",
+        waitingReason: "breaking_update",
+      });
+      // App bundle must NOT be swapped while active work is still running.
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe("0.16.7");
+
+      // Once the racing operation clears, the retry confirms drain idle and
+      // proceeds with cleanRestart: true.
+      racingOps = 0;
+      setRunning(0);
+      await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+      expect(drainAttempts).toBeGreaterThanOrEqual(2);
+      expect(restartCalls[0]).toEqual({ cleanRestart: true });
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+        PACKAGE.toString("utf8"),
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

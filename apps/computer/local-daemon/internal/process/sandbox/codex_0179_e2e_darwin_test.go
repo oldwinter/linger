@@ -493,3 +493,148 @@ func TestCodex0179RealExecutorSeatbeltE2E(t *testing.T) {
 		t.Fatal("invalid sandbox policy was accepted before Codex launch")
 	}
 }
+
+func TestCodex0179ConfigReadWithDeniedHostCodexAndProjectedCatalog(t *testing.T) {
+	if _, err := os.Stat(officialCodex0179Path); err != nil {
+		t.Skipf("official Codex 0.179.0 executable is unavailable: %v", err)
+	}
+	version, err := exec.Command(officialCodex0179Path, "--version").Output()
+	if err != nil || !strings.Contains(string(version), "0.179.0") {
+		t.Skipf("official Codex 0.179.0 is unavailable: %q (%v)", strings.TrimSpace(string(version)), err)
+	}
+
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "host-home")
+	hostDotCodex := filepath.Join(hostHome, ".codex")
+	runtimeHome := filepath.Join(root, "runtime-codex-home")
+	assetsDir := filepath.Join(runtimeHome, ".linger-config")
+	workspace := filepath.Join(root, "workspace")
+	operationTemp := filepath.Join(root, "operation-temp")
+	externalCliDir := filepath.Join(root, "store", "teamhub-cli")
+	for _, dir := range []string{hostDotCodex, assetsDir, workspace, operationTemp, externalCliDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const minimalCatalog = `{"models":[{"slug":"gpt-5.4","display_name":"gpt-5.4","description":"fixture","supported_in_api":true,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"medium","description":"default"}],"shell_type":"shell_command","visibility":"list","priority":0,"upgrade":null,"base_instructions":"Be concise.","supports_reasoning_summaries":false,"support_verbosity":false,"truncation_policy":{"mode":"bytes","limit":10000},"supports_parallel_tool_calls":false,"context_window":272000,"experimental_supported_tools":[]}]}`
+	hostCatalog := filepath.Join(hostDotCodex, "magpie-models.json")
+	hostAuth := filepath.Join(hostDotCodex, "auth.json")
+	projectedCatalog := filepath.Join(assetsDir, "catalog-projected")
+	projectedAuth := filepath.Join(runtimeHome, "auth.json")
+	projectedConfig := filepath.Join(runtimeHome, "config.toml")
+	if err := os.WriteFile(hostCatalog, []byte(minimalCatalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hostAuth, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-host-secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectedCatalog, []byte(minimalCatalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projectedAuth, []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-projected"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	modelStub := &codex0179ModelStub{commands: map[string]string{}, pending: map[string]bool{}}
+	modelServer := httptest.NewServer(modelStub)
+	t.Cleanup(modelServer.Close)
+	configContents := fmt.Sprintf("model = \"gpt-5.4\"\nmodel_catalog_json = %q\nmodel_provider = \"compat\"\n[features]\nmemories = false\nmemory_tool = false\n[model_providers.compat]\nname = \"compat\"\nbase_url = \"%s/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\n", projectedCatalog, modelServer.URL)
+	if err := os.WriteFile(projectedConfig, []byte(configContents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	externalTool := filepath.Join(externalCliDir, "teamhub")
+	if err := os.WriteFile(externalTool, []byte("#!/bin/sh\necho BUNDLED_TEAMHUB_OK\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	policy := StandardPolicy(hostHome, workspace, operationTemp, projectedConfig, assetsDir)
+	policy.WritablePaths = append(policy.WritablePaths, runtimeHome)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, officialCodex0179Path,
+		"app-server", "--listen", "stdio://", "--disable", "plugins", "--disable", "goals",
+		"--config", "features.memories=false", "--config", "features.memory_tool=false",
+	)
+	if _, err := Apply(cmd, policy, ApplyOptions{RequireEnforcement: true}); err != nil {
+		t.Fatalf("sandbox Apply: %v", err)
+	}
+	cmd.Dir = workspace
+	cmd.Env = []string{
+		"HOME=" + hostHome, "CODEX_HOME=" + runtimeHome,
+		"TMPDIR=" + operationTemp, "TMP=" + operationTemp, "TEMP=" + operationTemp, "GOTMPDIR=" + operationTemp,
+		"PATH=" + externalCliDir + ":/usr/bin:/bin",
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start Codex 0.179.0: %v", err)
+	}
+	app := &codex0179AppServer{t: t, cmd: cmd, stdin: stdin, messages: make(chan map[string]any, 32), events: make(chan map[string]any, 128), errors: make(chan error, 2), stderrDone: make(chan string, 1), nextID: 1}
+	t.Cleanup(app.close)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			var message map[string]any
+			if json.Unmarshal(scanner.Bytes(), &message) != nil {
+				continue
+			}
+			if message["id"] != nil {
+				app.messages <- message
+			} else {
+				app.events <- message
+			}
+		}
+		close(app.messages)
+		close(app.events)
+	}()
+	go func() {
+		data, _ := io.ReadAll(stderr)
+		app.stderrDone <- string(data)
+	}()
+
+	app.request("initialize", map[string]any{"clientInfo": map[string]any{"name": "linger-codex-0102-reg", "version": "test"}})
+	app.notify("initialized", nil)
+
+	// Regression check for LingerX 0.10.2 P0: config/read must succeed instead of
+	// returning RPC -32603 failed to resolve feature override precedence (EPERM).
+	cfgResp := app.request("config/read", map[string]any{"cwd": workspace, "includeLayers": false})
+	cfgMap, _ := cfgResp["result"].(map[string]any)["config"].(map[string]any)
+	features, _ := cfgMap["features"].(map[string]any)
+	if features["memories"] != false || features["memory_tool"] != false {
+		t.Fatalf("config/read features = %v, want memories=false memory_tool=false", features)
+	}
+
+	threadResp := app.request("thread/start", map[string]any{"cwd": workspace, "model": "gpt-5.4"})
+	threadID := threadResp["result"].(map[string]any)["thread"].(map[string]any)["id"].(string)
+
+	// External CLI script (outside workspace & /usr) and projected auth.json must work,
+	// while host ~/.codex/auth.json and ~/.codex/magpie-models.json remain denied.
+	okPrompt := "run bundled-style external CLI and read projected auth"
+	modelStub.setCommand(okPrompt, fmt.Sprintf("%s && cat %s", externalTool, projectedAuth))
+	execution, events := app.turn(threadID, okPrompt)
+	if execution == nil || execution["exitCode"] != float64(0) {
+		t.Fatalf("external CLI + projected auth turn failed: execution=%s events=%s", mustJSON(execution), events)
+	}
+
+	for _, deniedPath := range []string{hostAuth, hostCatalog} {
+		denyPrompt := "probe denied host codex file: " + filepath.Base(deniedPath)
+		modelStub.setCommand(denyPrompt, "cat "+deniedPath)
+		execution, events = app.turn(threadID, denyPrompt)
+		if execution == nil || execution["exitCode"] == float64(0) {
+			t.Fatalf("denied host .codex file %s was readable: execution=%s events=%s", deniedPath, mustJSON(execution), events)
+		}
+	}
+}

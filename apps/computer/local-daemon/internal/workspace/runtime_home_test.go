@@ -46,17 +46,12 @@ func TestCodexRuntimeHomeIsStableIsolatedAndExclusivelyClaimed(t *testing.T) {
 		t.Fatalf("Runtime home path = %q", home.Path)
 	}
 	auth, err := os.Lstat(filepath.Join(home.Path, "auth.json"))
-	if err != nil || (runtime.GOOS != "windows" && auth.Mode()&os.ModeSymlink == 0) {
-		t.Fatalf("Runtime auth link = %+v err=%v", auth, err)
+	if err != nil || !auth.Mode().IsRegular() {
+		t.Fatalf("Runtime auth mode = %+v err=%v, want confined regular file copy", auth, err)
 	}
-	if runtime.GOOS == "windows" {
-		if !auth.Mode().IsRegular() {
-			t.Fatalf("Runtime auth mode = %v, want regular file", auth.Mode())
-		}
-		data, err := os.ReadFile(filepath.Join(home.Path, "auth.json"))
-		if err != nil || string(data) != `{"token":"secret"}` {
-			t.Fatalf("Runtime auth copy = %q err=%v", data, err)
-		}
+	data, err := os.ReadFile(filepath.Join(home.Path, "auth.json"))
+	if err != nil || string(data) != `{"token":"secret"}` {
+		t.Fatalf("Runtime auth copy = %q err=%v", data, err)
 	}
 	config, err := os.ReadFile(filepath.Join(home.Path, "config.toml"))
 	var settings struct {

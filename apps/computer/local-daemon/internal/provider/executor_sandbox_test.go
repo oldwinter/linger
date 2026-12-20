@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -119,5 +120,54 @@ func TestClassifyAntigravityEarlyExitAsExecutionFailed(t *testing.T) {
 	detail := FormatFailureDetail("Antigravity exited before ACP handshake completed", diag)
 	if detail != "Antigravity exited before ACP handshake completed (exit code 1)" {
 		t.Fatalf("FormatFailureDetail = %q", detail)
+	}
+}
+
+func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	assetsDir := filepath.Join(runtimeHome, ".linger-config")
+	opTemp := filepath.Join(root, "op-temp")
+	sharedWritable := filepath.Join(root, "shared-tasks", "task-1")
+	sharedReadable := filepath.Join(root, "shared-tasks")
+	for _, dir := range []string{hostHome, workDir, assetsDir, opTemp, sharedWritable} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configToml := filepath.Join(runtimeHome, "config.toml")
+	if err := os.WriteFile(configToml, []byte("model = \"gpt-5.4\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "codex",
+		WorkingDirectory: workDir,
+		SharedTask: SharedTaskAccess{
+			WritableTaskRoot:  sharedWritable,
+			ReadableTasksRoot: sharedReadable,
+		},
+	}
+
+	policy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if policy == nil {
+		t.Fatal("expected non-nil sandbox policy")
+	}
+	if !slices.Contains(policy.ReadOnlyPaths, assetsDir) || !slices.Contains(policy.ReadOnlyPaths, configToml) {
+		t.Fatalf("policy.ReadOnlyPaths missing Codex projected assets: %v", policy.ReadOnlyPaths)
+	}
+	if !slices.Contains(policy.WritablePaths, sharedWritable) {
+		t.Fatalf("policy.WritablePaths missing SharedTask.WritableTaskRoot %q: %v", sharedWritable, policy.WritablePaths)
+	}
+	if !slices.Contains(policy.ReadablePaths, sharedReadable) {
+		t.Fatalf("policy.ReadablePaths missing SharedTask.ReadableTasksRoot %q: %v", sharedReadable, policy.ReadablePaths)
+	}
+
+	sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if slices.Contains(sweepPolicy.WritablePaths, sharedWritable) {
+		t.Fatalf("readOnlySweep must not grant writable SharedTask.WritableTaskRoot: %v", sweepPolicy.WritablePaths)
 	}
 }

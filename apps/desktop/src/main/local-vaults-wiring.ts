@@ -78,7 +78,7 @@ export function createDesktopAboutHost(options: {
   readonly localHomeDir: () => string;
   readonly openWithXdg: (target: string) => Promise<void>;
   readonly shell: Pick<ShellLike, "openPath" | "openExternal">;
-  readonly restartApp: () => Promise<void>;
+  readonly restartApp: () => Promise<boolean | void>;
 }): DesktopAboutHost {
   return {
     userDataDir: options.userData,

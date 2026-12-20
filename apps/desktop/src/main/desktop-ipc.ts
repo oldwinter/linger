@@ -169,7 +169,7 @@ export interface DesktopAboutHost {
   readonly isPackaged?: boolean;
   readonly revealPath?: (targetPath: string) => Promise<void>;
   readonly openExternal?: (url: string) => Promise<void>;
-  readonly restartApp?: () => Promise<void>;
+  readonly restartApp?: () => Promise<boolean | void>;
 }
 
 const noControlChars = (value: string): boolean => !hasControlChars(value);
@@ -1183,7 +1183,7 @@ export class DesktopIpcModule implements Module {
       if (!this.#aboutHost?.restartApp) {
         throw new Error("Restart is not available in this session");
       }
-      await this.#aboutHost.restartApp();
+      return await this.#aboutHost.restartApp();
     });
 
     const permissions = this.#permissions;
