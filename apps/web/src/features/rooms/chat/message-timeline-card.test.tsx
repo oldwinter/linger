@@ -4627,8 +4627,10 @@ describe("Room Message timeline cards", () => {
       ),
     );
     expect(container.querySelector(".town-dots")).not.toBeNull();
-    expect(screen.getByText("Queued · 2 ahead")).toBeVisible();
-    const queued = screen.getByText("Queued · 2 ahead").closest(".grid-cols-1");
+    expect(screen.getByText("Waiting for local model · 2 ahead")).toBeVisible();
+    const queued = screen
+      .getByText("Waiting for local model · 2 ahead")
+      .closest(".grid-cols-1");
     expect(queued?.previousElementSibling).toBeNull();
     expect(queued?.querySelector(".town-dots")).toBeInTheDocument();
 
@@ -5639,7 +5641,7 @@ describe("Runtime timeline projection reuse", () => {
       indicator: "clock",
       phase: true,
       transient: "fallback",
-      text: "Queued · 1 ahead",
+      text: "Waiting for local model · 1 ahead",
       tone: "live",
     });
   });

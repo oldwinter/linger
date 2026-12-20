@@ -2,7 +2,7 @@ import {
   managedPiModelSource,
   normalizeLocalPiModel,
 } from "@linger/service-kit/local-pi-model";
-import { INTERACTIVE_PRIORITY } from "../../model-tasks.js";
+import { admissionLimit } from "../../model-tasks.js";
 import type { AdaptiveLimit } from "./adaptive-limit.js";
 import type { HostAdmissionGate } from "./host-admission.js";
 import type {
@@ -117,8 +117,7 @@ export function buildModelQueueAdmissionBlock(
   }
   const firstWaiter = waiting[0]!;
   const botActive = firstWaiter.botId
-    ? (input.botActive?.get(firstWaiter.botId) ?? 0) -
-      (firstWaiter.isResume ? 1 : 0)
+    ? (input.botActive?.get(firstWaiter.botId) ?? 0)
     : 0;
   if (
     input.desiredConcurrency !== undefined &&
@@ -235,29 +234,39 @@ export function buildModelQueueHealthSummary(
 
     const limit = limits.get(key);
     const gate = gates.get(key);
+    const passthrough = Boolean(limit?.range.passthrough);
+    const mode = passthrough
+      ? ("passthrough" as const)
+      : ("protected" as const);
     const activeLeases = state?.active ?? 0;
     const suspendedLeases = state?.suspended ?? 0;
-    const queueDepth = state?.waiting.length ?? 0;
-    const concurrencyLimit = limit?.value ?? 0;
-    const concurrencyMax = limit?.range.max ?? concurrencyLimit;
-    const probingConcurrency = limit?.probing ?? null;
+    const queueDepth = passthrough ? 0 : (state?.waiting.length ?? 0);
+    const concurrencyLimit = passthrough ? 0 : (limit?.value ?? 0);
+    const concurrencyMax = passthrough
+      ? 0
+      : (limit?.range.max ?? concurrencyLimit);
+    const probingConcurrency = passthrough ? null : (limit?.probing ?? null);
 
     const gateCooldownMs =
-      gate && gate.cooldownUntil > now
+      !passthrough && gate && gate.cooldownUntil > now
         ? Math.max(0, Math.round(gate.cooldownUntil - now))
         : 0;
-    const limitCooldownMs = limit ? limit.cooldownRemainingMs(now) : 0;
+    const limitCooldownMs =
+      !passthrough && limit ? limit.cooldownRemainingMs(now) : 0;
     const cooldownRemainingMs = Math.max(gateCooldownMs, limitCooldownMs);
     const overloadCooldownActive =
-      cooldownRemainingMs > 0 || Boolean(gate?.halfOpenPending);
+      !passthrough &&
+      (cooldownRemainingMs > 0 || Boolean(gate?.halfOpenPending));
 
-    const nextExpiry = state?.places.nextExpiry ?? Infinity;
+    const nextExpiry = passthrough
+      ? Infinity
+      : (state?.places.nextExpiry ?? Infinity);
     const quietRemainingMs =
       Number.isFinite(nextExpiry) && nextExpiry > now
         ? Math.max(0, Math.round(nextExpiry - now))
         : 0;
     const quietWindowActive = quietRemainingMs > 0;
-    const admissionBlock = state?.admissionBlock;
+    const admissionBlock = passthrough ? undefined : state?.admissionBlock;
 
     totalActiveLeases += activeLeases;
     totalWaiting += queueDepth;
@@ -266,12 +275,13 @@ export function buildModelQueueHealthSummary(
       computer_id: endpoint.computerId,
       runtime_type: endpoint.runtimeType,
       ...(endpoint.model ? { model: endpoint.model } : {}),
+      mode,
       active_leases: activeLeases,
       suspended_leases: suspendedLeases,
       queue_depth: queueDepth,
       concurrency_limit: concurrencyLimit,
       concurrency_max: concurrencyMax,
-      ...(input.desiredConcurrency !== undefined
+      ...(!passthrough && input.desiredConcurrency !== undefined
         ? { desired_concurrency: input.desiredConcurrency }
         : {}),
       probing_concurrency: probingConcurrency,
@@ -279,9 +289,9 @@ export function buildModelQueueHealthSummary(
       cooldown_remaining_ms: cooldownRemainingMs,
       quiet_window_active: quietWindowActive,
       quiet_window_remaining_ms: quietRemainingMs,
-      paused: state?.paused ?? false,
+      paused: passthrough ? false : (state?.paused ?? false),
       ...(admissionBlock ? { admission_block: admissionBlock } : {}),
-      waiting_items: state?.waiting ?? [],
+      waiting_items: passthrough ? [] : (state?.waiting ?? []),
     });
   }
 
@@ -339,54 +349,60 @@ export function buildModelQueueHealth(options: {
     );
     const limit = options.limits.get(key);
     if (!limit) continue;
+    const passthrough = Boolean(limit.range.passthrough);
     endpoints.set(key, {
       endpoint: state.endpoint,
       active: state.active,
       suspended: state.suspended,
-      waiting: waiting.map((waiter) => ({
-        key: waiter.key,
-        kind: waiter.kind,
-        priority: waiter.priority(),
-        waiting_ms: Math.max(0, Math.round(options.now - waiter.enqueuedAt)),
-      })),
+      waiting: passthrough
+        ? []
+        : waiting.map((waiter) => ({
+            key: waiter.key,
+            kind: waiter.kind,
+            priority: waiter.priority(),
+            waiting_ms: Math.max(
+              0,
+              Math.round(options.now - waiter.enqueuedAt),
+            ),
+          })),
       places: state.places,
-      paused: options.paused.has(key),
-      admissionBlock: buildModelQueueAdmissionBlock({
-        now: options.now,
-        endpoint: state.endpoint,
-        active: state.active,
-        waiting: waiting.map((waiter) => ({
-          kind: waiter.kind,
-          priority: waiter.priority(),
-          isResume: waiter.resumeLeaseId !== undefined,
-          ...(waiter.botId ? { botId: waiter.botId } : {}),
-        })),
-        paused: options.paused.has(key),
-        nextExpiry: state.places.nextExpiry,
-        limit,
-        concurrencyCap:
-          waiting.length > 0
-            ? Math.max(
-                1,
-                limit.value -
-                  (waiting[0]!.priority() <= INTERACTIVE_PRIORITY ||
-                  (waiting[0]!.kind === "task" && Boolean(limit.range.pinned))
-                    ? 0
-                    : 1),
-              )
-            : limit.value,
-        ...(options.gates.has(key) ? { gate: options.gates.get(key) } : {}),
-        ...(options.hostAdmission
-          ? {
-              hostAdmission: options.hostAdmission,
-              hostLoad: hostLoad(state.endpoint.computerId),
-            }
-          : {}),
-        ...(options.desiredConcurrency !== undefined
-          ? { desiredConcurrency: options.desiredConcurrency }
-          : {}),
-        ...(options.botActive ? { botActive: options.botActive } : {}),
-      }),
+      paused: passthrough ? false : options.paused.has(key),
+      admissionBlock: passthrough
+        ? undefined
+        : buildModelQueueAdmissionBlock({
+            now: options.now,
+            endpoint: state.endpoint,
+            active: state.active,
+            waiting: waiting.map((waiter) => ({
+              kind: waiter.kind,
+              priority: waiter.priority(),
+              isResume: waiter.resumeLeaseId !== undefined,
+              ...(waiter.botId ? { botId: waiter.botId } : {}),
+            })),
+            paused: options.paused.has(key),
+            nextExpiry: state.places.nextExpiry,
+            limit,
+            concurrencyCap:
+              waiting.length > 0
+                ? admissionLimit(
+                    limit.value,
+                    waiting[0]!.priority(),
+                    waiting[0]!.kind,
+                    limit.range.pinned,
+                  )
+                : limit.value,
+            ...(options.gates.has(key) ? { gate: options.gates.get(key) } : {}),
+            ...(options.hostAdmission
+              ? {
+                  hostAdmission: options.hostAdmission,
+                  hostLoad: hostLoad(state.endpoint.computerId),
+                }
+              : {}),
+            ...(options.desiredConcurrency !== undefined
+              ? { desiredConcurrency: options.desiredConcurrency }
+              : {}),
+            ...(options.botActive ? { botActive: options.botActive } : {}),
+          }),
     });
   }
   return buildModelQueueHealthSummary({

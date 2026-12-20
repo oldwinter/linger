@@ -11,7 +11,7 @@ import { ModelQueue, type ModelEndpoint } from "./model-queue.js";
 type WorkKind = "chat" | "task" | "memory";
 type BatchKey = "b1" | "b2";
 type ChainId = "c1" | "c2";
-type Mode = "latency" | "batch_tps" | "pinned";
+type Mode = "latency" | "batch_tps" | "pinned" | "passthrough";
 
 type Act =
   | {
@@ -89,6 +89,8 @@ interface Snap {
   readonly liveBorrows: number;
   readonly leaseSuspendedMismatch: boolean;
   readonly abortedWaiterAdmitted: boolean;
+  readonly passthroughWaitViolation: boolean;
+  readonly protectedCapViolation: boolean;
   readonly mode: Mode;
   readonly quietMs: number;
   readonly interactiveWaitCallbacks: number;
@@ -100,6 +102,7 @@ const RANGES: Record<Mode, ConcurrencyRange> = {
   latency: { initial: 1, max: 3 },
   batch_tps: { initial: 1, max: 3, strategy: "batch_tps" },
   pinned: { initial: 2, max: 2, pinned: true },
+  passthrough: { initial: 0, max: 0, passthrough: true },
 };
 
 class QueueHarness {
@@ -111,6 +114,8 @@ class QueueHarness {
   nextBorrowId = 1;
   interactiveWaitCallbacks = 0;
   abortedWaiterAdmitted = false;
+  passthroughWaitViolation = false;
+  protectedCapViolation = false;
   readonly works: TrackedWork[] = [];
   readonly borrows: TrackedBorrow[] = [];
   readonly chains = new Map<ChainId, AbortController>();
@@ -126,6 +131,8 @@ class QueueHarness {
       undefined,
       () => true,
       () => this.quietMs,
+      undefined,
+      3,
     );
   }
 
@@ -168,22 +175,35 @@ class QueueHarness {
         };
         this.works.push(work);
 
+        const acquiredInPassthrough = this.mode === "passthrough";
+        const activeBefore = this.works.filter(
+          (item) => item.state === "active",
+        ).length;
         const promise = this.queue.acquire(
           ENDPOINT,
           {
             priority: priorityObj ?? basePriority,
             kind: a.kind,
             key: `work-${id}`,
+            botId: "bot-tear",
             ...(a.batchKey ? { batchKey: a.batchKey } : {}),
             ...(chainAc ? { chain: chainAc.signal } : {}),
           },
           controller.signal,
+          (ahead) => {
+            if (acquiredInPassthrough && ahead > 0) {
+              this.passthroughWaitViolation = true;
+            }
+          },
         );
 
         void promise.then(
           (lease) => {
             if (controller.signal.aborted) {
               this.abortedWaiterAdmitted = true;
+            }
+            if (acquiredInPassthrough && (lease.queuedMs ?? 0) > 0) {
+              this.passthroughWaitViolation = true;
             }
             work.lease = lease;
             work.state = lease.suspended ? "suspended" : "active";
@@ -200,6 +220,21 @@ class QueueHarness {
             : work.state === "rejected"
               ? "rejected"
               : "waiting";
+        if (
+          acquiredInPassthrough &&
+          !controller.signal.aborted &&
+          !chainAc?.signal.aborted &&
+          status !== "admitted"
+        ) {
+          this.passthroughWaitViolation = true;
+        }
+        if (
+          !acquiredInPassthrough &&
+          status === "admitted" &&
+          activeBefore >= RANGES[this.mode].max + 2
+        ) {
+          this.protectedCapViolation = true;
+        }
         return { op: "acquire", id, status };
       }
 
@@ -438,6 +473,8 @@ class QueueHarness {
       liveBorrows,
       leaseSuspendedMismatch,
       abortedWaiterAdmitted: this.abortedWaiterAdmitted,
+      passthroughWaitViolation: this.passthroughWaitViolation,
+      protectedCapViolation: this.protectedCapViolation,
       mode: this.mode,
       quietMs: this.quietMs,
       interactiveWaitCallbacks: this.interactiveWaitCallbacks,
@@ -509,6 +546,8 @@ export default test<Act, { longAdvanced: boolean }, { q: typeof queueHost }>({
       choice({ op: "observeOverload", reason: "rate_limit" }),
       choice({ op: "switchMode", mode: "latency", quietMs: 20_000 }),
       choice({ op: "switchMode", mode: "batch_tps", quietMs: 0 }),
+      choice({ op: "switchMode", mode: "pinned", quietMs: 0 }),
+      choice({ op: "switchMode", mode: "passthrough", quietMs: 0 }),
       choice({ op: "rejectWaiters" }),
       choice({ op: "advance", ms: 6_000 }, 2),
       choice({ op: "advance", ms: 70_000 }, 2),
@@ -559,11 +598,15 @@ export default test<Act, { longAdvanced: boolean }, { q: typeof queueHost }>({
     const s = w.snapshots.q;
     assert(!s.leaseSuspendedMismatch, "lease-suspended-matches-slot-state");
     assert(!s.abortedWaiterAdmitted, "aborted-waiter-never-admitted");
-    assert(
-      s.activeTracked <= RANGES[s.mode].max + 2,
-      "active-bounded",
-      `activeTracked=${s.activeTracked} mode=${s.mode}`,
-    );
+    assert(!s.passthroughWaitViolation, "passthrough-never-waits");
+    assert(!s.protectedCapViolation, "protected-never-admits-above-cap");
+    if (s.mode === "passthrough") {
+      assert(
+        s.waitingTracked === 0 && s.resumeWaitingTracked === 0,
+        "passthrough-zero-waiters",
+        `waiting=${s.waitingTracked} resumeWaiting=${s.resumeWaitingTracked}`,
+      );
+    }
     if (w.state.longAdvanced && s.activeTracked === 0) {
       assert(
         s.waitingTracked + s.resumeWaitingTracked === 0,

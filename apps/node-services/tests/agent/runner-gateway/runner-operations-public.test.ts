@@ -50,6 +50,58 @@ import {
   deferred,
 } from "./runner-gateway-fixtures.js";
 
+const piRunTarget = (model?: string) => {
+  const base = runTarget();
+  return {
+    ...base,
+    request: {
+      ...base.request,
+      runtime: { type: "pi" as const, ...(model ? { model } : {}) },
+    },
+  };
+};
+
+const piSessionTarget = (model?: string) => {
+  const base = sessionTarget();
+  return {
+    ...base,
+    request: {
+      ...base.request,
+      runtime: { type: "pi" as const, ...(model ? { model } : {}) },
+    },
+  };
+};
+
+const piPlacement = (model?: string) =>
+  defaultAgentPlacement({
+    runtime: { type: "pi", ...(model ? { model } : {}) },
+  });
+
+const piApiHello = (maxConcurrent: number | null = 2) => ({
+  ...hello([], maxConcurrent),
+  runtimes: ["pi" as const],
+  runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"], link: "api" }),
+});
+
+const piTenSlotHello = (maxConcurrent: number | null = 3) => {
+  const diagnostics = runtimeDiagnostics({ ready: ["pi"], link: "api" });
+  const piDiag = diagnostics.find((diag) => diag.type === "pi")!;
+  piDiag.models = [
+    {
+      id: "localmodels/qwen",
+      label: "Qwen",
+      allowed_reasoning_effort: [],
+      link: "api",
+      concurrency: 10,
+    },
+  ];
+  return {
+    ...hello([], maxConcurrent),
+    runtimes: ["pi" as const],
+    runtime_diagnostics: diagnostics,
+  };
+};
+
 describe("RunnerGateway", () => {
   it("starts a trusted Context Turn naming its Context View", async () => {
     const gateway = createTestRunnerGateway({
@@ -118,20 +170,22 @@ describe("RunnerGateway", () => {
         operationCancelTimeoutMs: 10,
       });
       const peer = new RecordingPeer();
-      const connection = await acceptReadyConnection(gateway, peer, {
-        ...hello(),
-        runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-      });
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        piApiHello(),
+        piPlacement(),
+      );
       try {
         const task = await gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           runKind,
         });
         const start = peer.sent.find(
           (command) => command.type === "operation.start",
         )!;
         const chat = gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("chat"),
           runKind: "chat",
         });
@@ -192,7 +246,7 @@ describe("RunnerGateway", () => {
           }),
         );
         const yielded = expect(task.result).rejects.toMatchObject({
-          session: { threadId: "task-session" },
+          session: { provider: "pi", sessionId: "task-session" },
         });
         await connection.receive(
           event(start, 5, {
@@ -216,13 +270,15 @@ describe("RunnerGateway", () => {
   it("swaps out a running Task for a waiting Meta Run", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello(),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(),
+      piPlacement(),
+    );
     try {
       const task = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         runKind: "task",
       });
       const start = peer.sent.find(
@@ -258,7 +314,7 @@ describe("RunnerGateway", () => {
       );
       // A progress follow-up the Meta was claimed for while the Task ran.
       const followUp = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("meta"),
         runKind: "follow_up",
       });
@@ -271,7 +327,7 @@ describe("RunnerGateway", () => {
         }),
       );
       const yielded = expect(task.result).rejects.toMatchObject({
-        session: { threadId: "task-session" },
+        session: { provider: "pi", sessionId: "task-session" },
       });
       await connection.receive(
         event(start, 4, {
@@ -291,13 +347,15 @@ describe("RunnerGateway", () => {
   it("swaps out a Meta Run for one raised to chat while waiting on the endpoint", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello(),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(),
+      piPlacement(),
+    );
     try {
       const routine = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         runKind: "routine",
       });
       const start = peer.sent.find(
@@ -333,7 +391,7 @@ describe("RunnerGateway", () => {
       );
       const priority = new RunPriority(runPriorities.follow_up);
       const followUp = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("other"),
         runKind: "follow_up",
         priority,
@@ -353,7 +411,7 @@ describe("RunnerGateway", () => {
         }),
       );
       const yielded = expect(routine.result).rejects.toMatchObject({
-        session: { threadId: "routine-session" },
+        session: { provider: "pi", sessionId: "routine-session" },
       });
       await connection.receive(
         event(start, 4, {
@@ -376,15 +434,58 @@ describe("RunnerGateway", () => {
       { type: "message.delta", message_id: "answer", delta: "Hel" },
     ],
   ] as const)(
-    "lets a Codex Run yield to chat once it is %s",
+    "clears a Codex Run's yieldBlocker once it is %s and runs cloud chat concurrently without queueing",
     async (_, work) => {
-      const gateway = createTestRunnerGateway({
+      const target = runTarget();
+      const operation = new RunnerOperationState({
+        target: { ...target, runKind: "task" },
+        connectionEpoch: 1,
+        runnerRevision: 1,
         createId: sequenceIds(),
-        operationCancelTimeoutMs: 10,
+        send: async () => {},
+        cancelTimeoutMs: 10,
+        runtimeAssignment: {
+          registrationId: "local-runtime-codex",
+          assignmentRevision: 1,
+        },
       });
+      let seq = 0;
+      const receive = (value: object) =>
+        operation.receive(
+          event(operation.start, ++seq, value) as OperationEnvelope,
+        );
+      await receive({
+        type: "operation.accepted",
+        command_id: operation.start.command_id,
+        runner_pid: 100,
+      });
+      for (const stage of ["retrying_model", "compacting_context"] as const) {
+        await receive({
+          type: "operation.event",
+          event: { type: "status.changed", status: "queued", stage },
+        });
+      }
+      await receive({
+        type: "operation.event",
+        event: {
+          type: "run.started",
+          turn_id: "turn-task",
+          session: { threadId: "task-session", canYield: true },
+        },
+      });
+      await receive({
+        type: "operation.event",
+        event: { type: "status.changed", status: "working" },
+      });
+      expect(operation.yieldBlocker).toBe("no_native_work");
+      await receive({ type: "operation.event", event: work });
+      expect(operation.yieldBlocker).toBeUndefined();
+
+      // In RunnerGateway, cloud/proxy Codex passes through so chat runs in parallel without yielding task.
+      const gateway = createTestRunnerGateway({ createId: sequenceIds() });
       const peer = new RecordingPeer();
       const connection = await acceptReadyConnection(gateway, peer, {
-        ...hello([], 1),
+        ...hello([], 2),
         runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
       });
       try {
@@ -392,171 +493,90 @@ describe("RunnerGateway", () => {
           ...runTarget(),
           runKind: "task",
         });
-        task.result.catch(() => undefined);
-        const start = peer.sent.find(
-          (command) => command.type === "operation.start",
-        )!;
-        const chat = gateway.startOperation({
+        const chat = await gateway.startOperation({
           ...runTarget(),
           ...readyContextScope("chat"),
           runKind: "chat",
         });
-        // The chat never starts here; the disconnect ends its wait.
-        chat.then(
-          (interactive) => interactive.result.catch(() => undefined),
-          () => undefined,
-        );
-        await connection.receive(
-          event(start, 1, {
-            type: "operation.accepted",
-            command_id: start.command_id,
-            runner_pid: 100,
-          }),
-        );
-        for (const [index, stage] of (
-          ["retrying_model", "compacting_context"] as const
-        ).entries()) {
-          await connection.receive(
-            event(start, index + 2, {
-              type: "operation.event",
-              event: { type: "status.changed", status: "queued", stage },
-            }),
-          );
-        }
-        await connection.receive(
-          event(start, 4, {
-            type: "operation.event",
-            event: {
-              type: "run.started",
-              turn_id: "turn-task",
-              session: { threadId: "task-session", canYield: true },
-            },
-          }),
-        );
-        await connection.receive(
-          event(start, 5, {
-            type: "operation.event",
-            event: { type: "status.changed", status: "working" },
-          }),
-        );
-        expect(await settlesWithin(chat, 10)).toBe(false);
         expect(peer.sent.some((command) => command.type === "cancel")).toBe(
           false,
         );
-        await connection.receive(
-          event(start, 6, { type: "operation.event", event: work }),
-        );
-        await vi.waitFor(() =>
-          expect(
-            peer.sent.find((command) => command.type === "cancel"),
-          ).toMatchObject({
-            operation_id: start.operation_id,
-            reason: "scheduler_yield",
-          }),
-        );
+        void task.result.catch(() => undefined);
+        void chat.result.catch(() => undefined);
       } finally {
         connection.disconnect();
       }
     },
   );
 
-  it("yields an Antigravity Run only after native work, keeping its session as a thread", async () => {
-    const gateway = createTestRunnerGateway({
-      createId: sequenceIds(),
-      operationCancelTimeoutMs: 10,
-    });
-    const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(
-      gateway,
-      peer,
-      {
-        ...hello([], 1),
-        runtimes: ["antigravity"],
-        runtime_diagnostics: runtimeDiagnostics({
-          link: "api",
-          ready: ["antigravity"],
-        }),
-      },
-      { ...defaultAgentPlacement(), runtime: { type: "antigravity" } },
-    );
-    try {
-      const target = runTarget();
-      const task = await gateway.startOperation({
+  it("clears an Antigravity Run's yieldBlocker only after native work and keeps its session as a thread", async () => {
+    const target = runTarget();
+    const sent: AgentToDaemonEnvelope[] = [];
+    const operation = new RunnerOperationState({
+      target: {
         ...target,
         request: { ...target.request, runtime: { type: "antigravity" } },
         runKind: "task",
-      });
-      const start = peer.sent.find(
-        (command) => command.type === "operation.start",
-      )!;
-      const chat = gateway.startOperation({
-        ...target,
-        ...readyContextScope("chat"),
-        request: { ...target.request, runtime: { type: "antigravity" } },
-        runKind: "chat",
-      });
-      chat.then(
-        (interactive) => interactive.result.catch(() => undefined),
-        () => undefined,
+      },
+      connectionEpoch: 1,
+      runnerRevision: 1,
+      createId: sequenceIds(),
+      send: async (envelope) => {
+        sent.push(envelope);
+      },
+      cancelTimeoutMs: 10,
+      runtimeAssignment: {
+        registrationId: "local-runtime-antigravity",
+        assignmentRevision: 1,
+      },
+    });
+    let seq = 0;
+    const receive = (value: object) =>
+      operation.receive(
+        event(operation.start, ++seq, value) as OperationEnvelope,
       );
-      await connection.receive(
-        event(start, 1, {
-          type: "operation.accepted",
-          command_id: start.command_id,
-          runner_pid: 100,
-        }),
-      );
-      await connection.receive(
-        event(start, 2, {
-          type: "operation.event",
-          event: {
-            type: "run.started",
-            turn_id: "turn-task",
-            session: { threadId: "task-session", canYield: true },
-          },
-        }),
-      );
-      // The session exists before its prompt, which Antigravity cannot load.
-      expect(await settlesWithin(chat, 10)).toBe(false);
-      expect(peer.sent.some((command) => command.type === "cancel")).toBe(
-        false,
-      );
-      await connection.receive(
-        event(start, 3, {
-          type: "operation.event",
-          event: {
-            type: "tool.called",
-            call_id: "read",
-            tool_name: "read",
-            input: {},
-          },
-        }),
-      );
-      await vi.waitFor(() =>
-        expect(
-          peer.sent.find((command) => command.type === "cancel"),
-        ).toMatchObject({
-          operation_id: start.operation_id,
-          reason: "scheduler_yield",
-        }),
-      );
-      const yielded = task.result.then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-      await connection.receive(
-        event(start, 4, {
-          type: "operation.cancelled",
-          reason: "scheduler_yield",
-        }),
-      );
-      expect(await yielded).toMatchObject({
-        session: { threadId: "task-session" },
-      });
-      expect(await yielded).not.toHaveProperty("session.sessionId");
-    } finally {
-      connection.disconnect();
-    }
+    await receive({
+      type: "operation.accepted",
+      command_id: operation.start.command_id,
+      runner_pid: 100,
+    });
+    await receive({
+      type: "operation.event",
+      event: {
+        type: "run.started",
+        turn_id: "turn-task",
+        session: { threadId: "task-session", canYield: true },
+      },
+    });
+    // The session exists before its prompt, which Antigravity cannot load.
+    expect(operation.yieldBlocker).toBe("no_native_work");
+    await receive({
+      type: "operation.event",
+      event: {
+        type: "tool.called",
+        call_id: "read",
+        tool_name: "read",
+        input: {},
+      },
+    });
+    expect(operation.yieldBlocker).toBeUndefined();
+    const yielded = operation.handle().result.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(operation.requestYield()).toBe(true);
+    expect(sent.find((command) => command.type === "cancel")).toMatchObject({
+      operation_id: operation.start.operation_id,
+      reason: "scheduler_yield",
+    });
+    await receive({
+      type: "operation.cancelled",
+      reason: "scheduler_yield",
+    });
+    expect(await yielded).toMatchObject({
+      session: { threadId: "task-session" },
+    });
+    expect(await yielded).not.toHaveProperty("session.sessionId");
   });
 
   it("stops a Run whose Computer declined a yield", async () => {
@@ -568,21 +588,13 @@ describe("RunnerGateway", () => {
     const connection = await acceptReadyConnection(
       gateway,
       peer,
-      {
-        ...hello([], 1),
-        runtimes: ["antigravity"],
-        runtime_diagnostics: runtimeDiagnostics({
-          link: "api",
-          ready: ["antigravity"],
-        }),
-      },
-      { ...defaultAgentPlacement(), runtime: { type: "antigravity" } },
+      piApiHello(1),
+      piPlacement(),
     );
     try {
-      const target = runTarget();
+      const target = piRunTarget();
       const task = await gateway.startOperation({
         ...target,
-        request: { ...target.request, runtime: { type: "antigravity" } },
         runKind: "task",
       });
       const start = peer.sent.find(
@@ -591,7 +603,6 @@ describe("RunnerGateway", () => {
       const chat = gateway.startOperation({
         ...target,
         ...readyContextScope("chat"),
-        request: { ...target.request, runtime: { type: "antigravity" } },
         runKind: "chat",
       });
       chat.then(
@@ -666,13 +677,15 @@ describe("RunnerGateway", () => {
       operationCancelTimeoutMs: 10,
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 1),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(1),
+      piPlacement(),
+    );
     try {
       const task = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         runKind: "task",
       });
       const start = peer.sent.find(
@@ -696,7 +709,7 @@ describe("RunnerGateway", () => {
         }),
       );
       const chat = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("chat"),
         runKind: "chat",
       });
@@ -720,85 +733,49 @@ describe("RunnerGateway", () => {
     }
   });
 
-  it("yields a Claude Run only after it has done model work", async () => {
-    const gateway = createTestRunnerGateway({
-      createId: sequenceIds(),
-      operationCancelTimeoutMs: 10,
-    });
-    const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(
-      gateway,
-      peer,
-      {
-        ...hello([], 1),
-        runtimes: ["claude"],
-        runtime_diagnostics: runtimeDiagnostics({
-          link: "api",
-          ready: ["claude"],
-        }),
-      },
-      { ...defaultAgentPlacement(), runtime: { type: "claude" } },
-    );
-    try {
-      const target = runTarget();
-      const task = await gateway.startOperation({
+  it("clears a Claude Run's yieldBlocker only after it has done model work", async () => {
+    const target = runTarget();
+    const operation = new RunnerOperationState({
+      target: {
         ...target,
         request: { ...target.request, runtime: { type: "claude" } },
         runKind: "task",
-      });
-      void task.result.catch(() => undefined);
-      const start = peer.sent.find(
-        (command) => command.type === "operation.start",
-      )!;
-      const chat = gateway.startOperation({
-        ...target,
-        ...readyContextScope("chat"),
-        request: { ...target.request, runtime: { type: "claude" } },
-        runKind: "chat",
-      });
-      chat.then(
-        (interactive) => interactive.result.catch(() => undefined),
-        () => undefined,
+      },
+      connectionEpoch: 1,
+      runnerRevision: 1,
+      createId: sequenceIds(),
+      send: async () => {},
+      cancelTimeoutMs: 10,
+      runtimeAssignment: {
+        registrationId: "local-runtime-claude",
+        assignmentRevision: 1,
+      },
+    });
+    let seq = 0;
+    const receive = (value: object) =>
+      operation.receive(
+        event(operation.start, ++seq, value) as OperationEnvelope,
       );
-      await connection.receive(
-        event(start, 1, {
-          type: "operation.accepted",
-          command_id: start.command_id,
-          runner_pid: 100,
-        }),
-      );
-      await connection.receive(
-        event(start, 2, {
-          type: "operation.event",
-          event: {
-            type: "run.started",
-            turn_id: "turn-task",
-            session: { threadId: "task-session", canYield: true },
-          },
-        }),
-      );
-      // A resumable session alone does not make the Run give up its place.
-      expect(await settlesWithin(chat, 10)).toBe(false);
-      expect(peer.sent.some((command) => command.type === "cancel")).toBe(
-        false,
-      );
-      await connection.receive(
-        event(start, 3, {
-          type: "operation.event",
-          event: { type: "status.changed", status: "thinking" },
-        }),
-      );
-      await vi.waitFor(() =>
-        expect(
-          peer.sent.find((command) => command.type === "cancel"),
-        ).toMatchObject({
-          operation_id: start.operation_id,
-          reason: "scheduler_yield",
-        }),
-      );
-    } finally {
-      connection.disconnect();
-    }
+    await receive({
+      type: "operation.accepted",
+      command_id: operation.start.command_id,
+      runner_pid: 100,
+    });
+    await receive({
+      type: "operation.event",
+      event: {
+        type: "run.started",
+        turn_id: "turn-task",
+        session: { threadId: "task-session", canYield: true },
+      },
+    });
+    // A resumable session alone does not make the Run give up its place.
+    expect(operation.yieldBlocker).toBe("no_native_work");
+    await receive({
+      type: "operation.event",
+      event: { type: "status.changed", status: "thinking" },
+    });
+    expect(operation.yieldBlocker).toBeUndefined();
   });
 
   it("asks another Run once a yield is overdue", async () => {
@@ -807,13 +784,15 @@ describe("RunnerGateway", () => {
       operationYieldDeadlineMs: 20,
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 3),
-      runtime_diagnostics: runtimeDiagnostics({ link: "subscription" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piTenSlotHello(3),
+      piPlacement("localmodels/qwen"),
+    );
     const startTask = async (name: string, firstSequence: number) => {
       const task = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget("localmodels/qwen"),
         ...readyContextScope(name),
         runKind: "task",
       });
@@ -854,7 +833,11 @@ describe("RunnerGateway", () => {
     const held = await Promise.all(
       Array.from({ length: 7 }, (_, index) =>
         gateway.acquireModelCall(
-          { computerId: "runner-local", runtimeType: "codex" },
+          {
+            computerId: "runner-local",
+            runtimeType: "pi",
+            model: "localmodels/qwen",
+          },
           { priority: 0, kind: "approval", key: String(index) },
           new AbortController().signal,
         ),
@@ -864,13 +847,13 @@ describe("RunnerGateway", () => {
       const first = await startTask("task-a", 1);
       const second = await startTask("task-b", 1);
       const routine = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget("localmodels/qwen"),
         ...readyContextScope("routine"),
         runKind: "routine",
       });
       void routine.result.catch(() => undefined);
       const chat = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget("localmodels/qwen"),
         ...readyContextScope("chat"),
         runKind: "chat",
       });
@@ -917,13 +900,15 @@ describe("RunnerGateway", () => {
       stoppedTaskGraceMs: 1_000,
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 1),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(1),
+      piPlacement(),
+    );
     try {
       const task = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         runKind: "task",
       });
       const start = peer.sent.find(
@@ -946,7 +931,7 @@ describe("RunnerGateway", () => {
       let chatStarted = false;
       const chat = gateway
         .startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("chat"),
           runKind: "chat",
         })
@@ -1408,13 +1393,16 @@ describe("RunnerGateway", () => {
   it("starts a late chat when ordinary work has filled the model endpoint soft limit", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 2),
-      runtime_diagnostics: runtimeDiagnostics({ link: "subscription" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piTenSlotHello(2),
+      piPlacement("localmodels/qwen"),
+    );
     const endpoint = {
       computerId: "runner-local",
-      runtimeType: "codex" as const,
+      runtimeType: "pi" as const,
+      model: "localmodels/qwen",
     };
     const stop = new AbortController();
     const wiki = (index: number) =>
@@ -1429,7 +1417,7 @@ describe("RunnerGateway", () => {
     );
     const start = (runKind: "routine" | "document" | "chat") =>
       gateway.startOperation({
-        ...sessionTarget(),
+        ...piSessionTarget("localmodels/qwen"),
         ...readyContextScope(runKind),
         runKind,
         signal: stop.signal,
@@ -1466,30 +1454,34 @@ describe("RunnerGateway", () => {
       createId: sequenceIds(),
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello(),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
-    const codex = { computerId: "runner-local", runtimeType: "codex" as const };
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(),
+      piPlacement(),
+    );
+    const pi = { computerId: "runner-local", runtimeType: "pi" as const };
     try {
       const wiki = await gateway.acquireModelCall(
-        codex,
+        pi,
         { priority: 70, kind: "wiki", key: "wiki:test" },
         new AbortController().signal,
       );
       // A running unit is never interrupted: the Run waits for it.
       let sent = false;
-      const started = gateway.startOperation(sessionTarget()).then((value) => {
-        sent = true;
-        return value;
-      });
+      const started = gateway
+        .startOperation(piSessionTarget())
+        .then((value) => {
+          sent = true;
+          return value;
+        });
       await new Promise((resolve) => setImmediate(resolve));
       expect(sent).toBe(false);
       expect(
         peer.sent.some((command) => command.type === "operation.start"),
       ).toBe(false);
       const memory = gateway.acquireModelCall(
-        codex,
+        pi,
         { priority: 40, kind: "memory", key: "memory:test" },
         new AbortController().signal,
       );
@@ -1529,7 +1521,7 @@ describe("RunnerGateway", () => {
   });
 
   describe("a Run's model requests move its endpoint's limit", () => {
-    const codex = { computerId: "runner-local", runtimeType: "codex" as const };
+    const pi = { computerId: "runner-local", runtimeType: "pi" as const };
     /** Foreground work, so the place it waits for is not held back. */
     const approval = { priority: 0, kind: "approval", key: "approval:test" };
     const memory = { priority: 40, kind: "memory", key: "memory:test" };
@@ -1542,10 +1534,12 @@ describe("RunnerGateway", () => {
         now: () => now,
       });
       const peer = new RecordingPeer();
-      const connection = await acceptReadyConnection(gateway, peer, {
-        ...hello(),
-        runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-      });
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        piApiHello(),
+        piPlacement(),
+      );
       return {
         gateway,
         peer,
@@ -1600,7 +1594,7 @@ describe("RunnerGateway", () => {
           tenantId: "tenant-acme",
           ownerActorId: "human-alice",
           agentId: "agent-another-me",
-          runtimeType: "codex",
+          runtimeType: "pi",
           mode: "structured",
           reasoningEffort: "low",
           input,
@@ -1643,7 +1637,7 @@ describe("RunnerGateway", () => {
       peer: RecordingPeer,
       connection: RunnerGatewayConnection,
     ) => {
-      const operation = await gateway.startOperation(sessionTarget());
+      const operation = await gateway.startOperation(piSessionTarget());
       operation.result.catch(() => undefined);
       const start = peer.sent.find(
         (command) => command.type === "operation.start",
@@ -1700,11 +1694,7 @@ describe("RunnerGateway", () => {
       try {
         const { operation, start } = await startRun(gateway, peer, connection);
         const waiting = admittedLater(
-          gateway.acquireModelCall(
-            codex,
-            approval,
-            new AbortController().signal,
-          ),
+          gateway.acquireModelCall(pi, approval, new AbortController().signal),
         );
         for (let seq = 2; seq <= 5; seq++)
           await respond(connection, start, seq, 2_000);
@@ -1746,7 +1736,7 @@ describe("RunnerGateway", () => {
           await respond(promoted.connection, start, seq, 2);
         }
         const alongside = await promoted.gateway.acquireModelCall(
-          codex,
+          pi,
           approval,
           new AbortController().signal,
         );
@@ -1758,7 +1748,7 @@ describe("RunnerGateway", () => {
         // Limit is back to one: a new foreground call waits while the Run holds it.
         const blocked = admittedLater(
           promoted.gateway.acquireModelCall(
-            codex,
+            pi,
             approval,
             new AbortController().signal,
           ),
@@ -1776,7 +1766,7 @@ describe("RunnerGateway", () => {
         await promoteToTwo(gateway, peer, connection, advance);
         const { start } = await startRun(gateway, peer, connection);
         const lease = await gateway.acquireModelCall(
-          codex,
+          pi,
           approval,
           new AbortController().signal,
         );
@@ -1788,17 +1778,13 @@ describe("RunnerGateway", () => {
               code: "RUNTIME_EXECUTION_FAILED",
               message: "Runtime execution failed",
               retryable: false,
-              failure: { code: "rate_limited", runtime_type: "codex" },
+              failure: { code: "rate_limited", runtime_type: "pi" },
             },
           }),
         );
         // Two places would admit it beside the running chain; one does not.
         const next = admittedLater(
-          gateway.acquireModelCall(
-            codex,
-            approval,
-            new AbortController().signal,
-          ),
+          gateway.acquireModelCall(pi, approval, new AbortController().signal),
         );
         await new Promise((resolve) => setImmediate(resolve));
         expect(next.admitted).toBe(false);
@@ -3372,15 +3358,17 @@ describe("an input still in flight at the terminal", () => {
     "acknowledges run.background_resumed while the slot is full, then %s",
     async (whileWaiting) => {
       const gateway = createTestRunnerGateway({ createId: sequenceIds() });
-      const apiHello = {
-        ...hello([], null),
-        runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-      };
+      const apiHello = piApiHello(null);
       let peer = new RecordingPeer();
-      let connection = await acceptReadyConnection(gateway, peer, apiHello);
+      let connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        apiHello,
+        piPlacement(),
+      );
       try {
         const run1 = await gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("first"),
         });
         const start1 = peer.sent.find(
@@ -3405,12 +3393,12 @@ describe("an input still in flight at the terminal", () => {
         );
 
         const run2Promise = gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("second"),
         });
         expect(await settlesWithin(run2Promise, 10)).toBe(false);
 
-        // Entering background wait frees the API endpoint slot so run2 starts immediately.
+        // Entering background wait frees the local Pi slot so run2 starts immediately.
         await connection.receive(
           event(start1, 3, {
             type: "operation.event",
@@ -3466,20 +3454,30 @@ describe("an input still in flight at the terminal", () => {
         if (whileWaiting === "runner reconnects") {
           connection.disconnect();
           peer = new RecordingPeer();
-          connection = await acceptReadyConnection(gateway, peer, apiHello);
+          connection = await acceptReadyConnection(
+            gateway,
+            peer,
+            apiHello,
+            piPlacement(),
+          );
         }
         if (whileWaiting === "the replaced connection closes late") {
           const stale = connection;
           const stalePeer = peer;
           peer = new RecordingPeer();
-          connection = await acceptReadyConnection(gateway, peer, apiHello);
+          connection = await acceptReadyConnection(
+            gateway,
+            peer,
+            apiHello,
+            piPlacement(),
+          );
           expect(stalePeer.closed).toEqual([
             { code: 1012, reason: "Runner connection replaced" },
           ]);
           stale.disconnect();
         }
         const run3Promise = gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("third"),
         });
         expect(await settlesWithin(run3Promise, 10)).toBe(false);
@@ -3552,13 +3550,15 @@ describe("an input still in flight at the terminal", () => {
       createId: sequenceIds(),
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 1),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(1),
+      piPlacement(),
+    );
     try {
       const run1 = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("first"),
         runKind: "chat",
       });
@@ -3590,12 +3590,12 @@ describe("an input still in flight at the terminal", () => {
       );
 
       const modelLease = await gateway.acquireModelCall(
-        { computerId: "runner-local", runtimeType: "codex" },
+        { computerId: "runner-local", runtimeType: "pi" },
         { kind: "approval", priority: 0, key: "review" },
         new AbortController().signal,
       );
       const run2Promise = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("second"),
         runKind: "chat",
       });
@@ -3674,13 +3674,15 @@ describe("an input still in flight at the terminal", () => {
       operationCancelTimeoutMs: 10,
     });
     const peer = new RecordingPeer();
-    const connection = await acceptReadyConnection(gateway, peer, {
-      ...hello([], 1),
-      runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-    });
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      piApiHello(1),
+      piPlacement(),
+    );
     try {
       const run1 = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("first"),
         runKind: "chat",
       });
@@ -3689,7 +3691,7 @@ describe("an input still in flight at the terminal", () => {
           command.type === "operation.start",
       )!;
       const run2Promise = gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("second"),
         runKind: "chat",
       });
@@ -4120,99 +4122,57 @@ describe("scheduler yields", () => {
   });
 
   it("keeps Claude blocked after working until thinking starts", async () => {
-    const claudeGateway = createTestRunnerGateway({
-      createId: sequenceIds(),
-      operationCancelTimeoutMs: 10,
-    });
-    const claudePeer = new RecordingPeer();
-    const claudeConnection = await acceptReadyConnection(
-      claudeGateway,
-      claudePeer,
-      {
-        ...hello([], 1),
-        runtimes: ["claude"],
-        runtime_diagnostics: runtimeDiagnostics({
-          link: "api",
-          ready: ["claude"],
-        }),
-      },
-      { ...defaultAgentPlacement(), runtime: { type: "claude" } },
-    );
-    try {
-      const target = runTarget();
-      const claudeTask = await claudeGateway.startOperation({
+    const target = runTarget();
+    const operation = new RunnerOperationState({
+      target: {
         ...target,
         request: { ...target.request, runtime: { type: "claude" } },
         runKind: "task",
-      });
-      void claudeTask.result.catch(() => undefined);
-      const claudeStart = claudePeer.sent.find(
-        (command): command is OperationStart =>
-          command.type === "operation.start",
-      )!;
-      const claudeChat = claudeGateway.startOperation({
-        ...target,
-        ...readyContextScope("chat"),
-        request: { ...target.request, runtime: { type: "claude" } },
-        runKind: "chat",
-      });
-      claudeChat.then(
-        (interactive) => interactive.result.catch(() => undefined),
-        () => undefined,
+      },
+      connectionEpoch: 1,
+      runnerRevision: 1,
+      createId: sequenceIds(),
+      send: async () => {},
+      cancelTimeoutMs: 10,
+      runtimeAssignment: {
+        registrationId: "local-runtime-claude",
+        assignmentRevision: 1,
+      },
+    });
+    let seq = 0;
+    const receive = (value: object) =>
+      operation.receive(
+        event(operation.start, ++seq, value) as OperationEnvelope,
       );
-      await claudeConnection.receive(
-        event(claudeStart, 1, {
-          type: "operation.accepted",
-          command_id: claudeStart.command_id,
-          runner_pid: 100,
-        }),
-      );
-      await claudeConnection.receive(
-        event(claudeStart, 2, {
-          type: "operation.event",
-          event: {
-            type: "run.started",
-            turn_id: "turn-claude",
-            session: { threadId: "claude-session", canYield: true },
-          },
-        }),
-      );
-      await claudeConnection.receive(
-        event(claudeStart, 3, {
-          type: "operation.event",
-          event: { type: "status.changed", status: "working" },
-        }),
-      );
-      // Claude must stay blocked by no_native_work after status.changed: working.
-      expect(await settlesWithin(claudeChat, 10)).toBe(false);
-      expect(claudePeer.sent.some((command) => command.type === "cancel")).toBe(
-        false,
-      );
-      await claudeConnection.receive(
-        event(claudeStart, 4, {
-          type: "operation.event",
-          event: { type: "status.changed", status: "thinking" },
-        }),
-      );
-      await vi.waitFor(() =>
-        expect(
-          claudePeer.sent.find((command) => command.type === "cancel"),
-        ).toMatchObject({
-          operation_id: claudeStart.operation_id,
-          reason: "scheduler_yield",
-        }),
-      );
-    } finally {
-      claudeConnection.disconnect();
-    }
+    await receive({
+      type: "operation.accepted",
+      command_id: operation.start.command_id,
+      runner_pid: 100,
+    });
+    await receive({
+      type: "operation.event",
+      event: {
+        type: "run.started",
+        turn_id: "turn-claude",
+        session: { threadId: "claude-session", canYield: true },
+      },
+    });
+    await receive({
+      type: "operation.event",
+      event: { type: "status.changed", status: "working" },
+    });
+    // Claude must stay blocked by no_native_work after status.changed: working.
+    expect(operation.yieldBlocker).toBe("no_native_work");
+    await receive({
+      type: "operation.event",
+      event: { type: "status.changed", status: "thinking" },
+    });
+    expect(operation.yieldBlocker).toBeUndefined();
   });
 });
 
 describe("background model slots", () => {
-  const apiHello = () => ({
-    ...hello([], null),
-    runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
-  });
+  const apiHello = () => piApiHello(null);
 
   async function acceptRun(
     connection: RunnerGatewayConnection,
@@ -4305,11 +4265,12 @@ describe("background model slots", () => {
       gateway,
       initialPeer,
       apiHello(),
+      piPlacement(),
     );
     const stop = new AbortController();
     try {
       const low = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         runKind: "task",
       });
       const lowStart = await acceptRun(
@@ -4319,7 +4280,7 @@ describe("background model slots", () => {
       );
       await waitInBackground(connection, lowStart, 3);
       const high = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("high"),
       });
       const highStart = await acceptRun(
@@ -4329,7 +4290,7 @@ describe("background model slots", () => {
       );
       await waitInBackground(connection, highStart, 3);
       const holder = await gateway.startOperation({
-        ...runTarget(),
+        ...piRunTarget(),
         ...readyContextScope("holder"),
       });
       const holderStart = await acceptRun(
@@ -4357,7 +4318,7 @@ describe("background model slots", () => {
         .awaitLocalComputerReconnect("runner-local", stop.signal)
         .then(() =>
           gateway.startOperation({
-            ...runTarget(),
+            ...piRunTarget(),
             ...readyContextScope("fresh"),
             priority: new RunPriority(0),
             signal: stop.signal,
@@ -4415,11 +4376,16 @@ describe("background model slots", () => {
     async (state) => {
       const gateway = createTestRunnerGateway({ createId: sequenceIds() });
       const peer = new RecordingPeer();
-      const connection = await acceptReadyConnection(gateway, peer, apiHello());
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        apiHello(),
+        piPlacement(),
+      );
       const stop = new AbortController();
       const startTask = async (name: string) => {
         const operation = await gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope(name),
           runKind: "task",
         });
@@ -4446,7 +4412,7 @@ describe("background model slots", () => {
         }
         const queued = deferred<number>();
         const chat = gateway.startOperation({
-          ...runTarget(),
+          ...piRunTarget(),
           ...readyContextScope("chat"),
           signal: stop.signal,
           onQueueWait: queued.resolve,
@@ -4463,7 +4429,7 @@ describe("background model slots", () => {
         ]);
 
         const yielded = expect(second.operation.result).rejects.toMatchObject({
-          session: { threadId: second.operation.operationId },
+          session: { provider: "pi", sessionId: second.operation.operationId },
         });
         await connection.receive(
           event(second.start, 4, {

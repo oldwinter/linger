@@ -9,6 +9,7 @@ import type { AdaptiveLimit, ConcurrencyRange } from "./adaptive-limit.js";
 import {
   apiModelQueueConcurrency,
   DEFAULT_API_MODEL_QUEUE_CONCURRENCY,
+  PASSTHROUGH_MODEL_QUEUE_CONCURRENCY,
 } from "./model-queue-config.js";
 import {
   endpointKey,
@@ -38,11 +39,16 @@ export interface ModelWork {
 
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
 
-const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
-const BYOK_AUTO_CONCURRENCY: ConcurrencyRange = {
-  initial: 1,
-  max: 8,
-  strategy: "batch_tps",
+type EndpointConcurrencyModel = Pick<
+  {
+    readonly link?: string;
+    readonly concurrency?: number;
+    readonly concurrencyFixed?: boolean;
+  },
+  "link" | "concurrency" | "concurrencyFixed"
+> & {
+  readonly id?: string;
+  readonly isDefault?: boolean;
 };
 
 function isValidConcurrency(value: number | undefined): value is number {
@@ -53,27 +59,36 @@ function pinnedLocalConcurrency(limit: number): ConcurrencyRange {
   return { initial: limit, max: limit, pinned: true };
 }
 
-/** Returns the endpoint's measured or adaptive concurrency range. */
-export function endpointConcurrency(
-  models:
-    | readonly (Pick<
-        {
-          readonly link?: string;
-          readonly concurrency?: number;
-          readonly concurrencyFixed?: boolean;
-        },
-        "link" | "concurrency" | "concurrencyFixed"
-      > & {
-        readonly id?: string;
-        readonly isDefault?: boolean;
-      })[]
-    | undefined,
+function isLocalPiModelId(modelId: string | undefined): boolean {
+  if (!modelId || isByokModelId(modelId)) return false;
+  return (
+    managedPiModelSource(modelId) === "local" ||
+    modelId.startsWith("localmodels-library/") ||
+    modelId.startsWith("localmodels/") ||
+    modelId.startsWith("local/")
+  );
+}
+
+/**
+ * Classifies whether a model endpoint represents a protected local Pi model
+ * (VRAM/unified-memory bounded) versus a cloud or proxy endpoint that must
+ * pass through with zero cross-conversation queueing.
+ *
+ * Non-Pi runtimes (`codex`, `claude`, `antigravity`, `gemini`, `cursor`,
+ * `opencode`, `hermes`) — including custom proxy/Magpie `link: "api"` lanes —
+ * are never classified as local protected endpoints.
+ */
+export function isLocalProtectedPiEndpoint(
+  runtimeType: string | undefined,
+  models: readonly EndpointConcurrencyModel[] | undefined,
   localModels?: LocalModelsSnapshot,
   targetModel?: string,
-  apiInitialConcurrency?: number,
-): ConcurrencyRange {
+): boolean {
+  if (runtimeType !== undefined && runtimeType !== "pi") {
+    return false;
+  }
   if (models?.length && models.every(({ link }) => link === "subscription")) {
-    return SUBSCRIPTION_CONCURRENCY;
+    return false;
   }
   const defaultModel = models?.length
     ? (models.find((model) => model.isDefault) ??
@@ -81,34 +96,89 @@ export function endpointConcurrency(
         ? models[0]
         : undefined))
     : undefined;
-  const targetIsLocal =
-    targetModel !== undefined && managedPiModelSource(targetModel) === "local";
+  const targetIsLocal = isLocalPiModelId(targetModel);
   const targetIsByok = isByokModelId(targetModel);
   if (
     targetIsByok ||
     (!targetIsLocal && defaultModel && isByokModelId(defaultModel.id))
   ) {
-    const byokModel = targetIsByok
-      ? (models?.find((model) => model.id === targetModel) ??
-        (defaultModel && isByokModelId(defaultModel.id)
-          ? defaultModel
-          : undefined) ??
-        models?.find((model) => isByokModelId(model.id)))
-      : defaultModel;
-    if (isValidConcurrency(byokModel?.concurrency)) {
-      return {
-        initial: byokModel.concurrency,
-        max: byokModel.concurrency,
-        fixed: true,
-      };
-    }
-    return BYOK_AUTO_CONCURRENCY;
+    return false;
+  }
+  if (targetIsLocal) {
+    return true;
   }
   const localCatalog = models?.filter(
     (model) =>
       model.link !== "subscription" &&
       !isByokModelId(model.id) &&
-      (!model.concurrencyFixed || managedPiModelSource(model.id) === "local"),
+      (!model.concurrencyFixed || isLocalPiModelId(model.id)),
+  );
+  const libraryRows = localModels?.available ? localModels.models : undefined;
+  if (targetModel !== undefined && targetModel !== "pi-default") {
+    const matchedLocal = localCatalog?.find((model) =>
+      sameLocalPiModel(model.id, targetModel),
+    );
+    if (
+      matchedLocal &&
+      (isLocalPiModelId(matchedLocal.id) ||
+        isValidConcurrency(matchedLocal.concurrency))
+    ) {
+      return true;
+    }
+    const matchedRow = libraryRows?.find(
+      (row) =>
+        row.state === "loaded" && sameLocalPiModel(row.pi_model, targetModel),
+    );
+    return matchedRow !== undefined;
+  }
+  if (defaultModel && isLocalPiModelId(defaultModel.id)) {
+    return true;
+  }
+  if (
+    localCatalog?.some(
+      (model) =>
+        isLocalPiModelId(model.id) ||
+        isValidConcurrency(model.concurrency) ||
+        (runtimeType === "pi" && model.id === "pi-default"),
+    )
+  ) {
+    return true;
+  }
+  if (libraryRows?.length) {
+    const modelIds = new Set(
+      localCatalog?.map((model) => normalizeLocalPiModel(model.id)),
+    );
+    return libraryRows.some(
+      (row) =>
+        (row.state === "loaded" || row.state === "loading") &&
+        (!models?.length ||
+          (row.pi_model !== undefined &&
+            modelIds.has(normalizeLocalPiModel(row.pi_model)))),
+    );
+  }
+  return false;
+}
+
+/** Returns the endpoint's concurrency policy: unlimited passthrough for cloud
+ * and proxy endpoints, or protected concurrency for local Pi models. */
+export function endpointConcurrency(
+  models: readonly EndpointConcurrencyModel[] | undefined,
+  localModels?: LocalModelsSnapshot,
+  targetModel?: string,
+  apiInitialConcurrency?: number,
+  runtimeType?: string,
+): ConcurrencyRange {
+  if (
+    !isLocalProtectedPiEndpoint(runtimeType, models, localModels, targetModel)
+  ) {
+    return PASSTHROUGH_MODEL_QUEUE_CONCURRENCY;
+  }
+  const targetIsLocal = isLocalPiModelId(targetModel);
+  const localCatalog = models?.filter(
+    (model) =>
+      model.link !== "subscription" &&
+      !isByokModelId(model.id) &&
+      (!model.concurrencyFixed || isLocalPiModelId(model.id)),
   );
   if (targetIsLocal) {
     const matchedLocal = localCatalog?.find((model) =>

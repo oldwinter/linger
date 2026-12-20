@@ -376,11 +376,18 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
     );
   });
 
-  it("endpointConcurrency bounds probed concurrency ranges accurately across subscription and API/local models", () => {
+  it("endpointConcurrency passes cloud/proxy endpoints through and bounds protected local Pi concurrency accurately", () => {
+    const passthrough = { initial: 0, max: 0, passthrough: true };
     fc.assert(
       fc.property(
+        fc.constantFrom<"codex" | "claude" | "pi">("codex", "claude", "pi"),
         fc.array(
           fc.record({
+            id: fc.constantFrom(
+              "localmodels-lib-qwen/qwen",
+              "localmodels-byok/grok",
+              "gpt-5",
+            ),
             link: fc.constantFrom<"api" | "subscription">(
               "api",
               "subscription",
@@ -391,27 +398,48 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
           }),
           { minLength: 0, maxLength: 6 },
         ),
-        (models) => {
-          const range = endpointConcurrency(models);
+        (runtimeType, models) => {
+          const range = endpointConcurrency(
+            models,
+            undefined,
+            undefined,
+            undefined,
+            runtimeType,
+          );
+          const allSubscription =
+            models.length > 0 && models.every((m) => m.link === "subscription");
+          const allByok =
+            models.length > 0 &&
+            models.every((m) => m.id === "localmodels-byok/grok");
+          const localCatalog = models.filter(
+            (m) =>
+              m.link !== "subscription" && m.id !== "localmodels-byok/grok",
+          );
+          const hasProtectedLocal =
+            runtimeType === "pi" &&
+            !allSubscription &&
+            !allByok &&
+            localCatalog.some(
+              (m) =>
+                m.id === "localmodels-lib-qwen/qwen" ||
+                (m.concurrency !== undefined &&
+                  Number.isSafeInteger(m.concurrency) &&
+                  m.concurrency >= 1),
+            );
+          if (!hasProtectedLocal) {
+            expect(range).toEqual(passthrough);
+            return;
+          }
+          expect(range.passthrough).toBeUndefined();
           expect(range.initial).toBeGreaterThanOrEqual(1);
           expect(range.max).toBeGreaterThanOrEqual(range.initial);
-          if (
-            models.length > 0 &&
-            models.every((m) => m.link === "subscription")
-          ) {
-            expect(range).toEqual({ initial: 10, max: 10 });
-          }
-          const validExplicit = models
-            .filter((m) => m.link !== "subscription")
+          const validExplicit = localCatalog
             .map((m) => m.concurrency)
             .filter(
               (c): c is number =>
                 c !== undefined && Number.isSafeInteger(c) && c >= 1,
             );
-          if (
-            !models.every((m) => m.link === "subscription") &&
-            validExplicit.length > 0
-          ) {
+          if (validExplicit.length > 0) {
             const minExplicit = Math.min(...validExplicit);
             expect(range).toEqual({
               initial: minExplicit,
@@ -421,7 +449,7 @@ describe("ModelQueue stateful model-checking invariants (57696b25e)", () => {
           }
         },
       ),
-      { numRuns: 80 },
+      { numRuns: 100 },
     );
   });
 });

@@ -84,7 +84,7 @@ describe("TurnTelemetryHeader phase waterfall & Pi KV diagnostics", () => {
     );
 
     const waterfall = screen.getByTestId("turn-phase-waterfall");
-    expect(waterfall).toHaveTextContent("Queue / Prep");
+    expect(waterfall).toHaveTextContent("Startup / Prep");
     expect(waterfall).toHaveTextContent("TTFT");
     expect(waterfall).toHaveTextContent("Model decode");
     expect(waterfall).toHaveTextContent("Tool calls");

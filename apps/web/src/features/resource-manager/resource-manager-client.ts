@@ -254,7 +254,7 @@ export interface WebDesktopResourcesApi {
 
 export const DEFAULT_RESOURCE_POLICY: ResourcePolicy = {
   childResourceGuard: "balanced",
-  pressureStaggerEnabled: true,
+  pressureStaggerEnabled: false,
   swapWarningGb: 4,
   swapCriticalGb: 8,
   ramWarningAvailPct: 15,

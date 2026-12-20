@@ -42,13 +42,27 @@ import {
 } from "./runner-gateway-fixtures.js";
 import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
 
-/** A Computer whose Runtime reaches its model through a gateway, so it runs
- * one unit at a time. */
+/** A Computer whose local Pi Runtime runs one unit at a time, alongside a ready Codex runtime. */
 const invokingHello = (): RunnerHello => ({
   ...hello(),
+  runtimes: ["pi", "codex"],
   capabilities: [...CURRENT_RUNNER_CAPABILITIES],
-  runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
+  runtime_diagnostics: runtimeDiagnostics({
+    ready: ["pi", "codex"],
+    link: "api",
+  }),
 });
+
+const piSessionTarget = () => {
+  const base = sessionTarget();
+  return {
+    ...base,
+    request: {
+      ...base.request,
+      runtime: { type: "pi" as const },
+    },
+  };
+};
 
 const queued = (kind: ModelCallKind, runOperationId?: string) => ({
   priority: modelCallPolicies[kind].priority,
@@ -63,7 +77,7 @@ const request = (
   tenantId: "tenant-acme",
   ownerActorId: "human-alice",
   agentId: "agent-another-me",
-  runtimeType: "codex",
+  runtimeType: "pi",
   mode: "structured",
   reasoningEffort: "low",
   instructions: "Summarize.",
@@ -107,7 +121,7 @@ const invoked = (
 
 const connect = async (
   value: RunnerHello = invokingHello(),
-  placement = defaultAgentPlacement(),
+  placement = defaultAgentPlacement({ runtime: { type: "pi" } }),
   gatewayOptions: Omit<Partial<RunnerGatewayOptions>, "computerRegistry"> = {},
 ): Promise<{
   gateway: RunnerGateway;
@@ -203,14 +217,17 @@ describe("RunnerGateway model invocation", () => {
   ])(
     "never routes an unsupported Pi placement to ready Codex ($daemonVersion, $piReady)",
     async ({ daemonVersion, piReady }) => {
-      const { gateway, peer, connection } = await connect({
-        ...invokingHello(),
-        daemon_version: daemonVersion,
-        runtimes: piReady ? ["codex", "pi"] : ["codex"],
-        runtime_diagnostics: runtimeDiagnostics({
-          ready: piReady ? ["codex", "pi"] : ["codex"],
-        }),
-      });
+      const { gateway, peer, connection } = await connect(
+        {
+          ...invokingHello(),
+          daemon_version: daemonVersion,
+          runtimes: piReady ? ["codex", "pi"] : ["codex"],
+          runtime_diagnostics: runtimeDiagnostics({
+            ready: piReady ? ["codex", "pi"] : ["codex"],
+          }),
+        },
+        defaultAgentPlacement(),
+      );
       const model = createRuntimeModelCall({
         gateway: runtimeModelGateway(gateway),
         placements: async () => [],
@@ -320,6 +337,7 @@ describe("RunnerGateway model invocation", () => {
       const pending = gateway.invokeModel(
         "runner-local",
         request({
+          runtimeType: "codex",
           sessionKey: "permission-review:abc",
           maxOutputChars: 24_000,
         }),
@@ -591,7 +609,7 @@ describe("RunnerGateway model invocation", () => {
         void background.catch(() => undefined);
         await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
 
-        const target = sessionTarget();
+        const target = piSessionTarget();
         const queuedRuns = new Map<
           string,
           ReturnType<typeof gateway.startOperation>
@@ -694,33 +712,45 @@ describe("RunnerGateway model invocation", () => {
     }
   });
 
-  it("keeps recording work queued behind a background call a Computer before 0.53.0 cannot stop", async () => {
-    const { gateway, peer, connection } = await connect({
-      ...invokingHello(),
-      daemon_version: "0.52.0",
-    });
+  it("runs cloud recording work alongside background work without cancel on a Computer before 0.53.0", async () => {
+    const { gateway, peer, connection } = await connect(
+      {
+        ...invokingHello(),
+        daemon_version: "0.52.0",
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex"],
+          link: "api",
+        }),
+      },
+      defaultAgentPlacement(),
+    );
     try {
       const memory = gateway.invokeModel(
         "runner-local",
-        request({ input: "memory" }),
+        request({ runtimeType: "codex", input: "memory" }),
       );
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(1));
       const notes = gateway.invokeModel(
         "runner-local",
-        request({ input: "notes", queue: queued("meeting_notes") }),
+        request({
+          runtimeType: "codex",
+          input: "notes",
+          queue: queued("meeting_notes"),
+        }),
       );
       const ask = gateway.invokeModel(
         "runner-local",
-        request({ input: "voice", queue: queued("voice_ask") }),
+        request({
+          runtimeType: "codex",
+          input: "voice",
+          queue: queued("voice_ask"),
+        }),
       );
-      expect(sentInvocations(peer)).toHaveLength(1);
-      await invoked(connection, sentInvocations(peer)[0]!);
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(2));
-      expect(sentInvocations(peer)[1]!.input).toBe("notes");
-      await invoked(connection, sentInvocations(peer)[1]!);
       await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(3));
-      expect(sentInvocations(peer)[2]!.input).toBe("voice");
-      await invoked(connection, sentInvocations(peer)[2]!);
+      expect(sentCancels(peer)).toEqual([]);
+      for (const cmd of sentInvocations(peer)) {
+        await invoked(connection, cmd);
+      }
       await Promise.all([memory, notes, ask]);
       expect(sentCancels(peer)).toEqual([]);
     } finally {
@@ -732,7 +762,7 @@ describe("RunnerGateway model invocation", () => {
     const { gateway, peer, connection } = await connect();
     try {
       const chat = await gateway.startOperation({
-        ...sessionTarget(),
+        ...piSessionTarget(),
         runKind: "chat",
       });
       const start = peer.sent.find(
@@ -788,7 +818,7 @@ describe("RunnerGateway model invocation", () => {
       });
       expect(sentInvocations(peer)).toHaveLength(0);
       const yielded = expect(chat.result).rejects.toMatchObject({
-        session: { threadId: "chat-session" },
+        session: { provider: "pi", sessionId: "chat-session" },
       });
       await connection.receive(
         event(start, 4, {
@@ -817,7 +847,7 @@ describe("RunnerGateway model invocation", () => {
         gateway: runtimeModelGateway(gateway),
         placements: async () => [],
       });
-      const target = sessionTarget();
+      const target = piSessionTarget();
       const wiki = model.chain(
         {
           kind: "wiki",
@@ -827,7 +857,7 @@ describe("RunnerGateway model invocation", () => {
             ownerActorId: target.ownerActorId,
             agentId: target.agentId,
             computerId: target.runnerId,
-            runtimeType: "codex",
+            runtimeType: "pi",
           },
         },
         async (chain) => {
@@ -911,7 +941,7 @@ describe("RunnerGateway model invocation", () => {
       gateway: runtimeModelGateway(gateway),
       placements: async () => [],
     });
-    const target = sessionTarget();
+    const target = piSessionTarget();
     const wiki = model.chain(
       {
         kind: "wiki",
@@ -921,7 +951,7 @@ describe("RunnerGateway model invocation", () => {
           ownerActorId: target.ownerActorId,
           agentId: target.agentId,
           computerId: target.runnerId,
-          runtimeType: "codex",
+          runtimeType: "pi",
         },
       },
       async (chain) =>
@@ -966,7 +996,7 @@ describe("RunnerGateway model invocation", () => {
     try {
       const stop = new AbortController();
       const chain = await gateway.acquireModelCall(
-        { computerId: "runner-local", runtimeType: "codex" },
+        { computerId: "runner-local", runtimeType: "pi" },
         queued("wiki"),
         stop.signal,
       );
@@ -1001,7 +1031,7 @@ describe("RunnerGateway model invocation", () => {
   it("runs an approval in the place of the Run it reviews, and queues one for any other Run first", async () => {
     const { gateway, peer, connection } = await connect();
     try {
-      await gateway.startOperation(sessionTarget());
+      await gateway.startOperation(piSessionTarget());
       const start = peer.sent.find(
         (command): command is OperationStart =>
           command.type === "operation.start",
@@ -1080,7 +1110,17 @@ describe("RunnerGateway model invocation", () => {
   });
 
   it("refuses a Runtime that is not ready", async () => {
-    const current = await connect();
+    const current = await connect(
+      {
+        ...invokingHello(),
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex"],
+          link: "api",
+        }),
+      },
+      defaultAgentPlacement(),
+    );
     try {
       for (const runtimeType of ["claude", "pi"] as const) {
         expect(
@@ -1440,7 +1480,7 @@ describe("RunnerGateway model invocation", () => {
       }
 
       const run = await gateway.startOperation({
-        ...sessionTarget(),
+        ...piSessionTarget(),
         ...readyContextScope("bg-probe-isolation"),
         runKind: "chat",
       });
@@ -1579,15 +1619,15 @@ describe("RunnerGateway model invocation", () => {
     const { gateway, peer, connection } = await connect(
       {
         ...invokingHello(),
-        runtimes: ["claude"],
+        runtimes: ["pi"],
         runtime_diagnostics: runtimeDiagnostics({
-          ready: ["claude"],
+          ready: ["pi"],
           link: "api",
         }),
       },
       defaultAgentPlacement({
         agentId: "agent-another-me",
-        runtime: { type: "claude" },
+        runtime: { type: "pi" },
       }),
       { onModelInvokeUsage: (entry) => usageEvents.push(entry) },
     );
@@ -1596,8 +1636,8 @@ describe("RunnerGateway model invocation", () => {
       const firstPromise = gateway.invokeModel(
         "runner-local",
         request({
-          runtimeType: "claude",
-          model: "claude-sonnet-4-6",
+          runtimeType: "pi",
+          model: "localmodels/qwen-sonnet",
           queue: queued("memory"),
         }),
       );
@@ -1626,8 +1666,8 @@ describe("RunnerGateway model invocation", () => {
       const abortedPromise = gateway.invokeModel(
         "runner-local",
         request({
-          runtimeType: "claude",
-          model: "claude-haiku-4-5",
+          runtimeType: "pi",
+          model: "localmodels/qwen-haiku",
           signal: abortController.signal,
           queue: queued("agent_memory"),
         }),
@@ -1647,7 +1687,7 @@ describe("RunnerGateway model invocation", () => {
       const yieldPromise = gateway.invokeModel(
         "runner-local",
         request({
-          runtimeType: "claude",
+          runtimeType: "pi",
           queue: queued("wiki"),
         }),
       );
@@ -1656,7 +1696,7 @@ describe("RunnerGateway model invocation", () => {
       const blocking = gateway.invokeModel(
         "runner-local",
         request({
-          runtimeType: "claude",
+          runtimeType: "pi",
           queue: queued("approval", "op-yield"),
         }),
       );
@@ -1674,7 +1714,7 @@ describe("RunnerGateway model invocation", () => {
       await invoked(connection, sentInvocations(peer)[3]!, "completed");
       await expect(blocking).resolves.toMatchObject({ outcome: "completed" });
 
-      const base = { runtimeType: "claude", tenantId: "tenant-acme" };
+      const base = { runtimeType: "pi", tenantId: "tenant-acme" };
       const usageEntry = (
         input_tokens: number,
         cached_input_tokens: number,
@@ -1691,7 +1731,7 @@ describe("RunnerGateway model invocation", () => {
         {
           ...base,
           kind: "memory",
-          model: "claude-sonnet-4-6",
+          model: "localmodels/qwen-sonnet",
           outcome: "completed",
           usage: usageEntry(550, 400, 30, {
             cache_write_input_tokens: 50,
@@ -1701,7 +1741,7 @@ describe("RunnerGateway model invocation", () => {
         {
           ...base,
           kind: "agent_memory",
-          model: "claude-haiku-4-5",
+          model: "localmodels/qwen-haiku",
           outcome: "completed",
           usage: usageEntry(120, 20, 15),
         },
@@ -2529,7 +2569,7 @@ describe("RunnerGateway model invocation", () => {
         }),
       );
 
-      // 3. Unmodeled base Pi lane holds 1 slot, then a second unmodeled interactive call waits.
+      // 3. Unmodeled base Pi inherits the BYOK default so both calls pass through without canceling BYOK wiki or yielding the local Run.
       const baseFirst = gateway.invokeModel(
         "runner-local",
         request({
@@ -2538,9 +2578,6 @@ describe("RunnerGateway model invocation", () => {
           queue: queued("voice_ask"),
         }),
       );
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(2));
-      const baseFirstCmd = sentInvocations(peer)[1]!;
-
       const baseSecond = gateway.invokeModel(
         "runner-local",
         request({
@@ -2549,8 +2586,9 @@ describe("RunnerGateway model invocation", () => {
           queue: queued("voice_live"),
         }),
       );
-      await new Promise((resolve) => setImmediate(resolve));
-      // Unmodeled base lane waiter must NOT cancel BYOK wiki or yield the local Run.
+      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(3));
+      const baseFirstCmd = sentInvocations(peer)[1]!;
+      const baseSecondCmd = sentInvocations(peer)[2]!;
       expect(
         peer.sent.filter((command) => command.type === "cancel"),
       ).toHaveLength(0);
@@ -2565,8 +2603,8 @@ describe("RunnerGateway model invocation", () => {
           queue: queued("approval", start.operation_id),
         }),
       );
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(3));
-      const localApprovalCmd = sentInvocations(peer)[2]!;
+      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(4));
+      const localApprovalCmd = sentInvocations(peer)[3]!;
       expect(
         peer.sent.filter((command) => command.type === "cancel"),
       ).toHaveLength(0);
@@ -2575,7 +2613,7 @@ describe("RunnerGateway model invocation", () => {
         outcome: "completed",
       });
 
-      // 5. BYOK approval naming the local Run does NOT borrow the local lane; it queues on BYOK and yields BYOK wiki.
+      // 5. BYOK approval naming the local Run does NOT borrow the local lane; BYOK passes through concurrently without yielding BYOK wiki.
       const byokApproval = gateway.invokeModel(
         "runner-local",
         request({
@@ -2585,26 +2623,19 @@ describe("RunnerGateway model invocation", () => {
           queue: queued("approval", start.operation_id),
         }),
       );
-      await vi.waitFor(() => expect(sentCancels(peer)).toHaveLength(1));
-      expect(sentCancels(peer)[0]).toMatchObject({
-        target: "model_invoke",
-        invoke_id: byokBgCmd.invoke_id,
-      });
-      await invoked(connection, byokBgCmd, "canceled");
-      await expect(byokBg).rejects.toBeInstanceOf(
-        RunnerModelInvokeYieldedError,
-      );
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(4));
-      await invoked(connection, sentInvocations(peer)[3]!, "completed");
+      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(5));
+      expect(sentCancels(peer)).toHaveLength(0);
+      await invoked(connection, sentInvocations(peer)[4]!, "completed");
       await expect(byokApproval).resolves.toMatchObject({
         outcome: "completed",
       });
+      await invoked(connection, byokBgCmd, "completed");
+      await expect(byokBg).resolves.toMatchObject({ outcome: "completed" });
 
       // Drain remaining unmodeled calls and local Run cleanly.
       await invoked(connection, baseFirstCmd, "completed");
       await expect(baseFirst).resolves.toMatchObject({ outcome: "completed" });
-      await vi.waitFor(() => expect(sentInvocations(peer)).toHaveLength(5));
-      await invoked(connection, sentInvocations(peer)[4]!, "completed");
+      await invoked(connection, baseSecondCmd, "completed");
       await expect(baseSecond).resolves.toMatchObject({ outcome: "completed" });
       await connection.receive(
         event(start, 4, {

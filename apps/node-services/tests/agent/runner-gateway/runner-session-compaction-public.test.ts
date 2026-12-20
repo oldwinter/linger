@@ -163,21 +163,29 @@ describe("RunnerGateway session compaction", () => {
   });
 
   it("waits for its turn while other model work fills the endpoint, ahead of background work", async () => {
-    const { gateway, peer, connection } = await connect();
-    const codex = { computerId: "runner-local", runtimeType: "codex" as const };
+    const { gateway, peer, connection } = await connect(
+      {
+        ...compactingHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"], link: "api" }),
+      },
+      {},
+      defaultAgentPlacement({ runtime: { type: "pi" } }),
+    );
+    const pi = { computerId: "runner-local", runtimeType: "pi" as const };
     try {
       const running = await gateway.acquireModelCall(
-        codex,
+        pi,
         { priority: 70, kind: "wiki", key: "wiki:test" },
         new AbortController().signal,
       );
       const memory = gateway.acquireModelCall(
-        codex,
+        pi,
         { priority: 40, kind: "memory", key: "memory:test" },
         new AbortController().signal,
       );
       const pending = gateway.compactParkedSession(target, {
-        runtimeType: "codex",
+        runtimeType: "pi",
         signal: new AbortController().signal,
       });
       await new Promise((resolve) => setImmediate(resolve));
@@ -460,14 +468,20 @@ describe("RunnerGateway session compaction", () => {
 
   it("releases ModelQueue lease immediately on abort while still accounting late receipt usage", async () => {
     const usageEvents: RunnerSessionCompactUsageEvent[] = [];
-    const { gateway, peer, connection } = await connect(compactingHello(), {
-      onSessionCompactUsage: (event) => usageEvents.push(event),
-    });
+    const { gateway, peer, connection } = await connect(
+      {
+        ...compactingHello(),
+        runtimes: ["pi"],
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"], link: "api" }),
+      },
+      { onSessionCompactUsage: (event) => usageEvents.push(event) },
+      defaultAgentPlacement({ runtime: { type: "pi" } }),
+    );
     try {
       const controller = new AbortController();
       const compacting = gateway.compactParkedSession(target, {
-        runtimeType: "codex",
-        fallbackModel: "gpt-5",
+        runtimeType: "pi",
+        fallbackModel: "localmodels/qwen",
         signal: controller.signal,
       });
       const command = await sentCompaction(peer);
@@ -475,7 +489,7 @@ describe("RunnerGateway session compaction", () => {
       let admitted = false;
       const queuedCall = gateway
         .acquireModelCall(
-          { computerId: "runner-local", runtimeType: "codex" },
+          { computerId: "runner-local", runtimeType: "pi" },
           { priority: 10, kind: "wiki", key: "wiki:waiting" },
           new AbortController().signal,
         )
@@ -493,15 +507,15 @@ describe("RunnerGateway session compaction", () => {
       expect(admitted).toBe(true);
       lease.release({ outcome: "completed" });
 
-      // The 1-slot queue opened immediately, yet the late receipt still accounts tokens.
+      // The 1-slot local Pi queue opened immediately, yet the late receipt still accounts tokens.
       await compacted(connection, command, "canceled", {
         usage: { input: 60, cache_read: 140, cache_write: 0, output: 20 },
       });
       expect(usageEvents).toEqual([
         {
-          runtimeType: "codex",
+          runtimeType: "pi",
           outcome: "canceled",
-          model: "gpt-5",
+          model: "localmodels/qwen",
           usage: { input: 60, cache_read: 140, cache_write: 0, output: 20 },
         },
       ]);

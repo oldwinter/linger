@@ -11,7 +11,7 @@ import type {
 
 export const DEFAULT_POLICY: DesktopResourcePolicy = {
   childResourceGuard: "balanced",
-  pressureStaggerEnabled: true,
+  pressureStaggerEnabled: false,
   swapWarningGb: 4,
   swapCriticalGb: 8,
   ramWarningAvailPct: 15,
@@ -229,7 +229,7 @@ export function mapPolicyFromDaemon(
       : "default";
   return {
     childResourceGuard: guard,
-    pressureStaggerEnabled: raw.pressure_stagger_enabled ?? true,
+    pressureStaggerEnabled: raw.pressure_stagger_enabled ?? false,
     swapWarningGb:
       typeof raw.swap_warning_gb === "number" &&
       Number.isFinite(raw.swap_warning_gb)

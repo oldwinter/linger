@@ -26,7 +26,10 @@ export const localAiTopologyMessages = defineMessages("localAiTopology", {
   chatByokTarget: "BYOK · {model}",
   chatSubscriptionTarget: "Subscription · {runtime}",
   chatNoLocalLoaded: "No local chat model loaded",
-  queueSummary: "Queue: {active} active · {queued} queued · cap {cap}",
+  passthroughSummary:
+    "Cloud / proxy passthrough: {active} active · no queueing",
+  queueSummary:
+    "Local protection: {active} active · {queued} waiting · cap {cap}",
   queueOverloadCooldown: "Overload cooldown",
   queueQuietWindow: "Quiet window",
 

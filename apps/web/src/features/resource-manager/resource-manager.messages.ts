@@ -72,8 +72,7 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   activeTasksTitle: "Active Assistants & Tasks",
   activeTasksEmpty: "No assistants are running heavy tasks right now.",
   activeTaskHelperFallback: "Assistant Task",
-  activeTaskStaggeredHint:
-    "Paced automatically while your computer memory is busy",
+  activeTaskStaggeredHint: "Host memory pressure · local task staggered",
   activeTaskProcessSummary: "{count} helper item(s) · Running {elapsed}",
   stopTask: "Stop Task",
   stoppingTask: "Stopping…",
@@ -189,9 +188,9 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   policyGuardBalanced: "Balanced (Recommended)",
   policyGuardConservative: "Conservative (Tighter RAM)",
   policyGuardOff: "Off (Unbounded)",
-  policyStaggerLabel: "High-Pressure Task Staggering",
+  policyStaggerLabel: "High-Pressure Local Task Staggering",
   policyStaggerHint:
-    "Automatically spaces out new background tasks when host RAM or Swap enters warning or critical levels.",
+    "Off by default. When enabled, spaces out new local Pi background tasks under high host RAM or Swap pressure; cloud and proxy conversations always pass through without queueing.",
   policySwapWarnLabel: "Swap Warning Threshold (GB)",
   policySwapCritLabel: "Swap Critical Threshold (GB)",
   policyRamWarnLabel: "Low Available RAM Warning (%)",

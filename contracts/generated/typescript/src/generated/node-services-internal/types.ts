@@ -3958,6 +3958,8 @@ export interface components {
       computer_id: string;
       runtime_type: string;
       model?: string;
+      /** @enum {string} */
+      mode?: "passthrough" | "protected";
       active_leases: number;
       suspended_leases: number;
       queue_depth: number;

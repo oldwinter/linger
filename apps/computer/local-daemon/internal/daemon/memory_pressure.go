@@ -23,10 +23,12 @@ type MemoryPressurePolicy struct {
 	RAMCriticalAvailPct float64
 }
 
-// DefaultMemoryPressurePolicy returns the baseline Phase 1 pressure thresholds.
+// DefaultMemoryPressurePolicy returns the baseline pressure thresholds.
+// Staggering defaults to off so memory pressure triggers alerts, idle resident
+// recycling, and prewarm skipping without queueing conversations.
 func DefaultMemoryPressurePolicy() MemoryPressurePolicy {
 	return MemoryPressurePolicy{
-		StaggerEnabled:      true,
+		StaggerEnabled:      false,
 		SwapWarningBytes:    hostSwapWarningBytes,
 		SwapCriticalBytes:   hostSwapCriticalBytes,
 		RAMWarningAvailPct:  15,
@@ -153,19 +155,15 @@ func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal
 	// pressure empty so user-configured swap/RAM thresholds govern enter/exit.
 	if snap.HasPressure && snap.NativePressure && (snap.Pressure == "normal" || snap.Pressure == "warning" || snap.Pressure == "critical") {
 		pressure = snap.Pressure
-		if policy.StaggerEnabled {
-			effectivePressure = snap.Pressure
-		}
+		effectivePressure = snap.Pressure
 	}
 	if snap.HasSwap && snap.SwapUsedBytes >= 0 {
 		v := uint64(snap.SwapUsedBytes)
 		swapUsed = &v
-		if policy.StaggerEnabled {
-			if snap.SwapUsedBytes >= policy.SwapCriticalBytes {
-				effectivePressure = "critical"
-			} else if snap.SwapUsedBytes >= policy.SwapWarningBytes && effectivePressure == "normal" {
-				effectivePressure = "warning"
-			}
+		if snap.SwapUsedBytes >= policy.SwapCriticalBytes {
+			effectivePressure = "critical"
+		} else if snap.SwapUsedBytes >= policy.SwapWarningBytes && effectivePressure == "normal" {
+			effectivePressure = "warning"
 		}
 	}
 	if snap.HasRAMTotal && snap.RAMTotalBytes >= 0 {
@@ -175,7 +173,7 @@ func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal
 	if snap.HasRAMAvailable && snap.RAMAvailableBytes >= 0 {
 		v := uint64(snap.RAMAvailableBytes)
 		ramAvail = &v
-		if policy.StaggerEnabled && snap.HasRAMTotal && snap.RAMTotalBytes > 0 {
+		if snap.HasRAMTotal && snap.RAMTotalBytes > 0 {
 			availPct := float64(snap.RAMAvailableBytes) / float64(snap.RAMTotalBytes) * 100
 			if availPct < policy.RAMCriticalAvailPct {
 				effectivePressure = "critical"
@@ -216,11 +214,15 @@ func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
 		payload.PressurePolicy = policy.ToWire()
 	} else if d.hostMemoryPressureFeature.Load() {
 		// Legacy Agent Service without host_memory_pressure_policy support:
-		// transmit only the daemon-evaluated effective pressure tier (and
-		// ram_total_bytes) while omitting raw swap_used / ram_available so the
-		// old peer's hardcoded 8% RAM / 8 GiB swap rules cannot override custom
-		// thresholds or staggerEnabled=false.
-		payload.HostMemoryPressure = effectivePressure
+		// transmit only the stagger-gated pressure tier (and ram_total_bytes)
+		// while omitting raw swap_used / ram_available so the old peer's
+		// hardcoded 8% RAM / 8 GiB swap rules cannot override custom thresholds
+		// or staggerEnabled=false.
+		if policy.StaggerEnabled {
+			payload.HostMemoryPressure = effectivePressure
+		} else {
+			payload.HostMemoryPressure = "normal"
+		}
 		payload.HostRAMTotalBytes = ramTotal
 	}
 	return payload, effectivePressure

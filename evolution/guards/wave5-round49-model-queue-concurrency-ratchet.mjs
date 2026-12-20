@@ -1,9 +1,20 @@
 #!/usr/bin/env node
-// Pure Node.js anti-regression ratchet for the visible/configurable ModelQueue
-// lane introduced by #1810.  The feature has three safety surfaces that must
-// move together: positive-safe-integer configuration, Bot identity accounting
-// across every model-call lane, and health/control projections that cannot
-// bypass the queue's endpoint/runtime boundaries.
+// Pure Node.js anti-regression ratchet for cloud/proxy unlimited passthrough
+// and protected local Pi concurrency boundaries in ModelQueue.
+//
+// Locks five surfaces against silent regressions (including upstream merges):
+//   1. Cloud and proxy endpoints (Codex, Claude, Antigravity, BYOK, Cursor,
+//      OpenCode, Magpie link="api") classify as passthrough and admit with
+//      zero queueing, zero overload throttling, and zero bot-cap blocking.
+//   2. Protected local Pi endpoints keep concurrency limits, release Bot
+//      accounting on performSuspend(), and unify waiterCap across admission,
+//      yield, and health projection.
+//   3. RunnerGateway passes both modelQueueConcurrency and runtimeType into
+//      endpointConcurrency().
+//   4. Host memory pressure staggering defaults to off across Go, Desktop,
+//      and Web, and host-admission always exempts cloud/proxy runtimes.
+//   5. Frontend live-run stepper defaults to 3 stages without a permanent
+//      Queued step, and Local AI Topology separates passthrough vs local Pi.
 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +43,8 @@ const FILES = {
     "apps/node-services/src/agent/runner-gateway/model-queue-helpers.ts",
   queueHealth:
     "apps/node-services/src/agent/runner-gateway/model-queue-health.ts",
+  hostAdmission:
+    "apps/node-services/src/agent/runner-gateway/host-admission.ts",
   gateway: "apps/node-services/src/agent/runner-gateway/runner-gateway.ts",
   gatewayContext:
     "apps/node-services/src/agent/runner-gateway/runner-gateway-context.ts",
@@ -44,6 +57,14 @@ const FILES = {
   agentConfig: "apps/node-services/src/agent/config.ts",
   agentMain: "apps/node-services/src/agent/main.ts",
   routes: "apps/node-services/src/hybrid-router/routes.ts",
+  daemonPolicy: "apps/computer/local-daemon/internal/resourcemanager/policy.go",
+  daemonPressure:
+    "apps/computer/local-daemon/internal/daemon/memory_pressure.go",
+  desktopWire: "apps/desktop/src/main/resource-manager-wire.ts",
+  webPolicyClient:
+    "apps/web/src/features/resource-manager/resource-manager-client.ts",
+  webCapsule: "apps/web/src/features/rooms/chat/live-run-capsule.tsx",
+  webTopology: "apps/web/src/features/local-models/local-ai-topology-panel.tsx",
 };
 
 function body(source, name) {
@@ -77,7 +98,7 @@ export function checkRound49ModelQueueConcurrencyRatchet(
         observedGaps,
         gapMessages,
         `files:missing:${relativePath}`,
-        `${relativePath} is required by the ModelQueue concurrency boundary (#1810).`,
+        `${relativePath} is required by the cloud-passthrough / local-Pi ModelQueue boundary.`,
       );
     }
   }
@@ -88,9 +109,10 @@ export function checkRound49ModelQueueConcurrencyRatchet(
     "validateModelQueueConcurrency",
   );
   const parseConcurrency = fn("queueConfig", "parseModelQueueConcurrency");
-  const apiConcurrency = fn("queueConfig", "apiModelQueueConcurrency");
   if (
-    !/DEFAULT_MODEL_QUEUE_CONCURRENCY\s*=\s*3\b/.test(config) ||
+    !/PASSTHROUGH_MODEL_QUEUE_CONCURRENCY:\s*ConcurrencyRange\s*=\s*\{[\s\S]*?passthrough:\s*true/.test(
+      config,
+    ) ||
     !hasAll(validateConcurrency, [
       /Number\.isSafeInteger\(value\)/,
       /value\s*<\s*1/,
@@ -106,29 +128,15 @@ export function checkRound49ModelQueueConcurrencyRatchet(
     addGap(
       observedGaps,
       gapMessages,
-      "config:positive-safe-integer-default",
-      `${FILES.queueConfig} must keep the default at three and reject every non-positive/non-safe-integer queue override (#1810).`,
-    );
-  }
-  if (
-    !hasAll(apiConcurrency, [
-      /initial\s*===\s*undefined/,
-      /return\s+DEFAULT_API_MODEL_QUEUE_CONCURRENCY/,
-      /initial:\s*validateModelQueueConcurrency\(initial\)/,
-      /max:\s*validateModelQueueConcurrency\(initial\)/,
-    ])
-  ) {
-    addGap(
-      observedGaps,
-      gapMessages,
-      "config:api-override-validated",
-      `${FILES.queueConfig} API lane overrides must use the same positive-safe-integer validator for both initial and max capacity (#1810).`,
+      "config:passthrough-and-positive-integer-compat",
+      `${FILES.queueConfig} must export PASSTHROUGH_MODEL_QUEUE_CONCURRENCY and keep positive-safe-integer validation for local Pi overrides.`,
     );
   }
 
   const agentConfig = source("agentConfig");
   const agentMain = source("agentMain");
   const gatewayContext = source("gatewayContext");
+  const gateway = source("gateway");
   if (
     !/modelQueueConcurrency:\s*parseModelQueueConcurrency\(\s*environment\.LINGER_AGENT_MODEL_QUEUE_CONCURRENCY\s*,?\s*\)/.test(
       agentConfig,
@@ -137,47 +145,92 @@ export function checkRound49ModelQueueConcurrencyRatchet(
     !hasAll(gatewayContext, [
       /options\.modelQueueConcurrency\s*===\s*undefined/,
       /validateModelQueueConcurrency\(options\.modelQueueConcurrency\)/,
+    ]) ||
+    !/endpointConcurrency\([\s\S]*?context\.modelQueueConcurrency,\s*endpoint\.runtimeType,?\s*\)/.test(
+      gateway,
+    )
+  ) {
+    addGap(
+      observedGaps,
+      gapMessages,
+      "gateway:runtime-type-and-concurrency-wiring",
+      `${FILES.gateway} must pass both context.modelQueueConcurrency and endpoint.runtimeType into endpointConcurrency().`,
+    );
+  }
+
+  const classifyLocal = fn("queueHelpers", "isLocalProtectedPiEndpoint");
+  const endpointConcurrency = fn("queueHelpers", "endpointConcurrency");
+  if (
+    !hasAll(classifyLocal, [
+      /runtimeType\s*!==\s*undefined\s*&&\s*runtimeType\s*!==\s*["']pi["']/,
+      /models\?\.length\s*&&\s*models\.every\(\(\{\s*link\s*\}\)\s*=>\s*link\s*===\s*["']subscription["']\)/,
+      /targetIsByok\s*\|\|\s*\(!targetIsLocal\s*&&\s*defaultModel\s*&&\s*isByokModelId\(defaultModel\.id\)\)/,
+    ]) ||
+    !hasAll(endpointConcurrency, [
+      /!isLocalProtectedPiEndpoint\(\s*runtimeType,\s*models,\s*localModels,\s*targetModel,?\s*\)/,
+      /return\s+PASSTHROUGH_MODEL_QUEUE_CONCURRENCY/,
     ])
   ) {
     addGap(
       observedGaps,
       gapMessages,
-      "config:validated-wiring",
-      "The environment override must flow through validation into RunnerGateway without an unvalidated bypass (#1810).",
+      "queue:cloud-proxy-passthrough-classification",
+      `${FILES.queueHelpers} must classify all non-Pi, BYOK, and subscription endpoints as PASSTHROUGH_MODEL_QUEUE_CONCURRENCY while reserving concurrency limits for local Pi.`,
     );
   }
 
-  const queue = source("queue");
+  const observe = fn("queue", "observe");
+  const acquire = fn("queue", "acquire");
+  const acquirePassthrough = fn("queue", "#acquirePassthrough");
   const next = fn("queue", "#next");
   const admit = fn("queue", "#admitWaiter");
   const lease = fn("queue", "#lease");
   const botAtCapacity = fn("queue", "#botAtCapacity");
   const releaseBotLease = fn("queue", "#releaseBotLease");
   if (
-    !/readonly\s+#botActive\s*=\s*new\s+Map<string,\s*number>\(\)/.test(
-      queue,
+    !/if\s*\(limit\.range\.passthrough\)\s*return;/.test(observe) ||
+    !/if\s*\(limit\.range\.passthrough\)\s*\{[\s\S]*?return\s+this\.#acquirePassthrough\(/.test(
+      acquire,
     ) ||
-    !/private\s+readonly\s+botDesiredConcurrency\?:\s*number/.test(queue) ||
-    (next.match(/this\.#botAtCapacity\(waiter\)/g) ?? []).length < 2 ||
-    !hasAll(botAtCapacity, [
-      /if\s*\(!waiter\.botId\s*\|\|\s*this\.botDesiredConcurrency\s*===\s*undefined\)/,
-      /active\s*-\s*resumedLease\s*>=\s*this\.botDesiredConcurrency/,
+    !hasAll(acquirePassthrough, [
+      /queuedMs:\s*0/,
+      /return\s+Promise\.resolve\(\)/,
     ])
   ) {
     addGap(
       observedGaps,
       gapMessages,
-      "queue:bot-capacity-admission",
-      `${FILES.queue} must apply the Bot cap on every queue admission path, while allowing a resumed lease to retain its confirmed place (#1810).`,
+      "queue:passthrough-zero-wait-execution",
+      `${FILES.queue} must short-circuit passthrough endpoints in observe() and acquire() with queuedMs: 0 and immediate resume().`,
+    );
+  }
+  if (
+    (next.match(/this\.#botAtCapacity\(waiter\)/g) ?? []).length < 2 ||
+    (next.match(/probeCap\s*\?\?\s*waiterCap\(limit,\s*waiter\)/g) ?? [])
+      .length < 2 ||
+    /this\.botDesiredConcurrency\s*!==\s*undefined\s*\?\s*limit\.value/.test(
+      next,
+    ) ||
+    !hasAll(botAtCapacity, [
+      /if\s*\(!waiter\.botId\s*\|\|\s*this\.botDesiredConcurrency\s*===\s*undefined\)/,
+      /active\s*>=\s*this\.botDesiredConcurrency/,
+    ])
+  ) {
+    addGap(
+      observedGaps,
+      gapMessages,
+      "queue:local-pi-consistent-caps",
+      `${FILES.queue} must use unified waiterCap(limit, waiter) and clean Bot capacity checks on protected local Pi lanes.`,
     );
   }
   if (
     !hasAll(admit, [
-      /if\s*\(next\.botId\s*&&\s*next\.resumeLeaseId\s*===\s*undefined\)/,
+      /if\s*\(next\.botId\)/,
       /this\.#botActive\.set\(/,
       /\(this\.#botActive\.get\(next\.botId\)\s*\?\?\s*0\)\s*\+\s*1/,
     ]) ||
-    !/this\.#releaseBotLease\(work\.botId\)/.test(lease) ||
+    (lease.match(/this\.#releaseBotLease\(work\.botId\)/g) ?? []).length < 2 ||
+    !/let\s+botLeaseHeld\s*=\s*Boolean\(work\.botId\)/.test(lease) ||
     !hasAll(releaseBotLease, [
       /const\s+active\s*=\s*\(this\.#botActive\.get\(botId\)\s*\?\?\s*1\)\s*-\s*1/,
       /if\s*\(active\s*>\s*0\)\s*this\.#botActive\.set\(botId,\s*active\)/,
@@ -187,36 +240,8 @@ export function checkRound49ModelQueueConcurrencyRatchet(
     addGap(
       observedGaps,
       gapMessages,
-      "queue:bot-lease-accounting",
-      `${FILES.queue} must count only new Bot leases, release exactly once after completion, and delete zero-count entries (#1810).`,
-    );
-  }
-  if (
-    !/this\.refreshComputer\(state\.endpoint\.computerId\)/.test(lease) ||
-    !/this\.#drain\(state\)/.test(lease)
-  ) {
-    addGap(
-      observedGaps,
-      gapMessages,
-      "queue:bot-capacity-release-wakes-waiters",
-      `${FILES.queue} lease completion must drain the lane and re-evaluate other endpoint lanes after Bot capacity is released (#1810).`,
-    );
-  }
-
-  const endpointConcurrency = fn("queueHelpers", "endpointConcurrency");
-  if (
-    !hasAll(endpointConcurrency, [
-      /models\?\.length\s*&&\s*models\.every\(\(\{\s*link\s*\}\)\s*=>\s*link\s*===\s*["']subscription["']\)/,
-      /targetIsByok\s*\|\|\s*\(!targetIsLocal\s*&&\s*defaultModel\s*&&\s*isByokModelId\(defaultModel\.id\)\)/,
-      /targetIsLocal\)/,
-      /apiModelQueueConcurrency\(apiInitialConcurrency\)/,
-    ])
-  ) {
-    addGap(
-      observedGaps,
-      gapMessages,
-      "queue:endpoint-classification",
-      `${FILES.queueHelpers} endpointConcurrency must preserve separate subscription, BYOK, local-model, and API fallback policies (#1810).`,
+      "queue:local-pi-suspend-releases-bot-lease",
+      `${FILES.queue} must release Bot lease accounting on performSuspend() and finish() without leaking or double-decrementing.`,
     );
   }
 
@@ -238,33 +263,56 @@ export function checkRound49ModelQueueConcurrencyRatchet(
       observedGaps,
       gapMessages,
       "queue:all-model-lanes-bind-bot",
-      "Model invocation, Run operation, and session compaction acquisitions must all carry their owning Bot identity into ModelQueue (#1810).",
+      "Model invocation, Run operation, and session compaction acquisitions must all carry their owning Bot identity into ModelQueue.",
     );
   }
 
-  const admissionBlock = fn("queueHealth", "buildModelQueueAdmissionBlock");
-  const healthBuilder = fn("queueHealth", "buildModelQueueHealth");
-  const summary = fn("queueHealth", "buildModelQueueHealthSummary");
+  const canAdmit = fn("hostAdmission", "canAdmit");
+  const shouldDefer = fn("hostAdmission", "shouldDeferForHostPressure");
+  const daemonPolicy = source("daemonPolicy");
+  const daemonPressure = source("daemonPressure");
+  const desktopWire = source("desktopWire");
+  const webPolicyClient = source("webPolicyClient");
   if (
-    !hasAll(admissionBlock, [
-      /input\.desiredConcurrency\s*!==\s*undefined/,
-      /firstWaiter\.botId\s*!==\s*undefined/,
-      /botActive\s*>=\s*input\.desiredConcurrency/,
-      /firstWaiter\.isResume\s*\?\s*1\s*:\s*0/,
+    !hasAll(canAdmit, [
+      /work\.passthrough\s*===\s*true/,
+      /work\.runtimeType\s*!==\s*undefined\s*&&\s*work\.runtimeType\s*!==\s*["']pi["']/,
+      /return\s*\{\s*allowed:\s*true\s*\}/,
     ]) ||
-    !hasAll(healthBuilder, [
-      /\.\.\.\(waiter\.botId\s*\?\s*\{\s*botId:\s*waiter\.botId\s*\}\s*:\s*\{\}\)/,
-      /desiredConcurrency:\s*options\.desiredConcurrency/,
-      /botActive:\s*options\.botActive/,
-    ]) ||
-    !/lanes\.slice\(0,\s*128\)/.test(summary) ||
-    !/waiting_items:\s*state\?\.waiting\s*\?\?\s*\[\]/.test(summary)
+    !/if\s*\(!gate\s*\|\|\s*endpoint\.runtimeType\s*!==\s*["']pi["']\)\s*return\s*false;/.test(
+      shouldDefer,
+    ) ||
+    !/PressureStaggerEnabled:\s*false/.test(daemonPolicy) ||
+    !/StaggerEnabled:\s*false/.test(daemonPressure) ||
+    !/raw\.pressure_stagger_enabled\s*\?\?\s*false/.test(desktopWire) ||
+    !/pressureStaggerEnabled:\s*false/.test(webPolicyClient)
   ) {
     addGap(
       observedGaps,
       gapMessages,
-      "health:bounded-bot-aware-projection",
-      `${FILES.queueHealth} must expose Bot-aware admission state while keeping the health lane list bounded and waiting items projected through the safe view (#1810).`,
+      "host-admission:cloud-exempt-and-stagger-default-off",
+      "Host memory pressure staggering must default to false across Go, Desktop, and Web and never defer cloud/proxy runtimes.",
+    );
+  }
+
+  const healthBuilder = fn("queueHealth", "buildModelQueueHealth");
+  const summary = fn("queueHealth", "buildModelQueueHealthSummary");
+  if (
+    !hasAll(healthBuilder, [
+      /const\s+passthrough\s*=\s*Boolean\(limit\.range\.passthrough\)/,
+      /admissionLimit\(/,
+    ]) ||
+    !hasAll(summary, [
+      /const\s+mode\s*=\s*passthrough\s*\?\s*\(["']passthrough["']\s+as\s+const\)\s*:\s*\(["']protected["']\s+as\s+const\)/,
+      /lanes\.slice\(0,\s*128\)/,
+      /waiting_items:\s*passthrough\s*\?\s*\[\]\s*:\s*\(state\?\.waiting\s*\?\?\s*\[\]\)/,
+    ])
+  ) {
+    addGap(
+      observedGaps,
+      gapMessages,
+      "health:passthrough-mode-projection-and-bounded-controls",
+      `${FILES.queueHealth} must emit explicit passthrough/protected mode, zero waiting for passthrough lanes, and admissionLimit-aligned local Pi caps.`,
     );
   }
 
@@ -284,7 +332,7 @@ export function checkRound49ModelQueueConcurrencyRatchet(
         observedGaps,
         gapMessages,
         `controls:${method}:runtime-and-lane-resolution`,
-        `${FILES.gateway} ${method} must reject unsupported runtimes and resolve the same queue lane before acting (#1810).`,
+        `${FILES.gateway} ${method} must reject unsupported runtimes and resolve the same queue lane before acting.`,
       );
     }
   }
@@ -309,7 +357,27 @@ export function checkRound49ModelQueueConcurrencyRatchet(
       observedGaps,
       gapMessages,
       "controls:bounded-endpoint-and-key-input",
-      `${FILES.routes} queue health/control routes must bound and sanitize endpoint identifiers and cancellation keys (#1810).`,
+      `${FILES.routes} queue health/control routes must bound and sanitize endpoint identifiers and cancellation keys.`,
+    );
+  }
+
+  const webCapsule = source("webCapsule");
+  const webTopology = source("webTopology");
+  if (
+    !/showLocalWaitStage\s*\?\s*\[\{\s*id:\s*0\s+as\s+const,\s*label:\s*t\(m\.phaseQueued\)\s*\}\]\s*:\s*\[\]/.test(
+      webCapsule,
+    ) ||
+    !hasAll(webTopology, [
+      /passthroughLanes/,
+      /protectedLocalLanes/,
+      /topology-passthrough-summary/,
+    ])
+  ) {
+    addGap(
+      observedGaps,
+      gapMessages,
+      "web:three-stage-stepper-and-topology-separation",
+      "Web UI must default the live-run stepper to 3 stages without a permanent Queued step and separate cloud/proxy passthrough from local Pi protection in Topology.",
     );
   }
 
@@ -321,7 +389,7 @@ export function checkRound49ModelQueueConcurrencyRatchet(
     allowedLegacyGaps,
     violationMessages: gapMessages,
     ratchetReason: (gap) =>
-      `ModelQueue concurrency and visibility invariant must remain locked: ${gap}.`,
+      `Cloud passthrough / local Pi ModelQueue invariant must remain locked: ${gap}.`,
   });
   return {
     id: GUARD_ID,

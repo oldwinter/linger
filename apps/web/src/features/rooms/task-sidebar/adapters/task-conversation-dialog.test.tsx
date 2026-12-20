@@ -318,12 +318,14 @@ describe("Task conversation native history", () => {
     await tick(1);
     expect(screen.getByText("First native entry")).toBeVisible();
     expect(screen.getByTestId("task-run-header-status")).toHaveTextContent(
-      "Queued · 2 ahead",
+      "Waiting for local model · 2 ahead",
     );
     expect(screen.queryByRole("img", { name: "Agent working" })).toBeNull();
     // Only the single middle run-header status is rendered (no duplicate bottom notice).
     expect(screen.queryByTestId("task-live-status-notice")).toBeNull();
-    expect(screen.getAllByText("Queued · 2 ahead")).toHaveLength(1);
+    expect(
+      screen.getAllByText("Waiting for local model · 2 ahead"),
+    ).toHaveLength(1);
   });
 
   it("keeps an unconfirmed native message delivery as a command when yielded instead of marking it delivered", async () => {
@@ -385,7 +387,7 @@ describe("Task conversation native history", () => {
     });
     await tick(1);
     expect(screen.getByTestId("task-run-header-status")).toHaveTextContent(
-      "Queued · 1 ahead",
+      "Waiting for local model · 1 ahead",
     );
     // Unconfirmed message delivery stays rendered as a command, never as delivered message output.
     expect(
@@ -553,9 +555,11 @@ describe("Task conversation native history", () => {
     // Queue count 4 comes exclusively from the newly fetched ordinal-3 event (not summary's 1),
     // and renders once in the run header without duplicating a bottom notice.
     expect(screen.getByTestId("task-run-header-status")).toHaveTextContent(
-      "Queued · 4 ahead",
+      "Waiting for local model · 4 ahead",
     );
-    expect(screen.getAllByText("Queued · 4 ahead")).toHaveLength(1);
+    expect(
+      screen.getAllByText("Waiting for local model · 4 ahead"),
+    ).toHaveLength(1);
   });
 
   it("stops working indicators when cached events already contain a terminal stopped event", async () => {
@@ -642,7 +646,7 @@ describe("Task conversation native history", () => {
     });
     await tick(1);
     expect(screen.getByTestId("task-run-header-status")).toHaveTextContent(
-      "Queued · 1 ahead",
+      "Waiting for local model · 1 ahead",
     );
     expect(screen.queryByTestId("activity-elapsed-bar")).toBeNull();
   });
@@ -738,9 +742,9 @@ describe("Task conversation native history", () => {
 
     const notice = await screen.findByTestId("task-live-status-notice");
     expect(notice).toHaveAttribute("data-task-status", "pending");
-    expect(notice).toHaveTextContent("Queued");
+    expect(notice).toHaveTextContent("Waiting for local model");
     // Only the single middle notice renders (no duplicate title pill).
-    expect(screen.getAllByText("Queued")).toHaveLength(1);
+    expect(screen.getAllByText("Waiting for local model")).toHaveLength(1);
   });
 
   it("does not duplicate Needs approval when execution is unavailable and summary is waiting_for_approval", async () => {

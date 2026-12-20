@@ -102,7 +102,7 @@ export const activityPanelMessages = defineMessages("activityPanel", {
   turnWaterfallHide: "Hide timings",
   turnWaterfallAria: "Tool call duration waterfall",
   turnPhaseWaterfallAria: "Turn phase latency waterfall",
-  turnPhaseQueuePrep: "Queue / Prep",
+  turnPhaseQueuePrep: "Startup / Prep",
   turnPhaseTtft: "TTFT",
   turnPhaseFirstBlock: "First block",
   turnPhaseFirstItem: "First item",

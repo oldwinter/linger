@@ -3448,7 +3448,10 @@ describe("Runtime activity path", () => {
         ],
         [
           { type: "status.changed", status: "queued" },
-          localized("Queued · 3 ahead", m.queuedAhead.replace("{count}", "3")),
+          localized(
+            "Waiting for local model · 3 ahead",
+            m.queuedAhead.replace("{count}", "3"),
+          ),
         ],
         [
           { type: "status.changed", status: "queued", queue_ahead: 0 },
@@ -3461,7 +3464,10 @@ describe("Runtime activity path", () => {
             title: "Internal queue title",
             queue_ahead: 2,
           },
-          localized("Queued · 2 ahead", m.queuedAhead.replace("{count}", "2")),
+          localized(
+            "Waiting for local model · 2 ahead",
+            m.queuedAhead.replace("{count}", "2"),
+          ),
         ],
         [
           {
@@ -3479,7 +3485,10 @@ describe("Runtime activity path", () => {
             stage: "yielded",
             queue_ahead: 2,
           },
-          localized("Queued · 2 ahead", m.queuedAhead.replace("{count}", "2")),
+          localized(
+            "Waiting for local model · 2 ahead",
+            m.queuedAhead.replace("{count}", "2"),
+          ),
         ],
         [
           { type: "status.changed", status: "waiting_background" },
@@ -3656,13 +3665,13 @@ describe("Runtime activity path", () => {
       <RuntimeActivityPath records={records} queueAhead={3} embedded />,
     );
     // Yielded status without an event-level queue_ahead must not inherit stale runStatus.queue_ahead.
-    expect(screen.getByText("Queued")).toBeVisible();
-    expect(screen.queryByText("Queued · 3 ahead")).toBeNull();
+    expect(screen.getByText("Waiting for local model")).toBeVisible();
+    expect(screen.queryByText("Waiting for local model · 3 ahead")).toBeNull();
     expect(screen.queryByLabelText("In progress")).toBeNull();
     expect(container.querySelector(".animate-spin")).toBeNull();
     expect(screen.getAllByText("Unconfirmed")).toHaveLength(2);
 
-    // Embedded task activity renders Queued (never Starting) in soft warning tone when queued without count.
+    // Embedded task activity renders Waiting for local model (never Starting) in soft warning tone when queued without count.
     rerender(
       <RuntimeActivityPath
         records={[record("1", { type: "status.changed", status: "queued" })]}
@@ -3670,7 +3679,7 @@ describe("Runtime activity path", () => {
         useTaskQueueStatus
       />,
     );
-    const taskQueuedNotice = screen.getByText("Queued");
+    const taskQueuedNotice = screen.getByText("Waiting for local model");
     expect(taskQueuedNotice).toBeVisible();
     expect(screen.queryByText("Starting")).toBeNull();
     expect(taskQueuedNotice.closest("span.text-app-warning")).not.toBeNull();
@@ -3679,14 +3688,14 @@ describe("Runtime activity path", () => {
     rerender(
       <RuntimeActivityPath
         records={[]}
-        emptyLiveStatus="Queued"
+        emptyLiveStatus="Waiting for local model"
         emptyLiveStatusWarning
         startedAt="2026-10-09T09:00:00Z"
         embedded
         useTaskQueueStatus
       />,
     );
-    expect(screen.getByText("Queued")).toBeVisible();
+    expect(screen.getByText("Waiting for local model")).toBeVisible();
     expect(screen.queryByTestId("activity-elapsed-bar")).toBeNull();
 
     // hideWaitingStatusNotice suppresses duplicate queued/loading notices while keeping prior steps paused.
@@ -3698,7 +3707,7 @@ describe("Runtime activity path", () => {
         useTaskQueueStatus
       />,
     );
-    expect(screen.queryByText("Queued")).toBeNull();
+    expect(screen.queryByText("Waiting for local model")).toBeNull();
     expect(screen.getAllByText("Unconfirmed")).toHaveLength(2);
     expect(screen.queryByLabelText("In progress")).toBeNull();
 
