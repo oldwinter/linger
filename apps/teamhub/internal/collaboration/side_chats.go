@@ -899,18 +899,6 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	return sideChatSummaryFromGetRow(summaryRow), nil
 }
 
-// UpdateSideChat renames, archives, restores, promotes, or adjusts the
-// reasoning effort override of a Side Chat or caller-owned /btw Side Cabin.
-func (s *Service) UpdateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest) (httpapi.SideChatSummary, error) {
-	return s.updateSideChat(ctx, accountID, roomID, sideChatID, request, "")
-}
-
-// UpdateSideChatWithOperationID is the Agent facade's idempotent update path.
-// The replay receipt commits in the same transaction as the Room mutation.
-func (s *Service) UpdateSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error) {
-	return s.updateSideChat(ctx, accountID, roomID, sideChatID, request, strings.TrimSpace(operationID))
-}
-
 func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatUpdateRequest, operationID string) (httpapi.SideChatSummary, error) {
 	promote := false
 	if request.Promote != nil {
@@ -1073,18 +1061,6 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 	return summary, nil
 }
 
-// DeleteSideChat deletes a caller-owned stealth /btw Side Cabin. Non-owners
-// and mismatched parent/side-chat IDs always receive pgx.ErrNoRows (404).
-func (s *Service) DeleteSideChat(ctx context.Context, accountID, roomID, sideChatID string) error {
-	return s.deleteSideChat(ctx, accountID, roomID, sideChatID, "")
-}
-
-// DeleteSideChatWithOperationID is the Agent facade's idempotent destructive
-// path. The confirmation executor calls this only after TOCTOU validation.
-func (s *Service) DeleteSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID, operationID string) error {
-	return s.deleteSideChat(ctx, accountID, roomID, sideChatID, strings.TrimSpace(operationID))
-}
-
 func (s *Service) deleteSideChat(ctx context.Context, accountID, roomID, sideChatID, operationID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1131,21 +1107,6 @@ func (s *Service) deleteSideChat(ctx context.Context, accountID, roomID, sideCha
 		return err
 	}
 	return tx.Commit(ctx)
-}
-
-// RecapSideChat posts a concise conclusion from a Side Chat or stealth /btw Side
-// Cabin back into its parent Room. When steer=true, it posts as the Human caller
-// and enforces all #650 steer security boundaries without bypass.
-func (s *Service) RecapSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest) (httpapi.SideChatRecapResult, error) {
-	return s.recapSideChat(ctx, accountID, roomID, sideChatID, request, "")
-}
-
-// RecapSideChatWithOperationID is the Agent facade's idempotent recap path.
-// The committed message is recorded before the transaction commits, so a
-// retry never posts a second recap. Steer delivery metadata is best-effort on
-// replay because the queue outcome is resolved after the database commit.
-func (s *Service) RecapSideChatWithOperationID(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest, operationID string) (httpapi.SideChatRecapResult, error) {
-	return s.recapSideChat(ctx, accountID, roomID, sideChatID, request, strings.TrimSpace(operationID))
 }
 
 func (s *Service) recapSideChat(ctx context.Context, accountID, roomID, sideChatID string, request httpapi.SideChatRecapRequest, operationID string) (httpapi.SideChatRecapResult, error) {

@@ -189,7 +189,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
       "[<room-id>] [--room-id <room-id>] [--include-archived] [--ephemeral <exclude|only|include>] [--kind <standard|btw>] [flags]",
     ],
     arguments: [
-      "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
+      "[<room-id>]  Optional Room ID; active Room context is used when omitted.",
     ],
     options: {
       "--room-id": commonRoomOption,
@@ -276,7 +276,7 @@ export const sideChatCommandDefinitions: readonly CommandDefinition[] = [
       "[<room-id>] [--room-id <room-id>] [--kind <standard|btw>] [flags]",
     ],
     arguments: [
-      "[<room-id>]  Optional Room ID; defaults to the current Room context when omitted.",
+      "[<room-id>]  Optional Room ID; active Room context is used when omitted.",
     ],
     options: {
       "--room-id": commonRoomOption,
