@@ -319,8 +319,9 @@ export function CitationProvenancePopover({
             aria-label={t(expanded ? m.toggleCollapseAria : m.toggleExpandAria)}
             className="inline-flex min-h-7 shrink-0 items-center rounded-lg border border-app-border/55 bg-app-surface-soft/35 px-2 py-0.5 text-[11px] font-medium leading-4 tabular-nums text-app-muted transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] motion-reduce:transition-none"
             data-testid="citations-overflow-pill"
+            data-voice-close={expanded ? "" : undefined}
             data-voice-risk="never"
-            onClick={() => setExpanded(true)}
+            onClick={() => setExpanded((current) => !current)}
             type="button"
           >
             {t(m.moreSources, { count: overflowCount })}
