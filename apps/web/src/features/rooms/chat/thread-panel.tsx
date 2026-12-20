@@ -46,7 +46,11 @@ import { useT } from "@/i18n/use-translation";
 
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
 import { RoomArchivedBanner } from "../room-archived-banner";
-import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
+import {
+  noopOpenPanelTab,
+  RoomChromeProvider,
+  useRoomOutletContext,
+} from "../room-connectivity";
 
 import { createRoomCardDecisionController } from "../cards/room-card-decision-controller";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
@@ -208,11 +212,29 @@ function ThreadPanelContent({
     onRoomResolved?.(threadRoomId);
   }, [onRoomResolved, threadRoomId]);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const { openPanelTab, openRoomSearch } = useRoomOutletContext();
+  const roomOutletContext = useRoomOutletContext();
+  const { openPanelTab, openRoomSearch } = roomOutletContext;
   // The Thread Room is searched like a Room; the chip says which Thread by the
   // Message that started it, the same title the panel's tab carries.
   const threadTitle = panelTabTitle(markdownPlainText(rootMessage.raw_message));
   const composerRef = useRef<MessageComposerHandle>(null);
+  const insertThreadComposerDraft = useCallback(
+    (text: string) => {
+      if (!participating || !composerRef.current) return false;
+      composerRef.current.restoreDraft({ body: text });
+      return true;
+    },
+    [participating],
+  );
+  const threadOutletContext = useMemo(
+    () => ({
+      ...roomOutletContext,
+      insertComposerDraft: participating
+        ? insertThreadComposerDraft
+        : undefined,
+    }),
+    [insertThreadComposerDraft, participating, roomOutletContext],
+  );
   const composerFocusRequested =
     useSyncExternalStore(
       subscribeThreadComposerFocus,
@@ -708,56 +730,59 @@ function ThreadPanelContent({
           />
         </div>
       </header>
-      <MessageSkillOpenProvider onOpenSkill={setInspectedSkill}>
-        <ThreadTimeline
-          agentWorking={threadAgentWorking}
-          canLoadEarlier={messagesQuery.hasNextPage}
-          currentActorId={currentActorId}
-          hasPending={conversation.pendingMessages.length > 0}
-          isError={messagesQuery.isError}
-          loadingEarlier={messagesQuery.isFetchingNextPage}
-          onLoadEarlier={() => void loadEarlierReplies()}
-          onRetry={() => void messagesQuery.refetch()}
-          onRetryOpen={retryOpenThread}
-          openError={threadOpenError}
-          opening={threadOpening}
-          pendingAnchors={conversation.pendingMessages}
-          renderMessage={renderMessage}
-          renderPendingMessage={(clientId, index, hasLeadingNotice) => {
-            const message = pendingRepliesById.get(clientId);
-            if (!message) return null;
-            return (
-              <PendingMessageRow
-                actorId={currentActorId}
-                actorName={
-                  rowContext.actorDisplayNames[currentActorId ?? ""] ??
-                  t(commonMessages.you)
-                }
-                directAgentPeer={directPeer}
-                message={message}
-                onCancel={conversation.delivery.cancelMessage}
-                onOpenProfile={onOpenProfile}
-                onRestoreToDraft={handleRestorePendingReply}
-                onRetry={conversation.delivery.retryMessage}
-                startsGroup={
-                  hasLeadingNotice ||
-                  (index === 0 && replies.at(-1)?.author.id !== currentActorId)
-                }
-              />
-            );
-          }}
-          replies={presentedReplies}
-          rootMessage={presentedRoot}
-          terminalRunNotices={threadTerminalRunConfig}
-          timeline={timeline}
-        >
-          {parentRoom.data?.participation === "left" ? (
-            <ChatTimelineNotice role="status">
-              {t(chatMessages.leftRoom)}
-            </ChatTimelineNotice>
-          ) : null}
-        </ThreadTimeline>
-      </MessageSkillOpenProvider>
+      <RoomChromeProvider value={threadOutletContext}>
+        <MessageSkillOpenProvider onOpenSkill={setInspectedSkill}>
+          <ThreadTimeline
+            agentWorking={threadAgentWorking}
+            canLoadEarlier={messagesQuery.hasNextPage}
+            currentActorId={currentActorId}
+            hasPending={conversation.pendingMessages.length > 0}
+            isError={messagesQuery.isError}
+            loadingEarlier={messagesQuery.isFetchingNextPage}
+            onLoadEarlier={() => void loadEarlierReplies()}
+            onRetry={() => void messagesQuery.refetch()}
+            onRetryOpen={retryOpenThread}
+            openError={threadOpenError}
+            opening={threadOpening}
+            pendingAnchors={conversation.pendingMessages}
+            renderMessage={renderMessage}
+            renderPendingMessage={(clientId, index, hasLeadingNotice) => {
+              const message = pendingRepliesById.get(clientId);
+              if (!message) return null;
+              return (
+                <PendingMessageRow
+                  actorId={currentActorId}
+                  actorName={
+                    rowContext.actorDisplayNames[currentActorId ?? ""] ??
+                    t(commonMessages.you)
+                  }
+                  directAgentPeer={directPeer}
+                  message={message}
+                  onCancel={conversation.delivery.cancelMessage}
+                  onOpenProfile={onOpenProfile}
+                  onRestoreToDraft={handleRestorePendingReply}
+                  onRetry={conversation.delivery.retryMessage}
+                  startsGroup={
+                    hasLeadingNotice ||
+                    (index === 0 &&
+                      replies.at(-1)?.author.id !== currentActorId)
+                  }
+                />
+              );
+            }}
+            replies={presentedReplies}
+            rootMessage={presentedRoot}
+            terminalRunNotices={threadTerminalRunConfig}
+            timeline={timeline}
+          >
+            {parentRoom.data?.participation === "left" ? (
+              <ChatTimelineNotice role="status">
+                {t(chatMessages.leftRoom)}
+              </ChatTimelineNotice>
+            ) : null}
+          </ThreadTimeline>
+        </MessageSkillOpenProvider>
+      </RoomChromeProvider>
       {inspectedSkill ? (
         <Suspense fallback={null}>
           <LazySkillReferenceModal
@@ -789,6 +814,7 @@ function ThreadPanelContent({
           items={queuedMessages.visibleItems}
           onCancel={queuedMessages.cancelMessage}
           onDismissError={queuedMessages.dismissError}
+          onRestoreDraft={insertThreadComposerDraft}
           onSteer={queuedMessages.steerMessage}
           pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
           showTargetAgents={parentRoom.data?.kind !== "direct"}

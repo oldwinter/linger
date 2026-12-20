@@ -10,6 +10,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
+import type { QueuedMessageCancelOutcome } from "../recovery-lingerx/queued-withdraw-recovery";
 import {
   roomMessagesQueryKey,
   roomQueuedMessagesQueryKey,
@@ -21,6 +22,7 @@ import { composerMessages } from "./composer.messages";
 const EMPTY_QUEUED_MESSAGES: readonly TeamHubRoomQueuedMessage[] = [];
 const EMPTY_RUN_STATUSES: readonly TeamHubRunStatus[] = [];
 
+export type { QueuedMessageCancelOutcome };
 export type QueuedMessagePendingAction = "steer" | "cancel";
 
 /**
@@ -179,9 +181,9 @@ export function useRoomQueuedMessages({
   );
 
   const cancelMessage = useCallback(
-    async (messageId: string) => {
+    async (messageId: string): Promise<QueuedMessageCancelOutcome> => {
       const targetRoomId = roomId;
-      if (!targetRoomId) return;
+      if (!targetRoomId) return "failed";
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -194,23 +196,29 @@ export function useRoomQueuedMessages({
             { params: { path: { roomId: targetRoomId, messageId } } },
           ),
         );
-        if (
-          activeRoomRef.current === targetRoomId &&
-          result?.status === "already_claimed"
-        ) {
+        if (activeRoomRef.current !== targetRoomId) {
+          await refreshAfterMutation(false, targetRoomId);
+          return "stale_room";
+        }
+        if (result?.status === "already_claimed") {
           setActionError(
             translate(composerMessages.queuedMessageAlreadyClaimed),
           );
+          await refreshAfterMutation(false, targetRoomId);
+          return "already_claimed";
         }
         await refreshAfterMutation(false, targetRoomId);
+        return result?.status === "not_queued" ? "not_queued" : "canceled";
       } catch (cause) {
-        if (activeRoomRef.current === targetRoomId) {
-          setActionError(
-            cause instanceof Error && cause.message.trim()
-              ? cause.message
-              : translate(composerMessages.queuedMessageActionFailed),
-          );
+        if (activeRoomRef.current !== targetRoomId) {
+          return "stale_room";
         }
+        setActionError(
+          cause instanceof Error && cause.message.trim()
+            ? cause.message
+            : translate(composerMessages.queuedMessageActionFailed),
+        );
+        return "failed";
       } finally {
         if (activeRoomRef.current === targetRoomId) {
           setPendingActionByMessageId((prev) => {

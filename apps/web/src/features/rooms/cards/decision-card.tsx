@@ -81,10 +81,12 @@ import {
   GraduatedAutonomyBanner,
 } from "./graduated-autonomy-banner";
 import { graduatedAutonomyMessages } from "./graduated-autonomy.messages";
-import type {
-  DecisionMessageCard,
-  RoomCardDecision,
+import {
+  type DecisionMessageCard,
+  type RoomCardDecision,
 } from "./room-message-card-contract";
+import { ExpiredApprovalRerequestButton } from "../recovery-lingerx/expired-approval-rerequest-button";
+import { useRoomOutletContext } from "../room-connectivity";
 
 export type { DecisionMessageCard };
 
@@ -309,6 +311,7 @@ function ApprovalDecision({
 }: DecisionCardProps) {
   const translation = useTranslation();
   const { t } = translation;
+  const { insertComposerDraft } = useRoomOutletContext();
   const { now, refreshNow } = useDecisionClock(card);
   const [open, setOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -334,6 +337,14 @@ function ApprovalDecision({
       : undefined;
   const canDecide =
     state === "pending" &&
+    Boolean(currentActorId) &&
+    (isCliAction
+      ? Boolean(cliActionView) && currentActorId === card.decision_owner?.id
+      : currentActorId === card.decision_owner?.id ||
+        (roomCreation && Boolean(roomMemberDecisionAllowed)));
+  const canRerequestExpired =
+    state === "expired" &&
+    typeof insertComposerDraft === "function" &&
     Boolean(currentActorId) &&
     (isCliAction
       ? Boolean(cliActionView) && currentActorId === card.decision_owner?.id
@@ -692,13 +703,22 @@ function ApprovalDecision({
             />
           )
         ) : done ? (
-          <div className="flex min-w-0 items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
             <CardDone icon={done.icon} text={done.text} tone={done.tone} />
             {card.room_creation?.created_room_id ? (
               <div className="shrink-0 pr-2 pb-1">
                 <OpenCreatedRoomLink
                   roomId={card.room_creation.created_room_id}
                   tenantId={tenantId}
+                />
+              </div>
+            ) : canRerequestExpired && insertComposerDraft ? (
+              <div className="shrink-0 pr-1 pb-1">
+                <ExpiredApprovalRerequestButton
+                  card={card}
+                  insertComposerDraft={insertComposerDraft}
+                  isCliAction={isCliAction}
+                  summaryTitle={summary.title}
                 />
               </div>
             ) : null}

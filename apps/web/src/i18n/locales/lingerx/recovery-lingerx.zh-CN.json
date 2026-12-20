@@ -1,0 +1,29 @@
+{
+  "recoveryLingerx": {
+    "draftAgentChange": "刚才关于「{title}」的 Agent 修改确认已过期，请按最新变更重新发起一次确认。",
+    "draftCliAction": "刚才的高危操作确认「{title}」已过期且未执行。如需继续，请先生成新的确认卡片供我核对。",
+    "draftConnectorWrite": "刚才关于「{title}」的确认已过期，请按最新内容重新发起一次确认。",
+    "draftExternalAccess": "刚才关于「{title}」的外部访问请求已过期，请重新发起一次以便我核对。",
+    "draftGeneric": "刚才关于「{title}」的请求已过期，请重新发起一次以便我核对。",
+    "draftRoomCreation": "刚才关于「{title}」的创建 Room 请求已过期，请重新发起一次以便我核对。",
+    "draftRuntimePermission": "刚才「{title}」的权限请求已过期，如果仍需要执行，请重新发起一次权限确认。",
+    "fallbackCardTitle": "此项操作",
+    "queuedFallbackCopiedToast": "已复制撤回内容。",
+    "queuedFallbackCopyAction": "复制原文",
+    "queuedFallbackCopyFailedToast": "未能复制撤回内容。",
+    "queuedFallbackDismissAria": "关闭撤回内容暂存提示",
+    "queuedFallbackNotice": "已撤回排队消息（当前无法写入输入框）：{preview}",
+    "queuedRestoredToDraftToast": "已撤回排队消息，原文已放回输入框。",
+    "queuedWithdrawAria": "撤回排队消息并放回输入框：{preview}",
+    "queuedWithdrawHint": "在 Agent 接收前撤回，并将原文无损放回输入框",
+    "queuedWithdrawHintExpert": "在 Agent 接收前撤回，并追加到输入框草稿（保留已有内容）",
+    "queuedWithdrawLabel": "撤回并放回输入框",
+    "rerequestAction": "重新发起",
+    "rerequestActionAria": "在输入框准备重新发起「{title}」的草稿",
+    "rerequestHint": "仅填入输入框草稿，不会自动发送，发送后需重新确认",
+    "rerequestHintExpert": "仅填入输入框草稿，不会自动发送；发送后将生成新的确认卡片（原载荷锁不复用）",
+    "rerequestPlacedAction": "已放回输入框",
+    "rerequestToastPlaced": "已将重提草稿放入输入框，核对后即可发送。",
+    "rerequestToastUnavailable": "当前无法写入输入框，请稍后手动补充发送。"
+  }
+}

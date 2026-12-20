@@ -1,8 +1,10 @@
 import {
+  ArrowTurnBackwardIcon,
   Cancel01Icon,
   Clock01Icon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -10,6 +12,13 @@ import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomQueuedMessage } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import type {
+  QueuedWithdrawFallbackEntry,
+  recoveryLingerxMessages,
+} from "../recovery-lingerx/expired-approval-rerequest-button";
+import type { QueuedMessageCancelOutcome } from "../recovery-lingerx/queued-withdraw-recovery";
+import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
 import type { QueuedMessagePendingAction } from "./use-room-queued-messages";
 
@@ -19,8 +28,11 @@ interface QueuedMessagesBarProps {
   canManageAll?: boolean;
   currentActorId?: string;
   items: readonly TeamHubRoomQueuedMessage[];
-  onCancel: (messageId: string) => Promise<void> | void;
+  onCancel: (
+    messageId: string,
+  ) => Promise<void | QueuedMessageCancelOutcome> | void;
   onDismissError?: () => void;
+  onRestoreDraft?: (text: string) => boolean;
   onSteer: (messageId: string) => Promise<void> | void;
   pendingActionByMessageId?: Readonly<
     Record<string, QueuedMessagePendingAction>
@@ -28,10 +40,13 @@ interface QueuedMessagesBarProps {
   showTargetAgents?: boolean;
 }
 
+const loadRecoveryModule = () =>
+  import("../recovery-lingerx/expired-approval-rerequest-button");
+
 /**
  * Compact strip rendered above the message composer while one or more Human
  * conversation Messages are queued behind an active Agent Run, offering
- * one-click promotion to steer or safe withdrawal before claim.
+ * one-click promotion to steer or safe withdrawal back to the composer draft.
  */
 export function QueuedMessagesBar({
   actionError,
@@ -41,13 +56,77 @@ export function QueuedMessagesBar({
   items,
   onCancel,
   onDismissError,
+  onRestoreDraft,
   onSteer,
   pendingActionByMessageId = {},
   showTargetAgents = false,
 }: QueuedMessagesBarProps) {
   const t = useT();
+  const outletContext = useRoomOutletContext();
+  const restoreDraft = onRestoreDraft ?? outletContext.insertComposerDraft;
+  const expertMode = useInterfaceMode()?.simple === false;
+  const cancelingIdsRef = useRef(new Set<string>());
+  const restoredIdsRef = useRef(new Set<string>());
+  const [recoveryMsgs, setRecoveryMsgs] = useState<
+    typeof recoveryLingerxMessages | null
+  >(null);
+  const [fallback, setFallback] = useState<QueuedWithdrawFallbackEntry | null>(
+    null,
+  );
   const safeItems = Array.isArray(items) ? items : [];
-  if (safeItems.length === 0 && !actionError) return null;
+  const hasItems = safeItems.length > 0;
+
+  useEffect(() => {
+    if (!hasItems || recoveryMsgs) return;
+    let cancelled = false;
+    async function loadMessages() {
+      try {
+        const mod = await loadRecoveryModule();
+        if (!cancelled) setRecoveryMsgs(mod.recoveryLingerxMessages);
+      } catch {
+        // Fallback labels remain active if dynamic import fails.
+      }
+    }
+    void loadMessages();
+    return () => {
+      cancelled = true;
+    };
+  }, [hasItems, recoveryMsgs]);
+
+  const activeRoomId = safeItems[0]?.room_id;
+  const visibleFallback =
+    fallback &&
+    (!activeRoomId || !fallback.roomId || fallback.roomId === activeRoomId)
+      ? fallback.node
+      : null;
+
+  if (!hasItems && !actionError && !visibleFallback) return null;
+
+  async function handleCancelItem(item: TeamHubRoomQueuedMessage) {
+    if (cancelingIdsRef.current.has(item.message_id)) return;
+    cancelingIdsRef.current.add(item.message_id);
+    try {
+      const [outcome, mod] = await Promise.all([
+        onCancel(item.message_id),
+        loadRecoveryModule(),
+      ]);
+      const next = mod.applyWithdrawnDraftRecovery({
+        itemId: item.message_id,
+        onDismiss: () => setFallback(null),
+        outcome,
+        rawText: typeof item.raw_message === "string" ? item.raw_message : "",
+        restoreDraft,
+        restoredIds: restoredIdsRef.current,
+        roomId: item.room_id,
+        t,
+      });
+      if (next !== undefined) setFallback(next);
+    } catch {
+      // Errors are surfaced by onCancel / actionError; never restore on failure.
+    } finally {
+      cancelingIdsRef.current.delete(item.message_id);
+    }
+  }
 
   return (
     <div
@@ -56,7 +135,7 @@ export function QueuedMessagesBar({
       data-testid="queued-messages-bar"
     >
       <div className="rounded-xl border border-border bg-app-surface-soft/75 px-2.5 py-1.5 text-xs">
-        {safeItems.length > 0 ? (
+        {hasItems ? (
           <>
             <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-app-muted">
               <Icon icon={Clock01Icon} size={12} />
@@ -127,17 +206,29 @@ export function QueuedMessagesBar({
                           </Button>
                         ) : null}
                         <Button
-                          aria-label={`${t(composerMessages.queuedMessageCancel)}: ${preview}`}
-                          className="size-6 text-app-muted hover:text-app-danger"
+                          aria-label={
+                            recoveryMsgs
+                              ? t(recoveryMsgs.queuedWithdrawAria, { preview })
+                              : `${t(composerMessages.queuedMessageCancel)}: ${preview}`
+                          }
+                          className="size-6 text-app-muted hover:text-foreground motion-reduce:transition-none"
                           data-testid={`queued-message-cancel-${item.message_id}`}
                           data-voice-risk="never"
                           disabled={Boolean(pendingAction)}
-                          onClick={() => void onCancel(item.message_id)}
+                          onClick={() => void handleCancelItem(item)}
                           size="compactIcon"
-                          title={t(composerMessages.queuedMessageCancelHint)}
+                          title={
+                            recoveryMsgs
+                              ? t(
+                                  expertMode
+                                    ? recoveryMsgs.queuedWithdrawHintExpert
+                                    : recoveryMsgs.queuedWithdrawHint,
+                                )
+                              : t(composerMessages.queuedMessageCancelHint)
+                          }
                           tone="ghost"
                         >
-                          <Icon icon={Cancel01Icon} size={12} />
+                          <Icon icon={ArrowTurnBackwardIcon} size={12} />
                         </Button>
                       </div>
                     ) : null}
@@ -147,6 +238,7 @@ export function QueuedMessagesBar({
             </ul>
           </>
         ) : null}
+        {visibleFallback}
         {actionError ? (
           <div
             className="mt-1 flex items-center justify-between gap-2 text-[11px] text-app-danger"
