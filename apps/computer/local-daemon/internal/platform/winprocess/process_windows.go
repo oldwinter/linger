@@ -31,6 +31,30 @@ func Inspect(pid int) (*Identity, error) {
 	return identity, err
 }
 
+// Exists reports whether the PID is present in the kernel process table. It
+// intentionally does not require a process handle, so callers can distinguish
+// an inaccessible live PID from a PID that has actually exited.
+func Exists(pid int) (bool, error) {
+	if pid < 1 || uint64(pid) > uint64(^uint32(0)) {
+		return false, errors.New("invalid process identity")
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(snapshot)
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if entry.ProcessID == uint32(pid) {
+			return true, nil
+		}
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return false, err
+	}
+	return false, nil
+}
+
 // OpenMatching returns a handle only for the recorded process generation owned
 // by this user. A reused or inaccessible PID is not the recorded process.
 func OpenMatching(expected Identity, access uint32) (windows.Handle, *Identity, error) {

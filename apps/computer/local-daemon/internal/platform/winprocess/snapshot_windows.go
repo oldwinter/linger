@@ -19,6 +19,10 @@ const (
 	// maxCommandLineBytes caps PEB command-line reads to avoid excessive
 	// allocations if a process reports a malformed UNICODE_STRING length.
 	maxCommandLineBytes = 64 * 1024
+	// maxEnvironmentBytes caps PEB environment reads. Resource Manager only
+	// needs the lineage tags, so an unusually large environment must fail closed
+	// instead of causing an unbounded allocation.
+	maxEnvironmentBytes = 1024 * 1024
 
 	// stillActive is the Win32 STILL_ACTIVE (259) process exit code sentinel.
 	stillActive = 259
@@ -40,6 +44,13 @@ type ProcessEntry struct {
 	Created string `json:"created"`
 	Name    string `json:"name"`
 	Command string `json:"command"`
+	// Environment is intentionally excluded from JSON; it contains inherited
+	// credentials and is only consumed by same-user in-process attribution.
+	Environment         map[string]string `json:"-"`
+	EnvironmentKnown    bool              `json:"-"`
+	EnvironmentConflict bool              `json:"-"`
+	MemoryBytes         int64             `json:"memoryBytes,omitempty"`
+	CPUTimeNS           uint64            `json:"cpuTimeNs,omitempty"`
 }
 
 // ListenerEntry describes one IPv4 TCP listening socket owned by a process.
@@ -99,16 +110,21 @@ func enumerateProcesses() ([]ProcessEntry, error) {
 	processes := make([]ProcessEntry, 0, 128)
 	for err = windows.Process32First(handle, &entry); err == nil; err = windows.Process32Next(handle, &entry) {
 		pid := entry.ProcessID
-		created, command, exited := inspectSnapshotProcess(pid)
+		created, command, environment, environmentKnown, environmentConflict, memoryBytes, cpuTimeNS, exited := inspectSnapshotProcess(pid)
 		if exited {
 			continue
 		}
 		processes = append(processes, ProcessEntry{
-			PID:     int(pid),
-			PPID:    int(entry.ParentProcessID),
-			Created: created,
-			Name:    windows.UTF16ToString(entry.ExeFile[:]),
-			Command: command,
+			PID:                 int(pid),
+			PPID:                int(entry.ParentProcessID),
+			Created:             created,
+			Name:                windows.UTF16ToString(entry.ExeFile[:]),
+			Command:             command,
+			Environment:         environment,
+			EnvironmentKnown:    environmentKnown,
+			EnvironmentConflict: environmentConflict,
+			MemoryBytes:         memoryBytes,
+			CPUTimeNS:           cpuTimeNS,
 		})
 	}
 	if err != nil && !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
@@ -117,9 +133,9 @@ func enumerateProcesses() ([]ProcessEntry, error) {
 	return processes, nil
 }
 
-func inspectSnapshotProcess(pid uint32) (string, string, bool) {
+func inspectSnapshotProcess(pid uint32) (string, string, map[string]string, bool, bool, int64, uint64, bool) {
 	if pid == 0 {
-		return "", "", false
+		return "", "", nil, false, false, 0, 0, false
 	}
 	canReadMemory := true
 	hasSynchronize := true
@@ -139,7 +155,7 @@ func inspectSnapshotProcess(pid uint32) (string, string, bool) {
 			hasSynchronize = false
 			handle, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 			if err != nil {
-				return "", "", false
+				return "", "", nil, false, false, 0, 0, false
 			}
 		}
 	}
@@ -148,30 +164,38 @@ func inspectSnapshotProcess(pid uint32) (string, string, bool) {
 	// Omit exited zombie processes whose handles are still open elsewhere.
 	if hasSynchronize {
 		if state, waitErr := windows.WaitForSingleObject(handle, 0); waitErr == nil && state == windows.WAIT_OBJECT_0 {
-			return "", "", true
+			return "", "", nil, false, false, 0, 0, true
 		}
 	} else {
 		var exitCode uint32
 		if exitErr := windows.GetExitCodeProcess(handle, &exitCode); exitErr == nil && exitCode != stillActive {
-			return "", "", true
+			return "", "", nil, false, false, 0, 0, true
 		}
 	}
 
 	var created, exited, kernel, userTime windows.Filetime
 	createdText := ""
+	var cpuTimeNS uint64
 	if err := windows.GetProcessTimes(handle, &created, &exited, &kernel, &userTime); err == nil {
 		stamp := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
 		if stamp > 0 {
 			createdText = strconv.FormatUint(stamp, 10)
 		}
+		cpuTimeNS = ((uint64(kernel.HighDateTime)<<32 | uint64(kernel.LowDateTime)) +
+			(uint64(userTime.HighDateTime)<<32 | uint64(userTime.LowDateTime))) * 100
 	}
 	if !canReadMemory {
-		return createdText, "", false
+		return createdText, "", nil, false, false, 0, cpuTimeNS, false
 	}
-	return createdText, readProcessCommandLine(handle), false
+	params, ok := readProcessParameters(handle)
+	if !ok {
+		return createdText, "", nil, false, false, readProcessMemoryBytes(handle), cpuTimeNS, false
+	}
+	environment, environmentKnown, environmentConflict := readProcessEnvironment(handle, params)
+	return createdText, readProcessCommandLine(handle, params), environment, environmentKnown, environmentConflict, readProcessMemoryBytes(handle), cpuTimeNS, false
 }
 
-func readProcessCommandLine(handle windows.Handle) string {
+func readProcessParameters(handle windows.Handle) (*windows.RTL_USER_PROCESS_PARAMETERS, bool) {
 	var pbi windows.PROCESS_BASIC_INFORMATION
 	if err := windows.NtQueryInformationProcess(
 		handle,
@@ -180,7 +204,7 @@ func readProcessCommandLine(handle windows.Handle) string {
 		uint32(unsafe.Sizeof(pbi)),
 		nil,
 	); err != nil || pbi.PebBaseAddress == nil {
-		return ""
+		return nil, false
 	}
 
 	var peb windows.PEB
@@ -192,13 +216,13 @@ func readProcessCommandLine(handle windows.Handle) string {
 		unsafe.Sizeof(peb),
 		&bytesRead,
 	); err != nil || bytesRead < unsafe.Offsetof(peb.ProcessParameters)+unsafe.Sizeof(peb.ProcessParameters) || peb.ProcessParameters == nil {
-		return ""
+		return nil, false
 	}
 
 	var params windows.RTL_USER_PROCESS_PARAMETERS
-	// Only read through CommandLine so minimal processes without the extended
-	// trailing parameter fields remain readable.
-	paramsPrefixSize := unsafe.Offsetof(params.CommandLine) + unsafe.Sizeof(params.CommandLine)
+	// Read through EnvironmentSize so lineage tags can be verified without
+	// trusting command-line text as an ownership signal.
+	paramsPrefixSize := unsafe.Offsetof(params.EnvironmentVersion) + unsafe.Sizeof(params.EnvironmentVersion)
 	bytesRead = 0
 	if err := windows.ReadProcessMemory(
 		handle,
@@ -207,6 +231,13 @@ func readProcessCommandLine(handle windows.Handle) string {
 		paramsPrefixSize,
 		&bytesRead,
 	); err != nil || bytesRead < paramsPrefixSize {
+		return nil, false
+	}
+	return &params, true
+}
+
+func readProcessCommandLine(handle windows.Handle, params *windows.RTL_USER_PROCESS_PARAMETERS) string {
+	if params == nil {
 		return ""
 	}
 
@@ -223,6 +254,7 @@ func readProcessCommandLine(handle windows.Handle) string {
 	}
 
 	buf := make([]uint16, byteLen/2)
+	var bytesRead uintptr
 	bytesRead = 0
 	if err := windows.ReadProcessMemory(
 		handle,
@@ -238,6 +270,90 @@ func readProcessCommandLine(handle windows.Handle) string {
 		wordCount = len(buf)
 	}
 	return strings.TrimRight(string(utf16.Decode(buf[:wordCount])), "\x00")
+}
+
+func readProcessEnvironment(handle windows.Handle, params *windows.RTL_USER_PROCESS_PARAMETERS) (map[string]string, bool, bool) {
+	if params == nil || params.Environment == nil || params.EnvironmentSize == 0 || params.EnvironmentSize > maxEnvironmentBytes || params.EnvironmentSize%2 != 0 {
+		return nil, false, false
+	}
+	byteLen := int(params.EnvironmentSize)
+	buf := make([]uint16, byteLen/2)
+	var bytesRead uintptr
+	if err := windows.ReadProcessMemory(
+		handle,
+		uintptr(params.Environment),
+		(*byte)(unsafe.Pointer(&buf[0])),
+		uintptr(byteLen),
+		&bytesRead,
+	); err != nil || bytesRead != uintptr(byteLen) {
+		return nil, false, false
+	}
+	env := make(map[string]string)
+	conflict := false
+	for start := 0; start < len(buf); {
+		end := start
+		for end < len(buf) && buf[end] != 0 {
+			end++
+		}
+		if end == start {
+			return env, true, conflict
+		}
+		entry := string(utf16.Decode(buf[start:end]))
+		if key, value, ok := strings.Cut(entry, "="); ok && key != "" {
+			key = strings.ToUpper(key)
+			if isWindowsLineageEnvKey(key) {
+				if previous, exists := env[key]; exists && previous != value {
+					conflict = true
+				} else if !exists {
+					env[key] = value
+				}
+			} else {
+				env[key] = value
+			}
+		}
+		start = end + 1
+	}
+	return nil, false, false
+}
+
+func isWindowsLineageEnvKey(key string) bool {
+	switch key {
+	case "LINGERX_MANAGED", "LINGERX_DAEMON_INSTANCE", "LINGERX_DAEMON_PID", "LINGERX_OP_ID", "LINGERX_AGENT_ID", "LINGERX_WORKITEM_ID":
+		return true
+	default:
+		return false
+	}
+}
+
+type processMemoryCounters struct {
+	cb                         uint32
+	pageFaultCount             uint32
+	peakWorkingSetSize         uintptr
+	workingSetSize             uintptr
+	quotaPeakPagedPoolUsage    uintptr
+	quotaPagedPoolUsage        uintptr
+	quotaPeakNonPagedPoolUsage uintptr
+	quotaNonPagedPoolUsage     uintptr
+	pagefileUsage              uintptr
+	peakPagefileUsage          uintptr
+}
+
+var (
+	modPSAPI                 = windows.NewLazySystemDLL("psapi.dll")
+	procGetProcessMemoryInfo = modPSAPI.NewProc("GetProcessMemoryInfo")
+)
+
+func readProcessMemoryBytes(handle windows.Handle) int64 {
+	counters := processMemoryCounters{cb: uint32(unsafe.Sizeof(processMemoryCounters{}))}
+	ret, _, _ := procGetProcessMemoryInfo.Call(
+		uintptr(handle),
+		uintptr(unsafe.Pointer(&counters)),
+		uintptr(counters.cb),
+	)
+	if ret == 0 || uint64(counters.workingSetSize) > uint64(^uint64(0)>>1) {
+		return 0
+	}
+	return int64(counters.workingSetSize)
 }
 
 func enumerateIPv4Listeners() ([]ListenerEntry, error) {
