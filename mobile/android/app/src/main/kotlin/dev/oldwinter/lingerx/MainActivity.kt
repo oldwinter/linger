@@ -90,6 +90,8 @@ import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.ModeHost
 import dev.oldwinter.lingerx.core.openHelpers
+import dev.oldwinter.lingerx.core.openLocalChat
+import dev.oldwinter.lingerx.core.openOnDeviceSettings
 import dev.oldwinter.lingerx.core.openWorldRadio
 import dev.oldwinter.lingerx.ui.RenderCompanionConnectDestination
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
@@ -108,7 +110,9 @@ import dev.oldwinter.lingerx.ui.screens.RenderRoomsWithHelpers
 import dev.oldwinter.lingerx.ui.screens.helpersRouteContentKey
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
+import dev.oldwinter.lingerx.ui.screens.LocalChatScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
+import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
@@ -145,6 +149,8 @@ private sealed interface TopLevelDestination {
     data object WorldRadio : TopLevelDestination
     data object PinnedCards : TopLevelDestination
     data class SettingsDetail(val section: SettingsDetailSection) : TopLevelDestination
+    data object LocalChat : TopLevelDestination
+    data object OnDeviceSettings : TopLevelDestination
     data class Helpers(val route: AppRoute) : TopLevelDestination
 }
 
@@ -233,7 +239,9 @@ class MainActivity : FragmentActivity() {
                     val colors = TownTheme.colors
                     val showNavRail = adaptive.useNavRail &&
                         state.route !is AppRoute.Connect &&
-                        state.route !is AppRoute.Voice
+                        state.route !is AppRoute.Voice &&
+                        !((state.route as? AppRoute.LocalChat)?.returnRoute is AppRoute.Connect) &&
+                        !((state.route as? AppRoute.OnDeviceSettings)?.returnRoute is AppRoute.Connect)
                     val showMinimizedVoice = state.minimizedVoice != null && state.route !is AppRoute.Voice
                     var lastMinimizedVoice by remember { mutableStateOf(state.minimizedVoice) }
                     if (state.minimizedVoice != null) {
@@ -249,9 +257,9 @@ class MainActivity : FragmentActivity() {
                     val toastBottomPadding by animateDpAsState(
                         targetValue = when (state.route) {
                             is AppRoute.Main -> if (showNavRail) 18.dp else 70.dp
-                            is AppRoute.RoomChat -> if (showNavRail) 96.dp else 106.dp
+                            is AppRoute.RoomChat, is AppRoute.LocalChat -> if (showNavRail) 96.dp else 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.SettingsDetail, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
                             is AppRoute.HelperDetail -> 84.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
@@ -280,13 +288,13 @@ class MainActivity : FragmentActivity() {
                                 if (minVoice != null) {
                                     val barBackdrop = when (val route = state.route) {
                                         is AppRoute.Connect -> colors.viewfinderTop
-                                        is AppRoute.RoomChat -> colors.canvasChat
+                                        is AppRoute.RoomChat, is AppRoute.LocalChat -> colors.canvasChat
                                         is AppRoute.Main -> if (route.tab == RootTab.MORE) {
                                             colors.canvas
                                         } else {
                                             colors.canvasFlush
                                         }
-                                        is AppRoute.SettingsDetail, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> colors.canvas
+                                        is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> colors.canvas
                                         is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards -> colors.canvasFlush
                                     }
                                     Box(
@@ -496,6 +504,11 @@ class MainActivity : FragmentActivity() {
         viewModel.setSuspended(true)
         super.onStop()
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        viewModel.onDevice.onTrimMemory(level)
+    }
 }
 
 /**
@@ -609,12 +622,16 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.WorldRadio -> TopLevelDestination.WorldRadio
     is AppRoute.PinnedCards -> TopLevelDestination.PinnedCards
     is AppRoute.SettingsDetail -> TopLevelDestination.SettingsDetail(section = section)
+    is AppRoute.LocalChat -> TopLevelDestination.LocalChat
+    is AppRoute.OnDeviceSettings -> TopLevelDestination.OnDeviceSettings
     is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> TopLevelDestination.Helpers(this)
 }
 
 private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Main -> 0f
     is TopLevelDestination.RoomChat -> 1f
+    is TopLevelDestination.LocalChat -> 1.1f
+    is TopLevelDestination.OnDeviceSettings -> 1.45f
     is TopLevelDestination.Terminals -> 1.2f
     is TopLevelDestination.Briefing -> 1.4f
     is TopLevelDestination.WorldRadio -> 1.4f
@@ -735,7 +752,11 @@ private fun WorkspaceRouter(
                     to is TopLevelDestination.PinnedCards ||
                     from is TopLevelDestination.PinnedCards ||
                     to is TopLevelDestination.SettingsDetail ||
-                    from is TopLevelDestination.SettingsDetail -> {
+                    from is TopLevelDestination.SettingsDetail ||
+                    to is TopLevelDestination.LocalChat ||
+                    from is TopLevelDestination.LocalChat ||
+                    to is TopLevelDestination.OnDeviceSettings ||
+                    from is TopLevelDestination.OnDeviceSettings -> {
                     val forward = to.layerZIndex() >= from.layerZIndex()
                     ContentTransform(
                         targetContentEnter = slideInHorizontally(
@@ -820,6 +841,8 @@ private fun WorkspaceRouter(
                 is TopLevelDestination.WorldRadio -> "world_radio"
                 is TopLevelDestination.PinnedCards -> "pinned_cards"
                 is TopLevelDestination.SettingsDetail -> "settings_detail:${dest.section.name}"
+                is TopLevelDestination.LocalChat -> "local_chat"
+                is TopLevelDestination.OnDeviceSettings -> "ondevice_settings"
                 is TopLevelDestination.Helpers -> helpersRouteContentKey(dest.route)
             }
         },
@@ -901,6 +924,15 @@ private fun WorkspaceRouter(
                 viewModel = viewModel,
                 section = dest.section,
                 showBackButton = true,
+            )
+
+            is TopLevelDestination.LocalChat -> RenderLocalChatDestination(
+                state = state,
+                viewModel = viewModel,
+            )
+
+            is TopLevelDestination.OnDeviceSettings -> RenderOnDeviceSettingsDestination(
+                viewModel = viewModel,
             )
 
             is TopLevelDestination.Helpers -> HelpersRouteHost(dest.route, state, viewModel)
@@ -988,6 +1020,13 @@ private fun FoldableWorkspaceRouter(
                 roomId = route.roomId,
                 roomName = route.roomName,
                 agentId = route.agentId,
+            )
+            is AppRoute.LocalChat -> RenderLocalChatDestination(
+                state = state,
+                viewModel = viewModel,
+            )
+            is AppRoute.OnDeviceSettings -> RenderOnDeviceSettingsDestination(
+                viewModel = viewModel,
             )
             else -> Unit
         }
@@ -1267,6 +1306,13 @@ private fun FoldableWorkspaceRouter(
                                 viewModel = viewModel,
                                 section = route.section,
                                 showBackButton = true,
+                            )
+                            is AppRoute.LocalChat -> RenderLocalChatDestination(
+                                state = state,
+                                viewModel = viewModel,
+                            )
+                            is AppRoute.OnDeviceSettings -> RenderOnDeviceSettingsDestination(
+                                viewModel = viewModel,
                             )
                             is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> HelpersRouteHost(route, state, viewModel)
                             is AppRoute.Connect, is AppRoute.Voice -> Unit
@@ -1587,6 +1633,7 @@ private fun RenderMoreDestination(
             onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
             onOpenBriefing = { viewModel.openBriefing() }, onOpenWorldRadio = { viewModel.openWorldRadio() }, onOpenQuickTalk = { viewModel.openQuickTalk() },
             onOpenPinnedCards = { viewModel.openPinnedCards() }, onOpenHelpers = { viewModel.openHelpers() },
+            onOpenOnDeviceSettings = { viewModel.openOnDeviceSettings() },
             onOpenSettingsDetail = viewModel::openSettingsDetail, onDisconnect = viewModel::disconnectHost,
             onShowToast = { viewModel.showToast(it) }, selectedDetailSection = selectedDetailSection,
             voicePackState = voicePackState, voicePackActions = viewModel.voicePack.toActions(),
@@ -1615,7 +1662,34 @@ private fun RenderSettingsDetailDestination(
                 onAction = onAction,
             )
         },
+        onOpenLocalChat = { viewModel.openLocalChat() },
+        onOpenOnDeviceSettings = { viewModel.openOnDeviceSettings() },
         showBackButton = showBackButton,
+    )
+}
+
+@Composable
+private fun RenderLocalChatDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    LocalChatScreen(
+        controller = viewModel.onDevice,
+        onBack = { viewModel.navigateBack() },
+        onOpenSettings = { viewModel.openOnDeviceSettings() },
+        returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
+    )
+}
+
+@Composable
+private fun RenderOnDeviceSettingsDestination(
+    viewModel: LingerAppViewModel,
+) {
+    OnDeviceSettingsScreen(
+        controller = viewModel.onDevice,
+        onBack = { viewModel.navigateBack() },
+        onOpenLocalChat = { viewModel.openLocalChat() },
+        onShowToast = { msg -> viewModel.showToast(msg) },
     )
 }
 

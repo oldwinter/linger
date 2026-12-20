@@ -1,11 +1,31 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import dev.oldwinter.lingerx.core.source
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.AppRoute
 import dev.oldwinter.lingerx.core.LingerAppViewModel
@@ -16,8 +36,14 @@ import dev.oldwinter.lingerx.core.enablePushAlertsAfterPermission
 import dev.oldwinter.lingerx.core.openArchivedHelpers
 import dev.oldwinter.lingerx.core.openHelperDetail
 import dev.oldwinter.lingerx.core.openHelpers
+import dev.oldwinter.lingerx.core.openLocalChat
+import dev.oldwinter.lingerx.core.openOnDeviceSettings
+import dev.oldwinter.lingerx.ondevice.LocalExecutionSource
+import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ui.components.NotificationOnboardingBannerHost
+import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
+import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
@@ -34,6 +60,7 @@ fun RenderRoomsWithHelpers(
     selectedRoomId: String?,
 ) {
     val helpersUi by viewModel.helpers.state.collectAsState()
+    val onDeviceUi by viewModel.onDevice.state.collectAsState()
     val activeHelpersCount = remember(helpersUi.scope.helpers) { helpersUi.scope.helpers.count { !it.isArchived } }
     val archivedHelpersCount = remember(helpersUi.scope.helpers) { helpersUi.scope.helpers.count { it.isArchived } }
     RoomsScreen(
@@ -73,7 +100,140 @@ fun RenderRoomsWithHelpers(
                 onShowDeniedHint = { hint -> viewModel.showToast(hint) },
             )
         },
+        onDeviceEntry = {
+            OnDeviceRoomsEntryCard(
+                onDeviceState = onDeviceUi,
+                onOpenChat = { viewModel.openLocalChat(returnTo = state.route) },
+                onOpenSettings = { viewModel.openOnDeviceSettings(returnTo = state.route) },
+            )
+        },
     )
+}
+
+@Composable
+private fun OnDeviceRoomsEntryCard(
+    onDeviceState: OnDeviceUiState,
+    onOpenChat: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val shape = RoundedCornerShape(14.dp)
+
+    val loadedModel = onDeviceState.loadedModelId?.let { id ->
+        onDeviceState.allModels.firstOrNull { it.id == id }
+    }
+    val subtitle = when (onDeviceState.config.activeSource) {
+        LocalExecutionSource.LOCAL_OPENAI_SERVER ->
+            stringResource(R.string.ondevice_rooms_card_subtitle_server, onDeviceState.config.localServerUrl)
+        LocalExecutionSource.PHONE_PI_AGENT ->
+            stringResource(R.string.ondevice_rooms_card_subtitle_pi)
+        LocalExecutionSource.ON_DEVICE_LITERT -> when {
+            loadedModel != null -> stringResource(
+                R.string.ondevice_rooms_card_subtitle_ready,
+                loadedModel.displayName,
+                onDeviceState.activeBackendLabel.ifBlank { "CPU" },
+            )
+            onDeviceState.downloadedModels.isNotEmpty() -> {
+                val chosen = onDeviceState.selectedModel ?: onDeviceState.downloadedModels.first()
+                stringResource(
+                    R.string.ondevice_rooms_card_subtitle_ready,
+                    chosen.displayName,
+                    onDeviceState.config.accelerator.name,
+                )
+            }
+            else -> stringResource(R.string.ondevice_rooms_card_subtitle_setup)
+        }
+    }
+    val dotColor = when {
+        loadedModel != null -> colors.successDot
+        onDeviceState.downloadedModels.isNotEmpty() -> colors.infoDot
+        onDeviceState.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT -> colors.infoDot
+        else -> colors.inkSubtle
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.ondevice_rooms_section_eyebrow),
+            style = TownTheme.typography.eyebrow,
+            color = colors.inkMuted,
+            modifier = Modifier.padding(horizontal = 2.dp),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(colors.surface)
+                .border(0.75.dp, colors.borderHairline, shape)
+                .clickable(role = Role.Button) {
+                    haptics?.tick()
+                    onOpenChat()
+                }
+                .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.muted),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(
+                    resId = R.drawable.ic_town_cpu,
+                    contentDescription = null,
+                    size = 19.dp,
+                    tint = colors.ink,
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.ondevice_rooms_card_title),
+                        style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                }
+                Text(
+                    text = subtitle,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_settings,
+                contentDescription = stringResource(R.string.ondevice_rooms_settings_a11y),
+                tint = colors.inkMuted,
+                iconSize = 17.dp,
+                onClick = {
+                    haptics?.tick()
+                    onOpenSettings()
+                },
+            )
+        }
+    }
 }
 
 /**

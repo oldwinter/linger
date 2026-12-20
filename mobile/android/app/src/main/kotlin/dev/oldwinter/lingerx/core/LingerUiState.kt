@@ -45,6 +45,8 @@ sealed interface AppRoute {
     data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
     data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
     data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
+    data class LocalChat(val returnRoute: AppRoute? = null) : AppRoute
+    data class OnDeviceSettings(val returnRoute: AppRoute? = null) : AppRoute
     data object Helpers : AppRoute
     data class HelperDetail(val helperId: String, val fromArchived: Boolean = false) : AppRoute
     data object ArchivedHelpers : AppRoute

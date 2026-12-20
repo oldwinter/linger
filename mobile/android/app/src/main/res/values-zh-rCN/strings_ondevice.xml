@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dual-entry points (Connect screen, Rooms list, More/Edge AI) -->
+    <string name="ondevice_connect_entry_label">先在手机本机离线对话</string>
+    <string name="ondevice_connect_entry_hint">纯本机</string>
+    <string name="ondevice_connect_icebreaker_cta">手机本机离线对话</string>
+    <string name="ondevice_rooms_section_eyebrow">本机端侧</string>
+    <string name="ondevice_rooms_card_title">手机离线对话</string>
+    <string name="ondevice_rooms_card_subtitle_ready">%1$s · %2$s · 零数据出网</string>
+    <string name="ondevice_rooms_card_subtitle_server">本机模型服务 · %1$s</string>
+    <string name="ondevice_rooms_card_subtitle_pi">手机本机 Pi 助手 · 纯本机</string>
+    <string name="ondevice_rooms_card_subtitle_setup">无需连接电脑，直接在手机运行端侧大模型</string>
+    <string name="ondevice_rooms_settings_a11y">本机端侧模型设置</string>
+    <string name="ondevice_more_entry_title">本机端侧模型</string>
+    <string name="ondevice_more_entry_subtitle">手机离线对话、本地大模型与手机 Pi 助手</string>
+    <string name="ondevice_edge_card_title">手机原生端侧大模型与离线对话</string>
+    <string name="ondevice_edge_card_sub">直接在手机运行 Qwen3 / Gemma 4，或接入手机本机 Pi 助手，与已配对电脑完全共存。</string>
+    <string name="ondevice_edge_open_chat_btn">打开离线对话</string>
+    <string name="ondevice_edge_manage_models_btn">管理端侧模型</string>
+
+    <!-- Local Chat screen -->
+    <string name="ondevice_chat_title">手机离线对话</string>
+    <string name="ondevice_chat_privacy_badge">纯本机推理 · 零数据出网</string>
+    <string name="ondevice_chat_pill_litert_loaded">本机端侧 · %1$s · %2$s</string>
+    <string name="ondevice_chat_pill_litert_unloaded">本机端侧 · %1$s</string>
+    <string name="ondevice_chat_pill_litert_empty">本机端侧 · 尚未下载模型</string>
+    <string name="ondevice_chat_pill_local_server">本机模型服务 · 127.0.0.1</string>
+    <string name="ondevice_chat_pill_phone_pi">手机本机 Pi 助手</string>
+    <string name="ondevice_chat_sessions_a11y">本地会话列表</string>
+    <string name="ondevice_chat_settings_a11y">本机端侧设置</string>
+    <string name="ondevice_chat_composer_placeholder">在手机本机离线发消息…</string>
+    <string name="ondevice_chat_composer_placeholder_pi">给手机本机 Pi 助手发消息…</string>
+    <string name="ondevice_chat_stop_a11y">停止生成</string>
+    <string name="ondevice_chat_thinking_label">思考过程</string>
+    <string name="ondevice_chat_generating_placeholder">正在本机生成回复…</string>
+    <string name="ondevice_chat_loading_model_banner">正在加载 %1$s 到手机内存…</string>
+    <string name="ondevice_chat_metrics_fmt">%1$s · 首字 %2$s · %3$s 字/秒</string>
+    <string name="ondevice_chat_metrics_ttft_only">%1$s · 首字 %2$s</string>
+    <string name="ondevice_chat_metrics_aborted">已停止</string>
+    <string name="ondevice_chat_empty_no_model_title">把大模型装进手机，断网也能聊</string>
+    <string name="ondevice_chat_empty_no_model_body">下载一次端侧模型即可离线对话，电脑休眠、地铁无网或飞行模式都能正常使用，数据绝不离开手机。</string>
+    <string name="ondevice_chat_empty_hw_tip">%1$s · %2$s 内存 · 推荐上下文 %3$d</string>
+    <string name="ondevice_chat_empty_download_btn">挑选并下载端侧模型</string>
+    <string name="ondevice_chat_empty_import_btn">导入手机本地 .litertlm 模型</string>
+    <string name="ondevice_chat_empty_ready_title">本机端侧已就绪</string>
+    <string name="ondevice_chat_empty_ready_body">所有消息仅保存在本机，不会写入桌面同步记录，也不会发送到云端。</string>
+    <string name="ondevice_chat_empty_server_title">本机模型服务模式</string>
+    <string name="ondevice_chat_empty_server_body">当前指向本机 %1$s。发送前请确认本地模型服务已在后台运行。</string>
+    <string name="ondevice_chat_empty_pi_title">手机本机 Pi 助手</string>
+    <string name="ondevice_chat_empty_pi_body">直接与手机本地运行的 Pi 助手对话并查看工具执行状态，同时保持电脑连接不断开。</string>
+    <string name="ondevice_chat_configure_btn">前往进阶设置</string>
+    <string name="ondevice_chat_tool_running">执行中…</string>
+    <string name="ondevice_chat_tool_done">已完成</string>
+    <string name="ondevice_chat_tool_error">失败</string>
+
+    <!-- Local Chat: Source & Model Switcher Sheet -->
+    <string name="ondevice_switcher_title">切换本机运行方式</string>
+    <string name="ondevice_switcher_subtitle">仅影响手机离线对话，不会断开你的电脑连接。</string>
+    <string name="ondevice_source_litert_title">内置端侧模型</string>
+    <string name="ondevice_source_litert_sub">在应用内直接推理，完全零联网、零外部依赖</string>
+    <string name="ondevice_source_server_title">本机模型服务</string>
+    <string name="ondevice_source_server_sub">连接手机 127.0.0.1 本地推理服务（如 llama-server）</string>
+    <string name="ondevice_source_pi_title">手机本机 Pi 助手</string>
+    <string name="ondevice_source_pi_sub">连接在手机 Termux 中运行的本机 Pi 助手</string>
+    <string name="ondevice_switcher_downloaded_eyebrow">已下载的端侧模型</string>
+    <string name="ondevice_switcher_no_models">尚未下载任何端侧模型。</string>
+    <string name="ondevice_switcher_manage_btn">下载或导入模型</string>
+
+    <!-- Local Chat: Sessions Sheet -->
+    <string name="ondevice_sessions_title">本机离线会话</string>
+    <string name="ondevice_sessions_new_btn">新建离线对话</string>
+    <string name="ondevice_sessions_clear_btn">清空当前对话</string>
+    <string name="ondevice_sessions_msg_count">%1$d 条消息</string>
+    <string name="ondevice_sessions_delete_a11y">删除会话</string>
+    <string name="ondevice_sessions_active_badge">当前</string>
+
+    <!-- On-Device Models & Settings Screen -->
+    <string name="ondevice_settings_title">本机端侧模型</string>
+    <string name="ondevice_settings_subtitle">手机离线推理与手机 Pi 助手</string>
+    <string name="ondevice_hw_card_title">本机硬件状态</string>
+    <string name="ondevice_hw_badge_dimensity">联发科旗舰</string>
+    <string name="ondevice_hw_badge_mediatek">联发科芯片</string>
+    <string name="ondevice_hw_badge_high_ram">12 GB+ 推荐</string>
+    <string name="ondevice_hw_badge_standard_ram">标准内存</string>
+    <string name="ondevice_hw_summary">%1$s · 总内存 %2$s（当前可用 %3$s）· 安全上下文 %4$d</string>
+    <string name="ondevice_hw_loaded_status">已加载：%1$s（%2$s）</string>
+    <string name="ondevice_hw_unloaded_status">当前未常驻任何端侧模型</string>
+    <string name="ondevice_hw_loading_status">正在后台初始化模型…</string>
+    <string name="ondevice_hw_unload_btn">卸载释放内存</string>
+    <string name="ondevice_hw_open_chat_btn">开始离线对话</string>
+
+    <string name="ondevice_catalog_title">精选端侧模型目录</string>
+    <string name="ondevice_catalog_sub">安装包不含权重 · 当前已占用存储：%1$s</string>
+    <string name="ondevice_mirror_label">模型下载源</string>
+    <string name="ondevice_mirror_hf">Hugging Face 官方</string>
+    <string name="ondevice_mirror_cn">国内镜像（hf-mirror）</string>
+    <string name="ondevice_import_btn">导入本地 .litertlm</string>
+    <string name="ondevice_importing_btn">正在导入…</string>
+    <string name="ondevice_tier_flagship_rec">推荐主力 · 12GB</string>
+    <string name="ondevice_tier_fast_test">轻快 · 快速首测</string>
+    <string name="ondevice_tier_lightweight">轻量均衡</string>
+    <string name="ondevice_tier_flagship_google">旗舰主力 · 12GB</string>
+    <string name="ondevice_tier_ultra_fast">极速联调</string>
+    <string name="ondevice_tier_imported">本地导入</string>
+    <string name="ondevice_model_meta_fmt">%1$s · %2$s · 约需 %3$d MB 内存</string>
+    <string name="ondevice_model_download_btn">下载</string>
+    <string name="ondevice_model_resume_btn">继续</string>
+    <string name="ondevice_model_pause_btn">暂停</string>
+    <string name="ondevice_model_load_btn">加载</string>
+    <string name="ondevice_model_loaded_badge">使用中</string>
+    <string name="ondevice_model_delete_a11y">删除模型</string>
+    <string name="ondevice_model_delete_title">删除 %1$s？</string>
+    <string name="ondevice_model_delete_body">将从手机本地存储移除该模型文件，后续可随时重新下载或导入。</string>
+    <string name="ondevice_model_delete_confirm">删除</string>
+    <string name="ondevice_download_progress_fmt">%1$s / %2$s · %3$s/s</string>
+    <string name="ondevice_download_paused_fmt">已暂停 · %1$s / %2$s</string>
+
+    <string name="ondevice_runtime_card_title">推理与加速器偏好</string>
+    <string name="ondevice_accel_label">计算加速器</string>
+    <string name="ondevice_accel_auto">自动</string>
+    <string name="ondevice_accel_gpu">GPU</string>
+    <string name="ondevice_accel_cpu">CPU</string>
+    <string name="ondevice_accel_npu">NPU（实验）</string>
+    <string name="ondevice_accel_hint">自动模式优先启用 GPU 加速，初始化失败时自动回退至 CPU，保证稳定可用。</string>
+    <string name="ondevice_context_label">上下文长度</string>
+    <string name="ondevice_tools_toggle_label">启用本机安全小工具</string>
+    <string name="ondevice_tools_toggle_sub">允许端侧模型离线读取时间、电量内存与检索本地缓存消息，全程不触网。</string>
+    <string name="ondevice_thinking_toggle_label">展示思考过程</string>
+    <string name="ondevice_thinking_toggle_sub">模型支持时折叠展示推理思考内容（适用于 Qwen3 / Gemma 4 等）。</string>
+
+    <!-- Collapsed Advanced Section: Phone Pi & Local Model Service -->
+    <string name="ondevice_advanced_title">进阶：手机 Pi 助手与本地服务</string>
+    <string name="ondevice_advanced_sub">面向进阶用户：连接 Termux 本地推理服务或手机 Pi 助手</string>
+
+    <string name="ondevice_share_title">应用内模型共享服务（仅限本机）</string>
+    <string name="ondevice_share_sub">默认关闭；开启后仅监听 127.0.0.1 并强制鉴权，让 Termux Pi 复用当前已加载权重，避免 12GB 手机重复加载爆内存。</string>
+    <string name="ondevice_share_toggle_label">开启本机模型共享（127.0.0.1）</string>
+    <string name="ondevice_share_status_on">运行中 · %1$s</string>
+    <string name="ondevice_share_status_off">已关闭</string>
+    <string name="ondevice_share_token_label">访问令牌：%1$s</string>
+    <string name="ondevice_share_copy_token">复制令牌</string>
+    <string name="ondevice_share_rotate_token">重置令牌</string>
+    <string name="ondevice_share_copy_models_json">复制 Pi models.json</string>
+
+    <string name="ondevice_ext_server_title">本机开放模型服务（OpenAI 兼容）</string>
+    <string name="ondevice_ext_server_sub">直连手机 Termux 中的 llama-server（如 Qwen3.5-4B GGUF Vulkan）或 mnn-llm。</string>
+    <string name="ondevice_ext_server_url_label">本机服务地址（仅限 127.0.0.1）</string>
+    <string name="ondevice_ext_server_model_label">模型名称（可选，探测时自动填入）</string>
+    <string name="ondevice_ext_server_token_label">访问令牌（可选）</string>
+    <string name="ondevice_loopback_only_error">出于安全限制，仅允许填写本机地址（127.0.0.1 或 localhost）。</string>
+    <string name="ondevice_probe_btn">检测连通性</string>
+    <string name="ondevice_probing_btn">检测中…</string>
+    <string name="ondevice_probe_ok_fmt">已连通 · %1$s（%2$d ms）</string>
+    <string name="ondevice_copy_llama_cmd_btn">复制 Termux llama-server 启动命令</string>
+    <string name="ondevice_use_server_chat_btn">用此服务开始对话</string>
+
+    <string name="ondevice_pi_title">手机本机 Pi 助手桥接</string>
+    <string name="ondevice_pi_sub">连接运行在手机 Termux 里的 Pi 助手，支持流式输出、中止与工具卡片，与电脑端完全并行共存。</string>
+    <string name="ondevice_pi_url_label">手机 Pi 桥接地址</string>
+    <string name="ondevice_pi_token_label">桥接访问令牌</string>
+    <string name="ondevice_pi_token_placeholder">粘贴 Termux 桥接脚本输出的令牌</string>
+    <string name="ondevice_placeholder_optional">可选</string>
+    <string name="ondevice_pi_cwd_label">工作子目录（可选）</string>
+    <string name="ondevice_pi_model_label">指定模型（可选）</string>
+    <string name="ondevice_pi_copy_setup_btn">一键复制 Termux 安装与启动命令</string>
+    <string name="ondevice_pi_open_chat_btn">用手机 Pi 开始对话</string>
+
+    <string name="ondevice_toast_copied_token">访问令牌已复制</string>
+    <string name="ondevice_toast_rotated_token">已生成新的访问令牌</string>
+    <string name="ondevice_toast_copied_cmd">Termux 命令已复制</string>
+    <string name="ondevice_toast_copied_json">Pi models.json 已复制</string>
+    <string name="ondevice_toast_settings_saved">本地服务配置已保存</string>
+</resources>

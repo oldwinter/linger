@@ -85,6 +85,8 @@ fun SettingsDetailHost(
     onShowUndoToast: (message: String, actionLabel: String, onAction: () -> Unit) -> Unit = { msg, _, _ ->
         onShowToast(msg, false)
     },
+    onOpenLocalChat: (() -> Unit)? = null,
+    onOpenOnDeviceSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     showBackButton: Boolean = true,
 ) {
@@ -129,6 +131,8 @@ fun SettingsDetailHost(
                 state = ui.edge,
                 controller = controller,
                 onBack = onBack,
+                onOpenLocalChat = onOpenLocalChat,
+                onOpenOnDeviceSettings = onOpenOnDeviceSettings,
                 modifier = modifier,
             )
             SettingsDetailSection.PRIVACY_ROUTER -> SettingsPrivacyRouterScreen(

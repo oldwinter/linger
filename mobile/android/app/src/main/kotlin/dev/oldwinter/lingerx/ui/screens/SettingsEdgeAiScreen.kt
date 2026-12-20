@@ -45,6 +45,8 @@ fun SettingsEdgeAiScreen(
     state: SettingsEdgeState,
     controller: SettingsDepthController,
     onBack: () -> Unit,
+    onOpenLocalChat: (() -> Unit)? = null,
+    onOpenOnDeviceSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -99,7 +101,38 @@ fun SettingsEdgeAiScreen(
             )
         }
 
-        // 0. 7-Day Usage & Local Savings Summary Strip
+        // 0. Native Android On-Device LLM & Phone Pi entry card
+        if (onOpenLocalChat != null || onOpenOnDeviceSettings != null) {
+            SettingsDepthCard(
+                title = stringResource(R.string.ondevice_edge_card_title),
+                subtitle = stringResource(R.string.ondevice_edge_card_sub),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (onOpenLocalChat != null) {
+                        TownCompactButton(
+                            label = stringResource(R.string.ondevice_edge_open_chat_btn),
+                            primary = true,
+                            fillWidth = true,
+                            onClick = onOpenLocalChat,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (onOpenOnDeviceSettings != null) {
+                        TownCompactButton(
+                            label = stringResource(R.string.ondevice_edge_manage_models_btn),
+                            fillWidth = true,
+                            onClick = onOpenOnDeviceSettings,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 0b. 7-Day Usage & Local Savings Summary Strip
         state.data.usageSummary?.let { summary ->
             UsageSummaryStrip(summary = summary)
         }

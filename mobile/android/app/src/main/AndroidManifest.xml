@@ -29,6 +29,20 @@
         android:theme="@style/Theme.LingerX"
         android:usesCleartextTraffic="false">
 
+        <!-- Optional vendor GPU/OpenCL libraries for LiteRT-LM on-device acceleration on Android 12+. -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL-car.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL-pixel.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|density"
