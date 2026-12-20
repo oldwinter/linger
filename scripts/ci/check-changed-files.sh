@@ -67,7 +67,7 @@ while IFS= read -r -d '' file; do
   esac
   # Translation catalogs (Web, desktop shell, CLI synonyms, mobile), the bilingual release changelog, and the Simplified Chinese LingerX user manual.
   case "$file" in
-    apps/web/src/i18n/locales/* | apps/desktop/src/i18n/locales/* | apps/teamhub-cli/src/i18n/locales/* | mobile/internal/i18n/locales/* | mobile/android/app/src/main/res/values-zh-rCN/* | docs/changelog/releases.json | docs/manual/*) ;;
+    apps/web/src/i18n/locales/* | apps/desktop/src/i18n/locales/* | apps/teamhub-cli/src/i18n/locales/* | mobile/internal/i18n/locales/* | mobile/android/app/src/main/res/values-zh-rCN/* | mobile/ios/*/zh-Hans.lproj/* | docs/changelog/releases.json | docs/manual/*) ;;
     *) english_only_files+=("$file") ;;
   esac
 done < <(list_changed)
