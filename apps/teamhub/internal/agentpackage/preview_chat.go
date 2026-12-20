@@ -520,6 +520,7 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	return c.completeAt(ctx, req, completionTarget{endpoint: endpoint, apiKey: apiKey, model: model, discover: discoveredFromModels, descriptor: descriptor})
 }
 
+// ErrPreviewToolCall reports that a strict text completion attempted a tool call.
 var ErrPreviewToolCall = errors.New("sandbox blocked a tool call")
 
 type completionTarget struct {

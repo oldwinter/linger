@@ -787,6 +787,7 @@ describe("Browser preferences", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual([
+      "Agent tables and results",
       "Last opened room",
       "Composer drafts",
       "Room discovery stage style and audio",
