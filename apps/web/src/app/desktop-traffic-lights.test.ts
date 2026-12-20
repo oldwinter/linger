@@ -150,6 +150,43 @@ describe("desktop macOS traffic-light clearance", () => {
       /:root\[data-desktop-chrome\]\s+:is\([^{]*button[^{]*\[role="tab"\][^{]*\)\s*\{[^}]*-webkit-app-region:\s*no-drag;/s,
     );
   });
+
+  it("keeps the desktop frame bar above Library and reserves Room banner clearance on macOS inset", () => {
+    const hiddenFrameBarRules = collectRules(stylesheet.sheet!.cssRules).filter(
+      ({ rule }) =>
+        rule.selectorText.includes(".desktop-frame-bar") &&
+        rule.style.display === "none",
+    );
+    expect(
+      hiddenFrameBarRules.some(({ rule }) =>
+        rule.selectorText.includes(".library-layout"),
+      ),
+    ).toBe(false);
+
+    const collapsedRoomBanner = matchingRules(
+      `${insetShell} .app-shell:not([data-interface="simple"]):has(.app-navigation:not([data-secondary-navigation])) .app-page-card:has(.app-room-layout, .room-chat-loading) > :is([role="status"], [role="alert"], [role="region"]):first-child`,
+      desktopMedia,
+    );
+    expect(
+      collapsedRoomBanner.some(
+        (rule) =>
+          rule.style.paddingLeft === "156px" &&
+          rule.style.minHeight === "var(--app-header-height)",
+      ),
+    ).toBe(true);
+
+    const simpleRoomBanner = matchingRules(
+      `${insetShell} .app-shell[data-interface="simple"] .app-page-card:has(.app-room-layout, .room-chat-loading) > :is([role="status"], [role="alert"], [role="region"]):first-child`,
+      desktopMedia,
+    );
+    expect(
+      simpleRoomBanner.some(
+        (rule) =>
+          rule.style.paddingLeft === "86px" &&
+          rule.style.minHeight === "var(--app-header-height)",
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("Windows caption overlay", () => {
@@ -207,7 +244,7 @@ function matchingRules(
   selector: string,
   mediaCondition?: string,
 ): CSSStyleRule[] {
-  const normalizedTarget = normalizeSpaces(selector);
+  const normalizedTarget = normalizeCssValue(selector);
   return collectRules(stylesheet.sheet!.cssRules)
     .filter(({ media, rule }) => {
       if (
@@ -216,11 +253,28 @@ function matchingRules(
       ) {
         return false;
       }
-      return rule.selectorText
-        .split(",")
-        .some((part) => normalizeSpaces(part) === normalizedTarget);
+      return splitSelectorList(rule.selectorText).some(
+        (part) => normalizeCssValue(part) === normalizedTarget,
+      );
     })
     .map(({ rule }) => rule);
+}
+
+function splitSelectorList(selectorText: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < selectorText.length; i += 1) {
+    const ch = selectorText[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(selectorText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(selectorText.slice(start));
+  return parts;
 }
 
 function collectRules(rules: CSSRuleList, media: string[] = []): IndexedRule[] {

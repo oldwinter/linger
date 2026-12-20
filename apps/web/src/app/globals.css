@@ -1296,8 +1296,7 @@ a[href][aria-disabled="true"],
     .room-chat-loading > .room-header,
     .panel-sidebar-body > :first-child,
     .panel-tab-scroll,
-    .desktop-frame-bar,
-    .library-desktop-bar
+    .desktop-frame-bar
   ) {
   -webkit-app-region: drag;
   app-region: drag;
@@ -1387,6 +1386,31 @@ a[href][aria-disabled="true"],
   :is(.app-room-layout, .room-chat-loading) {
   --caption-space: 0px;
   --history-space: 0px;
+}
+@media (min-width: 48rem) {
+  /* On macOS inset, when a shell banner precedes a Room it owns the top drag
+     strip; reserve leading clearance for floating top-bar controls when the
+     chat list is collapsed, or for native traffic lights in Simple mode. */
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .app-shell:not([data-interface="simple"]):has(
+      .app-navigation:not([data-secondary-navigation])
+    )
+    .app-page-card:has(.app-room-layout, .room-chat-loading)
+    > :is([role="status"], [role="alert"], [role="region"]):first-child {
+    min-height: var(--app-header-height);
+    padding-left: 156px;
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+  :root[data-desktop-shell][data-desktop-chrome="inset"]
+    .app-shell[data-interface="simple"]
+    .app-page-card:has(.app-room-layout, .room-chat-loading)
+    > :is([role="status"], [role="alert"], [role="region"]):first-child {
+    min-height: var(--app-header-height);
+    padding-left: 86px;
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
 }
 
 /* Desktop app window layout (html[data-desktop-shell], set by the web app when
@@ -1874,7 +1898,9 @@ a[href][aria-disabled="true"],
     );
   }
 
-  /* Other pages put their title in the bar, with the page as the card. */
+  /* Non-Room pages share the top window frame bar above a single rounded card,
+     so shell banners always sit inside the card below window controls and
+     top-bar drag regions. */
   :root[data-desktop-shell] .desktop-frame-bar {
     display: flex;
     flex-shrink: 0;
@@ -1883,12 +1909,12 @@ a[href][aria-disabled="true"],
     padding-inline: 146px 6px;
   }
   :root[data-desktop-shell]
-    .app-work-surface:has(.app-room-surface, .library-layout)
+    .app-work-surface:has(.app-room-surface)
     > .desktop-frame-bar {
     display: none;
   }
   :root[data-desktop-shell]
-    .app-work-surface:not(:has(.app-room-surface, .library-layout))
+    .app-work-surface:not(:has(.app-room-surface))
     > .app-page-card {
     margin: 0 var(--app-card-gap) var(--app-card-gap) 0;
     overflow: hidden;
@@ -1920,28 +1946,10 @@ a[href][aria-disabled="true"],
     font-weight: 600;
     line-height: 1.25;
   }
-
-  /* Library: the browser layout, as one card under an empty bar. The
-     layout leaves the card's shadow unclipped; the card clips its content. */
-  :root[data-desktop-shell] .library-layout {
-    overflow: visible;
-    background: transparent;
-  }
-  :root[data-desktop-shell] .library-layout-body {
-    margin: 0 var(--app-card-gap) var(--app-card-gap) 0;
-    border-radius: var(--app-panel-radius);
-    background: var(--app-surface);
-    box-shadow: var(--app-card-shadow);
-  }
 }
 /* Titles and controls on the frame move clear of the traffic lights, history, and search controls. */
 :root[data-desktop-chrome="inset"] .desktop-frame-bar {
   padding-left: 156px;
-}
-.library-desktop-bar {
-  flex-shrink: 0;
-  height: 44px;
-  background: var(--app-sidebar);
 }
 
 .sidebar-resize-handle {
