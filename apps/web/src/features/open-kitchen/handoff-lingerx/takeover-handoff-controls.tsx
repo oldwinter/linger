@@ -447,6 +447,7 @@ export function OpenKitchenErrorRecoveryCard({
             </Button>
             <Button
               data-testid="open-kitchen-error-dismiss"
+              data-voice-close=""
               data-voice-risk="never"
               disabled={checking}
               onClick={onDismiss}
