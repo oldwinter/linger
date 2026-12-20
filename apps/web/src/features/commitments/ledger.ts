@@ -66,8 +66,9 @@ export function draft(
   actorId: string,
   prediction?: Suggestion,
 ): Commitment {
+  const owner = prediction?.owner.trim() ?? "";
   const ownerId =
-    !prediction?.owner && source.location.kind === "chat"
+    !owner && source.location.kind === "chat"
       ? source.location.actorId
       : undefined;
   const quote = prediction?.quote ?? source.text;
@@ -77,14 +78,14 @@ export function draft(
     (prediction &&
       (!prediction.action.trim() ||
         !quote.includes(prediction.action) ||
-        !quote.includes(prediction.owner)))
+        !quote.includes(owner)))
   )
     throw new Error("Invalid excerpt");
   const action = workItemTitle(prediction?.action ?? quote);
   return {
     id: crypto.getRandomValues(new Uint32Array(4)).join("-"),
     status: "review",
-    owner: prediction?.owner || source.speaker,
+    owner: owner || source.speaker,
     ownerId,
     lane: ownerId === actorId ? "mine" : "waiting",
     action,
@@ -243,6 +244,7 @@ export function readLedger(key: string): Commitment[] {
         ["review", "active", "done", "ignored"].includes(r.status) &&
         ["mine", "waiting"].includes(r.lane) &&
         typeof r.ambiguous === "boolean" &&
+        (r.ownerId === undefined || typeof r.ownerId === "string") &&
         (r.taskId === undefined || typeof r.taskId === "string") &&
         (!r.evidence || validExcerpt(r.evidence)) &&
         Array.isArray(r.mentions) &&
@@ -254,6 +256,61 @@ export function readLedger(key: string): Commitment[] {
   )
     throw new Error("Invalid commitment records");
   return data;
+}
+
+export function reconcileLedger(
+  base: Commitment[],
+  current: Commitment[],
+  desired: Commitment[],
+): Commitment[] {
+  const same = (a: Commitment, b: Commitment) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const baseById = new Map(base.map((row) => [row.id, row]));
+  const desiredById = new Map(desired.map((row) => [row.id, row]));
+  const merged: Commitment[] = [];
+  const applied = new Set<string>();
+
+  for (const row of current) {
+    const baseRow = baseById.get(row.id);
+    const desiredRow = desiredById.get(row.id);
+    if (!baseRow) {
+      merged.push(desiredRow ?? row);
+      applied.add(row.id);
+    } else if (!desiredRow) {
+      applied.add(row.id);
+    } else if (!same(desiredRow, baseRow)) {
+      const extraMentions = row.mentions.filter(
+        (mention) =>
+          !desiredRow.mentions.some((existing) =>
+            sameMention(existing, mention),
+          ) &&
+          (!desiredRow.evidence ||
+            (Date.parse(mention.at) < Date.parse(desiredRow.evidence.at) &&
+              sourceKey(mention) !== sourceKey(desiredRow.evidence))),
+      );
+      merged.push(
+        extraMentions.length
+          ? {
+              ...desiredRow,
+              mentions: [...desiredRow.mentions, ...extraMentions],
+            }
+          : desiredRow,
+      );
+      applied.add(row.id);
+    } else {
+      merged.push(row);
+      applied.add(row.id);
+    }
+  }
+
+  const added: Commitment[] = [];
+  for (const desiredRow of desired) {
+    if (applied.has(desiredRow.id)) continue;
+    const baseRow = baseById.get(desiredRow.id);
+    if (!baseRow) added.push(desiredRow);
+    else if (!same(desiredRow, baseRow)) merged.unshift(desiredRow);
+  }
+  return added.length ? collect(merged, [...added].reverse()) : merged;
 }
 
 export function saveLedger(

@@ -69,6 +69,10 @@ func TestCommitmentPreviewRejectsInvalidInputAndUngroundedOutput(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Due != "" || !got[0].Ambiguous {
 		t.Fatalf("invalid date must need review: %+v", got)
 	}
+	trimmed, err := suggestions(`[{"intent":"promise","index":0,"quote":"I will send it.","action":"send","owner":"   ","when":"none"}]`, e)
+	if err != nil || len(trimmed) != 1 || trimmed[0].Owner != "" {
+		t.Fatalf("whitespace owner must normalize to empty: %+v, err=%v", trimmed, err)
+	}
 }
 
 type blockingModel struct{ started chan struct{} }

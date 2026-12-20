@@ -12,6 +12,7 @@ import {
   ledgerKey,
   mergeMention,
   readLedger,
+  reconcileLedger,
   saveLedger,
   type Commitment,
 } from "./ledger";
@@ -81,6 +82,24 @@ export default function CommitmentDialog({
       setUnsaved(undefined);
     } catch {
       setUnsaved(next);
+    }
+  }
+  function retrySave() {
+    if (!saved || !unsaved) return;
+    const latest = read(key);
+    if (!latest) return;
+    const merged =
+      JSON.stringify(latest) === JSON.stringify(saved)
+        ? unsaved
+        : reconcileLedger(saved, latest, unsaved);
+    setNotice(false);
+    try {
+      saveLedger(key, latest, merged);
+      setSaved(merged);
+      setUnsaved(undefined);
+    } catch {
+      setSaved(latest);
+      setUnsaved(merged);
     }
   }
   function update(next: Commitment) {
@@ -162,7 +181,7 @@ export default function CommitmentDialog({
               {unsaved && (
                 <div role="alert">
                   {t(m.saveFailed)}{" "}
-                  <Button size="compact" onClick={() => save(unsaved)}>
+                  <Button size="compact" onClick={retrySave}>
                     {t(m.retrySave)}
                   </Button>
                 </div>

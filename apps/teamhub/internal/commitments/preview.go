@@ -97,11 +97,12 @@ func suggestions(reply string, excerpts []httpapi.CommitmentExcerpt) ([]httpapi.
 			return nil, ErrOutput
 		}
 		e := excerpts[*r.Index]
-		if strings.TrimSpace(r.Action) == "" || utf8.RuneCountInString(r.Action) > 240 || utf8.RuneCountInString(r.Owner) > 160 ||
-			!strings.Contains(e.Text, r.Quote) || !strings.Contains(r.Quote, r.Action) || !strings.Contains(r.Quote, r.Owner) {
+		owner := strings.TrimSpace(r.Owner)
+		if strings.TrimSpace(r.Action) == "" || utf8.RuneCountInString(r.Action) > 240 || utf8.RuneCountInString(owner) > 160 ||
+			!strings.Contains(e.Text, r.Quote) || !strings.Contains(r.Quote, r.Action) || !strings.Contains(r.Quote, owner) {
 			return nil, ErrOutput
 		}
-		s := httpapi.CommitmentSuggestion{Index: *r.Index, Quote: r.Quote, Action: r.Action, Owner: r.Owner}
+		s := httpapi.CommitmentSuggestion{Index: *r.Index, Quote: r.Quote, Action: r.Action, Owner: owner}
 		switch r.When {
 		case "none":
 		case "date":

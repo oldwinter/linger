@@ -150,7 +150,7 @@ export async function preview(
         body: {
           excerpts: batch.map((e) => ({
             day: dayKey(new Date(e.at)),
-            speaker: e.speaker,
+            speaker: Array.from(e.speaker).slice(0, 160).join(""),
             text: e.text,
           })),
         },

@@ -14,7 +14,7 @@ import { WorkItemsPage } from "@/features/work-items/work-items-page";
 import { seedRoomUpload } from "@/test/document-scenarios";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
-import { ledgerKey, readLedger } from "./ledger";
+import { draft, ledgerKey, readLedger, saveLedger } from "./ledger";
 
 const path = "/v0/tenants/{tenantId}/me/commitment-preview";
 const tasks = "/v0/tenants/{tenantId}/work-items";
@@ -353,4 +353,61 @@ it("offers the same entry before the first issue makes the filter bar visible", 
   expect(
     runtime.server.requestsTo("GET", "/v0/tenants/{tenantId}/memory"),
   ).toHaveLength(0);
+});
+
+it("reloads and reconciles changes from another window when retrying a save conflict", async () => {
+  const existing = draft(
+    {
+      location: {
+        kind: "chat",
+        roomId: "room-all",
+        messageId: "mine",
+        actorId: "actor-jenny",
+      },
+      label: "all",
+      speaker: "Jenny Bin",
+      at: "2026-12-19T12:00:00Z",
+      text: promise,
+    },
+    "actor-jenny",
+  );
+  const fromOtherTab = draft(
+    {
+      location: {
+        kind: "chat",
+        roomId: "room-all",
+        messageId: "peer",
+        actorId: "actor-peer",
+      },
+      label: "all",
+      speaker: "Alex",
+      at: "2026-12-19T12:05:00Z",
+      text: peer,
+    },
+    "actor-jenny",
+  );
+  saveLedger(key, [], [existing]);
+  fixture();
+  const view = await open();
+  // Simulate another tab adding a record while this dialog stays open.
+  saveLedger(key, [existing], [fromOtherTab, existing]);
+  fireEvent.change(view.getByLabelText("What was promised?"), {
+    target: { value: "Share updated schedule" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Confirm" }));
+  expect(view.getByRole("alert")).toHaveTextContent(
+    /Changes haven’t been saved/,
+  );
+  fireEvent.click(view.getByRole("button", { name: "Retry saving" }));
+  expect(view.queryByRole("alert")).toBeNull();
+  const stored = readLedger(key);
+  expect(stored).toHaveLength(2);
+  expect(stored.find((row) => row.id === fromOtherTab.id)).toMatchObject({
+    owner: "Alex",
+    status: "review",
+  });
+  expect(stored.find((row) => row.id === existing.id)).toMatchObject({
+    action: "Share updated schedule",
+    status: "active",
+  });
 });

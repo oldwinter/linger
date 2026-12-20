@@ -19,7 +19,7 @@ export const commitmentMessages = defineMessages("commitments", {
   storageFailed:
     "Couldn’t read your local records. Reopen this view after checking browser storage.",
   saveFailed:
-    "Changes haven’t been saved. Check available space or reopen to load changes from another window.",
+    "Changes haven’t been saved. Check available space, or retry saving to merge changes from another window.",
   retrySave: "Retry saving",
   chats: "Chats",
   meetings: "Meetings",

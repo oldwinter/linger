@@ -10,6 +10,7 @@ import {
   ledgerKey,
   mergeMention,
   readLedger,
+  reconcileLedger,
   saveLedger,
   sourcePath,
   subscribeCommitmentLedgers,
@@ -187,5 +188,52 @@ describe("commitment ledger", () => {
     expect(() => readLedger(key)).toThrow();
     expect(() => saveLedger(key, [], rows)).toThrow();
     expect(localStorage.getItem(key)).toBe("[{}]");
+    localStorage.setItem(key, JSON.stringify([{ ...rows[0]!, ownerId: 123 }]));
+    expect(() => readLedger(key)).toThrow();
+  });
+  it("normalizes whitespace-only model owners to the source speaker", () => {
+    const row = draft(chat("a"), "me", { ...prediction, owner: "   " });
+    expect(row.owner).toBe("Alex");
+    expect(row.ownerId).toBe("me");
+    expect(row.lane).toBe("mine");
+  });
+  it("reconciles concurrent cross-tab edits without dropping either tab's changes", () => {
+    const first = draft(chat("a"), "me", prediction);
+    const second = draft(chat("b", "peer"), "me", prediction);
+    const otherTabNew = draft(chat("c", "peer"), "me", {
+      ...prediction,
+      due: "2026-12-21",
+    });
+    const localNew = draft(chat("d"), "me", {
+      ...prediction,
+      due: "2026-12-22",
+    });
+    const base = [first, second];
+    const current = [
+      otherTabNew,
+      {
+        ...first,
+        mentions: [
+          ...first.mentions,
+          ...draft(chat("e"), "me", prediction).mentions,
+        ],
+      },
+    ];
+    const editedFirst = {
+      ...first,
+      action: "Updated locally",
+      status: "active" as const,
+    };
+    const desired = [localNew, editedFirst];
+    const reconciled = reconcileLedger(base, current, desired);
+    expect(reconciled.map((row) => row.id)).toEqual([
+      localNew.id,
+      otherTabNew.id,
+      first.id,
+    ]);
+    const mergedFirst = reconciled.find((row) => row.id === first.id)!;
+    expect(mergedFirst.action).toBe("Updated locally");
+    expect(mergedFirst.status).toBe("active");
+    expect(mergedFirst.mentions).toHaveLength(2);
   });
 });
