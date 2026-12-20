@@ -3007,6 +3007,8 @@ export interface components {
       room_id?: string;
       /** @description Optional workload classification (for example wiki, memory, compaction, or standalone). */
       workload_kind?: string;
+      /** @description Optional compaction receipt identifier used to deduplicate context_compacted Room notices. */
+      compact_id?: string;
     };
     AgentRuntimeQueuedRunPreview: {
       run_id: string;

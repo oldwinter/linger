@@ -324,6 +324,7 @@ export function AgentProfileContent({
     tenantId,
     actor.id,
     agentRegistration,
+    roomId,
   );
   const updateAgentMutation = useMutation({
     mutationFn: submitUpdate,
@@ -622,6 +623,7 @@ function useAgentConfigurationUpdate(
   tenantId: string,
   actorId: string,
   registration: TeamHubTenantAgent | undefined,
+  roomId?: string,
 ) {
   return (
     input: Omit<
@@ -637,6 +639,7 @@ function useAgentConfigurationUpdate(
         body: {
           expected_configuration_revision: registration.configuration_revision,
           ...input,
+          ...(input.runtime && roomId ? { source_room_id: roomId } : {}),
         },
       }),
     );

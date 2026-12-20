@@ -16,8 +16,10 @@ type CompactResult struct {
 	Outcome string
 	// PreTokens is the context size the Runtime reported before it compacted.
 	PreTokens *int64
-	Model     string
-	Usage     *TokenCount
+	// PostTokens is the context size the Runtime reported after it compacted.
+	PostTokens *int64
+	Model      string
+	Usage      *TokenCount
 	// UsageByModel preserves per-model token counts when compaction spans
 	// multiple models instead of collapsing everything into the primary model.
 	UsageByModel map[string]TokenCount
@@ -153,13 +155,13 @@ func (s *ParkedSession) CompactWithPrepare(ctx context.Context, instructions str
 	}
 	var status, reason, model string
 	var compactions int64
-	var preTokens *int64
+	var preTokens, postTokens *int64
 	var usage *TokenCount
 	var usageByModel map[string]TokenCount
 	if s.codex != nil {
-		status, reason, compactions, model, usage, usageByModel = s.compactCodex(ctx)
+		status, reason, compactions, preTokens, postTokens, model, usage, usageByModel = s.compactCodex(ctx)
 	} else {
-		status, reason, compactions, preTokens, model, usage, usageByModel = s.compactClaude(ctx, instructions)
+		status, reason, compactions, preTokens, postTokens, model, usage, usageByModel = s.compactClaude(ctx, instructions)
 	}
 	attach := func(res CompactResult) CompactResult {
 		if res.Outcome == "compacted" || usage != nil {
@@ -171,7 +173,7 @@ func (s *ParkedSession) CompactWithPrepare(ctx context.Context, instructions str
 	}
 	switch {
 	case status == statusCompleted && compactions > 0:
-		return attach(CompactResult{Outcome: "compacted", PreTokens: preTokens})
+		return attach(CompactResult{Outcome: "compacted", PreTokens: preTokens, PostTokens: postTokens})
 	case status == statusCompleted && s.claude != nil:
 		// Claude answers a session too short to compact without a boundary.
 		return attach(CompactResult{Outcome: "nothing_to_compact"})
@@ -187,7 +189,7 @@ func (s *ParkedSession) CompactWithPrepare(ctx context.Context, instructions str
 
 // compactCodex runs thread/compact/start on the loaded thread. Codex reads
 // its compact prompt from process config, so instructions do not apply.
-func (s *ParkedSession) compactCodex(ctx context.Context) (status, reason string, compactions int64, model string, usage *TokenCount, usageByModel map[string]TokenCount) {
+func (s *ParkedSession) compactCodex(ctx context.Context) (status, reason string, compactions int64, preTokens, postTokens *int64, model string, usage *TokenCount, usageByModel map[string]TokenCount) {
 	proc := s.codex
 	proc.mu.Lock()
 	model = cmp.Or(strings.TrimSpace(proc.threadModel), strings.TrimSpace(proc.model))
@@ -229,7 +231,7 @@ func (s *ParkedSession) compactCodex(ctx context.Context) (status, reason string
 	var out Outcome
 	op.collectUsageContext(ctx, &out)
 	model, usage, usageByModel = summarizeCompactUsage(out.Usage, model)
-	return failure.status, failure.err, compactions, model, usage, usageByModel
+	return failure.status, failure.err, compactions, out.CompactionPreTokens, out.CompactionPostTokens, model, usage, usageByModel
 }
 
 // compact starts Codex's own compaction of the bound thread and waits for
@@ -263,7 +265,7 @@ func (op *codexOperation) compact(ctx context.Context) codexFailure {
 // compactClaude submits /compact as a turn of the parked conversation. A
 // turn that does not park the process back ends with the process exit, so
 // a later spawn on its session root never races it.
-func (s *ParkedSession) compactClaude(ctx context.Context, instructions string) (status, reason string, compactions int64, preTokens *int64, model string, usage *TokenCount, usageByModel map[string]TokenCount) {
+func (s *ParkedSession) compactClaude(ctx context.Context, instructions string) (status, reason string, compactions int64, preTokens, postTokens *int64, model string, usage *TokenCount, usageByModel map[string]TokenCount) {
 	p := s.claude
 	p.mu.Lock()
 	fallbackModel := cmp.Or(strings.TrimSpace(p.lastModel), claudeShapeModel(p.shape))
@@ -276,7 +278,7 @@ func (s *ParkedSession) compactClaude(ctx context.Context, instructions string) 
 	if !p.bind(turn) {
 		runCancel()
 		claudeResidents.retire(p)
-		return statusFailed, "Claude process ended before compaction", 0, nil, fallbackModel, nil, nil
+		return statusFailed, "Claude process ended before compaction", 0, nil, nil, fallbackModel, nil, nil
 	}
 	go turn.watch()
 	go turn.submitReused()
@@ -288,5 +290,5 @@ func (s *ParkedSession) compactClaude(ctx context.Context, instructions string) 
 	}
 	primaryModel := cmp.Or(fallbackModel, claudeTurnPrimaryModel("", turn.terminal, out.LastUsage, out.Usage, p.shape))
 	model, usage, usageByModel = summarizeCompactUsage(out.Usage, primaryModel)
-	return out.Status, out.Error, compactions, turn.preTokens, model, usage, usageByModel
+	return out.Status, out.Error, compactions, turn.preTokens, turn.postTokens, model, usage, usageByModel
 }

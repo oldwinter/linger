@@ -822,6 +822,43 @@ func (q *Queries) GetRoomTenantID(ctx context.Context, id string) (string, error
 	return tenant_id, err
 }
 
+const hasMessageByID = `-- name: HasMessageByID :one
+SELECT EXISTS(
+    SELECT 1
+    FROM messages
+    WHERE id=$1::text
+)
+`
+
+func (q *Queries) HasMessageByID(ctx context.Context, id string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasMessageByID, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const hasRoomConversationMessages = `-- name: HasRoomConversationMessages :one
+SELECT EXISTS(
+    SELECT 1
+    FROM messages
+    WHERE tenant_id=$1::text
+      AND room_id=$2::text
+      AND message_kind='conversation'
+)
+`
+
+type HasRoomConversationMessagesParams struct {
+	TenantID string `json:"tenant_id"`
+	RoomID   string `json:"room_id"`
+}
+
+func (q *Queries) HasRoomConversationMessages(ctx context.Context, arg HasRoomConversationMessagesParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasRoomConversationMessages, arg.TenantID, arg.RoomID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasUnfinalizedRoomMembershipsForDeletion = `-- name: HasUnfinalizedRoomMembershipsForDeletion :one
 SELECT EXISTS(
     SELECT 1

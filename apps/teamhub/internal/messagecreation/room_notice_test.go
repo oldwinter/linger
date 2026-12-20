@@ -99,3 +99,74 @@ func TestWebLocalSearchAndTipNoticesJSONAndText(t *testing.T) {
 		t.Fatalf("quota tip without backend text = %q", got)
 	}
 }
+
+func TestContextCompactedAndRuntimeSwitchedNotices(t *testing.T) {
+	before, after := int64(195100), int64(51300)
+	fullCompact := ContextCompacted(nova, "codex", "gpt-5.4", &before, &after, "auto")
+	if got := fullCompact.Text(nova); got != "Context compacted · 195.1k → 51.3k tokens" {
+		t.Fatalf("full compaction text = %q", got)
+	}
+	encoded, err := json.Marshal(fullCompact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"type":"context_compacted"`) ||
+		!strings.Contains(string(encoded), `"tokens_before":195100`) ||
+		!strings.Contains(string(encoded), `"tokens_after":51300`) {
+		t.Fatalf("encoded = %s", encoded)
+	}
+
+	beforeOnly := ContextCompacted(nova, "claude", "claude-sonnet-4-6", &before, nil, "periodic")
+	if got := beforeOnly.Text(nova); got != "Context compacted · 195.1k tokens before" {
+		t.Fatalf("before-only text = %q", got)
+	}
+
+	degraded := ContextCompacted(nova, "antigravity", "", nil, nil, "periodic")
+	if got := degraded.Text(nova); got != "Context compacted" {
+		t.Fatalf("degraded text = %q", got)
+	}
+
+	switched := RuntimeSwitched(RuntimeSwitchedInput{
+		Agent:           nova,
+		FromRuntimeType: "codex",
+		FromModel:       "gpt-5.4",
+		FromModelLabel:  "GPT-5.4",
+		ToRuntimeType:   "antigravity",
+		ToModel:         "gemini-4-neon",
+		ToModelLabel:    "Gemini 4 Neon",
+		Scope:           "agent",
+	})
+	if got := switched.Text(leo); got != "GPT-5.4 · Codex → Gemini 4 Neon · Antigravity · Agent default" {
+		t.Fatalf("switched text = %q", got)
+	}
+
+	hostDefault := RuntimeSwitched(RuntimeSwitchedInput{
+		Agent:           nova,
+		FromRuntimeType: "codex",
+		FromModel:       "codex-default",
+		FromModelLabel:  "Codex default",
+		ToRuntimeType:   "claude",
+		ToModel:         "claude-sonnet-4-6",
+		ToModelLabel:    "Claude Sonnet 4.6",
+		Scope:           "chat",
+	})
+	if got := hostDefault.Text(leo); got != "Codex default → Claude Sonnet 4.6 · Claude Code · This chat only" {
+		t.Fatalf("host-default deduplicated text = %q", got)
+	}
+
+	effortOnly := RuntimeSwitched(RuntimeSwitchedInput{
+		Agent:               nova,
+		FromRuntimeType:     "codex",
+		FromModel:           "gpt-5.4",
+		FromModelLabel:      "GPT-5.4",
+		FromReasoningEffort: "medium",
+		ToRuntimeType:       "codex",
+		ToModel:             "gpt-5.4",
+		ToModelLabel:        "GPT-5.4",
+		ToReasoningEffort:   "high",
+		Scope:               "deferred",
+	})
+	if got := effortOnly.Text(leo); got != "GPT-5.4 · Codex (medium) → GPT-5.4 · Codex (high) · After run" {
+		t.Fatalf("effort-only text = %q", got)
+	}
+}

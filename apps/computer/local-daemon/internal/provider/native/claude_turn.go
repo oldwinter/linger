@@ -55,6 +55,7 @@ type claudeTurn struct {
 	requests       *modelRequestClock
 	compactions    int64
 	preTokens      *int64
+	postTokens     *int64
 	background     bool
 	initSeen       bool
 	partial        claudePartialMessage
@@ -150,6 +151,11 @@ func (t *claudeTurn) flushResponse(agent string) {
 			t.usage[pending.model] = total
 			if agent == "" {
 				t.lastUsage[pending.model] = response.Usage
+				if t.compactions > 0 && t.postTokens == nil {
+					if total := response.Usage.Input + response.Usage.CacheRead + response.Usage.CacheWrite + response.Usage.Output; total > 0 {
+						t.postTokens = &total
+					}
+				}
 			}
 		}
 	}
@@ -304,7 +310,8 @@ type claudeFrame struct {
 
 // claudeCompactMetadata describes a compact_boundary frame.
 type claudeCompactMetadata struct {
-	PreTokens *int64 `json:"pre_tokens"`
+	PreTokens  *int64 `json:"pre_tokens"`
+	PostTokens *int64 `json:"post_tokens"`
 }
 
 type claudeLog struct {

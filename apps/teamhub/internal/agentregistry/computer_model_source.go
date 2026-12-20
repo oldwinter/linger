@@ -416,10 +416,20 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 	}
 	sortPlacementsForUpdateLocks(placements)
 	var (
-		result           ComputerRuntimeSwitchResult
-		updated          []string
-		directoryChanged bool
+		result              ComputerRuntimeSwitchResult
+		updated             []string
+		directoryChanged    bool
+		computerDiagnostics = lookupComputerDiagnosticsTx(ctx, queries, input.ComputerID)
 	)
+	ownerActor, ownerErr := queries.GetActor(ctx, store.GetActorParams{ID: input.OwnerActorID, TenantID: input.TenantID})
+	hasOwnerActor := ownerErr == nil
+	if ownerErr != nil && !errors.Is(ownerErr, pgx.ErrNoRows) {
+		return ComputerRuntimeSwitchResult{}, ownerErr
+	}
+	noticeScope := "computer"
+	if effectiveScope == ComputerAgentScopeSelected {
+		noticeScope = "agent"
+	}
 	for _, placement := range placements {
 		if placement.TenantID != input.TenantID || placement.CreatedByActorID != input.OwnerActorID {
 			continue
@@ -560,6 +570,28 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 		if changed != 1 {
 			return ComputerRuntimeSwitchResult{}, ErrAgentConfigurationConflict
 		}
+		if hasOwnerActor {
+			if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
+				TenantID:     input.TenantID,
+				Author:       ownerActor,
+				AgentActorID: placement.ActorID,
+				From: runtimeTargetSnapshot{
+					RuntimeType:     row.LocalRuntimeType.String,
+					Model:           row.RuntimeModel,
+					ModelLabel:      resolveDiagnosticModelLabel(computerDiagnostics, row.LocalRuntimeType.String, row.RuntimeModel),
+					ReasoningEffort: row.RuntimeReasoningEffort.String,
+				},
+				To: runtimeTargetSnapshot{
+					RuntimeType:     input.RuntimeType,
+					Model:           input.Model,
+					ModelLabel:      resolveDiagnosticModelLabel(computerDiagnostics, input.RuntimeType, input.Model),
+					ReasoningEffort: input.ReasoningEffort,
+				},
+				Scope: noticeScope,
+			}); err != nil {
+				return ComputerRuntimeSwitchResult{}, err
+			}
+		}
 		if shouldClearAnotherMeBackgroundFailures(
 			row.AgentType,
 			anotherMeRuntimeTarget{
@@ -683,6 +715,31 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 		}
 		if changed != 1 {
 			return ErrAgentConfigurationConflict
+		}
+		if sponsorActor, err := queries.GetActor(ctx, store.GetActorParams{ID: row.CreatedByActorID, TenantID: tenantID}); err == nil {
+			diag := lookupComputerDiagnosticsTx(ctx, queries, row.ComputerID.String)
+			if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
+				TenantID:     tenantID,
+				Author:       sponsorActor,
+				AgentActorID: agentActorID,
+				From: runtimeTargetSnapshot{
+					RuntimeType:     row.LocalRuntimeType.String,
+					Model:           row.RuntimeModel,
+					ModelLabel:      resolveDiagnosticModelLabel(diag, row.LocalRuntimeType.String, row.RuntimeModel),
+					ReasoningEffort: row.RuntimeReasoningEffort.String,
+				},
+				To: runtimeTargetSnapshot{
+					RuntimeType:     targetRuntime,
+					Model:           targetModel,
+					ModelLabel:      resolveDiagnosticModelLabel(diag, targetRuntime, targetModel),
+					ReasoningEffort: targetEffort,
+				},
+				Scope: "deferred",
+			}); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
 		}
 		if shouldClearAnotherMeBackgroundFailures(
 			row.AgentType,
@@ -850,6 +907,31 @@ func syncAnotherMeDeferredFollowersTx(
 		}
 		if changed != 1 {
 			return nil, ErrAgentConfigurationConflict
+		}
+		if sponsorActor, err := queries.GetActor(ctx, store.GetActorParams{ID: sponsorActorID, TenantID: tenantID}); err == nil {
+			diag := lookupComputerDiagnosticsTx(ctx, queries, computerID)
+			if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
+				TenantID:     tenantID,
+				Author:       sponsorActor,
+				AgentActorID: followerID,
+				From: runtimeTargetSnapshot{
+					RuntimeType:     follower.LocalRuntimeType.String,
+					Model:           follower.RuntimeModel,
+					ModelLabel:      resolveDiagnosticModelLabel(diag, follower.LocalRuntimeType.String, follower.RuntimeModel),
+					ReasoningEffort: follower.RuntimeReasoningEffort.String,
+				},
+				To: runtimeTargetSnapshot{
+					RuntimeType:     runtimeType,
+					Model:           model,
+					ModelLabel:      resolveDiagnosticModelLabel(diag, runtimeType, model),
+					ReasoningEffort: reasoningEffort,
+				},
+				Scope: "deferred",
+			}); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
 		}
 		if follower.AgentManagementID.String != "" {
 			updated = append(updated, follower.AgentManagementID.String)

@@ -34,6 +34,7 @@ interface InFlightCompaction {
   readonly runnerId: string;
   readonly connectionEpoch: number;
   readonly tenantId?: string;
+  readonly agentActorId?: string;
   readonly runtimeType: SessionCompact["runtime_type"];
   readonly executionContextKey: string;
   readonly fallbackModel?: string;
@@ -185,11 +186,26 @@ export class RunnerSessionCompaction {
     ) {
       try {
         const model = envelope.model?.trim() || entry.fallbackModel?.trim();
+        const compacted = envelope.outcome === "compacted";
+        const roomId = parseMetaRoomId(entry.executionContextKey);
         this.context.options.onSessionCompactUsage?.({
           runtimeType: entry.runtimeType,
           outcome: envelope.outcome,
+          ...(compacted ? { compactId: envelope.compact_id } : {}),
           ...(model ? { model } : {}),
+          ...(compacted &&
+          envelope.pre_tokens !== undefined &&
+          envelope.pre_tokens > 0
+            ? { preTokens: envelope.pre_tokens }
+            : {}),
+          ...(compacted &&
+          envelope.post_tokens !== undefined &&
+          envelope.post_tokens > 0
+            ? { postTokens: envelope.post_tokens }
+            : {}),
           ...(entry.tenantId ? { tenantId: entry.tenantId } : {}),
+          ...(entry.agentActorId ? { agentActorId: entry.agentActorId } : {}),
+          ...(roomId ? { roomId } : {}),
           ...(envelope.usage !== undefined ? { usage: envelope.usage } : {}),
           ...(envelope.usage_entries !== undefined &&
           envelope.usage_entries.length > 0
@@ -246,6 +262,7 @@ export class RunnerSessionCompaction {
         runnerId: command.runner_id,
         connectionEpoch: command.connection_epoch,
         ...(target.tenantId ? { tenantId: target.tenantId } : {}),
+        ...(target.agentActorId ? { agentActorId: target.agentActorId } : {}),
         runtimeType: command.runtime_type,
         executionContextKey: command.execution_context_key,
         ...(options.fallbackModel !== undefined
@@ -275,4 +292,25 @@ export class RunnerSessionCompaction {
     if ("outcome" in result) waiter.resolve(result.outcome);
     else waiter.reject(result.error);
   }
+}
+
+function parseMetaRoomId(executionContextKey: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(executionContextKey);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 4 &&
+      parsed[0] === "meta" &&
+      typeof parsed[1] === "string" &&
+      parsed[1].length > 0 &&
+      parsed[2] === "room" &&
+      typeof parsed[3] === "string" &&
+      parsed[3].length > 0
+    ) {
+      return parsed[3];
+    }
+  } catch {
+    // Ignore non-JSON or non-meta context keys.
+  }
+  return undefined;
 }

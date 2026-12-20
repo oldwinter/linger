@@ -7172,6 +7172,9 @@ type RecordAgentRuntimeUsageTotalsRequest struct {
 	// AgentActorId Optional Agent actor scope for daily agent_usage_buckets rollup.
 	AgentActorId *string `json:"agent_actor_id,omitempty"`
 
+	// CompactId Optional compaction receipt identifier used to deduplicate context_compacted Room notices.
+	CompactId *string `json:"compact_id,omitempty"`
+
 	// RoomId Optional Room scope for daily agent_usage_buckets rollup.
 	RoomId      *string          `json:"room_id,omitempty"`
 	RuntimeType LocalRuntimeType `json:"runtime_type"`

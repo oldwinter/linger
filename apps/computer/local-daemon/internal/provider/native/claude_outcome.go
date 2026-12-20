@@ -24,15 +24,17 @@ func (t *claudeTurn) compute(end claudeEnding) Outcome {
 	nativeID := conv.current()
 	compactions := t.compactions
 	out := Outcome{
-		Status:          statusCompleted,
-		SessionID:       t.observedSession,
-		TurnID:          nativeID,
-		ElapsedMs:       time.Since(t.startedAt).Milliseconds(),
-		Usage:           t.usage,
-		LastUsage:       t.lastUsage,
-		CompactionCount: &compactions,
-		ExitConfirmed:   end.exited && end.confirmed,
-		ExitUnconfirmed: end.exited && !end.confirmed,
+		Status:               statusCompleted,
+		SessionID:            t.observedSession,
+		TurnID:               nativeID,
+		ElapsedMs:            time.Since(t.startedAt).Milliseconds(),
+		Usage:                t.usage,
+		LastUsage:            t.lastUsage,
+		CompactionCount:      &compactions,
+		CompactionPreTokens:  t.preTokens,
+		CompactionPostTokens: t.postTokens,
+		ExitConfirmed:        end.exited && end.confirmed,
+		ExitUnconfirmed:      end.exited && !end.confirmed,
 	}
 	// A parked turn ended while its run context was alive.
 	interrupted := ""

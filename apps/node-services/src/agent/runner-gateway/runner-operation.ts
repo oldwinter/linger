@@ -148,7 +148,10 @@ export interface RunnerProviderPrepareOptions {
 export type RunnerSessionCompactTarget = Pick<
   RunnerProviderPrepareTarget,
   "runnerId" | "agentId" | "executionContextKey"
-> & { readonly tenantId?: string };
+> & {
+  readonly tenantId?: string;
+  readonly agentActorId?: string;
+};
 
 export interface RunnerSessionCompactOptions {
   readonly runtimeType: SessionCompact["runtime_type"];
@@ -161,7 +164,13 @@ export interface RunnerSessionCompactOptions {
 
 export type RunnerSessionCompactOutcome = Pick<
   SessionCompacted,
-  "outcome" | "pre_tokens" | "model" | "usage" | "usage_entries" | "reason"
+  | "outcome"
+  | "pre_tokens"
+  | "post_tokens"
+  | "model"
+  | "usage"
+  | "usage_entries"
+  | "reason"
 >;
 
 export interface RunnerOperationDispatcher {

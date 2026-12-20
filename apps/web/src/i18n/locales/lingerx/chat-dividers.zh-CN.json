@@ -1,0 +1,15 @@
+{
+  "chatDividers": {
+    "noticeCompactionTriggerAuto": "自动触发",
+    "noticeCompactionTriggerManual": "手动触发",
+    "noticeCompactionTriggerPeriodic": "定期整理",
+    "noticeContextCompacted": "上下文已压缩",
+    "noticeContextCompactedAfter": "压缩后 {after} tokens",
+    "noticeContextCompactedBefore": "压缩前 {before} tokens",
+    "noticeContextCompactedRange": "{before} → {after} tokens",
+    "noticeRuntimeScopeAgent": "Agent 默认",
+    "noticeRuntimeScopeChat": "仅当前对话",
+    "noticeRuntimeScopeComputer": "本机默认",
+    "noticeRuntimeScopeDeferred": "运行后生效"
+  }
+}

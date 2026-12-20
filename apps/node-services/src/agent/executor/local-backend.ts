@@ -845,6 +845,7 @@ async function activateLocalContextRuntime(
         ownerActorId: request.runtime.placement.ownerActorId,
         runnerId: request.runtime.placement.computerId,
         agentId: request.ref.agentId,
+        agentActorId: request.actorId,
         workspaceGrantId: request.runtime.placement.workspaceGrantId,
         executionContextKey: request.viewPlan.contextKey,
         runtimeInstanceId: request.runtimeInstanceKey,

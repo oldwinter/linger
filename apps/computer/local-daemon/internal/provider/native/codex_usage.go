@@ -136,13 +136,15 @@ func codexRolloutUsage(raw json.RawMessage) (codexUsage, bool) {
 
 // codexRollout is what a rollout scan contributes to one Operation.
 type codexRollout struct {
-	usage       codexUsage
-	byGen       map[int]codexUsage
-	hasUsage    bool
-	last        *codexUsage
-	lastGen     int
-	model       string
-	compactions int64
+	usage                codexUsage
+	byGen                map[int]codexUsage
+	hasUsage             bool
+	last                 *codexUsage
+	lastGen              int
+	model                string
+	compactions          int64
+	compactionPreTokens  *int64
+	compactionPostTokens *int64
 }
 
 // codexFindRollout returns the newest rollout whose session_meta names
@@ -257,6 +259,7 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 	}
 	var out codexRollout
 	var previous *codexUsage
+	var latestObservedLast *codexUsage
 	belongingSeen := false
 	lastCompactionKind := ""
 	rolloutGen := 0
@@ -313,9 +316,17 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 				if lastCompactionKind == "" || lastCompactionKind == kind {
 					out.compactions++
 					rolloutGen++
+					if latestObservedLast != nil && !latestObservedLast.zero() {
+						receipt := latestObservedLast.receipt()
+						if total := receipt.Input + receipt.CacheRead + receipt.CacheWrite + receipt.Output; total > 0 {
+							out.compactionPreTokens = &total
+						}
+					}
+					out.compactionPostTokens = nil
 				}
 				lastCompactionKind = kind
 				out.last = nil
+				latestObservedLast = nil
 			}
 		case record.Type == "event_msg" && payload.Type == "token_count" && payload.Info != nil:
 			if payload.Info.Model != "" {
@@ -323,6 +334,10 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 			}
 			total, hasTotal := codexRolloutUsage(payload.Info.Total)
 			last, hasLast := codexRolloutUsage(payload.Info.Last)
+			if hasLast && !last.zero() {
+				observed := last
+				latestObservedLast = &observed
+			}
 			if !belongs {
 				if hasTotal {
 					previous = &total
@@ -366,6 +381,12 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 					lastCopy := last
 					out.last = &lastCopy
 					out.lastGen = rolloutGen
+					if rolloutGen > 0 && out.compactionPostTokens == nil {
+						receipt := last.receipt()
+						if total := receipt.Input + receipt.CacheRead + receipt.CacheWrite + receipt.Output; total > 0 {
+							out.compactionPostTokens = &total
+						}
+					}
 				}
 			}
 		}
@@ -438,6 +459,12 @@ func (op *codexOperation) observeTokenUsage(thread string, raw json.RawMessage) 
 		op.streamedByGen[gen] = op.streamedByGen[gen].plus(last)
 		op.streamedLastUsage = &lastCopy
 		op.streamedLastGen = gen
+		if gen > 0 && op.compactionPostTokens == nil {
+			receipt := last.receipt()
+			if total := receipt.Input + receipt.CacheRead + receipt.CacheWrite + receipt.Output; total > 0 {
+				op.compactionPostTokens = &total
+			}
+		}
 		op.mu.Unlock()
 	}
 	response := ModelResponse{Model: op.spec.Model, Usage: last.receipt()}
@@ -499,6 +526,7 @@ func reconcileCodexGenerationUsage(rolloutByGen, streamedByGen map[int]codexUsag
 func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome) {
 	op.mu.Lock()
 	live, last, streamedLast, compactions, liveGen := op.liveUsage, op.lastUsage, op.streamedLastUsage, op.compactions, op.compactionGen
+	preTokens, postTokens := op.compactionPreTokens, op.compactionPostTokens
 	var streamedByGen map[int]codexUsage
 	if len(op.streamedByGen) > 0 {
 		streamedByGen = make(map[int]codexUsage, len(op.streamedByGen))
@@ -517,15 +545,26 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	var usage *codexUsage
 	if live != nil && !live.zero() {
 		usage = live
-		if liveGen > 0 && last == nil {
+		if liveGen > 0 && (last == nil || preTokens == nil || postTokens == nil) {
 			if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
 				if rollout.compactions > compactions {
 					compactions = rollout.compactions
+					preTokens = rollout.compactionPreTokens
+					postTokens = rollout.compactionPostTokens
+				} else {
+					if preTokens == nil && rollout.compactionPreTokens != nil {
+						preTokens = rollout.compactionPreTokens
+					}
+					if postTokens == nil && rollout.compactionPostTokens != nil {
+						postTokens = rollout.compactionPostTokens
+					}
 				}
 				if rollout.compactions >= int64(liveGen) &&
 					rollout.last != nil && !rollout.last.zero() &&
 					rollout.lastGen == int(rollout.compactions) {
-					last = rollout.last
+					if last == nil {
+						last = rollout.last
+					}
 				}
 				if model == "" && rollout.model != "" {
 					model = rollout.model
@@ -548,12 +587,20 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 			// rollout ahead in compaction generation invalidates stale live last.
 			switch {
 			case rollout.compactions > int64(liveGen):
+				preTokens = rollout.compactionPreTokens
+				postTokens = rollout.compactionPostTokens
 				if rollout.last != nil && !rollout.last.zero() && rollout.lastGen == int(rollout.compactions) {
 					last = rollout.last
 				} else {
 					last = nil
 				}
 			case rollout.compactions == int64(liveGen):
+				if preTokens == nil && rollout.compactionPreTokens != nil {
+					preTokens = rollout.compactionPreTokens
+				}
+				if postTokens == nil && rollout.compactionPostTokens != nil {
+					postTokens = rollout.compactionPostTokens
+				}
 				if last == nil && rollout.hasUsage && !rollout.usage.zero() &&
 					rollout.last != nil && !rollout.last.zero() &&
 					rollout.lastGen == int(rollout.compactions) {
@@ -580,4 +627,14 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	}
 	count := compactions
 	out.CompactionCount = &count
+	if compactions > 0 {
+		if preTokens != nil && *preTokens > 0 {
+			pre := *preTokens
+			out.CompactionPreTokens = &pre
+		}
+		if postTokens != nil && *postTokens > 0 {
+			post := *postTokens
+			out.CompactionPostTokens = &post
+		}
+	}
 }

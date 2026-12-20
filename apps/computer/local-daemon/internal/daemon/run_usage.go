@@ -29,27 +29,34 @@ const (
 	// serviceFeatureSessionCompactUsage says the Agent Service accepts optional
 	// model, usage, and usage_entries on SessionCompacted.
 	serviceFeatureSessionCompactUsage = "session_compact_usage"
+	// serviceFeatureCompactionTokenDetails says the Agent Service accepts
+	// optional compaction_pre_tokens / compaction_post_tokens on RunUsage and
+	// post_tokens on SessionCompacted.
+	serviceFeatureCompactionTokenDetails = "compaction_token_details"
 )
 
 type usageProviderFeatures struct {
-	antigravity bool
-	pi          bool
-	byor        bool
+	antigravity            bool
+	pi                     bool
+	byor                   bool
+	compactionTokenDetails bool
 }
 
 // canonicalUsageProviderFeatures records native provider identifiers into the
 // local ledger so replay can either deliver them or downgrade them per welcome.
 var canonicalUsageProviderFeatures = usageProviderFeatures{
-	antigravity: true,
-	pi:          true,
-	byor:        true,
+	antigravity:            true,
+	pi:                     true,
+	byor:                   true,
+	compactionTokenDetails: true,
 }
 
 func (d *Daemon) usageProviderFeatures() usageProviderFeatures {
 	return usageProviderFeatures{
-		antigravity: d.antigravityUsageProvider.Load(),
-		pi:          d.piUsageProvider.Load(),
-		byor:        d.byorUsageProvider.Load(),
+		antigravity:            d.antigravityUsageProvider.Load(),
+		pi:                     d.piUsageProvider.Load(),
+		byor:                   d.byorUsageProvider.Load(),
+		compactionTokenDetails: d.compactionTokenDetails.Load(),
 	}
 }
 
@@ -164,6 +171,14 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 				count = *result.CompactionCount
 			}
 			value["compaction_count"] = count
+			if count > 0 && features.compactionTokenDetails {
+				if result.CompactionPreTokens != nil && *result.CompactionPreTokens > 0 {
+					value["compaction_pre_tokens"] = *result.CompactionPreTokens
+				}
+				if result.CompactionPostTokens != nil && *result.CompactionPostTokens > 0 {
+					value["compaction_post_tokens"] = *result.CompactionPostTokens
+				}
+			}
 		}
 		usage = append(usage, value)
 	}
@@ -206,7 +221,8 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 			targetProvider = event.RuntimeType
 		}
 	}
-	if targetProvider == "" || len(event.Payload) == 0 {
+	stripCompactionDetails := !features.compactionTokenDetails
+	if (targetProvider == "" && !stripCompactionDetails) || len(event.Payload) == 0 {
 		return event
 	}
 	switch event.Type {
@@ -220,7 +236,7 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 	}
 	changed := false
 	if rawUsage, ok := top["usage"]; ok {
-		if rewritten, ok := downgradeUsageProviderArray(rawUsage, targetProvider); ok {
+		if rewritten, ok := downgradeUsageProviderArray(rawUsage, targetProvider, stripCompactionDetails); ok {
 			top["usage"] = rewritten
 			changed = true
 		}
@@ -230,7 +246,7 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 			var nested map[string]json.RawMessage
 			if json.Unmarshal(rawResult, &nested) == nil {
 				if rawUsage, ok := nested["usage"]; ok {
-					if rewritten, ok := downgradeUsageProviderArray(rawUsage, targetProvider); ok {
+					if rewritten, ok := downgradeUsageProviderArray(rawUsage, targetProvider, stripCompactionDetails); ok {
 						nested["usage"] = rewritten
 						if encodedResult, err := json.Marshal(nested); err == nil {
 							top["result"] = encodedResult
@@ -252,21 +268,31 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 	return event
 }
 
-func downgradeUsageProviderArray(raw json.RawMessage, targetProvider string) (json.RawMessage, bool) {
+func downgradeUsageProviderArray(raw json.RawMessage, targetProvider string, stripCompactionDetails bool) (json.RawMessage, bool) {
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
 		return nil, false
 	}
 	changed := false
 	for i := range items {
-		rawProvider, ok := items[i]["provider"]
-		if !ok {
-			continue
+		if targetProvider != "" {
+			if rawProvider, ok := items[i]["provider"]; ok {
+				var providerName string
+				if json.Unmarshal(rawProvider, &providerName) == nil && providerName == targetProvider {
+					items[i]["provider"] = json.RawMessage(`"unknown"`)
+					changed = true
+				}
+			}
 		}
-		var providerName string
-		if json.Unmarshal(rawProvider, &providerName) == nil && providerName == targetProvider {
-			items[i]["provider"] = json.RawMessage(`"unknown"`)
-			changed = true
+		if stripCompactionDetails {
+			if _, ok := items[i]["compaction_pre_tokens"]; ok {
+				delete(items[i], "compaction_pre_tokens")
+				changed = true
+			}
+			if _, ok := items[i]["compaction_post_tokens"]; ok {
+				delete(items[i], "compaction_post_tokens")
+				changed = true
+			}
 		}
 	}
 	if !changed {

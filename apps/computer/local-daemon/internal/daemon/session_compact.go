@@ -250,6 +250,10 @@ func (d *Daemon) sendSessionCompacted(ctx context.Context, stream transport.Stre
 		preTokens := uint64(*result.PreTokens)
 		payload.PreTokens = &preTokens
 	}
+	if d.compactionTokenDetails.Load() && result.PostTokens != nil && *result.PostTokens > 0 {
+		postTokens := uint64(*result.PostTokens)
+		payload.PostTokens = &postTokens
+	}
 	if d.sessionCompactUsage.Load() {
 		if model := strings.TrimSpace(result.Model); model != "" && reportedModelPattern.MatchString(model) {
 			payload.Model = model

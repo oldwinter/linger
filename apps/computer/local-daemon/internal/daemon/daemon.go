@@ -426,6 +426,9 @@ type Daemon struct {
 	// sessionCompactUsage holds whether the current Agent Service declared
 	// serviceFeatureSessionCompactUsage in its welcome.
 	sessionCompactUsage atomic.Bool
+	// compactionTokenDetails holds whether the current Agent Service declared
+	// serviceFeatureCompactionTokenDetails in its welcome.
+	compactionTokenDetails atomic.Bool
 	// browserPairing holds whether the current Agent Service declared
 	// serviceFeatureBrowserPairing in its welcome.
 	browserPairing atomic.Bool

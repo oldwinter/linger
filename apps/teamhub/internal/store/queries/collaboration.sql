@@ -643,3 +643,19 @@ SELECT message_id::text AS message_id,
 FROM routine_sources
 GROUP BY message_id
 HAVING count(DISTINCT routine_id)=1 AND count(routine_name)>0;
+
+-- name: HasMessageByID :one
+SELECT EXISTS(
+    SELECT 1
+    FROM messages
+    WHERE id=sqlc.arg(id)::text
+);
+
+-- name: HasRoomConversationMessages :one
+SELECT EXISTS(
+    SELECT 1
+    FROM messages
+    WHERE tenant_id=sqlc.arg(tenant_id)::text
+      AND room_id=sqlc.arg(room_id)::text
+      AND message_kind='conversation'
+);

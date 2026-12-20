@@ -394,8 +394,30 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		}
 		t.emit(Event{Kind: EventCompaction, Status: outcome, ObservedAt: observed})
 		if !event.Aborted && result != "" && result != "null" {
+			var parsed struct {
+				TokensBefore *int64 `json:"tokensBefore"`
+				TokensAfter  *int64 `json:"tokensAfter"`
+				PostTokens   *int64 `json:"postTokens"`
+			}
+			_ = json.Unmarshal([]byte(result), &parsed)
 			t.mu.Lock()
 			t.compactions++
+			switch {
+			case parsed.TokensBefore != nil && *parsed.TokensBefore > 0:
+				pre := *parsed.TokensBefore
+				t.compactionPreTokens = &pre
+			case t.lastAssistantTokens != nil && *t.lastAssistantTokens > 0:
+				pre := *t.lastAssistantTokens
+				t.compactionPreTokens = &pre
+			}
+			t.compactionPostTokens = nil
+			if parsed.TokensAfter != nil && *parsed.TokensAfter > 0 {
+				post := *parsed.TokensAfter
+				t.compactionPostTokens = &post
+			} else if parsed.PostTokens != nil && *parsed.PostTokens > 0 {
+				post := *parsed.PostTokens
+				t.compactionPostTokens = &post
+			}
 			t.mu.Unlock()
 		} else if !event.Aborted && (result == "" || result == "null") && event.Reason == "overflow" && !event.WillRetry {
 			// Pi emits message_end before _checkCompaction emits compaction_end,
@@ -643,6 +665,14 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		count := usage.count()
 		response.Usage = count
 		t.lastUsage = map[string]TokenCount{model: count}
+		if stepTotal := count.Input + count.CacheRead + count.CacheWrite + count.Output; stepTotal > 0 {
+			stepCopy := stepTotal
+			t.lastAssistantTokens = &stepCopy
+			if t.compactions > 0 && t.compactionPostTokens == nil {
+				postCopy := stepTotal
+				t.compactionPostTokens = &postCopy
+			}
+		}
 		total := t.usage[model]
 		total.Input += count.Input
 		total.Output += count.Output

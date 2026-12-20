@@ -224,10 +224,15 @@ export interface RunnerModelInvokeUsageEvent {
 export interface RunnerSessionCompactUsageEvent {
   readonly runtimeType: SessionCompact["runtime_type"];
   readonly outcome: SessionCompacted["outcome"];
+  readonly compactId?: string;
   readonly model?: string;
+  readonly preTokens?: number;
+  readonly postTokens?: number;
   readonly usage?: RunTokenCounts;
   readonly usageEntries?: readonly SessionCompactedUsageEntry[];
   readonly tenantId?: string;
+  readonly agentActorId?: string;
+  readonly roomId?: string;
 }
 
 export interface RunnerGatewayOptions {

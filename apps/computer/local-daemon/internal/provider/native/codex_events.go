@@ -438,6 +438,13 @@ func (op *codexOperation) item(method string, item *codexItem) {
 			op.mu.Lock()
 			op.compactions++
 			if event.Status == "succeeded" {
+				if op.streamedLastUsage != nil && !op.streamedLastUsage.zero() {
+					receipt := op.streamedLastUsage.receipt()
+					if total := receipt.Input + receipt.CacheRead + receipt.CacheWrite + receipt.Output; total > 0 {
+						op.compactionPreTokens = &total
+					}
+				}
+				op.compactionPostTokens = nil
 				op.compactionGen++
 				op.streamedLastUsage = nil
 			}

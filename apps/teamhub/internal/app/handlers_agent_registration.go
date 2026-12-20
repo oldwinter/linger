@@ -273,6 +273,14 @@ func (a *App) updateTenantAgent(c *gin.Context) {
 			return
 		}
 	}
+	if request.SourceRoomId != nil {
+		trimmed := strings.TrimSpace(*request.SourceRoomId)
+		if trimmed == "" || len(trimmed) > 64 || strings.ContainsRune(trimmed, '\x00') {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "source_room_id is invalid")
+			return
+		}
+		request.SourceRoomId = &trimmed
+	}
 	execute := a.agents.ExecuteTenantAgentUpdate
 	if request.Runtime == nil {
 		// A profile-only change keeps running work and every Session.

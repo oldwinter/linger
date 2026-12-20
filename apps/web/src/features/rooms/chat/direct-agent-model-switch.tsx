@@ -119,6 +119,7 @@ function RuntimeSettingsEntry({
             ...input,
             expected_configuration_revision:
               registration.configuration_revision,
+            ...(roomId ? { source_room_id: roomId } : {}),
           },
         }),
       ),

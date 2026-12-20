@@ -1277,17 +1277,46 @@ describe("Direct Agent runtime settings", () => {
     resolvePatch({ ...agent, configuration_revision: 5 });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
+
+  it("includes source_room_id in the update request when switched from a chat Room", async () => {
+    const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
+      ...localAgent(),
+      runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
+      configuration_revision: 5,
+    }));
+    renderSwitch({ roomId: "room-chat-42", updateTenantAgent });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "5.4 Sol · Thinking: Medium" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Runtime settings" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Agent model" }));
+    fireEvent.click(await screen.findByRole("option", { name: /5\.4 Luna/u }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Runtime" }));
+    await waitFor(() =>
+      expect(updateTenantAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.objectContaining({
+            source_room_id: "room-chat-42",
+          }),
+        }),
+      ),
+    );
+  });
 });
 
 function renderSwitch({
   busy = false,
   currentActorId = "actor-jenny",
   registration = localAgent(),
+  roomId,
   updateTenantAgent = vi.fn(),
 }: {
   busy?: boolean;
   currentActorId?: string;
   registration?: TeamHubTenantAgent;
+  roomId?: string;
   updateTenantAgent?: TestRouteHandler;
 }) {
   const runtime = createTestTeamHubRuntime();
@@ -1327,6 +1356,7 @@ function renderSwitch({
           client={runtime.client}
           currentActorId={currentActorId}
           registration={registration}
+          roomId={roomId}
           tenantId="tenant-northstar"
         />
       </QueryClientProvider>

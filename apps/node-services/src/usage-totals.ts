@@ -40,6 +40,8 @@ export interface UsageTotalsEntry extends UsageTotalsTokenCounts {
   readonly provider: UsageProviderName;
   readonly model: string;
   readonly compaction_count?: number;
+  readonly compaction_pre_tokens?: number;
+  readonly compaction_post_tokens?: number;
 }
 
 export interface StandaloneUsageTotalsRecorder {
@@ -51,6 +53,7 @@ export interface StandaloneUsageTotalsRecorder {
       readonly agent_actor_id?: string;
       readonly room_id?: string;
       readonly workload_kind?: string;
+      readonly compact_id?: string;
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
@@ -97,12 +100,15 @@ function clampNonNegativeInt(value: number | undefined): number {
 export interface CompactionUsageInput {
   readonly outcome: SessionCompacted["outcome"];
   readonly model?: string;
+  readonly preTokens?: number;
+  readonly postTokens?: number;
   readonly usage?: Partial<RunTokenCounts>;
   readonly usageEntries?: readonly SessionCompactedUsageEntry[];
 }
 
 export interface SessionCompactUsageReport extends CompactionUsageInput {
   readonly runtimeType: UsageLocalRuntimeType;
+  readonly compactId?: string;
   readonly tenantId?: string;
   readonly agentActorId?: string;
   readonly roomId?: string;
@@ -209,6 +215,18 @@ export function normalizeCompactionResultToRunUsage(
   result: CompactionUsageInput,
 ): UsageTotalsEntry[] {
   const compacted = result.outcome === "compacted";
+  const preTokens =
+    compacted && result.preTokens !== undefined
+      ? clampNonNegativeInt(result.preTokens)
+      : 0;
+  const postTokens =
+    compacted && result.postTokens !== undefined
+      ? clampNonNegativeInt(result.postTokens)
+      : 0;
+  const compactionTokenFields = {
+    ...(preTokens > 0 ? { compaction_pre_tokens: preTokens } : {}),
+    ...(postTokens > 0 ? { compaction_post_tokens: postTokens } : {}),
+  };
   const primaryModel = sanitizeUsageModel(
     result.model ?? fallbackModel,
     runtimeType,
@@ -280,7 +298,7 @@ export function normalizeCompactionResultToRunUsage(
           output: counts.output,
           ...(reasoning > 0 ? { reasoning } : {}),
           ...(compacted && model === primaryModel
-            ? { compaction_count: 1 }
+            ? { compaction_count: 1, ...compactionTokenFields }
             : {}),
         };
       });
@@ -294,7 +312,7 @@ export function normalizeCompactionResultToRunUsage(
   if (!compacted && !hasNonZeroUsageCounts(single)) {
     return [];
   }
-  return [single];
+  return [compacted ? { ...single, ...compactionTokenFields } : single];
 }
 
 /**
@@ -312,6 +330,7 @@ export function reportStandaloneUsageTotals(options: {
   readonly agentActorId?: string;
   readonly roomId?: string;
   readonly workloadKind?: string;
+  readonly compactId?: string;
   readonly logFields?: Readonly<Record<string, unknown>>;
 }): void {
   const usageEntries =
@@ -342,6 +361,7 @@ export function reportStandaloneUsageTotals(options: {
           ...(options.workloadKind
             ? { workload_kind: options.workloadKind }
             : {}),
+          ...(options.compactId ? { compact_id: options.compactId } : {}),
         },
         AbortSignal.timeout(STANDALONE_USAGE_REPORT_TIMEOUT_MS),
       )
@@ -393,6 +413,7 @@ export function createTeamHubSessionCompactUsageReporter(options: {
       ...(report.agentActorId ? { agentActorId: report.agentActorId } : {}),
       ...(report.roomId ? { roomId: report.roomId } : {}),
       ...(report.tenantId ? { workloadKind: "compaction" } : {}),
+      ...(report.compactId ? { compactId: report.compactId } : {}),
       logFields: { outcome: report.outcome },
     });
   };

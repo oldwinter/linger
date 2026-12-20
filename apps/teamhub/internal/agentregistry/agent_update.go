@@ -188,6 +188,41 @@ func (s *Service) ExecuteTenantAgentUpdate(
 			return httpapi.TenantAgent{}, err
 		}
 	}
+	var prevComputerDiagnostics []byte
+	if computerChanged {
+		prevComputerDiagnostics = lookupComputerDiagnosticsTx(ctx, queries, row.ComputerID.String)
+	} else if hasTargetComputer {
+		prevComputerDiagnostics = targetComputer.RuntimeDiagnostics
+	}
+	var targetDiagnostics []byte
+	if hasTargetComputer {
+		targetDiagnostics = targetComputer.RuntimeDiagnostics
+	}
+	var sourceRoomID string
+	if request.SourceRoomId != nil {
+		sourceRoomID = strings.TrimSpace(*request.SourceRoomId)
+	}
+	if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
+		TenantID:     tenantID,
+		Author:       creator,
+		AgentActorID: actorID,
+		SourceRoomID: sourceRoomID,
+		From: runtimeTargetSnapshot{
+			RuntimeType:     row.LocalRuntimeType.String,
+			Model:           row.RuntimeModel,
+			ModelLabel:      resolveDiagnosticModelLabel(prevComputerDiagnostics, row.LocalRuntimeType.String, row.RuntimeModel),
+			ReasoningEffort: row.RuntimeReasoningEffort.String,
+		},
+		To: runtimeTargetSnapshot{
+			RuntimeType:     string(*placement.RuntimeType),
+			Model:           runtime.Model,
+			ModelLabel:      resolveDiagnosticModelLabel(targetDiagnostics, string(*placement.RuntimeType), runtime.Model),
+			ReasoningEffort: nextEffort.String,
+		},
+		Scope: "agent",
+	}); err != nil {
+		return httpapi.TenantAgent{}, err
+	}
 	if request.Name != nil {
 		if updated, err := queries.UpdateAgentActorDisplayName(ctx, store.UpdateAgentActorDisplayNameParams{
 			ID: actorID, TenantID: tenantID, DisplayName: *request.Name,
@@ -201,9 +236,10 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	var syncedAgentIDs []string
 	if row.AgentType == "anotherme" && !computerChanged && !workspaceGrantChanged {
 		syncedAgentIDs, err = syncAnotherMeRuntimeFollowersTx(
-			ctx, queries, tenantID, creator.ID,
+			ctx, queries, tenantID, creator,
 			*placement.ComputerId, *placement.WorkspaceGrantId,
 			string(*placement.RuntimeType), runtime.Model, nextEffort,
+			targetDiagnostics,
 		)
 		if err != nil {
 			return httpapi.TenantAgent{}, err
@@ -235,9 +271,13 @@ func (s *Service) ExecuteTenantAgentUpdate(
 func syncAnotherMeRuntimeFollowersTx(
 	ctx context.Context,
 	queries *store.Queries,
-	tenantID, sponsorActorID, computerID, workspaceGrantID, runtimeType, model string,
+	tenantID string,
+	sponsor store.Actor,
+	computerID, workspaceGrantID, runtimeType, model string,
 	reasoningEffort pgtype.Text,
+	computerDiagnostics []byte,
 ) ([]string, error) {
+	sponsorActorID := sponsor.ID
 	followerIDs, err := queries.ListSponsorRuntimeFollowerActorIDs(ctx, store.ListSponsorRuntimeFollowerActorIDsParams{
 		TenantID:         tenantID,
 		SponsorActorID:   sponsorActorID,
@@ -301,6 +341,26 @@ func syncAnotherMeRuntimeFollowersTx(
 		}
 		if changed != 1 {
 			return nil, ErrAgentConfigurationConflict
+		}
+		if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
+			TenantID:     tenantID,
+			Author:       sponsor,
+			AgentActorID: followerID,
+			From: runtimeTargetSnapshot{
+				RuntimeType:     follower.LocalRuntimeType.String,
+				Model:           follower.RuntimeModel,
+				ModelLabel:      resolveDiagnosticModelLabel(computerDiagnostics, follower.LocalRuntimeType.String, follower.RuntimeModel),
+				ReasoningEffort: follower.RuntimeReasoningEffort.String,
+			},
+			To: runtimeTargetSnapshot{
+				RuntimeType:     runtimeType,
+				Model:           model,
+				ModelLabel:      resolveDiagnosticModelLabel(computerDiagnostics, runtimeType, model),
+				ReasoningEffort: reasoningEffort.String,
+			},
+			Scope: "agent",
+		}); err != nil {
+			return nil, err
 		}
 		updated = append(updated, follower.AgentManagementID.String)
 	}

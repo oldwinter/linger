@@ -1490,8 +1490,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.recordTurnLink(true)
 		outcome := failed(code, message)
 		outcome.Diagnostics = diagnostics
-		compactions := countAntigravityTurnCheckpoints(appDataDir, sessionID, transcriptOffset)
+		compactions, preTokens, postTokens := summarizeAntigravityCompaction(appDataDir, sessionID, transcriptOffset, t.resolveTranscriptPrimaryModel(spec.Model))
 		outcome.CompactionCount = &compactions
+		outcome.CompactionPreTokens = preTokens
+		outcome.CompactionPostTokens = postTokens
 		if hasUsage {
 			outcome.Usage = totalUsage
 			if len(lastUsage) > 0 {
@@ -1670,8 +1672,10 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	}
 	t.recordTurnLink(true)
 	outcome := Outcome{ElapsedMs: time.Since(started).Milliseconds()}
-	compactions := countAntigravityTurnCheckpoints(appDataDir, sessionID, transcriptOffset)
+	compactions, preTokens, postTokens := summarizeAntigravityCompaction(appDataDir, sessionID, transcriptOffset, t.resolveTranscriptPrimaryModel(spec.Model))
 	outcome.CompactionCount = &compactions
+	outcome.CompactionPreTokens = preTokens
+	outcome.CompactionPostTokens = postTokens
 	t.mu.Lock()
 	// Untrimmed, as the reply Agent Service reads from the stream.
 	outcome.Output = t.output.String()

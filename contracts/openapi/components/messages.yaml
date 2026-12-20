@@ -124,6 +124,8 @@ components:
         - $ref: "#/components/schemas/WebSiteAccessNotice"
         - $ref: "#/components/schemas/WebSearchTipNotice"
         - $ref: "#/components/schemas/WebLocalSearchUpdatedNotice"
+        - $ref: "#/components/schemas/ContextCompactedNotice"
+        - $ref: "#/components/schemas/RuntimeSwitchedNotice"
       discriminator:
         propertyName: type
         mapping:
@@ -133,6 +135,8 @@ components:
           web_site_access: "#/components/schemas/WebSiteAccessNotice"
           web_search_tip: "#/components/schemas/WebSearchTipNotice"
           web_local_search_updated: "#/components/schemas/WebLocalSearchUpdatedNotice"
+          context_compacted: "#/components/schemas/ContextCompactedNotice"
+          runtime_switched: "#/components/schemas/RuntimeSwitchedNotice"
     AgentCreatedNotice:
       type: object
       additionalProperties: false
@@ -258,6 +262,99 @@ components:
           type: integer
           minimum: 1
           maximum: 20
+    ContextCompactedNotice:
+      type: object
+      additionalProperties: false
+      description: >-
+        Lightweight non-waking Room notice marking that an Agent's native
+        context was compacted in this conversation, optionally with observed
+        pre- and post-compaction token counts.
+      required: [type]
+      properties:
+        type:
+          type: string
+          const: context_compacted
+        agent:
+          $ref: "./common.yaml#/components/schemas/ActorRef"
+        runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        tokens_before:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Observed context token count immediately before compaction, when reported by the Runtime.
+        tokens_after:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Observed context token count after compaction, when reported by the Runtime.
+        trigger:
+          type: string
+          enum: [auto, periodic, manual]
+          x-enum-varnames:
+            - ContextCompactedNoticeTriggerAuto
+            - ContextCompactedNoticeTriggerPeriodic
+            - ContextCompactedNoticeTriggerManual
+          description: Whether compaction ran automatically during a turn, periodically while idle, or manually.
+    RuntimeSwitchedNotice:
+      type: object
+      additionalProperties: false
+      description: >-
+        Lightweight non-waking Room notice marking that an Agent's Runtime,
+        model, or reasoning effort changed, with previous and next targets and
+        effective scope.
+      required: [type, scope]
+      properties:
+        type:
+          type: string
+          const: runtime_switched
+        agent:
+          $ref: "./common.yaml#/components/schemas/ActorRef"
+        from_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        from_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        from_model_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        from_reasoning_effort:
+          type: string
+          minLength: 1
+          maxLength: 32
+        to_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        to_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+        to_model_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        to_reasoning_effort:
+          type: string
+          minLength: 1
+          maxLength: 32
+        scope:
+          type: string
+          enum: [chat, agent, computer, deferred]
+          x-enum-varnames:
+            - RuntimeSwitchedNoticeScopeChat
+            - RuntimeSwitchedNoticeScopeAgent
+            - RuntimeSwitchedNoticeScopeComputer
+            - RuntimeSwitchedNoticeScopeDeferred
+          description: >-
+            Effective scope of the Runtime or model change: chat (this
+            conversation only), agent (Agent default), computer (Computer-wide
+            model source switch), or deferred (applied automatically after an
+            active Run finished).
     AgentNoticeFieldChange:
       type: object
       additionalProperties: false

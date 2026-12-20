@@ -426,3 +426,53 @@ func TestBYORRunUsageProviderNegotiationAndDowngrade(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionTokenDetailsFeatureGateAndReplayDowngrade(t *testing.T) {
+	compactions := int64(1)
+	pre := int64(195100)
+	post := int64(51300)
+	spec := provider.OperationSpec{Provider: "codex", OperationKind: "run.start"}
+	result := provider.Result{
+		Status: "completed",
+		Usage: map[string]native.TokenCount{
+			"gpt-5.4": {Input: 40000, CacheRead: 160000, Output: 5000},
+		},
+		LastUsage: map[string]native.TokenCount{
+			"gpt-5.4": {Input: 10000, CacheRead: 40000, Output: 1300},
+		},
+		CompactionCount:      &compactions,
+		CompactionPreTokens:  &pre,
+		CompactionPostTokens: &post,
+	}
+
+	withFeature := reportedRunUsage(spec, result, usageProviderFeatures{compactionTokenDetails: true})
+	if len(withFeature) != 1 || withFeature[0]["compaction_pre_tokens"] != int64(195100) || withFeature[0]["compaction_post_tokens"] != int64(51300) {
+		t.Fatalf("with compactionTokenDetails = %+v, want pre=195100 post=51300", withFeature)
+	}
+
+	withoutFeature := reportedRunUsage(spec, result, usageProviderFeatures{})
+	if _, hasPre := withoutFeature[0]["compaction_pre_tokens"]; hasPre {
+		t.Fatalf("without feature must omit compaction_pre_tokens: %+v", withoutFeature)
+	}
+	if _, hasPost := withoutFeature[0]["compaction_post_tokens"]; hasPost {
+		t.Fatalf("without feature must omit compaction_post_tokens: %+v", withoutFeature)
+	}
+
+	ev := protocol.Event{
+		Type:        protocol.EventOperationCompleted,
+		RuntimeType: "codex",
+		Payload:     terminalPayloadFor(spec, result, false, canonicalUsageProviderFeatures),
+	}
+	downgraded := downgradeUnsupportedUsageProviders(ev, usageProviderFeatures{})
+	var decoded map[string]any
+	if err := json.Unmarshal(downgraded.Payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	entry := decoded["usage"].([]any)[0].(map[string]any)
+	if _, hasPre := entry["compaction_pre_tokens"]; hasPre {
+		t.Fatalf("downgraded replay must strip compaction_pre_tokens: %+v", entry)
+	}
+	if _, hasPost := entry["compaction_post_tokens"]; hasPost {
+		t.Fatalf("downgraded replay must strip compaction_post_tokens: %+v", entry)
+	}
+}

@@ -54,6 +54,35 @@ type Notice struct {
 	Sources             *[]string       `json:"sources,omitempty"`
 	FreeSources         *[]string       `json:"free_sources,omitempty"`
 	Limit               int             `json:"limit,omitempty"`
+	RuntimeType         string          `json:"runtime_type,omitempty"`
+	Model               string          `json:"model,omitempty"`
+	TokensBefore        *int64          `json:"tokens_before,omitempty"`
+	TokensAfter         *int64          `json:"tokens_after,omitempty"`
+	Trigger             string          `json:"trigger,omitempty"`
+	FromRuntimeType     string          `json:"from_runtime_type,omitempty"`
+	FromModel           string          `json:"from_model,omitempty"`
+	FromModelLabel      string          `json:"from_model_label,omitempty"`
+	FromReasoningEffort string          `json:"from_reasoning_effort,omitempty"`
+	ToRuntimeType       string          `json:"to_runtime_type,omitempty"`
+	ToModel             string          `json:"to_model,omitempty"`
+	ToModelLabel        string          `json:"to_model_label,omitempty"`
+	ToReasoningEffort   string          `json:"to_reasoning_effort,omitempty"`
+	Scope               string          `json:"scope,omitempty"`
+}
+
+// RuntimeSwitchedInput carries before/after Runtime and model fields for a
+// runtime_switched Room notice.
+type RuntimeSwitchedInput struct {
+	Agent               store.Actor
+	FromRuntimeType     string
+	FromModel           string
+	FromModelLabel      string
+	FromReasoningEffort string
+	ToRuntimeType       string
+	ToModel             string
+	ToModelLabel        string
+	ToReasoningEffort   string
+	Scope               string
 }
 
 // AgentCreated announces an Agent the author created. Without approvedBy it
@@ -136,6 +165,143 @@ func WebLocalSearchUpdated(enabled bool, sources, freeSources []string, limit in
 	}
 }
 
+// ContextCompacted announces that an Agent's native context was compacted in
+// this conversation, with optional observed pre- and post-compaction tokens.
+func ContextCompacted(agent store.Actor, runtimeType, model string, tokensBefore, tokensAfter *int64, trigger string) Notice {
+	notice := Notice{
+		Type:        "context_compacted",
+		Agent:       noticeRefOf(agent),
+		RuntimeType: trimNoticeToken(runtimeType, 32),
+		Model:       trimNoticeToken(model, 128),
+	}
+	if tokensBefore != nil && *tokensBefore > 0 {
+		v := *tokensBefore
+		notice.TokensBefore = &v
+	}
+	if tokensAfter != nil && *tokensAfter > 0 {
+		v := *tokensAfter
+		notice.TokensAfter = &v
+	}
+	switch strings.TrimSpace(trigger) {
+	case "auto", "periodic", "manual":
+		notice.Trigger = strings.TrimSpace(trigger)
+	}
+	return notice
+}
+
+// RuntimeSwitched announces that an Agent's Runtime, model, or reasoning effort
+// changed.
+func RuntimeSwitched(input RuntimeSwitchedInput) Notice {
+	scope := strings.TrimSpace(input.Scope)
+	switch scope {
+	case "chat", "agent", "computer", "deferred":
+	default:
+		scope = "agent"
+	}
+	return Notice{
+		Type:                "runtime_switched",
+		Agent:               noticeRefOf(input.Agent),
+		FromRuntimeType:     trimNoticeToken(input.FromRuntimeType, 32),
+		FromModel:           trimNoticeToken(input.FromModel, 128),
+		FromModelLabel:      trimNoticeToken(input.FromModelLabel, 160),
+		FromReasoningEffort: trimNoticeToken(input.FromReasoningEffort, 32),
+		ToRuntimeType:       trimNoticeToken(input.ToRuntimeType, 32),
+		ToModel:             trimNoticeToken(input.ToModel, 128),
+		ToModelLabel:        trimNoticeToken(input.ToModelLabel, 160),
+		ToReasoningEffort:   trimNoticeToken(input.ToReasoningEffort, 32),
+		Scope:               scope,
+	}
+}
+
+func trimNoticeToken(value string, maxLen int) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > maxLen {
+		return trimmed[:maxLen]
+	}
+	return trimmed
+}
+
+func formatCompactNoticeTokens(tokens int64) string {
+	if tokens >= 1_000_000 {
+		formatted := fmt.Sprintf("%.1f", float64(tokens)/1_000_000)
+		return strings.TrimSuffix(formatted, ".0") + "M"
+	}
+	if tokens >= 1_000 {
+		formatted := fmt.Sprintf("%.1f", float64(tokens)/1_000)
+		return strings.TrimSuffix(formatted, ".0") + "k"
+	}
+	return fmt.Sprintf("%d", tokens)
+}
+
+func noticeRuntimeDisplayName(runtimeType string) string {
+	switch strings.TrimSpace(runtimeType) {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "pi":
+		return "Pi"
+	case "antigravity":
+		return "Antigravity"
+	case "gemini":
+		return "Gemini CLI"
+	case "cursor":
+		return "Cursor CLI"
+	case "opencode":
+		return "OpenCode"
+	case "hermes":
+		return "Hermes"
+	default:
+		return strings.TrimSpace(runtimeType)
+	}
+}
+
+func formatNoticeRuntimeEndpoint(runtimeType, model, modelLabel, effort string, includeEffort bool) string {
+	runtimeName := noticeRuntimeDisplayName(runtimeType)
+	displayModel := strings.TrimSpace(modelLabel)
+	if displayModel == "" {
+		displayModel = strings.TrimSpace(model)
+	}
+	var base string
+	switch {
+	case displayModel != "" && runtimeName != "":
+		lowerModel := strings.ToLower(displayModel)
+		lowerRuntime := strings.ToLower(runtimeName)
+		if lowerModel == lowerRuntime || strings.HasPrefix(lowerModel, lowerRuntime+" ") || strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), "-default") {
+			base = displayModel
+		} else {
+			base = displayModel + " · " + runtimeName
+		}
+	case displayModel != "":
+		base = displayModel
+	default:
+		base = runtimeName
+	}
+	if includeEffort && strings.TrimSpace(effort) != "" {
+		if base != "" {
+			return base + " (" + strings.TrimSpace(effort) + ")"
+		}
+		return strings.TrimSpace(effort)
+	}
+	return base
+}
+
+func noticeScopeDisplayName(scope string) string {
+	switch strings.TrimSpace(scope) {
+	case "chat":
+		return "This chat only"
+	case "computer":
+		return "Computer default"
+	case "deferred":
+		return "After run"
+	default:
+		return "Agent default"
+	}
+}
+
 // Empty reports an identity change notice with nothing to announce.
 func (n Notice) Empty() bool {
 	return n.Type == "agent_profile_changed" && (n.Changes == nil || len(*n.Changes) == 0) &&
@@ -174,6 +340,30 @@ func (n Notice) Text(author store.Actor) string {
 			sources = *n.Sources
 		}
 		return fmt.Sprintf("%s updated local search (%s; %d results).", author.DisplayName, strings.Join(sources, ", "), n.Limit)
+	case "context_compacted":
+		switch {
+		case n.TokensBefore != nil && n.TokensAfter != nil:
+			return fmt.Sprintf("Context compacted · %s → %s tokens", formatCompactNoticeTokens(*n.TokensBefore), formatCompactNoticeTokens(*n.TokensAfter))
+		case n.TokensBefore != nil:
+			return fmt.Sprintf("Context compacted · %s tokens before", formatCompactNoticeTokens(*n.TokensBefore))
+		case n.TokensAfter != nil:
+			return fmt.Sprintf("Context compacted · %s tokens", formatCompactNoticeTokens(*n.TokensAfter))
+		default:
+			return "Context compacted"
+		}
+	case "runtime_switched":
+		sameTarget := n.FromRuntimeType == n.ToRuntimeType && n.FromModel == n.ToModel
+		fromLabel := formatNoticeRuntimeEndpoint(n.FromRuntimeType, n.FromModel, n.FromModelLabel, n.FromReasoningEffort, sameTarget)
+		toLabel := formatNoticeRuntimeEndpoint(n.ToRuntimeType, n.ToModel, n.ToModelLabel, n.ToReasoningEffort, sameTarget)
+		scopeLabel := noticeScopeDisplayName(n.Scope)
+		switch {
+		case fromLabel != "" && toLabel != "":
+			return fmt.Sprintf("%s → %s · %s", fromLabel, toLabel, scopeLabel)
+		case toLabel != "":
+			return fmt.Sprintf("Switched runtime to %s · %s", toLabel, scopeLabel)
+		default:
+			return fmt.Sprintf("Switched runtime · %s", scopeLabel)
+		}
 	}
 	before := n.Agent.DisplayName
 	fields := make([]string, 0, 3)
@@ -203,8 +393,24 @@ func (n Notice) Text(author store.Actor) string {
 // whose deletion has started takes no notice, so a retried job never fails on
 // it; the result is then empty.
 func CreateNotice(ctx context.Context, queries *store.Queries, tenantID, roomID string, author store.Actor, notice Notice) (Result, error) {
+	return CreateNoticeWithID(ctx, queries, "", tenantID, roomID, author, notice)
+}
+
+// CreateNoticeWithID writes and publishes the notice at most once for messageID
+// in the caller's transaction. When messageID is non-empty and already exists,
+// it succeeds without publishing a duplicate.
+func CreateNoticeWithID(ctx context.Context, queries *store.Queries, messageID, tenantID, roomID string, author store.Actor, notice Notice) (Result, error) {
 	if notice.Empty() {
 		return Result{}, nil
+	}
+	if messageID != "" {
+		exists, err := queries.HasMessageByID(ctx, messageID)
+		if err != nil {
+			return Result{}, err
+		}
+		if exists {
+			return Result{}, nil
+		}
 	}
 	if _, err := queries.GetActiveRoomForMutation(ctx, roomID); errors.Is(err, pgx.ErrNoRows) {
 		return Result{}, nil
@@ -217,7 +423,7 @@ func CreateNotice(ctx context.Context, queries *store.Queries, tenantID, roomID 
 	}
 	text := notice.Text(author)
 	return Create(ctx, queries, Draft{
-		TenantID: tenantID, RoomID: roomID, Author: author, Kind: "room_notice",
+		ID: messageID, TenantID: tenantID, RoomID: roomID, Author: author, Kind: "room_notice",
 		Validated: true, Mentions: []store.Actor{}, Notice: encoded,
 		Content: Content{RawMessage: text, Segments: []Segment{{Type: "text", Content: text}}},
 	})
