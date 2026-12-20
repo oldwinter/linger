@@ -1083,6 +1083,18 @@ agentMemory:
     tags: [Agent Runtime State]
     operationId: getAgentMemory
     summary: Read the Agent-scoped derived memory and maintenance cursor.
+    parameters:
+      - name: room_id
+        in: query
+        description: Runtime Room for a scoped memory projection. Other contexts receive the default.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: view
+        in: query
+        description: Only the maintenance coordinator reads the unprojected source lines.
+        schema:
+          type: string
+          enum: [maintenance, runtime]
     responses:
       "200":
         description: Current memory; an uninitialized Agent has revision zero.

@@ -96,6 +96,7 @@ func main() {
 		}
 		os.Exit(code)
 	}
+	maybeDispatchFileOrganizer()
 	// Stateless one-shot model-source CLI used by the Desktop shell and installer.
 	if len(os.Args) >= 2 && os.Args[1] == "model-source" {
 		os.Exit(runModelSourceCLI(context.Background(), os.Args[2:], computerconfig.ProcessEnvironment(), os.Stdin, os.Stdout))

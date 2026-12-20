@@ -1,0 +1,39 @@
+package dev.oldwinter.lingerx.core
+
+import dev.oldwinter.lingerx.R
+
+internal enum class PreferenceItem(val label: Int, val icon: Int) {
+    MODE(R.string.mode_title, R.drawable.ic_graphite_monitor),
+    APPEARANCE(R.string.connect_theme_label, R.drawable.ic_graphite_sun),
+    LANGUAGE(R.string.connect_language_label, R.drawable.ic_town_globe),
+    HAPTICS(R.string.more_haptics_label, R.drawable.ic_town_waveform),
+    RETURN_SENDS(R.string.settings_return_sends_label, R.drawable.ic_town_keyboard),
+    LOCK(R.string.settings_biometric_label, R.drawable.ic_town_lock),
+}
+
+internal fun visiblePreferences(
+    query: String,
+    hasModes: Boolean,
+    lockAvailable: Boolean,
+    label: (Int) -> String,
+): List<PreferenceItem> = PreferenceItem.entries.filter { item ->
+    when {
+        item == PreferenceItem.MODE && !hasModes -> false
+        item == PreferenceItem.LOCK && !lockAvailable && query.isNotBlank() -> false
+        else -> label(item.label).contains(query.trim(), ignoreCase = true)
+    }
+}
+
+// A device profile may carry an account email even without an active identity.
+// Display only a tenant-matched human name, never an account or host identifier.
+internal fun CoreScopeDto.settingsActor(): ActorDto? {
+    val tenant = tenantId?.ifBlank { null } ?: activeHost?.tenantId ?: return null
+    val user = identity ?: return null
+    if (tenant.isBlank() || biometricLocked || user.account?.id.isNullOrBlank()) return null
+    if (!activeHost?.accountId.isNullOrBlank() && activeHost?.accountId != user.account?.id) return null
+    if (!activeHost?.tenantId.isNullOrBlank() && activeHost?.tenantId != tenant) return null
+    return user.actors.singleOrNull {
+        it.kind == "human" && it.tenantId == tenant && it.id.isNotBlank() &&
+            it.displayName.isNotBlank() && '@' !in it.displayName && it.displayName != user.account?.id
+    }
+}

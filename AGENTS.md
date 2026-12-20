@@ -2,6 +2,12 @@
 
 Commands: `pnpm dev`, `make check BASE=<target-ref>` (`ALL=1` for all fast checks), `make check-repository-gate BASE=<target-ref>`, `pnpm contracts:generate && pnpm contracts:verify`.
 
+## Agent verification
+
+- Run `pnpm verify:quick` after each edit cycle, `pnpm verify:layer <name>...` to reproduce a failure and `pnpm verify:full` before handoff. Keep affected app checks and the repository gate. Report skipped or blocked work separately.
+- Confirm changes to accepted browser behavior, fixtures, discovery, hooks and CI with a maintainer before editing. Show the old and new observable outcomes. Do not bypass hooks with shell writes or weaken a test to make it pass. Request review of the current PR head.
+- See [Agent verification](docs/agent-verification.md) for setup, the risk map, evidence, hooks and review limits.
+
 ## Automated Enforcements
 
 | Rule                                                                                                                                                                                                      | Enforced by                                                                                                              |

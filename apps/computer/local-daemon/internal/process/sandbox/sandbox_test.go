@@ -143,14 +143,14 @@ func TestSandboxHelperProcess(t *testing.T) {
 func TestPolicyValidationAndDefaults(t *testing.T) {
 	home := t.TempDir()
 	sensitive := DefaultSensitivePaths(home)
-	if len(sensitive) < 6 {
-		t.Fatalf("DefaultSensitivePaths(%q) = %v, want at least 6 paths", home, sensitive)
+	if len(sensitive) < 9 {
+		t.Fatalf("DefaultSensitivePaths(%q) = %v, want at least 9 paths", home, sensitive)
 	}
 	found := make(map[string]bool, len(sensitive))
 	for _, p := range sensitive {
 		found[p] = true
 	}
-	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", filepath.Join(".config", "magpie")} {
+	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc", ".codex", filepath.Join(".config", "magpie"), filepath.Join("Library", "Keychains")} {
 		if !found[filepath.Join(home, required)] {
 			t.Fatalf("DefaultSensitivePaths missing %s: %v", required, sensitive)
 		}
@@ -176,7 +176,7 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	// Unsafe XDG_CONFIG_HOME values must be ignored.
 	for _, bad := range []string{"relative/path", xdgDir + "/../escape", "/tmp/bad\nxdg", "/"} {
 		got := DefaultSensitivePathsWithEnv(home, map[string]string{"XDG_CONFIG_HOME": bad})
-		if len(got) != 7 {
+		if len(got) != 9 {
 			t.Fatalf("expected invalid XDG_CONFIG_HOME %q to be ignored, got %v", bad, got)
 		}
 	}
@@ -189,8 +189,8 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 		t.Fatalf("DefaultSensitivePathsWithEnv did not fall back to host XDG_CONFIG_HOME %s: %v", wantHostXDG, fallbackXDG)
 	}
 	keychainsPath := filepath.Join(home, "Library", "Keychains")
-	if found[keychainsPath] {
-		t.Fatalf("DefaultSensitivePaths must not block macOS Keychains (%s): %v", keychainsPath, sensitive)
+	if !found[keychainsPath] {
+		t.Fatalf("DefaultSensitivePaths must block macOS Keychains (%s): %v", keychainsPath, sensitive)
 	}
 
 	p := ReadOnlySweepPolicy(home, filepath.Join(home, "ws"), filepath.Join(home, "tmp"), filepath.Join(home, "hooks"))

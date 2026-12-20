@@ -12,7 +12,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Icon } from "@/components/ui/icon";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -22,12 +22,18 @@ import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { roomSettingsMessages as m } from "../room-settings.messages";
+import type { ExcerptScope } from "./offline-excerpt-source";
+import { excerptMessages } from "./offline-excerpt.messages";
+
+const OfflineExcerptDialog = lazy(() => import("./offline-excerpt-dialog"));
 
 export function RoomHistoryShareDialog({
+  excerptScope,
   roomId,
   canCreate = true,
   onClose,
 }: {
+  excerptScope?: ExcerptScope;
   roomId: string;
   canCreate?: boolean;
   onClose: () => void;
@@ -35,6 +41,7 @@ export function RoomHistoryShareDialog({
   const { client } = useTeamHubRuntime();
   const t = useT();
   const queryClient = useQueryClient();
+  const [offline, setOffline] = useState(false);
   const queryKey = ["room-history-shares", roomId];
   const history = useQuery({
     queryKey,
@@ -129,6 +136,27 @@ export function RoomHistoryShareDialog({
       ? t(m.shareAlreadyRevoked)
       : t(m.shareActionFailed)
     : null;
+  if (offline && excerptScope && canCreate) {
+    return (
+      <Suspense
+        fallback={
+          <ModalDialog
+            size="md"
+            title={t(commonMessages.loading)}
+            onClose={onClose}
+          >
+            <Spinner size={16} />
+          </ModalDialog>
+        }
+      >
+        <OfflineExcerptDialog
+          scope={excerptScope}
+          onBack={() => setOffline(false)}
+          onClose={onClose}
+        />
+      </Suspense>
+    );
+  }
   return (
     <ModalDialog
       onClose={() => {
@@ -212,6 +240,18 @@ export function RoomHistoryShareDialog({
             {t(create.isPending ? m.creatingSnapshot : m.createShareLink)}
           </Button>
         )}
+        {excerptScope && canCreate ? (
+          <Button
+            className="mt-2 w-full"
+            disabled={
+              create.isPending || revoke.isPending || issueLink.isPending
+            }
+            onClick={() => setOffline(true)}
+          >
+            <Icon icon={SecurityCheckIcon} />
+            {t(excerptMessages.open)}
+          </Button>
+        ) : null}
         {activeErrorMessage ? (
           <p
             role="alert"

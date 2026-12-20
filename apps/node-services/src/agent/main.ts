@@ -1,7 +1,10 @@
 import { join } from "node:path";
 
 import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
-import type { ModelQueueHealth } from "../companion-health.js";
+import type {
+  ModelQueueControls,
+  ModelQueueHealth,
+} from "../companion-health.js";
 import type { Flashback } from "../flashback.js";
 import type { HttpHost } from "../http-host.js";
 import {
@@ -67,6 +70,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
   modelCall?: ModelCall;
   companionLocalTts?: CompanionLocalTtsSynthesizer;
   modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
+  modelQueueControls?: ModelQueueControls;
   stop(): Promise<void>;
 }> {
   const { signal, progress: shutdownProgress } = host;
@@ -148,6 +152,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
                 }
               : {}),
             computerRegistry: localComputerRegistry,
+            modelQueueConcurrency: config.modelQueueConcurrency,
             localSpeech: config.localSpeech,
             onModelInvokeUsage: (report) => {
               teamHubModelInvokeUsage(report);
@@ -254,11 +259,20 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
     const modelQueueHealth = activeGateway
       ? (computerId?: string) => activeGateway.queueHealthSummary(computerId)
       : undefined;
+    const modelQueueControls: ModelQueueControls | undefined = activeGateway
+      ? {
+          pause: (endpoint) => activeGateway.pauseModelQueue(endpoint),
+          resume: (endpoint) => activeGateway.resumeModelQueue(endpoint),
+          cancel: (endpoint, key) =>
+            activeGateway.cancelQueuedModelCall(endpoint, key),
+        }
+      : undefined;
 
     return {
       ...(modelCall ? { modelCall } : {}),
       ...(companionLocalTts ? { companionLocalTts } : {}),
       ...(modelQueueHealth ? { modelQueueHealth } : {}),
+      ...(modelQueueControls ? { modelQueueControls } : {}),
       stop: async () => {
         try {
           await application.close();

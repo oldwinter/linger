@@ -681,7 +681,6 @@ func TestEnterpriseAuditUploaderSilentDegradationNonEnterprise404And403(t *testi
 		t.Parallel()
 
 		release := make(chan struct{})
-		defer close(release)
 		slowAudit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-release:
@@ -701,6 +700,8 @@ func TestEnterpriseAuditUploaderSilentDegradationNonEnterprise404And403(t *testi
 
 		ctrl := NewLocalAiController("comp-non-block")
 		defer ctrl.CloseEnterpriseAudit()
+		// Server.Close waits for active handlers, even if the client has cancelled.
+		defer close(release)
 		ctrl.ConfigureEnterpriseAudit(EnterpriseAuditUploaderConfig{
 			BaseURL:        slowAudit.URL,
 			TenantID:       "tenant-slow",

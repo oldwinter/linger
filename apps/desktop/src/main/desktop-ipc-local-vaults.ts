@@ -10,11 +10,13 @@ import {
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
 import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import type { FileOrganizerBridge } from "./file-organizer.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
 import type { ResourceManagerBridge } from "./resource-manager.js";
 
 export interface DesktopLocalVaultsIpcHost {
+  readonly fileOrganizer?: FileOrganizerBridge;
   readonly localVaults: LocalVaultsBridge;
   readonly deepLinkRouter: DeepLinkRouter;
   readonly openKitchen?: OpenKitchenBridge;
@@ -76,6 +78,13 @@ const revealFileSchema = z
   })
   .strict();
 
+const readSourceSchema = revealFileSchema
+  .extend({
+    tenantId: z.string().min(1).max(200),
+    actorId: z.string().min(1).max(200),
+  })
+  .strict();
+
 export function registerLocalVaultsIpcHandlers(
   handleMainFrame: (
     channel: string,
@@ -95,6 +104,13 @@ export function registerLocalVaultsIpcHandlers(
     host.createCredentialVault?.(getSafeStorage?.()),
   );
 
+  if (host.fileOrganizer) {
+    const organizer = host.fileOrganizer;
+    handleMainFrame(IPC.fileOrganizer, (request) => {
+      observeReset();
+      return organizer.invoke(rejectForbiddenKeys(request));
+    });
+  }
   handleMainFrame(IPC.localVaultsList, () => localVaults.list());
   handleMainFrame(IPC.localVaultsPickAndMount, (opts) =>
     localVaults.pickAndMount(
@@ -116,6 +132,11 @@ export function registerLocalVaultsIpcHandlers(
       request === undefined
         ? undefined
         : reindexSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsReadSource, (request) =>
+    localVaults.readSource(
+      readSourceSchema.parse(rejectForbiddenKeys(request)),
     ),
   );
   handleMainFrame(IPC.localVaultsSearch, (request) =>
@@ -161,10 +182,12 @@ export function registerLocalVaultsIpcHandlers(
       ) => {
         if (isMainFrame !== false && isInPlace !== true) {
           rendererReady = false;
+          host.fileOrganizer?.close();
         }
       },
     );
     contents.on("destroyed", () => {
+      host.fileOrganizer?.close();
       rendererReady = false;
     });
   };
@@ -189,6 +212,7 @@ export function registerLocalVaultsIpcHandlers(
     host.resourceManager,
   );
   return () => {
+    host.fileOrganizer?.close();
     disposeOpenKitchen();
     disposeResources();
   };

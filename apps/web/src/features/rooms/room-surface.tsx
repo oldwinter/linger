@@ -171,6 +171,13 @@ const LazyRoomTaskSidebar = lazy(async () => ({
   default: (await loadRoomTaskSidebar()).RoomTaskSidebar,
 }));
 
+const LazyCreateBranch = lazy(async () => ({
+  default: (await import("./side-chat/chat-branch")).CreateBranchDialog,
+}));
+const LazyCompareBranch = lazy(async () => ({
+  default: (await import("./side-chat/chat-branch")).CompareBranchDialog,
+}));
+
 const LazyRoomDeleteDialog = lazy(async () => ({
   default: (await import("./room-delete-dialog")).RoomDeleteDialog,
 }));
@@ -342,9 +349,9 @@ function RoomSurfaceContent({
     useRoomMessagePresentations();
   const roomLayoutRef = useRef<HTMLDivElement>(null);
   const roomSurfaceRef = useRef<HTMLElement>(null);
-  const currentActorId = identity.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
+  const currentActorId = (
+    Array.isArray(identity.actors) ? identity.actors : []
+  ).find((actor) => actor.tenant_id === tenantId)?.id;
   const profileActor = actorItems.find(
     (actor) => actor.id === searchParams.get("profile"),
   );
@@ -412,18 +419,14 @@ function RoomSurfaceContent({
         : "";
   const presentationRoom =
     roomTitle === room.name ? room : { ...room, name: roomTitle };
+  const [branchPoint, setBranchPoint] = useState<string>();
+  const [comparing, setComparing] = useState(false);
   const createSideChatMutation = useMutation({
-    mutationFn: (forkedFromMessageId?: string) => {
+    mutationFn: () => {
       if (!sideChatParentRoomId) {
         return Promise.reject(new Error("Side Chat parent Room is missing"));
       }
-      return createRoomSideChat(
-        client,
-        sideChatParentRoomId,
-        forkedFromMessageId
-          ? { forked_from_message_id: forkedFromMessageId }
-          : {},
-      );
+      return createRoomSideChat(client, sideChatParentRoomId);
     },
     onSuccess: (created) => {
       if (sideChatParentRoomId) {
@@ -443,12 +446,12 @@ function RoomSurfaceContent({
   });
   const handleCreateSideChat = useCallback(() => {
     if (!canCreateSideChat || createSideChatMutation.isPending) return;
-    createSideChatMutation.mutate(undefined);
+    createSideChatMutation.mutate();
   }, [canCreateSideChat, createSideChatMutation]);
   const handleForkToSideChat = useCallback(
     (message: TeamHubMessage) => {
       if (!canCreateSideChat || createSideChatMutation.isPending) return;
-      createSideChatMutation.mutate(message.id);
+      setBranchPoint(message.id);
     },
     [canCreateSideChat, createSideChatMutation],
   );
@@ -740,7 +743,7 @@ function RoomSurfaceContent({
       openProfile,
       openPanelTab: openPanelTabFromRoom,
       openRoomSearch,
-      ...(isMainDirectRoom && canCreateSideChat
+      ...(isMainDirectRoom && canCreateSideChat && !room.archived_at
         ? { onForkToSideChat: handleForkToSideChat }
         : {}),
       ...(helperSurface.isHelperArchived
@@ -891,6 +894,12 @@ function RoomSurfaceContent({
                   currentRoom={presentationRoom}
                   directRoomId={sideChatParentRoomId}
                   mainChatLabel={peerName ?? roomTitle}
+                  onCompareBranch={
+                    room.forked_from_message_id &&
+                    room.side_chat_kind === "standard"
+                      ? () => setComparing(true)
+                      : undefined
+                  }
                   onCreateSideChat={handleCreateSideChat}
                   runningRoomIds={runningRoomIds}
                   tenantId={tenantId}
@@ -1017,6 +1026,30 @@ function RoomSurfaceContent({
                   }
                   isDirectRoom={isDirectRoom}
                   tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {branchPoint && isMainDirectRoom && canCreateSideChat ? (
+              <Suspense fallback={null}>
+                <LazyCreateBranch
+                  roomId={roomId}
+                  tenantId={tenantId}
+                  messageId={branchPoint}
+                  onClose={() => setBranchPoint(undefined)}
+                />
+              </Suspense>
+            ) : null}
+            {comparing &&
+            room.forked_from_message_id &&
+            room.side_chat_of_room_id ? (
+              <Suspense fallback={null}>
+                <LazyCompareBranch
+                  accountId={identity.account.id}
+                  tenantId={tenantId}
+                  branchId={roomId}
+                  parentId={room.side_chat_of_room_id}
+                  messageId={room.forked_from_message_id}
+                  onClose={() => setComparing(false)}
                 />
               </Suspense>
             ) : null}

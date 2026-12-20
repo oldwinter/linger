@@ -15,6 +15,7 @@ import { AgentTaskHierarchySection } from "@/features/rooms/task-sidebar/agent-t
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { WorkItemAcceptance } from "@/features/work-items/work-item-acceptance";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -117,6 +118,7 @@ export function WorkItemSupplementalSections({
     <>
       <AgentTaskHierarchySection item={item} onOpenItem={onOpenItem} />
       <AgentTaskDeliverablesSection deliverables={item.deliverables} />
+      <WorkItemAcceptance item={item} key={item.id} />
     </>
   );
 }

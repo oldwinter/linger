@@ -41,7 +41,7 @@ export class RealTeamHubFixtureManager {
     this.#sql = postgres(input.databaseUrl, { max: 1 });
   }
 
-  async create(): Promise<RoomDocumentE2EFixture> {
+  async create(withAgentReply = false): Promise<RoomDocumentE2EFixture> {
     const suffix = this.#nextSuffix();
     const cookie = await this.#login(alice);
     const room = await this.#createRoom(cookie, suffix);
@@ -56,6 +56,22 @@ export class RealTeamHubFixtureManager {
           status: 201,
         },
       );
+      if (withAgentReply) {
+        // The ambient checkup is intentionally suppressed in empty chats and
+        // while the Human is waiting for a reply. Seed a completed exchange.
+        await this.#json(`/v0/rooms/${room.id}/members/actor_acme_official`, {
+          body: { role: "member" },
+          cookie,
+          method: "PUT",
+          status: 200,
+        });
+        await this.#sql`
+          INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,created_at)
+          VALUES (${"msg_question_" + suffix},'tenant_acme',${room.id},'actor_acme_alice',
+            'Ready?', '[{"type":"text","content":"Ready?"}]','conversation',clock_timestamp() - interval '1 second'),
+            (${"msg_answer_" + suffix},'tenant_acme',${room.id},'actor_acme_official',
+            'Ready for checkup', '[{"type":"text","content":"Ready for checkup"}]','conversation',clock_timestamp())`;
+      }
       if (process.env.VERIFY_CONNECTOR_CLI === "1") {
         await this.#prepareConnectorCLI(cookie, room.id);
       }
@@ -82,7 +98,7 @@ export class RealTeamHubFixtureManager {
   }
 
   async seedStartupDirectory(): Promise<void> {
-    // Reuse TeamHub's owned SQL regression data: 7 visible Agents, 61 bindings.
+    // Reuse TeamHub's owned SQL regression data for the startup measurements.
     // This prepares only the disposable database; browser reads remain real.
     const sql = await readFile(
       new URL(

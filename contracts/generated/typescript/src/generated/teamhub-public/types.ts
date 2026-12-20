@@ -810,6 +810,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/batch-rows": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List explicit loopback chat models for an active Agent owned by the caller. */
+    get: operations["listBatchRowModels"];
+    put?: never;
+    /**
+     * Generate one text result from an explicitly selected local model without tools.
+     * @description Each Idempotency-Key identifies one attempt (batch UUID, one-based row 1-100 and attempt 1-3, separated by dots). A spent key returns 409 even after a disconnect.
+     */
+    post: operations["runBatchRow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview": {
     parameters: {
       query?: never;
@@ -2168,6 +2192,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    /** List recent completed Run inputs authored by the Sponsor on this computer. */
+    get: operations["listSkillRehearsalSources"];
+    put?: never;
+    /** Compare a private bound SKILL.md and a draft on one redacted input with a local tool-free model. */
+    post: operations["rehearseAgentSkill"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages": {
     parameters: {
       query?: never;
@@ -2722,6 +2768,28 @@ export interface paths {
      * @description Posts the Routine instruction into the Room now. The stored next run time is unchanged. A repeated submission posts the instruction again.
      */
     post: operations["runRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/routines/{routineId}/backtest": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Compare saved and draft triggers without saving or dispatching.
+     * @description Only a participating Human owner may compare retained events or projected schedule slots. The time range is inclusive of start and exclusive of end, up to 31 days in the past per request. No event content is returned.
+     */
+    post: operations["backtestRoutine"];
     delete?: never;
     options?: never;
     head?: never;
@@ -5402,6 +5470,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/side-chats/{sideChatId}/comparison": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Compare visible text on both sides of a Direct Room branch. */
+    get: operations["compareRoomSideChat"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/shared-room-history/read": {
     parameters: {
       query?: never;
@@ -6168,6 +6256,26 @@ export interface paths {
     patch: operations["updateWorkItem"];
     trace?: never;
   };
+  "/v0/work-items/{workItemId}/acceptance": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    /** Read the human reviewer's checklist and currently accessible evidence. */
+    get: operations["getWorkItemAcceptance"];
+    put?: never;
+    /** Edit, review, request scoped rework or confirm acceptance as a Human. */
+    post: operations["changeWorkItemAcceptance"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/work-items/{workItemId}/transitions": {
     parameters: {
       query?: never;
@@ -6218,6 +6326,26 @@ export interface paths {
     /** Get the Human-safe PostgreSQL-authoritative Task execution projection. */
     get: operations["getTaskExecutionProjection"];
     put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tasks/{taskId}/budget": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect the signed-in Sponsor's shared Task usage and dispatch limit. */
+    get: operations["getTaskBudget"];
+    /** Set or raise a shared Task limit or stop its pending work. */
+    put: operations["setTaskBudget"];
     post?: never;
     delete?: never;
     options?: never;
@@ -6874,6 +7002,25 @@ export interface paths {
       cookie?: never;
     };
     get: operations["listNotionResources"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/external-connections/{externalConnectionId}/google-calendar/busy-times": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** @description Read only busy intervals for up to 25 hours from the signed-in Account's connected primary calendar. */
+    get: operations["getGoogleCalendarBusyTimes"];
     put?: never;
     post?: never;
     delete?: never;
@@ -12205,6 +12352,23 @@ export interface components {
       /** @description JPEG, PNG, or WebP data URL. An empty string removes the uploaded image; omitting it keeps the current image. */
       avatar_image?: string;
     };
+    /** @description A distinct source in the current sponsor-visible Markdown. Line numbers start at zero. */
+    AgentMemoryFact: {
+      id: string;
+      line: number;
+      section: string;
+      topic: string;
+      value_key: string;
+    };
+    /** @description The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID. */
+    AgentMemoryReview: {
+      id?: string;
+      /** @enum {string} */
+      action: "keep_one" | "scope" | "correct" | "defer";
+      fact_ids: string[];
+      room_id?: components["schemas"]["Id"];
+      correction?: string;
+    };
     AgentMemoryJournalMonth: {
       month: string;
       markdown: string;
@@ -12217,9 +12381,12 @@ export interface components {
       memory: string;
       /** Format: date-time */
       updated_at?: string;
+      review_facts?: components["schemas"]["AgentMemoryFact"][];
+      reviews?: components["schemas"]["AgentMemoryReview"][];
       journal_months: components["schemas"]["AgentMemoryJournalMonth"][];
     };
     AgentMemoryUpdateRequest: {
+      review?: components["schemas"]["AgentMemoryReview"];
       expected_revision: number;
       memory: string;
       summary?: string;
@@ -16575,6 +16742,35 @@ export interface components {
         [key: string]: unknown;
       };
     };
+    SkillRehearsalSource: {
+      run_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      message_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      /** @enum {string} */
+      status: "succeeded" | "failed" | "canceled";
+    };
+    SkillRehearsalSources: {
+      items: components["schemas"]["SkillRehearsalSource"][];
+    };
+    SkillRehearsalRequest: {
+      manifest_version: components["schemas"]["ManifestVersion"];
+      candidate: string;
+      input: string;
+    };
+    SkillRehearsalTrial: {
+      output: string;
+      actions: ("send" | "write" | "pay" | "delete" | "other")[];
+      /** Format: int64 */
+      elapsed_ms: number;
+      /** @enum {string} */
+      status: "ok" | "invalid_output" | "tool_blocked" | "unavailable";
+    };
+    SkillRehearsalResult: {
+      baseline: components["schemas"]["SkillRehearsalTrial"];
+      candidate: components["schemas"]["SkillRehearsalTrial"];
+    };
     AgentSkillPackageUploadRequest: {
       /**
        * Format: binary
@@ -18177,6 +18373,60 @@ export interface components {
       /** @description Update whether missing or disconnected external sources raise an explicit alert. */
       fail_loud_on_missing_source?: boolean;
       enabled?: boolean;
+    };
+    RoutineBacktestRequest: {
+      /** Format: int64 */
+      expected_revision: number;
+      /** Format: date-time */
+      start: string;
+      /** Format: date-time */
+      end: string;
+      draft: components["schemas"]["RoutineCadence"];
+      /** @description Used only for the structured conclusion filter of single event waits. */
+      wait_instruction?: string;
+    };
+    RoutineBacktestDecision: {
+      /** @enum {string} */
+      reason:
+        | "match"
+        | "source"
+        | "kind"
+        | "actor"
+        | "self"
+        | "endpoint"
+        | "scope"
+        | "subject"
+        | "contains"
+        | "mine"
+        | "sender"
+        | "excluded"
+        | "label"
+        | "project"
+        | "incomplete"
+        | "deadline"
+        | "consumed"
+        | "due"
+        | "off_schedule";
+      /** @description One-based index of the matching or closest rule, zero for a schedule or single event wait. */
+      rule: number;
+    };
+    RoutineBacktestItem: {
+      /** Format: date-time */
+      at: string;
+      source: string;
+      /** @description Allowlisted event kind when available. */
+      event: string;
+      saved: components["schemas"]["RoutineBacktestDecision"];
+      draft: components["schemas"]["RoutineBacktestDecision"];
+      /** @description One-based index of the original sample, zero for a unique sample. */
+      duplicate_of: number;
+    };
+    RoutineBacktest: {
+      items: components["schemas"]["RoutineBacktestItem"][];
+      truncated: boolean;
+      missing_sources: string[];
+      /** @description Retained scheduled run records in the window, separate from projected slots. */
+      scheduled_runs: number;
     };
     /** @enum {string} */
     RoutineRunTriggerKind:
@@ -21039,6 +21289,8 @@ export interface components {
       title?: string;
       /** @description Optional message ID in the parent Room to seed the Side Chat with quoted origin context. */
       forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Opt into a named, memory-excluded branch with a read-only history window through forked_from_message_id. Reuse this key only to retry the same creation. Requires a standard Side Chat and title, with no prompt, work item or ephemeral mode. */
+      branch_request_id?: string;
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
       /** @description When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted. */
@@ -21075,6 +21327,24 @@ export interface components {
       downgraded_to_queue?: boolean;
       /** @description Target running or queued Local Run ID associated with the steer recap delivery, when available. */
       local_run_id?: components["schemas"]["Id"];
+    };
+    ChatBranchMessage: {
+      id: components["schemas"]["Id"];
+      author_kind: components["schemas"]["ActorKind"];
+      /** @description Plain text only. Empty when the message has no reusable text. */
+      text: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    ChatBranchComparison: {
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      title: string;
+      /** @description Up to 20 shared turns in chronological order, ending at the branch point. */
+      context: components["schemas"]["ChatBranchMessage"][];
+      /** @description The latest 40 turns after the branch point in the original chat. */
+      main: components["schemas"]["ChatBranchMessage"][];
+      /** @description The latest 40 turns in the independent branch. */
+      branch: components["schemas"]["ChatBranchMessage"][];
     };
     ReadRoomHistoryShare: {
       token: string;
@@ -21683,6 +21953,65 @@ export interface components {
       /** @description Replaces the Work Item's structured deliverables list. */
       deliverables?: components["schemas"]["WorkItemDeliverable"][];
     };
+    AcceptanceRow: {
+      id: string;
+      label: string;
+      /** @enum {string} */
+      status: "pending" | "passed" | "missing";
+      evidence_key?: string;
+      note?: string;
+      rework_id?: string;
+    };
+    /** @enum {string} */
+    AcceptanceAction:
+      | "add"
+      | "edit"
+      | "remove"
+      | "bind"
+      | "pass"
+      | "missing"
+      | "rework"
+      | "accept";
+    AcceptanceEvent: {
+      /** Format: date-time */
+      at: string;
+      action: components["schemas"]["AcceptanceAction"];
+      row: components["schemas"]["AcceptanceRow"];
+    };
+    AcceptanceEvidence: {
+      key: string;
+      /** @enum {string} */
+      kind: "document" | "comment" | "deliverable" | "check";
+      label: string;
+      /** Format: int64 */
+      item_number: number;
+      detail?: string;
+      reference?: string;
+    };
+    WorkItemAcceptance: {
+      /** Format: int64 */
+      revision: number;
+      /** Format: int64 */
+      item_version: number;
+      agent_id?: string;
+      agent_name?: string;
+      open_rework: boolean;
+      rows: components["schemas"]["AcceptanceRow"][];
+      history: components["schemas"]["AcceptanceEvent"][];
+      evidence: components["schemas"]["AcceptanceEvidence"][];
+    };
+    AcceptanceChange: {
+      action: components["schemas"]["AcceptanceAction"];
+      /** Format: int64 */
+      revision: number;
+      /** Format: int64 */
+      item_version: number;
+      row_id?: string;
+      text?: string;
+      evidence_key?: string;
+      agent_id?: string;
+      confirmed?: boolean;
+    };
     WorkItemTransitionRequest: {
       /** Format: int64 */
       expected_version: number;
@@ -21756,6 +22085,64 @@ export interface components {
       run_spec: components["schemas"]["TaskRunSpecV1"];
       current_attempt?: components["schemas"]["TaskAttemptSummary"];
       execution_updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    TaskBudgetUnit: "tokens" | "seconds";
+    TaskBudgetCandidate: {
+      task_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+    };
+    TaskBudgetSource: {
+      task_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      /** Format: int64 */
+      tokens: number;
+      /** Format: int64 */
+      elapsed_ms: number;
+      /**
+       * Format: int64
+       * @description In-flight context estimate, excluded from measured usage.
+       */
+      estimated_tokens: number;
+      in_flight: number;
+      /** @description Finished runs without a token report. */
+      unmetered: number;
+      paused: boolean;
+    };
+    TaskBudget: {
+      root_task_id: components["schemas"]["Id"];
+      /**
+       * Format: int64
+       * @description Zero for an unbudgeted Task.
+       */
+      revision: number;
+      unit: components["schemas"]["TaskBudgetUnit"];
+      /** Format: int64 */
+      limit: number;
+      /** Format: int64 */
+      used: number;
+      /** Format: int64 */
+      remaining: number;
+      /** @enum {string} */
+      state: "unlimited" | "active" | "near_limit" | "exhausted" | "ended";
+      candidates?: components["schemas"]["TaskBudgetCandidate"][];
+      sources: components["schemas"]["TaskBudgetSource"][];
+    };
+    TaskBudgetChange: {
+      /** @description Additional active delegations from the same Room to share the initial budget. */
+      include_task_ids?: components["schemas"]["Id"][];
+      /** Format: int64 */
+      expected_revision: number;
+      unit: components["schemas"]["TaskBudgetUnit"];
+      /**
+       * Format: int64
+       * @description Absolute total, including past usage. Only increases are accepted after creation.
+       */
+      limit: number;
+      ended: boolean;
     };
     TaskConversationInput: {
       id: components["schemas"]["Id"];
@@ -22344,6 +22731,13 @@ export interface components {
     NotionResourcePage: {
       resources: components["schemas"]["NotionResource"][];
       next_cursor?: string;
+    };
+    CalendarBusyInterval: {
+      start: components["schemas"]["Timestamp"];
+      end: components["schemas"]["Timestamp"];
+    };
+    CalendarBusyTimes: {
+      busy: components["schemas"]["CalendarBusyInterval"][];
     };
     GoogleCalendar: {
       id: string;
@@ -29189,6 +29583,80 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
+  listBatchRowModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Agent revision and available local model IDs. An offline endpoint returns an empty list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            models: string[];
+            /** Format: int64 */
+            revision: number;
+          };
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  runBatchRow: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Single-use attempt key. Previously claimed attempts return 409 without generating again. */
+        "Idempotency-Key": components["schemas"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          model: string;
+          prompt: string;
+          /** Format: int64 */
+          revision: number;
+        };
+      };
+    };
+    responses: {
+      /** @description Plain text output for this row. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            result: string;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getHelperOverview: {
     parameters: {
       query?: never;
@@ -31555,9 +32023,76 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
-  uploadAgentSkillPackage: {
+  listSkillRehearsalSources: {
     parameters: {
       query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Accessible Message references only, without conversation content. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRehearsalSources"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  rehearseAgentSkill: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SkillRehearsalRequest"];
+      };
+    };
+    responses: {
+      /** @description Stateless trials. Proposed actions are never dispatched. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRehearsalResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  uploadAgentSkillPackage: {
+    parameters: {
+      query?: {
+        /** @description When supplied, only update an existing binding at this Agent revision. */
+        expected_binding_version?: number;
+        /** @description Require this bound identity together with expected_binding_version. */
+        expected_skill_id?: components["schemas"]["SkillIdentifier"];
+      };
       header: {
         /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];
@@ -32513,6 +33048,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  backtestRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineBacktestRequest"];
+      };
+    };
+    responses: {
+      /** @description Chronological trigger comparisons on one shared sample. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineBacktest"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -37051,6 +37617,31 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
+  compareRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authorized shared context and divergent turns. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ChatBranchComparison"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   readRoomHistoryShare: {
     parameters: {
       query?: never;
@@ -38498,6 +39089,64 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  getWorkItemAcceptance: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current checklist with live evidence. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WorkItemAcceptance"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  changeWorkItemAcceptance: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AcceptanceChange"];
+      };
+    };
+    responses: {
+      /** @description Review saved. Reload to see current evidence. */
+      204: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
   transitionWorkItem: {
     parameters: {
       query?: never;
@@ -38583,6 +39232,61 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getTaskBudget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current budget or usage before a limit is set. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskBudget"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setTaskBudget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TaskBudgetChange"];
+      };
+    };
+    responses: {
+      /** @description Updated budget and usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskBudget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getTaskConversation: {
@@ -39716,6 +40420,36 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["NotionResourcePage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getGoogleCalendarBusyTimes: {
+    parameters: {
+      query: {
+        start: string;
+        end: string;
+      };
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Busy intervals without event details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CalendarBusyTimes"];
         };
       };
       400: components["responses"]["BadRequest"];

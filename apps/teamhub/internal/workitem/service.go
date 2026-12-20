@@ -212,6 +212,12 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if normalized.Kind == "task" {
 		return Item{}, ErrUnavailable
 	}
+	return createHumanItemInTx(ctx, tx, accountID, tenantID, normalized)
+}
+
+// Callers authorize the kind and normalize input before entering this shared
+// creation path. Only the confirmed rework command may create a human Task.
+func createHumanItemInTx(ctx context.Context, tx pgx.Tx, accountID, tenantID string, normalized CreateInput) (Item, error) {
 	queries := store.New(tx)
 	if normalized.ParentWorkItemID != "" {
 		if err := queries.LockWorkItemHierarchy(ctx, tenantID); err != nil {

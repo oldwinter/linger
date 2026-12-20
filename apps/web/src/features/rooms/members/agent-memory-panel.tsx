@@ -22,6 +22,9 @@ import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { teamHubQueryRoot } from "../room-queries";
+import { MemoryReviewPanel } from "./agent-memory-review-panel";
+import { memoryReviewMessages } from "./agent-memory-review.messages";
+import type { Review } from "./agent-memory-review";
 import { agentMemoryMessages } from "./agent-memory.messages";
 
 export function agentMemoryQueryKey(tenantId: string, agentActorId: string) {
@@ -214,14 +217,17 @@ function summarizeDiff(lines: readonly DiffLine[]) {
 export function AgentMemoryPanel({
   agentActorId,
   tenantId,
+  roomId,
 }: {
   agentActorId: string;
+  roomId?: string | undefined;
   tenantId: string;
 }) {
   const { language, t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
 
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [subTab, setSubTab] = useState<MemorySubTab>("editor");
   const subTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [showDiffPreview, setShowDiffPreview] = useState(false);
@@ -244,7 +250,9 @@ export function AgentMemoryPanel({
   );
   const historyQuery = useQuery({
     ...agentMemoryHistoryQueryOptions(client, tenantId, agentActorId),
-    enabled: subTab === "history" && Boolean(memoryQuery.data),
+    enabled:
+      (subTab === "history" || (subTab === "editor" && reviewOpen)) &&
+      Boolean(memoryQuery.data),
   });
 
   const serverState = memoryQuery.data;
@@ -280,7 +288,7 @@ export function AgentMemoryPanel({
   const memoryWriteInFlightRef = useRef(false);
 
   const saveMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (review: Review | undefined) => {
       if (!serverState) {
         throw new Error("Memory state is not loaded");
       }
@@ -290,13 +298,14 @@ export function AgentMemoryPanel({
           body: {
             expected_revision: serverState.revision,
             memory: memoryValue,
+            ...(review ? { review } : {}),
             summary: summaryValue,
             ...(noteValue.trim() ? { note: noteValue.trim() } : {}),
           },
         }),
       );
     },
-    onSuccess: (result) => {
+    onSuccess: (result, review) => {
       queryClient.setQueryData(
         agentMemoryQueryKey(tenantId, agentActorId),
         result.state,
@@ -310,12 +319,22 @@ export function AgentMemoryPanel({
       setErrorNotice(null);
       setUndoConflicts([]);
       setStatusNotice(
-        t(agentMemoryMessages.savedStatus, { revision: result.state.revision }),
+        review
+          ? t(memoryReviewMessages.saved)
+          : t(agentMemoryMessages.savedStatus, {
+              revision: result.state.revision,
+            }),
       );
     },
     onError: (error) => {
       setStatusNotice(null);
-      if (error instanceof TeamHubError && error.status === 409) {
+      if (
+        error instanceof TeamHubError &&
+        error.code === "MEMORY_SOURCE_LOCKED"
+      ) {
+        setConflictDetected(false);
+        setErrorNotice(t(memoryReviewMessages.lockedError));
+      } else if (error instanceof TeamHubError && error.status === 409) {
         setConflictDetected(true);
         setErrorNotice(t(agentMemoryMessages.saveConflict));
       } else {
@@ -329,7 +348,7 @@ export function AgentMemoryPanel({
   });
 
   const undoMutation = useMutation({
-    mutationFn: (revision: TeamHubAgentMemoryRevision) => {
+    mutationFn: (revision: { id: string; revision?: number }) => {
       if (!serverState) {
         throw new Error("Memory state is not loaded");
       }
@@ -356,13 +375,21 @@ export function AgentMemoryPanel({
       setErrorNotice(null);
       setUndoConflicts(result.skipped_conflicts);
       setStatusNotice(
-        t(agentMemoryMessages.undoSuccess, { revision: revision.revision }),
+        revision.revision === undefined
+          ? t(memoryReviewMessages.undone)
+          : t(agentMemoryMessages.undoSuccess, { revision: revision.revision }),
       );
     },
     onError: (error) => {
       setStatusNotice(null);
       setUndoConflicts([]);
-      if (error instanceof TeamHubError && error.status === 409) {
+      if (
+        error instanceof TeamHubError &&
+        error.code === "MEMORY_SOURCE_LOCKED"
+      ) {
+        setConflictDetected(false);
+        setErrorNotice(t(memoryReviewMessages.lockedError));
+      } else if (error instanceof TeamHubError && error.status === 409) {
         setConflictDetected(true);
         setErrorNotice(t(agentMemoryMessages.saveConflict));
       } else {
@@ -555,6 +582,33 @@ export function AgentMemoryPanel({
 
       {subTab === "editor" ? (
         <div className="space-y-3">
+          {serverState.review_facts && serverState.reviews ? (
+            <MemoryReviewPanel
+              state={serverState}
+              history={historyItems}
+              {...(roomId ? { roomId } : {})}
+              busy={saveMutation.isPending || undoMutation.isPending}
+              dirty={isDirty || Boolean(noteValue.trim())}
+              loading={historyQuery.isPending}
+              error={Boolean(historyQuery.error)}
+              retry={() => void historyQuery.refetch()}
+              open={reviewOpen}
+              toggle={() => setReviewOpen((value) => !value)}
+              sourceLabel={(revision) =>
+                formatRevisionSourceLabel(revision.source, t)
+              }
+              save={(review) => {
+                if (memoryWriteInFlightRef.current) return;
+                memoryWriteInFlightRef.current = true;
+                saveMutation.mutate(review);
+              }}
+              undo={(id) => {
+                if (memoryWriteInFlightRef.current) return;
+                memoryWriteInFlightRef.current = true;
+                undoMutation.mutate({ id });
+              }}
+            />
+          ) : null}
           <div className="space-y-1">
             <label
               className="block text-[11px] font-medium text-foreground"
@@ -661,7 +715,7 @@ export function AgentMemoryPanel({
               onClick={() => {
                 if (memoryWriteInFlightRef.current) return;
                 memoryWriteInFlightRef.current = true;
-                saveMutation.mutate();
+                saveMutation.mutate(undefined);
               }}
               size="compact"
               tone="primary"
@@ -758,7 +812,14 @@ export function AgentMemoryPanel({
                         </button>
                         <Button
                           disabled={
-                            undoMutation.isPending || serverState.revision < 1
+                            rev.source === "forget" ||
+                            (rev.before_memory === rev.after_memory &&
+                              rev.before_summary === rev.after_summary &&
+                              !serverState.reviews?.some(
+                                (review) => review.id === rev.id,
+                              )) ||
+                            undoMutation.isPending ||
+                            serverState.revision < 1
                           }
                           onClick={() => {
                             if (memoryWriteInFlightRef.current) return;

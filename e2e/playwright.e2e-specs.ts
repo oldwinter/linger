@@ -8,6 +8,7 @@ export const roomE2ESpecs = [
 ] as const;
 
 export const roomDocumentE2ESpecs = [
+  "room-document-agent.spec.ts",
   "room-document-office-preview-entry.spec.ts",
   "room-document-assets.spec.ts",
   "room-document-collaboration.spec.ts",
@@ -22,24 +23,25 @@ export const realServiceE2ESpecs = [
   ...roomDocumentE2ESpecs,
 ] as const;
 
-// Local per-file test seconds (CI-equivalent prebuilt run); greedy 3-way pack ≈55 / 70 / 62s. CI scales roughly evenly.
+// Keep file partitions stable. Verification runs every case, including startup measurements.
 export const roomDocumentE2EShards = [
   [
-    "room-document-collaboration.spec.ts", // 38
-    "room-document-frontmatter.spec.ts", // 17
-    "room-models-cross-page.spec.ts", // ~10
-    "room-startup-production.spec.ts", // ~0
+    "room-document-agent.spec.ts",
+    "room-document-collaboration.spec.ts",
+    "room-document-frontmatter.spec.ts",
+    "room-models-cross-page.spec.ts",
+    "room-startup-production.spec.ts",
   ],
   [
-    "room-document-comments.spec.ts", // 33
-    "room-login-chain.spec.ts", // 27
-    "room-document-office-preview-entry.spec.ts", // 10
+    "room-document-comments.spec.ts",
+    "room-login-chain.spec.ts",
+    "room-document-office-preview-entry.spec.ts",
   ],
   [
-    "room-document-assets.spec.ts", // 22
-    "room-creation.spec.ts", // 17
-    "room-startup.spec.ts", // 15
-    "room-routines.spec.ts", // 8
-    "local-model-checkup.spec.ts", // 10
+    "room-document-assets.spec.ts",
+    "room-creation.spec.ts",
+    "room-startup.spec.ts",
+    "room-routines.spec.ts",
+    "local-model-checkup.spec.ts",
   ],
 ] as const;

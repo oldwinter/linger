@@ -2,6 +2,7 @@ package provider
 
 import (
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 		WorkingDirectory: workDir,
 	}
 
-	policy, _ := buildOperationSandboxPolicy(
+	policy, opts := buildOperationSandboxPolicy(
 		spec,
 		false,
 		hostHome,
@@ -36,6 +37,9 @@ func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
 	)
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy for run.start")
+	}
+	if opts.RequireEnforcement != (runtime.GOOS == "darwin") {
+		t.Fatal("sandbox enforcement requirement did not match the active platform")
 	}
 	if err := policy.Validate(); err != nil {
 		t.Fatalf("policy.Validate: %v", err)
@@ -75,7 +79,7 @@ func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
 		WorkingDirectory: workDir,
 	}
 
-	policy, _ := buildOperationSandboxPolicy(
+	policy, opts := buildOperationSandboxPolicy(
 		spec,
 		true,
 		hostHome,
@@ -88,6 +92,9 @@ func TestBuildOperationSandboxPolicyAntigravityReadOnlySweep(t *testing.T) {
 	)
 	if policy == nil || !policy.ReadOnlySweep {
 		t.Fatalf("expected ReadOnlySweep policy, got %+v", policy)
+	}
+	if opts.RequireEnforcement != (runtime.GOOS == "darwin") {
+		t.Fatal("sandbox enforcement requirement did not match the active platform")
 	}
 	if err := policy.Validate(); err != nil {
 		t.Fatalf("policy.Validate: %v", err)

@@ -1,0 +1,123 @@
+components:
+  schemas:
+    TaskBudgetUnit:
+      type: string
+      enum: [tokens, seconds]
+      x-enum-varnames: [TaskBudgetTokens, TaskBudgetSeconds]
+    TaskBudgetChange:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, unit, limit, ended]
+      properties:
+        include_task_ids:
+          description: Additional active delegations from the same Room to share the initial budget.
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        expected_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        unit:
+          $ref: "#/components/schemas/TaskBudgetUnit"
+        limit:
+          description: Absolute total, including past usage. Only increases are accepted after creation.
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000000
+        ended:
+          type: boolean
+    TaskBudgetSource:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          task_id,
+          number,
+          tokens,
+          elapsed_ms,
+          estimated_tokens,
+          in_flight,
+          unmetered,
+          paused,
+        ]
+      properties:
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          format: int64
+        tokens:
+          type: integer
+          format: int64
+        elapsed_ms:
+          type: integer
+          format: int64
+        estimated_tokens:
+          description: In-flight context estimate, excluded from measured usage.
+          type: integer
+          format: int64
+        in_flight:
+          type: integer
+        unmetered:
+          description: Finished runs without a token report.
+          type: integer
+        paused:
+          type: boolean
+    TaskBudgetCandidate:
+      type: object
+      additionalProperties: false
+      required: [task_id, number, title]
+      properties:
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          format: int64
+        title:
+          type: string
+    TaskBudget:
+      type: object
+      additionalProperties: false
+      required:
+        [root_task_id, revision, unit, limit, used, remaining, state, sources]
+      properties:
+        root_task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision:
+          type: integer
+          format: int64
+          description: Zero for an unbudgeted Task.
+        unit:
+          $ref: "#/components/schemas/TaskBudgetUnit"
+        limit:
+          type: integer
+          format: int64
+        used:
+          type: integer
+          format: int64
+        remaining:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum: [unlimited, active, near_limit, exhausted, ended]
+          x-enum-varnames:
+            [
+              TaskBudgetUnlimited,
+              TaskBudgetActive,
+              TaskBudgetNearLimit,
+              TaskBudgetExhausted,
+              TaskBudgetEnded,
+            ]
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskBudgetCandidate"
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/TaskBudgetSource"

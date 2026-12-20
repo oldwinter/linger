@@ -12,7 +12,7 @@ describe(
   "Local Teach-a-Task end-to-end journey",
   { tags: ["teach-task"] },
   () => {
-    test("launches from composer quick menu, masks password and OTP during recording, saves Skill to Agent Vault, runs safe dry run, and prefills /automations", async ({
+    test("launches from the Room menu, masks password and OTP during recording, saves Skill to Agent Vault, runs safe dry run, and prefills /automations", async ({
       app,
       authenticatedTeamhub,
       browser,
@@ -125,8 +125,12 @@ describe(
 
       await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
 
-      // Open Teach-a-Task from the chat composer quick entry.
-      await screen.getByTestId("teach-task-composer-entry").tap();
+      // Open Teach-a-Task from the active Room menu.
+      await screen
+        .getByRole("main", "Room Release HQ")
+        .getByRole("button", "More actions for Release HQ")
+        .tap();
+      await screen.getByRole("menuitem", "Show Assistant How").tap();
       await expect(screen.getByTestId("teach-task-studio")).toBeVisible();
       await expect(
         screen.getByTestId("teach-task-privacy-banner"),
@@ -156,6 +160,8 @@ describe(
         ).toBeVisible();
       }
 
+      await screen.getByRole("combobox", "Save for Assistant").tap();
+      await screen.getByRole("option", "Linger").tap();
       await screen.getByTestId("teach-task-save-skill-button").tap();
       await expect(
         screen.getByTestId("teach-task-saved-skill-status"),

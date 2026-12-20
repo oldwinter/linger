@@ -4,6 +4,12 @@ import { expect, test, type Page } from "@playwright/test";
 import { blockExternalFonts } from "./room-document-collaboration-test-support";
 import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
 
+import {
+  buildMetrics,
+  installComputerProbes,
+  observeModelErrors,
+} from "./local-model-test-support";
+
 type Schemas = components["schemas"];
 
 const ABSENT_MODEL_DISPLAY_NAME = "Ornith 1.5 9B";
@@ -48,7 +54,7 @@ async function signIn(page: Page) {
   await page.goto("/login");
   await page.getByLabel("Email").fill("alice@example.com");
   await page.getByLabel("Password", { exact: true }).fill("teamhub-dev-alice");
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Log in", exact: true }).click();
   await expect(page).toHaveURL(/\/t\/[^/]+\//);
 }
 
@@ -134,7 +140,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
   const fixture = await harness.reset();
   const tenantId = fixture.tenant_id;
   const pageErrors: string[] = [];
-  const consoleErrors: string[] = [];
+  const checkConsole = observeModelErrors(page);
   page.on("pageerror", (error) => pageErrors.push(error.message));
 
   let originalRuntime: TenantAgentRecord["runtime"] | undefined;
@@ -142,13 +148,8 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
 
   try {
     await harness.connectOwnerComputer();
+    await installComputerProbes(page, tenantId);
     await signIn(page);
-
-    page.on("console", (message) => {
-      if (message.type() === "error") {
-        consoleErrors.push(message.text());
-      }
-    });
 
     const agentsResponse = await page.request.get(
       `/v0/tenants/${tenantId}/agents?limit=200`,
@@ -214,6 +215,46 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
 
     // Provide deterministic daemon-backed responses for this Computer while
     // keeping TeamHub's real Room, Agent, and local-computers endpoints live.
+    await page.route(
+      `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-health`,
+      async (route) => {
+        expect(route.request().method()).toBe("GET");
+        const health: Schemas["LocalHealthOverviewResponse"] = {
+          computer_id: computerId,
+          supported: true,
+          online: true,
+          viewer_is_owner: true,
+          writable: true,
+          engine_kind: "llamacpp",
+          status: "healthy",
+          health_score: 96,
+          daemon_config_gen: 1,
+          current_metrics: buildMetrics({ oom_stepdown_count: 0 }),
+          latest_report: null,
+          recent_reports: [],
+          active_verification: null,
+          snapshots: [],
+          policy: {
+            auto_rollback_enabled: false,
+            max_auto_risk_level: "low",
+            min_sample_turns: 20,
+            mode: "recommend_only",
+            periodic_interval_hours: 168,
+            updated_at_ms: Date.now(),
+            verification_hours: 48,
+          },
+          sampling_progress: {
+            active_hours: 48,
+            min_active_hours: 24,
+            min_sample_turns: 20,
+            ready: true,
+            valid_turns: 64,
+            window_days: 7,
+          },
+        };
+        await route.fulfill({ json: health });
+      },
+    );
     let localModelsGetCount = 0;
     const localModelsPattern = `**/v0/tenants/${tenantId}/local-computers/${computerId}/local-models`;
     await page.route(localModelsPattern, async (route) => {
@@ -433,15 +474,16 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
       const agentInfoPanel = page.getByTestId("panel-tab-agent-info");
       if (!(await agentInfoPanel.isVisible())) {
         await page
-          .getByRole("button", { name: /settings from avatar$/ })
+          .getByRole("button", { name: "Open @official details", exact: true })
           .click();
       }
       await expect(agentInfoPanel).toBeVisible();
       await expect(agentInfoPanel).not.toContainText(ABSENT_MODEL_DISPLAY_NAME);
-      // AgentInfoContent mounts PanelAgentRuntimeDetails (which renders
-      // useResolvedAgentModelLabel) inside its Connectors tab panel.
       await agentInfoPanel
-        .getByRole("tab", { name: "Connectors", exact: true })
+        .getByRole("tab", { name: "Details", exact: true })
+        .click();
+      await agentInfoPanel
+        .getByRole("button", { name: "Model & Runtime", exact: true })
         .click();
       const runtimeConfig = agentInfoPanel.locator(
         'section[aria-label="Runtime configuration"]',
@@ -456,7 +498,7 @@ test("MOD-XPAGE-01: visiting Settings Models with absent-first cached local mode
     });
 
     expect(pageErrors).toEqual([]);
-    expect(consoleErrors).toEqual([]);
+    await checkConsole();
   } finally {
     await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
     if (originalRuntime !== undefined && patchedRevision !== undefined) {

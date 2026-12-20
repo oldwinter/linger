@@ -1,0 +1,98 @@
+package dev.oldwinter.lingerx.core
+
+enum class RootTab(val index: Int) {
+    ROOMS(0),
+    LIVE(1),
+    WORK(2),
+    LIBRARY(3),
+    MORE(4);
+
+    companion object {
+        fun fromIndex(index: Int): RootTab = entries.firstOrNull { it.index == index } ?: ROOMS
+    }
+}
+
+sealed interface AppRoute {
+    data object Connect : AppRoute
+    data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
+    data class RoomChat(
+        val roomId: String,
+        val parentRoomId: String? = null,
+        val parentRoomName: String? = null,
+        val focusMessageId: String? = null,
+        val sourceTab: RootTab? = null,
+        val focusRequest: Long = 0,
+    ) : AppRoute
+    data class RoomInspector(val roomId: String) : AppRoute
+    data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
+    data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
+    data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
+    data class DocumentReader(
+        val docId: String,
+        val initialTitle: String = "",
+        val returnRoute: AppRoute? = null,
+    ) : AppRoute
+    data class Workspace(
+        val initialCwd: String? = null,
+        val returnRoute: AppRoute? = null,
+    ) : AppRoute
+    data object Terminals : AppRoute
+    data class TerminalDetail(
+        val address: String,
+        val computerId: String = "",
+        val returnToLive: Boolean = false,
+    ) : AppRoute
+    data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
+    data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
+    data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
+    data object Helpers : AppRoute
+    data class HelperDetail(val helperId: String, val fromArchived: Boolean = false) : AppRoute
+    data object ArchivedHelpers : AppRoute
+}
+
+data class MinimizedVoiceCall(
+    val roomId: String,
+    val roomName: String,
+    val agentId: String,
+    val agentName: String,
+)
+
+data class TownToast(
+    val id: Long,
+    val message: String,
+    val actionLabel: String? = null,
+    val isError: Boolean = false,
+    val onAction: (() -> Unit)? = null,
+)
+
+data class LingerUiState(
+    val route: AppRoute = AppRoute.Main(RootTab.ROOMS),
+    val nativeCoreActive: Boolean = false,
+    val lastRev: Long = 0L,
+    val core: CoreScopeDto = CoreScopeDto(),
+    val discovered: List<DiscoveredHostDto> = emptyList(),
+    val roomsScope: RoomsScopeDto = RoomsScopeDto(),
+    val activeRoomDetail: RoomDetailScopeDto? = null,
+    val liveScope: LiveScopeDto = LiveScopeDto(),
+    val libraryScope: LibraryScopeDto = LibraryScopeDto(),
+    val settingsScope: SettingsScopeDto = SettingsScopeDto(),
+    val activeVoiceSession: VoicePreparedSessionDto? = null,
+    val minimizedVoice: MinimizedVoiceCall? = null,
+    val toast: TownToast? = null,
+    val workItems: List<WorkItemDto> = emptyList(),
+    val libraryDocs: List<LibraryDocDto> = emptyList(),
+    val isRefreshing: Boolean = false,
+    val bannerError: String? = null,
+    val lastCoreTransientError: String? = null,
+    val connectReturnRoute: AppRoute? = null,
+    val busy: Boolean = false,
+    val pinProbe: PairProbeDto? = null,
+    val pinProbeBusy: Boolean = false,
+    val pendingPairConfirmation: PendingPairConfirmation? = null,
+) {
+    fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
+        "light" -> false
+        "dark" -> true
+        else -> osIsDark
+    }
+}

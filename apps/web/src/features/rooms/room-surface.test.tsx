@@ -1991,6 +1991,18 @@ describe("RoomSurface command availability", () => {
       ),
     ).toBe("0");
   });
+
+  it("keeps the Room usable when the identity actors payload is null", async () => {
+    const runtime = surfaceRuntime();
+    runtime.server.on("GET", "/v0/me", () => ({
+      ...runtime.seed.identity,
+      actors: null as never,
+    }));
+
+    await renderRoomSurface("room-all", "", runtime);
+
+    expect(await screen.findByRole("main", { name: "Room all" })).toBeVisible();
+  });
 });
 
 async function openPanelLauncher() {

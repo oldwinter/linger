@@ -10,6 +10,8 @@ import {
   unavailableRetrievalHealth,
   type CompanionHealthSummary,
   type MemoryCompanionHealth,
+  type ModelQueueControlEndpoint,
+  type ModelQueueControls,
   type ModelQueueHealth,
 } from "../companion-health.js";
 import {
@@ -28,6 +30,7 @@ export interface HybridRouterRouteServices {
   readonly getModelQueueHealth?: (
     computerId?: string,
   ) => ModelQueueHealth | undefined;
+  readonly modelQueueControls?: ModelQueueControls;
 }
 
 const MAX_MODEL_ID_LENGTH = 128;
@@ -42,6 +45,67 @@ function jsonError(
     { error: { code, message: sanitizeRouterErrorMessage(message) } },
     { status },
   );
+}
+
+function parseQueueEndpoint(
+  value: unknown,
+):
+  | { readonly ok: true; readonly endpoint: ModelQueueControlEndpoint }
+  | { readonly ok: false; readonly response: Response } {
+  if (!isRecord(value)) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "computer_id and runtime_type are required",
+      ),
+    };
+  }
+  const computerId =
+    typeof value.computer_id === "string" ? value.computer_id.trim() : "";
+  const runtimeType =
+    typeof value.runtime_type === "string" ? value.runtime_type.trim() : "";
+  const model =
+    typeof value.model === "string" ? value.model.trim() : undefined;
+  const supportedRuntimeTypes = new Set([
+    "codex",
+    "claude",
+    "pi",
+    "antigravity",
+    "gemini",
+    "cursor",
+    "opencode",
+    "hermes",
+  ]);
+  if (
+    computerId.length === 0 ||
+    computerId.length > MAX_MODEL_ID_LENGTH ||
+    hasAsciiControlChars(computerId) ||
+    isDangerousKey(computerId) ||
+    !supportedRuntimeTypes.has(runtimeType) ||
+    (model !== undefined &&
+      (model.length > MAX_MODEL_ID_LENGTH ||
+        hasAsciiControlChars(model) ||
+        isDangerousKey(model)))
+  ) {
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_request",
+        "Invalid model queue endpoint",
+      ),
+    };
+  }
+  return {
+    ok: true,
+    endpoint: {
+      computer_id: computerId,
+      runtime_type: runtimeType,
+      ...(model ? { model } : {}),
+    },
+  };
 }
 
 async function parseJsonBody(
@@ -245,6 +309,47 @@ export function createHybridRouterApp(
       model_queue: queueHealth ?? unavailableModelQueueHealth(),
     };
     return context.json(payload, 200);
+  });
+
+  for (const action of ["pause", "resume"] as const) {
+    app.post(`${prefix}/companion-health/queue/${action}`, async (context) => {
+      if (!services.modelQueueControls) {
+        return jsonError(
+          503,
+          "unavailable",
+          "Model queue controls are unavailable",
+        );
+      }
+      const parsed = await parseJsonBody(context.req.raw);
+      if (!parsed.ok) return parsed.response;
+      const endpoint = parseQueueEndpoint(parsed.data);
+      if (!endpoint.ok) return endpoint.response;
+      const changed = services.modelQueueControls[action](endpoint.endpoint);
+      return context.json({ changed }, 200);
+    });
+  }
+
+  app.post(`${prefix}/companion-health/queue/cancel`, async (context) => {
+    if (!services.modelQueueControls) {
+      return jsonError(
+        503,
+        "unavailable",
+        "Model queue controls are unavailable",
+      );
+    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    if (!isRecord(parsed.data) || typeof parsed.data.key !== "string") {
+      return jsonError(400, "invalid_request", "key is required");
+    }
+    const endpoint = parseQueueEndpoint(parsed.data);
+    if (!endpoint.ok) return endpoint.response;
+    const key = parsed.data.key.trim();
+    if (key.length === 0 || key.length > 256 || hasAsciiControlChars(key)) {
+      return jsonError(400, "invalid_request", "Invalid model queue key");
+    }
+    const canceled = services.modelQueueControls.cancel(endpoint.endpoint, key);
+    return context.json({ canceled }, 200);
   });
 
   return app;

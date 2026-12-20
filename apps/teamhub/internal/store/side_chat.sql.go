@@ -201,18 +201,24 @@ func (q *Queries) GetParentRoomAgentMetaContextKey(ctx context.Context, arg GetP
 	return context_key, err
 }
 
-const getRoomReasoningEffortOverride = `-- name: GetRoomReasoningEffortOverride :one
-SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
+const getRoomRunSettings = `-- name: GetRoomRunSettings :one
+SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override,
+       (side_chat_kind='standard' AND memory_excluded AND forked_from_message_id IS NOT NULL)::boolean AS has_branch_context
 FROM rooms
 WHERE id = $1::text
   AND deleted_at IS NULL
 `
 
-func (q *Queries) GetRoomReasoningEffortOverride(ctx context.Context, roomID string) (string, error) {
-	row := q.db.QueryRow(ctx, getRoomReasoningEffortOverride, roomID)
-	var reasoning_effort_override string
-	err := row.Scan(&reasoning_effort_override)
-	return reasoning_effort_override, err
+type GetRoomRunSettingsRow struct {
+	ReasoningEffortOverride string `json:"reasoning_effort_override"`
+	HasBranchContext        bool   `json:"has_branch_context"`
+}
+
+func (q *Queries) GetRoomRunSettings(ctx context.Context, roomID string) (GetRoomRunSettingsRow, error) {
+	row := q.db.QueryRow(ctx, getRoomRunSettings, roomID)
+	var i GetRoomRunSettingsRow
+	err := row.Scan(&i.ReasoningEffortOverride, &i.HasBranchContext)
+	return i, err
 }
 
 const getSideChatDirectPeerForAccount = `-- name: GetSideChatDirectPeerForAccount :one

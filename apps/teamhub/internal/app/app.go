@@ -274,6 +274,8 @@ type App struct {
 	livePanelCompleterClient   agentpackage.PreviewCompleter
 	agentPackagePreview        agentPackagePreviewService
 	commitmentPreview          *commitments.Preview
+	batchModel                 *agentpackage.LoopbackCompleter
+	batchSlot                  chan struct{}
 	lifeAlchemy                lifeAlchemyService
 	wrappedLingerX             wrappedLingerXService
 	personalPulse              personalPulseService

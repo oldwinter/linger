@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -754,71 +753,5 @@ private fun HelperCardHeaderRow(
             size = 16.dp,
             tint = colors.inkSubtle,
         )
-    }
-}
-
-@Composable
-internal fun MyHelpersQuickEntryRow(
-    activeCount: Int,
-    archivedCount: Int,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    val subtitle = when {
-        archivedCount > 0 -> stringResource(R.string.helpers_entry_count_with_archived, activeCount, archivedCount)
-        activeCount > 0 -> stringResource(R.string.helpers_entry_count, activeCount)
-        else -> stringResource(R.string.helpers_entry_subtitle)
-    }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 52.dp)
-                .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(TownTheme.shapes.control)
-                    .background(colors.muted),
-                contentAlignment = Alignment.Center,
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_sparkles,
-                    contentDescription = null,
-                    size = 17.dp,
-                    tint = colors.ink,
-                )
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.helpers_title),
-                    style = TownTheme.typography.rowTitle,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = subtitle,
-                    style = TownTheme.typography.meta.tabular(),
-                    color = colors.inkMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            TownIcon(
-                resId = R.drawable.ic_town_chevron_right,
-                contentDescription = null,
-                size = 15.dp,
-                tint = colors.inkSubtle,
-            )
-        }
-        TownHairline(startInset = 16.dp, endInset = 16.dp, color = colors.dividerInset)
     }
 }

@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
+import { clearVaultCitations } from "@/features/local-vaults/impact/storage";
 import {
   deleteRoomDocumentLocalCopies,
   hasUnsavedRoomDocumentChanges,
@@ -100,6 +101,7 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
         const { clearLocalAuthenticatedStorage } =
           await import("./local-authenticated-state");
         clearLocalAuthenticatedStorage();
+        clearVaultCitations(identity.account.id);
         // The editors here have unmounted; editors in other tabs close when the
         // deletion reaches them and cannot reopen without the Session. A copy
         // that fails to delete goes at the account's next logout.

@@ -165,6 +165,7 @@ describe("createAgentMemoryFeature activation scope", () => {
       expect(memoryDeps.agentMemoryProjection.prepare).toHaveBeenCalledWith(
         "agent-1",
         expect.any(AbortSignal),
+        "room-1",
       );
       expect(preparation.runtimeViewMappings).toEqual([
         {

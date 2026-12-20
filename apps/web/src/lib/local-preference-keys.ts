@@ -1,7 +1,10 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
+  batchRows: "linger:agent-batch-rows:v1:",
   commitments: "linger.commitments.v1:",
+  dayPlanner: "day-planner.v1:",
   desktopNotificationPause: "desktop-notification-pause.v1:",
+  documentTableTemplates: "library-table-templates.v1:",
   helperCollapsedPurposes: "linger:helper-collapsed-purposes:",
   helperSidebarGrouping: "linger:helper-sidebar-grouping:",
   lastRoom: "last-room.v1:",

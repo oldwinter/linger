@@ -168,7 +168,7 @@ WITH candidate AS (
   FROM work_items
   WHERE task_execution_generation IS NOT NULL
     AND (
-      task_execution_status='running'
+      (task_execution_status='running' AND task_execution_reason_code IS DISTINCT FROM 'budget_exhausted')
       OR (
         task_execution_status<>'running'
         AND EXISTS (
@@ -600,7 +600,7 @@ FROM (
          ) AS ready_at
   FROM work_items item
   WHERE item.task_execution_generation IS NOT NULL
-    AND item.task_execution_status='running'
+    AND item.task_execution_status='running' AND item.task_execution_reason_code IS DISTINCT FROM 'budget_exhausted'
   UNION ALL
   SELECT GREATEST(
            item.task_next_reconcile_at,

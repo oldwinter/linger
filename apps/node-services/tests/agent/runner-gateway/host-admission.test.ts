@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+  DEFAULT_HOST_MEMORY_STALENESS_MS,
   HOST_SWAP_CRITICAL_BYTES,
   HOST_SWAP_NORMAL_EXIT_BYTES,
   HOST_SWAP_WARNING_BYTES,
@@ -7,7 +8,7 @@ import {
   observeHostHeartbeat,
 } from "../../../src/agent/runner-gateway/host-admission.js";
 import { ModelQueue } from "../../../src/agent/runner-gateway/model-queue.js";
-import { runPriorities } from "../../../src/model-tasks.js";
+import { modelCallPolicies, runPriorities } from "../../../src/model-tasks.js";
 
 const GIB = 1024 ** 3;
 const TOTAL_24G = 24 * GIB;
@@ -244,6 +245,54 @@ describe("HostAdmissionController", () => {
 });
 
 describe("ModelQueue with HostAdmissionController", () => {
+  it.each([0, 5_000])(
+    "wakes one half-open probe when pressure expires (queued %i ms after a 429)",
+    async (delay) => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const host = new HostAdmissionController();
+      const queue = new ModelQueue(
+        () => ({ initial: 4, max: 4, fixed: true }),
+        Date.now,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        host,
+      );
+      const pi = { computerId: "comp-1", runtimeType: "pi" as const };
+      const { signal } = new AbortController();
+      const memory = (key: string) =>
+        queue.acquire(
+          pi,
+          { priority: modelCallPolicies.memory.priority, kind: "memory", key },
+          signal,
+        );
+      const active = await memory("initial");
+      host.observeHeartbeat(pi.computerId, { pressure: "critical" });
+      queue.observe(pi, { type: "overload", reason: "rate_limit" });
+      active.release({ outcome: "failed" });
+
+      await vi.advanceTimersByTimeAsync(delay);
+      const first = memory("first");
+      const second = memory("second");
+      const lane = () => queue.healthSummary(pi.computerId).lanes[0];
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_HOST_MEMORY_STALENESS_MS - delay,
+      );
+      expect(lane()).toMatchObject({ active_leases: 0, queue_depth: 2 });
+
+      // No new heartbeat or release should be necessary to start the probe.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(lane()).toMatchObject({ active_leases: 1, queue_depth: 1 });
+      (await first).release({ outcome: "completed" });
+      expect(lane()).toMatchObject({ active_leases: 1, queue_depth: 0 });
+      (await second).release({ outcome: "completed" });
+    },
+  );
+
   it("blocks suspended slot leakage under warning, allows foreground chat, and wakes queued tasks when pressure relaxes", async () => {
     let now = 1_000;
     const admission = new HostAdmissionController(() => now);

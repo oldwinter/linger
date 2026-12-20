@@ -221,6 +221,7 @@ export const createAgentMemoryFeature = (
           const prepared = await deps.agentMemoryProjection.prepare(
             view.ref.agentId,
             input.signal,
+            view.ref.kind === "meta" ? view.ref.roomId : undefined,
           );
           if (deps.memoryTurnGuard) {
             const baseline = prepared.mapping?.inlineFiles?.["MEMORY.md"];

@@ -220,7 +220,6 @@ describe("useMyDocumentsUploads multi-parent retry conservation [176b140b8]", ()
               : {}),
           }));
 
-          tenantUploads.setActive(tenantId, false);
           tenantUploads.setError(tenantId, { failures: initialFailures });
 
           const wrapper = ({ children }: { children: ReactNode }) => (

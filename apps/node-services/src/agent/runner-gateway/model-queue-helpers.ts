@@ -5,7 +5,11 @@ import {
 } from "@linger/service-kit/local-pi-model";
 import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
 import { admissionLimit, RunPriority } from "../../model-tasks.js";
-import type { AdaptiveLimit } from "./adaptive-limit.js";
+import type { AdaptiveLimit, ConcurrencyRange } from "./adaptive-limit.js";
+import {
+  apiModelQueueConcurrency,
+  DEFAULT_API_MODEL_QUEUE_CONCURRENCY,
+} from "./model-queue-config.js";
 import {
   endpointKey,
   isByokModelId,
@@ -22,6 +26,8 @@ export interface ModelWork {
   readonly kind: string;
   /** Names the work in the log. */
   readonly key: string;
+  /** Bot/agent whose desired worker concurrency this call consumes. */
+  readonly botId?: string;
   /** The conversation or chain whose prompt prefix this work can reuse. */
   readonly affinity?: string;
   /** Comparable background workload key for BYOK batch throughput probing. */
@@ -31,6 +37,132 @@ export interface ModelWork {
 }
 
 export const CONSTRAINED_LOCAL_VRAM_MAX_BYTES = 16 * 1024 ** 3;
+
+const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
+const BYOK_AUTO_CONCURRENCY: ConcurrencyRange = {
+  initial: 1,
+  max: 8,
+  strategy: "batch_tps",
+};
+
+function isValidConcurrency(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 1;
+}
+
+function pinnedLocalConcurrency(limit: number): ConcurrencyRange {
+  return { initial: limit, max: limit, pinned: true };
+}
+
+/** Returns the endpoint's measured or adaptive concurrency range. */
+export function endpointConcurrency(
+  models:
+    | readonly (Pick<
+        {
+          readonly link?: string;
+          readonly concurrency?: number;
+          readonly concurrencyFixed?: boolean;
+        },
+        "link" | "concurrency" | "concurrencyFixed"
+      > & {
+        readonly id?: string;
+        readonly isDefault?: boolean;
+      })[]
+    | undefined,
+  localModels?: LocalModelsSnapshot,
+  targetModel?: string,
+  apiInitialConcurrency?: number,
+): ConcurrencyRange {
+  if (models?.length && models.every(({ link }) => link === "subscription")) {
+    return SUBSCRIPTION_CONCURRENCY;
+  }
+  const defaultModel = models?.length
+    ? (models.find((model) => model.isDefault) ??
+      (models.every((model) => isByokModelId(model.id))
+        ? models[0]
+        : undefined))
+    : undefined;
+  const targetIsLocal =
+    targetModel !== undefined && managedPiModelSource(targetModel) === "local";
+  const targetIsByok = isByokModelId(targetModel);
+  if (
+    targetIsByok ||
+    (!targetIsLocal && defaultModel && isByokModelId(defaultModel.id))
+  ) {
+    const byokModel = targetIsByok
+      ? (models?.find((model) => model.id === targetModel) ??
+        (defaultModel && isByokModelId(defaultModel.id)
+          ? defaultModel
+          : undefined) ??
+        models?.find((model) => isByokModelId(model.id)))
+      : defaultModel;
+    if (isValidConcurrency(byokModel?.concurrency)) {
+      return {
+        initial: byokModel.concurrency,
+        max: byokModel.concurrency,
+        fixed: true,
+      };
+    }
+    return BYOK_AUTO_CONCURRENCY;
+  }
+  const localCatalog = models?.filter(
+    (model) =>
+      model.link !== "subscription" &&
+      !isByokModelId(model.id) &&
+      (!model.concurrencyFixed || managedPiModelSource(model.id) === "local"),
+  );
+  if (targetIsLocal) {
+    const matchedLocal = localCatalog?.find((model) =>
+      sameLocalPiModel(model.id, targetModel),
+    );
+    if (isValidConcurrency(matchedLocal?.concurrency)) {
+      return pinnedLocalConcurrency(matchedLocal.concurrency);
+    }
+    const libraryRows = localModels?.available ? localModels.models : undefined;
+    const matchedRow = libraryRows?.find(
+      (row) =>
+        row.state === "loaded" && sameLocalPiModel(row.pi_model, targetModel),
+    );
+    if (isValidConcurrency(matchedRow?.concurrency)) {
+      return pinnedLocalConcurrency(matchedRow.concurrency);
+    }
+    if (
+      normalizeLocalPiModel(targetModel) !== "localmodels/localmodels-agent"
+    ) {
+      return apiInitialConcurrency === undefined
+        ? DEFAULT_API_MODEL_QUEUE_CONCURRENCY
+        : apiModelQueueConcurrency(apiInitialConcurrency);
+    }
+  }
+  const explicitConcurrencies =
+    localCatalog
+      ?.map((model) => model.concurrency)
+      .filter(isValidConcurrency) ?? [];
+  if (explicitConcurrencies.length > 0) {
+    return pinnedLocalConcurrency(Math.min(...explicitConcurrencies));
+  }
+  const libraryRows = localModels?.available ? localModels.models : undefined;
+  if (libraryRows?.length) {
+    const modelIds = new Set(
+      localCatalog?.map((model) => normalizeLocalPiModel(model.id)),
+    );
+    const loadedConcurrencies = libraryRows
+      .filter(
+        (row) =>
+          row.state === "loaded" &&
+          (!models?.length ||
+            (row.pi_model &&
+              modelIds.has(normalizeLocalPiModel(row.pi_model)))),
+      )
+      .map((row) => row.concurrency)
+      .filter(isValidConcurrency);
+    if (loadedConcurrencies.length > 0) {
+      return pinnedLocalConcurrency(Math.min(...loadedConcurrencies));
+    }
+  }
+  return apiInitialConcurrency === undefined
+    ? DEFAULT_API_MODEL_QUEUE_CONCURRENCY
+    : apiModelQueueConcurrency(apiInitialConcurrency);
+}
 
 export interface EndpointLocality {
   readonly foregroundHoldMs: number;

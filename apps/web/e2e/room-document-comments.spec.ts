@@ -605,6 +605,10 @@ test("orders new comments by editing location and keeps authors clear of actions
     await beginComment("Final paragraph");
     await sendComment("Last discussion");
     const stableReply = panel.getByLabel("Reply to Document comment");
+    const layout = alice.page.locator("[data-document-scroll-layout]");
+    await expect
+      .poll(() => layout.evaluate((el) => el.scrollWidth - el.clientWidth))
+      .toBe(0);
     const beforeInput = (await stableReply.boundingBox())!;
     await stableReply.fill("@");
     for (const name of ["all", "people"]) {
@@ -626,6 +630,7 @@ test("orders new comments by editing location and keeps authors clear of actions
     }
     const duringInput = (await stableReply.boundingBox())!;
     expect(duringInput.x).toBe(beforeInput.x);
+    await expect(layout).toHaveJSProperty("scrollLeft", 0);
     expect(duringInput.width).toBe(beforeInput.width);
     await stableReply.fill("Stable reply");
     await stableReply.press("Enter");

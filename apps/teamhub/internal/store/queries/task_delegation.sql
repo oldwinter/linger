@@ -84,6 +84,7 @@ UPDATE work_items
 SET task_execution_status=sqlc.arg(next_status)::text,
     task_execution_reason_code=sqlc.narg(reason_code)::text,
     state=CASE
+        WHEN sqlc.narg(reason_code)::text='budget_exhausted' THEN 'waiting'
         WHEN sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress'
         WHEN sqlc.arg(next_status)::text='canceled' AND state='waiting' THEN 'in_progress'
         ELSE state
@@ -95,6 +96,7 @@ SET task_execution_status=sqlc.arg(next_status)::text,
         ELSE wait_reason
     END,
     wake_source=CASE
+        WHEN sqlc.narg(reason_code)::text='budget_exhausted' THEN 'task_budget'
         WHEN (sqlc.arg(next_status)::text='running' AND state IN ('waiting', 'resolved'))
           OR (sqlc.arg(next_status)::text='canceled' AND state='waiting') THEN NULL
         ELSE wake_source

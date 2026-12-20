@@ -249,8 +249,8 @@ export function AccountSettingsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   // The shell already read the identity, so this names the Account for its
   // browser-local settings without another request.
-  const accountId = useQuery(teamHubIdentityQueryOptions(client)).data?.account
-    .id;
+  const identity = useQuery(teamHubIdentityQueryOptions(client)).data;
+  const accountId = identity?.account.id;
   const accountQuery = useQuery(accountProfileQueryOptions(client, tenantId));
   const workspaceState = useDesktopLocalWorkspaceState();
   const hideCredentials = workspaceState !== "remote";
@@ -319,7 +319,7 @@ export function AccountSettingsPage() {
 
       <RestartRecoverySettings tenantId={tenantId} />
 
-      <BrowserPreferencesSettings />
+      <BrowserPreferencesSettings actors={identity?.actors} />
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (
         <ChangeAccountDialog
           changeEmail={({ currentPassword, newEmail }) =>

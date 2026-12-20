@@ -419,6 +419,10 @@ export default defineConfig(({ command, mode }) => {
         "@blocknote/mantine",
         "@blocknote/react",
         "@hocuspocus/provider",
+        // The planner's ICS worker starts on demand. Discovering these then
+        // would reload the dev page and discard the user's draft.
+        "@js-temporal/polyfill",
+        "ical.js",
         "yjs",
       ],
     },

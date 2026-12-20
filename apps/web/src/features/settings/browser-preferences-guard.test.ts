@@ -99,6 +99,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Account-scoped World Radio favorites, exploration footprint, and tuner preferences (`linger.world-radio.v1:*`); clearing browser caches must not wipe saved stations or explored countries.",
   "features/wrapped-lingerx/wrapped-storage.ts":
     "LingerX Wrapped year-end banner dismissal marker and theater display preferences (`lingerx.wrapped.*`), managed inline inside Wrapped and banner controls.",
+  "features/work-items/day-planner/saved-plan.ts":
+    "Confirmed task schedules are user data managed and deleted inside Day planner, scoped to the account, tenant and actor and cleared on logout.",
   "features/work-items/work-item-view-mode.ts":
     "Dashboard List/Board view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
   "i18n/language.ts":

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,6 +64,12 @@ type memoryRetiredEntryPayload struct {
 // progress alongside projected deterministic monthly work journals and active
 // 14-day retired-line anti-resurrection fingerprints.
 func (s *Service) ReadMemory(ctx context.Context, agentID string) (json.RawMessage, error) {
+	return s.ReadMemoryView(ctx, agentID, "", false)
+}
+
+// ReadMemoryView returns the read-only runtime projection unless the internal
+// maintenance coordinator explicitly requests the source document.
+func (s *Service) ReadMemoryView(ctx context.Context, agentID, roomID string, maintenance bool) (json.RawMessage, error) {
 	var data []byte
 	// The revision column is the CAS authority; document.revision may lag it.
 	err := s.pool.QueryRow(ctx, `SELECT COALESCE(jsonb_set(m.document,'{revision}',to_jsonb(m.revision)), '{"revision":0,"summary":"","memory":"","sessions":{},"cursors":{}}'::jsonb)
@@ -87,7 +94,23 @@ func (s *Service) ReadMemory(ctx context.Context, agentID string) (json.RawMessa
 	if len(entries) > 0 {
 		_, journalMap = RenderMonthlyJournals(entries)
 	}
-	return attachMemoryProjections(data, journalMap, projectRetiredEntries(retiredRows))
+	retired := projectRetiredEntries(retiredRows)
+	var forgotten []string
+	if !maintenance {
+		// Only the background anti-resurrection guard needs the full ledger.
+		retired = slices.DeleteFunc(retired, func(entry memoryRetiredEntryPayload) bool {
+			if entry.Reason != "forgotten" {
+				return false
+			}
+			forgotten = append(forgotten, strings.ToLower(entry.NormalizedText))
+			return true
+		})
+	}
+	projected, err := attachMemoryProjections(data, journalMap, retired)
+	if err != nil {
+		return nil, err
+	}
+	return projectMemoryReviews(agentID, roomID, projected, maintenance, forgotten...)
 }
 
 // CommitMemory performs an optimistic compare-and-swap update of one Agent's
@@ -128,19 +151,30 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 				return nil, err
 			}
 		}
+		// Only sponsor-authorized writes can create or release decisions.
+		reviews, err := reconcileReviews(agentID, storedReviews(beforeDoc), extractStoredMemoryFields(document).Memory, "")
+		if err != nil {
+			return nil, err
+		}
+		stored, err := writeReviews(document, reviews)
+		if err != nil || len(stored) > maxAgentMemoryDocumentSize {
+			return nil, ErrInvalid
+		}
+		if _, err := projectMemoryReviews(agentID, "", stored, false); err != nil {
+			return nil, err
+		}
 		var result []byte
 		var newRevision int64
-		var err error
 		if revision == 0 {
 			err = tx.QueryRow(ctx, `INSERT INTO agent_memories(agent_id,revision,document)
               SELECT agent_management_id,1,jsonb_set($2::jsonb - 'journals' - 'salvaged_journals' - 'retired_entries' - 'revision_source','{revision}','1'::jsonb)
               FROM agent_registrations WHERE agent_management_id=$1 AND status='active'
-              ON CONFLICT (agent_id) DO NOTHING RETURNING revision, document`, agentID, document).Scan(&newRevision, &result)
+              ON CONFLICT (agent_id) DO NOTHING RETURNING revision, document`, agentID, stored).Scan(&newRevision, &result)
 		} else {
 			err = tx.QueryRow(ctx, `UPDATE agent_memories m SET revision=m.revision+1,
                 document=jsonb_set($3::jsonb - 'journals' - 'salvaged_journals' - 'retired_entries' - 'revision_source','{revision}',to_jsonb(m.revision+1))
                 FROM agent_registrations a WHERE m.agent_id=$1 AND m.revision=$2
-                AND a.agent_management_id=m.agent_id AND a.status='active' RETURNING m.revision, m.document`, agentID, revision, document).Scan(&newRevision, &result)
+                AND a.agent_management_id=m.agent_id AND a.status='active' RETURNING m.revision, m.document`, agentID, revision, stored).Scan(&newRevision, &result)
 		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrConflict
@@ -250,7 +284,11 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 		if len(entries) > 0 {
 			_, journalMap = RenderMonthlyJournals(entries)
 		}
-		return attachMemoryProjections(result, journalMap, projectRetiredEntries(retiredRows))
+		clean, err := writeReviews(result, nil)
+		if err != nil {
+			return nil, err
+		}
+		return attachMemoryProjections(clean, journalMap, projectRetiredEntries(retiredRows))
 	})
 }
 

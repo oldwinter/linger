@@ -7,6 +7,12 @@ import { createStaticHost } from "../static-host.mjs";
 import { blockExternalFonts as blockGoogleFonts } from "./room-document-collaboration-test-support";
 import { RoomDocumentE2EHarnessClient as RealStackHarnessClient } from "./room-document-e2e-harness-client";
 
+import {
+  buildMetrics,
+  installComputerProbes,
+  observeModelErrors,
+} from "./local-model-test-support";
+
 type Schemas = components["schemas"];
 
 const GIB = 1024 ** 3;
@@ -30,30 +36,6 @@ interface CheckupScenarioState {
     | "rolled_back";
   snapshotId: string;
   tenantId: string;
-}
-
-function buildMetrics(
-  overrides: Partial<Schemas["LocalHealthWindowMetrics"]> = {},
-): Schemas["LocalHealthWindowMetrics"] {
-  return {
-    cache_hit_rate_pct: 74,
-    cold_load_rate_pct: 6.2,
-    decode_tok_s_avg: 39.4,
-    decode_tok_s_p50: 38.2,
-    decode_tok_s_p95: 47.6,
-    error_rate_pct: 1.4,
-    omlx_stall_count: 0,
-    oom_stepdown_count: 3,
-    queued_ms_p95: 4_250,
-    reasoning_token_ratio_pct: 22,
-    standby_reject_count: 0,
-    thermal_throttle_count: 0,
-    ttft_ms_p50: 1_420,
-    ttft_ms_p95: 2_890,
-    user_cancel_rate_pct: 4.5,
-    valid_turns: 64,
-    ...overrides,
-  };
 }
 
 function buildFindings(
@@ -1179,24 +1161,13 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
   await blockGoogleFonts(page);
 
   const pageErrors: string[] = [];
-  const consoleErrors: string[] = [];
-  let expectingIntentional409 = false;
+  const checkConsole = observeModelErrors(page, { drift: true });
+
   page.on("pageerror", (error) => pageErrors.push(error.message));
-  page.on("console", (message) => {
-    if (message.type() === "error") {
-      const text = message.text();
-      if (
-        expectingIntentional409 &&
-        text.includes("responded with a status of 409")
-      ) {
-        return;
-      }
-      consoleErrors.push(text);
-    }
-  });
 
   let standaloneServer: { baseURL: string; close: () => Promise<void> } | null =
     null;
+  const snoozed: string[] = [];
   let baseOrigin = "";
   let accountId = "acct_e2e_alice";
   let tenantId = "tenant_e2e_1";
@@ -1219,16 +1190,36 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
       });
     } else {
       const harness = new RealStackHarnessClient(request);
-      const fixture = await harness.reset();
+      const fixture = await harness.resetAnsweredRoom();
       tenantId = fixture.tenant_id;
       await harness.connectOwnerComputer();
+      await installComputerProbes(page, tenantId);
       await page.goto("/login");
       await page.getByLabel("Email").fill("alice@example.com");
       await page
         .getByLabel("Password", { exact: true })
         .fill("teamhub-dev-alice");
-      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("button", { name: "Log in", exact: true }).click();
       await expect(page).toHaveURL(/\/t\/[^/]+\//);
+
+      // An outstanding decision intentionally suppresses the ambient notice.
+      const inbox = `/v0/tenants/${tenantId}/inbox/needs-you`;
+      const pending = await page.request.get(inbox);
+      expect(pending.ok()).toBe(true);
+      for (const decision of (await pending.json()).decisions) {
+        const response = await page.request.post(inbox + "/snooze", {
+          data: {
+            item_kind: "decision",
+            item_id: decision.decision_id,
+            snoozed_until: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        });
+        expect(response.ok()).toBe(true);
+        snoozed.push(decision.decision_id);
+      }
+      expect(
+        (await (await page.request.get(inbox)).json()).counts.needs_you,
+      ).toBe(0);
 
       const meResp = await page.request.get("/v0/me");
       const meBody = (await meResp.json()) as {
@@ -1270,9 +1261,9 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
     const url = (path: string) => `${baseOrigin}${path}`;
 
     await test.step("1. Simple Mode idle notice triggers in chat and opens zero-jargon modal in place", async () => {
-      await page.goto(url(directRoomPath));
-      await page.evaluate(
-        ({ key }) => {
+      await page.addInitScript(
+        ({ key, path }) => {
+          if (location.pathname !== path) return;
           localStorage.setItem("linger.language", "en");
           localStorage.setItem("linger.theme", "light");
           localStorage.setItem(
@@ -1286,10 +1277,15 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
             }),
           );
         },
-        { key: modeStorageKey },
+        { key: modeStorageKey, path: directRoomPath },
       );
-      await page.reload();
+      await page.goto(url(directRoomPath));
 
+      if (!STANDALONE_MODE) {
+        await expect(
+          page.getByRole("article").filter({ hasText: "Ready for checkup" }),
+        ).toBeVisible();
+      }
       const notice = page.getByTestId("simple-mode-checkup-notice");
       await expect(notice).toBeVisible({ timeout: 8_000 });
       await assertViewportHealth(page);
@@ -1375,12 +1371,12 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
         .getByRole("button", { name: /roll back|restore/i })
         .last();
       // First rollback returns 409 MANUAL_DRIFT_DETECTED -> drift resolution dialog appears.
-      expectingIntentional409 = true;
+
       await confirmRollbackBtn.click();
 
       const driftKeysList = page.getByTestId("manual-drift-keys-list");
       await expect(driftKeysList).toBeVisible();
-      expectingIntentional409 = false;
+
       await expect(driftKeysList).toContainText("daemon.idle_unload_ttl_sec");
 
       await page.getByTestId("rollback-skip-drifted-button").click();
@@ -1419,9 +1415,18 @@ test("LH-E2E-01: Local model health checkup end-to-end journey (Simple notice ->
     });
 
     expect(pageErrors).toEqual([]);
-    expect(consoleErrors).toEqual([]);
+    await checkConsole();
   } finally {
     await page.unrouteAll({ behavior: "wait" }).catch(() => undefined);
+    for (const item_id of snoozed) {
+      const response = await page.request.post(
+        `/v0/tenants/${tenantId}/inbox/needs-you/unsnooze`,
+        {
+          data: { item_kind: "decision", item_id },
+        },
+      );
+      expect(response.ok()).toBe(true);
+    }
     if (standaloneServer) {
       await standaloneServer.close();
     }

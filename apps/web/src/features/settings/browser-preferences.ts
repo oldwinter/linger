@@ -1,4 +1,8 @@
 import {
+  clearBatchRows,
+  hasBatchRows,
+} from "@/features/agents/batch-rows/batch-storage";
+import {
   clearCommitmentLedgers,
   hasCommitmentLedgers,
 } from "@/features/commitments/ledger";
@@ -6,6 +10,10 @@ import {
   clearHelperSidebarPreferences,
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
+import {
+  clearTemplates,
+  hasTemplates,
+} from "@/features/library/document-table/templates";
 import {
   clearAllRecentDocuments,
   hasRecentDocuments,
@@ -50,21 +58,28 @@ import {
   hasGlobalSearchHistory,
 } from "@/features/search/global-search-recent";
 import {
+  clearRehearsalCases,
+  hasRehearsalCases,
+} from "@/features/skills/rehearsal/cases";
+import {
   clearAllRecentSkills,
   hasRecentSkills,
 } from "@/features/skills/skill-recent-storage";
+import type { TeamHubActor } from "@/features/teamhub/teamhub-types";
 import {
   clearAllRecentWikiPages,
   hasRecentWikiPages,
 } from "@/features/wiki/recent-wiki-pages";
+
+export type BrowserActors = readonly TeamHubActor[] | undefined;
 
 export interface BrowserPreference {
   /** What Clear removes, in the section's own words. */
   label: string;
   /** The feature module that owns the store, relative to `src/`. */
   module: string;
-  hasAnything: () => boolean;
-  clear: () => void;
+  hasAnything: (actors: BrowserActors) => boolean;
+  clear: (actors: BrowserActors) => void;
 }
 
 /**
@@ -73,6 +88,12 @@ export interface BrowserPreference {
  * what TeamHub holds.
  */
 export const browserPreferences: readonly BrowserPreference[] = [
+  {
+    clear: clearBatchRows,
+    hasAnything: hasBatchRows,
+    label: "Agent tables and results",
+    module: "features/agents/batch-rows/batch-storage.ts",
+  },
   {
     clear: clearLastRooms,
     hasAnything: hasLastRoom,
@@ -153,6 +174,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     module: "features/library/recent-documents.ts",
   },
   {
+    clear: clearTemplates,
+    hasAnything: hasTemplates,
+    label: "Document table templates",
+    module: "features/library/document-table/templates.ts",
+  },
+  {
     clear: clearMeetingResume,
     hasAnything: hasMeetingResume,
     label: "Meeting listening positions",
@@ -175,5 +202,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRecentSkills,
     label: "Recently used Skills",
     module: "features/skills/skill-recent-storage.ts",
+  },
+  {
+    clear: clearRehearsalCases,
+    hasAnything: hasRehearsalCases,
+    label: "Skill test cases for this account",
+    module: "features/skills/rehearsal/cases.ts",
   },
 ];

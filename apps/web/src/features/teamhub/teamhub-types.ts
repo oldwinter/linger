@@ -384,6 +384,7 @@ export type TeamHubTaskActivityPage = Omit<
   history_items: TeamHubRunStatus[];
 };
 export type TeamHubRoutine = components["schemas"]["Routine"];
+export type TeamHubRoutineBacktest = components["schemas"]["RoutineBacktest"];
 export type TeamHubRoutineCadence = components["schemas"]["RoutineCadence"];
 export type TeamHubRoutineEventRule = components["schemas"]["RoutineEventRule"];
 export type TeamHubRoutineRun = components["schemas"]["RoutineRun"];
@@ -489,6 +490,8 @@ export type TeamHubRuntimePresentationEventPage =
   components["schemas"]["RuntimePresentationEventPage"];
 
 export type TeamHubRoom = components["schemas"]["Room"];
+export type TeamHubChatBranchComparison =
+  components["schemas"]["ChatBranchComparison"];
 export type TeamHubSideChatRunState = components["schemas"]["SideChatRunState"];
 export type TeamHubSideChatSummary = components["schemas"]["SideChatSummary"];
 export type TeamHubSideChatList = components["schemas"]["SideChatList"];

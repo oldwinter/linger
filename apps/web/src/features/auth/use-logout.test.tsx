@@ -245,6 +245,8 @@ describe("useLogout", () => {
       "meeting-resume.v1:account-jenny",
       JSON.stringify([]),
     );
+    const planKey = "day-planner.v1:account-jenny:tenant-northstar:actor-1";
+    window.localStorage.setItem(planKey, JSON.stringify({ tasks: [] }));
     let finishOutbox!: () => void;
     const clearOutbox = vi
       .spyOn(browserRoomMessageOutbox, "clearAccount")
@@ -327,6 +329,7 @@ describe("useLogout", () => {
     expect(
       window.localStorage.getItem("meeting-resume.v1:account-jenny"),
     ).toBeNull();
+    expect(window.localStorage.getItem(planKey)).toBeNull();
     expect(
       queryClient.getQueryData(["herdr-core", "status", "comp-1"]),
     ).toBeUndefined();

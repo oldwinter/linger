@@ -6,6 +6,7 @@ import {
   ArrowRight01Icon,
   Clock01Icon,
   CpuIcon,
+  GridTableIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -26,6 +27,7 @@ import {
   inlineNameInputClassName,
 } from "@/components/ui/inline-name";
 import { AgentConnectors } from "@/features/apps/agent-connectors";
+import { batchMessages } from "@/features/agents/batch-rows/batch-rows.messages";
 import { AgentMcpServersSection } from "@/features/apps/agent-mcp-servers-section";
 import { AgentExternalChannelsSection } from "@/features/external-channels/agent-external-channels-section";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -44,6 +46,10 @@ import { agentCanDoPath } from "./agent-can-do";
 import { AvatarEditButton } from "./avatar-edit-button";
 import { agentInfoMessages } from "./agent-info.messages";
 import { AgentStatus } from "./agent-status";
+
+const BatchDialog = lazy(
+  () => import("@/features/agents/batch-rows/batch-dialog"),
+);
 
 const RemindersPanel = lazy(() =>
   import("../task-sidebar/reminders-panel").then((module) => ({
@@ -105,6 +111,7 @@ export type AgentInfoTab = (typeof AGENT_INFO_TABS)[number][0];
 
 export function AgentInfoContent({
   actor,
+  batchAccountId,
   availability,
   canEditIdentity = false,
   canEditName = false,
@@ -123,6 +130,7 @@ export function AgentInfoContent({
   tenantId,
 }: {
   actor: TeamHubActor;
+  batchAccountId?: string;
   tenantId: string;
   availability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   canEditIdentity?: boolean;
@@ -151,6 +159,7 @@ export function AgentInfoContent({
     setTab(initialTab);
   }
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
   const tabId = useId();
   const tablistRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<
@@ -291,6 +300,47 @@ export function AgentInfoContent({
         aria-labelledby={`${tabId}-tab-basic`}
       >
         {details}
+        {batchAccountId ? (
+          <div className="px-1.5">
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              className="flex min-h-12 w-full items-center gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+              onClick={() => setBatchOpen(true)}
+            >
+              <Icon
+                className="shrink-0 text-app-muted"
+                icon={GridTableIcon}
+                size={16}
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block text-xs font-medium text-app-ink">
+                  {t(batchMessages.entry)}
+                </span>
+                <span className="mt-0.5 block text-xs text-app-muted">
+                  {t(batchMessages.entryHint)}
+                </span>
+              </span>
+              <Icon
+                className="shrink-0 text-app-muted"
+                icon={ArrowRight01Icon}
+                size={16}
+              />
+            </button>
+            {batchOpen ? (
+              <Suspense fallback={null}>
+                <BatchDialog
+                  key={JSON.stringify([batchAccountId, tenantId, actor.id])}
+                  accountId={batchAccountId}
+                  tenantId={tenantId}
+                  agentId={actor.id}
+                  name={actorDisplayName(actor, t)}
+                  onClose={() => setBatchOpen(false)}
+                />
+              </Suspense>
+            ) : null}
+          </div>
+        ) : null}
         <div className="px-1.5">
           <Link
             className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
@@ -470,7 +520,11 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-memory`}
         >
           <Suspense fallback={null}>
-            <AgentMemoryPanel agentActorId={actor.id} tenantId={tenantId} />
+            <AgentMemoryPanel
+              agentActorId={actor.id}
+              tenantId={tenantId}
+              roomId={roomId}
+            />
           </Suspense>
         </div>
       ) : null}

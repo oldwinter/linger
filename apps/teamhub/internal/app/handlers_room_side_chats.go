@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -108,6 +109,8 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before opening a /btw Side Cabin")
 	case errors.Is(err, collaboration.ErrRoomArchived):
 		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a /btw Side Cabin")
+	case errors.Is(err, idempotency.ErrConflict):
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "This branch request ID was already used with different input")
 	case errors.Is(err, collaboration.ErrSideChatForkMessageNotFound):
 		a.writeError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Forked source Message was not found")
 	case errors.Is(err, collaboration.ErrSideChatWorkItemNotFound):
@@ -204,4 +207,15 @@ func (a *App) recapRoomSideChat(c *gin.Context) {
 	default:
 		c.JSON(http.StatusCreated, result)
 	}
+}
+
+func (a *App) compareRoomSideChat(c *gin.Context) {
+	result, err := a.collaboration.CompareSideChat(c.Request.Context(), currentPrincipal(c).Session.AccountID,
+		c.Param("roomId"), c.Param("sideChatId"))
+	if err != nil {
+		a.notFoundOrError(c, "compare Side Chat", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
 }

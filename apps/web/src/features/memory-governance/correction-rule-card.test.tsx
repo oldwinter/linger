@@ -18,6 +18,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { VaultMirrorClient } from "@/features/teamhub/teamhub-vault-mirror-client";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import {
   CorrectionRuleCard,
@@ -99,7 +100,7 @@ describe("CorrectionRuleCard", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows light confirmation card after 2 corrections, allows inline editing, saves rule + agent SOUL, and supports one-click Time Machine rollback", async () => {
+  function renderCard(directAgent = makeDirectHelper()) {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
       "GET",
@@ -199,7 +200,7 @@ describe("CorrectionRuleCard", () => {
           <MemoryRouter>
             <CorrectionRuleCard
               currentActorId="actor-owner"
-              directAgent={makeDirectHelper()}
+              directAgent={directAgent}
               messages={messages}
               roomId="room-1"
               tenantId="t-1"
@@ -210,6 +211,66 @@ describe("CorrectionRuleCard", () => {
       </QueryClientProvider>,
     );
 
+    return { createdPayloads, patchedAgents, restoreSpy, runtime };
+  }
+
+  it("saves the same complete text to My Rules and the helper", async () => {
+    const { createdPayloads, patchedAgents } = renderCard();
+    const text = "a".repeat(159) + "\u{1F30D}" + "  " + "b".repeat(37);
+    fireEvent.change(await screen.findByTestId("correction-rule-input"), {
+      target: { value: text },
+    });
+    fireEvent.click(screen.getByTestId("correction-rule-confirm-button"));
+    await screen.findByTestId("correction-rule-saved-banner");
+    expect(createdPayloads).toMatchObject([{ text }]);
+    expect(patchedAgents).toMatchObject([
+      {
+        instructions: expect.stringContaining("## Permanent Rules\n- " + text),
+      },
+    ]);
+  });
+
+  it("offers a personal-only save when the helper is full and never replaces its instructions", async () => {
+    const rules = Array.from({ length: 20 }, (_, index) => "- Rule " + index);
+    const { createdPayloads, patchedAgents } = renderCard({
+      ...makeDirectHelper(),
+      instructions: ["## Permanent Rules", ...rules].join("\n"),
+    });
+    const input = await screen.findByTestId("correction-rule-input");
+    const confirm = screen.getByTestId("correction-rule-confirm-button");
+    expect(confirm).toHaveAccessibleName("Save to My Rules only");
+    expect(screen.getByText(/already has 20 permanent rules/)).toBeVisible();
+    fireEvent.change(input, { target: { value: "Rule 0" } });
+    expect(confirm).toHaveAccessibleName("Write rule");
+    fireEvent.change(input, { target: { value: "Confirm the recipient." } });
+    expect(confirm).toHaveAccessibleName("Save to My Rules only");
+    fireEvent.click(confirm);
+    expect(
+      await screen.findByTestId("correction-rule-saved-banner"),
+    ).toHaveTextContent("Saved to My Rules only.");
+    expect(createdPayloads).toMatchObject([{ text: "Confirm the recipient." }]);
+    expect(patchedAgents).toHaveLength(0);
+  });
+
+  it("shows a partial save when the helper rejects the update", async () => {
+    const { runtime, createdPayloads } = renderCard();
+    runtime.server.on("PATCH", "/v0/tenants/{tenantId}/agents/{agentId}", () =>
+      teamHubErrorResponse(409, "CONFLICT"),
+    );
+    fireEvent.click(
+      await screen.findByTestId("correction-rule-confirm-button"),
+    );
+    expect(
+      await screen.findByTestId("correction-rule-saved-banner"),
+    ).toHaveTextContent(
+      "Saved to My Rules. Could not update this helper's instructions.",
+    );
+    expect(createdPayloads).toHaveLength(1);
+    expect(screen.getByTestId("correction-rule-rollback-button")).toBeEnabled();
+  });
+
+  it("shows light confirmation card after 2 corrections, allows inline editing, saves rule + agent SOUL, and supports one-click Time Machine rollback", async () => {
+    const { createdPayloads, patchedAgents, restoreSpy } = renderCard();
     expect(
       await screen.findByTestId("correction-rule-prompt-card"),
     ).toBeVisible();

@@ -1255,22 +1255,20 @@ describe("Context Runtime Activator", () => {
           access: "read_only" as const,
         },
       }));
-      const harness = wired({
-        services: {
-          agentMemory: {
-            agentMemory: {
-              recordRun: vi.fn(async () => undefined),
-              wake: vi.fn(async () => undefined),
-            },
-            agentMemoryProjection: { prepare },
-          },
+      const agentMemory = {
+        agentMemory: {
+          recordRun: vi.fn(async () => undefined),
+          wake: vi.fn(async () => undefined),
         },
-      });
+        agentMemoryProjection: { prepare },
+      };
+      const harness = wired({ services: { agentMemory } });
       const active = await harness.activate();
       try {
-        expect(prepare).toHaveBeenCalledWith(
+        expect(prepare).toHaveBeenCalledExactlyOnceWith(
           "agent-1",
           expect.any(AbortSignal),
+          harness.ref.roomId,
         );
         const instructions = harness.requests[0]!.agent.developerInstructions;
         expect(instructions).toContain("base policy");

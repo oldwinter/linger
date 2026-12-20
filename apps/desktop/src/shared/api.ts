@@ -1,6 +1,7 @@
 // Contract between the remote SPA (through preload) and the main process.
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
+import type { FileOrganizer } from "@linger/service-kit/file-organizer";
 import type {
   DesktopAirgapApi,
   DesktopCoreModulesApi,
@@ -1021,6 +1022,7 @@ export interface LingerDesktopApi {
   readonly companion?: DesktopCompanionApi;
   // Native Obsidian Vault & Markdown folder mounting, instant local search,
   // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
+  readonly fileOrganizer?: FileOrganizer;
   readonly localVaults?: DesktopLocalVaultsApi;
   // Local Fill-Not-Reveal Credential Vault (Electron safeStorage + local-daemon
   // AES-256-GCM store & zero-plaintext DOM injection).
@@ -1453,11 +1455,13 @@ export const IPC = {
   coreModulesSet: "desktop.core-modules.set",
   coreModulesReset: "desktop.core-modules.reset",
   coreModulesStateEvent: "desktop.core-modules.state.event",
+  fileOrganizer: "desktop.file-organizer",
   localVaultsList: "local-vaults.list",
   localVaultsPickAndMount: "local-vaults.pick-and-mount",
   localVaultsUnmount: "local-vaults.unmount",
   localVaultsUpdateAccess: "local-vaults.update-access",
   localVaultsReindex: "local-vaults.reindex",
+  localVaultsReadSource: "local-vaults.read-source",
   localVaultsSearch: "local-vaults.search",
   localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
   localVaultsRevealFile: "local-vaults.reveal-file",

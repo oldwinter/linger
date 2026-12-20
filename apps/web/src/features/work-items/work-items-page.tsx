@@ -60,6 +60,7 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 
+import { DayPlannerAction } from "./day-planner/day-planner-action";
 import {
   clearWorkItemDashboardFilters,
   createWorkItemDashboardFilters,
@@ -2129,9 +2130,11 @@ function WorkItemSelectionBar({
   const t = useT();
   const hasSelection = selection.count > 0;
   if (!hasSelection && !selection.outcome) return null;
+  const { allSelected } = selection;
   const selectedItems = shownItems.filter((item) =>
     selection.isSelected(item.id),
   );
+  const [left, right] = selectedItems;
 
   return (
     <div
@@ -2150,16 +2153,12 @@ function WorkItemSelectionBar({
       {hasSelection && shownItems.length > 0 ? (
         <Button
           disabled={selection.pending}
-          onClick={
-            selection.allSelected ? selection.deselectAll : selection.selectAll
-          }
+          onClick={allSelected ? selection.deselectAll : selection.selectAll}
           size="compact"
-          title={t(
-            selection.allSelected ? m.clearSelectionTitle : m.selectAllTitle,
-          )}
+          title={t(allSelected ? m.clearSelectionTitle : m.selectAllTitle)}
           tone="secondary"
         >
-          {t(selection.allSelected ? m.deselectAll : m.selectAll)}
+          {t(allSelected ? m.deselectAll : m.selectAll)}
         </Button>
       ) : null}
       {hasSelection && shownItems.length > 0 ? (
@@ -2169,21 +2168,22 @@ function WorkItemSelectionBar({
           tenantId={tenantId}
         />
       ) : null}
-      {selectedItems.length === 2 ? (
+      <DayPlannerAction
+        disabled={selection.pending || selection.undoing}
+        items={shownItems}
+        selected={selectedItems}
+        tenantId={tenantId}
+      />
+      {selectedItems.length === 2 && left && right ? (
         <Link
           className={buttonClassName({ size: "compact" })}
           state={
             {
               boardSearch: search,
-              selectedIds: [selectedItems[0]!.id, selectedItems[1]!.id],
+              selectedIds: [left.id, right.id],
             } satisfies WorkItemPairNavigationState
           }
-          to={workItemPairPath(
-            tenantId,
-            selectedItems[0]!.id,
-            selectedItems[1]!.id,
-            search,
-          )}
+          to={workItemPairPath(tenantId, left.id, right.id, search)}
         >
           {t(m.readSideBySide)}
         </Link>
@@ -2715,7 +2715,7 @@ function WorkItemColumn({
                 item.task_execution.status !== "idle" ? (
                   <span className="mt-2 block">
                     <WorkItemExecutionBadge
-                      status={item.task_execution.status}
+                      execution={item.task_execution}
                       t={t}
                     />
                   </span>

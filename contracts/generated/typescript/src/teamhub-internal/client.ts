@@ -329,8 +329,12 @@ export function createTeamHubAgentRuntimeStateClient(options: {
       body: Schemas["RecordAnotherMeBackgroundCallRequest"],
       signal?: AbortSignal,
     ) => post("another-me/background-calls", body, signal),
-    getMemory: (agentId: string, signal?: AbortSignal) =>
-      get(`agents/${encodeURIComponent(agentId)}/memory`, {}, signal),
+    getMemory: (
+      agentId: string,
+      signal?: AbortSignal,
+      view?: { view: "maintenance" | "runtime"; room_id?: string },
+    ) =>
+      get(`agents/${encodeURIComponent(agentId)}/memory`, view ?? {}, signal),
     commitMemory: (
       agentId: string,
       body: components["schemas"]["AgentMemoryDocument"],

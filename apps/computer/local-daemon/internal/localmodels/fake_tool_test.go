@@ -87,7 +87,18 @@ func runFakeTool(args []string) int {
 		if err != nil {
 			return 1
 		}
+		// status-hold makes a status call that already read the file wait
+		// before printing it, so a test can end a job while that read is in
+		// flight.
+		hold := filepath.Join(state, "status-hold")
+		if _, err := os.Stat(hold); err == nil {
+			_ = os.WriteFile(filepath.Join(state, "status-read"), []byte("1"), 0o600)
+			waitForGateRemoval(hold, 30*time.Second)
+		}
 		_, _ = os.Stdout.Write(status)
+		// status-finished marks a status call that printed its file. A test
+		// that holds the next call can wait for the calls it did not hold.
+		_ = os.WriteFile(filepath.Join(state, "status-finished"), []byte("1"), 0o600)
 		return 0
 	}
 	if verb == "unload" && len(args) >= 7 && args[6] == "--all" {

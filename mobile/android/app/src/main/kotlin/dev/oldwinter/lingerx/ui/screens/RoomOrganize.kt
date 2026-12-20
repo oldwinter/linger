@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -84,39 +83,6 @@ internal fun sectionDisplayTitle(section: RoomSectionUi): String = when (section
     RoomSectionKind.PINNED -> stringResource(R.string.room_admin_org_section_pinned)
     RoomSectionKind.CUSTOM -> section.name
     RoomSectionKind.ALL -> stringResource(R.string.room_admin_org_section_other)
-}
-
-/** Header toolbar button opening the Organize sheet, with an active dot when sort mode is non-default. */
-@Composable
-internal fun OrganizeTriggerIconButton(
-    sortMode: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val isNonDefault = RoomSortMode.normalize(sortMode) != RoomSortMode.DEFAULT
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        TownCompactIconButton(
-            iconRes = R.drawable.ic_town_folder,
-            contentDescription = stringResource(R.string.room_admin_org_open_a11y),
-            tint = if (isNonDefault) colors.ink else colors.inkSecondary,
-            containerColor = if (isNonDefault) colors.muted else colors.canvasFlush,
-            onClick = onClick,
-        )
-        if (isNonDefault) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = (-7).dp, y = 7.dp)
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(colors.canvasFlush)
-                    .padding(1.2.dp)
-                    .clip(CircleShape)
-                    .background(colors.ink),
-            )
-        }
-    }
 }
 
 /** Quiet inline strip shown when a non-default sort mode is active, with one-tap Reset. */

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.source
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -52,6 +53,7 @@ fun RenderRoomsWithHelpers(
         onCreateRoom = { name, desc -> viewModel.createRoom(name, desc) },
         onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
         onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
+        onReview = { viewModel.openSource(it.source(), state) },
         onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
         onOpenHostConnect = { viewModel.openConnect(returnTo = state.route) },
         onShowToast = { text, action, callback ->

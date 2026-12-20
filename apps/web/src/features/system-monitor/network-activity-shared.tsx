@@ -44,7 +44,7 @@ const names = {
   complete: m.complete,
   cancelled: m.cancelled,
   failed: m.failed,
-  partial: m.partial,
+  partial: m.partialTransfer,
   sent: m.sent,
   redirect: m.redirect,
   blocked: m.blocked,

@@ -327,7 +327,7 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	closeBlockers, err := enforceTransitionCloseGuardInTx(ctx, command.queries, command.item, command.actor.ID, normalized, false)
+	closeBlockers, err := guardOrdinaryTransitionInTx(ctx, command.queries, command.item, command.actor.ID, normalized, false)
 	if err != nil {
 		return Result[Item]{}, err
 	}

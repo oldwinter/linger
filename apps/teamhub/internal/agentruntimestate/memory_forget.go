@@ -459,6 +459,16 @@ func forgetAgentMemoriesTx(
 		before := extractStoredMemoryFields(currentDoc)
 		nextMemory, removedLines := RemoveMatchingMemoryLines(before.Memory, fact)
 
+		reviews, err := reconcileReviews(target.managementID, storedReviews(currentDoc), nextMemory, fact)
+		if err != nil {
+			return summary, err
+		}
+		for _, r := range storedReviews(currentDoc) {
+			if r.Correction != nil && MatchesForgetFact(*r.Correction, fact) {
+				removedLines = append(removedLines, *r.Correction)
+			}
+		}
+		nextSummary, _ := RemoveMatchingMemoryLines(before.Summary, fact)
 		// Always record the forgotten fact itself in the 14-day anti-resurrection
 		// ledger so pending unconsolidated candidates cannot re-introduce it.
 		recordedFps := map[string]struct{}{}
@@ -507,15 +517,11 @@ func forgetAgentMemoriesTx(
 			return summary, err
 		}
 
-		if len(removedLines) == 0 {
+		if len(removedLines) == 0 && nextSummary == before.Summary {
 			continue
 		}
-
-		nextDoc, err := updateMemoryDocumentContent(currentDoc, nextMemory, before.Summary)
-		if err != nil {
-			return summary, err
-		}
-		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.managementID, currentRevision, nextDoc)
+		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.managementID, currentRevision, currentDoc,
+			storedMemoryTextFields{Memory: nextMemory, Summary: nextSummary}, reviews)
 		if err != nil {
 			return summary, err
 		}
@@ -527,7 +533,7 @@ func forgetAgentMemoriesTx(
 			ActorID:       optionalText(callerActorID),
 			Note:          note,
 			BeforeSummary: before.Summary,
-			AfterSummary:  before.Summary,
+			AfterSummary:  nextSummary,
 			BeforeMemory:  before.Memory,
 			AfterMemory:   nextMemory,
 		}

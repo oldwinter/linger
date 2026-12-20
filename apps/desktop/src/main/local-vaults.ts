@@ -23,6 +23,8 @@ import type {
   DesktopLocalVaultPickMountOptions,
   DesktopLocalVaultReindexItem,
   DesktopLocalVaultSearchResult,
+  VaultSourceRequest,
+  VaultSourceResult,
   DesktopLocalVaultStatus,
 } from "../shared/api.js";
 import type { VaultFileResolution } from "./deep-link.js";
@@ -353,6 +355,73 @@ export class LocalVaultsBridge {
       throw new Error(extractDaemonError(res).message);
     }
     return res.body as DesktopLocalVaultSearchResult;
+  }
+
+  // Require an exact enrolled owner and mount ID. The daemon also supports
+  // labels and host-global mounts, neither of which grants a citation read.
+  async readSource(request: VaultSourceRequest): Promise<VaultSourceResult> {
+    const { actorId, tenantId, vaultId, relativePath } = request;
+    const enrolled = () =>
+      Boolean(actorId && tenantId) &&
+      this.#options.resolveOwnerActorId?.() === actorId &&
+      this.#options.resolveTenantId?.() === tenantId;
+    if (
+      !enrolled() ||
+      !VAULT_ID_RE.test(vaultId) ||
+      relativePath.trim() !== relativePath ||
+      !/\.(?:md|markdown)$/iu.test(relativePath) ||
+      relativePath.includes("\\") ||
+      relativePath.includes(":") ||
+      relativePath.split("/").some((part) => !part || part.startsWith("."))
+    )
+      return { status: "denied" };
+
+    const authorized = async () => {
+      const result = await this.#options.requestDaemon(
+        "GET",
+        `/vaults/status?vault=${vaultId}`,
+      );
+      const mount = result.body as Partial<DesktopLocalVaultStatus> | null;
+      return (
+        result.status === 200 &&
+        enrolled() &&
+        mount?.vault_id === vaultId &&
+        mount.tenant_id === tenantId &&
+        mount.owner_actor_id === actorId &&
+        mount.status === "ready"
+      );
+    };
+    try {
+      if (!(await authorized())) return { status: "denied" };
+      const res = await this.#options.requestDaemon("POST", "/vaults/read", {
+        vault: vaultId,
+        path: relativePath,
+        max_chars: 16000,
+      });
+      if (!(await authorized())) return { status: "denied" };
+      if (res.status !== 200) {
+        const { code } = extractDaemonError(res);
+        if (code === "VAULT_FILE_NOT_FOUND") return { status: "missing" };
+        if (code === "VAULT_FILE_TOO_LARGE") return { status: "tooLarge" };
+        return { status: "unavailable" };
+      }
+      const note = res.body as {
+        vault_id?: string;
+        rel_path?: string;
+        truncated?: boolean;
+        content?: string;
+      } | null;
+      if (
+        note?.vault_id !== vaultId ||
+        note.rel_path !== relativePath ||
+        typeof note.content !== "string"
+      )
+        return { status: "denied" };
+      if (note.truncated !== false) return { status: "tooLarge" };
+      return { status: "ok", content: note.content };
+    } catch {
+      return { status: "unavailable" };
+    }
   }
 
   async resolveFile(

@@ -508,6 +508,7 @@ data class DecisionCardDto(
     val title: String = "",
     val intent: String = "",
     val version: Long = 1L,
+    @SerialName("payload_digest") val payloadDigest: String? = null,
     val requester: MessageCardActorRefDto = MessageCardActorRefDto(),
     @SerialName("decision_owner") val decisionOwner: MessageCardActorRefDto = MessageCardActorRefDto(),
     @SerialName("decided_by") val decidedBy: MessageCardActorRefDto? = null,

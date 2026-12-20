@@ -1,6 +1,8 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.annotation.DrawableRes
+import dev.oldwinter.lingerx.core.canStartRoutine
+import dev.oldwinter.lingerx.core.receipt
+import dev.oldwinter.lingerx.ui.components.AnswerBubble
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -8,7 +10,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,11 +39,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,14 +59,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -128,7 +123,6 @@ import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.StatusAction
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
-import dev.oldwinter.lingerx.ui.components.TownAvatars
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -144,8 +138,6 @@ import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
 import dev.oldwinter.lingerx.ui.components.rememberRoomContextTelemetry
-import dev.oldwinter.lingerx.ui.theme.BotBubblePalette
-import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -229,6 +221,7 @@ fun RoomChatScreen(
     onOpenRunWatch: (runId: String) -> Unit = {},
     returnKeySends: Boolean = false,
     chatActions: ChatActionsController? = null,
+    onDraftRoutine: ((String) -> Unit)? = null,
     onTearOff: ((String, String, dev.oldwinter.lingerx.core.CommuteSettings) -> Unit)? = null,
     rooms: List<RoomListItemDto> = emptyList(),
     currentActorId: String = "",
@@ -241,6 +234,7 @@ fun RoomChatScreen(
     nativeCoreActive: Boolean = false,
     skillManifests: List<SkillManifestDto> = emptyList(),
     focusMessageId: String? = null,
+    focusRequest: Long = 0L,
     onOpenInspector: () -> Unit = {},
     showBackButton: Boolean = true,
     replayCore: CoreScopeDto? = null,
@@ -299,6 +293,7 @@ fun RoomChatScreen(
     val justNowLabel = stringResource(R.string.common_just_now)
     val copiedToast = stringResource(R.string.common_copied)
     val longPressHint = stringResource(R.string.chat_actions_long_press_hint)
+    val draftUnavailable = stringResource(R.string.graphite_draft_stale)
     val approvedToast = stringResource(R.string.chat_approval_approved_toast)
     val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
     val pinnedToast = stringResource(R.string.rooms_pinned_toast)
@@ -343,13 +338,13 @@ fun RoomChatScreen(
         }
     }
 
-    LaunchedEffect(detail.roomId, detail.messages.size, detail.messages.lastOrNull()?.id, focusMessageId) {
+    LaunchedEffect(detail.roomId, detail.messages.size, detail.messages.lastOrNull()?.id, focusMessageId, focusRequest) {
         val newestId = detail.messages.lastOrNull()?.id
-        val pendingFocus = focusMessageId?.takeIf { it.isNotBlank() && it != consumedFocusId }
+        val pendingFocus = focusMessageId?.takeIf { it.isNotBlank() && "$focusRequest:$it" != consumedFocusId }
         if (pendingFocus != null) {
-            val targetIdx = detail.messages.indexOfFirst { it.id == pendingFocus }
+            val targetIdx = detail.messages.indexOfFirst { it.id == pendingFocus && it.roomId == detail.roomId }
             if (targetIdx >= 0) {
-                consumedFocusId = pendingFocus
+                consumedFocusId = "$focusRequest:$pendingFocus"
                 hasInitialScrolled = true
                 lastSeenMessageCount = detail.messages.size
                 lastMessageId = newestId
@@ -357,7 +352,7 @@ fun RoomChatScreen(
                 listState.animateScrollToItem(targetIdx)
                 return@LaunchedEffect
             } else if (detail.messages.isNotEmpty()) {
-                consumedFocusId = pendingFocus
+                consumedFocusId = "$focusRequest:$pendingFocus"
                 onShowToast(pinNotLoadedToast, null, null)
             }
         }
@@ -445,6 +440,8 @@ fun RoomChatScreen(
             else -> 1
         }
     }
+    val memberLabel = if (memberCount == 1) stringResource(R.string.graphite_member_one)
+        else stringResource(R.string.chat_members_count, memberCount)
 
     fun copyMessageText(message: MessageDto) {
         val text = message.rawMessage.ifBlank { message.segments.orEmpty().joinToString("") { it.content } }
@@ -546,7 +543,7 @@ fun RoomChatScreen(
                         TownRoomAvatar(
                             room = room,
                             actorAvatars = detail.actorAvatars,
-                            size = 30.dp,
+                            size = 38.dp,
                             cutoutColor = colors.canvasChat,
                         )
                         Spacer(Modifier.width(10.dp))
@@ -567,8 +564,8 @@ fun RoomChatScreen(
                             text = if (simple) {
                                 room?.directPeer?.displayName?.takeIf { it != room.name }
                                     ?: room?.memberPreview?.singleOrNull { it.kind == "agent" }?.displayName
-                                    ?: stringResource(R.string.chat_members_count, memberCount)
-                            } else stringResource(R.string.chat_members_count, memberCount),
+                                    ?: memberLabel
+                            } else memberLabel,
                             style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                             color = colors.inkMuted,
                             maxLines = 1,
@@ -631,6 +628,13 @@ fun RoomChatScreen(
                                 items = detail.messages,
                                 key = { _, msg -> msg.id },
                             ) { index, msg ->
+                                if (focusRequest > 0 && msg.id == focusMessageId && msg.roomId == detail.roomId) {
+                                    Text(stringResource(R.string.graphite_located),
+                                        Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                            .background(colors.attentionSurface, TownTheme.shapes.control)
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        style = TownTheme.typography.meta, color = colors.inkSecondary)
+                                }
                                 val prev = detail.messages.getOrNull(index - 1)
                                 val next = detail.messages.getOrNull(index + 1)
                                 val showTimeDivider = shouldShowTimeDivider(
@@ -645,23 +649,17 @@ fun RoomChatScreen(
                                     prev.card == null &&
                                     msg.card == null
 
-                                if (showTimeDivider && msg.createdAt.isNotBlank()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = if (index == 0) 0.dp else 6.dp, bottom = 6.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
-                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkSubtle,
-                                        )
+                                val isOwn = currentActorId.isNotBlank() && msg.author.id == currentActorId
+                                val receipt = remember(msg.card, currentActorId) { msg.card?.receipt(currentActorId) }
+                                // Conversation and card rows already render their timestamps inline.
+                                if (showTimeDivider && receipt != null) {
+                                    Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                        Text(formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
+                                            style = TownTheme.typography.badge.tabular(), color = colors.inkSubtle)
                                     }
                                 }
-
-                                val isOwn = msg.author.kind.equals("human", ignoreCase = true)
                                 when {
+                                    receipt != null -> AnswerBubble(msg.id, receipt)
                                     msg.card != null -> {
                                         InlineApprovalMessageRow(
                                             message = msg,
@@ -674,7 +672,7 @@ fun RoomChatScreen(
                                                 if (submitHandler != null) {
                                                     submitHandler(msg.card.decisionId, submission) { ok, err ->
                                                         onDone(ok, err)
-                                                        if (ok) {
+                                                        if (ok && !submission.outbound) {
                                                             val toast = if (submission.decision == DecisionVerb.DENY || submission.decision == DecisionVerb.SKIPPED) {
                                                                 skippedToast
                                                             } else {
@@ -683,6 +681,8 @@ fun RoomChatScreen(
                                                             onShowToast(toast, null, null)
                                                         }
                                                     }
+                                                } else if (submission.outbound) {
+                                                    onDone(false, draftUnavailable)
                                                 } else {
                                                     onDecideCard(msg.card.decisionId, submission.decision, submission.expectedVersion)
                                                     onDone(true, null)
@@ -705,34 +705,8 @@ fun RoomChatScreen(
                                             nextStartsNewDivider ||
                                             next.author.id != msg.author.id ||
                                             next.card != null
-                                        val targetBotId = remember(detail.room?.directPeer, msg.segments) {
-                                            BotBubbleTheme.resolveTargetBotActorId(
-                                                directPeer = detail.room?.directPeer,
-                                                segments = msg.segments,
-                                            )
-                                        }
-                                        val targetBotHex = remember(targetBotId, detail.actorAvatars) {
-                                            targetBotId?.let { botId ->
-                                                val resolved = detail.actorAvatars[botId]
-                                                resolved?.bgHex?.takeIf { it.isNotBlank() }
-                                                    ?: TownAvatars.resolveEntry(null, botId).first.let { entry ->
-                                                        val argb = entry.defaultBg
-                                                        String.format(
-                                                            java.util.Locale.ROOT,
-                                                            "#%02X%02X%02X",
-                                                            (argb.red * 255f).toInt(),
-                                                            (argb.green * 255f).toInt(),
-                                                            (argb.blue * 255f).toInt(),
-                                                        )
-                                                    }
-                                            }
-                                        }
-                                        val botBubblePalette = remember(targetBotHex, colors.isDark) {
-                                            BotBubbleTheme.computePalette(targetBotHex, colors.isDark)
-                                        }
                                         OwnMessageBubble(
                                             message = msg,
-                                            botPalette = botBubblePalette,
                                             bubbleMaxWidth = bubbleMaxWidth,
                                             reactions = chatActionsState.effectiveReactions(msg),
                                             isThreadView = isThreadView,
@@ -1136,6 +1110,12 @@ fun RoomChatScreen(
                     }
                 }
             },
+            onRoutine = if (onDraftRoutine != null && target.canStartRoutine(room, currentActorId)) {
+                {
+                    actionTargetMessage = null
+                    onDraftRoutine(target.id)
+                }
+            } else null,
             onTearOff = if (tearOffEnabled) {
                 onTearOff?.let { open ->
                     {
@@ -1614,7 +1594,6 @@ private fun QuickInsertChip(
 @Composable
 private fun OwnMessageBubble(
     message: MessageDto,
-    botPalette: BotBubblePalette?,
     bubbleMaxWidth: Dp,
     reactions: List<MessageReactionDto>,
     isThreadView: Boolean,
@@ -1632,9 +1611,8 @@ private fun OwnMessageBubble(
 ) {
     val colors = TownTheme.colors
     val mentions = remember(message.segments) { messageMentions(message) }
-    val bubbleBg = botPalette?.background ?: colors.bubbleOwn
-    val bubbleInk = botPalette?.ink ?: colors.bubbleOwnInk
-    val bubbleBorder = botPalette?.borderColor
+    val bubbleBg = colors.bubbleOwn
+    val bubbleInk = colors.bubbleOwnInk
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1649,13 +1627,6 @@ private fun OwnMessageBubble(
                     .widthIn(max = bubbleMaxWidth)
                     .clip(TownTheme.shapes.bubble) // Uniform 12dp radius per DESIGN.md 8.1
                     .background(bubbleBg)
-                    .then(
-                        if (bubbleBorder != null) {
-                            Modifier.border(0.75.dp, bubbleBorder, TownTheme.shapes.bubble)
-                        } else {
-                            Modifier
-                        },
-                    )
                     .combinedClickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1668,9 +1639,9 @@ private fun OwnMessageBubble(
                 MessageBody(
                     message = message,
                     markdownStyle = TownMarkdownDefaults.own(
-                        bubbleBg = botPalette?.background,
-                        bubbleInk = botPalette?.ink,
-                        isLightSurface = botPalette?.isLightSurface,
+                        bubbleBg = bubbleBg,
+                        bubbleInk = bubbleInk,
+                        isLightSurface = !colors.isDark,
                     ),
                     mentions = mentions,
                     attachmentTile = bubbleInk.copy(alpha = 0.12f),
@@ -1929,6 +1900,7 @@ fun InlineApprovalMessageRow(
             }
 
             DecisionCardView(
+                roomId = message.roomId,
                 card = card,
                 currentActorId = currentActorId,
                 onSubmit = onSubmitDecision,

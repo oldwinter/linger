@@ -406,6 +406,8 @@ export interface ModelQueueWork {
   readonly priority: number;
   readonly kind: ModelCallKind;
   readonly key: string;
+  /** Agent whose per-Bot concurrency budget this call consumes. */
+  readonly botId?: string;
   readonly batchKey?: string;
   /** The identity and lifetime of this chain's prompt locality across steps. */
   readonly chain?: AbortSignal;
@@ -2211,6 +2213,7 @@ async function runModelChain<T>(
           priority: policy.priority,
           kind: spec.kind,
           key,
+          botId: placement.agentId,
           ...(batchKey ? { batchKey } : {}),
           chain: controller.signal,
         },

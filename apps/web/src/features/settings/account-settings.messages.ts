@@ -170,6 +170,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   preferencesCleared: "Preferences cleared",
   preferencesClearFailed: "Preferences could not be cleared",
   prefLastOpenedRoom: "Last opened room",
+  prefAgentTables: "Agent tables and results",
   prefComposerDrafts: "Composer drafts",
   prefCommitmentLedgers: "Local commitments and quoted excerpts",
   prefRoomDeckPreferences: "Room discovery stage style and audio",
@@ -181,11 +182,13 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefHelperSidebar: "Helper list grouping",
   prefDesktopNotificationPause: "Desktop notification pause",
   prefRecentSearches: "Recent searches",
+  prefDocumentTableTemplates: "Document table templates",
   prefRecentDocuments: "Recently opened documents",
   prefMeetingResume: "Meeting listening positions",
   prefMeetingPlaybackSpeed: "Meeting playback speed",
   prefRecentWikiPages: "Recently opened Wiki pages",
   prefRecentSkills: "Recently used Skills",
+  prefSkillCases: "Skill test cases for this account",
 
   // Desktop notifications
   desktopNotifications: "Desktop notifications",

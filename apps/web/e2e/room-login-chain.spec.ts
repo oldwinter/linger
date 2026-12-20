@@ -1,11 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
 
-test.describe.serial("real Cookie login completion", () => {
-  test.beforeAll(async ({ request }) => {
+test.describe("real Cookie login completion", () => {
+  test.beforeEach(async ({ request }) => {
     await new RoomDocumentE2EHarnessClient(request).reset();
   });
-  test.afterAll(async ({ request }) => {
+  test.afterEach(async ({ request }) => {
     await new RoomDocumentE2EHarnessClient(request).cleanup();
   });
 

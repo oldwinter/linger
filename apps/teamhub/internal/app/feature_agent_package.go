@@ -29,6 +29,7 @@ type agentPackageService interface {
 
 type agentPackagePreviewService interface {
 	RunForCaller(ctx context.Context, callerKey string, archiveBytes []byte, messages []agentpackage.PreviewMessage) (agentpackage.PreviewChatResult, error)
+	RehearseSkill(ctx context.Context, caller string, base httpapi.SkillManifestContent, req httpapi.SkillRehearsalRequest) (httpapi.SkillRehearsalResult, error)
 }
 
 const (
@@ -59,6 +60,8 @@ func (a *App) registerAgentPackages() {
 		return
 	}
 	a.agentPackagePreview = agentpackage.NewPreviewChatRunner(completer, agentpackage.DefaultMaxConcurrentPreviews)
+	a.batchModel = completer
+	a.batchSlot = make(chan struct{}, 1)
 }
 
 func (a *App) exportTenantAgentPackage(c *gin.Context) {

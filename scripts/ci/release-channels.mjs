@@ -457,6 +457,15 @@ export function verifySignedReleaseManifest(
 }
 
 const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const GH_RELEASES_PROJECTION = String.raw`[.[] | {
+  tag_name,
+  created_at,
+  published_at,
+  draft,
+  prerelease,
+  assets: [.assets[].name],
+  body
+}]`;
 
 /**
  * Run `gh` with fixed arguments and return stdout.
@@ -477,7 +486,12 @@ function runGh(args) {
  */
 function fetchGitHubReleaseState(repo) {
   const rawReleases = JSON.parse(
-    runGh(["api", `repos/${repo}/releases?per_page=100`]),
+    runGh([
+      "api",
+      `repos/${repo}/releases?per_page=100`,
+      "--jq",
+      GH_RELEASES_PROJECTION,
+    ]),
   );
   const rawTags = JSON.parse(runGh(["api", `repos/${repo}/tags?per_page=100`]));
   const tagSha = new Map();
@@ -512,13 +526,14 @@ function fetchGitHubReleaseState(repo) {
   const existingChannelReleases = new Map();
   for (const rel of Array.isArray(rawReleases) ? rawReleases : []) {
     const tagName = String(rel.tag_name ?? "");
-    const assets = (rel.assets ?? []).map((asset) => String(asset.name ?? ""));
+    const assets = (rel.assets ?? []).map((asset) =>
+      typeof asset === "string" ? asset : String(asset?.name ?? ""),
+    );
     if (tagName.startsWith(CHANNEL_TAG_PREFIX)) {
       const ch = tagName.slice(CHANNEL_TAG_PREFIX.length);
       existingChannelReleases.set(ch, {
         tagName,
         assets,
-        body: String(rel.body ?? ""),
       });
       continue;
     }

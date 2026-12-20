@@ -111,6 +111,14 @@ components:
         forked_from_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Optional message ID in the parent Room to seed the Side Chat with quoted origin context.
+        branch_request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Opt into a named, memory-excluded branch with a read-only history window through
+            forked_from_message_id. Reuse this key only to retry the same creation. Requires
+            a standard Side Chat and title, with no prompt, work item or ephemeral mode.
         initial_prompt:
           type: string
           minLength: 1
@@ -191,3 +199,44 @@ components:
         local_run_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Target running or queued Local Run ID associated with the steer recap delivery, when available.
+
+    ChatBranchMessage:
+      type: object
+      additionalProperties: false
+      required: [id, author_kind, text, created_at]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        author_kind:
+          $ref: "./common.yaml#/components/schemas/ActorKind"
+        text:
+          type: string
+          description: Plain text only. Empty when the message has no reusable text.
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    ChatBranchComparison:
+      type: object
+      additionalProperties: false
+      required: [context, main, branch, title, tenant_id, account_id]
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        account_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+        context:
+          description: Up to 20 shared turns in chronological order, ending at the branch point.
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatBranchMessage"
+        main:
+          description: The latest 40 turns after the branch point in the original chat.
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatBranchMessage"
+        branch:
+          description: The latest 40 turns in the independent branch.
+          type: array
+          items:
+            $ref: "#/components/schemas/ChatBranchMessage"

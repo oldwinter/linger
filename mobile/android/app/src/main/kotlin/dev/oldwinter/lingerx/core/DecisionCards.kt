@@ -271,6 +271,7 @@ sealed interface DecisionCardPayload {
         val canRemember: Boolean = false,
         val fields: List<ConnectorConfirmationFieldModel> = emptyList(),
         val message: ConnectorConfirmationMessageModel? = null,
+        val editableBody: Boolean = false,
     ) : DecisionCardPayload
 
     data class Question(
@@ -543,6 +544,9 @@ data class DecisionSubmission(
     val approvalScope: String? = null,
     val answers: Map<String, DecisionAnswerSubmission> = emptyMap(),
     val links: List<String> = emptyList(),
+    val editedBody: String? = null,
+    val expectedDigest: String? = null,
+    val outbound: Boolean = false,
 ) {
     /**
      * Enforces fail-closed gates before any submission is sent to corebridge.
@@ -563,6 +567,27 @@ data class DecisionSubmission(
         if (isDenyVerb && !decoded.canDeny(currentActorId, now)) {
             return null
         }
+        val connector = decoded.payload as? DecisionCardPayload.ConnectorWrite
+        if (connector?.kind == "message") {
+            val card = decoded.raw
+            if (expectedVersion != card.version || card.version <= 0 || currentActorId.isBlank() ||
+                currentActorId != card.decisionOwner.id || card.decisionId.isBlank()
+            ) return null
+            if (verb != DecisionVerb.APPROVE && verb != DecisionVerb.DENY) return null
+            if (expectedDigest != null && expectedDigest != card.payloadDigest) return null
+            if (!isDenyVerb) {
+                if (card.payloadDigest != null && !card.validDigest()) return null
+                if (!connector.hasRecipient()) return null
+            }
+            if (editedBody != null && (isDenyVerb || remember || !connector.editableBody || !card.validDigest() ||
+                    editedBody.isBlank() || editedBody.length > 20_000 || '\u0000' in editedBody)
+            ) return null
+            return copy(
+                decision = verb, outbound = true,
+                expectedDigest = card.payloadDigest?.takeIf { card.validDigest() },
+            )
+        }
+        if (outbound || editedBody != null || expectedDigest != null) return null
         if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) {
             if (verb != DecisionVerb.APPROVE && verb != DecisionVerb.DENY) return null
             return copy(
@@ -583,6 +608,8 @@ data class DecisionSubmission(
             buildJsonObject {
                 put("decision", decision)
                 put("expected_version", expectedVersion)
+                expectedDigest?.let { put("expected_payload_digest", it) }
+                editedBody?.let { put("edited_body", it) }
                 comment?.trim()?.takeIf { it.isNotEmpty() }?.let { put("comment", it) }
                 connectionId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("connection_id", it) }
                 if (remember) put("remember", true)
@@ -822,7 +849,7 @@ private fun parseRuntimePermission(obj: JsonObject): DecisionCardPayload.Runtime
         script = scriptObj?.let {
             RuntimePermissionScriptModel(
                 path = it.str("path"),
-                body = it.str("body"),
+                body = (it["body"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 sha256 = it.nullableStr("sha256"),
             )
         }?.takeIf { it.path.isNotBlank() || it.body.isNotBlank() },
@@ -855,6 +882,7 @@ private fun parseConnectorWrite(obj: JsonObject): DecisionCardPayload.ConnectorW
         input = obj.str("input"),
         canRemember = (obj["can_remember"] as? JsonPrimitive)?.booleanOrNull ?: false,
         fields = fields,
+        editableBody = (obj["editable_body"] as? JsonPrimitive)?.booleanOrNull == true,
         message = msgObj?.let {
             ConnectorConfirmationMessageModel(
                 format = it.str("format"),
@@ -863,7 +891,7 @@ private fun parseConnectorWrite(obj: JsonObject): DecisionCardPayload.ConnectorW
                 bcc = it.stringList("bcc"),
                 subject = it.nullableStr("subject"),
                 destination = it.nullableStr("destination"),
-                body = it.str("body"),
+                body = (it["body"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
                 attachments = it.stringList("attachments"),
             )
         },
@@ -1228,3 +1256,13 @@ object DecisionScreenshotLoader {
         return BitmapFactory.decodeFile(path, opts)
     }
 }
+
+private val payloadDigestFormat = Regex("sha256:[0-9a-f]{64}")
+
+internal fun DecisionCardDto.validDigest() = payloadDigest?.matches(payloadDigestFormat) == true
+
+internal fun DecisionCardPayload.ConnectorWrite.hasRecipient(): Boolean =
+    message?.let {
+        !it.destination.isNullOrBlank() || it.to.any(String::isNotBlank) ||
+            it.cc.any(String::isNotBlank) || it.bcc.any(String::isNotBlank)
+    } == true

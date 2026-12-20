@@ -28,6 +28,11 @@ virtual_surfaces:
     notes:
       Desktop 5-state HUD island window geometry and behavior live strictly in Electron
       main-process IPC.
+  - id: desktop.vault_source_review
+    domain: local_vaults
+    status: exempt
+    exemption_reason: desktop_ipc_only
+    notes: Human review of local citations uses enrolled Desktop IPC and device-local revisions. No new TeamHub operation.
   - id: desktop.quick_note_and_prefs
     domain: prefs
     status: exempt
@@ -756,6 +761,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human connector setup status or UI picker resource listing.
+  - method: GET
+    path: /v0/external-connections/{externalConnectionId}/google-calendar/busy-times
+    operation_id: getGoogleCalendarBusyTimes
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-only availability preview for the interactive task planner.
   - method: GET
     path: /v0/external-connections/{externalConnectionId}/google-calendar/calendars
     operation_id: listGoogleCalendars
@@ -1507,6 +1519,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison
+    operation_id: compareRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Side Chat comparison and excerpt selection for the local composer draft.
   - method: POST
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
     operation_id: recapRoomSideChat
@@ -1565,6 +1584,13 @@ operations:
       - routine
       - update
     server_action: update_routine
+  - method: POST
+    path: /v0/routines/{routineId}/backtest
+    operation_id: backtestRoutine
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Only the Human owner's session can compare an unsaved editor draft against private event history.
   - method: POST
     path: /v0/routines/{routineId}/run
     operation_id: runRoutine
@@ -1665,6 +1691,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Unauthenticated visitor read-only Public Garden snapshot consumption endpoint.
+  - method: GET
+    path: /v0/tasks/{taskId}/budget
+    operation_id: getTaskBudget
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Sponsor-only budget editor in the managed Task detail view.
+  - method: PUT
+    path: /v0/tasks/{taskId}/budget
+    operation_id: setTaskBudget
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Sponsor-only budget editor in the managed Task detail view.
   - method: GET
     path: /v0/tasks/{taskId}/conversation
     operation_id: getTaskConversation
@@ -2179,6 +2219,20 @@ operations:
     notes:
       Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
       bindings.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals
+    operation_id: listSkillRehearsalSources
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local Sponsor-only Skill comparison with manually redacted examples.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals
+    operation_id: rehearseAgentSkill
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local Sponsor-only Skill comparison with manually redacted examples.
   - method: POST
     path: /v0/tenants/{tenantId}/agents/{agentId}/skill-packages
     operation_id: uploadAgentSkillPackage
@@ -4091,6 +4145,20 @@ operations:
       - work-item
       - update
     server_action: work_item_update
+  - method: GET
+    path: /v0/work-items/{workItemId}/acceptance
+    operation_id: getWorkItemAcceptance
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Private human acceptance review and confirmation.
+  - method: POST
+    path: /v0/work-items/{workItemId}/acceptance
+    operation_id: changeWorkItemAcceptance
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Private human acceptance review and confirmation.
   - method: DELETE
     path: /v0/work-items/{workItemId}/access-grants/{actorId}
     operation_id: deleteWorkItemAccessGrant
@@ -4504,6 +4572,20 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Structured post-task outcome reporting from the human UI for before/after revision review.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: listBatchRowModels
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit model picker for the Sponsor's local table preview.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: runBatchRow
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Single row dispatched from a reviewed browser-local table.
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/helper-overview
     operation_id: getHelperOverview

@@ -90,5 +90,6 @@
   "round46_local_ai_control_dispatch_parity_legacy_gaps": [],
   "round46_strict_schema_and_proactive_nul_legacy_gaps": [],
   "round47_p0_taint_idor_sql_legacy_gaps": [],
-  "round47_mesh_enterprise_airgap_legacy_gaps": []
+  "round47_mesh_enterprise_airgap_legacy_gaps": [],
+  "round48_offline_excerpt_redaction_legacy_gaps": []
 }

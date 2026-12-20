@@ -41,6 +41,10 @@ export class RoomDocumentE2EHarnessClient {
     return this.#post<RoomDocumentE2EFixture>("/__e2e/reset");
   }
 
+  async resetAnsweredRoom(): Promise<RoomDocumentE2EFixture> {
+    return this.#post<RoomDocumentE2EFixture>("/__e2e/reset/answered");
+  }
+
   async holdAppends(): Promise<void> {
     await this.#post("/__e2e/append/hold");
   }

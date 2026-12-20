@@ -12,6 +12,9 @@ export const memoryGovernanceMessages = defineMessages("memoryGovernance", {
   ruleInputLabel: "Permanent rule",
   ruleInputPlaceholder: "Edit the rule text before saving…",
   writeRuleAction: "Write rule",
+  savePersonalOnlyAction: "Save to My Rules only",
+  helperFullHint:
+    "This helper already has {limit} permanent rules. Saving to My Rules will leave its instructions unchanged.",
   writingRuleAction: "Saving…",
   notNowAction: "Not now",
   evidenceToggleShow: {
@@ -21,6 +24,10 @@ export const memoryGovernanceMessages = defineMessages("memoryGovernance", {
   evidenceToggleHide: "Hide matched reminders",
   savedSuccess:
     "Saved to permanent rules and local Vault Mirror, with a Time Machine snapshot.",
+  savedPersonalOnly:
+    "Saved to My Rules only. This helper's instructions are unchanged.",
+  helperUpdateFailed:
+    "Saved to My Rules. Could not update this helper's instructions.",
   rollbackAction: "Undo (Time Machine)",
   rollingBackAction: "Rolling back…",
   rolledBackSuccess: "Rolled back to the snapshot before this rule was added.",

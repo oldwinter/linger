@@ -155,12 +155,25 @@ func TestConcurrentDoubleUnloadSingleFlightAndRefCountBarrier(t *testing.T) {
 	}
 }
 
+// The fake tool resolves WaitFile under its state directory and resumes on removal.
+func holdUnloadTestGate(t *testing.T, fake *fakeTool, name string) func() {
+	t.Helper()
+	fake.write(name, true)
+	return sync.OnceFunc(func() {
+		if err := os.Remove(filepath.Join(fake.state, name)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestLoadWithUnloadFirstAtomicallyReservesAndBlocksConcurrentLeases(t *testing.T) {
 	const modelB = "qwen3-r7-target-b:Q4_K_M"
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "loaded"), model(modelB, "idle")))
 
-	gateFile := filepath.Join(t.TempDir(), "release-load.gate")
+	const gateFile = "release-load.gate"
+	releaseGate := holdUnloadTestGate(t, fake, gateFile)
+	defer releaseGate()
 	afterStatus, _ := json.Marshal(status(model(testModel, "idle"), model(modelB, "loaded")))
 	fake.script("load", fakeScript{
 		Lines: []fakeLine{
@@ -202,9 +215,7 @@ func TestLoadWithUnloadFirstAtomicallyReservesAndBlocksConcurrentLeases(t *testi
 	}
 
 	// Release the load job and wait for superviseJob + final Refresh + reservation release.
-	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	releaseGate()
 	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if err := lib.WaitPendingUnloads(waitCtx); err != nil {
@@ -292,7 +303,9 @@ func TestHealthCheckFailedResetBeforeLoadRespectsActiveLeaseAndReservesUnload(t 
 
 	idleAfter, _ := json.Marshal(status(model(testModel, "idle")))
 	loadedAfter, _ := json.Marshal(status(model(testModel, "loaded")))
-	gateFile := filepath.Join(t.TempDir(), "release-reset.gate")
+	const gateFile = "release-reset.gate"
+	releaseGate := holdUnloadTestGate(t, fake, gateFile)
+	defer releaseGate()
 	fake.script("unload", fakeScript{
 		Lines:       []fakeLine{{WaitFile: gateFile, Line: resultLine(testModel)}},
 		StatusAfter: idleAfter,
@@ -333,10 +346,9 @@ func TestHealthCheckFailedResetBeforeLoadRespectsActiveLeaseAndReservesUnload(t 
 		loadDone <- r
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && !lib.HasPendingUnload() {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "the reset-unload tool to start", func() bool {
+		return len(callsWithPrefix(fake, "unload ")) > 0
+	})
 	if !lib.HasPendingUnload() {
 		t.Fatal("expected HEALTH_CHECK_FAILED reset-unload to hold HasPendingUnload() reservation")
 	}
@@ -345,9 +357,7 @@ func TestHealthCheckFailedResetBeforeLoadRespectsActiveLeaseAndReservesUnload(t 
 		t.Fatalf("concurrent unload during HEALTH_CHECK_FAILED reset = (%+v, %v), want CodeModelBusy", concurrentRefusal, concurrentAnswered)
 	}
 
-	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	releaseGate()
 	select {
 	case r := <-loadDone:
 		if r != nil {

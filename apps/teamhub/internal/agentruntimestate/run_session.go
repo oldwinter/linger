@@ -299,11 +299,11 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 	var freshSession bool
 	var resultsToMode string
 	if owner.ContextKind == "meta" && owner.RoomID.Valid && owner.RoomID.String != "" {
-		override, overrideErr := queries.GetRoomReasoningEffortOverride(ctx, owner.RoomID.String)
+		override, overrideErr := queries.GetRoomRunSettings(ctx, owner.RoomID.String)
 		if overrideErr != nil && !isNoRows(overrideErr) {
 			return ClaimLocalRunResult{}, overrideErr
 		}
-		reasoningEffortOverride = override
+		reasoningEffortOverride = override.ReasoningEffortOverride
 		routineOverrides, routineErr := resolveRoutineOverrides(ctx, queries, owner, initial)
 		if routineErr != nil {
 			return ClaimLocalRunResult{}, routineErr
@@ -317,6 +317,13 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 		if freshSession {
 			continues = false
 			recentMessages = nil
+		} else if override.HasBranchContext && (!continues || sessionStartsFresh || recoveryContext != nil) &&
+			primaryRecentMessagesInbox(owner, initial) == "room:"+owner.RoomID.String {
+			recentMessages, err = withBranchContext(ctx, queries, owner, recentMessages)
+			if err != nil {
+				return ClaimLocalRunResult{}, err
+			}
+			continues = continues || recentMessages != nil
 		}
 		if len(routineOverrides.MessageIDs) > 0 {
 			if linkErr := queries.LinkRoutineRunsToLocalRun(ctx, store.LinkRoutineRunsToLocalRunParams{

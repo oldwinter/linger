@@ -789,12 +789,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       await updater.check();
       return { failed: updater.state().kind === "failed" };
     },
-    onManifestMissing: async ({ channel }) => {
-      if (channel === "stable") {
-        await updater.check();
-        return { failed: updater.state().kind === "failed" };
-      }
-      return { failed: false };
+    onManifestMissing: async () => {
+      // Schema 2 release channels remain the authoritative fallback while a
+      // channel has no Schema 3 app-manifest. This includes `latest`, which
+      // maps to BundleUpdater's `canary` channel but publishes its Shell
+      // manifest at `latest/download/manifest.json`.
+      await updater.check();
+      return { failed: updater.state().kind === "failed" };
     },
     onCompatibleManifest: () => {
       updater.clearFailure();
@@ -1195,7 +1196,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     userData,
     home,
     lifecycle,
-    deps: { daemon, localServer, tray, bundleStore, optionalPacks },
+    deps: { daemon, localServer, tray, bundleStore, optionalPacks, enrollment },
     log,
   });
   const modules: Module[] = [

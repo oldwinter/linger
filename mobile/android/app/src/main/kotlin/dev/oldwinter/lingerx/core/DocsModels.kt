@@ -461,3 +461,13 @@ object DocContentClassifier {
         return base.substring(dot + 1).lowercase(Locale.ROOT)
     }
 }
+
+/** Reader cache key only. A preview cannot open a file or start a download. */
+data class RecentImage(val versionId: String, val localPath: String, val tenantId: String) {
+    fun matches(doc: DocItemDto): Boolean = tenantId.isNotBlank() && tenantId == doc.tenantId &&
+        versionId.isNotBlank() && versionId == (doc.currentVersionId ?: doc.currentVersion?.id)
+}
+
+internal fun DocItemDto.mediaKind() = DocContentClassifier.classify(
+    format = format, representationFormat = representationFormat, filename = title,
+)

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -13,10 +14,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -198,7 +197,7 @@ fun ContextRingComposerPill(
 
     Box(
         modifier = modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
+            .defaultMinSize(minWidth = 48.dp, minHeight = TownTheme.spacing.touchTarget)
             .clip(TownTheme.shapes.pill)
             .clickable(role = Role.Button) {
                 haptics?.tick()

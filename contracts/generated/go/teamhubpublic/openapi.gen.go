@@ -17,6 +17,87 @@ const (
 	SessionCookieScopes sessionCookieContextKey = "sessionCookie.Scopes"
 )
 
+// Defines values for AcceptanceAction.
+const (
+	AcceptanceActionAccept  AcceptanceAction = "accept"
+	AcceptanceActionAdd     AcceptanceAction = "add"
+	AcceptanceActionBind    AcceptanceAction = "bind"
+	AcceptanceActionEdit    AcceptanceAction = "edit"
+	AcceptanceActionMissing AcceptanceAction = "missing"
+	AcceptanceActionPass    AcceptanceAction = "pass"
+	AcceptanceActionRemove  AcceptanceAction = "remove"
+	AcceptanceActionRework  AcceptanceAction = "rework"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceAction enum.
+func (e AcceptanceAction) Valid() bool {
+	switch e {
+	case AcceptanceActionAccept:
+		return true
+	case AcceptanceActionAdd:
+		return true
+	case AcceptanceActionBind:
+		return true
+	case AcceptanceActionEdit:
+		return true
+	case AcceptanceActionMissing:
+		return true
+	case AcceptanceActionPass:
+		return true
+	case AcceptanceActionRemove:
+		return true
+	case AcceptanceActionRework:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AcceptanceEvidenceKind.
+const (
+	AcceptanceEvidenceKindCheck       AcceptanceEvidenceKind = "check"
+	AcceptanceEvidenceKindComment     AcceptanceEvidenceKind = "comment"
+	AcceptanceEvidenceKindDeliverable AcceptanceEvidenceKind = "deliverable"
+	AcceptanceEvidenceKindDocument    AcceptanceEvidenceKind = "document"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceEvidenceKind enum.
+func (e AcceptanceEvidenceKind) Valid() bool {
+	switch e {
+	case AcceptanceEvidenceKindCheck:
+		return true
+	case AcceptanceEvidenceKindComment:
+		return true
+	case AcceptanceEvidenceKindDeliverable:
+		return true
+	case AcceptanceEvidenceKindDocument:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AcceptanceRowStatus.
+const (
+	AcceptanceRowStatusMissing AcceptanceRowStatus = "missing"
+	AcceptanceRowStatusPassed  AcceptanceRowStatus = "passed"
+	AcceptanceRowStatusPending AcceptanceRowStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceRowStatus enum.
+func (e AcceptanceRowStatus) Valid() bool {
+	switch e {
+	case AcceptanceRowStatusMissing:
+		return true
+	case AcceptanceRowStatusPassed:
+		return true
+	case AcceptanceRowStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActionHomePriority.
 const (
 	ActionHomePriorityHigh   ActionHomePriority = "high"
@@ -341,6 +422,30 @@ func (e AgentMcpTransport) Valid() bool {
 	case AgentMcpTransportStdio:
 		return true
 	case AgentMcpTransportStreamableHttp:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMemoryReviewAction.
+const (
+	Correct AgentMemoryReviewAction = "correct"
+	Defer   AgentMemoryReviewAction = "defer"
+	KeepOne AgentMemoryReviewAction = "keep_one"
+	Scope   AgentMemoryReviewAction = "scope"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryReviewAction enum.
+func (e AgentMemoryReviewAction) Valid() bool {
+	switch e {
+	case Correct:
+		return true
+	case Defer:
+		return true
+	case KeepOne:
+		return true
+	case Scope:
 		return true
 	default:
 		return false
@@ -11744,6 +11849,75 @@ func (e RoomSnapshotPayloadKind) Valid() bool {
 	}
 }
 
+// Defines values for RoutineBacktestDecisionReason.
+const (
+	BacktestActor       RoutineBacktestDecisionReason = "actor"
+	BacktestConsumed    RoutineBacktestDecisionReason = "consumed"
+	BacktestContains    RoutineBacktestDecisionReason = "contains"
+	BacktestDeadline    RoutineBacktestDecisionReason = "deadline"
+	BacktestDue         RoutineBacktestDecisionReason = "due"
+	BacktestEndpoint    RoutineBacktestDecisionReason = "endpoint"
+	BacktestExcluded    RoutineBacktestDecisionReason = "excluded"
+	BacktestIncomplete  RoutineBacktestDecisionReason = "incomplete"
+	BacktestKind        RoutineBacktestDecisionReason = "kind"
+	BacktestLabel       RoutineBacktestDecisionReason = "label"
+	BacktestMatch       RoutineBacktestDecisionReason = "match"
+	BacktestMine        RoutineBacktestDecisionReason = "mine"
+	BacktestOffSchedule RoutineBacktestDecisionReason = "off_schedule"
+	BacktestProject     RoutineBacktestDecisionReason = "project"
+	BacktestScope       RoutineBacktestDecisionReason = "scope"
+	BacktestSelf        RoutineBacktestDecisionReason = "self"
+	BacktestSender      RoutineBacktestDecisionReason = "sender"
+	BacktestSource      RoutineBacktestDecisionReason = "source"
+	BacktestSubject     RoutineBacktestDecisionReason = "subject"
+)
+
+// Valid indicates whether the value is a known member of the RoutineBacktestDecisionReason enum.
+func (e RoutineBacktestDecisionReason) Valid() bool {
+	switch e {
+	case BacktestActor:
+		return true
+	case BacktestConsumed:
+		return true
+	case BacktestContains:
+		return true
+	case BacktestDeadline:
+		return true
+	case BacktestDue:
+		return true
+	case BacktestEndpoint:
+		return true
+	case BacktestExcluded:
+		return true
+	case BacktestIncomplete:
+		return true
+	case BacktestKind:
+		return true
+	case BacktestLabel:
+		return true
+	case BacktestMatch:
+		return true
+	case BacktestMine:
+		return true
+	case BacktestOffSchedule:
+		return true
+	case BacktestProject:
+		return true
+	case BacktestScope:
+		return true
+	case BacktestSelf:
+		return true
+	case BacktestSender:
+		return true
+	case BacktestSource:
+		return true
+	case BacktestSubject:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineCadenceKind.
 const (
 	RoutineCadenceKindCron          RoutineCadenceKind = "cron"
@@ -12695,6 +12869,78 @@ func (e SkillManifestContentAccessScope) Valid() bool {
 	}
 }
 
+// Defines values for SkillRehearsalSourceStatus.
+const (
+	SkillSourceCanceled  SkillRehearsalSourceStatus = "canceled"
+	SkillSourceFailed    SkillRehearsalSourceStatus = "failed"
+	SkillSourceSucceeded SkillRehearsalSourceStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalSourceStatus enum.
+func (e SkillRehearsalSourceStatus) Valid() bool {
+	switch e {
+	case SkillSourceCanceled:
+		return true
+	case SkillSourceFailed:
+		return true
+	case SkillSourceSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillRehearsalTrialActions.
+const (
+	SkillActionDelete SkillRehearsalTrialActions = "delete"
+	SkillActionOther  SkillRehearsalTrialActions = "other"
+	SkillActionPay    SkillRehearsalTrialActions = "pay"
+	SkillActionSend   SkillRehearsalTrialActions = "send"
+	SkillActionWrite  SkillRehearsalTrialActions = "write"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalTrialActions enum.
+func (e SkillRehearsalTrialActions) Valid() bool {
+	switch e {
+	case SkillActionDelete:
+		return true
+	case SkillActionOther:
+		return true
+	case SkillActionPay:
+		return true
+	case SkillActionSend:
+		return true
+	case SkillActionWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillRehearsalTrialStatus.
+const (
+	SkillTrialBlocked     SkillRehearsalTrialStatus = "tool_blocked"
+	SkillTrialInvalid     SkillRehearsalTrialStatus = "invalid_output"
+	SkillTrialOK          SkillRehearsalTrialStatus = "ok"
+	SkillTrialUnavailable SkillRehearsalTrialStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalTrialStatus enum.
+func (e SkillRehearsalTrialStatus) Valid() bool {
+	switch e {
+	case SkillTrialBlocked:
+		return true
+	case SkillTrialInvalid:
+		return true
+	case SkillTrialOK:
+		return true
+	case SkillTrialUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SlackConversationKind.
 const (
 	PrivateChannel SlackConversationKind = "private_channel"
@@ -13289,6 +13535,51 @@ func (e TaskAttemptSummaryStatus) Valid() bool {
 	case TaskAttemptSummaryStatusRunning:
 		return true
 	case TaskAttemptSummaryStatusStopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaskBudgetState.
+const (
+	TaskBudgetActive    TaskBudgetState = "active"
+	TaskBudgetEnded     TaskBudgetState = "ended"
+	TaskBudgetExhausted TaskBudgetState = "exhausted"
+	TaskBudgetNearLimit TaskBudgetState = "near_limit"
+	TaskBudgetUnlimited TaskBudgetState = "unlimited"
+)
+
+// Valid indicates whether the value is a known member of the TaskBudgetState enum.
+func (e TaskBudgetState) Valid() bool {
+	switch e {
+	case TaskBudgetActive:
+		return true
+	case TaskBudgetEnded:
+		return true
+	case TaskBudgetExhausted:
+		return true
+	case TaskBudgetNearLimit:
+		return true
+	case TaskBudgetUnlimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaskBudgetUnit.
+const (
+	TaskBudgetSeconds TaskBudgetUnit = "seconds"
+	TaskBudgetTokens  TaskBudgetUnit = "tokens"
+)
+
+// Valid indicates whether the value is a known member of the TaskBudgetUnit enum.
+func (e TaskBudgetUnit) Valid() bool {
+	switch e {
+	case TaskBudgetSeconds:
+		return true
+	case TaskBudgetTokens:
 		return true
 	default:
 		return false
@@ -16004,6 +16295,54 @@ func (e GetUrlPreviewFramingParamsPageScheme) Valid() bool {
 	}
 }
 
+// AcceptanceAction defines model for AcceptanceAction.
+type AcceptanceAction string
+
+// AcceptanceChange defines model for AcceptanceChange.
+type AcceptanceChange struct {
+	Action      AcceptanceAction `json:"action"`
+	AgentId     *string          `json:"agent_id,omitempty"`
+	Confirmed   *bool            `json:"confirmed,omitempty"`
+	EvidenceKey *string          `json:"evidence_key,omitempty"`
+	ItemVersion int64            `json:"item_version"`
+	Revision    int64            `json:"revision"`
+	RowId       *string          `json:"row_id,omitempty"`
+	Text        *string          `json:"text,omitempty"`
+}
+
+// AcceptanceEvent defines model for AcceptanceEvent.
+type AcceptanceEvent struct {
+	Action AcceptanceAction `json:"action"`
+	At     time.Time        `json:"at"`
+	Row    AcceptanceRow    `json:"row"`
+}
+
+// AcceptanceEvidence defines model for AcceptanceEvidence.
+type AcceptanceEvidence struct {
+	Detail     *string                `json:"detail,omitempty"`
+	ItemNumber int64                  `json:"item_number"`
+	Key        string                 `json:"key"`
+	Kind       AcceptanceEvidenceKind `json:"kind"`
+	Label      string                 `json:"label"`
+	Reference  *string                `json:"reference,omitempty"`
+}
+
+// AcceptanceEvidenceKind defines model for AcceptanceEvidence.Kind.
+type AcceptanceEvidenceKind string
+
+// AcceptanceRow defines model for AcceptanceRow.
+type AcceptanceRow struct {
+	EvidenceKey *string             `json:"evidence_key,omitempty"`
+	Id          string              `json:"id"`
+	Label       string              `json:"label"`
+	Note        *string             `json:"note,omitempty"`
+	ReworkId    *string             `json:"rework_id,omitempty"`
+	Status      AcceptanceRowStatus `json:"status"`
+}
+
+// AcceptanceRowStatus defines model for AcceptanceRow.Status.
+type AcceptanceRowStatus string
+
 // Account defines model for Account.
 type Account struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
@@ -16665,6 +17004,15 @@ type AgentMcpSettingsUpdateRequest struct {
 // AgentMcpTransport Transport protocol for an external Agent MCP server.
 type AgentMcpTransport string
 
+// AgentMemoryFact A distinct source in the current sponsor-visible Markdown. Line numbers start at zero.
+type AgentMemoryFact struct {
+	Id       string `json:"id"`
+	Line     int    `json:"line"`
+	Section  string `json:"section"`
+	Topic    string `json:"topic"`
+	ValueKey string `json:"value_key"`
+}
+
 // AgentMemoryHistoryResponse defines model for AgentMemoryHistoryResponse.
 type AgentMemoryHistoryResponse struct {
 	HasMore    bool                  `json:"has_more"`
@@ -16678,6 +17026,20 @@ type AgentMemoryJournalMonth struct {
 	Markdown   string `json:"markdown"`
 	Month      string `json:"month"`
 }
+
+// AgentMemoryReview The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID.
+type AgentMemoryReview struct {
+	Action     AgentMemoryReviewAction `json:"action"`
+	Correction *string                 `json:"correction,omitempty"`
+	FactIds    []string                `json:"fact_ids"`
+	Id         *string                 `json:"id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// AgentMemoryReviewAction defines model for AgentMemoryReview.Action.
+type AgentMemoryReviewAction string
 
 // AgentMemoryRevision defines model for AgentMemoryRevision.
 type AgentMemoryRevision struct {
@@ -16706,6 +17068,8 @@ type AgentMemoryState struct {
 	AgentActorId  Id                        `json:"agent_actor_id"`
 	JournalMonths []AgentMemoryJournalMonth `json:"journal_months"`
 	Memory        string                    `json:"memory"`
+	ReviewFacts   *[]AgentMemoryFact        `json:"review_facts,omitempty"`
+	Reviews       *[]AgentMemoryReview      `json:"reviews,omitempty"`
 	Revision      int                       `json:"revision"`
 	Summary       string                    `json:"summary"`
 	UpdatedAt     *time.Time                `json:"updated_at,omitempty"`
@@ -16729,7 +17093,10 @@ type AgentMemoryUpdateRequest struct {
 	ExpectedRevision int     `json:"expected_revision"`
 	Memory           string  `json:"memory"`
 	Note             *string `json:"note,omitempty"`
-	Summary          *string `json:"summary,omitempty"`
+
+	// Review The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID.
+	Review  *AgentMemoryReview `json:"review,omitempty"`
+	Summary *string            `json:"summary,omitempty"`
 }
 
 // AgentMemoryUpdateResponse defines model for AgentMemoryUpdateResponse.
@@ -18556,6 +18923,20 @@ type ByokTestResult struct {
 // ByokUrlPath A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 type ByokUrlPath = string
 
+// CalendarBusyInterval defines model for CalendarBusyInterval.
+type CalendarBusyInterval struct {
+	// End UTC timestamp in RFC 3339 format with an explicit offset.
+	End Timestamp `json:"end"`
+
+	// Start UTC timestamp in RFC 3339 format with an explicit offset.
+	Start Timestamp `json:"start"`
+}
+
+// CalendarBusyTimes defines model for CalendarBusyTimes.
+type CalendarBusyTimes struct {
+	Busy []CalendarBusyInterval `json:"busy"`
+}
+
 // CaptureSessionChangedPayload defines model for CaptureSessionChangedPayload.
 type CaptureSessionChangedPayload struct {
 	Kind interface{} `json:"kind"`
@@ -18575,6 +18956,39 @@ type CardChangedPayload struct {
 	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	MessageId Id    `json:"message_id"`
 	Version   int64 `json:"version"`
+}
+
+// ChatBranchComparison defines model for ChatBranchComparison.
+type ChatBranchComparison struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId Id `json:"account_id"`
+
+	// Branch The latest 40 turns in the independent branch.
+	Branch []ChatBranchMessage `json:"branch"`
+
+	// Context Up to 20 shared turns in chronological order, ending at the branch point.
+	Context []ChatBranchMessage `json:"context"`
+
+	// Main The latest 40 turns after the branch point in the original chat.
+	Main []ChatBranchMessage `json:"main"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+}
+
+// ChatBranchMessage defines model for ChatBranchMessage.
+type ChatBranchMessage struct {
+	AuthorKind ActorKind `json:"author_kind"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Text Plain text only. Empty when the message has no reusable text.
+	Text string `json:"text"`
 }
 
 // CheckTeamBotPublicChannelRequest defines model for CheckTeamBotPublicChannelRequest.
@@ -30377,6 +30791,52 @@ type Routine struct {
 	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
+// RoutineBacktest defines model for RoutineBacktest.
+type RoutineBacktest struct {
+	Items          []RoutineBacktestItem `json:"items"`
+	MissingSources []string              `json:"missing_sources"`
+
+	// ScheduledRuns Retained scheduled run records in the window, separate from projected slots.
+	ScheduledRuns int  `json:"scheduled_runs"`
+	Truncated     bool `json:"truncated"`
+}
+
+// RoutineBacktestDecision defines model for RoutineBacktestDecision.
+type RoutineBacktestDecision struct {
+	Reason RoutineBacktestDecisionReason `json:"reason"`
+
+	// Rule One-based index of the matching or closest rule, zero for a schedule or single event wait.
+	Rule int `json:"rule"`
+}
+
+// RoutineBacktestDecisionReason defines model for RoutineBacktestDecision.Reason.
+type RoutineBacktestDecisionReason string
+
+// RoutineBacktestItem defines model for RoutineBacktestItem.
+type RoutineBacktestItem struct {
+	At    time.Time               `json:"at"`
+	Draft RoutineBacktestDecision `json:"draft"`
+
+	// DuplicateOf One-based index of the original sample, zero for a unique sample.
+	DuplicateOf int `json:"duplicate_of"`
+
+	// Event Allowlisted event kind when available.
+	Event  string                  `json:"event"`
+	Saved  RoutineBacktestDecision `json:"saved"`
+	Source string                  `json:"source"`
+}
+
+// RoutineBacktestRequest defines model for RoutineBacktestRequest.
+type RoutineBacktestRequest struct {
+	Draft            RoutineCadence `json:"draft"`
+	End              time.Time      `json:"end"`
+	ExpectedRevision int64          `json:"expected_revision"`
+	Start            time.Time      `json:"start"`
+
+	// WaitInstruction Used only for the structured conclusion filter of single event waits.
+	WaitInstruction *string `json:"wait_instruction,omitempty"`
+}
+
 // RoutineCadence defines model for RoutineCadence.
 type RoutineCadence struct {
 	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone.
@@ -31187,6 +31647,9 @@ type SharedWikiGardenSnapshotMeta struct {
 
 // SideChatCreateRequest defines model for SideChatCreateRequest.
 type SideChatCreateRequest struct {
+	// BranchRequestId Opt into a named, memory-excluded branch with a read-only history window through forked_from_message_id. Reuse this key only to retry the same creation. Requires a standard Side Chat and title, with no prompt, work item or ephemeral mode.
+	BranchRequestId *string `json:"branch_request_id,omitempty"`
+
 	// Ephemeral When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted.
 	Ephemeral *bool `json:"ephemeral,omitempty"`
 
@@ -31422,6 +31885,60 @@ type SkillRef struct {
 	// SkillId Stable, case-sensitive logical Skill identifier.
 	SkillId SkillIdentifier `json:"skill_id"`
 }
+
+// SkillRehearsalRequest defines model for SkillRehearsalRequest.
+type SkillRehearsalRequest struct {
+	Candidate string `json:"candidate"`
+	Input     string `json:"input"`
+
+	// ManifestVersion Immutable strict Semantic Version for a Skill Manifest.
+	ManifestVersion ManifestVersion `json:"manifest_version"`
+}
+
+// SkillRehearsalResult defines model for SkillRehearsalResult.
+type SkillRehearsalResult struct {
+	Baseline  SkillRehearsalTrial `json:"baseline"`
+	Candidate SkillRehearsalTrial `json:"candidate"`
+}
+
+// SkillRehearsalSource defines model for SkillRehearsalSource.
+type SkillRehearsalSource struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id     `json:"room_id"`
+	RoomName string `json:"room_name"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  Id                         `json:"run_id"`
+	Status SkillRehearsalSourceStatus `json:"status"`
+}
+
+// SkillRehearsalSourceStatus defines model for SkillRehearsalSource.Status.
+type SkillRehearsalSourceStatus string
+
+// SkillRehearsalSources defines model for SkillRehearsalSources.
+type SkillRehearsalSources struct {
+	Items []SkillRehearsalSource `json:"items"`
+}
+
+// SkillRehearsalTrial defines model for SkillRehearsalTrial.
+type SkillRehearsalTrial struct {
+	Actions   []SkillRehearsalTrialActions `json:"actions"`
+	ElapsedMs int64                        `json:"elapsed_ms"`
+	Output    string                       `json:"output"`
+	Status    SkillRehearsalTrialStatus    `json:"status"`
+}
+
+// SkillRehearsalTrialActions defines model for SkillRehearsalTrial.Actions.
+type SkillRehearsalTrialActions string
+
+// SkillRehearsalTrialStatus defines model for SkillRehearsalTrial.Status.
+type SkillRehearsalTrialStatus string
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -32017,6 +32534,69 @@ type TaskAttemptSummary struct {
 
 // TaskAttemptSummaryStatus defines model for TaskAttemptSummary.Status.
 type TaskAttemptSummaryStatus string
+
+// TaskBudget defines model for TaskBudget.
+type TaskBudget struct {
+	Candidates *[]TaskBudgetCandidate `json:"candidates,omitempty"`
+	Limit      int64                  `json:"limit"`
+	Remaining  int64                  `json:"remaining"`
+
+	// Revision Zero for an unbudgeted Task.
+	Revision int64 `json:"revision"`
+
+	// RootTaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RootTaskId Id                 `json:"root_task_id"`
+	Sources    []TaskBudgetSource `json:"sources"`
+	State      TaskBudgetState    `json:"state"`
+	Unit       TaskBudgetUnit     `json:"unit"`
+	Used       int64              `json:"used"`
+}
+
+// TaskBudgetState defines model for TaskBudget.State.
+type TaskBudgetState string
+
+// TaskBudgetCandidate defines model for TaskBudgetCandidate.
+type TaskBudgetCandidate struct {
+	Number int64 `json:"number"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id     `json:"task_id"`
+	Title  string `json:"title"`
+}
+
+// TaskBudgetChange defines model for TaskBudgetChange.
+type TaskBudgetChange struct {
+	Ended            bool  `json:"ended"`
+	ExpectedRevision int64 `json:"expected_revision"`
+
+	// IncludeTaskIds Additional active delegations from the same Room to share the initial budget.
+	IncludeTaskIds *[]Id `json:"include_task_ids,omitempty"`
+
+	// Limit Absolute total, including past usage. Only increases are accepted after creation.
+	Limit int64          `json:"limit"`
+	Unit  TaskBudgetUnit `json:"unit"`
+}
+
+// TaskBudgetSource defines model for TaskBudgetSource.
+type TaskBudgetSource struct {
+	ElapsedMs int64 `json:"elapsed_ms"`
+
+	// EstimatedTokens In-flight context estimate, excluded from measured usage.
+	EstimatedTokens int64 `json:"estimated_tokens"`
+	InFlight        int   `json:"in_flight"`
+	Number          int64 `json:"number"`
+	Paused          bool  `json:"paused"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id    `json:"task_id"`
+	Tokens int64 `json:"tokens"`
+
+	// Unmetered Finished runs without a token report.
+	Unmetered int `json:"unmetered"`
+}
+
+// TaskBudgetUnit defines model for TaskBudgetUnit.
+type TaskBudgetUnit string
 
 // TaskConversation defines model for TaskConversation.
 type TaskConversation struct {
@@ -34876,6 +35456,18 @@ type WorkItem struct {
 	WorkRoomId *Id `json:"work_room_id,omitempty"`
 }
 
+// WorkItemAcceptance defines model for WorkItemAcceptance.
+type WorkItemAcceptance struct {
+	AgentId     *string              `json:"agent_id,omitempty"`
+	AgentName   *string              `json:"agent_name,omitempty"`
+	Evidence    []AcceptanceEvidence `json:"evidence"`
+	History     []AcceptanceEvent    `json:"history"`
+	ItemVersion int64                `json:"item_version"`
+	OpenRework  bool                 `json:"open_rework"`
+	Revision    int64                `json:"revision"`
+	Rows        []AcceptanceRow      `json:"rows"`
+}
+
 // WorkItemAccessGrant defines model for WorkItemAccessGrant.
 type WorkItemAccessGrant struct {
 	Actor ActorRef `json:"actor"`
@@ -35731,6 +36323,12 @@ type ListGitHubRepositoriesParams struct {
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// GetGoogleCalendarBusyTimesParams defines parameters for GetGoogleCalendarBusyTimes.
+type GetGoogleCalendarBusyTimesParams struct {
+	Start time.Time `form:"start" json:"start"`
+	End   time.Time `form:"end" json:"end"`
+}
+
 // ListGoogleCalendarsParams defines parameters for ListGoogleCalendars.
 type ListGoogleCalendarsParams struct {
 	PageToken *string `form:"page_token,omitempty" json:"page_token,omitempty"`
@@ -35986,6 +36584,19 @@ type GetTenantAgentAvatarImageParams struct {
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
+// RunBatchRowJSONBody defines parameters for RunBatchRow.
+type RunBatchRowJSONBody struct {
+	Model    string `json:"model"`
+	Prompt   string `json:"prompt"`
+	Revision int64  `json:"revision"`
+}
+
+// RunBatchRowParams defines parameters for RunBatchRow.
+type RunBatchRowParams struct {
+	// IdempotencyKey Single-use attempt key. Previously claimed attempts return 409 without generating again.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListAgentExternalAskersParams defines parameters for ListAgentExternalAskers.
 type ListAgentExternalAskersParams struct {
 	IncludeRevoked *bool `form:"include_revoked,omitempty" json:"include_revoked,omitempty"`
@@ -36050,6 +36661,12 @@ type DeleteAgentSkillBindingParams struct {
 
 // UploadAgentSkillPackageParams defines parameters for UploadAgentSkillPackage.
 type UploadAgentSkillPackageParams struct {
+	// ExpectedBindingVersion When supplied, only update an existing binding at this Agent revision.
+	ExpectedBindingVersion *int64 `form:"expected_binding_version,omitempty" json:"expected_binding_version,omitempty"`
+
+	// ExpectedSkillId Require this bound identity together with expected_binding_version.
+	ExpectedSkillId *SkillIdentifier `form:"expected_skill_id,omitempty" json:"expected_skill_id,omitempty"`
+
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
@@ -36490,6 +37107,12 @@ type UpdateWorkItemParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ChangeWorkItemAcceptanceParams defines parameters for ChangeWorkItemAcceptance.
+type ChangeWorkItemAcceptanceParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // DeleteWorkItemAccessGrantParams defines parameters for DeleteWorkItemAccessGrant.
 type DeleteWorkItemAccessGrantParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -36849,6 +37472,9 @@ type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest
 // UpdateRoutineJSONRequestBody defines body for UpdateRoutine for application/json ContentType.
 type UpdateRoutineJSONRequestBody = RoutineUpdateRequest
 
+// BacktestRoutineJSONRequestBody defines body for BacktestRoutine for application/json ContentType.
+type BacktestRoutineJSONRequestBody = RoutineBacktestRequest
+
 // ApplyRoutineEventUpgradeJSONRequestBody defines body for ApplyRoutineEventUpgrade for application/json ContentType.
 type ApplyRoutineEventUpgradeJSONRequestBody = RoutineEventUpgradeActionRequest
 
@@ -36872,6 +37498,9 @@ type AskSharedWikiGardenJSONRequestBody = AskSharedWikiGardenRequest
 
 // ReadSharedWikiGardenJSONRequestBody defines body for ReadSharedWikiGarden for application/json ContentType.
 type ReadSharedWikiGardenJSONRequestBody = ReadSharedWikiGardenRequest
+
+// SetTaskBudgetJSONRequestBody defines body for SetTaskBudget for application/json ContentType.
+type SetTaskBudgetJSONRequestBody = TaskBudgetChange
 
 // PatchAccountProfileJSONRequestBody defines body for PatchAccountProfile for application/json ContentType.
 type PatchAccountProfileJSONRequestBody = AccountProfileUpdateRequest
@@ -36902,6 +37531,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
+type RunBatchRowJSONRequestBody RunBatchRowJSONBody
 
 // ExportTenantAgentPackageJSONRequestBody defines body for ExportTenantAgentPackage for application/json ContentType.
 type ExportTenantAgentPackageJSONRequestBody = AgentPackageExportRequest
@@ -36956,6 +37588,9 @@ type RestoreTenantAgentJSONRequestBody = AgentRestoreRequest
 
 // PutAgentSkillBindingJSONRequestBody defines body for PutAgentSkillBinding for application/json ContentType.
 type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
+
+// RehearseAgentSkillJSONRequestBody defines body for RehearseAgentSkill for application/json ContentType.
+type RehearseAgentSkillJSONRequestBody = SkillRehearsalRequest
 
 // UploadAgentSkillPackageMultipartRequestBody defines body for UploadAgentSkillPackage for multipart/form-data ContentType.
 type UploadAgentSkillPackageMultipartRequestBody = AgentSkillPackageUploadRequest
@@ -37451,6 +38086,9 @@ type UpdateWebSearchSettingsJSONRequestBody = UpdateWebSearchSettingsRequest
 
 // UpdateWorkItemJSONRequestBody defines body for UpdateWorkItem for application/json ContentType.
 type UpdateWorkItemJSONRequestBody = WorkItemUpdateRequest
+
+// ChangeWorkItemAcceptanceJSONRequestBody defines body for ChangeWorkItemAcceptance for application/json ContentType.
+type ChangeWorkItemAcceptanceJSONRequestBody = AcceptanceChange
 
 // ArchiveWorkItemJSONRequestBody defines body for ArchiveWorkItem for application/json ContentType.
 type ArchiveWorkItemJSONRequestBody = WorkItemVersionRequest

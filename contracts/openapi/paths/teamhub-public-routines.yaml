@@ -177,6 +177,39 @@ routineRun:
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
 
+routineBacktest:
+  post:
+    tags: [Routines]
+    operationId: backtestRoutine
+    summary: Compare saved and draft triggers without saving or dispatching.
+    description: >-
+      Only a participating Human owner may compare retained events or projected
+      schedule slots. The time range is inclusive of start and exclusive of end,
+      up to 31 days in the past per request. No event content is returned.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineBacktestRequest"
+    responses:
+      "200":
+        description: Chronological trigger comparisons on one shared sample.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineBacktest"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
 routineRuns:
   get:
     tags: [Routines]

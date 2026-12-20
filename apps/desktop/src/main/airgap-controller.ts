@@ -1,4 +1,4 @@
-import { existsSync, watch, type FSWatcher } from "node:fs";
+import fs, { type FSWatcher } from "node:fs";
 import path from "node:path";
 
 import {
@@ -448,9 +448,9 @@ export class AirgapController implements Module {
     if (!this.#stateFilePath) return;
     const dir = path.dirname(this.#stateFilePath);
     const filename = path.basename(this.#stateFilePath);
-    if (!existsSync(dir)) return;
+    if (!fs.existsSync(dir)) return;
     try {
-      this.#watcher = watch(dir, (_eventType, changedName) => {
+      const watcher = fs.watch(dir, (_eventType, changedName) => {
         if (changedName && changedName !== filename) return;
         if (this.#watchDebounce) clearTimeout(this.#watchDebounce);
         this.#watchDebounce = setTimeout(() => {
@@ -467,7 +467,24 @@ export class AirgapController implements Module {
         }, 120);
         this.#watchDebounce.unref?.();
       });
-      this.#watcher.unref?.();
+      this.#watcher = watcher;
+      watcher.on("error", (error) => {
+        // A watcher can fail after startup (for example when the process hits
+        // the OS descriptor limit). Never let the EventEmitter's unhandled
+        // error terminate Desktop; IPC and tray updates remain authoritative.
+        this.#ctx?.log.warn("airgap.state_file_watch_failed", {
+          error: String(error),
+        });
+        if (this.#watcher === watcher) {
+          this.#watcher = undefined;
+        }
+        try {
+          watcher.close();
+        } catch {
+          // Best-effort cleanup after a watcher error.
+        }
+      });
+      watcher.unref?.();
     } catch {
       // Best-effort watch; Desktop remains authoritative via IPC/Tray.
     }

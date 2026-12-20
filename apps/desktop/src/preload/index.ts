@@ -392,6 +392,7 @@ const api: LingerDesktopApi = {
     updateSettings: (patch) =>
       ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
   },
+  fileOrganizer: (request) => ipcRenderer.invoke(IPC.fileOrganizer, request),
   localVaults: {
     list: () => ipcRenderer.invoke(IPC.localVaultsList),
     pickAndMount: (options) =>
@@ -400,6 +401,8 @@ const api: LingerDesktopApi = {
     updateAccess: (request) =>
       ipcRenderer.invoke(IPC.localVaultsUpdateAccess, request),
     reindex: (request) => ipcRenderer.invoke(IPC.localVaultsReindex, request),
+    readSource: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsReadSource, request),
     search: (request) => ipcRenderer.invoke(IPC.localVaultsSearch, request),
     openInObsidian: (request) =>
       ipcRenderer.invoke(IPC.localVaultsOpenInObsidian, request),
@@ -609,12 +612,12 @@ const api: LingerDesktopApi = {
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
 
-// On macOS the page runs under the traffic lights with no title bar; pages
-// style html[data-desktop-chrome="inset"] to leave room and a drag region.
-if (process.platform === "darwin") {
+// Only full-height desktop views need to clear native window controls.
+if (process.platform === "darwin" || process.platform === "win32") {
+  const chrome = process.platform === "darwin" ? "inset" : "overlay";
   // The root element may not exist yet when the preload runs.
   const mark = (): void =>
-    document.documentElement?.setAttribute("data-desktop-chrome", "inset");
+    document.documentElement?.setAttribute("data-desktop-chrome", chrome);
   mark();
   document.addEventListener("DOMContentLoaded", mark, { once: true });
 }

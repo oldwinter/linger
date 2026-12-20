@@ -1,5 +1,8 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import dev.oldwinter.lingerx.core.MessageSource
+import dev.oldwinter.lingerx.core.source
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -82,6 +85,7 @@ import java.time.ZoneId
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkRoutinesSegment(
+    onSource: (MessageSource) -> Unit,
     ui: WorkUiState,
     controller: WorkController,
     availableRooms: List<RoomListItemDto>,
@@ -119,7 +123,7 @@ internal fun WorkRoutinesSegment(
         }
     }
 
-    var detailRoutineId by remember { mutableStateOf<String?>(null) }
+    var detailRoutineId by rememberSaveable { mutableStateOf<String?>(null) }
     var formDraft by remember { mutableStateOf<RoutineFormDraft?>(null) }
     var editingRoutine by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var runNowTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
@@ -321,6 +325,7 @@ internal fun WorkRoutinesSegment(
     detailRoutine?.let { rt ->
         val workItemLabel = rt.effectiveWorkItemId?.let { id -> workItemLabelsById[id] ?: id }
         WorkRoutineDetailSheet(
+            onSource = onSource,
             routine = rt,
             roomName = roomNamesById[rt.roomId] ?: rt.roomId,
             actorNamesById = actorNamesById,
@@ -634,7 +639,7 @@ private fun WorkRoutineRow(
 }
 
 @Composable
-private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
+internal fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
     val appListener = stringResource(R.string.work_routines_summary_app_listener)
     val appListenerAppFmt = stringResource(R.string.work_routines_summary_app_listener_app)
     val custom = stringResource(R.string.work_routines_summary_custom)

@@ -1171,6 +1171,10 @@
 }
 
 .document-comments-resize-handle {
+  /* The comments lane sits on the right. Center the drag target on its
+     inner divider so focusing a mention cannot scroll the document sideways. */
+  left: -4px;
+  right: auto;
   display: none;
 }
 

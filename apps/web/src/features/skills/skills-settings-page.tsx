@@ -316,18 +316,6 @@ export function SkillsSettingsPage() {
     return filteredCatalog[0] ?? null;
   }, [filteredCatalog, selectedSkillId]);
 
-  const activeVersion = useMemo(() => {
-    if (!activeSkill) return null;
-    const requested = selectedVersionBySkill[activeSkill.skillId];
-    return (
-      activeSkill.versions.find(
-        (version) => version.manifestVersion === requested,
-      ) ??
-      activeSkill.versions[0] ??
-      null
-    );
-  }, [activeSkill, selectedVersionBySkill]);
-
   const effectiveAgentId =
     selectedAgentId &&
     allAgents.some((agent) => agent.actor.id === selectedAgentId)
@@ -349,6 +337,32 @@ export function SkillsSettingsPage() {
     }
     return ownedAgents[0]?.actor.id;
   }, [activeSkill, bindingsByAgentId, ownedAgents]);
+
+  const rehearsalAgent = ownedAgents.find(
+    (agent) => agent.actor.id === editableAgentForActiveSkill,
+  );
+  const rehearsalRecord = editableAgentForActiveSkill
+    ? bindingsByAgentId.get(editableAgentForActiveSkill)
+    : undefined;
+  const rehearsalBinding = rehearsalRecord?.items.find(
+    (item) => item.skill?.skill_id === activeSkill?.skillId,
+  );
+
+  const activeVersion = useMemo(() => {
+    if (!activeSkill) return null;
+    const requested =
+      selectedVersionBySkill[activeSkill.skillId] ??
+      (activeSkill.accessScope === "owner"
+        ? rehearsalBinding?.skill.manifest_version
+        : undefined);
+    return (
+      activeSkill.versions.find(
+        (version) => version.manifestVersion === requested,
+      ) ??
+      activeSkill.versions[0] ??
+      null
+    );
+  }, [activeSkill, rehearsalBinding, selectedVersionBySkill]);
 
   const bindingInFlightRef = useRef(false);
 
@@ -846,7 +860,31 @@ export function SkillsSettingsPage() {
 
                   <section className="border-t border-border/70 pt-4">
                     <SkillContentViewer
-                      key={activeSkill.skillId}
+                      key={JSON.stringify([
+                        tenantId,
+                        currentActorId,
+                        activeSkill.skillId,
+                      ])}
+                      rehearsal={
+                        currentActorId &&
+                        rehearsalAgent &&
+                        rehearsalBinding &&
+                        rehearsalRecord
+                          ? {
+                              actorId: currentActorId,
+                              agentName: rehearsalAgent.actor.display_name,
+                              binding: rehearsalBinding,
+                              revision: rehearsalRecord.bindingVersion,
+                              versions: activeSkill.versions
+                                .filter(
+                                  (v) =>
+                                    v.availability === "active" &&
+                                    v.fileCount === 1,
+                                )
+                                .map((v) => v.manifestVersion),
+                            }
+                          : undefined
+                      }
                       editableAgentId={editableAgentForActiveSkill}
                       manifestVersion={activeVersion.manifestVersion}
                       onPublished={(binding) => {

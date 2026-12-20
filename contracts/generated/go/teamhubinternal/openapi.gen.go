@@ -4067,6 +4067,24 @@ func (e WorkItemState) Valid() bool {
 	}
 }
 
+// Defines values for GetAgentMemoryParamsView.
+const (
+	Maintenance GetAgentMemoryParamsView = "maintenance"
+	Runtime     GetAgentMemoryParamsView = "runtime"
+)
+
+// Valid indicates whether the value is a known member of the GetAgentMemoryParamsView enum.
+func (e GetAgentMemoryParamsView) Valid() bool {
+	switch e {
+	case Maintenance:
+		return true
+	case Runtime:
+		return true
+	default:
+		return false
+	}
+}
+
 // AcceptAgentTrustedNotificationRequest defines model for AcceptAgentTrustedNotificationRequest.
 type AcceptAgentTrustedNotificationRequest struct {
 	ContextKey AgentRuntimeContextKey `json:"context_key"`
@@ -8336,6 +8354,18 @@ type ListInternalIMChannelOutboundParams struct {
 type PutVoiceMediaObjectParams struct {
 	Key VoiceMediaObjectKey `form:"key" json:"key"`
 }
+
+// GetAgentMemoryParams defines parameters for GetAgentMemory.
+type GetAgentMemoryParams struct {
+	// RoomId Runtime Room for a scoped memory projection. Other contexts receive the default.
+	RoomId *Id `form:"room_id,omitempty" json:"room_id,omitempty"`
+
+	// View Only the maintenance coordinator reads the unprojected source lines.
+	View *GetAgentMemoryParamsView `form:"view,omitempty" json:"view,omitempty"`
+}
+
+// GetAgentMemoryParamsView defines parameters for GetAgentMemory.
+type GetAgentMemoryParamsView string
 
 // ListAnotherMePlacementsParams defines parameters for ListAnotherMePlacements.
 type ListAnotherMePlacementsParams struct {

@@ -30,16 +30,25 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(probeCtx.Err(), context.DeadlineExceeded)
 			canceled := !timedOut && (errors.Is(err, context.Canceled) || errors.Is(probeCtx.Err(), context.Canceled))
-			logAuthProbeFailure(kind, options.attempt, time.Since(started), effectiveTimeout, timedOut, canceled, err)
-			message := spec.DisplayName + " authentication could not be verified"
-			if timedOut {
-				message = spec.DisplayName + " authentication check timed out"
+			failureKind := runtimeProbeFailureACP
+			message := redactedRuntimeProbeError(err)
+			if message == "" {
+				message = spec.DisplayName + " ACP probe failed"
 			}
+			if timedOut {
+				failureKind = runtimeProbeFailureTimeout
+				message = spec.DisplayName + " authentication check timed out"
+			} else if canceled {
+				failureKind = runtimeProbeFailureCanceled
+				message = spec.DisplayName + " authentication check was canceled"
+			}
+			logAuthProbeFailure(kind, options.attempt, time.Since(started), effectiveTimeout, timedOut, canceled, failureKind, err)
 			return runtimeProbeOutcome{
-				Status:   "error",
-				Code:     "RUNTIME_DIAGNOSTIC_FAILED",
-				Message:  message,
-				timedOut: timedOut,
+				Status:      "error",
+				Code:        "RUNTIME_DIAGNOSTIC_FAILED",
+				Message:     message,
+				timedOut:    timedOut,
+				failureKind: failureKind,
 			}
 		}
 		if probe.AuthenticationRequired {

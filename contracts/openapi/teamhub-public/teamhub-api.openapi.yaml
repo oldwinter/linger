@@ -912,6 +912,11 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-helpers.yaml#/helperFromConversation'
+  /v0/tenants/{tenantId}/agents/{agentId}/batch-rows:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-batch-rows.yaml#/batchRows'
   /v0/tenants/{tenantId}/agents/{agentId}/helper-overview:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2547,6 +2552,63 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+    get:
+      tags: [Agents, Skills]
+      operationId: listSkillRehearsalSources
+      summary: List recent completed Run inputs authored by the Sponsor on this computer.
+      responses:
+        '200':
+          description: Accessible Message references only, without conversation content.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalSources'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    post:
+      tags: [Agents, Skills]
+      operationId: rehearseAgentSkill
+      summary: Compare a private bound SKILL.md and a draft on one redacted input with a local tool-free model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalRequest'
+      responses:
+        '200':
+          description: Stateless trials. Proposed actions are never dispatched.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalResult'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '429':
+          $ref: '../components/common.yaml#/components/responses/TooManyRequests'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/agents/{agentId}/skill-packages:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2566,6 +2628,18 @@ paths:
         same execution retain their loaded versions.
       parameters:
         - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+        - name: expected_binding_version
+          in: query
+          description: When supplied, only update an existing binding at this Agent revision.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: expected_skill_id
+          in: query
+          description: Require this bound identity together with expected_binding_version.
+          schema:
+            $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
       requestBody:
         required: true
         content:
@@ -2928,6 +3002,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/RoutineId'
     $ref: '../paths/teamhub-public-routines.yaml#/routineRun'
+  /v0/routines/{routineId}/backtest:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineBacktest'
   /v0/routines/{routineId}/runs:
     parameters:
       - $ref: '#/components/parameters/RoutineId'
@@ -5618,6 +5696,8 @@ paths:
     $ref: '../paths/room-side-chats.yaml#/item'
   /v0/rooms/{roomId}/side-chats/{sideChatId}/recap:
     $ref: '../paths/room-side-chats.yaml#/recap'
+  /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison:
+    $ref: '../paths/room-side-chats.yaml#/comparison'
   /v0/shared-room-history/read:
     $ref: '../paths/room-history-shares.yaml#/read'
   /v0/shared-room-history/asset:
@@ -6584,6 +6664,54 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Conflict'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/work-items/{workItemId}/acceptance:
+    parameters:
+      - $ref: '#/components/parameters/WorkItemId'
+    get:
+      tags: [Work Items]
+      operationId: getWorkItemAcceptance
+      summary: Read the human reviewer's checklist and currently accessible evidence.
+      responses:
+        '200':
+          description: Current checklist with live evidence.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/work-item-acceptance.yaml#/components/schemas/WorkItemAcceptance'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    post:
+      tags: [Work Items]
+      operationId: changeWorkItemAcceptance
+      summary: Edit, review, request scoped rework or confirm acceptance as a Human.
+      parameters:
+        - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/work-item-acceptance.yaml#/components/schemas/AcceptanceChange'
+      responses:
+        '204':
+          description: Review saved. Reload to see current evidence.
+          headers:
+            Idempotent-Replay:
+              $ref: '../components/common.yaml#/components/headers/IdempotentReplay'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/work-items/{workItemId}/transitions:
     parameters:
       - $ref: '#/components/parameters/WorkItemId'
@@ -6677,6 +6805,55 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tasks/{taskId}/budget:
+    parameters:
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/Id'
+    get:
+      tags: [Work Items]
+      operationId: getTaskBudget
+      summary: Inspect the signed-in Sponsor's shared Task usage and dispatch limit.
+      responses:
+        '200':
+          description: Current budget or usage before a limit is set.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudget'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Work Items]
+      operationId: setTaskBudget
+      summary: Set or raise a shared Task limit or stop its pending work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudgetChange'
+      responses:
+        '200':
+          description: Updated budget and usage.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudget'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/tasks/{taskId}/conversation:
     parameters:
       - name: taskId
@@ -7617,6 +7794,30 @@ paths:
           content:
             application/json:
               schema: { $ref: '../components/external-sources.yaml#/components/schemas/NotionResourcePage' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/external-connections/{externalConnectionId}/google-calendar/busy-times:
+    parameters:
+      - name: externalConnectionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [External Sources]
+      operationId: getGoogleCalendarBusyTimes
+      description: Read only busy intervals for up to 25 hours from the signed-in Account's connected primary calendar.
+      parameters:
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Busy intervals without event details.
+          content:
+            application/json:
+              schema: { $ref: '../components/external-sources.yaml#/components/schemas/CalendarBusyTimes' }
         '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }

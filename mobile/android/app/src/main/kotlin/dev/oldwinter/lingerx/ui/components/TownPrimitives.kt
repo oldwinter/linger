@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.animation.animateColorAsState
@@ -151,7 +153,7 @@ fun TownIcon(
 }
 
 /**
- * Accessible 44x44dp invisible touch target wrapping a calm 34x34dp visual toolbar icon button.
+ * Accessible 48x48dp invisible touch target wrapping a calm 34x34dp visual toolbar icon button.
  */
 @Composable
 fun TownCompactIconButton(
@@ -241,14 +243,9 @@ fun TownBottomBar(
             visibleTabs(activeTab).forEach { spec ->
                 val selected = spec.tab == activeTab
                 val contentColor by animateColorAsState(
-                    targetValue = if (selected) colors.ink else colors.inkMuted,
+                    targetValue = if (!selected) colors.inkMuted else if (colors.isDark) colors.warn else colors.ink,
                     animationSpec = tween(durationMillis = 140),
                     label = "bottom_tab_color_${spec.tab.name}",
-                )
-                val pillBg by animateColorAsState(
-                    targetValue = if (selected) colors.muted else Color.Transparent,
-                    animationSpec = tween(durationMillis = 150),
-                    label = "bottom_tab_pill_${spec.tab.name}",
                 )
                 val showDotPip = when (spec.tab) {
                     RootTab.ROOMS -> unreadRooms > 0L && !selected
@@ -257,12 +254,13 @@ fun TownBottomBar(
                     else -> false
                 }
                 val pipColor = if (spec.tab == RootTab.LIVE || spec.tab == RootTab.MORE) colors.dangerDot else colors.ink
-                val pipCutout = if (selected) colors.muted else barColor
+                val pipCutout = barColor
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 54.dp)
+                        .heightIn(min = 56.dp)
+                        .semantics { this.selected = selected }
                         .padding(vertical = 2.dp)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -278,19 +276,15 @@ fun TownBottomBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    // Calm soft warm icon backing per DESIGN.md section 5.4 (44x28, Radius 9)
                     Box(
-                        modifier = Modifier
-                            .size(width = 44.dp, height = 28.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(pillBg),
+                        modifier = Modifier.size(width = 44.dp, height = 27.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             TownIcon(
                                 resId = spec.iconRes,
-                                contentDescription = stringResource(spec.labelRes),
-                                size = 20.dp,
+                                contentDescription = null,
+                                size = 22.dp,
                                 tint = contentColor,
                             )
                             if (showDotPip) {

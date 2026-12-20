@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -507,10 +508,6 @@ func newLoopbackCompleterWithOptionsAndResolver(opts LoopbackCompleterOptions, r
 // resolved served model ID so strict OpenAI-compatible runtimes never reject
 // with 401 or missing-model 400/422.
 func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionRequest) (string, error) {
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 || maxTokens > MaxPreviewTokens {
-		maxTokens = MaxPreviewTokens
-	}
 	endpoint, apiKey, descriptor := c.resolveRuntimeTarget()
 	model, discoveredFromModels, err := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model)
 	if err != nil {
@@ -520,6 +517,33 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 		return "", fmt.Errorf("%w: no local loopback chat model is available", ErrPreviewModelUnavailable)
 	}
 
+	return c.completeAt(ctx, req, completionTarget{endpoint: endpoint, apiKey: apiKey, model: model, discover: discoveredFromModels, descriptor: descriptor})
+}
+
+// ErrPreviewToolCall reports that a strict text completion attempted a tool call.
+var ErrPreviewToolCall = errors.New("sandbox blocked a tool call")
+
+type completionTarget struct {
+	endpoint, apiKey, model string
+	discover                bool
+	descriptor              *OMLXRuntimeDescriptor
+	strictText              bool
+}
+
+func strictTextTarget(endpoint, key, model string) completionTarget {
+	return completionTarget{endpoint: endpoint, apiKey: key, model: model, strictText: true}
+}
+
+func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletionRequest, target completionTarget) (string, error) {
+	endpoint, apiKey, model := target.endpoint, target.apiKey, target.model
+	temperature := 0.4
+	if target.strictText {
+		temperature = 0
+	}
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 || maxTokens > MaxPreviewTokens {
+		maxTokens = MaxPreviewTokens
+	}
 	wireMessages := make([]PreviewMessage, 0, len(req.Messages)+1)
 	wireMessages = append(wireMessages, PreviewMessage{
 		Role:    "system",
@@ -538,7 +562,7 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 			Model:       targetModel,
 			Messages:    wireMessages,
 			MaxTokens:   maxTokens,
-			Temperature: 0.4,
+			Temperature: temperature,
 			Stream:      false,
 		}
 		body, marshalErr := json.Marshal(payload)
@@ -568,11 +592,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	if err != nil {
 		return "", err
 	}
-	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && discoveredFromModels {
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && target.discover {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		c.invalidateDiscoveredModels(endpoint)
-		if refreshed, _, refreshErr := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model); refreshErr == nil && refreshed != "" && refreshed != model {
+		if refreshed, _, refreshErr := c.resolveModelID(ctx, endpoint, apiKey, target.descriptor, req.Model); refreshErr == nil && refreshed != "" && refreshed != model {
 			model = refreshed
 			resp, err = sendCompletion(model)
 			if err != nil {
@@ -589,6 +613,9 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return "", fmt.Errorf("%w: redirects are forbidden", ErrPreviewModelUnavailable)
 	}
+	if target.strictText && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
+		return "", fmt.Errorf("%w: %w: upstream status %d", ErrPreviewModelUnavailable, ErrCompletionRejected, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("%w: upstream status %d", ErrPreviewModelUnavailable, resp.StatusCode)
 	}
@@ -602,8 +629,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	var decoded struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content      string            `json:"content"`
+				ToolCalls    []json.RawMessage `json:"tool_calls"`
+				FunctionCall *json.RawMessage  `json:"function_call"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -612,7 +642,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	if len(decoded.Choices) == 0 {
 		return "", fmt.Errorf("%w: completion response had no choices", ErrPreviewModelUnavailable)
 	}
-	return decoded.Choices[0].Message.Content, nil
+	choice := decoded.Choices[0]
+	if target.strictText && (len(choice.Message.ToolCalls) != 0 || choice.Message.FunctionCall != nil || choice.FinishReason == "tool_calls" || choice.FinishReason == "function_call") {
+		return "", ErrPreviewToolCall
+	}
+	return choice.Message.Content, nil
 }
 
 func (c *LoopbackCompleter) resolveRuntimeTarget() (endpoint, apiKey string, descriptor *OMLXRuntimeDescriptor) {
@@ -830,6 +864,20 @@ func (c *LoopbackCompleter) fetchLoopbackModels(ctx context.Context, endpoint, a
 	}
 	c.mu.Unlock()
 
+	models, err := c.readLoopbackModels(ctx, endpoint, apiKey)
+	if err == nil && len(models) > 0 {
+		c.mu.Lock()
+		c.discoveredModelsBy[modelsURL] = cachedPreviewModels{
+			models:    append([]string(nil), models...),
+			expiresAt: now.Add(previewModelDiscoveryTTL),
+		}
+		c.mu.Unlock()
+	}
+	return models, err
+}
+
+func (c *LoopbackCompleter) readLoopbackModels(ctx context.Context, endpoint, apiKey string) ([]string, error) {
+	modelsURL := buildLoopbackModelsURL(endpoint)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, err)
@@ -873,14 +921,6 @@ func (c *LoopbackCompleter) fetchLoopbackModels(ctx context.Context, endpoint, a
 		if id := sanitizeOptionalToken(entry.ID); id != "" {
 			models = append(models, id)
 		}
-	}
-	if len(models) > 0 {
-		c.mu.Lock()
-		c.discoveredModelsBy[modelsURL] = cachedPreviewModels{
-			models:    append([]string(nil), models...),
-			expiresAt: now.Add(previewModelDiscoveryTTL),
-		}
-		c.mu.Unlock()
 	}
 	return models, nil
 }

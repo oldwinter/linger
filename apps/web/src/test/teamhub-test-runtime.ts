@@ -2501,6 +2501,9 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         ? page([])
         : notFound("WORK_ITEM_NOT_FOUND"),
     )
+    .on("GET", "/v0/tasks/{taskId}/budget", () =>
+      notFound("TASK_EXECUTION_NOT_FOUND"),
+    )
     .on("GET", "/v0/work-items/{workItemId}/subscriptions", ({ params }) =>
       seed.workItems.some((item) => item.id === params.workItemId)
         ? { items: [] }
