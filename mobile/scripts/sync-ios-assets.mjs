@@ -303,6 +303,17 @@ function unescapeAndroidString(raw) {
         i += 1;
         continue;
       }
+      if (
+        next === "u" &&
+        i + 5 < value.length &&
+        /^[0-9a-fA-F]{4}$/.test(value.slice(i + 2, i + 6))
+      ) {
+        out += String.fromCodePoint(
+          Number.parseInt(value.slice(i + 2, i + 6), 16),
+        );
+        i += 5;
+        continue;
+      }
       if (next === "'" || next === '"' || next === "\\") {
         out += next;
         i += 1;
@@ -500,6 +511,32 @@ function syncBrandAndData() {
   );
 }
 
+function loadAppleExtras(filePath) {
+  const entries = new Map();
+  if (!fs.existsSync(filePath)) return entries;
+  const raw = fs.readFileSync(filePath, "utf8");
+  for (const [idx, rawLine] of raw.split(/\r?\n/).entries()) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("/*") || line.startsWith("//")) continue;
+    const match = /^"([^"]+)"\s*=\s*"((?:[^"\\]|\\.)*)";$/.exec(line);
+    if (!match) {
+      throw new Error(`Malformed iOS extra string at ${filePath}:${idx + 1}`);
+    }
+    const key = match[1];
+    const value = match[2]
+      .replaceAll("\\n", "\n")
+      .replaceAll("\\t", "\t")
+      .replaceAll("\\r", "\r")
+      .replaceAll('\\"', '"')
+      .replaceAll("\\\\", "\\");
+    if (entries.has(key)) {
+      throw new Error(`Duplicate iOS extra string key ${key} in ${filePath}`);
+    }
+    entries.set(key, value);
+  }
+  return entries;
+}
+
 function syncStrings() {
   const en = loadAndroidStringsDir(path.join(androidResDir, "values"));
   const zh = loadAndroidStringsDir(path.join(androidResDir, "values-zh-rCN"));
@@ -515,6 +552,26 @@ function syncStrings() {
     throw new Error(
       `String key drift: missingInZh=${missingInZh.length}, extraInZh=${extraInZh.length}`,
     );
+  }
+
+  const extraEn = loadAppleExtras(
+    path.join(dsResRoot, "en.lproj/iOSExtras.strings"),
+  );
+  const extraZh = loadAppleExtras(
+    path.join(dsResRoot, "zh-Hans.lproj/iOSExtras.strings"),
+  );
+  const missingExtraZh = [...extraEn.keys()].filter((k) => !extraZh.has(k));
+  const missingExtraEn = [...extraZh.keys()].filter((k) => !extraEn.has(k));
+  if (missingExtraZh.length > 0 || missingExtraEn.length > 0) {
+    throw new Error(
+      `iOS extra string drift: missingExtraZh=${missingExtraZh}, missingExtraEn=${missingExtraEn}`,
+    );
+  }
+  for (const [k, v] of extraEn.entries()) {
+    en.entries.set(k, v);
+  }
+  for (const [k, v] of extraZh.entries()) {
+    zh.entries.set(k, v);
   }
 
   writeAppleStringsFile(

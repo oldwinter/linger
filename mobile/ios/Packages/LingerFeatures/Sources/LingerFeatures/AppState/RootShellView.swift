@@ -3,8 +3,9 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-/// Scheme A Graphite Workbench root shell supporting compact bottom navigation
-/// and regular-width / iPad split navigation with live theme & locale switching.
+/// Scheme A Graphite Workbench root shell routing between ConnectView and the adaptive
+/// compact/split workspace shell, overlaid with Mode Preview bar, Offline/Expired banners,
+/// Host Switcher, Deep-Link Pair Confirmation, and Biometric Privacy/Lock cover.
 public struct RootShellView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -25,37 +26,129 @@ public struct RootShellView: View {
 
     private var visibleTabs: [RootTab] {
         RootTab.visibleBottomTabs(
-            simpleMode: store.interfaceMode == .simple,
+            simpleMode: store.isSimpleMode,
             active: store.activeTab
         )
     }
 
+    private var showLockCover: Bool {
+        store.lockController.isLocked || store.lockController.isPrivacyShieldVisible
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                if horizontalSizeClass == .regular {
-                    regularSplitShell
-                } else {
-                    compactBottomBarShell
+            VStack(spacing: 0) {
+                if store.modeSession.preview && store.route != .connect {
+                    ModePreviewBanner(
+                        onReturnToSimple: { store.returnToSimpleMode() },
+                        onSetExpertDefault: { store.setInterfaceMode(.expert) }
+                    )
                 }
+
+                if store.shouldShowSessionExpiredBanner {
+                    SessionExpiredRecoveryBanner(
+                        onRePair: { store.openConnect(returnTo: store.route) },
+                        onReconnect: { Task { await store.reconnectActiveHost() } }
+                    )
+                } else if store.shouldShowOfflineBanner {
+                    OfflineWorkspaceBanner(
+                        hostName: store.headerHostLabel,
+                        isReconnecting: store.effectivePhase == "reconnecting" || store.effectivePhase == "connecting",
+                        busy: store.isRefreshing,
+                        onReconnect: { Task { await store.reconnectActiveHost() } },
+                        onSwitchHost: { store.showHostSwitcher = true }
+                    )
+                }
+
+                Group {
+                    if store.route == .connect {
+                        ConnectView(store: store)
+                    } else if horizontalSizeClass == .regular {
+                        regularSplitShell
+                    } else {
+                        compactBottomBarShell
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if let toast = store.toastMessage {
+            if let toast = store.toastMessage, !showLockCover {
                 TownToastBar(message: toast, isError: store.toastIsError) {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, horizontalSizeClass == .regular ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if showLockCover {
+                BiometricLockOverlay(
+                    isLocked: store.lockController.isLocked,
+                    availability: store.lockController.availability,
+                    isAuthenticating: store.lockController.isAuthenticating,
+                    error: store.lockController.lastError,
+                    onUnlockBiometric: {
+                        Task { _ = await store.attemptBiometricUnlock(allowPasscodeFallback: true) }
+                    },
+                    onUnlockPasscode: {
+                        Task { _ = await store.attemptBiometricUnlock(allowPasscodeFallback: true) }
+                    },
+                    onDismissError: {
+                        store.lockController.clearError()
+                    },
+                    onRecoverDisableLock: {
+                        Task { await store.recoverUnlockByDisablingLock() }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(100)
             }
         }
         .environment(\.townColors, colors)
         .environment(\.townLanguage, store.languagePreference)
         .preferredColorScheme(store.themePreference.preferredColorScheme)
+        .sheet(isPresented: $store.showHostSwitcher) {
+            HostSwitcherSheet(store: store) {
+                store.showHostSwitcher = false
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
+        .sheet(isPresented: $store.showModePicker) {
+            InterfaceModeSheet(
+                currentChoice: store.modeSession.history.mode,
+                isSimpleActive: store.isSimpleMode,
+                onChoose: { store.setInterfaceMode($0) },
+                onPreviewExpert: { store.previewExpertMode() },
+                onDismiss: { store.showModePicker = false }
+            )
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { !showLockCover && store.pendingPairConfirmation != nil },
+                set: { if !$0 { store.cancelPendingPair() } }
+            )
+        ) {
+            if let pending = store.pendingPairConfirmation {
+                DeepLinkPairConfirmSheet(
+                    pending: pending,
+                    activeHost: store.activeHostProfile,
+                    busy: store.isBusy,
+                    onConfirm: { Task { await store.confirmPendingPair() } },
+                    onDismiss: { store.cancelPendingPair() }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, store.languagePreference)
+            }
+        }
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayDemo {
+            if store.autoplayWave2 {
+                await runWave2AutoplayWalkthrough()
+            } else if store.autoplayDemo {
                 await runAutoplayWalkthrough()
             }
             #endif
@@ -63,6 +156,54 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave2AutoplayWalkthrough() async {
+        store.seedMultiHostDemoFixtures()
+        // 1. Connect screen -> open PIN / manual pairing -> enter workspace
+        store.route = .connect
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.activeConnectSheet = .manualUrl
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.activeConnectSheet = nil
+        try? await Task.sleep(for: .milliseconds(600))
+        await store.enterDemoMode()
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 2. Host switcher -> switch to Office Mac Mini (E2EE Relay) -> open Connection Diagnostics
+        store.showHostSwitcher = true
+        try? await Task.sleep(for: .milliseconds(1500))
+        if let office = store.savedHosts.first(where: { $0.id == "host_office_relay" }) {
+            store.showHostSwitcher = false
+            await store.switchHost(office)
+        }
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.dismissToast()
+        store.openMoreConnectionDetails()
+        try? await Task.sleep(for: .milliseconds(1600))
+        await store.exportDiagnostics()
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.diagnosticsReportText = nil
+
+        // 3. Switch Simple <-> Expert mode & Dark <-> Light appearance
+        store.openMoreSettings()
+        try? await Task.sleep(for: .milliseconds(1200))
+        store.setInterfaceMode(.simple)
+        store.selectTab(.rooms)
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.previewExpertMode()
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.setInterfaceMode(.expert)
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1000))
+
+        // 4. Trigger App Lock & unlock cleanly
+        await store.triggerLockNow()
+        try? await Task.sleep(for: .milliseconds(1800))
+        await store.recoverUnlockByDisablingLock()
+        try? await Task.sleep(for: .milliseconds(1200))
+    }
+
     private func runAutoplayWalkthrough() async {
         try? await Task.sleep(for: .milliseconds(1600))
         if let pending = store.roomsScope.pendingDecisions.first {
@@ -110,11 +251,11 @@ public struct RootShellView: View {
         NavigationSplitView {
             List(visibleTabs, selection: Binding<RootTab?>(
                 get: { store.activeTab },
-                set: { if let next = $0 { store.activeTab = next } }
+                set: { if let next = $0 { store.selectTab(next) } }
             )) { tab in
                 HStack(spacing: 10) {
                     TownIcon(tab.icon, size: 18, tint: store.activeTab == tab ? colors.ink : colors.inkMuted)
-                    Text(tab.title(language: store.languagePreference, simpleMode: store.interfaceMode == .simple))
+                    Text(tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode))
                         .font(TownTypography.rowTitle)
                         .foregroundStyle(colors.ink)
                     Spacer()
@@ -139,10 +280,10 @@ public struct RootShellView: View {
     private func bottomBarButton(_ tab: RootTab) -> some View {
         let selected = store.activeTab == tab
         let badge = badgeCount(for: tab)
-        let label = tab.title(language: store.languagePreference, simpleMode: store.interfaceMode == .simple)
+        let label = tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode)
 
         return Button {
-            store.activeTab = tab
+            store.selectTab(tab)
         } label: {
             VStack(spacing: 3) {
                 ZStack(alignment: .topTrailing) {

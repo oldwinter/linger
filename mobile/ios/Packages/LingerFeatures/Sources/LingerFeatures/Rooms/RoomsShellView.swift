@@ -31,14 +31,15 @@ public struct RoomsShellView: View {
     }
 
     public var body: some View {
+        let status = store.headerStatus(colors: colors)
         ZStack(alignment: .bottomTrailing) {
             VStack(spacing: 0) {
                 WorkspaceHeader(
-                    title: TownL10n.string(store.interfaceMode == .simple ? "mode_chats" : "rooms_title", language: language),
-                    hostLabel: store.core.activeHost?.name ?? TownL10n.string("rooms_host_demo", language: language),
-                    statusLabel: TownL10n.string(store.core.isConnected ? "status_online" : "status_offline", language: language),
-                    statusDot: store.core.isConnected ? colors.successDot : colors.dangerDot,
-                    onHostTap: { store.activeTab = .more },
+                    title: TownL10n.string(store.isSimpleMode ? "mode_chats" : "rooms_title", language: language),
+                    hostLabel: store.headerHostLabel,
+                    statusLabel: status.label,
+                    statusDot: status.dot,
+                    onHostTap: { store.showHostSwitcher = true },
                     actions: {
                         TownCompactIconButton(
                             icon: searchOpen ? .townClose : .townSearch,
@@ -57,6 +58,27 @@ public struct RoomsShellView: View {
                         }
                     }
                 )
+
+                if store.canShowModeInvitation, let reason = store.modeSession.invitation() {
+                    ModeInvitationBanner(
+                        reason: reason,
+                        onStaySimple: { store.setInterfaceMode(.simple) },
+                        onPreviewExpert: { store.previewExpertMode() },
+                        onClose: {
+                            store.modeSession.markInvitationShown()
+                            store.dismissedModeInvitation = true
+                        }
+                    )
+                }
+
+                if store.isSimpleMode && !searchOpen {
+                    SimpleActivityRow(
+                        pendingCount: store.totalPendingCount,
+                        hasActiveRooms: store.roomsScope.workingRoomIds.values.contains(true)
+                    ) {
+                        store.selectTab(.live)
+                    }
+                }
 
                 if searchOpen {
                     HStack(spacing: 8) {

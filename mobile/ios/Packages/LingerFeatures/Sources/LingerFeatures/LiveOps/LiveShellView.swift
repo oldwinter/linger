@@ -13,13 +13,14 @@ public struct LiveShellView: View {
     }
 
     public var body: some View {
+        let status = store.headerStatus(colors: colors)
         VStack(spacing: 0) {
             WorkspaceHeader(
                 title: TownL10n.string("live_title", language: language),
-                hostLabel: store.core.activeHost?.name ?? TownL10n.string("rooms_host_demo", language: language),
-                statusLabel: TownL10n.string(store.core.isConnected ? "status_online" : "status_offline", language: language),
-                statusDot: store.core.isConnected ? colors.successDot : colors.dangerDot,
-                onHostTap: { store.activeTab = .more },
+                hostLabel: store.headerHostLabel,
+                statusLabel: status.label,
+                statusDot: status.dot,
+                onHostTap: { store.showHostSwitcher = true },
                 actions: {
                     TownCompactIconButton(
                         icon: .townRefresh,
