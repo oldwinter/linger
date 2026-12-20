@@ -321,3 +321,70 @@ func TestRuntimeSetupCLILoginCancelsDuringInitialProbe(t *testing.T) {
 		t.Fatal("timed out waiting for CLI login to cancel during initial probe")
 	}
 }
+
+func TestRuntimeSetupCLILoginCancelsDuringLoginStart(t *testing.T) {
+	dir := t.TempDir()
+	claudeBin := filepath.Join(dir, "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	starterEntered := make(chan struct{})
+	stdinReader, stdinWriter := io.Pipe()
+
+	var out bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runRuntimeSetupCLIWithDeps(
+			context.Background(),
+			[]string{"login", "--runtime", "claude", "--executable", claudeBin, "--jsonl"},
+			map[string]string{"HOME": dir},
+			stdinReader,
+			&out,
+			runtimeSetupCLIDeps{
+				discover: func(_ context.Context, _ provider.DiscoveryOptions) (provider.DiscoveryResult, error) {
+					return provider.DiscoveryResult{
+						Diagnostics: []provider.RuntimeDiagnostic{{
+							Type:           "claude",
+							Status:         "authentication_required",
+							Version:        "2.1.100",
+							EntryPath:      claudeBin,
+							ExecutablePath: claudeBin,
+						}},
+					}, nil
+				},
+				loginStarter: func(loginCtx context.Context, _, _, _ string, _ map[string]string) (*runtimesetup.OAuthSession, error) {
+					close(starterEntered)
+					<-loginCtx.Done()
+					return nil, loginCtx.Err()
+				},
+			},
+		)
+	}()
+
+	select {
+	case <-starterEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for login starter to enter")
+	}
+	_, _ = io.WriteString(stdinWriter, `{"action":"cancel"}`+"\n")
+	_ = stdinWriter.Close()
+
+	select {
+	case exitCode := <-done:
+		if exitCode != 130 {
+			t.Fatalf("exitCode = %d, want 130; output:\n%s", exitCode, out.String())
+		}
+		events := parseJSONLEvents(t, out.String())
+		sawCanceled := false
+		for _, ev := range events {
+			if ev.Event == "error" && ev.Code == "RUNTIME_SETUP_CANCELED" {
+				sawCanceled = true
+			}
+		}
+		if !sawCanceled {
+			t.Fatalf("expected RUNTIME_SETUP_CANCELED error event, got %+v", events)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for CLI login to cancel during login startup")
+	}
+}

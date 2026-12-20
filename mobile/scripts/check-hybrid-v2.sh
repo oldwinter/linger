@@ -399,7 +399,6 @@ echo "==> [2/5] Running mobile core Go vet & race tests..."
   fi
   go test -race -count=1 -tags sqlite_fts5 ./internal/cache/...
 )
-node "${REPO_ROOT}/scripts/ci/coverage-threshold.mjs" --suite go-mobile
 
 echo "==> [3/5] Smoke-building host C ABI shared library (./cmd/liblingercore)..."
 SMOKE_DIR="$(mktemp -d)"

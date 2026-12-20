@@ -476,6 +476,9 @@ func emitRuntimeSetupCLIResult(
 			retryable = finalStatus.Error.Retryable
 		}
 		writer.err(code, msg, retryable)
+		if code == "RUNTIME_SETUP_CANCELED" {
+			return 130
+		}
 		return 1
 	}
 	diag := tracker.snapshot()
@@ -522,10 +525,10 @@ func readRuntimeSetupLoginStdin(
 		}
 		isJSON := strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &payload) == nil
 		if isJSON && payload.Action == "cancel" {
+			cancelLogin()
 			if mgr := managerPtr.Load(); mgr != nil {
 				_, _ = mgr.Act(context.Background(), runtimesetup.ActRequest{Runtime: runtimeKind, Action: "cancel"})
 			}
-			cancelLogin()
 			return
 		}
 		code := line
@@ -556,6 +559,9 @@ func emitCLISetupError(err error, writeError func(code, message string, retryabl
 	var setupErr *runtimesetup.SetupError
 	if errors.As(err, &setupErr) {
 		writeError(setupErr.Code, setupErr.Message, setupErr.Retryable)
+		if setupErr.Code == "RUNTIME_SETUP_CANCELED" {
+			return 130
+		}
 		return 1
 	}
 	writeError("RUNTIME_SETUP_FAILED", err.Error(), true)

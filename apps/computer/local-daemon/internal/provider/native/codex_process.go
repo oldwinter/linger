@@ -198,9 +198,11 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 	proc.res.bindLive(key, profile, codexRuntimeHomePath(spec.RuntimeHome, home), proc.pid, "codex", proc.alive)
 	proc.transport.noticeHook = proc.dispatchNotice
 	proc.transport.serverCallHook = proc.answerServerCall
+	var closeStdoutOnce sync.Once
+	closeStdout := func() { closeStdoutOnce.Do(func() { close(proc.stdoutDone) }) }
 	go func() {
-		defer close(proc.stdoutDone)
-		proc.transport.readLoop(stdoutR)
+		defer closeStdout()
+		proc.transport.readLoopWithEOFHook(stdoutR, closeStdout)
 	}()
 	go func() { _, _ = io.Copy(proc.stderr, stderrR) }()
 	go proc.reap()
@@ -229,11 +231,13 @@ func (p *codexProcess) reap() {
 	p.external = !p.terminated
 	external := p.external
 	p.mu.Unlock()
+	if external {
+		p.logger().Info("codex leader exit observed", "pid", p.pid, "external_exit", true)
+	}
 	close(p.waitDone)
 	if !external {
 		return
 	}
-	p.logger().Info("codex leader exit observed", "pid", p.pid, "external_exit", true)
 	// Let the reader drain what the leader already wrote, but a descendant
 	// holding stdout must not keep the transport alive.
 	select {
