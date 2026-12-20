@@ -1,3 +1,4 @@
+import { redactCommandText } from "@linger/service-kit/command-redaction";
 import { useEffect, useRef, useState } from "react";
 
 import type { TeamHubRuntimePresentationEventRecord } from "@/features/teamhub/teamhub-types";
@@ -166,12 +167,6 @@ function normalizeSingleLine(value: string): string {
   return value.replace(/\s+/gu, " ").trim();
 }
 
-function redactHomePrefix(value: string): string {
-  return value
-    .replace(/\/(?:Users|home)\/[^/\s'"<>)}\]]+\//gu, "~/")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s'"<>)}\]]+\\/gu, "~\\");
-}
-
 function extractCommandTextFromEntries(
   entries: readonly RuntimeActivityEntry[] | undefined,
 ): string | undefined {
@@ -230,7 +225,7 @@ function summarizeCommandForDisplay(
   rawCommand: string,
   maxChars: number,
 ): string {
-  const normalized = redactHomePrefix(
+  const normalized = redactCommandText(
     normalizeSingleLine(stripShellWrapper(rawCommand)),
   );
   if (normalized.length <= maxChars) return normalized;
@@ -255,7 +250,7 @@ function summarizeOpenActivity(
   const rawDisplay = rawCommand ?? fallbackText;
   const fullCommand = rawDisplay
     ? truncateText(
-        redactHomePrefix(normalizeSingleLine(rawDisplay)),
+        redactCommandText(normalizeSingleLine(rawDisplay)),
         TOOLTIP_COMMAND_MAX_CHARS,
       )
     : undefined;

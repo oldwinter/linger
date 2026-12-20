@@ -249,6 +249,176 @@ describe("waiting-background presentation helpers", () => {
       ),
     ).toContain("Background command unresponsive");
   });
+
+  it("redacts credentials and tokens across dock, panel, and tooltip while keeping benign commands readable", () => {
+    const cases: Array<{
+      command: string;
+      forbidden: string[];
+      expectedInTooltip: string[];
+    }> = [
+      {
+        command:
+          "curl -H 'Authorization: Bearer header_secret_abc123' https://api.example.com/v1/runs",
+        forbidden: ["header_secret_abc123"],
+        expectedInTooltip: [
+          "Authorization: Bearer [REDACTED]",
+          "https://api.example.com/v1/runs",
+        ],
+      },
+      {
+        command:
+          'curl -H "Authorization: Basic dXNlcjpwYXNzd29yZA==" https://api.example.com/v1/auth',
+        forbidden: ["dXNlcjpwYXNzd29yZA=="],
+        expectedInTooltip: [
+          "Authorization: Basic [REDACTED]",
+          "https://api.example.com/v1/auth",
+        ],
+      },
+      {
+        command: "printf 'Bearer bare_token_secret_456' | tee /tmp/out",
+        forbidden: ["bare_token_secret_456"],
+        expectedInTooltip: ["Bearer [REDACTED]"],
+      },
+      {
+        command:
+          "git clone https://alice:s3cr3tPass@github.com/org/private.git && curl http://urltoken999@internal.local/health",
+        forbidden: ["alice:s3cr3tPass", "s3cr3tPass", "urltoken999"],
+        expectedInTooltip: [
+          "https://[REDACTED]@github.com/org/private.git",
+          "http://[REDACTED]@internal.local/health",
+        ],
+      },
+      {
+        command: [
+          "echo",
+          "ghp_1234567890abcdef1234",
+          "gho_1234567890abcdef1234",
+          "ghu_1234567890abcdef1234",
+          "ghs_1234567890abcdef1234",
+          "ghr_1234567890abcdef1234",
+          "github_pat_11AA_0123456789abcdef",
+        ].join(" "),
+        forbidden: [
+          "ghp_1234567890abcdef1234",
+          "gho_1234567890abcdef1234",
+          "ghu_1234567890abcdef1234",
+          "ghs_1234567890abcdef1234",
+          "ghr_1234567890abcdef1234",
+          "github_pat_11AA_0123456789abcdef",
+        ],
+        expectedInTooltip: ["echo [REDACTED]"],
+      },
+      {
+        command: [
+          "echo",
+          "sk-1234567890abcdef",
+          "sk-ant-api03-1234567890abcdef",
+          "xoxb-1234567890-abcdef",
+          "xoxp-1234567890-abcdef",
+          "xapp-1-A123456-7890123-abcdef",
+          "AIzaSyD1234567890abcdef1234567890abcdef",
+          "AKIAIOSFODNN7EXAMPLE",
+          "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234567890",
+        ].join(" "),
+        forbidden: [
+          "sk-1234567890abcdef",
+          "sk-ant-api03-1234567890abcdef",
+          "xoxb-1234567890-abcdef",
+          "xoxp-1234567890-abcdef",
+          "xapp-1-A123456-7890123-abcdef",
+          "AIzaSyD1234567890abcdef1234567890abcdef",
+          "AKIAIOSFODNN7EXAMPLE",
+          "eyJhbGciOiJIUzI1NiJ9",
+        ],
+        expectedInTooltip: ["echo [REDACTED]"],
+      },
+      {
+        command:
+          "TOKEN=env1 API_KEY=env2 SECRET=env3 PASSWORD=env4 ACCESS_KEY=env5 cli --token cli1 --password 'cli 2'",
+        forbidden: ["env1", "env2", "env3", "env4", "env5", "cli1", "cli 2"],
+        expectedInTooltip: [
+          "TOKEN=[REDACTED]",
+          "API_KEY=[REDACTED]",
+          "SECRET=[REDACTED]",
+          "PASSWORD=[REDACTED]",
+          "ACCESS_KEY=[REDACTED]",
+          "--token [REDACTED]",
+          "--password [REDACTED]",
+        ],
+      },
+      {
+        command:
+          'curl "https://api.example.com/v1/export?token=qt1&api_key=qk2&access_token=qa3&limit=50"',
+        forbidden: ["qt1", "qk2", "qa3"],
+        expectedInTooltip: [
+          "https://api.example.com/v1/export?token=[REDACTED]&api_key=[REDACTED]&access_token=[REDACTED]&limit=50",
+        ],
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const records = [
+        makeRecord("1", {
+          activity_id: `act-redacted-${index}`,
+          content: [{ content: entry.command, format: "code" }],
+          kind: "command",
+          title: "run_command",
+          type: "activity.started",
+        }),
+        makeRecord("2", {
+          status: "waiting_background",
+          type: "status.changed",
+        }),
+      ];
+      const summary = buildWaitingBackgroundSummary(
+        projectedActivities(records),
+        extractWaitingBackgroundTiming(records),
+      );
+      const dockPreview =
+        waitingBackgroundCommandPreview(translate, summary, "dock") ?? "";
+      const panelPreview =
+        waitingBackgroundCommandPreview(translate, summary, "panel") ?? "";
+      const tooltip = summary.fullCommandTooltip ?? "";
+
+      for (const secret of entry.forbidden) {
+        expect(dockPreview).not.toContain(secret);
+        expect(panelPreview).not.toContain(secret);
+        expect(tooltip).not.toContain(secret);
+      }
+      for (const expected of entry.expectedInTooltip) {
+        expect(tooltip).toContain(expected);
+      }
+    }
+
+    // Benign commands keep full structure without false redaction.
+    const benignRecords = [
+      makeRecord("1", {
+        activity_id: "act-benign",
+        content: [
+          {
+            content:
+              "git -C /Users/alice/linger show 5315b7c8bc --stat && git status --short",
+            format: "code",
+          },
+        ],
+        kind: "command",
+        title: "run_command",
+        type: "activity.started",
+      }),
+      makeRecord("2", {
+        status: "waiting_background",
+        type: "status.changed",
+      }),
+    ];
+    const benignSummary = buildWaitingBackgroundSummary(
+      projectedActivities(benignRecords),
+      extractWaitingBackgroundTiming(benignRecords),
+    );
+    expect(benignSummary.fullCommandTooltip).toBe(
+      "git -C ~/linger show 5315b7c8bc --stat && git status --short",
+    );
+    expect(benignSummary.fullCommandTooltip).not.toContain("[REDACTED]");
+  });
 });
 
 describe("Waiting for background command UI integration", () => {

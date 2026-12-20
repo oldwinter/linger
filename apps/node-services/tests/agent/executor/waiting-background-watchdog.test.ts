@@ -328,6 +328,202 @@ describe("WaitingBackgroundWatchdog", () => {
       vi.useRealTimers();
     }
   });
+
+  it("ignores stale timer callbacks that fire after a progress reset, disarm/re-arm, or dispose", () => {
+    let now = 5_000_000;
+    const fired: WaitingBackgroundTimeoutSnapshot[] = [];
+    const scheduled: Array<{
+      id: number;
+      callback: () => void;
+      cleared: boolean;
+    }> = [];
+    let nextId = 0;
+
+    const watchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 60_000,
+      now: () => now,
+      onTimeout: (snapshot) => fired.push(snapshot),
+      setTimer: (callback) => {
+        const handle = { id: ++nextId, callback, cleared: false };
+        scheduled.push(handle);
+        return handle as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: (timer) => {
+        (timer as unknown as { cleared: boolean }).cleared = true;
+      },
+    });
+
+    // Generation 1: enter waiting_background.
+    watchdog.observe({
+      type: "activity.started",
+      activityId: "act-gen",
+      kind: "command",
+      title: "run_command",
+    });
+    watchdog.observe({ type: "status.changed", status: "waiting_background" });
+    expect(scheduled).toHaveLength(1);
+    const firstCallback = scheduled[0]!.callback;
+
+    // Progress event resets timer -> Generation 2.
+    now += 30_000;
+    watchdog.observe({
+      type: "activity.updated",
+      activityId: "act-gen",
+      detail: "still streaming",
+    });
+    expect(scheduled).toHaveLength(2);
+    expect(scheduled[0]!.cleared).toBe(true);
+    const secondCallback = scheduled[1]!.callback;
+
+    // Stale Generation 1 callback fires late -> MUST NOT trigger timeout.
+    now += 10_000;
+    firstCallback();
+    expect(fired).toHaveLength(0);
+    expect(watchdog.waiting).toBe(true);
+
+    // Disarm by leaving waiting_background, then re-enter waiting_background -> Generation 3.
+    watchdog.observe({ type: "status.changed", status: "working" });
+    expect(watchdog.waiting).toBe(false);
+    // Stale callback fired while disarmed -> MUST NOT trigger timeout.
+    secondCallback();
+    expect(fired).toHaveLength(0);
+
+    now += 5_000;
+    watchdog.observe({ type: "status.changed", status: "waiting_background" });
+    expect(scheduled).toHaveLength(3);
+    const thirdCallback = scheduled[2]!.callback;
+
+    // Stale Generation 1 & 2 callbacks fired AFTER re-entering waiting_background -> MUST NOT trigger!
+    firstCallback();
+    secondCallback();
+    expect(fired).toHaveLength(0);
+    expect(watchdog.waiting).toBe(true);
+
+    // Only the active Generation 3 callback triggers timeout once.
+    now += 60_000;
+    thirdCallback();
+    expect(fired).toHaveLength(1);
+
+    // Re-invoking the same callback or earlier callbacks after firing does nothing.
+    thirdCallback();
+    firstCallback();
+    expect(fired).toHaveLength(1);
+
+    // Dispose blocks any late callback on a fresh watchdog as well.
+    const disposedFired: WaitingBackgroundTimeoutSnapshot[] = [];
+    const disposedCallbacks: Array<() => void> = [];
+    const disposedWatchdog = new WaitingBackgroundWatchdog({
+      idleTimeoutMs: 60_000,
+      onTimeout: (snapshot) => disposedFired.push(snapshot),
+      setTimer: (callback) => {
+        disposedCallbacks.push(callback);
+        return {} as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => undefined,
+    });
+    disposedWatchdog.observe({
+      type: "status.changed",
+      status: "waiting_background",
+    });
+    disposedWatchdog.dispose();
+    disposedCallbacks[0]!();
+    expect(disposedFired).toHaveLength(0);
+  });
+
+  it("redacts headers, URL credentials, vendor tokens, flags, env vars, and query secrets in timeout diagnostics", () => {
+    vi.useFakeTimers();
+    try {
+      const secretCases = [
+        {
+          cmd: "curl -H 'Authorization: Bearer tok_header_secret_123' https://api.example.com/v1/jobs",
+          leaked: ["tok_header_secret_123"],
+          kept: ["https://api.example.com/v1/jobs"],
+        },
+        {
+          cmd: 'curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.example.com/v1/basic',
+          leaked: ["dXNlcjpwYXNz"],
+          kept: ["https://api.example.com/v1/basic"],
+        },
+        {
+          cmd: "git clone https://alice:s3cr3tPass@github.com/org/repo.git",
+          leaked: ["alice:s3cr3tPass", "s3cr3tPass"],
+          kept: ["https://[REDACTED]@github.com/org/repo.git"],
+        },
+        {
+          cmd: "curl http://rawurltoken999@internal.example.local/api",
+          leaked: ["rawurltoken999"],
+          kept: ["http://[REDACTED]@internal.example.local/api"],
+        },
+        {
+          cmd: "TOKEN=t1 API_KEY=k2 ACCESS_KEY=a3 gh --token ghp_1234567890abcdef1234567890abcdef1234",
+          leaked: [
+            "t1",
+            "k2",
+            "a3",
+            "ghp_1234567890abcdef1234567890abcdef1234",
+          ],
+          kept: [
+            "TOKEN=[REDACTED]",
+            "API_KEY=[REDACTED]",
+            "ACCESS_KEY=[REDACTED]",
+          ],
+        },
+        {
+          cmd: "curl 'https://api.example.com/x?token=q1&api_key=q2&access_token=q3'",
+          leaked: ["q1", "q2", "q3"],
+          kept: ["api.example.com/x?token=[REDACTED]"],
+        },
+        {
+          cmd: "echo sk-ant-api03-1234567890abcdef xoxb-123456789012-abcdef xapp-1-A123456-7890123-abcdef AIzaSyD1234567890abcdef1234567890abcdef AKIAIOSFODNN7EXAMPLE eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig1234567890",
+          leaked: [
+            "sk-ant-api03-1234567890abcdef",
+            "xoxb-123456789012-abcdef",
+            "xapp-1-A123456-7890123-abcdef",
+            "AIzaSyD1234567890abcdef1234567890abcdef",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9",
+          ],
+          kept: ["[REDACTED]"],
+        },
+      ];
+
+      for (const [index, entry] of secretCases.entries()) {
+        const fired: WaitingBackgroundTimeoutSnapshot[] = [];
+        const watchdog = new WaitingBackgroundWatchdog({
+          idleTimeoutMs: 30_000,
+          onTimeout: (snapshot) => fired.push(snapshot),
+        });
+        watchdog.observe({
+          type: "activity.started",
+          activityId: `act-secret-${index}`,
+          kind: "command",
+          title: "run_command",
+          content: [{ format: "code", label: "Command", content: entry.cmd }],
+        });
+        watchdog.observe({
+          type: "status.changed",
+          status: "waiting_background",
+        });
+        vi.advanceTimersByTime(30_000);
+        expect(fired).toHaveLength(1);
+        const snapshot = fired[0]!;
+        const combined = [
+          snapshot.openActivities[0]?.summary ?? "",
+          snapshot.activityNoticeText,
+          snapshot.detail,
+        ].join("\n");
+        for (const secret of entry.leaked) {
+          expect(combined).not.toContain(secret);
+        }
+        for (const expected of entry.kept) {
+          expect(combined).toContain(expected);
+        }
+        watchdog.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("RunLoop waiting_background idle watchdog integration", () => {

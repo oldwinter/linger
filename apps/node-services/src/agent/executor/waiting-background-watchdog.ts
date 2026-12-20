@@ -1,5 +1,7 @@
+import { redactCommandText } from "@linger/service-kit/command-redaction";
+
 import {
-  formatRuntimeFailureDetail,
+  sanitizeRuntimeFailureDetail,
   type RunActivityContentBlock,
   type RunActivityKind,
   type RunEvent,
@@ -116,6 +118,7 @@ export class WaitingBackgroundWatchdog {
   #waitingSinceMs = 0;
   #lastProgressMs = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
+  #timerGeneration = 0;
   #disposed = false;
   #triggered: WaitingBackgroundTimeoutSnapshot | null = null;
 
@@ -225,10 +228,11 @@ export class WaitingBackgroundWatchdog {
     }
     const isCommand = event.kind === "command" || event.title === "run_command";
     const summary = extractActivitySummary(event.title, event.content);
+    const safeTitle = redactShortSummary(event.title) ?? event.title;
     this.#openActivities.set(event.activityId, {
       activityId: event.activityId,
       kind: event.kind,
-      title: event.title,
+      title: safeTitle,
       isCommand,
       ...(summary ? { summary } : {}),
     });
@@ -246,26 +250,46 @@ export class WaitingBackgroundWatchdog {
 
   #armTimer(): void {
     this.#clearActiveTimer();
+    const generation = ++this.#timerGeneration;
+    let settled = false;
     const timer = this.#setTimer(() => {
+      if (
+        this.#disposed ||
+        this.#triggered !== null ||
+        generation !== this.#timerGeneration ||
+        !this.#waiting
+      ) {
+        return;
+      }
+      settled = true;
       if (this.#timer === timer) {
         this.#timer = null;
       }
-      this.#fire();
+      this.#fire(generation);
     }, this.#idleTimeoutMs);
-    this.#timer = timer;
+    if (!settled && generation === this.#timerGeneration) {
+      this.#timer = timer;
+    }
   }
 
   #clearActiveTimer(): void {
+    this.#timerGeneration += 1;
     if (this.#timer !== null) {
       this.#clearTimer(this.#timer);
       this.#timer = null;
     }
   }
 
-  #fire(): void {
-    if (this.#disposed || !this.#waiting || this.#triggered !== null) {
+  #fire(generation: number): void {
+    if (
+      this.#disposed ||
+      this.#triggered !== null ||
+      generation !== this.#timerGeneration ||
+      !this.#waiting
+    ) {
       return;
     }
+    this.#timerGeneration += 1;
     this.#waiting = false;
     const nowMs = this.#now();
     const idleDurationMs = Math.max(
@@ -358,7 +382,7 @@ function extractCommandFromJsonBlock(raw: string): string | undefined {
 
 function redactShortSummary(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
-  const sanitized = formatRuntimeFailureDetail(raw);
+  const sanitized = sanitizeRuntimeFailureDetail(redactCommandText(raw));
   if (!sanitized) return undefined;
   if (sanitized.length <= COMMAND_SUMMARY_MAX_CHARS) return sanitized;
   return `${sanitized.slice(0, COMMAND_SUMMARY_MAX_CHARS - 3).trimEnd()}...`;
@@ -411,7 +435,7 @@ function buildTimeoutSnapshot(input: {
     );
   }
   const detail =
-    formatRuntimeFailureDetail(detailParts.join("; ")) ??
+    sanitizeRuntimeFailureDetail(redactCommandText(detailParts.join("; "))) ??
     `${subject} timed out after ${durationLabel} with no progress`;
 
   return {
