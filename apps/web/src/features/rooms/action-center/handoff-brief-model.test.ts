@@ -181,9 +181,15 @@ describe("handoff brief model", () => {
   it("retains unresolved standalone decisions and failed runs before the window", () => {
     const oldDecision = {
       card: {
+        card_type: "personal_notice" as const,
         decision_id: "decision-old",
+        decision_owner: human,
+        intent: "decision_requested" as const,
+        kind: "question" as const,
+        requester: agent,
         status: "pending" as const,
         title: "Choose a rollout path",
+        version: 1,
       },
       created_at: "2026-12-19T08:00:00Z",
       decision_id: "decision-old",
