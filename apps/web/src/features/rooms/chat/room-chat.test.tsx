@@ -907,6 +907,11 @@ describe("Room Chat replied Run", () => {
     );
     fireEvent.click(
       screen.getByRole("menuitem", {
+        name: translate(chatMessages.saveAndRoute),
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", {
         name: translate(chatMessages.createIssue),
       }),
     );

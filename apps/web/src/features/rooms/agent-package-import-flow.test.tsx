@@ -46,11 +46,13 @@ describe("Agent export & migration entry points", () => {
     fireEvent.click(createChatBtn);
 
     const menuItems = await screen.findAllByRole("menuitem");
-    expect(menuItems.map((item) => item.textContent)).toEqual([
-      "New helper",
-      "Create Agent",
-      "Create Room",
-    ]);
+    expect(screen.getByRole("menuitem", { name: "New helper" })).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", { name: "Create Agent" }),
+    ).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Create Room" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "New section" })).toBeVisible();
+    expect(menuItems).toHaveLength(4);
     expect(
       menuItems.some((item) => item.textContent?.includes(".linger-agent.zip")),
     ).toBe(false);
@@ -129,7 +131,7 @@ describe("Agent export & migration entry points", () => {
     );
 
     const exportItem = await screen.findByRole("menuitem", {
-      name: "Export Agent…",
+      name: "Export assistant config…",
     });
     expect(exportItem).toBeVisible();
     fireEvent.click(exportItem);

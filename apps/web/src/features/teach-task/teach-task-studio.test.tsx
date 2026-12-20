@@ -466,7 +466,7 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
       screen.getByRole("button", { name: "Add a file or use a tool" }),
     );
     expect(
-      screen.getByRole("menuitem", { name: "Show Assistant How" }),
+      screen.getByRole("menuitem", { name: /Show Assistant How/ }),
     ).toBeVisible();
 
     // 2. Isolated browser toolbar exposes "Show Assistant How" and opens Studio with its URL
