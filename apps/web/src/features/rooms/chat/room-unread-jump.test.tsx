@@ -5,10 +5,17 @@ import { RoomUnreadJump, shouldShowRoomUnreadJump } from "./room-unread-jump";
 
 describe("Jump to new messages", () => {
   it.each([
-    ["the divider is visible", { dividerVisible: true, awayFromLatest: true }],
+    [
+      "the divider is visible",
+      { dividerVisible: true, awayFromLatest: true, initialScrollReady: true },
+    ],
     [
       "the reader is at the latest message",
-      { dividerVisible: false, awayFromLatest: false },
+      {
+        dividerVisible: false,
+        awayFromLatest: false,
+        initialScrollReady: true,
+      },
     ],
     [
       "the initial position is not ready",
