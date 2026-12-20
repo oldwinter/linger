@@ -74,6 +74,10 @@ const KNOWN_DISPLAY_HOSTS = new Set([
   "gateway.discord.gg",
   "cdn.discordapp.com",
   "media.discordapp.net",
+  "slack.com",
+  "files.slack.com",
+  "wss-primary.slack.com",
+  "wss-backup.slack.com",
   "api.soniox.com",
   "stt-rt.soniox.com",
   "backend.composio.dev",
@@ -81,6 +85,10 @@ const KNOWN_DISPLAY_HOSTS = new Set([
 
 const DISCORD_GATEWAY_RESUME_HOST_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.gateway)?\.discord\.gg$/u;
+const SLACK_SOCKET_HOSTS = new Set([
+  "wss-primary.slack.com",
+  "wss-backup.slack.com",
+]);
 
 const IPV4_LITERAL_RE =
   /^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$/u;
@@ -97,7 +105,8 @@ export function sanitizeAirgapTarget(rawUrlOrHost: string): string {
   const clean = host.replace(/^\[|\]$/gu, "").toLowerCase();
   if (
     KNOWN_DISPLAY_HOSTS.has(clean) ||
-    DISCORD_GATEWAY_RESUME_HOST_RE.test(clean)
+    DISCORD_GATEWAY_RESUME_HOST_RE.test(clean) ||
+    SLACK_SOCKET_HOSTS.has(clean)
   ) {
     return clean;
   }

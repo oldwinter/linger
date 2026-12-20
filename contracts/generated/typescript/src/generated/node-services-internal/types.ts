@@ -4087,7 +4087,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat" | "telegram" | "discord" | "feishu";
+    IMChannelProvider: "wechat" | "telegram" | "discord" | "feishu" | "slack";
     InternalIMChannelPairingStartRequest: {
       provider: components["schemas"]["IMChannelProvider"];
     };

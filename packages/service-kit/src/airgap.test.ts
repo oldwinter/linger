@@ -42,6 +42,16 @@ describe("@linger/service-kit/airgap & strict loopback parity", () => {
     }
   });
 
+  it("keeps Slack Socket Mode activity limited to exact official hosts", () => {
+    expect(sanitizeAirgapTarget("wss://wss-primary.slack.com/socket")).toBe(
+      "wss-primary.slack.com",
+    );
+    expect(sanitizeAirgapTarget("wss://wss-backup.slack.com/socket")).toBe(
+      "wss-backup.slack.com",
+    );
+    expect(sanitizeAirgapTarget("wss://wss-evil.slack.com/socket")).toBe("…");
+  });
+
   it("rejects adversarial non-loopback, subdomain, non-canonical, and IPv6 variants", () => {
     const blocked = [
       "",

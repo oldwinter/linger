@@ -5422,16 +5422,16 @@ func (e HubSearchResultHub) Valid() bool {
 
 // Defines values for IMChannelBindingRegion.
 const (
-	IMChannelBindingRegionFeishu IMChannelBindingRegion = "feishu"
-	IMChannelBindingRegionLark   IMChannelBindingRegion = "lark"
+	Feishu IMChannelBindingRegion = "feishu"
+	Lark   IMChannelBindingRegion = "lark"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelBindingRegion enum.
 func (e IMChannelBindingRegion) Valid() bool {
 	switch e {
-	case IMChannelBindingRegionFeishu:
+	case Feishu:
 		return true
-	case IMChannelBindingRegionLark:
+	case Lark:
 		return true
 	default:
 		return false
@@ -5475,6 +5475,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 const (
 	IMChannelProviderDiscord  IMChannelProvider = "discord"
 	IMChannelProviderFeishu   IMChannelProvider = "feishu"
+	IMChannelProviderSlack    IMChannelProvider = "slack"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -5485,6 +5486,8 @@ func (e IMChannelProvider) Valid() bool {
 	case IMChannelProviderDiscord:
 		return true
 	case IMChannelProviderFeishu:
+		return true
+	case IMChannelProviderSlack:
 		return true
 	case IMChannelProviderTelegram:
 		return true
@@ -11452,22 +11455,25 @@ func (e RoomBackgroundTaskStatus) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
-	Discord  RoomChannel = "discord"
-	Imessage RoomChannel = "imessage"
-	Telegram RoomChannel = "telegram"
-	Wechat   RoomChannel = "wechat"
+	RoomChannelDiscord  RoomChannel = "discord"
+	RoomChannelImessage RoomChannel = "imessage"
+	RoomChannelSlack    RoomChannel = "slack"
+	RoomChannelTelegram RoomChannel = "telegram"
+	RoomChannelWechat   RoomChannel = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the RoomChannel enum.
 func (e RoomChannel) Valid() bool {
 	switch e {
-	case Discord:
+	case RoomChannelDiscord:
 		return true
-	case Imessage:
+	case RoomChannelImessage:
 		return true
-	case Telegram:
+	case RoomChannelSlack:
 		return true
-	case Wechat:
+	case RoomChannelTelegram:
+		return true
+	case RoomChannelWechat:
 		return true
 	default:
 		return false

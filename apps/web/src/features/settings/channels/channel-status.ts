@@ -7,6 +7,7 @@ import { channelsMessages } from "../channels.messages";
 import { discordChannelMessages as dm } from "./providers/discord.messages";
 import { telegramChannelMessages as tm } from "./providers/telegram.messages";
 import { feishuChannelMessages as fm } from "./providers/feishu.messages";
+import { slackChannelMessages as sm } from "./providers/slack.messages";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
@@ -31,7 +32,9 @@ export function channelBindingStatusMeta(
       label: t(
         binding.provider === "feishu"
           ? fm.statusAirgapPaused
-          : dm.statusAirgapPaused,
+          : binding.provider === "slack"
+            ? sm.statusAirgapPaused
+            : dm.statusAirgapPaused,
       ),
       tone: "warning",
     };
@@ -48,7 +51,9 @@ export function channelBindingStatusMeta(
         label: t(
           binding.provider === "feishu"
             ? fm.statusPairingLocked
-            : tm.statusPairingLocked,
+            : binding.provider === "slack"
+              ? sm.codeLocked
+              : tm.statusPairingLocked,
         ),
         tone: "danger",
       };
@@ -58,7 +63,9 @@ export function channelBindingStatusMeta(
         label: t(
           binding.provider === "feishu"
             ? fm.statusWaitingPair
-            : tm.statusWaitingPair,
+            : binding.provider === "slack"
+              ? sm.codeNeeded
+              : tm.statusWaitingPair,
         ),
         pending: true,
         tone: "warning",
@@ -69,7 +76,9 @@ export function channelBindingStatusMeta(
         label: t(
           binding.provider === "feishu"
             ? fm.statusCodeExpired
-            : tm.statusCodeExpired,
+            : binding.provider === "slack"
+              ? sm.codeExpired
+              : tm.statusCodeExpired,
         ),
         tone: "warning",
       };
@@ -78,7 +87,9 @@ export function channelBindingStatusMeta(
       label: t(
         binding.provider === "feishu"
           ? fm.statusPairingRequired
-          : tm.statusPairingRequired,
+          : binding.provider === "slack"
+            ? sm.codeNeeded
+            : tm.statusPairingRequired,
       ),
       tone: "warning",
     };
@@ -257,5 +268,48 @@ export function feishuBindingErrorHint(
     binding.runtime_status === "auth_expired"
   )
     return t(fm.errorGeneric);
+  return undefined;
+}
+
+export function slackErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "INVALID_SLACK_CREDENTIALS":
+    case "SLACK_INVALID_TOKEN":
+      return t(sm.errorInvalidCredentials);
+    case "SLACK_MISSING_SCOPE":
+      return t(sm.errorMissingScope);
+    case "SLACK_SOCKET_MODE_DISABLED":
+      return t(sm.errorSocketModeDisabled);
+    case "SLACK_TOKEN_TYPE_MISMATCH":
+      return t(sm.errorTokenTypeMismatch);
+    case "AIRGAP_BLOCKED":
+      return t(sm.errorAirgapBlocked);
+    case "NO_ANOTHER_ME":
+      return t(sm.errorNoAnotherMe);
+    case "SLACK_NETWORK_ERROR":
+      return t(sm.errorNetwork);
+    default:
+      return t(sm.errorGeneric);
+  }
+}
+
+export function slackBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(sm.errorAirgapBlocked);
+  if (binding.runtime_error_code)
+    return slackErrorMessage(binding.runtime_error_code, t);
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired" ||
+    binding.runtime_status === "conflict"
+  )
+    return t(sm.actionFailed);
   return undefined;
 }

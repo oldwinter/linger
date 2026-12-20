@@ -18,6 +18,7 @@ func TestChannelRoomDisplayName(t *testing.T) {
 		{"wechat", "WeChat"},
 		{"telegram", "Telegram"},
 		{"discord", "Discord"},
+		{"slack", "Slack"},
 	}
 	for _, tc := range cases {
 		name, ok := ChannelRoomDisplayName(tc.channel)

@@ -294,15 +294,32 @@ func isDiscordGatewayResumeHost(host string) bool {
 	return true
 }
 
+func isSlackSocketHost(host string) bool {
+	if !strings.HasPrefix(host, "wss-") || !strings.HasSuffix(host, ".slack.com") {
+		return false
+	}
+	prefix := strings.TrimSuffix(strings.TrimPrefix(host, "wss-"), ".slack.com")
+	if len(prefix) == 0 {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // Only fixed service domains and IP addresses are displayable. Arbitrary
 // subdomains may contain tenant identifiers, filenames or opaque secrets.
 func target(host string) string {
 	host = strings.ToLower(host)
 	switch host {
-	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "api.github.com", "api.linear.app", "slack.com", "backend.composio.dev", "huggingface.co", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net":
+	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "api.github.com", "api.linear.app", "slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com", "backend.composio.dev", "huggingface.co", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net":
 		return host
 	}
-	if isDiscordGatewayResumeHost(host) {
+	if isDiscordGatewayResumeHost(host) || isSlackSocketHost(host) {
 		return host
 	}
 	if ip := net.ParseIP(host); ip != nil {
