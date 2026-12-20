@@ -58,7 +58,12 @@ env:
   APPLE_CODESIGN_DARWIN_X64_SHA256: 14ef11bedd51a8d95eafd767939ae96d5900e5a61511bef75bb21db6e7c74140
 
 jobs:
+  preflight-p0-agent-runtime:
+    name: preflight (p0-agent-runtime)
+    uses: ./.github/workflows/p0-agent-runtime-gate.yml
+
   prepare:
+    needs: preflight-p0-agent-runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

@@ -91,7 +91,15 @@ jobs:
       base_version: ${{ inputs.version }}
     secrets: inherit
 
+  preflight-p0-agent-runtime:
+    name: preflight (p0-agent-runtime)
+    if: >-
+      (github.repository == 'simplexai-labs/linger' || (github.event_name == 'workflow_dispatch' && !inputs.publish)) &&
+      !(github.event_name == 'workflow_dispatch' && !inputs.publish && contains(inputs.version, '-v2test'))
+    uses: ./.github/workflows/p0-agent-runtime-gate.yml
+
   prepare:
+    needs: preflight-p0-agent-runtime
     if: >-
       (github.repository == 'simplexai-labs/linger' || (github.event_name == 'workflow_dispatch' && !inputs.publish)) &&
       !(github.event_name == 'workflow_dispatch' && !inputs.publish && contains(inputs.version, '-v2test'))

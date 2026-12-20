@@ -1,0 +1,67 @@
+name: P0 Agent Runtime Gate
+
+# Reusable pre-flight gate invoked by PR CI (`ci.yml`) and release workflows
+# (`release.yml`, `desktop-release.yml`). Runs deterministic, zero-API-key P0
+# checks on both macOS (real Seatbelt OS sandbox matrix + cross-backend daemon
+# Room reply E2E) and Linux (policy checks + cross-backend daemon E2E).
+on:
+  workflow_call: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  p0-agent-runtime-macos:
+    name: P0 agent runtime & Seatbelt (macOS)
+    # Use macos-26-intel (same pool as release.yml) to avoid contended macos-15
+    # arm64 runner acquisition timeouts while still exercising real macOS
+    # /usr/bin/sandbox-exec Seatbelt enforcement.
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: true
+          go-version-file: apps/computer/local-daemon/go.mod
+          pnpm-filters: ". @linger/node-services... @linger/teamhub-cli..."
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}
+          restore-keys: gomod-macOS-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
+            go-p0-agent-runtime-macOS-${{ runner.arch }}-
+      - name: Run P0 Agent Runtime OS Sandbox & Cross-Backend E2E Gate (macOS)
+        run: pnpm test:p0:agent-runtime
+
+  p0-agent-runtime-linux:
+    name: P0 agent runtime & E2E (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: true
+          go-version-file: apps/computer/local-daemon/go.mod
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-Linux-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
+          restore-keys: gomod-Linux-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: go-computer-go-Linux-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-Linux-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
+            go-computer-go-Linux-
+      - name: Run P0 Agent Runtime Policy & Cross-Backend E2E Gate (Linux)
+        run: pnpm test:p0:agent-runtime

@@ -54,6 +54,7 @@ interface WorkflowStep {
 interface WorkflowJob {
   name?: string;
   if?: string;
+  uses?: string;
   "runs-on"?: unknown;
   needs?: string | string[];
   outputs?: Record<string, string>;
@@ -1236,5 +1237,58 @@ describe("Release workflow & packaging static gates", () => {
     );
     expect(matrixJson).toContain("./internal/daemon/...");
     expect(matrixJson).toContain("./internal/linger/mcpproxy/...");
+  });
+
+  it("wires the P0 Agent Runtime OS sandbox & E2E pre-flight gate into PR CI and both release workflows", () => {
+    const p0Gate = readWorkflow(".github/workflows/p0-agent-runtime-gate.yml");
+    expect(p0Gate.on?.workflow_call).toBeDefined();
+    expect(p0Gate.on?.workflow_dispatch).toBeDefined();
+    const macJob = p0Gate.jobs?.["p0-agent-runtime-macos"];
+    const linuxJob = p0Gate.jobs?.["p0-agent-runtime-linux"];
+    expect(macJob && isMacosRunner(macJob)).toBe(true);
+    expect(String(linuxJob?.["runs-on"] ?? "")).toContain("ubuntu");
+    expect((macJob?.steps ?? []).map((s) => s.run ?? "").join("\n")).toContain(
+      "pnpm test:p0:agent-runtime",
+    );
+    expect(
+      (linuxJob?.steps ?? []).map((s) => s.run ?? "").join("\n"),
+    ).toContain("pnpm test:p0:agent-runtime");
+
+    const ciYml = readWorkflow(".github/workflows/ci.yml");
+    expect(ciYml.jobs?.p0_agent_runtime_gate?.uses).toBe(
+      "./.github/workflows/p0-agent-runtime-gate.yml",
+    );
+    expect(ciYml.jobs?.p0_agent_runtime?.needs).toEqual([
+      "changes",
+      "p0_agent_runtime_gate",
+    ]);
+
+    for (const relWorkflow of [
+      ".github/workflows/release.yml",
+      ".github/workflows/desktop-release.yml",
+    ]) {
+      const wf = readWorkflow(relWorkflow);
+      expect(wf.jobs?.["preflight-p0-agent-runtime"]?.uses).toBe(
+        "./.github/workflows/p0-agent-runtime-gate.yml",
+      );
+      const prepareNeeds = wf.jobs?.prepare?.needs;
+      const needsList = Array.isArray(prepareNeeds)
+        ? prepareNeeds
+        : prepareNeeds
+          ? [prepareNeeds]
+          : [];
+      expect(needsList).toContain("preflight-p0-agent-runtime");
+    }
+
+    const gateScriptPath = path.join(
+      repoRoot,
+      "scripts/ci/p0-agent-runtime-gate.sh",
+    );
+    const gateScript = readFileSync(gateScriptPath, "utf8");
+    expect(findUnguardedEmptyArrayExpansions(gateScript)).toEqual([]);
+    const syntax = spawnSync("bash", ["-n", gateScriptPath], {
+      encoding: "utf8",
+    });
+    expect(syntax.status, syntax.stderr).toBe(0);
   });
 });
