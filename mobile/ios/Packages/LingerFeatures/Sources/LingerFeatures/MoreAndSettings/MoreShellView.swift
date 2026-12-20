@@ -121,6 +121,17 @@ public struct MoreShellView: View {
                             store.popMoreNavigation()
                         }
                     )
+                case .terminalsList:
+                    TerminalsListView(store: store)
+                case .terminalDetail(let address, let computerId, let preferConversation):
+                    TerminalDetailView(
+                        store: store,
+                        address: address,
+                        computerId: computerId,
+                        preferConversation: preferConversation
+                    )
+                case .workspaceBrowser(let initialCwd):
+                    WorkspaceBrowserView(store: store, initialCwd: initialCwd)
                 }
             }
         }
@@ -372,14 +383,17 @@ public struct MoreShellView: View {
                     icon: .townFolder,
                     title: TownL10n.string("graphite_device_files", language: language)
                 ) {
-                    store.showToast(TownL10n.string("graphite_device_files", language: language))
+                    store.openWorkspaceBrowser()
                 }
                 TownHairline(startInset: 38)
                 workspaceRow(
                     icon: .townTerminal,
-                    title: TownL10n.string("terminals_title", language: language)
+                    title: TownL10n.string("terminals_title", language: language),
+                    detail: store.core.blockedTerminalCount > 0
+                        ? "\(store.core.blockedTerminalCount)"
+                        : nil
                 ) {
-                    store.selectTab(.live)
+                    store.openTerminals()
                 }
             }
         }

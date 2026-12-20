@@ -65,6 +65,10 @@ public enum DeepLinkDestination: Equatable, Sendable {
     case room(String)
     case helpers
     case helper(String)
+    case search(String)
+    case document(String)
+    case terminals
+    case workspace(String?)
 }
 
 /// Fast client-side destination extraction matching Android `DeepLinkRoutes`.
@@ -103,6 +107,16 @@ public enum DeepLinkRoutes {
         case "helper":
             guard segments.count >= 2, !segments[1].isEmpty else { return .none }
             return .helper(segments[1])
+        case "search":
+            let query = segments.count >= 2 ? segments[1] : ""
+            return .search(query)
+        case "doc", "document":
+            guard segments.count >= 2, !segments[1].isEmpty else { return .none }
+            return .document(segments[1])
+        case "terminals":
+            return .terminals
+        case "workspace":
+            return .workspace(segments.count >= 2 ? segments[1] : nil)
         default:
             return .none
         }
