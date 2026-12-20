@@ -249,22 +249,211 @@ describe("dream-curation-model pure functions", () => {
     expect(cleanLone).not.toContain("\uFFFD");
   });
 
-  it("redacts obvious accidental credential tokens while preserving normal prose", () => {
-    const normal = "Nightly curation: distilled 4 workspace takeaways";
-    expect(sanitizeDreamExcerpt(normal)).toBe(normal);
+  it("redacts glued env vars, header assignments, standalone prefixes, JWTs, and PEM private keys", () => {
+    const gluedCases: readonly [string, string][] = [
+      ["OPENAI_API_KEY=sk-proj-1234567890abcdef", "sk-proj"],
+      ['OPENAI_API_KEY="sk-proj-1234567890abcdef"', "sk-proj"],
+      ["GITHUB_TOKEN=ghp_1234567890abcdef123456", "ghp_"],
+      ["AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"],
+      ["DB_PASSWORD=hunter2_secret", "hunter2_secret"],
+      ["(DB_PASSWORD=hunter2_secret)", "hunter2_secret"],
+      ["MY_SECRET=super_secret_val_999", "super_secret_val_999"],
+      ["X-Custom:sk-proj-1234567890abcdef", "sk-proj"],
+    ];
+    for (const [input, secretFragment] of gluedCases) {
+      const sanitized = sanitizeDreamExcerpt(`Saved ${input} note`);
+      expect(sanitized).toContain("[redacted]");
+      expect(sanitized).not.toContain(secretFragment);
+    }
 
-    expect(
-      sanitizeDreamExcerpt("Auth header Bearer eyJhbGciOiJIUzI1NiJ9_secret ok"),
-    ).toBe("Auth header Bearer [redacted] ok");
-    expect(
-      sanitizeDreamExcerpt("Key sk-proj-1234567890abcdef leaked here"),
-    ).toBe("Key [redacted] leaked here");
-    expect(sanitizeDreamExcerpt("Token ghp_1234567890abcdef123456")).toBe(
-      "Token [redacted]",
+    const standaloneSecrets = [
+      "sk-proj-1234567890abcdef",
+      "sk_live_1234567890abcdef",
+      "rk_live_1234567890abcdef",
+      "pk_live_1234567890abcdef",
+      "ghp_1234567890abcdef123456",
+      "gho_1234567890abcdef123456",
+      "ghu_1234567890abcdef123456",
+      "ghs_1234567890abcdef123456",
+      "ghr_1234567890abcdef123456",
+      "github_pat_11ABCDEF0123456789",
+      "glpat-1234567890abcdef",
+      "AKIAIOSFODNN7EXAMPLE",
+      "ASIAIOSFODNN7EXAMPLE",
+      "npm_1234567890abcdef123456",
+      "whsec_1234567890abcdef123456",
+      "xoxb-1234567890-abcdef",
+      "xoxp-1234567890-abcdef",
+      "AIzaSyD-1234567890abcdef",
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.signature",
+    ];
+    for (const secret of standaloneSecrets) {
+      const sanitized = sanitizeDreamExcerpt(`Found ${secret} in note`);
+      expect(sanitized).toBe("Found [redacted] in note");
+      expect(sanitized).not.toContain(secret.slice(0, 8));
+    }
+
+    const pemInput =
+      "Key -----BEGIN PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj -----END PRIVATE KEY----- done";
+    const pemSanitized = sanitizeDreamExcerpt(pemInput);
+    expect(pemSanitized).toBe("Key [redacted] done");
+    expect(pemSanitized).not.toContain("BEGIN PRIVATE KEY");
+    expect(pemSanitized).not.toContain("MIIEvQ");
+
+    const pemNoEnd =
+      "-----BEGIN RSA PRIVATE KEY----- MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj";
+    const pemNoEndSanitized = sanitizeDreamExcerpt(pemNoEnd);
+    expect(pemNoEndSanitized).toBe("[redacted]");
+    expect(pemNoEndSanitized).not.toContain("BEGIN");
+    expect(pemNoEndSanitized).not.toContain("MIIEvQ");
+  });
+
+  it("redacts multi-protocol Authorization headers, short Bearer tokens, and space-separated sensitive pairs", () => {
+    const authCases: readonly [string, string][] = [
+      ["Authorization: Bearer abcdef1", "abcdef1"],
+      ["Authorization : Bearer abcdef1", "abcdef1"],
+      ["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+      ["Authorization: Token tok_123456", "tok_123456"],
+      ["Authorization: Digest username=admin", "username=admin"],
+      ["Authorization: OAuth oauth_tok_123", "oauth_tok_123"],
+      ["Authorization: ApiKey key_123456", "key_123456"],
+      [
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261220/us-east-1/s3/aws4_request, Signature=deadbeef1234",
+        "AKIAIOSFODNN7EXAMPLE",
+      ],
+      ["Bearer abcdef1", "abcdef1"],
+      ["Auth header Bearer eyJhbGciOiJIUzI1NiJ9_secret ok", "eyJhbGci"],
+    ];
+    for (const [input, secretFragment] of authCases) {
+      const sanitized = sanitizeDreamExcerpt(input);
+      expect(sanitized).toContain("[redacted]");
+      expect(sanitized).not.toContain(secretFragment);
+    }
+
+    const spacedPairs: readonly [string, string][] = [
+      ["api_key: mykey_12345", "mykey_12345"],
+      ["password: hunter2_secret", "hunter2_secret"],
+      ["token: tok_99999", "tok_99999"],
+      ["secret: sec_99999", "sec_99999"],
+      ["x-api-key: key_999", "key_999"],
+      ["x-auth-token: tok_888", "tok_888"],
+      ["private_key: priv_777", "priv_777"],
+      ["client_secret: csec_666", "csec_666"],
+      ["api_key = mykey_12345", "mykey_12345"],
+    ];
+    for (const [input, secretFragment] of spacedPairs) {
+      const sanitized = sanitizeDreamExcerpt(`Check ${input} ok`);
+      expect(sanitized).toContain("[redacted]");
+      expect(sanitized).not.toContain(secretFragment);
+    }
+  });
+
+  it("redacts URL embedded credentials, colon-less PAT URLs, query params, and fragments", () => {
+    const urlCases: readonly [string, string][] = [
+      ["https://admin:superpass123@db.acme.example/export", "superpass123"],
+      [
+        "https://ghp_1234567890abcdef@github.com/org/repo.git",
+        "ghp_1234567890abcdef",
+      ],
+      [
+        "https://glpat-1234567890abcdef@gitlab.com/org/repo.git",
+        "glpat-1234567890abcdef",
+      ],
+      ["https://api.example.com/hook?key=whsec_1234567890", "whsec_1234567890"],
+      [
+        "https://api.example.com/v1?auth=eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.sig",
+        "eyJhbGci",
+      ],
+      ["https://app.example.com/cb#access_token=topsecret999", "topsecret999"],
+      [
+        "https://api.example.com/v1?token=sk-proj-abc%2Fdef123456",
+        "sk-proj-abc",
+      ],
+      ["https://api.example.com/v1?auth=Bearer%20abcdef1", "abcdef1"],
+      [
+        "[export](https://admin:superpass123@db.acme.example/export)",
+        "superpass123",
+      ],
+    ];
+    for (const [input, secretFragment] of urlCases) {
+      const sanitized = sanitizeDreamExcerpt(`Link ${input} saved`);
+      expect(sanitized).toBe("Link [redacted] saved");
+      expect(sanitized).not.toContain(secretFragment);
+    }
+  });
+
+  it("never leaks half-secrets across the maxCodePoints truncation boundary", () => {
+    const urlBoundary = sanitizeDreamExcerpt(
+      `${"A".repeat(78)} https://admin:superpass123@db.acme.example/export`,
+      96,
     );
-    expect(sanitizeDreamExcerpt("Hook whsec_1234567890abcdef123456")).toBe(
-      "Hook [redacted]",
+    expect(urlBoundary).not.toContain("super");
+    expect(urlBoundary).not.toContain("sup");
+    expect(urlBoundary).not.toContain("admin:");
+
+    const tightUrlBoundary = sanitizeDreamExcerpt(
+      `${"A".repeat(90)} https://admin:superpass123@db.acme.example/export`,
+      96,
     );
+    expect(tightUrlBoundary).not.toContain("http");
+    expect(tightUrlBoundary).not.toContain("admin");
+    expect(tightUrlBoundary).not.toContain("sup");
+    expect(tightUrlBoundary.endsWith("\u2026")).toBe(true);
+
+    const authBoundary = sanitizeDreamExcerpt(
+      `${"A".repeat(76)} Authorization: Bearer supersecret99`,
+      96,
+    );
+    expect(authBoundary).not.toContain("super");
+
+    const spacedKeyBoundary = sanitizeDreamExcerpt(
+      `${"A".repeat(82)} api_key: supersecret99`,
+      96,
+    );
+    expect(spacedKeyBoundary).not.toContain("super");
+
+    const gluedBoundary = sanitizeDreamExcerpt(
+      `${"A".repeat(82)} OPENAI_API_KEY=sk-proj-secret999999`,
+      96,
+    );
+    expect(gluedBoundary).not.toContain("sk-proj");
+    expect(gluedBoundary).not.toContain("secret");
+  });
+
+  it("preserves benign config pairs, emails, SSH URLs, and normal snapshot notes with zero false positives", () => {
+    const safeInputs = [
+      "mode=strict",
+      "timeout=30s",
+      "port=8080",
+      "https://example.com?contact=alice@acme.example",
+      "ssh://git@github.com/org/repo.git",
+      "alice@acme.example",
+      "Nightly consolidation of 4 project notes",
+      "Nightly curation: consolidated design token guidelines",
+    ];
+    for (const input of safeInputs) {
+      expect(sanitizeDreamExcerpt(input)).toBe(input);
+    }
+  });
+
+  it("runs sanitizeDreamExcerpt in linear O(n) time on 50,000-char adversarial inputs", () => {
+    const oversizedUrl = `https://admin:pass@${"a".repeat(50_000)}.example`;
+    const oversizedAssignment = `OPENAI_API_KEY=${"x".repeat(50_000)}`;
+    const oversizedPem = `-----BEGIN PRIVATE KEY----- ${"MIIEvQIB".repeat(6000)} -----END PRIVATE KEY-----`;
+    const oversizedParams = `https://api.example.com/v1?${"a=1&".repeat(12_000)}token=secret999`;
+
+    const start = performance.now();
+    const r1 = sanitizeDreamExcerpt(oversizedUrl, 96);
+    const r2 = sanitizeDreamExcerpt(oversizedAssignment, 96);
+    const r3 = sanitizeDreamExcerpt(oversizedPem, 96);
+    const r4 = sanitizeDreamExcerpt(oversizedParams, 96);
+    const elapsed = performance.now() - start;
+
+    expect(elapsed).toBeLessThan(50);
+    expect(r1).toBe("[redacted]");
+    expect(r2).toBe("[redacted]");
+    expect(r3).toBe("[redacted]");
+    expect(r4).toBe("[redacted]");
   });
 
   it("validates recovery trigger query parameters strictly against the allowlist", () => {
