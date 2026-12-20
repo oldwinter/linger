@@ -1011,7 +1011,6 @@ describe("Library Documents", () => {
     const { router } = renderTree(runtime);
 
     await chooseNodeAction("Plans", "New page");
-    fireEvent.click(await screen.findByRole("menuitem", { name: "md" }));
 
     await waitFor(() =>
       expect(router.state.location.pathname).toMatch(/\/documents\/document-/u),
@@ -1074,20 +1073,25 @@ describe("Library Documents", () => {
     );
   });
 
-  it("offers Markdown but no native HTML creation in folders", async () => {
+  it("creates Markdown directly without a native HTML creation path", async () => {
     const runtime = await signedInRuntime();
     seedFolder(runtime, "native-html-parent", { name: "HTML Plans" });
+    const created = seedNativeDocument(runtime, "native-html-created");
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/documents",
+      () => created,
+    );
     const uploadWiki = vi.spyOn(runtime.client, "uploadPersonalWikiDocument");
     renderTree(runtime);
 
     await chooseNodeAction("HTML Plans", "New page");
-    expect(await screen.findByRole("menuitem", { name: "md" })).toBeVisible();
     expect(
-      screen.queryByRole("menuitem", { name: "html" }),
+      screen.queryByRole("menuitem", { name: "md" }),
     ).not.toBeInTheDocument();
     expect(
       runtime.server.requestsTo("POST", "/v0/tenants/{tenantId}/documents"),
-    ).toHaveLength(0);
+    ).toHaveLength(1);
     expect(
       runtime.server.requestsTo(
         "POST",
@@ -2702,7 +2706,16 @@ describe("Library Documents", () => {
         expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
         return;
       }
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+      const deleteItem = await screen.findByRole("menuitem", {
+        name: "Delete",
+      });
+      expect(deleteItem).toHaveClass("text-destructive");
+      expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
+      expect(deleteItem.previousElementSibling).toHaveAttribute(
+        "role",
+        "separator",
+      );
+      fireEvent.click(deleteItem);
       expect(trash).not.toHaveBeenCalled();
       expect(
         screen.getByRole("dialog", { name: "Delete Document?" }),

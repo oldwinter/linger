@@ -1009,7 +1009,9 @@ function renderSharedTreeLevel(input: {
               ...(document.capabilities?.delete
                 ? [
                     {
+                      danger: true,
                       icon: <Icon icon={Delete02Icon} size={14} />,
+                      separatorBefore: true,
                       voiceRisk: "never" as const,
                       label: input.t(commonMessages.delete),
                       onSelect: () => input.onTrashDocument(document),

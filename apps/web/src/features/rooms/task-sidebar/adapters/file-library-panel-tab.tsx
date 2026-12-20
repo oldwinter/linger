@@ -13,7 +13,6 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { dateTimeFormat } from "@/lib/date-format";
 
-import { ActionMenu } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
@@ -229,18 +228,16 @@ function FileLibraryRow({
           onDownload={() => download.start?.()}
           state={download.state}
         />
-        <ActionMenu
-          buttonClassName="workspace-file-action"
-          items={[
-            {
-              disabled: busy,
-              icon: <Icon icon={Copy01Icon} size={14} />,
-              label: t(m.copyLink),
-              onSelect: onCopyLink,
-            },
-          ]}
-          label={t(m.actionsFor, { name: filename })}
-        />
+        <button
+          aria-label={t(m.actionsFor, { name: filename })}
+          className="workspace-file-action"
+          disabled={busy}
+          onClick={onCopyLink}
+          title={t(m.copyLink)}
+          type="button"
+        >
+          <Icon icon={Copy01Icon} size={14} />
+        </button>
         <div className="pointer-events-none absolute inset-x-0 bottom-0 overflow-hidden rounded-b-lg">
           <FileDownloadProgressBar filename={filename} state={download.state} />
         </div>

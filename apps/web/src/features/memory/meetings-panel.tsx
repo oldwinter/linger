@@ -6,7 +6,6 @@ import {
   Delete02Icon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
-import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -510,27 +509,21 @@ export function MeetingsPanel({
                                     </span>
                                   ) : null}
                                 </Link>
-                                <ActionMenu
-                                  buttonClassName="workspace-file-action"
-                                  items={[
-                                    {
-                                      danger: true,
-                                      icon: (
-                                        <Icon icon={Delete02Icon} size={16} />
-                                      ),
-                                      label: t(m.deleteMeeting),
-                                      onSelect: (close) => {
-                                        close();
-                                        setDeleting({
-                                          captureId: meeting.captureId,
-                                          name,
-                                        });
-                                      },
-                                      voiceRisk: "never",
-                                    },
-                                  ]}
-                                  label={t(m.actionsFor, { name })}
-                                />
+                                <button
+                                  aria-label={t(m.actionsFor, { name })}
+                                  className="workspace-file-action"
+                                  data-voice-risk="never"
+                                  onClick={() => {
+                                    setDeleting({
+                                      captureId: meeting.captureId,
+                                      name,
+                                    });
+                                  }}
+                                  title={t(m.deleteMeeting)}
+                                  type="button"
+                                >
+                                  <Icon icon={Delete02Icon} size={16} />
+                                </button>
                               </li>
                             );
                           })}

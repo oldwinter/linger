@@ -29,6 +29,8 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 | Wake / Watch / Pause / Enable (Automation) | 唤醒 / 监听 / 暂停 / 启用         | Automation lifecycle verbs                                           |
 | Research Analyst / Code Reviewer           | 研究分析员 / 代码审查员           | Starter Agent names                                                  |
 | New Agent                                  | 新 Agent                          | Default name of a blank general Agent                                |
+| Action menu / menu section                 | 操作菜单 / 菜单分组               | Context actions and their optional labeled groups                    |
+| Shortcut / danger action                   | 快捷键 / 危险操作                 | Keyboard hint and destructive action terminology in menus            |
 
 ## Style
 

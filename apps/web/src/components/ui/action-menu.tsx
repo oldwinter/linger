@@ -39,6 +39,7 @@ export interface ActionMenuItem {
   label: string;
   onSelect?: (close: () => void) => void;
   separatorBefore?: boolean;
+  shortcut?: string;
   title?: string;
   trailing?: ReactNode;
   /**
@@ -47,6 +48,12 @@ export interface ActionMenuItem {
    * out of spoken commands.
    */
   voiceRisk?: "confirm" | "never";
+}
+
+export interface MenuSection {
+  danger?: boolean;
+  items: ActionMenuItem[];
+  label?: string;
 }
 
 export function ActionMenu({
@@ -65,9 +72,10 @@ export function ActionMenu({
   iconClassName = "flex size-4 shrink-0 items-center justify-center",
   itemClassName = "flex min-h-9 w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-50",
   items,
+  sections,
   label,
   menuClassName = "app-popover-card fixed z-[100] w-[232px] p-1",
-  separatorClassName = "-mx-1 my-1",
+  separatorClassName = "-mx-1 my-1 border-t border-border/60",
   trigger = <Icon icon={MoreHorizontalIcon} size={16} />,
   "data-voice-risk": triggerVoiceRisk,
 }: {
@@ -86,9 +94,10 @@ export function ActionMenu({
   placement?: MenuPlacement;
   iconClassName?: string;
   itemClassName?: string;
-  items: ActionMenuItem[];
+  items?: ActionMenuItem[];
   label: string;
   menuClassName?: string;
+  sections?: MenuSection[];
   separatorClassName?: string;
   trigger?: ReactNode;
   /** What Voice Mode risks by clicking the trigger, as `data-voice-risk`. */
@@ -119,6 +128,8 @@ export function ActionMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const menuSections = normalizeMenuSections(items ?? [], sections);
+  const menuItems = menuSections.flatMap((section) => section.items);
 
   function cancelHoverClose() {
     if (hoverCloseTimer.current !== undefined) {
@@ -150,7 +161,7 @@ export function ActionMenu({
         !submenuRef.current?.contains(document.activeElement)
       )
         closeMenu();
-    }, 150);
+    }, 300);
   }
   useEffect(() => () => cancelHoverClose(), []);
 
@@ -204,7 +215,7 @@ export function ActionMenu({
   }, [open, placement, followAnchor, anchorPoint]);
 
   useEffect(() => {
-    itemRefs.current.length = items.length;
+    itemRefs.current.length = menuItems.length;
     if (!open || !focusOnOpen) return;
     const active = document.activeElement;
     if (
@@ -221,7 +232,7 @@ export function ActionMenu({
         ? preferred
         : itemRefs.current.find((item) => item && !item.disabled);
     target?.focus({ preventScroll: true });
-  }, [open, focusOnOpen, initialFocusIndex, items.length]);
+  }, [open, focusOnOpen, initialFocusIndex, menuItems.length]);
 
   useEffect(() => {
     if (!open || activeSubmenu === null || submenuFocusSeq === 0) return;
@@ -347,9 +358,9 @@ export function ActionMenu({
     enabled[next]?.focus();
   }
 
-  const hasIcons = items.some((item) => item.icon !== undefined);
+  const hasIcons = menuItems.some((item) => item.icon !== undefined);
   const submenuItems =
-    activeSubmenu === null ? undefined : items[activeSubmenu]?.children;
+    activeSubmenu === null ? undefined : menuItems[activeSubmenu]?.children;
 
   return (
     <>
@@ -426,35 +437,71 @@ export function ActionMenu({
                       {renderHeader ? renderHeader(closeMenu) : header}
                     </div>
                   ) : null}
-                  {items.map((item, index) => (
-                    <ActionMenuItemButton
-                      className={itemClassName}
-                      hasIcons={hasIcons}
-                      iconClassName={iconClassName}
-                      item={item}
-                      key={item.id ?? item.label}
-                      onHoverFocus={focusHoveredItem}
-                      onOpenSubmenu={(focusFirstChild) => {
-                        setActiveSubmenu(index);
-                        setSubmenuFocusSeq((seq) =>
-                          focusFirstChild ? seq + 1 : 0,
-                        );
-                      }}
-                      onSelect={() => selectItem(item, true)}
-                      ref={(node) => {
-                        itemRefs.current[index] = node;
-                      }}
-                      separatorClassName={separatorClassName}
-                      submenuOpen={activeSubmenu === index}
-                    />
-                  ))}
+                  {menuSections.map((section, sectionIndex) => {
+                    const firstItemIndex = menuSections
+                      .slice(0, sectionIndex)
+                      .reduce(
+                        (count, previous) => count + previous.items.length,
+                        0,
+                      );
+                    const hasItems = section.items.length > 0;
+                    if (!hasItems) return null;
+                    return (
+                      <div
+                        aria-label={section.label}
+                        key={section.label ?? `section-${sectionIndex}`}
+                        role={section.label ? "group" : undefined}
+                      >
+                        {sectionIndex > 0 ? (
+                          <div
+                            className={separatorClassName}
+                            role="separator"
+                          />
+                        ) : null}
+                        {section.label ? (
+                          <div className="px-2 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                            {section.label}
+                          </div>
+                        ) : null}
+                        {section.items.map((item, itemIndex) => {
+                          const index = firstItemIndex + itemIndex;
+                          return (
+                            <ActionMenuItemButton
+                              className={itemClassName}
+                              hasIcons={hasIcons}
+                              iconClassName={iconClassName}
+                              item={item}
+                              key={item.id ?? `${sectionIndex}-${item.label}`}
+                              onCloseSubmenu={() => {
+                                setActiveSubmenu(null);
+                                setSubmenuFocusSeq(0);
+                              }}
+                              onHoverFocus={focusHoveredItem}
+                              onOpenSubmenu={(focusFirstChild) => {
+                                setActiveSubmenu(index);
+                                setSubmenuFocusSeq((seq) =>
+                                  focusFirstChild ? seq + 1 : 0,
+                                );
+                              }}
+                              onSelect={() => selectItem(item, true)}
+                              ref={(node) => {
+                                itemRefs.current[index] = node;
+                              }}
+                              separatorClassName={separatorClassName}
+                              submenuOpen={activeSubmenu === index}
+                            />
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
               {submenuItems ? (
                 <ActionSubmenu
                   anchor={itemRefs.current[activeSubmenu ?? -1] ?? null}
                   items={submenuItems}
-                  label={items[activeSubmenu ?? -1]?.label}
+                  label={menuItems[activeSubmenu ?? -1]?.label}
                   onBack={() => {
                     const parentIndex = activeSubmenu;
                     setActiveSubmenu(null);
@@ -479,6 +526,16 @@ export function ActionMenu({
         : null}
     </>
   );
+}
+
+function normalizeMenuSections(
+  items: ActionMenuItem[],
+  sections?: MenuSection[],
+): MenuSection[] {
+  if (!sections?.length) return [{ items }];
+  const regular = sections.filter((section) => !section.danger);
+  const danger = sections.filter((section) => section.danger);
+  return [...regular, ...danger];
 }
 
 function isViewportScrollTarget(target: EventTarget | null): boolean {
@@ -568,6 +625,7 @@ function ActionMenuItemButton({
   hasIcons,
   iconClassName,
   item,
+  onCloseSubmenu,
   onHoverFocus,
   onOpenSubmenu,
   onSelect,
@@ -579,6 +637,7 @@ function ActionMenuItemButton({
   hasIcons: boolean;
   iconClassName: string;
   item: ActionMenuItem;
+  onCloseSubmenu: () => void;
   onHoverFocus: (target: HTMLButtonElement) => void;
   onOpenSubmenu: (focusFirstChild: boolean) => void;
   onSelect: () => void;
@@ -623,6 +682,7 @@ function ActionMenuItemButton({
         onPointerEnter={(event) => {
           if (event.pointerType !== "touch") onHoverFocus(event.currentTarget);
           if (item.children) onOpenSubmenu(false);
+          else onCloseSubmenu();
         }}
         aria-checked={item.checked}
         ref={ref}
@@ -643,6 +703,14 @@ function ActionMenuItemButton({
             <span className="min-w-0 truncate" title={item.label}>
               {item.label}
             </span>
+            {item.shortcut ? (
+              <kbd
+                aria-label={`Keyboard shortcut ${item.shortcut}`}
+                className="ml-auto shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              >
+                {item.shortcut}
+              </kbd>
+            ) : null}
             {!item.children && item.trailing ? (
               <span className="ml-auto shrink-0">{item.trailing}</span>
             ) : null}
@@ -744,7 +812,7 @@ function ActionSubmenu({
     // eslint-disable-next-line jsx-a11y/interactive-supports-focus -- composite widget: focus is managed on its child items
     <div
       aria-label={label}
-      className="app-popover-card workspace-scrollbar fixed z-[101] max-h-[min(28rem,calc(100dvh-16px))] w-[180px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain p-1"
+      className="app-popover-card workspace-scrollbar fixed z-[101] max-h-[min(28rem,calc(100dvh-16px))] min-w-[200px] max-w-[280px] overflow-y-auto overscroll-contain p-1"
       onKeyDown={(event) => {
         if (event.key === "ArrowLeft" || event.key === "Escape") {
           event.preventDefault();
@@ -799,9 +867,33 @@ function ActionSubmenu({
                 {child.icon}
               </span>
             ) : null}
-            <span className="min-w-0 flex-1 truncate" title={child.label}>
-              {child.label}
+            <span className="min-w-0 flex-1">
+              <span className="block min-w-0 truncate" title={child.label}>
+                {child.label}
+              </span>
+              {child.description ? (
+                <span
+                  className={`block truncate text-[11px] leading-4 ${
+                    child.descriptionTone === "danger"
+                      ? "text-app-danger"
+                      : "text-muted-foreground"
+                  }`}
+                  role={
+                    child.descriptionTone === "danger" ? "alert" : undefined
+                  }
+                >
+                  {child.description}
+                </span>
+              ) : null}
             </span>
+            {child.shortcut ? (
+              <kbd
+                aria-label={`Keyboard shortcut ${child.shortcut}`}
+                className="ml-auto shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+              >
+                {child.shortcut}
+              </kbd>
+            ) : null}
             {child.trailing ? (
               <span className="ml-auto flex shrink-0 items-center text-muted-foreground">
                 {child.trailing}

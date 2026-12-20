@@ -21,6 +21,75 @@ describe("ActionMenu", () => {
     );
   });
 
+  it("draws visible separators and renders labeled sections with danger sections last", () => {
+    render(
+      <ActionMenu
+        label="Actions"
+        sections={[
+          { label: "General", items: [{ label: "Rename" }] },
+          { danger: true, label: "Danger zone", items: [{ label: "Delete" }] },
+          { label: "More", items: [{ label: "Duplicate" }] },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+    const menu = screen.getByRole("menu", { name: "Actions" });
+    expect(screen.getByRole("group", { name: "General" })).toBeVisible();
+    expect(screen.getByRole("group", { name: "Danger zone" })).toBeVisible();
+    expect(screen.getByRole("group", { name: "More" })).toBeVisible();
+    expect(
+      Array.from(menu.querySelectorAll('[role="menuitem"]')).map(
+        (item) => item.textContent,
+      ),
+    ).toEqual(["Rename", "Duplicate", "Delete"]);
+    expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(2);
+    expect(menu.querySelector('[role="separator"]')).toHaveClass("border-t");
+  });
+
+  it("exposes shortcuts as right-aligned kbd badges", () => {
+    render(
+      <ActionMenu
+        label="Actions"
+        items={[{ label: "Rename", shortcut: "⌘R" }]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+    const item = screen.getByRole("menuitem", {
+      name: /Rename.*Keyboard shortcut ⌘R/,
+    });
+    const shortcut = item.querySelector("kbd");
+    expect(shortcut).toHaveAttribute("aria-label", "Keyboard shortcut ⌘R");
+    expect(shortcut).toHaveTextContent("⌘R");
+    expect(shortcut).toHaveClass("ml-auto");
+  });
+
+  it("keeps submenu descriptions and width constraints while closing on a normal parent hover", async () => {
+    render(
+      <ActionMenu
+        label="Actions"
+        items={[
+          {
+            children: [{ description: "A markdown document", label: "md" }],
+            label: "New file",
+          },
+          { label: "Rename" },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Actions" }));
+    const submenuParent = screen.getByRole("menuitem", { name: "New file" });
+    fireEvent.pointerEnter(submenuParent, { pointerType: "mouse" });
+    const submenu = await screen.findByRole("menu", { name: "New file" });
+    expect(submenu).toHaveClass("min-w-[200px]", "max-w-[280px]");
+    expect(within(submenu).getByText("A markdown document")).toBeVisible();
+
+    fireEvent.pointerEnter(screen.getByRole("menuitem", { name: "Rename" }), {
+      pointerType: "mouse",
+    });
+    expect(screen.queryByRole("menu", { name: "New file" })).toBeNull();
+  });
+
   it("keeps hover menus reachable without stealing focus and closes after leaving", async () => {
     render(
       <>
