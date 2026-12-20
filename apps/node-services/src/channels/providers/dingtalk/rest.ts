@@ -29,6 +29,7 @@ import {
   DingTalkPermanentError,
   dingTalkApiUrl,
   dingTalkResponseError,
+  dingTalkResponseMessage,
   dingTalkResponseOk,
   dingTalkResponseRejected,
   sanitizeDingTalkMessage,
@@ -156,10 +157,40 @@ function mapPermanentRequestError(
   )
     return undefined;
   const code = error.dingTalkCode ?? "";
-  if (
-    error.httpStatus === 401 ||
-    /auth|unauthor|invalid.?token|invalid.?credential/iu.test(code)
-  )
+  const normalizedCode = code.trim().toLowerCase();
+  const oauthPermanentCodes = new Set([
+    "invalidclientidorsecret",
+    "invalid_client",
+    "unauthorized_client",
+    "invalidappkey",
+    "invalid_app_key",
+    "app_not_found",
+    "invalid_client_id_or_secret",
+  ]);
+  if (phase === "oauth") {
+    if (error.httpStatus === 401)
+      return new DingTalkPermanentError(
+        "DINGTALK_INVALID_CREDENTIALS",
+        "DingTalk rejected the Client ID or Client Secret.",
+        knownSecrets,
+      );
+    if (error.httpStatus === 403)
+      return new DingTalkPermanentError(
+        "DINGTALK_PERMISSION_DENIED",
+        "DingTalk denied Stream permission. Enable the bot and Stream mode in the Open Platform.",
+        knownSecrets,
+      );
+    if (error.httpStatus === 400 && oauthPermanentCodes.has(normalizedCode))
+      return new DingTalkPermanentError(
+        normalizedCode.includes("app")
+          ? "DINGTALK_CONFIG_INVALID"
+          : "DINGTALK_INVALID_CREDENTIALS",
+        "DingTalk rejected the Stream app configuration.",
+        knownSecrets,
+      );
+    return undefined;
+  }
+  if (error.httpStatus === 401 || /auth|unauthor|invalid.?token/iu.test(code))
     return new DingTalkPermanentError(
       "DINGTALK_INVALID_CREDENTIALS",
       "DingTalk rejected the Client ID or Client Secret.",
@@ -174,15 +205,7 @@ function mapPermanentRequestError(
       "DingTalk denied Stream permission. Enable the bot and Stream mode in the Open Platform.",
       knownSecrets,
     );
-  if (
-    (phase === "gateway" && error.httpStatus === 400) ||
-    /config|invalid.?param|invalid.?request/iu.test(code) ||
-    (phase === "oauth" &&
-      error.httpStatus === 400 &&
-      /credential|invalid.?client|invalid.?secret|client.?id|client.?secret|app.?key|app.?secret/iu.test(
-        code,
-      ))
-  )
+  if (error.httpStatus === 400)
     return new DingTalkPermanentError(
       "DINGTALK_CONFIG_INVALID",
       "DingTalk rejected the Stream app configuration.",
@@ -302,7 +325,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
         dingTalkCode: code,
         retryAfterSec: retryAfterSeconds(response),
         message: safeMessage(
-          dingTalkResponseError(envelope),
+          dingTalkResponseMessage(envelope),
           "DingTalk rejected the request.",
           options.knownSecrets,
         ),
@@ -483,9 +506,23 @@ function diagnostic(error: unknown): {
   if (error instanceof DingTalkPermanentError)
     return { errorCode: error.errorCode, message: error.message };
   if (error instanceof DingTalkApiError) {
+    if (error.httpStatus === 429)
+      return {
+        errorCode: "DINGTALK_RATE_LIMITED",
+        message:
+          "DingTalk temporarily rate limited the connection test. Try again shortly.",
+      };
+    if (error.httpStatus >= 500)
+      return {
+        errorCode: "DINGTALK_SERVICE_UNAVAILABLE",
+        message:
+          "DingTalk is temporarily unavailable. Try the connection test again shortly.",
+      };
     if (
       error.httpStatus === 401 ||
-      /invalid|unauthor/iu.test(error.dingTalkCode ?? "")
+      /invalid.?token|invalid.?client|invalid.?credential|unauthor/iu.test(
+        error.dingTalkCode ?? "",
+      )
     )
       return {
         errorCode: "DINGTALK_INVALID_CREDENTIALS",
@@ -499,12 +536,6 @@ function diagnostic(error: unknown): {
         errorCode: "DINGTALK_PERMISSION_DENIED",
         message:
           "DingTalk denied Stream permission. Enable the bot and Stream mode in the Open Platform.",
-      };
-    if (error.httpStatus === 429)
-      return {
-        errorCode: "DINGTALK_RATE_LIMITED",
-        message:
-          "DingTalk temporarily rate limited the connection test. Try again shortly.",
       };
     if (error.httpStatus === 0)
       return {

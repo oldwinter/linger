@@ -5,6 +5,7 @@ import {
   assertSafeDingTalkStreamUrl,
   DingTalkApiError,
   DingTalkPermanentError,
+  dingTalkResponseError,
   parseDingTalkStreamFrame,
   redactDingTalkUrl,
 } from "../../src/channels/providers/dingtalk/protocol.js";
@@ -22,6 +23,7 @@ import {
 import { DingTalkStreamClient } from "../../src/channels/providers/dingtalk/stream-client.js";
 import { DingTalkAdapter } from "../../src/channels/providers/dingtalk/adapter.js";
 import {
+  buildDingTalkInteractiveCard,
   dingTalkCardDecisionTag,
   parseDingTalkCardAction,
 } from "../../src/channels/providers/dingtalk/cards.js";
@@ -55,6 +57,16 @@ describe("DingTalk Stream provider", () => {
     );
     expect(value).not.toContain("secret-ticket");
     expect(value).not.toContain("secret-token");
+  });
+
+  it("keeps free text out of structured DingTalk error codes", () => {
+    expect(dingTalkResponseError({ message: "invalid token" })).toBeUndefined();
+    expect(
+      dingTalkResponseError({ errmsg: "permission denied" }),
+    ).toBeUndefined();
+    expect(
+      dingTalkResponseError({ code: "invalid_client", message: "details" }),
+    ).toBe("invalid_client");
   });
 
   it("parses JSON frames and keeps fenced markdown chunks valid", () => {
@@ -337,6 +349,43 @@ describe("DingTalk Stream provider", () => {
     });
   });
 
+  it("keeps OAuth invalid_request and 429/5xx text transient", async () => {
+    const makeResult = async (status: number, body: Record<string, unknown>) =>
+      testDingTalkConnection(
+        { client_id: "client-id", client_secret: "client-secret" },
+        undefined,
+        {
+          fetchImpl: vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(new Response(JSON.stringify(body), { status })),
+        },
+      );
+    await expect(
+      makeResult(400, { code: "invalid_request", message: "invalid token" }),
+    ).resolves.toMatchObject({
+      ok: false,
+      errorCode: "DINGTALK_CONNECTION_FAILED",
+    });
+    await expect(
+      makeResult(400, { code: "invalidClientIdOrSecret" }),
+    ).resolves.toMatchObject({
+      ok: false,
+      errorCode: "DINGTALK_INVALID_CREDENTIALS",
+    });
+    await expect(
+      makeResult(429, { message: "invalid token, try later" }),
+    ).resolves.toMatchObject({
+      ok: false,
+      errorCode: "DINGTALK_RATE_LIMITED",
+    });
+    await expect(
+      makeResult(503, { message: "permission denied by temporary outage" }),
+    ).resolves.toMatchObject({
+      ok: false,
+      errorCode: "DINGTALK_SERVICE_UNAVAILABLE",
+    });
+  });
+
   it("redacts known credentials from provider error messages", async () => {
     const secret = "mock-client-secret-very-sensitive";
     const token = "mock-access-token-very-sensitive";
@@ -436,7 +485,7 @@ describe("DingTalk Stream provider", () => {
     const frame = JSON.stringify({
       type: "CALLBACK",
       topic: "/v1.0/im/bot/messages/get",
-      messageId: "outer-only-id",
+      eventId: "outer-only-id",
       data: {
         conversationType: "1",
         senderId: "owner-1",
@@ -496,6 +545,39 @@ describe("DingTalk Stream provider", () => {
         String,
       ),
     ).toBe(false);
+  });
+
+  it("renders checkbox toggle buttons together with a qs submit button", () => {
+    const card = buildDingTalkInteractiveCard(
+      {
+        decisionId: "decision-checkbox",
+        kind: "question",
+        version: 3,
+        title: "Choose",
+        questions: [
+          {
+            id: "q1",
+            prompt: "Choose several",
+            input: "checkbox",
+            options: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+          },
+        ],
+        currentIndex: 0,
+        answers: {},
+      },
+      new Set([1]),
+      2,
+    );
+    const buttons = (card.cardData as { buttons: { action: string }[] })
+      .buttons;
+    expect(buttons.map((button) => button.action)).toEqual([
+      `qt:${dingTalkCardDecisionTag("decision-checkbox")}:3:0:0:2`,
+      `qt:${dingTalkCardDecisionTag("decision-checkbox")}:3:0:1:2`,
+      `qs:${dingTalkCardDecisionTag("decision-checkbox")}:3:0:2`,
+    ]);
   });
 
   it("tracks OAuth expireIn with a safety margin", async () => {
@@ -603,6 +685,125 @@ describe("DingTalk Stream provider", () => {
     await running;
   });
 
+  it("returns after checkbox toggles and submits the latest selection on qs", async () => {
+    const decisionId = "decision-checkbox-adapter";
+    const tag = dingTalkCardDecisionTag(decisionId);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "access-token" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+            ticket: "ticket",
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValue(new Response(JSON.stringify({}), { status: 200 }));
+    const socket = {
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+      onclose: null as
+        | ((event: {
+            readonly code?: number;
+            readonly reason?: string;
+          }) => void)
+        | null,
+      onerror: null as ((event: unknown) => void) | null,
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const abort = new AbortController();
+    const onCardAction = vi.fn(async () => "submitted" as const);
+    const adapter = new DingTalkAdapter({
+      bindingId: "binding-mock",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      remoteUserId: "owner-1",
+      initialPendingCard: {
+        decisionId,
+        kind: "question",
+        version: 1,
+        title: "Choose",
+        questions: [
+          {
+            id: "q1",
+            prompt: "Choose several",
+            input: "checkbox",
+            options: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+          },
+        ],
+        currentIndex: 0,
+        answers: {},
+      },
+      initialState: {
+        active_card_ref: {
+          tag,
+          decisionId,
+          kind: "question",
+          version: 1,
+          stepIndex: 0,
+          messageId: "instance-1",
+          selectedCheckboxes: [],
+          selectionRevision: 0,
+        },
+      },
+      logger: { log: vi.fn() } as never,
+      fetchImpl,
+      webSocketFactory: () => socket,
+    });
+    const onStatus = vi.fn(async () => true);
+    const running = adapter.start({
+      signal: abort.signal,
+      onInbound: vi.fn(async () => true),
+      onStatus,
+      onCardAction,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    socket.onopen?.({});
+    const sendAction = (eventId: string, action: string) => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "CALLBACK",
+          topic: "/v1.0/card/instances/callback",
+          eventId,
+          data: {
+            conversationType: "1",
+            senderId: "owner-1",
+            action,
+            cardInstanceId: "instance-1",
+          },
+        }),
+      });
+    };
+    sendAction("toggle-event", `qt:${tag}:1:0:0:0`);
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(3));
+    expect(onCardAction).not.toHaveBeenCalled();
+    sendAction("submit-event", `qs:${tag}:1:0:1`);
+    await vi.waitFor(() => expect(onCardAction).toHaveBeenCalledTimes(1));
+    expect(onCardAction).toHaveBeenCalledWith(
+      expect.objectContaining({ decisionId, answerText: "1" }),
+    );
+    expect(onStatus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adapterStatePatch: expect.objectContaining({
+          active_card_ref: expect.objectContaining({ selectionRevision: 1 }),
+        }),
+      }),
+    );
+    abort.abort();
+    await running;
+  });
+
   it("rejects group card callbacks and mismatched card identity before actions", async () => {
     const fetchImpl = vi
       .fn<typeof fetch>()
@@ -702,5 +903,174 @@ describe("DingTalk Stream provider", () => {
     await vi.waitFor(() => expect(onCardAction).toHaveBeenCalledTimes(1));
     abort.abort();
     await abortable;
+  });
+
+  it("defers a callback while card state is missing and replays after hydration", async () => {
+    const decisionId = "decision-deferred";
+    const tag = dingTalkCardDecisionTag(decisionId);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "access-token" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+            ticket: "ticket",
+          }),
+          { status: 200 },
+        ),
+      );
+    const socket = {
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+      onclose: null as
+        | ((event: {
+            readonly code?: number;
+            readonly reason?: string;
+          }) => void)
+        | null,
+      onerror: null as ((event: unknown) => void) | null,
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const abort = new AbortController();
+    const shouldDefer = vi.fn(() => true);
+    const onCardAction = vi.fn(async () => "submitted" as const);
+    const adapter = new DingTalkAdapter({
+      bindingId: "binding-mock",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      remoteUserId: "owner-1",
+      logger: { log: vi.fn() } as never,
+      fetchImpl,
+      webSocketFactory: () => socket,
+    });
+    const running = adapter.start({
+      signal: abort.signal,
+      onInbound: vi.fn(async () => true),
+      onStatus: vi.fn(async () => true),
+      onCardAction,
+      shouldDeferCardCallback: shouldDefer,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    socket.onopen?.({});
+    socket.onmessage?.({
+      data: JSON.stringify({
+        type: "CALLBACK",
+        topic: "/v1.0/card/instances/callback",
+        eventId: "deferred-event",
+        data: {
+          conversationType: "1",
+          senderId: "owner-1",
+          action: `ap:${tag}:1:1`,
+          cardInstanceId: "instance-1",
+        },
+      }),
+    });
+    await vi.waitFor(() => expect(shouldDefer).toHaveBeenCalledTimes(1));
+    adapter.syncPendingCard({
+      decisionId,
+      decisionKind: "approval",
+      kind: "approval",
+      version: 1,
+      title: "Approve",
+    });
+    adapter.syncAdapterCardState({
+      active_card_ref: {
+        tag,
+        decisionId,
+        kind: "approval",
+        version: 1,
+        messageId: "instance-1",
+      },
+    });
+    await vi.waitFor(() => expect(onCardAction).toHaveBeenCalledTimes(1));
+    abort.abort();
+    await running;
+  });
+
+  it("resumes a persisted card redraw after Stream authentication on cold start", async () => {
+    const decisionId = "decision-redraw";
+    const tag = dingTalkCardDecisionTag(decisionId);
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "access-token" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+            ticket: "ticket",
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValue(new Response(JSON.stringify({}), { status: 200 }));
+    const socket = {
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+      onclose: null as
+        | ((event: {
+            readonly code?: number;
+            readonly reason?: string;
+          }) => void)
+        | null,
+      onerror: null as ((event: unknown) => void) | null,
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const abort = new AbortController();
+    const adapter = new DingTalkAdapter({
+      bindingId: "binding-mock",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      remoteUserId: "owner-1",
+      initialPendingCard: {
+        decisionId,
+        decisionKind: "approval",
+        kind: "approval",
+        version: 1,
+        title: "Approve",
+      },
+      initialState: {
+        active_card_ref: {
+          tag,
+          decisionId,
+          kind: "approval",
+          version: 1,
+          messageId: "instance-1",
+          selectionRevision: 0,
+        },
+        pending_card_redraw: {
+          tag,
+          decisionId,
+          kind: "approval",
+          version: 1,
+          messageId: "instance-1",
+          selectionRevision: 0,
+        },
+      },
+      logger: { log: vi.fn() } as never,
+      fetchImpl,
+      webSocketFactory: () => socket,
+    });
+    const running = adapter.start({
+      signal: abort.signal,
+      onInbound: vi.fn(async () => true),
+      onStatus: vi.fn(async () => true),
+    });
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(3));
+    expect(fetchImpl.mock.calls[2]?.[0]).toContain("/v1.0/card/instances");
+    abort.abort();
+    await running;
   });
 });

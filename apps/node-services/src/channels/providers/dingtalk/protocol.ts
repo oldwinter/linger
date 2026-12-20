@@ -265,13 +265,20 @@ export function dingTalkResponseError(value: unknown): string | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return undefined;
   const record = value as Record<string, unknown>;
-  for (const key of ["errcode", "code", "subCode", "errorCode"]) {
+  for (const key of ["errcode", "code"]) {
     const candidate = record[key];
     if (typeof candidate === "string" || typeof candidate === "number") {
       const text = String(candidate).trim();
       if (text && text !== "0") return text;
     }
   }
+  return undefined;
+}
+
+export function dingTalkResponseMessage(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const record = value as Record<string, unknown>;
   for (const key of ["errmsg", "message", "errorMessage", "subMessage"]) {
     const candidate = record[key];
     if (typeof candidate === "string" && candidate.trim())

@@ -87,23 +87,39 @@ export function buildDingTalkInteractiveCard(
             action: action("ap", tag, state.version, 0),
           },
         ]
-      : (state.questions[state.currentIndex]?.options ?? []).map(
-          (option, index) => ({
-            title: `${selected.has(index) ? "✅ " : ""}${index + 1}. ${option.label}`,
-            action: action(
-              state.questions[state.currentIndex]?.input === "checkbox"
-                ? "qt"
-                : "qr",
-              tag,
-              state.version,
-              state.currentIndex,
-              index,
-              ...(state.questions[state.currentIndex]?.input === "checkbox"
-                ? [selectionRevision]
-                : []),
-            ),
-          }),
-        );
+      : [
+          ...(state.questions[state.currentIndex]?.options ?? []).map(
+            (option, index) => ({
+              title: `${selected.has(index) ? "✅ " : ""}${index + 1}. ${option.label}`,
+              action: action(
+                state.questions[state.currentIndex]?.input === "checkbox"
+                  ? "qt"
+                  : "qr",
+                tag,
+                state.version,
+                state.currentIndex,
+                index,
+                ...(state.questions[state.currentIndex]?.input === "checkbox"
+                  ? [selectionRevision]
+                  : []),
+              ),
+            }),
+          ),
+          ...(state.questions[state.currentIndex]?.input === "checkbox"
+            ? [
+                {
+                  title: "\u63d0\u4ea4",
+                  action: action(
+                    "qs",
+                    tag,
+                    state.version,
+                    state.currentIndex,
+                    selectionRevision,
+                  ),
+                },
+              ]
+            : []),
+        ];
   return {
     cardTemplateId: "",
     cardData: { title, buttons, decisionId: state.decisionId },

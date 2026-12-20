@@ -72,6 +72,7 @@ import {
   matchesDingTalkCardIdentity,
   withDingTalkCardLock,
 } from "./adapter-helpers.js";
+import { DingTalkDeferredCardQueue } from "./deferred-card.js";
 
 export interface DingTalkAdapterOptions {
   readonly bindingId: string;
@@ -97,7 +98,6 @@ interface QueueItem {
   readonly outerEventId?: string;
   readonly fallbackKey: string;
 }
-
 function text(value: unknown): string {
   return typeof value === "string"
     ? value.trim()
@@ -153,6 +153,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     { readonly key: string; readonly ref: DingTalkPersistedCardRef }
   >();
   readonly #cardCallbackIds = new Set<string>();
+  readonly #deferredCardCallbacks: DingTalkDeferredCardQueue;
   #remoteUserId: string | undefined;
   #accessToken: string | undefined;
   #accessTokenExpiresAtMs: number | undefined;
@@ -186,6 +187,13 @@ export class DingTalkAdapter implements ChannelAdapter {
     this.#baseOriginOverride = options.baseOriginOverride;
     this.#webSocketFactory = options.webSocketFactory;
     this.#cooldownUntilMs = options.initialCooldownUntilMs ?? 0;
+    this.#deferredCardCallbacks = new DingTalkDeferredCardQueue({
+      isBlocked: isNodeAirgapBlockingOutbound,
+      sleepImpl: this.#sleepImpl,
+      replay: (message, frame, ctx, attempt) => {
+        void this.#handleCardCallback(message, frame, ctx, attempt);
+      },
+    });
     this.#pendingCard =
       options.initialPendingCard ??
       parsePendingCardState(record(options.initialState?.pending_card));
@@ -242,7 +250,11 @@ export class DingTalkAdapter implements ChannelAdapter {
         revision:
           typeof ref.selectionRevision === "number" ? ref.selectionRevision : 0,
       };
-    if (this.#runContext) this.#schedulePendingRedraw(this.#runContext);
+    if (this.#runContext) {
+      this.#schedulePendingRedraw(this.#runContext);
+      if (this.#pendingCard && this.#activeCardRef)
+        this.#deferredCardCallbacks.drain();
+    }
   }
   syncPendingCard(card: PendingCardState | undefined): void {
     this.#pendingCard = card;
@@ -259,12 +271,15 @@ export class DingTalkAdapter implements ChannelAdapter {
         this.#deferredCardReceipts.delete(key);
       }
       if (this.#runContext) this.#schedulePendingRedraw(this.#runContext);
+      if (this.#pendingCard && this.#activeCardRef)
+        this.#deferredCardCallbacks.drain();
     }
     if (!card) {
       this.#activeCardRef = undefined;
       this.#cardContext = undefined;
       this.#pendingRedraw = undefined;
       this.#deferredCardReceipts.clear();
+      this.#abortDeferredCardCallbacks();
       for (const entry of this.#cardUpdateQueue.values())
         entry.controller.abort();
       this.#cardUpdateQueue.clear();
@@ -333,6 +348,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     const off = onNodeAirgapChange((enabled) => {
       if (enabled) {
         this.#clearAccessToken();
+        this.#abortDeferredCardCallbacks();
         this.#client?.close();
         airgap.abort(
           new AirgapBlockedError(
@@ -357,6 +373,11 @@ export class DingTalkAdapter implements ChannelAdapter {
       onAccessToken: (token, expiresAtMs) => {
         this.#accessToken = token;
         this.#accessTokenExpiresAtMs = expiresAtMs;
+        if (this.#runContext) {
+          this.#schedulePendingRedraw(this.#runContext);
+          if (this.#pendingCard && this.#activeCardRef)
+            this.#deferredCardCallbacks.drain();
+        }
       },
       onDisconnected: () => this.#clearAccessToken(),
       onConnected: () => {
@@ -391,6 +412,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       this.#client = undefined;
       this.#runSignal = undefined;
       this.#runContext = undefined;
+      this.#abortDeferredCardCallbacks();
       this.#queue.length = 0;
       for (const entry of this.#cardUpdateQueue.values())
         entry.controller.abort();
@@ -626,6 +648,27 @@ export class DingTalkAdapter implements ChannelAdapter {
       return;
     }
   }
+
+  #abortDeferredCardCallbacks(): void {
+    this.#deferredCardCallbacks.clear();
+  }
+
+  #deferCardCallback(
+    message: DingTalkMessage,
+    frame: DingTalkStreamFrame,
+    ctx: AdapterRunContext,
+    key: string,
+    attempt: number,
+  ): void {
+    this.#deferredCardCallbacks.enqueue({
+      message,
+      frame,
+      ctx,
+      key,
+      attempt,
+    });
+  }
+
   #enqueue(item: QueueItem): void {
     if (this.#queue.length >= DINGTALK_MAX_INBOUND_QUEUE) this.#queue.shift();
     this.#queue.push(item);
@@ -810,6 +853,7 @@ export class DingTalkAdapter implements ChannelAdapter {
     message: DingTalkMessage,
     frame: DingTalkStreamFrame,
     ctx: AdapterRunContext,
+    attempt = 0,
   ): Promise<void> {
     if (
       !callbackConversationType(
@@ -855,9 +899,13 @@ export class DingTalkAdapter implements ChannelAdapter {
           text,
         )
       ) {
-        ctx.shouldDeferCardCallback?.(
-          buildChannelCallbackDeferralProbe(parsed, callbackId),
+        const shouldDefer = await Promise.resolve(
+          ctx.shouldDeferCardCallback?.(
+            buildChannelCallbackDeferralProbe(parsed, callbackId),
+          ),
         );
+        if (shouldDefer)
+          this.#deferCardCallback(message, frame, ctx, callbackId, attempt + 1);
         return;
       }
       if (this.#cardCallbackIds.has(callbackId)) return;
@@ -911,6 +959,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         this.#activeCardRef = nextRef;
         this.#pendingRedraw = nextRedraw;
         this.#schedulePendingRedraw(ctx);
+        return;
       }
       if (
         !matchesDingTalkCardIdentity(
@@ -932,7 +981,10 @@ export class DingTalkAdapter implements ChannelAdapter {
             ? "1"
             : "2"
           : parsed.kind === "checkbox_submit"
-            ? "submit"
+            ? [...(this.#cardContext?.selected ?? [])]
+                .sort((a, b) => a - b)
+                .map((index) => String(index + 1))
+                .join(",")
             : String(parsed.optionIndex + 1);
       await onCardAction({
         externalId: callbackId,
