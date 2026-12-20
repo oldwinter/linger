@@ -620,7 +620,9 @@ describe("RunnerGateway session compaction", () => {
         {
           runtimeType: "claude",
           outcome: "compacted",
+          compactId: cmd1.compact_id,
           model: "claude-opus-4-6",
+          preTokens: 120_000,
           tenantId: "tenant-acme",
           usage: { input: 100, cache_read: 300, cache_write: 20, output: 40 },
           usageEntries: [
@@ -691,6 +693,80 @@ describe("RunnerGateway session compaction", () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("forwards compactId, pre/post tokens, agentActorId, and meta roomId on compacted receipts", async () => {
+    const usageEvents: RunnerSessionCompactUsageEvent[] = [];
+    const { gateway, peer, connection } = await connect(
+      {
+        ...compactingHello(),
+        runtimes: ["claude"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["claude"],
+          link: "api",
+        }),
+      },
+      { onSessionCompactUsage: (event) => usageEvents.push(event) },
+      defaultAgentPlacement({ runtime: { type: "claude" } }),
+    );
+    try {
+      const metaContextKey = JSON.stringify([
+        "meta",
+        "agent-mgmt-1",
+        "room",
+        "room_divider_42",
+      ]);
+      const pending = gateway.compactParkedSession(
+        {
+          runnerId: "runner-local",
+          agentId: "agent-mgmt-1",
+          agentActorId: "actor_agent_1",
+          tenantId: "tenant-acme",
+          executionContextKey: metaContextKey,
+        },
+        {
+          runtimeType: "claude",
+          fallbackModel: "claude-opus-4-6",
+          signal: new AbortController().signal,
+        },
+      );
+      const command = await sentCompaction(peer);
+      await connection.receive({
+        type: "executed",
+        kind: "session_compact",
+        command_id: command.command_id,
+        runner_id: "runner-local",
+        compact_id: command.compact_id,
+        execution_context_key: metaContextKey,
+        outcome: "compacted",
+        pre_tokens: 195_100,
+        post_tokens: 51_300,
+        duration_ms: 820,
+        model: "claude-opus-4-6",
+        usage: { input: 1200, cache_read: 0, cache_write: 0, output: 300 },
+      });
+      await expect(pending).resolves.toMatchObject({
+        outcome: "compacted",
+        pre_tokens: 195_100,
+        post_tokens: 51_300,
+      });
+      expect(usageEvents).toEqual([
+        {
+          runtimeType: "claude",
+          outcome: "compacted",
+          compactId: command.compact_id,
+          model: "claude-opus-4-6",
+          preTokens: 195_100,
+          postTokens: 51_300,
+          tenantId: "tenant-acme",
+          agentActorId: "actor_agent_1",
+          roomId: "room_divider_42",
+          usage: { input: 1200, cache_read: 0, cache_write: 0, output: 300 },
+        },
+      ]);
+    } finally {
+      connection.disconnect();
     }
   });
 });

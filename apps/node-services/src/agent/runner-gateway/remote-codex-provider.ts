@@ -91,7 +91,9 @@ type RemoteRuntimeTarget = Pick<
   RunnerOperationTarget,
   "tenantId" | "ownerActorId" | "runnerId" | "agentId" | "workspaceGrantId"
 > &
-  RunnerOperationScope;
+  RunnerOperationScope & {
+    readonly agentActorId?: string;
+  };
 
 export type RemoteRuntimeDispatcher = RunnerOperationDispatcher & {
   /**
@@ -317,6 +319,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
           agentId: this.#target.agentId,
           executionContextKey: this.#target.executionContextKey,
           tenantId: this.#target.tenantId,
+          ...(this.#target.agentActorId
+            ? { agentActorId: this.#target.agentActorId }
+            : {}),
         },
         {
           runtimeType,

@@ -171,7 +171,15 @@ func (t *claudeTurn) onSystemFrame(frame claudeFrame, observed time.Time) {
 			t.emit(Event{Kind: EventCompaction, Status: "succeeded", ObservedAt: observed})
 		}
 		if frame.CompactMetadata != nil {
-			t.preTokens = frame.CompactMetadata.PreTokens
+			if frame.CompactMetadata.PreTokens != nil && *frame.CompactMetadata.PreTokens > 0 {
+				pre := *frame.CompactMetadata.PreTokens
+				t.preTokens = &pre
+			}
+			t.postTokens = nil
+			if frame.CompactMetadata.PostTokens != nil && *frame.CompactMetadata.PostTokens > 0 {
+				post := *frame.CompactMetadata.PostTokens
+				t.postTokens = &post
+			}
 		}
 	}
 }

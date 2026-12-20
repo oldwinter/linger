@@ -587,6 +587,11 @@ components:
             When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence
             preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when
             leaving ongoing_help.
+        source_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional Room ID where the Human initiated a Runtime or model change. When valid and
+            active for this Agent, TeamHub records the runtime_switched notice in that Room.
     AgentVisibilityScope:
       type: string
       enum: [sponsor, workspace]

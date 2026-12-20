@@ -5297,6 +5297,7 @@ type SessionCompacted struct {
 	ExecutionContextKey string                       `json:"execution_context_key"`
 	Outcome             string                       `json:"outcome"`
 	PreTokens           *uint64                      `json:"pre_tokens,omitempty"`
+	PostTokens          *uint64                      `json:"post_tokens,omitempty"`
 	Model               string                       `json:"model,omitempty"`
 	Usage               *RunTokenCounts              `json:"usage,omitempty"`
 	UsageEntries        []SessionCompactedUsageEntry `json:"usage_entries,omitempty"`
@@ -5525,15 +5526,17 @@ func (OperationInputRejected) RequiredFields() []string {
 
 // RunUsageItem mirrors the RunUsageItem schema shape.
 type RunUsageItem struct {
-	Input           uint64          `json:"input"`
-	CacheRead       uint64          `json:"cache_read"`
-	CacheWrite      uint64          `json:"cache_write"`
-	Output          uint64          `json:"output"`
-	Reasoning       *uint64         `json:"reasoning,omitempty"`
-	Model           string          `json:"model"`
-	Provider        string          `json:"provider"`
-	Last            *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount *uint64         `json:"compaction_count,omitempty"`
+	Input                uint64          `json:"input"`
+	CacheRead            uint64          `json:"cache_read"`
+	CacheWrite           uint64          `json:"cache_write"`
+	Output               uint64          `json:"output"`
+	Reasoning            *uint64         `json:"reasoning,omitempty"`
+	Model                string          `json:"model"`
+	Provider             string          `json:"provider"`
+	Last                 *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount      *uint64         `json:"compaction_count,omitempty"`
+	CompactionPreTokens  *uint64         `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens *uint64         `json:"compaction_post_tokens,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunUsageItem.

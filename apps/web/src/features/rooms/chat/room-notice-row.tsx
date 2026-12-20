@@ -24,6 +24,7 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
 import { chatMessages } from "./chat.messages";
+import { ChatTimelineDividerNotice } from "./chat-timeline-divider-notice";
 import { parseAnsweredReceiptToData } from "./decision-answer-receipt";
 import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
 
@@ -63,6 +64,18 @@ export function RoomNoticeRow({
   onOpenProfile: (actorId: string) => void;
 }) {
   const notice = message.notice;
+  if (
+    notice?.type === "context_compacted" ||
+    notice?.type === "runtime_switched"
+  ) {
+    return (
+      <ChatTimelineDividerNotice
+        entering={entering}
+        message={message}
+        notice={notice}
+      />
+    );
+  }
   if (!notice && typeof message.raw_message === "string") {
     const receipt = parseAnsweredReceiptToData(message.raw_message, message);
     if (receipt) {

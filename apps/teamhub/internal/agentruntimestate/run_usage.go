@@ -3,7 +3,10 @@ package agentruntimestate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"regexp"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -30,21 +34,25 @@ type RunTokenCounts struct {
 // RunUsage holds cumulative and optional last-turn token counts for one model in a Runner Operation.
 type RunUsage struct {
 	RunTokenCounts
-	Model           string          `json:"model"`
-	Provider        string          `json:"provider"`
-	Last            *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount *int64          `json:"compaction_count,omitempty"`
-	RecordedAtMs    int64           `json:"recorded_at_ms,omitempty"`
+	Model                string          `json:"model"`
+	Provider             string          `json:"provider"`
+	Last                 *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount      *int64          `json:"compaction_count,omitempty"`
+	CompactionPreTokens  *int64          `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens *int64          `json:"compaction_post_tokens,omitempty"`
+	RecordedAtMs         int64           `json:"recorded_at_ms,omitempty"`
 }
 
 // wireRunUsage decodes external wire RunUsage payloads strictly so internal
 // server-stamped fields (such as recorded_at_ms) are never accepted from callers.
 type wireRunUsage struct {
 	RunTokenCounts
-	Model           string          `json:"model"`
-	Provider        string          `json:"provider"`
-	Last            *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount *int64          `json:"compaction_count,omitempty"`
+	Model                string          `json:"model"`
+	Provider             string          `json:"provider"`
+	Last                 *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount      *int64          `json:"compaction_count,omitempty"`
+	CompactionPreTokens  *int64          `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens *int64          `json:"compaction_post_tokens,omitempty"`
 }
 
 // EstimatedContextBreakdown captures a pre-send byte/token estimate across
@@ -371,21 +379,24 @@ func addStandaloneUsageBuckets(ctx context.Context, queries *store.Queries, inpu
 // recordRunUsage writes one Runner Operation's usage onto its Run and adds it
 // to both agent_usage_totals and daily agent_usage_buckets once; the caller
 // owns the transaction, so the Run's usage and rollups always commit together.
-func recordRunUsage(ctx context.Context, queries *store.Queries, runID, operationID string, usages []RunUsage) error {
+func recordRunUsage(ctx context.Context, queries *store.Queries, runID, operationID string, usages []RunUsage) (bool, error) {
 	raw, err := canonicalJSON(usages)
 	if err != nil {
-		return err
+		return false, err
 	}
 	recorded, err := queries.RecordAgentLocalRunUsage(ctx, store.RecordAgentLocalRunUsageParams{
 		OperationID: operationID, Usage: raw, RunID: runID,
 	})
 	if err != nil || recorded == 0 {
-		return err
+		return false, err
 	}
 	if err := addUsageTotals(ctx, queries, usages); err != nil {
-		return err
+		return false, err
 	}
-	return addRunUsageBuckets(ctx, queries, runID, usages)
+	if err := addRunUsageBuckets(ctx, queries, runID, usages); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 const (
@@ -440,11 +451,13 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 			continue
 		}
 		decoded = append(decoded, RunUsage{
-			RunTokenCounts:  wire.RunTokenCounts,
-			Model:           wire.Model,
-			Provider:        wire.Provider,
-			Last:            wire.Last,
-			CompactionCount: wire.CompactionCount,
+			RunTokenCounts:       wire.RunTokenCounts,
+			Model:                wire.Model,
+			Provider:             wire.Provider,
+			Last:                 wire.Last,
+			CompactionCount:      wire.CompactionCount,
+			CompactionPreTokens:  wire.CompactionPreTokens,
+			CompactionPostTokens: wire.CompactionPostTokens,
 		})
 	}
 	sort.Slice(decoded, func(i, j int) bool { return decoded[i].Model < decoded[j].Model })
@@ -456,9 +469,18 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 	var valid []RunUsage
 	for _, usage := range decoded {
 		if !validRunUsageProvider(runtimeType, usage.Provider) || !runUsageModelPattern.MatchString(usage.Model) || !validTokenCounts(usage.RunTokenCounts) ||
-			(usage.Last != nil && !validTokenCounts(*usage.Last)) || (usage.CompactionCount != nil && (*usage.CompactionCount < 0 || *usage.CompactionCount > 9007199254740991)) {
+			(usage.Last != nil && !validTokenCounts(*usage.Last)) ||
+			(usage.CompactionCount != nil && (*usage.CompactionCount < 0 || *usage.CompactionCount > 9007199254740991)) ||
+			(usage.CompactionPreTokens != nil && (*usage.CompactionPreTokens < 0 || *usage.CompactionPreTokens > 9007199254740991)) ||
+			(usage.CompactionPostTokens != nil && (*usage.CompactionPostTokens < 0 || *usage.CompactionPostTokens > 9007199254740991)) {
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedInvalidEntry, model: usage.Model})
 			continue
+		}
+		if usage.CompactionPreTokens != nil && *usage.CompactionPreTokens == 0 {
+			usage.CompactionPreTokens = nil
+		}
+		if usage.CompactionPostTokens != nil && *usage.CompactionPostTokens == 0 {
+			usage.CompactionPostTokens = nil
 		}
 		valid = append(valid, usage)
 	}
@@ -623,7 +645,16 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 		}
 		// Sample wall-clock time strictly after acquiring the FOR UPDATE row lock.
 		usages = stampRunUsageRecordedAtMs(run.Usage, usages, time.Now().UTC().UnixMilli())
-		return true, recordRunUsage(ctx, queries, input.RunID, input.OperationID, usages)
+		recorded, err := recordRunUsage(ctx, queries, input.RunID, input.OperationID, usages)
+		if err != nil {
+			return false, err
+		}
+		if recorded {
+			if err := maybePostInRunCompactionNoticeTx(ctx, queries, input, usages); err != nil {
+				return false, err
+			}
+		}
+		return true, nil
 	})
 	return err
 }
@@ -638,6 +669,7 @@ type RecordUsageTotalsInput struct {
 	AgentActorID string
 	RoomID       string
 	WorkloadKind string
+	CompactID    string
 }
 
 // RecordUsageTotals adds validated usage entries directly to agent_usage_totals
@@ -654,7 +686,146 @@ func (s *Service) RecordUsageTotals(ctx context.Context, input RecordUsageTotals
 		if err := addUsageTotals(ctx, queries, usages); err != nil {
 			return false, err
 		}
-		return true, addStandaloneUsageBuckets(ctx, queries, input, usages)
+		if err := addStandaloneUsageBuckets(ctx, queries, input, usages); err != nil {
+			return false, err
+		}
+		if err := maybePostStandaloneCompactionNoticeTx(ctx, queries, input, usages); err != nil {
+			return false, err
+		}
+		return true, nil
 	})
 	return err
+}
+
+func extractCompactionNoticeStats(usages []RunUsage, allowLastFallback bool) (compactions int64, model string, preTokens, postTokens *int64) {
+	var fallbackLast *int64
+	for _, entry := range usages {
+		if entry.CompactionCount != nil && *entry.CompactionCount > 0 {
+			compactions += *entry.CompactionCount
+			if model == "" {
+				model = strings.TrimSpace(entry.Model)
+			}
+		}
+		if preTokens == nil && entry.CompactionPreTokens != nil && *entry.CompactionPreTokens > 0 {
+			v := *entry.CompactionPreTokens
+			preTokens = &v
+		}
+		if postTokens == nil && entry.CompactionPostTokens != nil && *entry.CompactionPostTokens > 0 {
+			v := *entry.CompactionPostTokens
+			postTokens = &v
+		}
+		if allowLastFallback && fallbackLast == nil && entry.Last != nil {
+			if total := entry.Last.Input + entry.Last.CacheRead + entry.Last.CacheWrite + entry.Last.Output; total > 0 {
+				v := total
+				fallbackLast = &v
+			}
+		}
+	}
+	if compactions > 0 && model == "" && len(usages) > 0 {
+		model = strings.TrimSpace(usages[0].Model)
+	}
+	if compactions > 0 && postTokens == nil && fallbackLast != nil {
+		postTokens = fallbackLast
+	}
+	return compactions, model, preTokens, postTokens
+}
+
+func deterministicCompactionNoticeID(key string) string {
+	sum := sha256.Sum256([]byte("context_compacted|" + key))
+	return "msg_cmp_" + hex.EncodeToString(sum[:16])
+}
+
+func postContextCompactedNoticeTx(
+	ctx context.Context,
+	queries *store.Queries,
+	messageID, expectedTenantID, roomID, agentActorID, runtimeType, model string,
+	tokensBefore, tokensAfter *int64,
+	trigger string,
+) error {
+	room, err := queries.GetRoomByID(ctx, roomID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if expectedTenantID != "" && room.TenantID != expectedTenantID {
+		return nil
+	}
+	if room.DeletionStartedAt.Valid || room.DeletedAt.Valid || room.ArchivedAt.Valid {
+		return nil
+	}
+	agentActor, err := queries.GetActor(ctx, store.GetActorParams{ID: agentActorID, TenantID: room.TenantID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	notice := messagecreation.ContextCompacted(agentActor, runtimeType, model, tokensBefore, tokensAfter, trigger)
+	_, err = messagecreation.CreateNoticeWithID(ctx, queries, messageID, room.TenantID, roomID, agentActor, notice)
+	return err
+}
+
+func maybePostInRunCompactionNoticeTx(ctx context.Context, queries *store.Queries, input RecordRunOperationInput, usages []RunUsage) error {
+	compactions, model, preTokens, postTokens := extractCompactionNoticeStats(usages, true)
+	if compactions <= 0 {
+		return nil
+	}
+	scope, err := queries.GetAgentLocalRunUsageBucketScope(ctx, input.RunID)
+	if isNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(scope.ContextKind) != "meta" ||
+		strings.TrimSpace(scope.EffectiveRoomID) == "" ||
+		strings.TrimSpace(scope.AgentActorID) == "" {
+		return nil
+	}
+	messageID := deterministicCompactionNoticeID("run_op:" + input.RunID + ":" + input.OperationID)
+	return postContextCompactedNoticeTx(
+		ctx,
+		queries,
+		messageID,
+		strings.TrimSpace(scope.TenantID),
+		strings.TrimSpace(scope.EffectiveRoomID),
+		strings.TrimSpace(scope.AgentActorID),
+		input.RuntimeType,
+		model,
+		preTokens,
+		postTokens,
+		"auto",
+	)
+}
+
+func maybePostStandaloneCompactionNoticeTx(ctx context.Context, queries *store.Queries, input RecordUsageTotalsInput, usages []RunUsage) error {
+	if strings.TrimSpace(input.WorkloadKind) != "compaction" ||
+		strings.TrimSpace(input.TenantID) == "" ||
+		strings.TrimSpace(input.AgentActorID) == "" ||
+		strings.TrimSpace(input.RoomID) == "" {
+		return nil
+	}
+	compactions, model, preTokens, postTokens := extractCompactionNoticeStats(usages, false)
+	if compactions <= 0 {
+		return nil
+	}
+	var messageID string
+	if compactID := strings.TrimSpace(input.CompactID); compactID != "" {
+		messageID = deterministicCompactionNoticeID("compact:" + compactID)
+	}
+	return postContextCompactedNoticeTx(
+		ctx,
+		queries,
+		messageID,
+		strings.TrimSpace(input.TenantID),
+		strings.TrimSpace(input.RoomID),
+		strings.TrimSpace(input.AgentActorID),
+		input.RuntimeType,
+		model,
+		preTokens,
+		postTokens,
+		"periodic",
+	)
 }

@@ -410,6 +410,8 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 	outcome.Output = t.output
 	outcome.Usage, outcome.LastUsage = maps.Clone(t.usage), maps.Clone(t.lastUsage)
 	compactions := t.compactions
+	preTokens := t.compactionPreTokens
+	postTokens := t.compactionPostTokens
 	if status != statusCompleted {
 		outcome.PublicDetail = failure
 		if status == statusFailed && t.failure != "" && failure == t.failure {
@@ -419,6 +421,10 @@ func (t *piTurn) outcomeFor(began time.Time, status, failure string) Outcome {
 	}
 	t.mu.Unlock()
 	outcome.CompactionCount = &compactions
+	if compactions > 0 {
+		outcome.CompactionPreTokens = preTokens
+		outcome.CompactionPostTokens = postTokens
+	}
 	outcome.ElapsedMs = time.Since(began).Milliseconds()
 	return outcome
 }

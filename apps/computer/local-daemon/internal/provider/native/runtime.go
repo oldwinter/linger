@@ -251,6 +251,8 @@ type Outcome struct {
 	LastUsage            map[string]TokenCount
 	LastUsageUnavailable bool
 	CompactionCount      *int64
+	CompactionPreTokens  *int64
+	CompactionPostTokens *int64
 	NativeResume         *NativeResumeMeasurement
 	ExitConfirmed        bool
 	ExitUnconfirmed      bool

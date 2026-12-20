@@ -319,7 +319,9 @@ type Result struct {
 	OfferedModelsCount *int
 	NativeResume       *native.NativeResumeMeasurement
 	LastUsage          map[string]native.TokenCount
-	CompactionCount    *int64
+	CompactionCount      *int64
+	CompactionPreTokens  *int64
+	CompactionPostTokens *int64
 	CleanupConfirmed   bool
 	CleanupUnconfirmed bool
 	Status             string
@@ -1371,7 +1373,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			Usage:              providerResult.Usage,
 			LastUsage:          providerResult.LastUsage,
 			NativeResume:       providerResult.NativeResume,
-			CompactionCount:    providerResult.CompactionCount,
+			CompactionCount:      providerResult.CompactionCount,
+			CompactionPreTokens:  providerResult.CompactionPreTokens,
+			CompactionPostTokens: providerResult.CompactionPostTokens,
 			TurnID:             providerResult.TurnID,
 			PreparedParked:     spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}

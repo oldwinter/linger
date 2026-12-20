@@ -368,5 +368,41 @@ describe("usage-totals helpers", () => {
         },
       ],
     });
+
+    // Compaction with observed before/after tokens and compactId forwards them to TeamHub.
+    report({
+      runtimeType: "claude",
+      outcome: "compacted",
+      compactId: "cmp-99",
+      model: "claude-sonnet-4-6",
+      preTokens: 195_100,
+      postTokens: 51_300,
+      tenantId: "tenant-acme",
+      agentActorId: "actor-agent",
+      roomId: "room-direct",
+      usage: { input: 200, cache_read: 500, cache_write: 0, output: 120 },
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3));
+    expect(JSON.parse(fetch.mock.calls[2]![1]?.body as string)).toEqual({
+      runtime_type: "claude",
+      tenant_id: "tenant-acme",
+      agent_actor_id: "actor-agent",
+      room_id: "room-direct",
+      workload_kind: "compaction",
+      compact_id: "cmp-99",
+      usage: [
+        {
+          provider: "anthropic",
+          model: "claude-sonnet-4-6",
+          input: 200,
+          cache_read: 500,
+          cache_write: 0,
+          output: 120,
+          compaction_count: 1,
+          compaction_pre_tokens: 195_100,
+          compaction_post_tokens: 51_300,
+        },
+      ],
+    });
   });
 });

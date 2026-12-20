@@ -323,3 +323,43 @@ func TestStampLockedRunUsageLocksForUpdateAndPreventsSameMillisecondCollision(t 
 		}
 	}
 }
+
+func TestFilterLocalRunUsageCompactionTokenDetailsAndStatsExtraction(t *testing.T) {
+	t.Parallel()
+
+	raw := json.RawMessage(`[{"provider":"openai","model":"gpt-5.4","input":40000,"cache_read":120000,"cache_write":0,"output":3000,"last":{"input":10000,"cache_read":40000,"cache_write":0,"output":1300},"compaction_count":1,"compaction_pre_tokens":195100,"compaction_post_tokens":51300}]`)
+	usages, rejected := filterLocalRunUsage(raw, "codex")
+	if len(rejected) != 0 || len(usages) != 1 {
+		t.Fatalf("usages=%+v rejected=%+v", usages, rejected)
+	}
+	if usages[0].CompactionPreTokens == nil || *usages[0].CompactionPreTokens != 195100 ||
+		usages[0].CompactionPostTokens == nil || *usages[0].CompactionPostTokens != 51300 {
+		t.Fatalf("unexpected compaction token fields: %+v", usages[0])
+	}
+
+	compactions, model, pre, post := extractCompactionNoticeStats(usages, true)
+	if compactions != 1 || model != "gpt-5.4" || pre == nil || *pre != 195100 || post == nil || *post != 51300 {
+		t.Fatalf("stats = (%d, %q, %v, %v)", compactions, model, pre, post)
+	}
+
+	// Zero values normalize to nil; negative values are rejected.
+	zeroRaw := json.RawMessage(`[{"provider":"anthropic","model":"claude-sonnet-4-6","input":10,"cache_read":0,"cache_write":0,"output":5,"compaction_count":1,"compaction_pre_tokens":0,"compaction_post_tokens":0}]`)
+	zeroUsages, zeroRejected := filterLocalRunUsage(zeroRaw, "claude")
+	if len(zeroRejected) != 0 || len(zeroUsages) != 1 || zeroUsages[0].CompactionPreTokens != nil || zeroUsages[0].CompactionPostTokens != nil {
+		t.Fatalf("expected zero compaction token details normalized to nil, got %+v rejected=%+v", zeroUsages, zeroRejected)
+	}
+
+	negRaw := json.RawMessage(`[{"provider":"anthropic","model":"claude-sonnet-4-6","input":10,"cache_read":0,"cache_write":0,"output":5,"compaction_count":1,"compaction_pre_tokens":-5}]`)
+	negUsages, negRejected := filterLocalRunUsage(negRaw, "claude")
+	if len(negUsages) != 0 || len(negRejected) != 1 {
+		t.Fatalf("expected negative compaction_pre_tokens rejected, got usages=%+v rejected=%+v", negUsages, negRejected)
+	}
+
+	// Deterministic ID is stable and conforms to TeamHub Id pattern.
+	idA := deterministicCompactionNoticeID("run_op:r1:op1")
+	idB := deterministicCompactionNoticeID("run_op:r1:op1")
+	idC := deterministicCompactionNoticeID("run_op:r1:op2")
+	if idA != idB || idA == idC || !strings.HasPrefix(idA, "msg_cmp_") || len(idA) > 64 {
+		t.Fatalf("unexpected deterministic ids: %q %q %q", idA, idB, idC)
+	}
+}

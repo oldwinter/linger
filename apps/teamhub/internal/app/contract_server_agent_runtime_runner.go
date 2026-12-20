@@ -203,6 +203,7 @@ func (a *App) recordAgentRuntimeUsageTotals(c *gin.Context) {
 		AgentActorID: optionalString(request.AgentActorId),
 		RoomID:       optionalString(request.RoomId),
 		WorkloadKind: optionalString(request.WorkloadKind),
+		CompactID:    optionalString(request.CompactId),
 	})
 	if a.writeAgentRuntimeStateError(c, "record Runtime usage totals", err) {
 		return

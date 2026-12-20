@@ -13284,6 +13284,8 @@ export interface components {
       helper_rule?: string;
       /** @description When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help. */
       pause_routines_on_purpose_change?: boolean;
+      /** @description Optional Room ID where the Human initiated a Runtime or model change. When valid and active for this Agent, TeamHub records the runtime_switched notice in that Room. */
+      source_room_id?: components["schemas"]["Id"];
     };
     /**
      * @description Where an explicit custom executable override originated (environment variable or Computer config).
@@ -17552,6 +17554,54 @@ export interface components {
       free_sources: string[];
       limit: number;
     };
+    /** @description Lightweight non-waking Room notice marking that an Agent's native context was compacted in this conversation, optionally with observed pre- and post-compaction token counts. */
+    ContextCompactedNotice: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      type: "context_compacted";
+      agent?: components["schemas"]["ActorRef"];
+      runtime_type?: components["schemas"]["LocalRuntimeType"];
+      model?: string;
+      /**
+       * Format: int64
+       * @description Observed context token count immediately before compaction, when reported by the Runtime.
+       */
+      tokens_before?: number;
+      /**
+       * Format: int64
+       * @description Observed context token count after compaction, when reported by the Runtime.
+       */
+      tokens_after?: number;
+      /**
+       * @description Whether compaction ran automatically during a turn, periodically while idle, or manually.
+       * @enum {string}
+       */
+      trigger?: "auto" | "periodic" | "manual";
+    };
+    /** @description Lightweight non-waking Room notice marking that an Agent's Runtime, model, or reasoning effort changed, with previous and next targets and effective scope. */
+    RuntimeSwitchedNotice: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      type: "runtime_switched";
+      agent?: components["schemas"]["ActorRef"];
+      from_runtime_type?: components["schemas"]["LocalRuntimeType"];
+      from_model?: string;
+      from_model_label?: string;
+      from_reasoning_effort?: string;
+      to_runtime_type?: components["schemas"]["LocalRuntimeType"];
+      to_model?: string;
+      to_model_label?: string;
+      to_reasoning_effort?: string;
+      /**
+       * @description Effective scope of the Runtime or model change: chat (this conversation only), agent (Agent default), computer (Computer-wide model source switch), or deferred (applied automatically after an active Run finished).
+       * @enum {string}
+       */
+      scope: "chat" | "agent" | "computer" | "deferred";
+    };
     /** @description Structured Room notice. Actor display names are snapshots taken when the notice was written; raw_message carries the same line as plain text. */
     MessageNotice:
       | components["schemas"]["AgentCreatedNotice"]
@@ -17559,7 +17609,9 @@ export interface components {
       | components["schemas"]["AgentProfileChangedNotice"]
       | components["schemas"]["WebSiteAccessNotice"]
       | components["schemas"]["WebSearchTipNotice"]
-      | components["schemas"]["WebLocalSearchUpdatedNotice"];
+      | components["schemas"]["WebLocalSearchUpdatedNotice"]
+      | components["schemas"]["ContextCompactedNotice"]
+      | components["schemas"]["RuntimeSwitchedNotice"];
     MessageThreadSummary: {
       room_id: components["schemas"]["Id"];
       /** Format: int64 */

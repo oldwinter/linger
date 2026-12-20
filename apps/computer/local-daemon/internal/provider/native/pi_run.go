@@ -108,7 +108,10 @@ type piTurnState struct {
 	thinkingClosed            bool
 	usage                     map[string]TokenCount
 	lastUsage                 map[string]TokenCount
+	lastAssistantTokens       *int64
 	compactions               int64
+	compactionPreTokens       *int64
+	compactionPostTokens      *int64
 	turnIndex                 int
 	sawTurnStart              bool
 	deferredToolsLoaded       bool

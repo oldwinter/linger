@@ -136,6 +136,8 @@ func (s *ParkedSession) compactPi(ctx context.Context, instructions string, prep
 		Summary          string       `json:"summary"`
 		FirstKeptEntryID string       `json:"firstKeptEntryId"`
 		TokensBefore     *int64       `json:"tokensBefore"`
+		TokensAfter      *int64       `json:"tokensAfter"`
+		PostTokens       *int64       `json:"postTokens"`
 		Provider         string       `json:"provider"`
 		Model            string       `json:"model"`
 		Usage            *piWireUsage `json:"usage"`
@@ -176,8 +178,16 @@ func (s *ParkedSession) compactPi(ctx context.Context, instructions string, prep
 		}
 		return CompactResult{Outcome: "failed", Reason: err.Error(), Model: model, Usage: usage, UsageByModel: usageByModel}
 	}
+	var postTokens *int64
+	if data.TokensAfter != nil && *data.TokensAfter > 0 {
+		v := *data.TokensAfter
+		postTokens = &v
+	} else if data.PostTokens != nil && *data.PostTokens > 0 {
+		v := *data.PostTokens
+		postTokens = &v
+	}
 	s.parkPiOrRetire()
-	return CompactResult{Outcome: "compacted", PreTokens: data.TokensBefore, Model: model, Usage: usage, UsageByModel: usageByModel}
+	return CompactResult{Outcome: "compacted", PreTokens: data.TokensBefore, PostTokens: postTokens, Model: model, Usage: usage, UsageByModel: usageByModel}
 }
 
 func (p *piProcess) compactionSettingsStale(modelID string) bool {

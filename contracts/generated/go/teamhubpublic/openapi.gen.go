@@ -2546,6 +2546,27 @@ func (e ConnectorWriteDecisionViewKind) Valid() bool {
 	}
 }
 
+// Defines values for ContextCompactedNoticeTrigger.
+const (
+	ContextCompactedNoticeTriggerAuto     ContextCompactedNoticeTrigger = "auto"
+	ContextCompactedNoticeTriggerManual   ContextCompactedNoticeTrigger = "manual"
+	ContextCompactedNoticeTriggerPeriodic ContextCompactedNoticeTrigger = "periodic"
+)
+
+// Valid indicates whether the value is a known member of the ContextCompactedNoticeTrigger enum.
+func (e ContextCompactedNoticeTrigger) Valid() bool {
+	switch e {
+	case ContextCompactedNoticeTriggerAuto:
+		return true
+	case ContextCompactedNoticeTriggerManual:
+		return true
+	case ContextCompactedNoticeTriggerPeriodic:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CreatableAgentType.
 const (
 	CreatableAgentTypeGeneral CreatableAgentType = "general"
@@ -12590,6 +12611,30 @@ func (e RuntimeSetupPhase) Valid() bool {
 	}
 }
 
+// Defines values for RuntimeSwitchedNoticeScope.
+const (
+	RuntimeSwitchedNoticeScopeAgent    RuntimeSwitchedNoticeScope = "agent"
+	RuntimeSwitchedNoticeScopeChat     RuntimeSwitchedNoticeScope = "chat"
+	RuntimeSwitchedNoticeScopeComputer RuntimeSwitchedNoticeScope = "computer"
+	RuntimeSwitchedNoticeScopeDeferred RuntimeSwitchedNoticeScope = "deferred"
+)
+
+// Valid indicates whether the value is a known member of the RuntimeSwitchedNoticeScope enum.
+func (e RuntimeSwitchedNoticeScope) Valid() bool {
+	switch e {
+	case RuntimeSwitchedNoticeScopeAgent:
+		return true
+	case RuntimeSwitchedNoticeScopeChat:
+		return true
+	case RuntimeSwitchedNoticeScopeComputer:
+		return true
+	case RuntimeSwitchedNoticeScopeDeferred:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SearchKeyDecisionViewOrigin.
 const (
 	SearchKeyDecisionViewOriginRequested SearchKeyDecisionViewOrigin = "requested"
@@ -19565,6 +19610,26 @@ type ConnectorWriteDecisionView struct {
 
 // ConnectorWriteDecisionViewKind message for mail and chat sends, change for the rest.
 type ConnectorWriteDecisionViewKind string
+
+// ContextCompactedNotice Lightweight non-waking Room notice marking that an Agent's native context was compacted in this conversation, optionally with observed pre- and post-compaction token counts.
+type ContextCompactedNotice struct {
+	Agent       *ActorRef         `json:"agent,omitempty"`
+	Model       *string           `json:"model,omitempty"`
+	RuntimeType *LocalRuntimeType `json:"runtime_type,omitempty"`
+
+	// TokensAfter Observed context token count after compaction, when reported by the Runtime.
+	TokensAfter *int64 `json:"tokens_after,omitempty"`
+
+	// TokensBefore Observed context token count immediately before compaction, when reported by the Runtime.
+	TokensBefore *int64 `json:"tokens_before,omitempty"`
+
+	// Trigger Whether compaction ran automatically during a turn, periodically while idle, or manually.
+	Trigger *ContextCompactedNoticeTrigger `json:"trigger,omitempty"`
+	Type    string                         `json:"type"`
+}
+
+// ContextCompactedNoticeTrigger Whether compaction ran automatically during a turn, periodically while idle, or manually.
+type ContextCompactedNoticeTrigger string
 
 // ContextDocumentCreateRequest defines model for ContextDocumentCreateRequest.
 type ContextDocumentCreateRequest = map[string]interface{}
@@ -31422,6 +31487,26 @@ type RuntimeSetupStatus struct {
 	UserCode *string `json:"user_code,omitempty"`
 }
 
+// RuntimeSwitchedNotice Lightweight non-waking Room notice marking that an Agent's Runtime, model, or reasoning effort changed, with previous and next targets and effective scope.
+type RuntimeSwitchedNotice struct {
+	Agent               *ActorRef         `json:"agent,omitempty"`
+	FromModel           *string           `json:"from_model,omitempty"`
+	FromModelLabel      *string           `json:"from_model_label,omitempty"`
+	FromReasoningEffort *string           `json:"from_reasoning_effort,omitempty"`
+	FromRuntimeType     *LocalRuntimeType `json:"from_runtime_type,omitempty"`
+
+	// Scope Effective scope of the Runtime or model change: chat (this conversation only), agent (Agent default), computer (Computer-wide model source switch), or deferred (applied automatically after an active Run finished).
+	Scope             RuntimeSwitchedNoticeScope `json:"scope"`
+	ToModel           *string                    `json:"to_model,omitempty"`
+	ToModelLabel      *string                    `json:"to_model_label,omitempty"`
+	ToReasoningEffort *string                    `json:"to_reasoning_effort,omitempty"`
+	ToRuntimeType     *LocalRuntimeType          `json:"to_runtime_type,omitempty"`
+	Type              string                     `json:"type"`
+}
+
+// RuntimeSwitchedNoticeScope Effective scope of the Runtime or model change: chat (this conversation only), agent (Agent default), computer (Computer-wide model source switch), or deferred (applied automatically after an active Run finished).
+type RuntimeSwitchedNoticeScope string
+
 // SaveExternalProviderKeyRequest defines model for SaveExternalProviderKeyRequest.
 type SaveExternalProviderKeyRequest struct {
 	ApiKey string `json:"api_key"`
@@ -33161,6 +33246,9 @@ type TenantAgentUpdateRequest struct {
 
 	// Runtime The local Runtime an Agent runs is placement.runtime_type.
 	Runtime *AgentRuntimeConfig `json:"runtime,omitempty"`
+
+	// SourceRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceRoomId *Id `json:"source_room_id,omitempty"`
 }
 
 // TenantFailedRoomRun defines model for TenantFailedRoomRun.
@@ -41375,6 +41463,62 @@ func (t *MessageNotice) MergeWebLocalSearchUpdatedNotice(v WebLocalSearchUpdated
 	return err
 }
 
+// AsContextCompactedNotice returns the union data inside the MessageNotice as a ContextCompactedNotice
+func (t MessageNotice) AsContextCompactedNotice() (ContextCompactedNotice, error) {
+	var body ContextCompactedNotice
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromContextCompactedNotice overwrites any union data inside the MessageNotice as the provided ContextCompactedNotice
+func (t *MessageNotice) FromContextCompactedNotice(v ContextCompactedNotice) error {
+	v.Type = "context_compacted"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeContextCompactedNotice performs a merge with any union data inside the MessageNotice, using the provided ContextCompactedNotice
+func (t *MessageNotice) MergeContextCompactedNotice(v ContextCompactedNotice) error {
+	v.Type = "context_compacted"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsRuntimeSwitchedNotice returns the union data inside the MessageNotice as a RuntimeSwitchedNotice
+func (t MessageNotice) AsRuntimeSwitchedNotice() (RuntimeSwitchedNotice, error) {
+	var body RuntimeSwitchedNotice
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromRuntimeSwitchedNotice overwrites any union data inside the MessageNotice as the provided RuntimeSwitchedNotice
+func (t *MessageNotice) FromRuntimeSwitchedNotice(v RuntimeSwitchedNotice) error {
+	v.Type = "runtime_switched"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeRuntimeSwitchedNotice performs a merge with any union data inside the MessageNotice, using the provided RuntimeSwitchedNotice
+func (t *MessageNotice) MergeRuntimeSwitchedNotice(v RuntimeSwitchedNotice) error {
+	v.Type = "runtime_switched"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 func (t MessageNotice) Discriminator() (string, error) {
 	var discriminator struct {
 		Discriminator string `json:"type"`
@@ -41393,8 +41537,12 @@ func (t MessageNotice) ValueByDiscriminator() (interface{}, error) {
 		return t.AsAgentCreatedNotice()
 	case "agent_profile_changed":
 		return t.AsAgentProfileChangedNotice()
+	case "context_compacted":
+		return t.AsContextCompactedNotice()
 	case "member_added":
 		return t.AsMemberAddedNotice()
+	case "runtime_switched":
+		return t.AsRuntimeSwitchedNotice()
 	case "web_local_search_updated":
 		return t.AsWebLocalSearchUpdatedNotice()
 	case "web_search_tip":

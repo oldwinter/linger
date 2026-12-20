@@ -107,7 +107,8 @@ export type ServiceFeature =
   | "local_health_tuning"
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
-  | "host_memory_pressure_policy";
+  | "host_memory_pressure_policy"
+  | "compaction_token_details";
 export type JsonValue =
   | null
   | boolean
@@ -2000,6 +2001,14 @@ export type RunUsage = [
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
+    /**
+     * Observed context size in tokens immediately before compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.
+     */
+    compaction_pre_tokens?: number;
+    /**
+     * Observed context size in tokens immediately after compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.
+     */
+    compaction_post_tokens?: number;
   },
   ...{
     input: NonNegativeInteger;
@@ -2020,6 +2029,14 @@ export type RunUsage = [
       | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
+    /**
+     * Observed context size in tokens immediately before compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.
+     */
+    compaction_pre_tokens?: number;
+    /**
+     * Observed context size in tokens immediately after compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.
+     */
+    compaction_post_tokens?: number;
   }[],
 ];
 export type OperationFailed = OperationIdentity & {
@@ -4983,6 +5000,10 @@ export interface SessionCompacted {
     | "canceled"
     | "failed";
   pre_tokens?: NonNegativeInteger;
+  /**
+   * Observed post-compaction context size in tokens when reported by the Runtime. Sent only after a runner.welcome whose service_features names compaction_token_details.
+   */
+  post_tokens?: number;
   /**
    * Primary session model identifier reported during compaction. Sent only after a runner.welcome whose service_features names session_compact_usage.
    */

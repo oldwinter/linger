@@ -278,16 +278,20 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 
 	turn.mu.Lock()
 	openTools := len(turn.tools)
-	var preTokens *int64
+	var preTokens, postTokens *int64
 	if turn.preTokens != nil {
 		v := *turn.preTokens
 		preTokens = &v
+	}
+	if turn.promptUsedTokens != nil && *turn.promptUsedTokens > 0 && (preTokens == nil || *turn.promptUsedTokens != *preTokens) {
+		v := *turn.promptUsedTokens
+		postTokens = &v
 	}
 	turn.mu.Unlock()
 
 	var compactResult CompactResult
 	if compacted {
-		compactResult = attachUsage(CompactResult{Outcome: "compacted", PreTokens: preTokens, Model: model})
+		compactResult = attachUsage(CompactResult{Outcome: "compacted", PreTokens: preTokens, PostTokens: postTokens, Model: model})
 	} else {
 		compactResult = attachUsage(CompactResult{Outcome: "nothing_to_compact"})
 	}
@@ -510,4 +514,37 @@ func scanAntigravityTurnTranscript(appDataDir, sessionID string, startOffset int
 func countAntigravityTurnCheckpoints(appDataDir, sessionID string, startOffset int64) int64 {
 	scan, _ := scanAntigravityTurnTranscript(appDataDir, sessionID, startOffset)
 	return scan.Checkpoints
+}
+
+// summarizeAntigravityCompaction returns checkpoint count plus observed
+// pre/post compaction primary-step token counts when available in the
+// transcript delta.
+func summarizeAntigravityCompaction(
+	appDataDir, sessionID string,
+	startOffset int64,
+	primaryModel string,
+) (compactions int64, preTokens, postTokens *int64) {
+	scan, _ := scanAntigravityTurnTranscript(appDataDir, sessionID, startOffset)
+	if scan.Checkpoints <= 0 {
+		return 0, nil, nil
+	}
+	allPrimary, postPrimary := filterAntigravityPrimarySteps(
+		scan.Steps,
+		scan.LastCheckpointStepIndex,
+		primaryModel,
+	)
+	preCount := len(allPrimary) - len(postPrimary)
+	if preCount > 0 {
+		step := allPrimary[preCount-1].Usage
+		if total := step.Input + step.CacheRead + step.CacheWrite + step.Output; total > 0 {
+			preTokens = &total
+		}
+	}
+	if len(postPrimary) > 0 {
+		step := postPrimary[0].Usage
+		if total := step.Input + step.CacheRead + step.CacheWrite + step.Output; total > 0 {
+			postTokens = &total
+		}
+	}
+	return scan.Checkpoints, preTokens, postTokens
 }

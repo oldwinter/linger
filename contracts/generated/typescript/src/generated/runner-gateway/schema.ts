@@ -415,6 +415,7 @@ export const runnerGatewayEnvelopeSchema = {
         "host_memory_pressure",
         "runtime_identity_diagnostics",
         "host_memory_pressure_policy",
+        "compaction_token_details",
       ],
     },
     ReasoningEffort: {
@@ -10825,6 +10826,11 @@ export const runnerGatewayEnvelopeSchema = {
         pre_tokens: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        post_tokens: {
+          $ref: "#/$defs/NonNegativeInteger",
+          description:
+            "Observed post-compaction context size in tokens when reported by the Runtime. Sent only after a runner.welcome whose service_features names compaction_token_details.",
+        },
         model: {
           description:
             "Primary session model identifier reported during compaction. Sent only after a runner.welcome whose service_features names session_compact_usage.",
@@ -11658,6 +11664,16 @@ export const runnerGatewayEnvelopeSchema = {
           },
           compaction_count: {
             $ref: "#/$defs/NonNegativeInteger",
+          },
+          compaction_pre_tokens: {
+            $ref: "#/$defs/NonNegativeInteger",
+            description:
+              "Observed context size in tokens immediately before compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.",
+          },
+          compaction_post_tokens: {
+            $ref: "#/$defs/NonNegativeInteger",
+            description:
+              "Observed context size in tokens immediately after compaction during this Operation. Sent only after a runner.welcome whose service_features names compaction_token_details.",
           },
         },
       },

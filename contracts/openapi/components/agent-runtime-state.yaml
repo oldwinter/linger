@@ -2257,6 +2257,11 @@ components:
           minLength: 1
           maxLength: 64
           description: Optional workload classification (for example wiki, memory, compaction, or standalone).
+        compact_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optional compaction receipt identifier used to deduplicate context_compacted Room notices.
     RemoveAgentRuntimeLocalComputerRequest:
       $ref: "#/components/schemas/AgentRuntimeLocalComputerCredentialRequest"
     AgentRuntimeLocalComputerRemovalResult:
