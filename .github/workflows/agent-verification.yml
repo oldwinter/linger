@@ -23,7 +23,7 @@ jobs:
     env:
       BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
       GOMAXPROCS: "2"
-      NODE_OPTIONS: --max-old-space-size=3072
+      NODE_OPTIONS: --max-old-space-size=4096
       PLAYWRIGHT_SKIP_BROWSER_GC: "1"
     steps:
       - uses: actions/checkout@v7
