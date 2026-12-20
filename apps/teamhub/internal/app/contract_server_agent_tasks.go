@@ -333,7 +333,7 @@ func (a *App) writeAgentTaskError(c *gin.Context, err error) bool {
 	case errors.Is(err, taskdelegation.ErrConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "The Task changed at the same time; retry")
 	case errors.Is(err, taskdelegation.ErrLimitReached):
-		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeTaskLimitReached, fmt.Sprintf("This Agent already has %d running Tasks; check them, send to an idle one, or stop one first", taskdelegation.MaxRunningTasks))
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeTaskLimitReached, fmt.Sprintf("This Agent already has %d running Tasks; check them, send to an idle one, or stop one first", a.maxRunningTasks()))
 	case errors.Is(err, taskdelegation.ErrIdempotencyConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "Task invocation was reused with different input")
 	case errors.Is(err, taskdelegation.ErrUnavailable):
@@ -345,4 +345,14 @@ func (a *App) writeAgentTaskError(c *gin.Context, err error) bool {
 		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Task service could not complete the request")
 	}
 	return true
+}
+
+func (a *App) maxRunningTasks() int {
+	if a != nil && a.taskDelegation != nil {
+		return a.taskDelegation.MaxRunningTasks()
+	}
+	if a != nil && a.cfg.MaxRunningTasks > 0 {
+		return a.cfg.MaxRunningTasks
+	}
+	return taskdelegation.DefaultMaxRunningTasks
 }

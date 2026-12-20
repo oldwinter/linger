@@ -869,6 +869,7 @@ func (a *App) registerProactive(cfg config.Config, deps Deps, models *roomagent.
 	}
 	a.proactive = proactive.New(a.pool, eventJudge, nil)
 	a.proactive.SetLogger(a.logger)
+	a.proactive.SetMaxRunningTasks(cfg.MaxRunningTasks)
 	if deps.ProactiveEventTriage != nil {
 		a.proactive.SetEventTriage(deps.ProactiveEventTriage)
 	} else if deps.ProactiveEventJudge == nil && models != nil {
@@ -950,6 +951,7 @@ func (a *App) registerAgentTools(cfg config.Config, deps Deps, agentAuthorizatio
 	a.registerPermissionReview(cfg.PermissionReview, models, deps.PermissionJudge)
 	a.agentCreationApprovals = agentcreationapproval.New(a.pool, agentAuthorization, a.typedCards)
 	a.taskDelegation = taskdelegation.New(a.pool, agentAuthorization)
+	a.taskDelegation.SetMaxRunningTasks(cfg.MaxRunningTasks)
 }
 
 // registerAccounts builds Accounts, Sessions, login and the Agent-facing
@@ -975,7 +977,7 @@ func (a *App) registerVoiceService() {
 	a.voice = voice.New(voice.Deps{
 		Pool: a.pool, Artifacts: a.artifacts, Documents: a.documents, DocumentComments: a.documentComments, Collaboration: a.collaboration,
 		Canvas: a.canvas, AgentConnectedApps: a.agentConnectedApps, Agents: a.agents, Reminders: a.reminders, WorkItems: a.workItems, TypedCards: a.typedCards,
-		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, VoiceMedia: a.voiceMedia, Logger: a.logger,
+		Memory: a.memory, LocalComputers: a.localComputers, Answerer: a.voiceCaptureAnswerer, QuickNotes: a.voiceQuickNotes, VoiceMedia: a.voiceMedia, MaxRunningTasks: a.cfg.MaxRunningTasks, Logger: a.logger,
 	})
 }
 

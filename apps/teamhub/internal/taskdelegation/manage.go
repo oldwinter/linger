@@ -232,7 +232,7 @@ func (s *Service) Send(
 			}
 			if status.TaskExecutionStatus.String != "running" {
 				// Waking a Task counts toward the executing Agent's running cap; a queued message does not.
-				if err := checkRunningCap(ctx, queries, authorization.TenantID, task.AssigneeAgentID); err != nil {
+				if err := checkRunningCap(ctx, queries, authorization.TenantID, task.AssigneeAgentID, s.effectiveMaxRunningTasks()); err != nil {
 					return ChangeResult{}, err
 				}
 			}
@@ -704,17 +704,17 @@ func coordinatedTask(
 	return task, err
 }
 
-// checkRunningCap enforces MaxRunningTasks for an executing Agent. Callers
-// must already hold the per-Agent "task-delegation|<agentActorID>" advisory
-// transaction lock acquired before row locks.
-func checkRunningCap(ctx context.Context, queries *store.Queries, tenantID, assigneeActorID string) error {
+// checkRunningCap enforces the effective running-Task cap for an executing
+// Agent. Callers must already hold the per-Agent "task-delegation|<agentActorID>"
+// advisory transaction lock acquired before row locks.
+func checkRunningCap(ctx context.Context, queries *store.Queries, tenantID, assigneeActorID string, maxRunningTasks int64) error {
 	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
 		TenantID: tenantID, AgentActorID: assigneeActorID,
 	})
 	if err != nil {
 		return err
 	}
-	if running >= MaxRunningTasks {
+	if running >= effectiveMaxRunningTasks(maxRunningTasks) {
 		return ErrLimitReached
 	}
 	return nil

@@ -74,7 +74,7 @@ const templates: Record<RemoteCode, string> = {
   work_item_has_open_work:
     'Work Item still has open decisions, unresolved child items, or an active Task execution. Resolve them first or pass --force --reason "<why>".',
   task_limit_reached:
-    "This Agent already has 10 running Tasks. Check them with teamhub task check, send to an idle one, or stop one before creating another.",
+    "This Agent already has the maximum number of running Tasks. Check them with teamhub task check, send to an idle one, or stop one before creating another.",
   herdr_ask_gated:
     "Not now: quiet hours or today's reminders still hold for this herdr event. Do not tell your owner; keep the pane and state in a Tracking Item and ask when its follow-up comes.",
   connection_not_found:

@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -34,8 +35,12 @@ const (
 	maxSelectedSkills              = 10
 	crewScenarioAutoTargetSentinel = "__crew_scenario_entry__"
 	maxCombinedCrewBriefRunes      = 50000
-	// MaxRunningTasks bounds concurrent AlterEgos competing for one Computer.
-	MaxRunningTasks = 10
+	// DefaultMaxRunningTasks is the default cap on concurrent delegated Tasks
+	// competing for one Computer per executing Agent.
+	DefaultMaxRunningTasks = 30
+	// MaxRunningTasks is kept as an alias for DefaultMaxRunningTasks for callers
+	// and tests that reference the default constant directly.
+	MaxRunningTasks = DefaultMaxRunningTasks
 )
 
 var (
@@ -95,13 +100,44 @@ type persistedCreate struct {
 
 // Service manages delegated Tasks and cross-Agent specialist dispatch.
 type Service struct {
-	pool     *pgxpool.Pool
-	contexts *agentauth.Service
+	pool            *pgxpool.Pool
+	contexts        *agentauth.Service
+	maxRunningTasks atomic.Int64
 }
 
-// New constructs a taskdelegation Service.
+// New constructs a taskdelegation Service using DefaultMaxRunningTasks.
 func New(pool *pgxpool.Pool, contexts *agentauth.Service) *Service {
-	return &Service{pool: pool, contexts: contexts}
+	svc := &Service{pool: pool, contexts: contexts}
+	svc.maxRunningTasks.Store(DefaultMaxRunningTasks)
+	return svc
+}
+
+// SetMaxRunningTasks configures the per-Agent cap on concurrent delegated Tasks.
+// Non-positive values restore DefaultMaxRunningTasks.
+func (s *Service) SetMaxRunningTasks(limit int) {
+	if s == nil {
+		return
+	}
+	s.maxRunningTasks.Store(effectiveMaxRunningTasks(int64(limit)))
+}
+
+// MaxRunningTasks returns the effective per-Agent cap on concurrent delegated Tasks.
+func (s *Service) MaxRunningTasks() int {
+	return int(s.effectiveMaxRunningTasks())
+}
+
+func (s *Service) effectiveMaxRunningTasks() int64 {
+	if s == nil {
+		return DefaultMaxRunningTasks
+	}
+	return effectiveMaxRunningTasks(s.maxRunningTasks.Load())
+}
+
+func effectiveMaxRunningTasks(limit int64) int64 {
+	if limit <= 0 {
+		return DefaultMaxRunningTasks
+	}
+	return limit
 }
 
 // Create starts a Task for the caller's own AlterEgo, or for an active
@@ -260,7 +296,7 @@ func (s *Service) Create(
 		crewBriefPrefix = crew.RenderScenarioBriefPrefix(plan)
 	}
 	taskID, mountedWikiPages, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
-		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext, crewBriefPrefix)
+		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext, crewBriefPrefix, s.effectiveMaxRunningTasks())
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -336,10 +372,27 @@ func (s *Service) lookupCreateReplay(
 }
 
 // StartInTx starts a Task for the authorized caller's own AlterEgo in the
-// caller's transaction, from its Room Context, within the running-Task cap.
+// caller's transaction, from its Room Context, within DefaultMaxRunningTasks.
 // sourceKey keeps the Task's origin unique; the caller owns idempotency.
 func StartInTx(ctx context.Context, tx pgx.Tx, authorization agentauth.Authorization, name, requirement, sourceKey string) (string, error) {
-	return StartForAgentInTx(ctx, tx, authorization, authorization.AgentActorID, name, requirement, sourceKey)
+	return StartWithLimitInTx(ctx, tx, authorization, name, requirement, sourceKey, DefaultMaxRunningTasks)
+}
+
+// StartWithLimitInTx starts a Task for the authorized caller's own AlterEgo in
+// the caller's transaction, enforcing maxRunningTasks (or DefaultMaxRunningTasks
+// when non-positive).
+func StartWithLimitInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	authorization agentauth.Authorization,
+	name, requirement, sourceKey string,
+	maxRunningTasks int64,
+) (string, error) {
+	taskID, _, err := startForAgentWithOptionsInTx(
+		ctx, tx, authorization, authorization.AgentActorID, name, requirement, sourceKey,
+		nil, taskexecution.TaskWorktreeSpec{}, "", "", effectiveMaxRunningTasks(maxRunningTasks),
+	)
+	return taskID, err
 }
 
 // StartForAgentInTx starts a Task executing under assigneeActorID in the
@@ -352,7 +405,7 @@ func StartForAgentInTx(
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
 ) (string, error) {
-	taskID, _, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{}, "", "")
+	taskID, _, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{}, "", "", DefaultMaxRunningTasks)
 	return taskID, err
 }
 
@@ -364,6 +417,7 @@ func startForAgentWithOptionsInTx(
 	skills []string,
 	worktreeSpec taskexecution.TaskWorktreeSpec,
 	wikiContext, crewBriefPrefix string,
+	maxRunningTasks int64,
 ) (string, []string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
@@ -459,7 +513,7 @@ func startForAgentWithOptionsInTx(
 	if err != nil {
 		return "", nil, err
 	}
-	if running >= MaxRunningTasks {
+	if running >= effectiveMaxRunningTasks(maxRunningTasks) {
 		return "", nil, ErrLimitReached
 	}
 	quiet, err := startedByProactiveWake(ctx, queries, authorization)

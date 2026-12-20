@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 )
 
 // Owner is the one Human every call is scoped to.
@@ -41,6 +42,7 @@ type Service struct {
 	tracking                    *reminder.TrackingService
 	logger                      *slog.Logger
 	blockedTerminalPushEnqueuer BlockedTerminalPushEnqueuer
+	maxRunningTasks             int64
 	now                         func() time.Time
 }
 
@@ -50,7 +52,47 @@ func New(pool *pgxpool.Pool, judge EventJudge, guideline GuidelineSource) *Servi
 	if guideline == nil {
 		guideline = StoredGuideline(pool)
 	}
-	return &Service{pool: pool, judge: judge, guideline: guideline, now: time.Now}
+	return &Service{
+		pool:            pool,
+		judge:           judge,
+		guideline:       guideline,
+		maxRunningTasks: taskdelegation.DefaultMaxRunningTasks,
+		now:             time.Now,
+	}
+}
+
+// SetMaxRunningTasks configures the per-Agent cap on concurrent delegated Tasks
+// enforced when proactive mandates or subscriptions start or resume a Task.
+// Non-positive values restore taskdelegation.DefaultMaxRunningTasks.
+func (s *Service) SetMaxRunningTasks(limit int) {
+	if s == nil {
+		return
+	}
+	effective := int64(taskdelegation.DefaultMaxRunningTasks)
+	if limit > 0 {
+		effective = int64(limit)
+	}
+	s.mu.Lock()
+	s.maxRunningTasks = effective
+	s.mu.Unlock()
+}
+
+// MaxRunningTasks returns the effective per-Agent cap on concurrent delegated Tasks.
+func (s *Service) MaxRunningTasks() int {
+	return int(s.maxRunningTasksLimit())
+}
+
+func (s *Service) maxRunningTasksLimit() int64 {
+	if s == nil {
+		return taskdelegation.DefaultMaxRunningTasks
+	}
+	s.mu.RLock()
+	limit := s.maxRunningTasks
+	s.mu.RUnlock()
+	if limit <= 0 {
+		return taskdelegation.DefaultMaxRunningTasks
+	}
+	return limit
 }
 
 // SetEventTriage connects the cheap Stage-1 structured JSON triage gate
@@ -189,6 +231,7 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 		tracking:                    s.tracking,
 		logger:                      s.logger,
 		blockedTerminalPushEnqueuer: s.blockedTerminalPushEnqueuer,
+		maxRunningTasks:             s.maxRunningTasks,
 		now:                         s.now,
 	}
 	s.mu.RUnlock()

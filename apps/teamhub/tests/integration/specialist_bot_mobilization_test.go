@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 
@@ -387,15 +388,16 @@ func TestSpecialistTaskDelegationLifecycleAndSecurityBoundaries(t *testing.T) {
 				t.Fatalf("cap task %d=%d %s", i, code, resp)
 			}
 		}
-		// 11th task for specialist must fail with 409 task_limit_reached.
+		// Next task beyond MaxRunningTasks for specialist must fail with 409 task_limit_reached.
 		code, resp := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/tasks", coordinator.token, map[string]any{
 			"invocation_id": agentInvocation("spec-cap-overflow"),
 			"name":          "Overflow",
 			"requirement":   "Should hit cap.",
 			"agent_id":      specialist.actorID,
 		}, roomHeaders)
-		if code != http.StatusConflict {
-			t.Fatalf("specialist cap overflow status=%d %s want 409", code, resp)
+		wantMessage := fmt.Sprintf("This Agent already has %d running Tasks", taskdelegation.MaxRunningTasks)
+		if code != http.StatusConflict || !strings.Contains(string(resp), `"task_limit_reached"`) || !strings.Contains(string(resp), wantMessage) {
+			t.Fatalf("specialist cap overflow status=%d %s want 409 with %q", code, resp, wantMessage)
 		}
 		// Coordinator's own self-task still succeeds because cap is counted on executing Agent.
 		code, resp = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/tasks", coordinator.token, map[string]any{

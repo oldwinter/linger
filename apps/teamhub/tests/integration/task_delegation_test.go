@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	agentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	internalapi "github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
@@ -303,15 +305,35 @@ func TestDelegationFreezesEffectiveTaskSkills(t *testing.T) {
 func TestDelegatedRunningTasksAreCappedPerAgent(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	env, _, issued, roomID := newAgentCLIIdentity(t)
-	for index := range 10 {
+	for index := range taskdelegation.MaxRunningTasks {
 		createDelegatedTask(t, env, issued, fmt.Sprintf("delegate-cap-%d", index), fmt.Sprintf("Capped Task %d", index), "Run within the cap.", roomID)
 	}
 	code, body := postDelegatedTask(t, env, issued, "delegate-cap-over", "Over the cap", "Must wait for a free slot.", taskDelegationRoomContext(roomID))
-	if code != http.StatusConflict || !strings.Contains(string(body), `"task_limit_reached"`) {
-		t.Fatalf("11th running Task=%d %s", code, body)
+	wantMessage := fmt.Sprintf("This Agent already has %d running Tasks", taskdelegation.MaxRunningTasks)
+	if code != http.StatusConflict || !strings.Contains(string(body), `"task_limit_reached"`) || !strings.Contains(string(body), wantMessage) {
+		t.Fatalf("overflow running Task=%d %s", code, body)
 	}
-	if got := countRows(t, env, `SELECT count(*) FROM work_items WHERE kind='task' AND created_by_actor_id='actor_acme_official'`); got != 10 {
-		t.Fatalf("running Tasks=%d want=10", got)
+	if got := countRows(t, env, `SELECT count(*) FROM work_items WHERE kind='task' AND created_by_actor_id='actor_acme_official'`); got != taskdelegation.MaxRunningTasks {
+		t.Fatalf("running Tasks=%d want=%d", got, taskdelegation.MaxRunningTasks)
+	}
+}
+
+func TestDelegatedRunningTasksRespectConfiguredCap(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	const customCap = 2
+	env, _, issued, roomID := newAgentCLIIdentity(t, withConfig(func(c *config.Config) {
+		c.MaxRunningTasks = customCap
+	}))
+	for index := range customCap {
+		createDelegatedTask(t, env, issued, fmt.Sprintf("delegate-custom-cap-%d", index), fmt.Sprintf("Custom Cap Task %d", index), "Run within the configured cap.", roomID)
+	}
+	code, body := postDelegatedTask(t, env, issued, "delegate-custom-cap-over", "Over custom cap", "Must wait for a free slot.", taskDelegationRoomContext(roomID))
+	wantMessage := fmt.Sprintf("This Agent already has %d running Tasks", customCap)
+	if code != http.StatusConflict || !strings.Contains(string(body), `"task_limit_reached"`) || !strings.Contains(string(body), wantMessage) {
+		t.Fatalf("configured cap overflow=%d %s want 409 with %q", code, body, wantMessage)
+	}
+	if got := countRows(t, env, `SELECT count(*) FROM work_items WHERE kind='task' AND created_by_actor_id='actor_acme_official'`); got != customCap {
+		t.Fatalf("running Tasks=%d want=%d", got, customCap)
 	}
 }
 

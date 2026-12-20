@@ -215,7 +215,7 @@ describe("delegated Task creation CLI", () => {
           error: {
             code: "task_limit_reached",
             message:
-              "This Agent already has 10 running Tasks; check them, send to an idle one, or stop one first",
+              "This Agent already has 30 running Tasks; check them, send to an idle one, or stop one first",
           },
         },
         { status: 409 },
@@ -223,11 +223,11 @@ describe("delegated Task creation CLI", () => {
     );
     const code = await f.run([
       "--name",
-      "Eleventh",
+      "Thirty-first",
       "--requirement",
       "One too many.",
     ]);
     expect(code).not.toBe(0);
-    expect(f.stderr.join("")).toContain("10 running Tasks");
+    expect(f.stderr.join("")).toContain("maximum number of running Tasks");
   });
 });
