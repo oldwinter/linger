@@ -245,3 +245,140 @@ func TestBuildOperationSandboxPolicySealsManagedRuntimeToolsReadOnly(t *testing.
 		t.Fatalf("policy.DeniedPaths must keep denying host ~/.codex: %v", policy.DeniedPaths)
 	}
 }
+
+func TestBuildOperationSandboxPolicyPrepareMatchesRunStart(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	stateDir := filepath.Join(root, "state")
+	bridgeSock := filepath.Join(stateDir, "desktop-bridge.sock")
+	for _, dir := range []string{hostHome, workDir, runtimeHome, opTemp, stateDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, prov := range []string{"antigravity", "codex", "claude", "pi"} {
+		t.Run(prov, func(t *testing.T) {
+			runSpec := OperationSpec{
+				OperationKind:    "run.start",
+				Provider:         prov,
+				WorkingDirectory: workDir,
+			}
+			runPolicy, runOpts := buildOperationSandboxPolicy(runSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+			if runPolicy == nil {
+				t.Fatalf("%s run.start returned nil policy", prov)
+			}
+
+			for _, prepareKind := range []string{operationProviderPrepareKind, operationMCPPrepareKind} {
+				prepSpec := runSpec
+				prepSpec.OperationKind = prepareKind
+				prepPolicy, prepOpts := buildOperationSandboxPolicy(prepSpec, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+				if prepPolicy == nil {
+					t.Fatalf("%s %s returned nil sandbox policy (would mask Seatbelt regressions)", prov, prepareKind)
+				}
+				if prepPolicy.ReadOnlySweep != runPolicy.ReadOnlySweep ||
+					prepPolicy.AllowNetworkOutbound != runPolicy.AllowNetworkOutbound ||
+					!slices.Equal(prepPolicy.ReadOnlyPaths, runPolicy.ReadOnlyPaths) ||
+					!slices.Equal(prepPolicy.ReadablePaths, runPolicy.ReadablePaths) ||
+					!slices.Equal(prepPolicy.WritablePaths, runPolicy.WritablePaths) ||
+					!slices.Equal(prepPolicy.DeniedPaths, runPolicy.DeniedPaths) ||
+					!slices.Equal(prepPolicy.DeniedUnixSockets, runPolicy.DeniedUnixSockets) {
+					t.Fatalf("%s %s policy mismatch:\ngot:  %+v\nwant: %+v", prov, prepareKind, prepPolicy, runPolicy)
+				}
+				if prepOpts.RequireEnforcement != runOpts.RequireEnforcement ||
+					prepOpts.HelperExecutable != runOpts.HelperExecutable ||
+					!slices.Equal(prepOpts.HelperLeadingArgs, runOpts.HelperLeadingArgs) {
+					t.Fatalf("%s %s opts mismatch:\ngot:  %+v\nwant: %+v", prov, prepareKind, prepOpts, runOpts)
+				}
+			}
+		})
+	}
+
+	compactPolicy, compactOpts := buildOperationSandboxPolicy(OperationSpec{
+		OperationKind:    "session.compact",
+		Provider:         "antigravity",
+		WorkingDirectory: workDir,
+	}, false, hostHome, runtimeHome, opTemp, "", stateDir, bridgeSock, nil)
+	if compactPolicy != nil || compactOpts.RequireEnforcement {
+		t.Fatalf("session.compact should not receive a run sandbox policy: policy=%+v opts=%+v", compactPolicy, compactOpts)
+	}
+}
+
+func TestExecutorPrepareProviderPassesSandboxPolicyToBackend(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	stateDir := filepath.Join(root, "state")
+	bridgeSock := filepath.Join(stateDir, "desktop-bridge.sock")
+	for _, dir := range []string{hostHome, workDir, stateDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var captured native.Profile
+	var specs []native.RunSpec
+	executor := Executor{
+		TempBase:            filepath.Join(root, "temp-base"),
+		StateDirectory:      stateDir,
+		DesktopBridgeSocket: bridgeSock,
+		NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+			captured = profile
+			return sequenceBackend{specs: &specs, runs: []*native.Run{
+				finishedRun(native.Outcome{Status: "completed", Parked: true}),
+			}}, nil
+		},
+	}
+
+	res, err := executor.PrepareProvider(t.Context(), OperationSpec{
+		Provider:         "antigravity",
+		ExecutablePath:   "/bin/agy",
+		WorkingDirectory: workDir,
+		Environment:      map[string]string{"HOME": hostHome},
+	})
+	if err != nil || !res.PreparedParked {
+		t.Fatalf("PrepareProvider = %+v, err=%v; want parked completion", res, err)
+	}
+	if len(specs) != 1 || !specs[0].PrepareOnly || specs[0].WarmMCP {
+		t.Fatalf("PrepareProvider specs = %+v, want single provider prepare", specs)
+	}
+	if captured.SandboxPolicy == nil {
+		t.Fatal("PrepareProvider did not pass SandboxPolicy to backend")
+	}
+	if captured.SandboxApplyOptions.RequireEnforcement != (runtime.GOOS == "darwin") {
+		t.Fatalf("PrepareProvider RequireEnforcement = %v, want %v", captured.SandboxApplyOptions.RequireEnforcement, runtime.GOOS == "darwin")
+	}
+	if !slices.Contains(captured.SandboxPolicy.WritablePaths, workDir) {
+		t.Fatalf("PrepareProvider WritablePaths missing workspace %q: %v", workDir, captured.SandboxPolicy.WritablePaths)
+	}
+	if !slices.Contains(captured.SandboxPolicy.DeniedPaths, filepath.Join(hostHome, ".ssh")) {
+		t.Fatalf("PrepareProvider DeniedPaths missing ~/.ssh: %v", captured.SandboxPolicy.DeniedPaths)
+	}
+	if !slices.Contains(captured.SandboxPolicy.DeniedUnixSockets, bridgeSock) {
+		t.Fatalf("PrepareProvider DeniedUnixSockets missing bridgeSock %q: %v", bridgeSock, captured.SandboxPolicy.DeniedUnixSockets)
+	}
+
+	// Verify PrepareMCP also passes the identical SandboxPolicy contract.
+	captured = native.Profile{}
+	specs = nil
+	if _, err := executor.PrepareMCP(t.Context(), OperationSpec{
+		Provider:         "codex",
+		ExecutablePath:   "/bin/codex",
+		WorkingDirectory: workDir,
+		Environment:      map[string]string{"HOME": hostHome},
+	}); err != nil {
+		t.Fatalf("PrepareMCP: %v", err)
+	}
+	if captured.SandboxPolicy == nil {
+		t.Fatal("PrepareMCP did not pass SandboxPolicy to backend")
+	}
+	if captured.SandboxApplyOptions.RequireEnforcement != (runtime.GOOS == "darwin") {
+		t.Fatalf("PrepareMCP RequireEnforcement = %v, want %v", captured.SandboxApplyOptions.RequireEnforcement, runtime.GOOS == "darwin")
+	}
+	if !slices.Contains(captured.SandboxPolicy.DeniedPaths, filepath.Join(hostHome, ".codex")) {
+		t.Fatalf("PrepareMCP DeniedPaths missing ~/.codex: %v", captured.SandboxPolicy.DeniedPaths)
+	}
+}

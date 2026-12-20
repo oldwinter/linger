@@ -9,11 +9,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 type agyResidentHarness struct {
@@ -426,5 +431,220 @@ func TestAntigravityPrestartIdleReclaim(t *testing.T) {
 	proc, retiring, ok := residentEntryOf(antigravityResidents, adopted.profile.ContextKey)
 	if !ok || retiring || !proc.alive() {
 		t.Fatalf("Run-adopted process was reclaimed: ok=%v retiring=%v", ok, retiring)
+	}
+}
+
+func TestAntigravityPrestartSandboxParityAndUnsandboxedPromotionGuard(t *testing.T) {
+	t.Run("rejects_read_only_sweep_prestart", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "turn", nil)
+		h.profile.SandboxPolicy = &sandbox.Policy{
+			ReadOnlySweep: true,
+			ReadOnlyPaths: []string{h.dir},
+		}
+		_, err := h.runtime().Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true})
+		if !errors.Is(err, ErrProviderPrepareNotEligible) {
+			t.Fatalf("err=%v, want ErrProviderPrepareNotEligible", err)
+		}
+		if ContextHasParkedResident(h.profile.ContextKey) {
+			t.Fatal("read_only_sweep prestart must never park a resident")
+		}
+	})
+
+	t.Run("unsandboxed_prestart_never_promoted_to_sandboxed_run", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "turn", nil)
+		// Park an unsandboxed resident (SandboxPolicy == nil).
+		preRun, err := h.runtime().Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, preOut := drainAgy(t, preRun); !preOut.Parked {
+			t.Fatalf("prestart=%+v", preOut)
+		}
+
+		// Subsequent sandboxed run.start MUST reject and replace the unsandboxed
+		// resident instead of adopting it outside the sandbox boundary.
+		sandboxedProfile := h.profile
+		sandboxedProfile.SandboxPolicy = &sandbox.Policy{
+			WritablePaths:        []string{h.dir, h.home, filepath.Dir(h.record)},
+			AllowNetworkOutbound: true,
+		}
+		sandboxedRT, err := Open("antigravity", sandboxedProfile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counters := &ReadinessCounters{}
+		run, err := sandboxedRT.Start(t.Context(), "sandboxed turn", RunSpec{
+			Dir:               h.dir,
+			ExposeTurnStarted: true,
+			Readiness:         counters,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, out := drainAgy(t, run)
+		if out.Status != statusCompleted {
+			t.Fatalf("sandboxed run=%+v", out)
+		}
+		if counters.spawns != 1 {
+			t.Fatalf("expected sandboxed run to respawn instead of adopting unsandboxed resident: counters=%+v", counters)
+		}
+		if len(events) > 0 && events[0].ProcessReused != nil && *events[0].ProcessReused {
+			t.Fatalf("unsandboxed prestart was promoted to sandboxed run: %+v", events[0])
+		}
+		if pids := h.pids(); len(pids) != 2 {
+			t.Fatalf("pids=%v, want 2 distinct processes (unsandboxed prestart retired, sandboxed run spawned)", pids)
+		}
+	})
+
+	t.Run("sandboxed_prestart_adopted_across_transient_op_temps", func(t *testing.T) {
+		h := newAgyResidentHarness(t, "turn", nil)
+		tempBase := t.TempDir()
+		opTemp1 := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"prestart")
+		opTemp2 := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"run")
+		for _, dir := range []string{opTemp1, opTemp2} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		makeSandboxedProfile := func(opTemp string) Profile {
+			p := h.profile
+			p.TempBase = tempBase
+			env := make(map[string]string, len(h.profile.Env)+4)
+			for k, v := range h.profile.Env {
+				env[k] = v
+			}
+			for _, k := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
+				env[k] = opTemp
+			}
+			p.Env = env
+			p.SandboxPolicy = &sandbox.Policy{
+				WritablePaths:        []string{opTemp, h.dir, h.home, filepath.Dir(h.record)},
+				AllowNetworkOutbound: true,
+			}
+			p.SandboxApplyOptions = sandbox.ApplyOptions{
+				RequireEnforcement: runtime.GOOS == "darwin" && sandbox.Probe().Available,
+			}
+			return p
+		}
+
+		preRT, err := Open("antigravity", makeSandboxedProfile(opTemp1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		preRun, err := preRT.Start(t.Context(), "", RunSpec{Dir: h.dir, PrepareOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, preOut := drainAgy(t, preRun); !preOut.Parked {
+			t.Fatalf("sandboxed prestart=%+v", preOut)
+		}
+
+		runRT, err := Open("antigravity", makeSandboxedProfile(opTemp2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		counters := &ReadinessCounters{}
+		run, err := runRT.Start(t.Context(), "adopt sandboxed", RunSpec{
+			Dir:               h.dir,
+			ExposeTurnStarted: true,
+			Readiness:         counters,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events, out := drainAgy(t, run)
+		if out.Status != statusCompleted {
+			t.Fatalf("adopted sandboxed run=%+v", out)
+		}
+		if counters.spawns != 0 {
+			t.Fatalf("expected matching sandboxed prestart to be adopted without respawn: counters=%+v", counters)
+		}
+		if len(events) == 0 || events[0].ProcessReused == nil || !*events[0].ProcessReused {
+			t.Fatalf("expected ProcessReused=true for matching sandboxed prestart: %+v", events)
+		}
+		if pids := h.pids(); len(pids) != 1 {
+			t.Fatalf("pids=%v, want 1 reused sandboxed process", pids)
+		}
+	})
+}
+
+func TestResidentSandboxFingerprintCrossRuntimeInvariants(t *testing.T) {
+	root := t.TempDir()
+	tempBase := filepath.Join(root, "tmp")
+	ws := filepath.Join(root, "ws")
+	rhome := filepath.Join(root, "rhome")
+	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"aaa")
+	opTempB := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"bbb")
+	sharedTask := filepath.Join(root, "shared-task")
+
+	unsandboxed := Profile{TempBase: tempBase, Env: map[string]string{"TMPDIR": opTempA}}
+	sandboxedA := Profile{
+		TempBase: tempBase,
+		Env:      map[string]string{"TMPDIR": opTempA, "TMP": opTempA},
+		SandboxPolicy: &sandbox.Policy{
+			WritablePaths:        []string{opTempA, ws, rhome},
+			DeniedPaths:          []string{filepath.Join(root, ".ssh")},
+			AllowNetworkOutbound: true,
+		},
+		SandboxApplyOptions: sandbox.ApplyOptions{RequireEnforcement: true},
+	}
+	sandboxedB := Profile{
+		TempBase: tempBase,
+		Env:      map[string]string{"TMPDIR": opTempB, "TMP": opTempB},
+		SandboxPolicy: &sandbox.Policy{
+			WritablePaths:        []string{rhome, opTempB, ws},
+			DeniedPaths:          []string{filepath.Join(root, ".ssh")},
+			AllowNetworkOutbound: true,
+		},
+		SandboxApplyOptions: sandbox.ApplyOptions{RequireEnforcement: true},
+	}
+	sandboxedWider := Profile{
+		TempBase: tempBase,
+		Env:      map[string]string{"TMPDIR": opTempB},
+		SandboxPolicy: &sandbox.Policy{
+			WritablePaths:        []string{opTempB, ws, rhome, sharedTask},
+			DeniedPaths:          []string{filepath.Join(root, ".ssh")},
+			AllowNetworkOutbound: true,
+		},
+		SandboxApplyOptions: sandbox.ApplyOptions{RequireEnforcement: true},
+	}
+
+	if got := residentSandboxFingerprint(unsandboxed); got != "none" {
+		t.Fatalf("unsandboxed fingerprint = %q, want none", got)
+	}
+	fpA := residentSandboxFingerprint(sandboxedA)
+	fpB := residentSandboxFingerprint(sandboxedB)
+	fpWider := residentSandboxFingerprint(sandboxedWider)
+	if fpA == "none" || fpA != fpB {
+		t.Fatalf("matching sandbox policies across transient opTemps differed: fpA=%q fpB=%q", fpA, fpB)
+	}
+	if fpA == fpWider {
+		t.Fatalf("sandbox policy with extra writable SharedTask path must produce distinct fingerprint: %q", fpA)
+	}
+
+	// Verify Codex, Claude, Pi, and Antigravity shapes all report "sandbox" mismatch.
+	codexProc := &codexProcess{
+		dir: ws, executable: "/bin/codex",
+		envDigest:    codexEnvDigest(unsandboxed.Env),
+		sandboxPrint: residentSandboxFingerprint(unsandboxed),
+	}
+	if fields := codexMismatch(sandboxedA, RunSpec{Dir: ws}, "/bin/codex")(codexProc); !slices.Contains(fields, "sandbox") {
+		t.Fatalf("codexMismatch missed sandbox drift: %v", fields)
+	}
+	claudeUnsbx := &claudeShape{sandbox: residentSandboxFingerprint(unsandboxed)}
+	claudeSbx := &claudeShape{sandbox: residentSandboxFingerprint(sandboxedA)}
+	if fields := claudeUnsbx.differs(claudeSbx); !slices.Contains(fields, "sandbox") {
+		t.Fatalf("claudeShape.differs missed sandbox drift: %v", fields)
+	}
+	piUnsbx := &piShape{sandbox: residentSandboxFingerprint(unsandboxed)}
+	piSbx := &piShape{sandbox: residentSandboxFingerprint(sandboxedA)}
+	if fields := piUnsbx.differs(piSbx, false); !slices.Contains(fields, "sandbox") {
+		t.Fatalf("piShape.differs missed sandbox drift: %v", fields)
+	}
+	agyUnsbx := antigravityShapeFor("/bin/agy", unsandboxed, RunSpec{Dir: ws}, "", "", false)
+	agySbx := antigravityShapeFor("/bin/agy", sandboxedA, RunSpec{Dir: ws}, "", "", false)
+	if fields := agyUnsbx.differsBase(agySbx); !slices.Contains(fields, "sandbox") {
+		t.Fatalf("antigravityShape.differsBase missed sandbox drift: %v", fields)
 	}
 }

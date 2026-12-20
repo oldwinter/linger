@@ -437,6 +437,23 @@ func acpIsSessionNotFound(err error) bool {
 	return false
 }
 
+func acpHasPermissionDenial(lower string) bool {
+	return strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "access denied")
+}
+
+func acpIsLocalSocketBindError(lower string) bool {
+	return strings.Contains(lower, "bind:") ||
+		strings.Contains(lower, "listen tcp") ||
+		strings.Contains(lower, "listen udp") ||
+		strings.Contains(lower, "listen ip") ||
+		strings.Contains(lower, "listen unix") ||
+		strings.Contains(lower, "listen:") ||
+		strings.Contains(lower, "socket:") ||
+		strings.Contains(lower, "cannot assign requested address")
+}
+
 // acpPublicErrorMessage returns a user-facing message that omits raw JSON-RPC
 // protocol error codes (such as "Antigravity ACP error -32603", "Cursor CLI
 // ACP error -32603", or "-32602") while keeping clear guidance when an error
@@ -447,9 +464,9 @@ func acpPublicErrorMessage(fallback string, err error) string {
 		label := rpc.providerLabel()
 		lower := strings.ToLower(rpc.Message)
 		switch {
-		case strings.Contains(lower, "operation not permitted"),
-			strings.Contains(lower, "permission denied"),
-			strings.Contains(lower, "access denied"):
+		case acpHasPermissionDenial(lower) && acpIsLocalSocketBindError(lower):
+			return label + " could not bind its local loopback port (blocked by sandbox or OS permissions)"
+		case acpHasPermissionDenial(lower):
 			return label + " could not access its local runtime files"
 		case strings.Contains(lower, "language server failed to start"):
 			return label + " language server failed to start"

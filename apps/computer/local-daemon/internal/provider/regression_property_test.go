@@ -141,7 +141,7 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 		}
 		policy, opts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
 
-		if opKind != "run.start" {
+		if !operationUsesRunSandbox(opKind) {
 			if policy != nil {
 				rt.Fatalf("non-run.start (%q) returned non-nil policy: %+v", opKind, policy)
 			}
@@ -149,6 +149,25 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 				rt.Fatalf("non-run.start (%q) returned non-empty ApplyOptions: %+v", opKind, opts)
 			}
 			return
+		}
+
+		if opKind == operationProviderPrepareKind || opKind == operationMCPPrepareKind {
+			runSpec := spec
+			runSpec.OperationKind = "run.start"
+			wantPolicy, wantOpts := buildOperationSandboxPolicy(runSpec, readOnlySweep, hostHome, runtimeHome, opTemp, sandboxHelper, "", "", nil)
+			if policy == nil || wantPolicy == nil ||
+				policy.ReadOnlySweep != wantPolicy.ReadOnlySweep ||
+				policy.AllowNetworkOutbound != wantPolicy.AllowNetworkOutbound ||
+				!slices.Equal(policy.ReadOnlyPaths, wantPolicy.ReadOnlyPaths) ||
+				!slices.Equal(policy.ReadablePaths, wantPolicy.ReadablePaths) ||
+				!slices.Equal(policy.WritablePaths, wantPolicy.WritablePaths) ||
+				!slices.Equal(policy.DeniedPaths, wantPolicy.DeniedPaths) ||
+				!slices.Equal(policy.DeniedUnixSockets, wantPolicy.DeniedUnixSockets) ||
+				opts.HelperExecutable != wantOpts.HelperExecutable ||
+				!slices.Equal(opts.HelperLeadingArgs, wantOpts.HelperLeadingArgs) ||
+				opts.RequireEnforcement != wantOpts.RequireEnforcement {
+				rt.Fatalf("%s sandbox policy drifted from run.start:\ngot:  policy=%+v opts=%+v\nwant: policy=%+v opts=%+v", opKind, policy, opts, wantPolicy, wantOpts)
+			}
 		}
 
 		if policy == nil {

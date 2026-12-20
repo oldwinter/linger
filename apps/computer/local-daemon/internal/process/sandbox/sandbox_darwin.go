@@ -105,6 +105,17 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 	b.WriteString("(allow mach-lookup)\n")
 	b.WriteString("(allow ipc-posix-shm*)\n")
 	b.WriteString("(allow network-outbound (remote unix-socket))\n")
+	// Local IPC and runtime language servers (such as Antigravity's ACP backend)
+	// bind ephemeral localhost TCP ports and accept local client connections.
+	// macOS Seatbelt SBPL only accepts "localhost" or "*" as the host token
+	// (evaluating "localhost" against host-owned addresses), so scoping bind and
+	// inbound to (local tcp "localhost:*") is the narrowest TCP rule Seatbelt
+	// supports while keeping UDP and Unix domain socket binds denied. Allow
+	// loopback TCP outbound as well so local IPC still works when general egress
+	// is disabled.
+	b.WriteString("(allow network-bind (local tcp \"localhost:*\"))\n")
+	b.WriteString("(allow network-inbound (local tcp \"localhost:*\"))\n")
+	b.WriteString("(allow network-outbound (remote tcp \"localhost:*\"))\n")
 	b.WriteString("(allow sysctl-read)\n")
 	b.WriteString("(allow signal (target self))\n")
 	if policy.AllowNetworkOutbound {

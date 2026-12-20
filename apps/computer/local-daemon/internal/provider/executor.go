@@ -1586,13 +1586,20 @@ func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[
 	return out
 }
 
+func operationUsesRunSandbox(kind string) bool {
+	return kind == "run.start" || kind == operationProviderPrepareKind || kind == operationMCPPrepareKind
+}
+
 func buildOperationSandboxPolicy(
 	spec OperationSpec,
 	readOnlySweep bool,
 	hostHome, runtimeHomePath, operationTempPath, sandboxHelper, stateDir, desktopBridgeSocket string,
 	logger *slog.Logger,
 ) (*sandbox.Policy, sandbox.ApplyOptions) {
-	if spec.OperationKind != "run.start" {
+	// Provider and MCP prepares park resident processes that run.start adopts,
+	// so they must build the identical OS sandbox policy to preserve confinement
+	// parity and prevent prewarming from masking sandbox regressions.
+	if !operationUsesRunSandbox(spec.OperationKind) {
 		return nil, sandbox.ApplyOptions{}
 	}
 	readOnlyPaths := appendManagedRuntimeToolReadOnlyPaths(appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep), spec)

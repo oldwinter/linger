@@ -76,11 +76,12 @@ type codexProcess struct {
 	dir           string
 	model         string
 	effort        string
-	// authPrint and skillPrint are the account and the delivered Skills the
-	// app-server loaded at launch.
-	authPrint   string
-	skillPrint  string
-	lineageOpID string
+	// authPrint, skillPrint, and sandboxPrint record the account, delivered
+	// Skills, and OS sandbox boundary the app-server launched with.
+	authPrint    string
+	skillPrint   string
+	sandboxPrint string
+	lineageOpID  string
 
 	stdoutDone chan struct{}
 	waitDone   chan struct{}
@@ -189,8 +190,9 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		modelProvider:   codexNormalizeModelProvider(profile.CodexModelProvider),
 		dir:             spec.Dir, model: spec.Model, effort: spec.Effort,
 		authPrint: authPrint, skillPrint: skillPrint,
-		lineageOpID: lineageOpIDFromEnvMap(profile.Env),
-		stdoutDone:  make(chan struct{}), waitDone: make(chan struct{}),
+		sandboxPrint: residentSandboxFingerprint(profile),
+		lineageOpID:  lineageOpIDFromEnvMap(profile.Env),
+		stdoutDone:   make(chan struct{}), waitDone: make(chan struct{}),
 		front: front,
 	}
 	proc.res.bindLive(key, profile, codexRuntimeHomePath(spec.RuntimeHome, home), proc.pid, "codex", proc.alive)
