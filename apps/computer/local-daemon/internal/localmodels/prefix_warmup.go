@@ -41,6 +41,8 @@ type PolyStrataReasoningEffortMeta struct {
 	SupportedEfforts []string
 }
 
+// PolyStrataWarmupCapabilities describes the PolyStrata state relevant to
+// deciding whether a room prefix warm-up is worthwhile.
 type PolyStrataWarmupCapabilities struct {
 	AllCached              *bool
 	EphemeralTransactional bool
@@ -49,6 +51,8 @@ type PolyStrataWarmupCapabilities struct {
 	Probed                 bool
 }
 
+// ProbePolyStrataWarmupCapabilities reads warm-up capabilities from a local
+// PolyStrata status endpoint and returns empty capabilities on probe failure.
 func ProbePolyStrataWarmupCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey string) PolyStrataWarmupCapabilities {
 	loopbackBase, ok := parseLoopbackBaseURL(baseURL)
 	if !ok {
@@ -106,6 +110,8 @@ func positiveFiniteFloat64(raw any) (float64, bool) {
 	return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
 }
 
+// ShouldRunRoomPrefixWarmup reports whether the observed capabilities warrant
+// room prefix warm-up and identifies the decision reason.
 func ShouldRunRoomPrefixWarmup(caps PolyStrataWarmupCapabilities, hostRAMBytes uint64) (bool, string) {
 	if !caps.EphemeralTransactional {
 		return false, "ephemeral_warmup_unsupported"
