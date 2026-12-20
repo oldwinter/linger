@@ -810,6 +810,30 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/batch-rows": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    /** List explicit loopback chat models for an active Agent owned by the caller. */
+    get: operations["listBatchRowModels"];
+    put?: never;
+    /**
+     * Generate one text result from an explicitly selected local model without tools.
+     * @description Each Idempotency-Key identifies one attempt (batch UUID, one-based row 1-100 and attempt 1-3, separated by dots). A spent key returns 409 even after a disconnect.
+     */
+    post: operations["runBatchRow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview": {
     parameters: {
       query?: never;
@@ -29513,6 +29537,80 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listBatchRowModels: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Agent revision and available local model IDs. An offline endpoint returns an empty list. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            models: string[];
+            /** Format: int64 */
+            revision: number;
+          };
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  runBatchRow: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Single-use attempt key. Previously claimed attempts return 409 without generating again. */
+        "Idempotency-Key": components["schemas"]["IdempotencyKey"];
+      };
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          model: string;
+          prompt: string;
+          /** Format: int64 */
+          revision: number;
+        };
+      };
+    };
+    responses: {
+      /** @description Plain text output for this row. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            result: string;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   getHelperOverview: {

@@ -1,4 +1,8 @@
 import {
+  clearBatchRows,
+  hasBatchRows,
+} from "@/features/agents/batch-rows/batch-storage";
+import {
   clearHelperSidebarPreferences,
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
@@ -80,6 +84,12 @@ export interface BrowserPreference {
  * what TeamHub holds.
  */
 export const browserPreferences: readonly BrowserPreference[] = [
+  {
+    clear: clearBatchRows,
+    hasAnything: hasBatchRows,
+    label: "Agent tables and results",
+    module: "features/agents/batch-rows/batch-storage.ts",
+  },
   {
     clear: clearLastRooms,
     hasAnything: hasLastRoom,

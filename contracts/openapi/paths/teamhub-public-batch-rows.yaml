@@ -1,0 +1,74 @@
+batchRows:
+  get:
+    tags: [Agents]
+    operationId: listBatchRowModels
+    summary: List explicit loopback chat models for an active Agent owned by the caller.
+    responses:
+      "200":
+        description: Current Agent revision and available local model IDs. An offline endpoint returns an empty list.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [models, revision]
+              properties:
+                models:
+                  type: array
+                  items: { type: string }
+                revision: { type: integer, format: int64 }
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+  post:
+    tags: [Agents]
+    operationId: runBatchRow
+    summary: Generate one text result from an explicitly selected local model without tools.
+    description: >-
+      Each Idempotency-Key identifies one attempt (batch UUID, one-based row 1-100 and
+      attempt 1-3, separated by dots). A spent key returns 409 even after a disconnect.
+    parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Single-use attempt key. Previously claimed attempts return 409 without generating again.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/IdempotencyKey"
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [model, prompt, revision]
+            properties:
+              model: { type: string, minLength: 1, maxLength: 256 }
+              prompt: { type: string, minLength: 1, maxLength: 4000 }
+              revision: { type: integer, format: int64 }
+    responses:
+      "200":
+        description: Plain text output for this row.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [result]
+              properties:
+                result: { type: string, maxLength: 4000 }
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

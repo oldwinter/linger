@@ -351,6 +351,7 @@ export function AgentProfileContent({
     reset: updateAgentMutation.reset,
   };
   const {
+    canRunBatch,
     canDeleteAgent,
     canEditAgent,
     canEditAvatar,
@@ -379,6 +380,7 @@ export function AgentProfileContent({
 
   return (
     <AgentInfoContent
+      batchAccountId={canRunBatch ? identity.account.id : undefined}
       canEditIdentity={canEditAvatar}
       canEditName={canEditName && !agentBusy}
       initialTab={initialTab}
@@ -645,6 +647,7 @@ function resolveAgentProfilePermissions(
   const sponsorOwned = registration?.created_by.id === currentActorId;
   if (!sponsorOwned || !registration) {
     return {
+      canRunBatch: false,
       canDeleteAgent: false,
       canEditAgent: false,
       canEditAvatar: false,
@@ -654,6 +657,7 @@ function resolveAgentProfilePermissions(
     };
   }
   return {
+    canRunBatch: !registration.archived_at,
     canDeleteAgent: canDeleteTenantAgent(registration, currentActorId),
     canEditAgent: registration.agent_type !== "anotherme",
     // The avatar is appearance only, so Another Me's Human may change it too.

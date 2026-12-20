@@ -224,6 +224,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/archive-preview", nil, session, a.previewTenantAgentArchive),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/archive", httpapi.ArchiveTenantAgentParams{}, session, a.archiveTenantAgent),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/restore", httpapi.RestoreTenantAgentParams{}, session, a.restoreTenantAgent),
+		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/batch-rows", nil, session, a.listBatchRowModels),
+		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/batch-rows", httpapi.RunBatchRowParams{}, session, a.runBatchRow),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/helper-overview", nil, session, a.getHelperOverview),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/goals/:workItemId/complete", httpapi.CompleteHelperGoalParams{}, session, a.completeHelperGoal),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/knowledge-sources", nil, session, a.listHelperKnowledgeSources),
