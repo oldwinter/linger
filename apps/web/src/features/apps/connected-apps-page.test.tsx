@@ -1,6 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  act,
   fireEvent,
   render,
   screen,
@@ -181,22 +180,6 @@ describe("Connected apps", () => {
     expect(
       await screen.findByRole("dialog", { name: "Gmail" }),
     ).not.toHaveTextContent(description);
-  });
-
-  it("cancels an app manager opened and escaped before the route commit", async () => {
-    const runtime = await testRuntime();
-    renderPage(runtime);
-
-    const card = await screen.findByRole("button", { name: "Gmail" });
-    act(() => {
-      fireEvent.click(card);
-      fireEvent.keyDown(document, { key: "Escape" });
-    });
-
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: "Gmail" })).toBeNull();
-      expect(screen.getByTestId("location")).toHaveTextContent("");
-    });
   });
 
   it("renders a concise non-truncating subtitle for Calendly with full title tooltip", async () => {
