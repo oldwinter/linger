@@ -16,6 +16,7 @@
     "attempts": "{count} 次尝试",
     "completed": "已完成",
     "failed": "失败",
+    "snoozedSummary": "已暂缓 {count} 项",
     "needsDecision": "等待你决定",
     "externalAction": "实际对外动作证据",
     "unresolved": "未处理",

@@ -109,11 +109,7 @@ function decisionForWorkItem(
   item: TeamHubWorkItem,
   decisions: readonly TeamHubNeedsYouDecisionItem[],
 ): readonly TeamHubNeedsYouDecisionItem[] {
-  return decisions.filter(
-    (decision) =>
-      decision.alter_ego_task_id === item.id ||
-      decision.card?.decision_id === item.id,
-  );
+  return decisions.filter((decision) => decision.alter_ego_task_id === item.id);
 }
 
 function isUnresolved(status: HandoffAttemptStatus): boolean {
@@ -221,7 +217,8 @@ export function buildHandoffBrief({
     )
       continue;
     const occurredAt = decision.created_at;
-    if (timestampMs(occurredAt) < sinceMs) continue;
+    const unresolved = decision.card?.status === "pending";
+    if (timestampMs(occurredAt) < sinceMs && !unresolved) continue;
     const goalTitle =
       decision.card?.title || decision.room_name || "Pending decision";
     addAttempt(groups, {
@@ -242,7 +239,6 @@ export function buildHandoffBrief({
     if (!failed?.run_id || representedRunIds.has(failed.run_id)) continue;
     representedRunIds.add(failed.run_id);
     const occurredAt = failed.failed_at;
-    if (timestampMs(occurredAt) < sinceMs) continue;
     const goalTitle =
       failed.visibility_title || failed.agent_display_name || "Failed run";
     addAttempt(groups, {

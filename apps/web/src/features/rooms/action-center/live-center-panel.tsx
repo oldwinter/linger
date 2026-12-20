@@ -533,9 +533,11 @@ export function LiveCenterPanel({
         : undefined;
 
   const selectedDecision = selectedDecisionId
-    ? [...model.unattachedDecisions, ...model.snoozedDecisions].find(
-        (decision) => decision.decision_id === selectedDecisionId,
-      )
+    ? [
+        ...model.unattachedDecisions,
+        ...model.snoozedDecisions,
+        ...model.allWorkItems.flatMap((entry) => entry.decisions),
+      ].find((decision) => decision.decision_id === selectedDecisionId)
     : undefined;
 
   const handleOpenItem = useCallback((workItemId: string) => {

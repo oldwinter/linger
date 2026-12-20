@@ -177,4 +177,41 @@ describe("handoff brief model", () => {
     expect(draft).toContain("[failed] Publish release failed: Build failed");
     expect(draft).not.toMatch(/auto.?approv|approve now/iu);
   });
+
+  it("retains unresolved standalone decisions and failed runs before the window", () => {
+    const oldDecision = {
+      card: {
+        decision_id: "decision-old",
+        status: "pending" as const,
+        title: "Choose a rollout path",
+      },
+      created_at: "2026-12-19T08:00:00Z",
+      decision_id: "decision-old",
+      message_id: "message-old",
+      room_id: "room-atlas",
+      room_kind: "direct" as const,
+      room_member_decision_allowed: false,
+      room_name: "Atlas",
+      snoozed: false,
+    };
+    const oldFailed: TeamHubTenantFailedRoomRun = {
+      agent_actor_id: agent.id,
+      agent_display_name: agent.display_name,
+      attempt_count: 1,
+      failed_at: "2026-12-19T08:00:00Z",
+      event_ordinal: 1,
+      failure: { code: "execution_failed", detail: "Old failure" },
+      room_id: "room-atlas",
+      run_id: "run-old-failed",
+      visibility_title: "Old run",
+    };
+    const brief = buildHandoffBrief({
+      failedRooms: [oldFailed],
+      inbox: { ...emptyInbox, decisions: [oldDecision] },
+      sinceMs,
+    });
+
+    expect(brief.totals.needs_decision).toBe(1);
+    expect(brief.totals.failed).toBe(1);
+  });
 });

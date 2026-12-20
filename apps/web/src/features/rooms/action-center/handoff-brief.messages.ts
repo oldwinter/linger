@@ -18,6 +18,7 @@ export const handoffBriefMessages = defineMessages("handoffBriefLingerx", {
   attempts: "{count} attempts",
   completed: "Completed",
   failed: "Failed",
+  snoozedSummary: "Snoozed {count}",
   needsDecision: "Needs your decision",
   externalAction: "External action evidence",
   unresolved: "Unresolved",

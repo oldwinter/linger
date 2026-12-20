@@ -255,9 +255,7 @@ describe("LiveCenterPanel", () => {
     fireEvent.click(
       within(handoffAttempt).getByRole("button", { name: /Snooze/ }),
     );
-    expect(
-      within(handoffAttempt).getByRole("button", { name: /Snoozed/ }),
-    ).toBeVisible();
+    expect(screen.getByText("Snoozed 1")).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: "Close handoff brief" }),
     );

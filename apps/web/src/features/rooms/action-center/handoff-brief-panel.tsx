@@ -68,6 +68,10 @@ function defaultStartValue(): string {
   return formatHandoffLocalDate(new Date(Date.now() - 24 * 60 * 60 * 1000));
 }
 
+function isSnoozed(until: string | undefined): boolean {
+  return Boolean(until && Date.parse(until) > Date.now());
+}
+
 function AttemptLinks({
   attempt,
   onOpenApproval,
@@ -271,6 +275,18 @@ export function HandoffBriefPanel({
       ) ?? 0,
     [brief],
   );
+  const snoozedCount = useMemo(
+    () =>
+      brief?.goals.reduce(
+        (total, goal) =>
+          total +
+          goal.attempts.filter((attempt) =>
+            isSnoozed(snoozedUntil.get(attempt.id)),
+          ).length,
+        0,
+      ) ?? 0,
+    [brief, snoozedUntil],
+  );
 
   const generate = () => {
     const parsed = new Date(startValue);
@@ -393,6 +409,12 @@ export function HandoffBriefPanel({
               <span className="text-(--app-status-danger-text)">
                 {t(m.failed)} {brief.totals.failed}
               </span>
+              {snoozedCount > 0 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{t(m.snoozedSummary, { count: snoozedCount })}</span>
+                </>
+              ) : null}
             </div>
 
             {draft ? (
@@ -457,36 +479,42 @@ export function HandoffBriefPanel({
                     {brief.goals.length}
                   </span>
                 </div>
-                {brief.goals.map((goal) => (
-                  <section
-                    className="rounded-xl border border-border/80 bg-card p-3 shadow-sm"
-                    key={goal.key}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <h4 className="min-w-0 truncate text-xs font-semibold text-foreground">
-                        {goal.title}
-                      </h4>
-                      <span className="shrink-0 text-[10px] text-muted-foreground">
-                        {t(m.attempts, { count: goal.attempts.length })}
-                      </span>
-                    </div>
-                    <div className="mt-2 flex flex-col gap-2">
-                      {goal.attempts.map((attempt) => (
-                        <AttemptCard
-                          attempt={attempt}
-                          isSeen={seenIds.has(attempt.id)}
-                          key={attempt.id}
-                          onMarkSeen={() => toggleSeen(attempt.id)}
-                          onOpenApproval={onOpenApproval}
-                          onOpenConversation={onOpenConversation}
-                          onOpenResult={onOpenResult}
-                          onSnooze={() => snooze(attempt.id)}
-                          snoozedUntil={snoozedUntil.get(attempt.id)}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                ))}
+                {brief.goals.map((goal) => {
+                  const attempts = goal.attempts.filter(
+                    (attempt) => !isSnoozed(snoozedUntil.get(attempt.id)),
+                  );
+                  if (attempts.length === 0) return null;
+                  return (
+                    <section
+                      className="rounded-xl border border-border/80 bg-card p-3 shadow-sm"
+                      key={goal.key}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h4 className="min-w-0 truncate text-xs font-semibold text-foreground">
+                          {goal.title}
+                        </h4>
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {t(m.attempts, { count: goal.attempts.length })}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex flex-col gap-2">
+                        {attempts.map((attempt) => (
+                          <AttemptCard
+                            attempt={attempt}
+                            isSeen={seenIds.has(attempt.id)}
+                            key={attempt.id}
+                            onMarkSeen={() => toggleSeen(attempt.id)}
+                            onOpenApproval={onOpenApproval}
+                            onOpenConversation={onOpenConversation}
+                            onOpenResult={onOpenResult}
+                            onSnooze={() => snooze(attempt.id)}
+                            snoozedUntil={snoozedUntil.get(attempt.id)}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  );
+                })}
               </section>
             )}
           </div>
