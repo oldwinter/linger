@@ -1,4 +1,5 @@
 import {
+  AlertCircleIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowTurnBackwardIcon,
@@ -15,6 +16,10 @@ import {
   appendPermanentRuleToInstructions,
   extractNeverRedlinesFromInstructions,
   extractPermanentRulesFromInstructions,
+  MAX_PERMANENT_RULE_LENGTH,
+  MAX_PERMANENT_RULES,
+  normalizePermanentRule,
+  permanentRuleStatus,
 } from "@/features/helpers/helper-brief";
 import { tenantAgentsQueryKey } from "@/features/rooms/room-queries";
 import {
@@ -42,6 +47,8 @@ import {
 import { memoryGovernanceMessages as m } from "./memory-governance.messages";
 
 const dismissedByRoom = new Map<string, Set<string>>();
+
+type HelperSaveWarning = "full" | "failed" | null;
 
 function getDismissedSet(roomKey: string): ReadonlySet<string> {
   return dismissedByRoom.get(roomKey) ?? new Set<string>();
@@ -117,7 +124,7 @@ export function CorrectionRuleCard({
     readonly text: string;
   } | null>(null);
   const [savedBanner, setSavedBanner] = useState<{
-    readonly ruleText: string;
+    readonly helperWarning: HelperSaveWarning;
     readonly snapshotId: string | null;
     readonly rolledBack: boolean;
   } | null>(null);
@@ -129,16 +136,17 @@ export function CorrectionRuleCard({
     staleTime: 30_000,
   });
 
+  const helperRules = useMemo(
+    () => extractPermanentRulesFromInstructions(directAgent?.instructions),
+    [directAgent?.instructions],
+  );
   const existingRuleTexts = useMemo(() => {
     const fromBook = (rulesQuery.data?.rules ?? []).map((rule) => rule.text);
     const fromAgentNever = extractNeverRedlinesFromInstructions(
       directAgent?.instructions,
     );
-    const fromAgentPermanent = extractPermanentRulesFromInstructions(
-      directAgent?.instructions,
-    );
-    return [...fromBook, ...fromAgentNever, ...fromAgentPermanent];
-  }, [directAgent?.instructions, rulesQuery.data?.rules]);
+    return [...fromBook, ...fromAgentNever, ...helperRules];
+  }, [directAgent?.instructions, helperRules, rulesQuery.data?.rules]);
 
   const suggestion = useMemo(() => {
     void dismissVersion;
@@ -162,16 +170,31 @@ export function CorrectionRuleCard({
     suggestion && draftState?.fingerprint === suggestion.fingerprint
       ? draftState.text
       : (suggestion?.suggestedRule ?? "");
+  const cleanText = normalizePermanentRule(ruleText);
+  const editableHelper =
+    directAgent &&
+    directAgent.agent_type !== "anotherme" &&
+    directAgent.status === "active" &&
+    directAgent.created_by?.id === currentActorId &&
+    typeof directAgent.configuration_revision === "number"
+      ? {
+          id: directAgent.actor.id,
+          instructions: directAgent.instructions ?? "",
+          revision: directAgent.configuration_revision,
+        }
+      : null;
+  const helperStatus = editableHelper
+    ? permanentRuleStatus(helperRules, cleanText)
+    : null;
 
   const saveMutation = useMutation({
     mutationFn: async (input: {
       readonly fingerprint: string;
       readonly text: string;
     }) => {
-      const cleanText = input.text.trim().slice(0, 200);
       const updatedBook = await createMyPermanentRule(client, tenantId, {
         note: "Saved from repeated conversation correction",
-        text: cleanText,
+        text: input.text,
       });
 
       // Resolve the automatic pre_rules_edit Time Machine snapshot captured by
@@ -189,38 +212,33 @@ export function CorrectionRuleCard({
 
       // Mirror the confirmed rule onto this editable Helper's SOUL.md so its
       // next runtime turn follows it immediately as well.
-      if (
-        directAgent &&
-        directAgent.agent_type !== "anotherme" &&
-        directAgent.status === "active" &&
-        directAgent.created_by?.id === currentActorId &&
-        typeof directAgent.configuration_revision === "number"
-      ) {
+      let helperWarning: HelperSaveWarning =
+        helperStatus === "full" ? "full" : null;
+      if (editableHelper && helperStatus === "available") {
         try {
           const nextInstructions = appendPermanentRuleToInstructions(
-            directAgent.instructions ?? "",
-            cleanText,
+            editableHelper.instructions,
+            input.text,
           );
           await teamHubData(
             client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
               params: {
-                path: { agentId: directAgent.actor.id, tenantId },
+                path: { agentId: editableHelper.id, tenantId },
               },
               body: {
-                expected_configuration_revision:
-                  directAgent.configuration_revision,
+                expected_configuration_revision: editableHelper.revision,
                 instructions: nextInstructions,
               },
             }),
           );
         } catch {
-          // Rule is already safely persisted in My Rules & Vault Mirror.
+          helperWarning = "failed";
         }
       }
 
       return {
         fingerprint: input.fingerprint,
-        ruleText: cleanText,
+        helperWarning,
         snapshotId,
         updatedBook,
       };
@@ -240,7 +258,7 @@ export function CorrectionRuleCard({
       setDismissVersion((v) => v + 1);
       setSavedBanner({
         rolledBack: false,
-        ruleText: result.ruleText,
+        helperWarning: result.helperWarning,
         snapshotId: result.snapshotId,
       });
     },
@@ -270,25 +288,33 @@ export function CorrectionRuleCard({
   });
 
   if (savedBanner) {
+    const warning = savedBanner.rolledBack ? null : savedBanner.helperWarning;
+    const message = savedBanner.rolledBack
+      ? m.rolledBackSuccess
+      : warning === "failed"
+        ? m.helperUpdateFailed
+        : warning === "full"
+          ? m.savedPersonalOnly
+          : m.savedSuccess;
     return (
       <div
         className="mx-auto mb-2 flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3.5 py-2.5 text-xs shadow-xs"
         data-testid="correction-rule-saved-banner"
         role="status"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-auto items-start gap-2">
           <Icon
-            className="shrink-0 text-app-success"
-            icon={CheckmarkCircle01Icon}
+            className={
+              warning
+                ? "shrink-0 text-app-warning"
+                : "shrink-0 text-app-success"
+            }
+            icon={warning ? AlertCircleIcon : CheckmarkCircle01Icon}
             size={15}
           />
-          <span className="min-w-0 truncate text-app-body">
-            {savedBanner.rolledBack
-              ? t(m.rolledBackSuccess)
-              : t(m.savedSuccess)}
-          </span>
+          <span className="min-w-0 text-app-body">{t(message)}</span>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
           {!savedBanner.rolledBack && savedBanner.snapshotId ? (
             <Button
               data-testid="correction-rule-rollback-button"
@@ -374,7 +400,11 @@ export function CorrectionRuleCard({
             <p className="text-xs font-medium text-foreground">
               {t(m.cardTitle, { count: suggestion.count })}
             </p>
-            <p className="mt-0.5 text-2xs text-app-muted">{t(m.cardHint)}</p>
+            <p className="mt-0.5 text-2xs text-app-muted">
+              {helperStatus === "full"
+                ? t(m.helperFullHint, { limit: MAX_PERMANENT_RULES })
+                : t(m.cardHint)}
+            </p>
           </div>
 
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -382,7 +412,7 @@ export function CorrectionRuleCard({
               aria-label={t(m.ruleInputLabel)}
               className="min-h-8 w-full flex-1 rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
               data-testid="correction-rule-input"
-              maxLength={200}
+              maxLength={MAX_PERMANENT_RULE_LENGTH}
               onChange={(event) =>
                 setDraftState({
                   fingerprint: suggestion.fingerprint,
@@ -410,11 +440,11 @@ export function CorrectionRuleCard({
               </Button>
               <Button
                 data-testid="correction-rule-confirm-button"
-                disabled={!ruleText.trim() || saveMutation.isPending}
+                disabled={!cleanText || saveMutation.isPending}
                 loading={saveMutation.isPending}
                 onClick={() => {
                   if (
-                    !ruleText.trim() ||
+                    !cleanText ||
                     savePendingRef.current ||
                     saveMutation.isPending
                   ) {
@@ -423,7 +453,7 @@ export function CorrectionRuleCard({
                   savePendingRef.current = true;
                   saveMutation.mutate({
                     fingerprint: suggestion.fingerprint,
-                    text: ruleText,
+                    text: cleanText,
                   });
                 }}
                 size="compact"
@@ -433,7 +463,9 @@ export function CorrectionRuleCard({
                 {t(
                   saveMutation.isPending
                     ? m.writingRuleAction
-                    : m.writeRuleAction,
+                    : helperStatus === "full"
+                      ? m.savePersonalOnlyAction
+                      : m.writeRuleAction,
                 )}
               </Button>
             </div>

@@ -56,6 +56,30 @@ describe("helper-brief 4-line parser and structured ## Never codec", () => {
     expect(parsed.neverRules).toEqual(["\u7edd\u4e0d\u865a\u6784\u6570\u636e"]);
   });
 
+  it("round-trips the full permanent rule without changing the shorter Never limit", () => {
+    const emoji = "\u{1F30D}";
+    const first = "a".repeat(159) + emoji;
+    const second = "b".repeat(198) + emoji;
+    const base = mergeNeverRedlinesIntoInstructions("", ["x".repeat(200)]);
+    const updated = appendPermanentRuleToInstructions(
+      appendPermanentRuleToInstructions(base, first),
+      second,
+    );
+    expect(extractPermanentRulesFromInstructions(updated)).toEqual([
+      first,
+      second,
+    ]);
+    expect(extractNeverRedlinesFromInstructions(updated)).toEqual([
+      "x".repeat(160),
+    ]);
+  });
+
+  it("does not split a surrogate pair at the end of a permanent rule", () => {
+    const prefix = "x".repeat(199);
+    const updated = appendPermanentRuleToInstructions("", prefix + "\u{1F30D}");
+    expect(extractPermanentRulesFromInstructions(updated)).toEqual([prefix]);
+  });
+
   it("merges ## Never and appends ## Permanent Rules without clobbering existing instructions", () => {
     const base = "Focus on completing the user's goal cleanly.";
     const withNever = mergeNeverRedlinesIntoInstructions(base, [

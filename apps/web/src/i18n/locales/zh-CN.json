@@ -10544,6 +10544,8 @@
     "evidenceToggleShow": {
       "other": "查看命中的 {count} 次提醒"
     },
+    "helperFullHint": "这位助手已有 {limit} 条永久规则。本次只会保存到「我的规则」，不会更改助手指令。",
+    "helperUpdateFailed": "已保存到「我的规则」，但未能更新这位助手的指令。",
     "manageRulesLink": "管理规则",
     "notNowAction": "暂不",
     "openRecoveryLink": "时光机",
@@ -10555,6 +10557,8 @@
     "ruleInputPlaceholder": "保存前可直接编辑规则文本…",
     "ruleLimitError": "已达到 20 条永久规则上限，请先在我的规则中调整或清理。",
     "saveError": "写入规则失败，请重试。",
+    "savePersonalOnlyAction": "仅保存到我的规则",
+    "savedPersonalOnly": "仅保存到了「我的规则」，这位助手的指令未更改。",
     "savedSuccess": "已写入永久规则并镜像到本地知识库，同时保存了时光机快照。",
     "writeRuleAction": "写入规则",
     "writingRuleAction": "写入中…"
