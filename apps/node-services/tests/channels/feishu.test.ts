@@ -945,6 +945,53 @@ describe("Feishu card reference identity", () => {
     await opened.running;
   });
 
+  it("accepts an equivalent pending-card object replacement after persistence", async () => {
+    let patchCalls = 0;
+    let replaced = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/messages/")) patchCalls += 1;
+      return cardApiFetch()(input, init);
+    }) as typeof fetch;
+    const fixture = createCardAdapter({
+      pendingCard: question,
+      activeRef,
+      fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+    const opened = await openCardAdapter(fixture.adapter, fixture.socket, {
+      onInbound: async () => true,
+      onStatus: async (update) => {
+        if (update.adapterStatePatch && !replaced) {
+          replaced = true;
+          fixture.adapter.syncPendingCard({
+            ...question,
+            title: "Equivalent readback",
+          });
+        }
+        return true;
+      },
+    });
+    opened.socket.emit(
+      cardActionEvent(
+        `qt:${activeRef.tag}:3:0:0:0`,
+        "evt-equivalent",
+        "msg-card",
+      ),
+    );
+    await waitFor(() => patchCalls === 1, `patchCalls=${patchCalls}`);
+    expect(
+      fixture.adapter.getPendingCardStatePatch(question)?.active_card_ref,
+    ).toMatchObject({ selectedCheckboxes: [0], selectionRevision: 1 });
+    opened.controller.abort();
+    await opened.running;
+  });
+
   it("retries a failed PATCH and skips it after card identity changes", async () => {
     let patchCalls = 0;
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1028,6 +1075,117 @@ describe("Feishu card reference identity", () => {
     expect(skippedCalls).toBe(1);
     skippedOpened.controller.abort();
     await skippedOpened.running;
+  });
+
+  it("patches a submitted card after supervisor-style clear and aborts on replacement", async () => {
+    let patchCalls = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/messages/")) {
+        patchCalls += 1;
+        if (patchCalls === 1)
+          return new Response(JSON.stringify({ code: 500 }), { status: 500 });
+      }
+      return cardApiFetch()(input, init);
+    }) as typeof fetch;
+    const submittedFixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      activeRef,
+      fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+    const submittedOpened = await openCardAdapter(
+      submittedFixture.adapter,
+      submittedFixture.socket,
+      {
+        onInbound: async () => true,
+        onStatus: async () => true,
+        onCardAction: async () => {
+          submittedFixture.adapter.syncPendingCard(undefined);
+          return "submitted";
+        },
+      },
+    );
+    submittedOpened.socket.emit(
+      cardActionEvent(
+        `qr:${activeRef.tag}:3:0:0`,
+        "evt-submit-clear",
+        "msg-card",
+      ),
+    );
+    await waitFor(() => patchCalls === 2, `patchCalls=${patchCalls}`);
+    submittedOpened.controller.abort();
+    await submittedOpened.running;
+
+    let aborted = false;
+    let replacementPatchCalls = 0;
+    let sleepStarted = false;
+    let releaseSleep!: () => void;
+    const sleepGate = new Promise<void>((resolve) => {
+      releaseSleep = resolve;
+    });
+    const replacementFixture = createCardAdapter({
+      pendingCard: radioQuestion,
+      activeRef,
+      fetchImpl: async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/messages/")) replacementPatchCalls += 1;
+        return cardApiFetch()(input);
+      },
+      sleepImpl: async (_ms, signal) => {
+        sleepStarted = true;
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+          void sleepGate.then(resolve);
+        });
+      },
+    });
+    const replacementOpened = await openCardAdapter(
+      replacementFixture.adapter,
+      replacementFixture.socket,
+      {
+        onInbound: async () => true,
+        onStatus: async () => true,
+        onCardAction: async () => {
+          replacementFixture.adapter.syncPendingCard(undefined);
+          return "submitted";
+        },
+      },
+    );
+    replacementOpened.socket.emit(
+      cardActionEvent(
+        `qr:${activeRef.tag}:3:0:0`,
+        "evt-submit-abort",
+        "msg-card",
+      ),
+    );
+    await waitFor(() => sleepStarted);
+    replacementFixture.adapter.syncPendingCard({
+      ...radioQuestion,
+      decisionId: "replacement-card",
+    });
+    await waitFor(() => aborted);
+    expect(replacementPatchCalls).toBe(0);
+    releaseSleep();
+    replacementOpened.controller.abort();
+    await replacementOpened.running;
   });
 
   it("deduplicates repeated card events before invoking the action handler", async () => {
