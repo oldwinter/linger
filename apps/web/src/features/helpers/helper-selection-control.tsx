@@ -17,6 +17,8 @@ import { readVisibleQuote } from "@/features/rooms/documents/document-voice-sele
 import { useT } from "@/i18n/use-translation";
 
 import { helperChatMsg as cm } from "./chat.messages";
+import { decisionDraftMessages as dm } from "./decision-drafts/decision-draft.messages";
+import type { DecisionSelectionInput } from "./decision-drafts/decision-draft-model";
 import { helpersMessages as m } from "./helpers.messages";
 
 export interface HelperSnippetDraft {
@@ -26,6 +28,8 @@ export interface HelperSnippetDraft {
   readonly sourceRoomId?: string;
   readonly sourceMessageId?: string;
 }
+
+export type DecisionDraftSelection = DecisionSelectionInput;
 
 const SNIPPET_CONTROL_SELECTOR = "[data-helper-snippet-selection-control]";
 const EXCLUDED_CONTENT = [
@@ -52,12 +56,14 @@ interface SelectedChatSnippet {
  */
 export function HelperMessageSelectionControl({
   enabled = true,
+  onCreateDecisionDraft,
   onSaveSelection,
   roomId,
   root,
 }: {
   readonly enabled?: boolean;
-  readonly onSaveSelection: (draft: HelperSnippetDraft) => void;
+  readonly onCreateDecisionDraft?: (draft: DecisionDraftSelection) => void;
+  readonly onSaveSelection?: (draft: HelperSnippetDraft) => void;
   readonly roomId?: string;
   readonly root: HTMLElement | null;
 }) {
@@ -181,9 +187,18 @@ export function HelperMessageSelectionControl({
 
   if (!enabled || !selection || !root || !placement) return null;
 
+  const selectionDraft = {
+    content: selection.quote,
+    sourceLabel: selection.author,
+    sourceMessageId: selection.messageId,
+    sourceRoomId: roomId,
+  } satisfies DecisionDraftSelection;
+
   return createPortal(
     <div
-      aria-label={t(cm.saveSnippetAction)}
+      aria-label={
+        onCreateDecisionDraft ? t(dm.selectionActions) : t(cm.saveSnippetAction)
+      }
       className={`${SELECTION_POPOVER_LAYER_CLASS} ${SELECTION_POPOVER_SURFACE_CLASS}`}
       data-helper-snippet-selection-control=""
       data-placement={placement.side}
@@ -191,32 +206,53 @@ export function HelperMessageSelectionControl({
       role="group"
       style={{ left: placement.left, top: placement.top }}
     >
-      <button
-        className={SELECTION_POPOVER_BUTTON_CLASS}
-        onClick={() => {
-          const quote = selection.quote;
-          const author = selection.author;
-          const messageId = selection.messageId;
-          selectedKey.current = undefined;
-          setSelection(null);
-          onSaveSelection({
-            content: quote,
-            initialTopic: quote.slice(0, 36).trim(),
-            sourceLabel: author,
-            sourceMessageId: messageId,
-            sourceRoomId: roomId,
-          });
-        }}
-        onMouseDown={(event) => event.preventDefault()}
-        type="button"
-      >
-        <Icon
-          className={SELECTION_POPOVER_ICON_CLASS}
-          icon={NoteEditIcon}
-          size={14}
-        />
-        {t(m.saveSnippetFloatingButton)}
-      </button>
+      {onSaveSelection ? (
+        <button
+          className={SELECTION_POPOVER_BUTTON_CLASS}
+          onClick={() => {
+            const quote = selection.quote;
+            const author = selection.author;
+            const messageId = selection.messageId;
+            selectedKey.current = undefined;
+            setSelection(null);
+            onSaveSelection({
+              content: quote,
+              initialTopic: quote.slice(0, 36).trim(),
+              sourceLabel: author,
+              sourceMessageId: messageId,
+              sourceRoomId: roomId,
+            });
+          }}
+          onMouseDown={(event) => event.preventDefault()}
+          type="button"
+        >
+          <Icon
+            className={SELECTION_POPOVER_ICON_CLASS}
+            icon={NoteEditIcon}
+            size={14}
+          />
+          {t(m.saveSnippetFloatingButton)}
+        </button>
+      ) : null}
+      {onCreateDecisionDraft ? (
+        <button
+          className={SELECTION_POPOVER_BUTTON_CLASS}
+          onClick={() => {
+            selectedKey.current = undefined;
+            setSelection(null);
+            onCreateDecisionDraft(selectionDraft);
+          }}
+          onMouseDown={(event) => event.preventDefault()}
+          type="button"
+        >
+          <Icon
+            className={SELECTION_POPOVER_ICON_CLASS}
+            icon={NoteEditIcon}
+            size={14}
+          />
+          {t(dm.buildAction)}
+        </button>
+      ) : null}
     </div>,
     root.ownerDocument.body,
   );

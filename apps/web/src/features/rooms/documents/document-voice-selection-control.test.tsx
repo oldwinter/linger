@@ -21,6 +21,7 @@ import {
 } from "../chat/voice-mode/voice-materials-context";
 
 import { DocumentVoiceSelectionControl } from "./document-voice-selection-control";
+import type { DecisionSelectionInput } from "@/features/helpers/decision-drafts/decision-draft-model";
 
 const context = vi.hoisted(() => ({
   acceptsDocuments: true,
@@ -71,12 +72,14 @@ function createSurface({
   title = "Design notes",
   children,
   rootAttributes = {},
+  onCreateDecisionDraft,
 }: {
   documentId?: string;
   versionId?: string;
   title?: string;
   children?: ReactNode;
   rootAttributes?: Record<string, unknown>;
+  onCreateDecisionDraft?: (selection: DecisionSelectionInput) => void;
 } = {}) {
   const rootRef = createRef<HTMLElement>();
   const content = children ?? (
@@ -99,6 +102,7 @@ function createSurface({
       {content}
       <DocumentVoiceSelectionControl
         documentId={documentId}
+        onCreateDecisionDraft={onCreateDecisionDraft}
         title={title}
         versionId={versionId}
         rootRef={rootRef}
@@ -154,6 +158,24 @@ describe("Document voice material selection", () => {
     expect(input.quote).toContain("And the next paragraph");
     expect(input.quote).not.toContain("Document title");
     expect(input.quote).not.toContain("private comment");
+  });
+
+  it("passes a revalidated document quote to the local decision draft action", () => {
+    const onCreateDecisionDraft = vi.fn();
+    createSurface({ onCreateDecisionDraft });
+    select(screen.getByText("Review this sentence"), undefined, 7, 11);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Build decision table" }),
+    );
+    expect(onCreateDecisionDraft).toHaveBeenCalledExactlyOnceWith({
+      content: "this",
+      sourceDocumentId: "document-one",
+      sourceLabel: "Design notes",
+    });
+    expect(
+      screen.queryByRole("button", { name: "Build decision table" }),
+    ).toBeNull();
   });
 
   it.each(["text", "blocknote"])(

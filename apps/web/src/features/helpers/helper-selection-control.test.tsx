@@ -6,6 +6,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
   HelperMessageSelectionControl,
+  type DecisionDraftSelection,
   type HelperSnippetDraft,
 } from "./helper-selection-control";
 
@@ -85,9 +86,11 @@ beforeEach(() => {
 
 function TimelineFixture({
   enabled = true,
+  onCreateDecisionDraft,
   onSaveSelection,
 }: {
   readonly enabled?: boolean;
+  readonly onCreateDecisionDraft?: (draft: DecisionDraftSelection) => void;
   readonly onSaveSelection: (draft: HelperSnippetDraft) => void;
 }) {
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
@@ -112,6 +115,7 @@ function TimelineFixture({
       </div>
       <HelperMessageSelectionControl
         enabled={enabled}
+        onCreateDecisionDraft={onCreateDecisionDraft}
         onSaveSelection={onSaveSelection}
         roomId="room-1"
         root={root}
@@ -244,5 +248,30 @@ describe("HelperMessageSelectionControl", () => {
     const second = screen.getByText("Second message body").firstChild!;
     selectNodes(first, 0, second, 6);
     expect(screen.queryByRole("button", { name: "Save snippet" })).toBeNull();
+  });
+
+  it("passes the selected quote to the local decision draft action", () => {
+    const onCreateDecisionDraft = vi.fn();
+    render(
+      <TimelineFixture
+        onCreateDecisionDraft={onCreateDecisionDraft}
+        onSaveSelection={vi.fn()}
+      />,
+    );
+
+    const paragraph = screen.getByText(/Today 16:14/).closest("p")!;
+    selectNodes(paragraph.firstChild!, 0, paragraph.firstChild!, 11);
+
+    const group = screen.getByRole("group", { name: "Selection actions" });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Build decision table" }),
+    );
+    expect(onCreateDecisionDraft).toHaveBeenCalledExactlyOnceWith({
+      content: "Today 16:14",
+      sourceLabel: "Codex",
+      sourceMessageId: "msg-1",
+      sourceRoomId: "room-1",
+    });
+    expect(group).not.toBeInTheDocument();
   });
 });
