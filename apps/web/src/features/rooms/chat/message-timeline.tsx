@@ -13,6 +13,16 @@ import {
   type AnswerReceiptRun,
 } from "./decision-answer-receipt";
 import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
+import {
+  buildActivityGroups,
+  type ActivityEntry,
+  type AgentMemoryActivityEvent,
+} from "./activity-group/activity-group-model";
+import {
+  AgentActivityGroup,
+  AgentActivitySingleRow,
+} from "./activity-group/agent-activity-group";
+import type { TenantRunningTask } from "../use-room-activity";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import {
@@ -22,8 +32,10 @@ import {
 } from "../members/agent-avatar-status-context";
 import {
   Fragment,
+  lazy,
   type ReactNode,
   type RefObject,
+  Suspense,
   useCallback,
   useLayoutEffect,
   useMemo,
@@ -50,6 +62,7 @@ import type {
   TeamHubMessageFileSegment,
   TeamHubMessageReactionId,
   TeamHubRuntimePresentationEventRecord,
+  TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 
 import { ChatTimelineNotice } from "./chat-notice-bar";
@@ -109,6 +122,14 @@ const EMPTY_PENDING_MESSAGES: PendingRoomMessage[] = [];
 const EMPTY_PRESENTATIONS: Record<string, TeamHubMessagePresentation> = {};
 const EMPTY_STATIC_AGENT_ACTOR_IDS: ReadonlySet<string> = new Set();
 const EMPTY_VOICE_LIVE_REPLIES: readonly VoiceLiveReply[] = [];
+const EMPTY_BACKGROUND_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
+const EMPTY_MEMORY_REVISIONS: readonly AgentMemoryActivityEvent[] = [];
+
+const LazyAgentActivityDetailDialog = lazy(async () => ({
+  default: (await import("./activity-group/agent-activity-detail-dialog"))
+    .AgentActivityDetailDialog,
+}));
 
 type LinkedSourceMessage =
   | { kind: "error"; retry: () => void }
@@ -119,6 +140,7 @@ interface MessageTimelineProps {
   actorDisplayNames?: Readonly<Record<string, string>>;
   agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  backgroundTasks?: readonly TenantRunningTask[];
   canLoadOlder: boolean;
   currentActorId?: string;
   /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
@@ -130,6 +152,7 @@ interface MessageTimelineProps {
   loadingDocumentIds?: ReadonlySet<string>;
   loadingOlder: boolean;
   linkedSource?: LinkedSourceMessage;
+  memoryRevisions?: readonly AgentMemoryActivityEvent[];
   messageFilePreview?: "enabled" | "disabled";
   messages: TeamHubMessage[];
   /** Messages are about to appear, so an empty Room is not a fresh start. */
@@ -168,6 +191,10 @@ interface MessageTimelineProps {
     runStatusId?: string,
     runId?: string,
   ) => void;
+  onOpenAgentMemory?: (actor: TeamHubActorRef) => void;
+  onInspectTask?: (task: TenantRunningTask) => void;
+  onInspectWorkItem?: (workItem: TeamHubWorkItem) => void;
+  onNavigateWebSearch?: () => void;
   onOpenDirectChat?: (actorId: string) => void;
   onOpenUrl?: (url: string) => void;
   onMentionAuthor?: (actor: TeamHubActorRef) => void;
@@ -201,6 +228,7 @@ interface MessageTimelineProps {
   /** Index of the first unread Message; the divider renders above it. */
   unreadDividerIndex?: number;
   unreadDividerRef?: RefObject<HTMLDivElement | null>;
+  workItems?: readonly TeamHubWorkItem[];
   workspaceAgentIds?: ReadonlySet<string>;
 }
 
@@ -208,6 +236,7 @@ export function MessageTimeline({
   actorDisplayNames = EMPTY_LABELS,
   agentComputerByActorId,
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  backgroundTasks = EMPTY_BACKGROUND_TASKS,
   canLoadOlder,
   currentActorId,
   directAgentPeer,
@@ -218,6 +247,7 @@ export function MessageTimeline({
   loadingDocumentIds = EMPTY_DOCUMENT_IDS,
   loadingOlder,
   linkedSource,
+  memoryRevisions = EMPTY_MEMORY_REVISIONS,
   messageFilePreview = "enabled",
   messages,
   messagesArriving = false,
@@ -241,6 +271,10 @@ export function MessageTimeline({
   onOpenThread,
   onOpenProfile,
   onOpenAgentActivity,
+  onOpenAgentMemory,
+  onInspectTask,
+  onInspectWorkItem,
+  onNavigateWebSearch,
   onOpenDirectChat,
   onOpenUrl,
   onMentionAuthor,
@@ -268,6 +302,7 @@ export function MessageTimeline({
   linkedSourceHighlight,
   unreadDividerIndex,
   unreadDividerRef,
+  workItems = EMPTY_WORK_ITEMS,
   workspaceAgentIds = EMPTY_STATIC_AGENT_ACTOR_IDS,
 }: MessageTimelineProps) {
   const translation = useTranslation();
@@ -325,12 +360,76 @@ export function MessageTimeline({
   const safePresentations = presentations ?? EMPTY_PRESENTATIONS;
   const { candidateMessages, openedAtNewest, startsOwnGroup } =
     useTimelineMessageGroups(safeMessages, currentActorId);
+  const [inspectedActivityEntry, setInspectedActivityEntry] =
+    useState<ActivityEntry | null>(null);
+  const answerReceiptAt = useMemo(() => {
+    const runs = consecutiveAnswerReceiptGroups(candidateMessages, {
+      breakBeforeIndex: unreadDividerIndex,
+      currentActorId,
+      t,
+    });
+    const claimed = new Set<number>();
+    const covered = new Set<number>();
+    const starts = new Map<number, AnswerReceiptRun>();
+    for (const run of runs) {
+      starts.set(run.start, run);
+      claimed.add(run.start);
+      for (let index = run.start + 1; index <= run.end; index += 1) {
+        claimed.add(index);
+        covered.add(index);
+      }
+    }
+    return { claimed, covered, starts };
+  }, [candidateMessages, currentActorId, t, unreadDividerIndex]);
+  const activityGroupLayout = useMemo(
+    () =>
+      buildActivityGroups(candidateMessages, {
+        actorDisplayNames,
+        actorKinds,
+        backgroundTasks,
+        breakBeforeIndex: unreadDividerIndex,
+        currentActorId,
+        directPeerId,
+        excludedIndices: answerReceiptAt.claimed,
+        memoryRevisions,
+        t,
+        workItems,
+      }),
+    [
+      actorDisplayNames,
+      actorKinds,
+      answerReceiptAt.claimed,
+      backgroundTasks,
+      candidateMessages,
+      currentActorId,
+      directPeerId,
+      memoryRevisions,
+      t,
+      unreadDividerIndex,
+      workItems,
+    ],
+  );
   const answerPairs = useMemo(
     () =>
       pairedAgentAnswers(candidateMessages, {
         breakBeforeIndex: unreadDividerIndex,
+      }).filter((pair) => {
+        for (let idx = pair.start; idx <= pair.end; idx += 1) {
+          if (
+            activityGroupLayout.claimed.has(idx) ||
+            answerReceiptAt.claimed.has(idx)
+          ) {
+            return false;
+          }
+        }
+        return true;
       }),
-    [candidateMessages, unreadDividerIndex],
+    [
+      activityGroupLayout.claimed,
+      answerReceiptAt.claimed,
+      candidateMessages,
+      unreadDividerIndex,
+    ],
   );
   const answerPairAt = useMemo(() => {
     const claimed = new Set<number>();
@@ -349,42 +448,29 @@ export function MessageTimeline({
     }
     return { claimed, covered, starts };
   }, [answerPairs]);
-  // Paired agent answers take precedence over same-moment grouping so neither
-  // group can skip an index that the other expects to render.
+  const excludedFromSameMoment = useMemo(() => {
+    const merged = new Set<number>(answerPairAt.claimed);
+    for (const index of activityGroupLayout.claimed) merged.add(index);
+    for (const index of answerReceiptAt.claimed) merged.add(index);
+    return merged;
+  }, [
+    activityGroupLayout.claimed,
+    answerPairAt.claimed,
+    answerReceiptAt.claimed,
+  ]);
+  // Activity groups and paired agent answers take precedence over same-moment
+  // grouping so no two groups claim overlapping indices.
   const momentStarts = useMemo(
     () =>
       new Set(
         sameMomentStarts(
           candidateMessages,
-          answerPairAt.claimed,
+          excludedFromSameMoment,
           unreadDividerIndex,
         ),
       ),
-    [answerPairAt.claimed, candidateMessages, unreadDividerIndex],
+    [candidateMessages, excludedFromSameMoment, unreadDividerIndex],
   );
-  const answerReceiptAt = useMemo(() => {
-    const runs = consecutiveAnswerReceiptGroups(candidateMessages, {
-      breakBeforeIndex: unreadDividerIndex,
-      currentActorId,
-      excludedIndices: answerPairAt.claimed,
-      t,
-    });
-    const covered = new Set<number>();
-    const starts = new Map<number, AnswerReceiptRun>();
-    for (const run of runs) {
-      starts.set(run.start, run);
-      for (let index = run.start + 1; index <= run.end; index += 1) {
-        covered.add(index);
-      }
-    }
-    return { covered, starts };
-  }, [
-    answerPairAt.claimed,
-    candidateMessages,
-    currentActorId,
-    t,
-    unreadDividerIndex,
-  ]);
   const runtimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
   const runtimeStatusViews = useMemo(
     () =>
@@ -467,7 +553,8 @@ export function MessageTimeline({
       if (
         answerPairAt.covered.has(index) ||
         momentStarts.has(index - 1) ||
-        answerReceiptAt.covered.has(index)
+        answerReceiptAt.covered.has(index) ||
+        activityGroupLayout.covered.has(index)
       ) {
         return [];
       }
@@ -485,6 +572,7 @@ export function MessageTimeline({
       voiceDrafts: timestampedVoiceDrafts,
     });
   }, [
+    activityGroupLayout.covered,
     answerPairAt.covered,
     answerReceiptAt.covered,
     candidateMessages,
@@ -776,12 +864,89 @@ export function MessageTimeline({
               if (
                 answerPairAt.covered.has(index) ||
                 momentStarts.has(index - 1) ||
-                answerReceiptAt.covered.has(index)
+                answerReceiptAt.covered.has(index) ||
+                activityGroupLayout.covered.has(index)
               )
                 return null;
               const leadingNotices =
                 anchoredTerminalRuns.beforeBlock.get(index);
               const hasLeadingNotices = Boolean(leadingNotices?.length);
+              const leadingSupplemental =
+                activityGroupLayout.anchoredBefore.get(index);
+              const followsActivityGroup = Boolean(
+                leadingSupplemental ||
+                activityGroupLayout.claimed.has(index - 1),
+              );
+              const renderLeadingSupplemental = leadingSupplemental ? (
+                <AgentActivityGroup
+                  actorDisplayNames={actorDisplayNames}
+                  currentActorId={currentActorId}
+                  entries={leadingSupplemental.entries}
+                  groupKey={leadingSupplemental.key}
+                  key={leadingSupplemental.key}
+                  onInspectEntry={setInspectedActivityEntry}
+                  onInspectTask={onInspectTask}
+                  onInspectWorkItem={onInspectWorkItem}
+                  onNavigateWebSearch={onNavigateWebSearch}
+                  onOpenDirectChat={onOpenDirectChat}
+                  onOpenProfile={onOpenProfile}
+                />
+              ) : null;
+              const activityBlock = activityGroupLayout.starts.get(index);
+              if (activityBlock) {
+                return (
+                  <Fragment key={activityBlock.key}>
+                    {renderLeadingSupplemental}
+                    {renderTerminalNoticeSlot(leadingNotices)}
+                    {renderMessageDividers(message, index)}
+                    {activityBlock.mode === "group" ? (
+                      <AgentActivityGroup
+                        actorDisplayNames={actorDisplayNames}
+                        currentActorId={currentActorId}
+                        entries={activityBlock.entries}
+                        focusedMessageHighlight={focusedMessageHighlight}
+                        focusedMessageId={focusedMessageId}
+                        focusedMessageNonce={focusedMessageNonce}
+                        groupKey={activityBlock.key}
+                        onInspectEntry={setInspectedActivityEntry}
+                        onInspectTask={onInspectTask}
+                        onInspectWorkItem={onInspectWorkItem}
+                        onNavigateWebSearch={onNavigateWebSearch}
+                        onOpenDirectChat={onOpenDirectChat}
+                        onOpenProfile={onOpenProfile}
+                      />
+                    ) : (
+                      <AgentActivitySingleRow
+                        actorDisplayNames={actorDisplayNames}
+                        currentActorId={currentActorId}
+                        entry={activityBlock.entries[0]!}
+                        focusHighlight={
+                          focusedMessageId &&
+                          activityBlock.messageIds.includes(focusedMessageId)
+                            ? focusedMessageHighlight
+                            : undefined
+                        }
+                        focusNonce={
+                          focusedMessageId &&
+                          activityBlock.messageIds.includes(focusedMessageId)
+                            ? focusedMessageNonce
+                            : undefined
+                        }
+                        focused={Boolean(
+                          focusedMessageId &&
+                          activityBlock.messageIds.includes(focusedMessageId),
+                        )}
+                        onInspectEntry={setInspectedActivityEntry}
+                        onInspectTask={onInspectTask}
+                        onInspectWorkItem={onInspectWorkItem}
+                        onNavigateWebSearch={onNavigateWebSearch}
+                        onOpenDirectChat={onOpenDirectChat}
+                        onOpenProfile={onOpenProfile}
+                      />
+                    )}
+                  </Fragment>
+                );
+              }
               const receiptRun = answerReceiptAt.starts.get(index);
               if (receiptRun) {
                 const receiptFocused = Boolean(
@@ -790,6 +955,7 @@ export function MessageTimeline({
                 );
                 return (
                   <Fragment key={message.id}>
+                    {renderLeadingSupplemental}
                     {renderTerminalNoticeSlot(leadingNotices)}
                     {renderMessageDividers(message, index)}
                     <DecisionAnswerReceiptBubble
@@ -810,6 +976,7 @@ export function MessageTimeline({
                 );
                 return (
                   <Fragment key={message.id}>
+                    {renderLeadingSupplemental}
                     {renderTerminalNoticeSlot(leadingNotices)}
                     {renderMessageDividers(message, index)}
                     <ParallelRepliesGroup
@@ -834,13 +1001,20 @@ export function MessageTimeline({
               if (!momentStarts.has(index) || !next) {
                 return (
                   <Fragment key={message.id}>
+                    {renderLeadingSupplemental}
                     {renderTerminalNoticeSlot(leadingNotices)}
-                    {renderMessage(message, index, false, hasLeadingNotices)}
+                    {renderMessage(
+                      message,
+                      index,
+                      false,
+                      hasLeadingNotices || followsActivityGroup,
+                    )}
                   </Fragment>
                 );
               }
               return (
                 <Fragment key={message.id}>
+                  {renderLeadingSupplemental}
                   {renderTerminalNoticeSlot(leadingNotices)}
                   {renderMessageDividers(message, index)}
                   <ParallelRepliesGroup
@@ -861,6 +1035,21 @@ export function MessageTimeline({
                 </Fragment>
               );
             })}
+            {activityGroupLayout.trailing ? (
+              <AgentActivityGroup
+                actorDisplayNames={actorDisplayNames}
+                currentActorId={currentActorId}
+                entries={activityGroupLayout.trailing.entries}
+                groupKey={activityGroupLayout.trailing.key}
+                key={activityGroupLayout.trailing.key}
+                onInspectEntry={setInspectedActivityEntry}
+                onInspectTask={onInspectTask}
+                onInspectWorkItem={onInspectWorkItem}
+                onNavigateWebSearch={onNavigateWebSearch}
+                onOpenDirectChat={onOpenDirectChat}
+                onOpenProfile={onOpenProfile}
+              />
+            ) : null}
             {safePendingMessages.map((message, index) => {
               // A sending Message shows the time line its committed row
               // will show, so the commit does not insert one above it.
@@ -1007,6 +1196,24 @@ export function MessageTimeline({
         <p className="room-readable mb-2 text-xs text-app-danger" role="alert">
           {filePreviewError}
         </p>
+      ) : null}
+      {inspectedActivityEntry ? (
+        <Suspense fallback={null}>
+          <LazyAgentActivityDetailDialog
+            actorDisplayNames={actorDisplayNames}
+            currentActorId={currentActorId}
+            directPeerId={directPeerId}
+            entry={inspectedActivityEntry}
+            onClose={() => setInspectedActivityEntry(null)}
+            onOpenAgentActivity={onOpenAgentActivity}
+            onOpenAgentMemory={onOpenAgentMemory}
+            onOpenDirectChat={onOpenDirectChat}
+            onOpenProfile={onOpenProfile}
+            onOpenThread={onOpenThread}
+            onOpenUrl={onOpenUrl}
+            tenantId={tenantId}
+          />
+        </Suspense>
       ) : null}
     </AgentAvatarStatusContext.Provider>
   );

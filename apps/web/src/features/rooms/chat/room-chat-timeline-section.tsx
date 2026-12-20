@@ -13,6 +13,7 @@ import type {
   TeamHubMessage,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
+import type { TenantRunningTask } from "../use-room-activity";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -57,6 +58,11 @@ const LazyMeetingCompanionRecapCard = lazy(async () => ({
 const LazyDirectRoomWorkItemInspector = lazy(async () => ({
   default: (await import("./direct-room-work-item-inspector"))
     .DirectRoomWorkItemInspector,
+}));
+
+const LazyTaskConversationDialog = lazy(async () => ({
+  default: (await import("../task-sidebar/adapters/task-conversation-dialog"))
+    .TaskConversationDialog,
 }));
 
 const LazyDirectRoomWorkItemsEmptyState = lazy(async () => ({
@@ -112,6 +118,7 @@ export function RoomChatTimelineSection({
   const {
     agentComputerByActorId,
     agentStreaming,
+    backgroundTasks,
     conversation,
     currentActorId,
     delivery,
@@ -122,6 +129,7 @@ export function RoomChatTimelineSection({
     interactions,
     loadingDocumentIds,
     linkedPresentedMessage,
+    memoryRevisions,
     mentionOptions,
     onboarding,
     presentedMessages,
@@ -151,6 +159,23 @@ export function RoomChatTimelineSection({
     (skill: MessageSkillReference) =>
       setSkillInspection({ roomId: room.id, skill }),
     [room.id],
+  );
+  const [taskInspection, setTaskInspection] = useState<{
+    roomId: string;
+    task: TenantRunningTask;
+  } | null>(null);
+  const inspectedTask =
+    taskInspection?.roomId === room.id ? taskInspection.task : null;
+  const onInspectTask = useCallback(
+    (task: TenantRunningTask) => setTaskInspection({ roomId: room.id, task }),
+    [room.id],
+  );
+  const onNavigateWebSearch = useCallback(
+    () =>
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/apps?category=web-search`,
+      ),
+    [navigate, tenantId],
   );
   const earlierEnd = earlierConversationEnd(presentedMessages, asOf);
   const visibleMessages = useMemo(
@@ -441,6 +466,7 @@ export function RoomChatTimelineSection({
           onEarlierConversation={onEarlierConversation}
           onJumpToLatest={onJumpToLatest}
           actorDisplayNames={actions.actorDisplayNames}
+          backgroundTasks={backgroundTasks}
           canLoadOlder={messages.hasNextPage}
           currentActorId={currentActorId}
           directAgentPeer={directAgentPeer}
@@ -453,6 +479,7 @@ export function RoomChatTimelineSection({
           initialScrollReady={timeline.initialScrollReady}
           loadingOlder={messages.isFetchingNextPage}
           linkedSource={linkedSource}
+          memoryRevisions={memoryRevisions}
           messages={visibleMessages}
           messagesArriving={onboarding.messagesHeld}
           settledLiveReplyMessageIds={settledLiveReplyMessageIds}
@@ -489,6 +516,10 @@ export function RoomChatTimelineSection({
           onOpenArtifact={navigation.previewArtifact}
           onOpenProfile={actions.openActorProfile}
           onOpenAgentActivity={onOpenAgentActivity}
+          onOpenAgentMemory={navigation.openAgentMemory}
+          onInspectTask={onInspectTask}
+          onInspectWorkItem={inspectWorkItem}
+          onNavigateWebSearch={onNavigateWebSearch}
           onOpenDirectChat={actions.openDirectChat}
           onOpenUrl={actions.timelineActions.onOpenUrl}
           onOpenThread={isChannelRoom ? undefined : navigation.openThread}
@@ -549,6 +580,17 @@ export function RoomChatTimelineSection({
             onClose={() => setWorkItemInspection(null)}
             roomId={room.id}
             tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
+      {inspectedTask ? (
+        <Suspense fallback={null}>
+          <LazyTaskConversationDialog
+            onClose={() => setTaskInspection(null)}
+            originRoomId={inspectedTask.origin_room_id || room.id}
+            taskId={inspectedTask.task_id}
+            tenantId={tenantId}
+            title={inspectedTask.title}
           />
         </Suspense>
       ) : null}
