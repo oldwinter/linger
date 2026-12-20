@@ -194,7 +194,7 @@ func (s *Service) TestProvider(ctx context.Context, provider string, credentials
 		value, _ := normCreds[urlKey].(string)
 		allowPrivate, _ := normCfg["allow_private_network"].(bool)
 		if err := ValidateLingerXSelfHostedURL(value, allowPrivate, provider == "matrix"); err != nil {
-			return NodeTestResult{OK: false, ErrorCode: "INVALID_SELF_HOSTED_URL", Message: "The self-hosted server URL is not allowed by the SSRF policy."}, nil
+			return NodeTestResult{OK: false, ErrorCode: "INVALID_SELF_HOSTED_URL", Message: "The self-hosted server URL is not allowed by the SSRF policy."}, nil //nolint:nilerr // the structured result is the API response
 		}
 	}
 	if err := checkAirgapBlocked(desc, "auth", normCfg); err != nil {

@@ -23,7 +23,7 @@ func ValidateLingerXSelfHostedURL(raw string, allowPrivate, _ bool) error {
 		return fmt.Errorf("%w: only https is allowed unless private-network access is explicitly enabled", ErrInvalid)
 	}
 	if err := netaddr.ValidateHostSyntax(parsed.Hostname()); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalid, err)
+		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	host := netaddr.NormalizeHost(parsed.Hostname())
 	if netaddr.IsMetadataHostname(host) || host == "169.254.169.254" || host == "169.254.170.2" || host == "fd00:ec2::254" {
