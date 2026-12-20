@@ -134,6 +134,10 @@ import {
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
+import {
+  createDesktopBusyQuitConfirm,
+  createDesktopBusyRestartFromLanguage,
+} from "./restart-app-guard.js";
 import { forQuit, reportForceSwitch } from "./restart-cause-reporter.js";
 import { SetupWindowModule } from "./setup-window.js";
 import * as lx from "./onboarding-lx/wire.js";
@@ -568,12 +572,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         : lifecycle.prepareUpdateQuit({ detachDaemon: !opts.cleanRestart }),
     quit: async (opts) =>
       lifecycle.requestUpdateQuit({ detachDaemon: !opts?.cleanRestart }),
-    enterUpdateDrain: (reason) => {
-      daemon.enterUpdateDrain(reason);
-    },
-    exitUpdateDrain: () => {
-      daemon.exitUpdateDrain();
-    },
+    enterUpdateDrain: (reason) => daemon.enterUpdateDrain(reason),
+    enterUpdateDrainConfirmed: (reason) =>
+      daemon.enterUpdateDrainConfirmed(reason),
+    exitUpdateDrain: () => daemon.exitUpdateDrain(),
     stopTasksBeforeUpdate: async () => {
       // Stop active Daemon operations with structured `update_install` rather
       // than HTTP Room Run cancel (which sets `runs.canceled` and blocks
@@ -1376,8 +1378,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         localHomeDir: () => localServer.home,
         openWithXdg,
         shell,
-        restartApp: async () =>
-          lifecycle.requestRestart({ detachDaemon: false }),
+        restartApp: createDesktopBusyRestartFromLanguage({
+          dialog,
+          getWindow: () => windows.window(),
+          isBusy: () =>
+            status.current().tone === "busy" ||
+            daemon.running() + daemon.modelInvokes() > 0 ||
+            releaseOrchestrator.isTransitioning(),
+          language,
+          requestRestart: () =>
+            lifecycle.requestRestart({ detachDaemon: false }),
+        }),
       }),
       localVaultsHost,
       imessage: imessage !== undefined,
@@ -1420,24 +1431,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     isBusy: () =>
       status.current().tone === "busy" || releaseOrchestrator.isTransitioning(),
     isAutomaticQuit: () => lifecycle.shouldAbortStart(),
-    confirmBusyQuit: async () => {
-      const options = {
-        type: "warning" as const,
-        buttons: [
-          language.t(dialogMessages.quitAndStop),
-          language.t(dialogMessages.keepRunning),
-        ],
-        defaultId: 1,
-        cancelId: 1,
-        message: language.t(dialogMessages.quitConfirm),
-        detail: language.t(dialogMessages.quitConfirmDetail),
-      };
-      const win = windows.window();
-      const { response } = await (win && !win.isDestroyed() && win.isVisible()
-        ? dialog.showMessageBox(win, options)
-        : dialog.showMessageBox(options));
-      return response === 0;
-    },
+    confirmBusyQuit: createDesktopBusyQuitConfirm({
+      dialog,
+      getWindow: () => windows.window(),
+      language,
+    }),
     prepareQuit: () => {
       const stopReason = lifecycle.beginQuit();
       host.abortStart();

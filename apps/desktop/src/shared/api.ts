@@ -848,7 +848,7 @@ export interface LingerDesktopApi {
     getInfo(): Promise<DesktopAboutInfo>;
     revealPath(target: DesktopAboutPathTarget): Promise<void>;
     openExternal(target: DesktopAboutLinkTarget): Promise<void>;
-    restartApp(): Promise<void>;
+    restartApp(): Promise<boolean | void>;
   };
   readonly connectorOAuth: {
     prepare(): Promise<string>;

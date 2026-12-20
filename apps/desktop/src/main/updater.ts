@@ -54,6 +54,10 @@ import {
   isAutoInstallUpdatesWhenIdle,
 } from "./config.js";
 import {
+  executeStagedInstall,
+  type CleanRestartDrainAck,
+} from "./updater-clean-restart-drain.js";
+import {
   MAX_SYMLINK_HOPS,
   SHA256_HEX_RE,
   computeBundleTreeManifest,
@@ -267,6 +271,9 @@ export interface UpdaterOptions {
   // Engages / releases a reversible admission drain fence while waiting for
   // active work to finish before installing an update.
   readonly enterUpdateDrain?: (reason: string) => void;
+  readonly enterUpdateDrainConfirmed?: (
+    reason: string,
+  ) => Promise<CleanRestartDrainAck>;
   readonly exitUpdateDrain?: () => void;
   // Maximum time an automatic "waiting" update stays busy before arming the
   // admission drain fence so continuous background tasks cannot livelock it.
@@ -1915,6 +1922,7 @@ export class UpdaterModule implements Module {
     }
     await this.#executeInstall(version, false, {
       surviveActiveWork: canSurvive && this.#activeWorkCount(runtime) > 0,
+      source: this.#waitingSource ?? "auto",
     });
   }
 
@@ -2593,7 +2601,9 @@ export class UpdaterModule implements Module {
         return;
       }
     }
-    await this.#executeInstall(version, force);
+    await this.#executeInstall(version, force, {
+      source: userInitiated ? "manual" : "auto",
+    });
   }
 
   /**
@@ -2792,7 +2802,10 @@ export class UpdaterModule implements Module {
   async #executeInstall(
     version: string,
     force: boolean,
-    options?: { readonly surviveActiveWork?: boolean },
+    options?: {
+      readonly surviveActiveWork?: boolean;
+      readonly source?: "auto" | "manual";
+    },
   ): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     if (this.#rollingBack) {
@@ -2804,89 +2817,70 @@ export class UpdaterModule implements Module {
     }
     if (this.#state.kind !== "ready" && this.#state.kind !== "waiting") return;
     const surviveActiveWork = options?.surviveActiveWork === true;
+    const waitSource = this.#waitingSource ?? options?.source ?? "manual";
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    this.#activeCheckAbort?.abort();
-    this.#prepareAbort?.abort();
-    this.#clearWaitState({ keepDrainFence: !surviveActiveWork });
-    this.#setState({ kind: "installing", version });
-    this.#ctx.log.info("update.installing", {
+    const opts = this.#options;
+    const mode =
+      this.#staged?.mode === "windows-archive"
+        ? "windows-archive"
+        : opts.install?.kind === "windows-setup"
+          ? "windows-setup"
+          : "mac-swap";
+    await executeStagedInstall({
       version,
-      reason: "update_install",
-      ...(force ? { forced: true } : {}),
-      ...(surviveActiveWork ? { survive_active_work: true } : {}),
-    });
-    let interruptedRuns = 0;
-    if (
-      force &&
-      !surviveActiveWork &&
-      this.#activeWorkCount(runtime) > 0 &&
-      this.#options.stopTasksBeforeUpdate
-    ) {
-      const runningCount = runtime.running();
-      const modelInvokeCount =
-        typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0;
-      this.#ctx.log.info("update.stopping_tasks_for_force_install", {
-        version,
-        running: runningCount,
-        model_invokes: modelInvokeCount,
-        reason: "update_install",
-      });
-      const stopResult = await this.#options
-        .stopTasksBeforeUpdate()
-        .catch((error) => {
-          this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
-            error: String(error),
+      force,
+      surviveActiveWork,
+      waitSource,
+      mode,
+      requiresCleanRestart: this.#staged?.requiresCleanRestart,
+      assessSurvival: opts.canSurviveShellRestart
+        ? () => this.#assessShellRestartSurvival(version)
+        : undefined,
+      drainHooks: {
+        enterUpdateDrain: opts.enterUpdateDrain,
+        enterUpdateDrainConfirmed: opts.enterUpdateDrainConfirmed,
+        exitUpdateDrain: opts.exitUpdateDrain,
+        activeWorkCount: () => this.#activeWorkCount(runtime),
+      },
+      isStillEligible: () =>
+        !this.#stopped &&
+        !!this.#ctx &&
+        (this.#state.kind === "ready" || this.#state.kind === "waiting") &&
+        this.#state.version === version,
+      isStopped: () => this.#stopped,
+      runningCount: () => runtime.running(),
+      modelInvokeCount: () =>
+        typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0,
+      stopTasksBeforeUpdate: opts.stopTasksBeforeUpdate,
+      prepareQuit: opts.prepareQuit,
+      runWindowsArchiveApply: () => this.#runWindowsArchiveApply(),
+      runSetup: () => this.#runSetup(),
+      swap: () => this.#swap(),
+      recordInstalled: (runs) =>
+        this.#recordInstalledUpdate(version, force, runs),
+      quit: opts.quit,
+      restart: opts.restart,
+      log: this.#ctx.log,
+      onDeferred: (res) => {
+        this.#drainFenceArmed = false;
+        if (!res.aborted) {
+          this.#enterWaiting(version, waitSource, res.waitingReason, {
+            surviveActiveWork: false,
           });
-          return undefined;
-        });
-      interruptedRuns = Math.max(
-        runningCount,
-        stopResult?.runsCancelRequested ?? 0,
-      );
-      if (this.#stopped) return;
-    }
-    try {
-      let cleanRestart = false;
-      if (!surviveActiveWork) {
-        if (force || this.#staged?.requiresCleanRestart) {
-          cleanRestart = true;
-        } else if (this.#options.canSurviveShellRestart) {
-          const assessment = await this.#assessShellRestartSurvival(version);
-          if (!assessment.eligible) cleanRestart = true;
         }
-      }
-      if (this.#staged?.mode === "windows-archive") {
-        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
-        await this.#runWindowsArchiveApply();
-        this.#recordInstalledUpdate(version, force, interruptedRuns);
-        if (cleanRestart) {
-          await this.#options.quit({ cleanRestart: true });
-        } else {
-          await this.#options.quit();
-        }
-      } else if (this.#options.install?.kind === "windows-setup") {
-        this.#options.prepareQuit?.(cleanRestart ? { cleanRestart: true } : {});
-        await this.#runSetup();
-        this.#recordInstalledUpdate(version, force, interruptedRuns);
-        if (cleanRestart) {
-          await this.#options.quit({ cleanRestart: true });
-        } else {
-          await this.#options.quit();
-        }
-      } else {
-        await this.#swap();
-        this.#recordInstalledUpdate(version, force, interruptedRuns);
-        if (cleanRestart) {
-          await this.#options.restart({ cleanRestart: true });
-        } else {
-          await this.#options.restart();
-        }
-      }
-    } catch (error) {
-      this.#options.prepareQuit?.({ reset: true });
-      this.#releaseDrainFence();
-      this.#fail("update.install_failed", error, version);
-    }
+      },
+      onInstalling: (armedFence) => {
+        if (armedFence) this.#drainFenceArmed = true;
+        this.#activeCheckAbort?.abort();
+        this.#prepareAbort?.abort();
+        this.#clearWaitState({ keepDrainFence: !surviveActiveWork });
+        this.#setState({ kind: "installing", version });
+      },
+      onInstallError: (error) => {
+        this.#releaseDrainFence();
+        this.#fail("update.install_failed", error, version);
+      },
+    });
   }
 
   async #runSingleCheck(
