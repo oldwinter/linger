@@ -63,6 +63,17 @@ public struct TownBadge: View {
         self.foreground = foreground
     }
 
+    public init(
+        text: String,
+        tint: Color? = nil,
+        background: Color? = nil
+    ) {
+        self.label = text
+        self.dotColor = nil
+        self.background = background
+        self.foreground = tint
+    }
+
     public var body: some View {
         HStack(spacing: 5) {
             if let dotColor {

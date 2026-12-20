@@ -70,6 +70,7 @@ extension LingerAppStore {
         closeMailCanvas()
         focusCoordinator.reset()
         clearWave5LiveOpsState()
+        clearWave6WorkAndHelpersState()
         draftRevision &+= 1
     }
 

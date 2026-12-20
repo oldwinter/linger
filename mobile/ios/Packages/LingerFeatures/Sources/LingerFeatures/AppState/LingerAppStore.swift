@@ -138,6 +138,27 @@ public final class LingerAppStore {
     internal var demoUnsnoozedDecisionIds: Set<String> = []
     internal var demoResolvedTerminalSessionIds: Set<String> = []
 
+    // Wave 6 Work (Issues, Automations & History, Pocket Notes) & Helpers state
+    public private(set) var workController: WorkController
+    public private(set) var helpersController: HelpersController
+    public var workActiveSegment: WorkSegmentKey = .issues
+    public var workNavigationPath: [WorkNavDestination] = []
+    public var workReturnState: WorkReturnState?
+    public var workScrollAnchorId: String?
+    public var workLastReturnedItemId: String?
+    public var workRoundTripFocusCount: Int = 0
+    public var workPresentedIssueDetailId: String?
+    public var workPresentedRoutineDetailId: String?
+    public var workShowCreateIssueSheet: Bool = false
+    public var workShowRoutineForm: Bool = false
+    public var workRoutineFormDraft: RoutineFormDraft?
+    public var workRoutineFormInitialDraft: RoutineFormDraft?
+    public var workRoutineFormFromChat: Bool = false
+    public var workShowProvisioningAlertSheet: Bool = false
+    public var moreNavigationPath: [HelpersNavDestination] = []
+    public var helpersShowCreateSheet: Bool = false
+    public var helpersSaveSnippetTarget: MessageDTO?
+
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
     public let lockController: AppLockController
@@ -151,6 +172,7 @@ public final class LingerAppStore {
     public var autoplayWave3: Bool { launchConfig.autoplayWave3 }
     public var autoplayWave4: Bool { launchConfig.autoplayWave4 }
     public var autoplayWave5: Bool { launchConfig.autoplayWave5 }
+    public var autoplayWave6: Bool { launchConfig.autoplayWave6 }
 
     internal let bridge: any CoreBridgeClient
     internal let launchConfig: LaunchConfiguration
@@ -205,6 +227,7 @@ public final class LingerAppStore {
         self.route = initialRoute
 
         let initialCore = CoreScopeDTO(demoMode: launchConfig.demoMode)
+        self.core = initialCore
         let session = initializedModeStore.bind(core: initialCore)
         if let forcedMode = launchConfig.initialMode {
             session.choose(forcedMode)
@@ -222,11 +245,62 @@ public final class LingerAppStore {
             initiallyLocked: launchConfig.startBiometricLocked
         )
         self.opsController = OpsController(gateway: CoreBridgeOpsGateway(bridge: bridge))
+        self.workController = WorkController(
+            bridge: bridge,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system },
+            onToast: { _, _ in },
+            onRecordIsolation: { _, _, _, _, _, _ in }
+        )
+        self.helpersController = HelpersController(
+            bridge: bridge,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system },
+            onToast: { _, _ in },
+            onRefreshScopes: { _ in },
+            onRecordIsolation: { _ in }
+        )
         self.simulatedOfflineOverride = launchConfig.simulateOffline
         self.opsController = OpsController(
             gateway: CoreBridgeOpsGateway(bridge: bridge),
             onToast: { [weak self] message, isError in
                 self?.showToast(message, isError: isError)
+            }
+        )
+        self.workController = WorkController(
+            bridge: bridge,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            },
+            onRecordIsolation: { [weak self] seg, filter, roomFilter, issueIds, routineIds, pocketDirty in
+                self?.isolation.recordWorkState(
+                    segment: seg,
+                    issueFilter: filter,
+                    routineRoomFilter: roomFilter,
+                    cachedIssueIDs: issueIds,
+                    cachedRoutineIDs: routineIds,
+                    pocketDraftDirty: pocketDirty
+                )
+            }
+        )
+        self.helpersController = HelpersController(
+            bridge: bridge,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            },
+            onRefreshScopes: { [weak self] scopes in
+                await self?.handleWave6DirtyScopes(scopes)
+            },
+            onRecordIsolation: { [weak self] helperIds in
+                self?.isolation.recordHelpersState(cachedHelperIDs: helperIds)
             }
         )
     }
@@ -323,6 +397,16 @@ public final class LingerAppStore {
 
     public var effectiveOnline: Bool {
         simulatedOfflineOverride ? false : core.online
+    }
+
+    public var isEffectivelyOffline: Bool {
+        simulatedOfflineOverride || (!core.demoMode && !core.online)
+    }
+
+    public var activeHostDisplayName: String? {
+        let raw = activeHostProfile?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty { return raw }
+        return core.demoMode ? "Studio Mac" : nil
     }
 
     public var effectivePhase: String {
@@ -476,6 +560,7 @@ public final class LingerAppStore {
             await applyWave3DebugLaunchConfiguration()
             await applyWave4DebugLaunchConfiguration()
             await applyWave5DebugLaunchConfiguration()
+            await applyWave6DebugLaunchConfiguration()
             await flushDeepLinksIfReady()
         } catch {
             startupError = error.localizedDescription
@@ -645,6 +730,8 @@ public final class LingerAppStore {
                 if purged {
                     clearWave3TransientChatState()
                 }
+                workController.syncScope(scopeKey)
+                helpersController.syncScope(scopeKey)
                 rebindModeSession()
             }
             if let decodedHosts = resp.decodeScope([HostProfileDTO].self, forKey: "hosts") {
@@ -1488,8 +1575,10 @@ public final class LingerAppStore {
             case .room(let roomId):
                 selectTab(.rooms)
                 Task { await openRoom(roomId) }
-            case .helpers, .helper:
-                selectTab(.more)
+            case .helpers:
+                openHelpers()
+            case .helper(let helperId):
+                openHelperDetail(helperId)
             case .pair, .none:
                 break
             }
@@ -1590,6 +1679,7 @@ public final class LingerAppStore {
                         await self.refreshRoomDetail(roomId: activeRoom)
                     }
                     await self.handleWave5DirtyScopes(dirty)
+                    await self.handleWave6DirtyScopes(dirty)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

@@ -41,6 +41,7 @@ public struct RoomChatView: View {
     @State private var expandedThinkingIds: Set<String> = []
     @State private var highlightedMessageId: String?
     @State private var htmlPreviewTarget: HtmlPreviewTarget?
+    @State private var saveSnippetTarget: MessageDTO?
 
     private struct LightboxPayload: Identifiable {
         let id = UUID()
@@ -338,6 +339,9 @@ public struct RoomChatView: View {
                 onDraftRoutine: {
                     routineTarget = msg
                 },
+                onSaveToHelper: {
+                    saveSnippetTarget = msg
+                },
                 onCopyFull: {
                     UIPasteboard.general.string = msg.displayText
                     store.showToast(TownL10n.string("common_copied", language: language))
@@ -380,6 +384,30 @@ public struct RoomChatView: View {
                     .environment(\.townColors, colors)
                     .environment(\.townLanguage, language)
             }
+        }
+        #if DEBUG
+        .onChange(of: store.debugRoutineMessageId) { _, next in
+            guard let next else { return }
+            store.debugRoutineMessageId = nil
+            if next == "__dismiss__" {
+                routineTarget = nil
+            } else if let msg = messagesWithStream.first(where: { $0.id == next }) {
+                routineTarget = msg
+            }
+        }
+        #endif
+        .sheet(item: $saveSnippetTarget) { msg in
+            SaveSnippetToHelperSheet(
+                store: store,
+                roomId: roomId,
+                messageId: msg.id,
+                snippetText: msg.displayText,
+                defaultCitation: room?.name ?? ""
+            ) {
+                saveSnippetTarget = nil
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, language)
         }
         .sheet(isPresented: $showInspector) {
             RoomInspectorView(store: store, roomId: roomId) { targetMessageId in

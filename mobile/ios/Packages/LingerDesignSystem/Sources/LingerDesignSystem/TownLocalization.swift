@@ -49,4 +49,9 @@ public enum TownL10n {
         let template = string(key, language: language)
         return String(format: template, locale: language.locale, arguments: args)
     }
+
+    public static func formatted(_ key: String, language: AppLanguagePreference = .system, _ args: CVarArg...) -> String {
+        let template = string(key, language: language)
+        return String(format: template, locale: language.locale, arguments: args)
+    }
 }

@@ -372,6 +372,15 @@ public struct TownSegmentedPill: View {
         self.onSelect = onSelect
     }
 
+    public init(
+        options: [(String, String)],
+        selected: Binding<String>
+    ) {
+        self.options = options.map { (key: $0.0, label: $0.1) }
+        self.selectedKey = selected.wrappedValue
+        self.onSelect = { selected.wrappedValue = $0 }
+    }
+
     public var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.key) { option in

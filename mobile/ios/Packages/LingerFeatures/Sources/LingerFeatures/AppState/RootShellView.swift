@@ -82,7 +82,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -151,7 +151,9 @@ public struct RootShellView: View {
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave5 {
+            if store.autoplayWave6 {
+                await runWave6AutoplayWalkthrough()
+            } else if store.autoplayWave5 {
                 await runWave5AutoplayWalkthrough()
             } else if store.autoplayWave4 {
                 await runWave4AutoplayWalkthrough()
@@ -167,6 +169,86 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave6AutoplayWalkthrough() async {
+        // 1. More Hub showing My Helpers (overlapping 81-music faces) + Tasks & Automations
+        store.syncWave6ControllersWithCurrentScope()
+        await store.workController.refreshAll()
+        await store.helpersController.loadHelpers(refresh: false)
+        store.activeTab = .more
+        store.route = .main(.more)
+        store.moreSubPage = .home
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        // 2. Open Tasks & Automations -> Issues tab -> switch to Automations tab
+        store.openWorkTab(segment: .issues)
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.selectWorkSegment(.routines)
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        // 3. Open Automation Editor, make an edit, then cancel without saving (verifying zero persisted changes)
+        if let firstRoutine = store.workController.routines.first {
+            store.presentEditRoutineEditor(firstRoutine)
+            try? await Task.sleep(for: .milliseconds(1800))
+            store.dismissRoutineEditorWithoutSaving()
+            try? await Task.sleep(for: .milliseconds(900))
+        }
+
+        // 4. Open Weekly Report Chat -> long-press assistant reply -> Draft Automation (empty instruction privacy redline)
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(1200))
+        store.debugRoutineMessageId = Wave3DemoFixtures.weeklySummaryMessageId
+        try? await Task.sleep(for: .milliseconds(2100))
+        store.debugRoutineMessageId = "__dismiss__"
+        try? await Task.sleep(for: .milliseconds(600))
+
+        // 5. Return to Automations -> apply room filter -> open Automation Detail & Run History
+        store.openWorkTab(segment: .routines)
+        store.workController.setRoutineRoomFilter(Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(1000))
+        if let digest = store.workController.routines.first(where: { $0.id == Wave6DemoFixtures.routineDigestId }) {
+            await store.workController.openRoutineDetail(digest)
+            store.workPresentedRoutineDetailId = digest.id
+            try? await Task.sleep(for: .milliseconds(1800))
+
+            if let runWithSource = store.workController.routineRunsById[digest.id]?.first(where: { $0.hasExplicitSourceMessage }) {
+                // 6. FIRST jump from Automation Run History -> exact source message #2 highlighted!
+                _ = await store.openRoutineRunSource(routine: digest, run: runWithSource)
+                try? await Task.sleep(for: .milliseconds(1900))
+
+                // 7. Return -> Automation filter + detail + run history preserved!
+                store.popWorkNavigation()
+                try? await Task.sleep(for: .milliseconds(1500))
+
+                // 8. SECOND jump to exact same source message -> highlight fires a second time!
+                _ = await store.openRoutineRunSource(routine: digest, run: runWithSource)
+                try? await Task.sleep(for: .milliseconds(1900))
+
+                // 9. Return and dismiss detail
+                store.popWorkNavigation()
+                try? await Task.sleep(for: .milliseconds(900))
+            }
+            store.workPresentedRoutineDetailId = nil
+        }
+
+        // 10. Pocket Notes tab
+        store.selectWorkSegment(.pocket)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 11. Helpers List -> Helper Detail (Goal + Pending Decision + Materials)
+        store.openHelpers()
+        try? await Task.sleep(for: .milliseconds(1700))
+        store.openHelperDetail(Wave6DemoFixtures.helperGoalId)
+        try? await Task.sleep(for: .milliseconds(1800))
+
+        // 12. Toggle Dark -> Light -> Dark demonstrating Graphite Workbench theme parity
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1700))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+    }
+
     private func runWave5AutoplayWalkthrough() async {
         // 1. Live Ops Overview showing all 4 status buckets + real tab counts
         store.activeTab = .live
@@ -408,6 +490,8 @@ public struct RootShellView: View {
     private var compactBottomBarShell: some View {
         let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
             || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
+            || (store.activeTab == .work && !store.workNavigationPath.isEmpty)
+            || (store.activeTab == .more && !store.moreNavigationPath.isEmpty)
         return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -500,7 +584,9 @@ public struct RootShellView: View {
             RoomsShellView(store: store)
         case .live:
             LiveShellView(store: store)
-        case .library, .work:
+        case .work:
+            WorkShellView(store: store)
+        case .library:
             LibraryShowcaseView(
                 store: store,
                 initialSection: store.activeShowcaseSheet == .designSystem ? .designSystem : .avatars
@@ -518,6 +604,9 @@ public struct RootShellView: View {
         case .live:
             let pending = store.totalPendingCount
             return pending > 0 ? pending : nil
+        case .work:
+            let active = store.workActiveBadgeCount
+            return active > 0 ? active : nil
         default:
             return nil
         }

@@ -70,41 +70,66 @@ public struct MoreShellView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            headerBar
+        NavigationStack(path: $store.moreNavigationPath) {
+            VStack(spacing: 0) {
+                headerBar
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        switch store.moreSubPage {
-                        case .home:
-                            homePageContent
-                        case .connection:
-                            connectionPageContent
-                        case .settings:
-                            settingsPageContent
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            switch store.moreSubPage {
+                            case .home:
+                                homePageContent
+                            case .connection:
+                                connectionPageContent
+                            case .settings:
+                                settingsPageContent
+                            }
+
+                            Spacer(minLength: 28)
                         }
-
-                        Spacer(minLength: 28)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                }
-                .task(id: store.activeShowcaseSheet) {
-                    guard store.activeShowcaseSheet == .coreHealth else { return }
-                    store.moreSubPage = .settings
-                    try? await Task.sleep(for: .milliseconds(350))
-                    await store.runLiveCoreHealthCheck()
-                    store.dismissToast()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo("coreHealth", anchor: .bottom)
+                    .task(id: store.activeShowcaseSheet) {
+                        guard store.activeShowcaseSheet == .coreHealth else { return }
+                        store.moreSubPage = .settings
+                        try? await Task.sleep(for: .milliseconds(350))
+                        await store.runLiveCoreHealthCheck()
+                        store.dismissToast()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo("coreHealth", anchor: .bottom)
+                        }
                     }
                 }
             }
+            .background(store.moreSubPage == .home ? colors.canvasFlush : colors.canvas)
+            .navigationBarHidden(true)
+            .navigationDestination(for: HelpersNavDestination.self) { dest in
+                switch dest {
+                case .helpersList:
+                    HelpersListView(store: store)
+                case .helperDetail(let helperId):
+                    HelperDetailView(store: store, helperId: helperId)
+                case .archivedHelpers:
+                    ArchivedHelpersView(store: store)
+                case .roomChat(let roomId, _):
+                    RoomChatView(
+                        store: store,
+                        roomId: roomId,
+                        onBackOverride: {
+                            store.popMoreNavigation()
+                        }
+                    )
+                }
+            }
         }
-        .background(store.moreSubPage == .home ? colors.canvasFlush : colors.canvas)
         .task(id: "\(activeHost?.id ?? "")-\(store.core.phase)") {
             await store.refreshCompanionDevices()
+            store.syncWave6ControllersWithCurrentScope()
+            if !store.helpersController.loaded {
+                await store.helpersController.loadHelpers(refresh: false)
+            }
         }
         .sheet(item: $selectedHostDetail) { host in
             HostDetailSheet(
@@ -254,6 +279,9 @@ public struct MoreShellView: View {
         sectionEyebrow(TownL10n.string("graphite_common", language: language))
 
         VStack(spacing: 0) {
+            helpersEntryRow
+            TownHairline(startInset: 38)
+
             if store.isSimpleMode {
                 workspaceRow(
                     icon: .townLive,
@@ -269,9 +297,12 @@ public struct MoreShellView: View {
 
             workspaceRow(
                 icon: .townWork,
-                title: TownL10n.string("mode_work", language: language)
+                title: TownL10n.string("mode_work", language: language),
+                detail: store.workActiveBadgeCount > 0
+                    ? "\(store.workActiveBadgeCount)"
+                    : nil
             ) {
-                store.selectTab(.work)
+                store.openWorkTab(segment: .issues)
             }
             TownHairline(startInset: 38)
 
@@ -355,6 +386,52 @@ public struct MoreShellView: View {
     }
 
     // MARK: - Page 2: CONNECTION & DIAGNOSTICS
+
+    private var helpersEntryRow: some View {
+        let activeCount = store.helpersActiveCount
+        let archivedCount = store.helpersArchivedCount
+        let faces = store.helpersLeadingPreviewFaces
+        let subtitle: String = {
+            if activeCount > 0 && archivedCount > 0 {
+                return TownL10n.format("helpers_entry_count_with_archived", language: language, activeCount, archivedCount)
+            } else if activeCount > 0 {
+                return TownL10n.format("helpers_entry_count", language: language, activeCount)
+            } else {
+                return TownL10n.string("helpers_entry_subtitle", language: language)
+            }
+        }()
+
+        return Button {
+            store.openHelpers()
+        } label: {
+            HStack(spacing: 12) {
+                if faces.isEmpty {
+                    TownIcon(.townSparkles, size: 19, tint: colors.inkSecondary)
+                        .frame(width: 24)
+                } else {
+                    HelperFacesStrip(
+                        helpers: faces,
+                        avatars: store.helpersController.actorAvatars,
+                        size: 24
+                    )
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(TownL10n.string("helpers_title", language: language))
+                        .font(TownTypography.rowTitle)
+                        .foregroundStyle(colors.ink)
+                    Text(subtitle)
+                        .font(TownTypography.badge)
+                        .foregroundStyle(colors.inkMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                TownIcon(.townChevronRight, size: 14, tint: colors.inkSubtle)
+            }
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
     @ViewBuilder
     private var connectionPageContent: some View {
