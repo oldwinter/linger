@@ -89,6 +89,8 @@ const ZH_NOTES = Object.freeze({
   sectionHighlights: "\u672c\u7248\u4eae\u70b9",
   sectionFixes: "\u4fee\u590d\u4e0e\u4f18\u5316",
   sectionKnownIssues: "\u5df2\u77e5\u95ee\u9898",
+  sectionRecent: "\u6700\u8fd1\u7248\u672c",
+  sectionDownloads: "\u4e0b\u8f7d\u5b89\u88c5",
   fullPrSummary: "\u5b8c\u6574\u53d8\u66f4\u8bb0\u5f55 / Full PR List",
   colonZh: "\uff1a",
   openParenZh: "\uff08",
@@ -393,12 +395,78 @@ export function buildChangelogFeed(
   };
 }
 
+const ZH_FIX_AREA_RE =
+  /^([^\u3002\uff0c\uff1b\uff01\uff1f,;.!?()\uff08\uff09]{2,18})\uff1a(.+)$/;
+const EN_FIX_AREA_RE = /^([A-Z][^,;.!?()]{1,34}):\s+(.+)$/;
+
+function parseFixArea(rawFix, locale) {
+  const trimmed = String(rawFix ?? "").trim();
+  const re = locale === "zh" ? ZH_FIX_AREA_RE : EN_FIX_AREA_RE;
+  const match = re.exec(trimmed);
+  if (!match) return null;
+  const area = match[1].trim();
+  const detail = match[2].trim();
+  if (!area || !detail || area.includes("://")) return null;
+  return { area, detail };
+}
+
+function renderGroupedFixes(fixes, locale) {
+  const sep = locale === "zh" ? ZH_NOTES.colonZh : ": ";
+  const orderedGroups = [];
+  const labeledByArea = new Map();
+
+  for (const raw of fixes) {
+    const parsed = parseFixArea(raw, locale);
+    if (!parsed) {
+      orderedGroups.push({ area: null, items: [String(raw).trim()] });
+      continue;
+    }
+    let group = labeledByArea.get(parsed.area);
+    if (!group) {
+      group = { area: parsed.area, items: [] };
+      labeledByArea.set(parsed.area, group);
+      orderedGroups.push(group);
+    }
+    group.items.push(parsed.detail);
+  }
+
+  const out = [];
+  for (const group of orderedGroups) {
+    if (!group.area) {
+      out.push(`- ${group.items[0]}`);
+    } else if (group.items.length === 1) {
+      out.push(`- **${group.area}**${sep}${group.items[0]}`);
+    } else {
+      out.push(`- **${group.area}**`);
+      for (const item of group.items) {
+        out.push(`  - ${item}`);
+      }
+    }
+  }
+  return out;
+}
+
+function selectRecentReleases(data, version, count) {
+  if (!data || !Array.isArray(data.releases) || count <= 0) return [];
+  const targetBase = baseSemverOf(version);
+  return [...data.releases]
+    .filter(
+      (entry) =>
+        entry &&
+        typeof entry.version === "string" &&
+        !entry.version.includes("-") &&
+        compareSemver(entry.version, targetBase) < 0,
+    )
+    .sort((a, b) => compareSemver(b.version, a.version))
+    .slice(0, count);
+}
+
 export function renderLingerXReleaseNotes(
   data,
   {
     version,
     tag = `v${version}`,
-    packsTag = `packs-${tag}`,
+    packsTag = null,
     repo = "oldwinter/linger",
     appName = "LingerX",
     prerelease = false,
@@ -406,6 +474,8 @@ export function renderLingerXReleaseNotes(
     fallbackSha = null,
     previousTag = null,
     prLines = [],
+    includeRecent = true,
+    recentCount = 2,
   } = {},
 ) {
   if (!version || !VERSION_RE.test(version)) {
@@ -422,9 +492,17 @@ export function renderLingerXReleaseNotes(
   const entry = data
     ? findReleaseEntry(data, version, { allowBaseVersion })
     : null;
+  const resolvedPacksTag =
+    typeof packsTag === "string" && packsTag.trim().length > 0
+      ? packsTag.trim()
+      : null;
   const mainDl = `https://github.com/${repo}/releases/download/${tag}`;
-  const packsDl = `https://github.com/${repo}/releases/download/${packsTag}`;
-  const packsPage = `https://github.com/${repo}/releases/tag/${packsTag}`;
+  const packsDl = resolvedPacksTag
+    ? `https://github.com/${repo}/releases/download/${resolvedPacksTag}`
+    : null;
+  const packsPage = resolvedPacksTag
+    ? `https://github.com/${repo}/releases/tag/${resolvedPacksTag}`
+    : null;
   const emoji =
     (entry && ICON_EMOJI[entry.zh.highlights[0]?.icon]) ||
     (entry && entry.zh.highlights.length === 0
@@ -441,22 +519,57 @@ export function renderLingerXReleaseNotes(
 
   if (entry) {
     lines.push(`## ${emoji} ${entry.zh.headline}`, "");
-    const zhIntro =
-      entry.zh.summary?.trim() ||
-      entry.zh.highlights
-        .slice(0, 2)
-        .map((h) => h.summary.trim())
-        .join(" ");
+    const zhIntro = entry.zh.summary?.trim() || "";
     if (zhIntro) {
       lines.push(zhIntro, "");
+    }
+    if (entry.zh.highlights.length > 0) {
+      lines.push(`### ${ZH_NOTES.sectionHighlights}`, "");
+      for (const h of entry.zh.highlights) {
+        lines.push(`- **${h.title}**${ZH_NOTES.colonZh}${h.summary}`);
+      }
+      lines.push("");
+    }
+    if (entry.zh.fixes?.length) {
+      lines.push(
+        `### ${ZH_NOTES.sectionFixes}`,
+        "",
+        ...renderGroupedFixes(entry.zh.fixes, "zh"),
+        "",
+      );
+    }
+    if (entry.zh.knownIssues?.length) {
+      lines.push(`### ${ZH_NOTES.sectionKnownIssues}`, "");
+      for (const issue of entry.zh.knownIssues) {
+        lines.push(`- ${issue}`);
+      }
+      lines.push("");
     }
   } else {
     lines.push(`## ${emoji} ${appName} ${version}`, "");
     lines.push(`${appName} ${version} ${ZH_NOTES.fallbackLead}`, "");
   }
 
+  const recentEntries =
+    includeRecent && data
+      ? selectRecentReleases(data, version, recentCount)
+      : [];
+  if (recentEntries.length > 0) {
+    lines.push(`### ${ZH_NOTES.sectionRecent}`, "");
+    for (const prev of recentEntries) {
+      const prevTag = `v${prev.version}`;
+      const prevUrl = `https://github.com/${repo}/releases/tag/${prevTag}`;
+      lines.push(
+        `- [\`${prevTag}\`](${prevUrl})${ZH_NOTES.openParenZh}${prev.publishedAt}${ZH_NOTES.closeParenZh}${ZH_NOTES.colonZh}${prev.zh.headline}`,
+      );
+    }
+    lines.push("");
+  }
+
   // Compact 4-platform download table pointing exclusively to core vX.Y.Z assets.
   lines.push(
+    `### ${ZH_NOTES.sectionDownloads}`,
+    "",
     `| ${ZH_NOTES.colPlatform} | ${ZH_NOTES.colDownload} | ${ZH_NOTES.colNotes} |`,
     "| --- | --- | --- |",
     `| **macOS (Apple silicon)** | [${appName}-${version}-macos-arm64.dmg](${mainDl}/${appName}-${version}-macos-arm64.dmg) | ${ZH_NOTES.macosNote} |`,
@@ -466,51 +579,32 @@ export function renderLingerXReleaseNotes(
     "",
     `${ZH_NOTES.checksumPrefix}[SHA256SUMS.txt](${mainDl}/SHA256SUMS.txt)${ZH_NOTES.checksumSuffix}`,
     "",
-    "<details>",
-    `<summary>${ZH_NOTES.moreInstallSummary}</summary>`,
-    "",
-    `- **${ZH_NOTES.webInstallerLabel}**${ZH_NOTES.webInstallerDesc}`,
-    `  - macOS${ZH_NOTES.colonZh}[${appName}-Installer-${version}-macos-arm64.dmg](${packsDl}/${appName}-Installer-${version}-macos-arm64.dmg)`,
-    `  - Windows${ZH_NOTES.colonZh}[${appName}-Installer-${version}-windows-x64.exe](${packsDl}/${appName}-Installer-${version}-windows-x64.exe)`,
-    `  - Linux${ZH_NOTES.colonZh}[${appName}-Installer-${version}-linux-x64](${packsDl}/${appName}-Installer-${version}-linux-x64)`,
-    `- **${ZH_NOTES.offlineFullLabel}**${ZH_NOTES.offlineFullDesc}`,
-    `  - macOS${ZH_NOTES.colonZh}[${appName}-${version}-macos-arm64-offline-full.dmg](${packsDl}/${appName}-${version}-macos-arm64-offline-full.dmg)`,
-    `  - Windows${ZH_NOTES.colonZh}[${appName}-${version}-windows-x64-offline-full-setup.exe](${packsDl}/${appName}-${version}-windows-x64-offline-full-setup.exe)`,
-    `  - Linux${ZH_NOTES.colonZh}[${appName}-${version}-linux-x64-offline-full.tar.zst](${packsDl}/${appName}-${version}-linux-x64-offline-full.tar.zst)`,
-    `  - Android${ZH_NOTES.colonZh}[${appName}-${version}-android-arm64-offline-full.apk](${packsDl}/${appName}-${version}-android-arm64-offline-full.apk)`,
-    "",
-    `${ZH_NOTES.packsChecksumPrefix}[\`${packsTag}\`](${packsPage})${ZH_NOTES.openParenZh}[SHA256SUMS.txt](${packsDl}/SHA256SUMS.txt)${ZH_NOTES.closeParenZh}${ZH_NOTES.packsVerifySuffix}`,
-    "",
-    "</details>",
-    "",
   );
 
-  if (entry) {
-    if (entry.zh.highlights.length > 0) {
-      lines.push(`### ${ZH_NOTES.sectionHighlights}`, "");
-      for (const h of entry.zh.highlights) {
-        lines.push(`- **${h.title}**${ZH_NOTES.colonZh}${h.summary}`);
-      }
-    }
-    if (entry.zh.fixes?.length) {
-      if (entry.zh.highlights.length > 0) lines.push("");
-      lines.push(`### ${ZH_NOTES.sectionFixes}`, "");
-      for (const fix of entry.zh.fixes) {
-        lines.push(`- ${fix}`);
-      }
-    }
-    if (entry.zh.knownIssues?.length) {
-      if (entry.zh.highlights.length > 0 || entry.zh.fixes?.length) {
-        lines.push("");
-      }
-      lines.push(`### ${ZH_NOTES.sectionKnownIssues}`, "");
-      for (const issue of entry.zh.knownIssues) {
-        lines.push(`- ${issue}`);
-      }
-    }
-
+  if (resolvedPacksTag && packsDl && packsPage) {
     lines.push(
+      "<details>",
+      `<summary>${ZH_NOTES.moreInstallSummary}</summary>`,
       "",
+      `- **${ZH_NOTES.webInstallerLabel}**${ZH_NOTES.webInstallerDesc}`,
+      `  - macOS${ZH_NOTES.colonZh}[${appName}-Installer-${version}-macos-arm64.dmg](${packsDl}/${appName}-Installer-${version}-macos-arm64.dmg)`,
+      `  - Windows${ZH_NOTES.colonZh}[${appName}-Installer-${version}-windows-x64.exe](${packsDl}/${appName}-Installer-${version}-windows-x64.exe)`,
+      `  - Linux${ZH_NOTES.colonZh}[${appName}-Installer-${version}-linux-x64](${packsDl}/${appName}-Installer-${version}-linux-x64)`,
+      `- **${ZH_NOTES.offlineFullLabel}**${ZH_NOTES.offlineFullDesc}`,
+      `  - macOS${ZH_NOTES.colonZh}[${appName}-${version}-macos-arm64-offline-full.dmg](${packsDl}/${appName}-${version}-macos-arm64-offline-full.dmg)`,
+      `  - Windows${ZH_NOTES.colonZh}[${appName}-${version}-windows-x64-offline-full-setup.exe](${packsDl}/${appName}-${version}-windows-x64-offline-full-setup.exe)`,
+      `  - Linux${ZH_NOTES.colonZh}[${appName}-${version}-linux-x64-offline-full.tar.zst](${packsDl}/${appName}-${version}-linux-x64-offline-full.tar.zst)`,
+      `  - Android${ZH_NOTES.colonZh}[${appName}-${version}-android-arm64-offline-full.apk](${packsDl}/${appName}-${version}-android-arm64-offline-full.apk)`,
+      "",
+      `${ZH_NOTES.packsChecksumPrefix}[\`${resolvedPacksTag}\`](${packsPage})${ZH_NOTES.openParenZh}[SHA256SUMS.txt](${packsDl}/SHA256SUMS.txt)${ZH_NOTES.closeParenZh}${ZH_NOTES.packsVerifySuffix}`,
+      "",
+      "</details>",
+      "",
+    );
+  }
+
+  if (entry) {
+    lines.push(
       "<details>",
       "<summary>English Release Notes</summary>",
       "",
@@ -525,32 +619,47 @@ export function renderLingerXReleaseNotes(
       for (const h of entry.en.highlights) {
         lines.push(`- **${h.title}**: ${h.summary}`);
       }
+      lines.push("");
     }
     if (entry.en.fixes?.length) {
-      if (entry.en.highlights.length > 0) lines.push("");
-      lines.push("### Fixes", "");
-      for (const fix of entry.en.fixes) {
-        lines.push(`- ${fix}`);
-      }
+      lines.push(
+        "### Fixes",
+        "",
+        ...renderGroupedFixes(entry.en.fixes, "en"),
+        "",
+      );
     }
     if (entry.en.knownIssues?.length) {
-      if (entry.en.highlights.length > 0 || entry.en.fixes?.length) {
-        lines.push("");
-      }
       lines.push("### Known Issues", "");
       for (const issue of entry.en.knownIssues) {
         lines.push(`- ${issue}`);
       }
+      lines.push("");
     }
-    lines.push("", "</details>", "");
+    if (recentEntries.length > 0) {
+      lines.push("### Recent Releases", "");
+      for (const prev of recentEntries) {
+        const prevTag = `v${prev.version}`;
+        const prevUrl = `https://github.com/${repo}/releases/tag/${prevTag}`;
+        lines.push(
+          `- [\`${prevTag}\`](${prevUrl}) (${prev.publishedAt}): ${prev.en.headline}`,
+        );
+      }
+      lines.push("");
+    }
+    lines.push("</details>", "");
   } else {
+    const enVerifyLine =
+      resolvedPacksTag && packsPage
+        ? `Verify downloads against [SHA256SUMS.txt](${mainDl}/SHA256SUMS.txt). Online web installers, offline-full installers, and on-demand optional packs are archived on [\`${resolvedPacksTag}\`](${packsPage}).`
+        : `Verify downloads against [SHA256SUMS.txt](${mainDl}/SHA256SUMS.txt).`;
     lines.push(
       "<details>",
       "<summary>English Release Notes</summary>",
       "",
       `${appName} ${version} is now available for macOS (Apple silicon), Windows (x64), Linux (x64), and Android (ARM64).`,
       "",
-      `Verify downloads against [SHA256SUMS.txt](${mainDl}/SHA256SUMS.txt). Online web installers, offline-full installers, and on-demand optional packs are archived on [\`${packsTag}\`](${packsPage}).`,
+      enVerifyLine,
       "",
       "</details>",
       "",
@@ -653,10 +762,12 @@ export function renderReleaseNotes(
     format = "upstream",
     repo = "oldwinter/linger",
     tag = undefined,
-    packsTag = undefined,
+    packsTag = null,
     appName = "LingerX",
     previousTag = null,
     prLines = [],
+    includeRecent = true,
+    recentCount = 2,
   } = {},
 ) {
   if (format === "lingerx") {
@@ -664,7 +775,7 @@ export function renderReleaseNotes(
     return renderLingerXReleaseNotes(data, {
       version,
       tag: resolvedTag,
-      packsTag: packsTag || `packs-${resolvedTag}`,
+      packsTag: packsTag || null,
       repo,
       appName,
       prerelease,
@@ -672,6 +783,8 @@ export function renderReleaseNotes(
       fallbackSha,
       previousTag,
       prLines,
+      includeRecent,
+      recentCount,
     });
   }
   if (!version || !VERSION_RE.test(version)) {
@@ -841,10 +954,11 @@ async function runCli(argv) {
       format: flag("--format") ?? "upstream",
       repo: flag("--repo") ?? "oldwinter/linger",
       tag: flag("--tag"),
-      packsTag: flag("--packs-tag"),
+      packsTag: flag("--packs-tag") ?? null,
       appName: flag("--app-name") ?? "LingerX",
       previousTag: flag("--previous-tag") ?? null,
       prLines,
+      includeRecent: !has("--no-recent"),
     });
     const outPath = flag("--out");
     if (outPath) {

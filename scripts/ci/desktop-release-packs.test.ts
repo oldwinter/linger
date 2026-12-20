@@ -613,7 +613,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     ]);
   });
 
-  it("wires Wave 2A, Wave 2B (Desktop + Android), and Wave 3 Web Installer into release.yml and desktop-build", () => {
+  it("wires full-featured single-package desktop and Android builds into release.yml without companion packs sprawl", () => {
     const releaseYml = parseYaml(
       readFileSync(
         path.join(repoRoot, ".github/workflows/release.yml"),
@@ -644,68 +644,53 @@ describe("Wave 2B/3 desktop release integration", () => {
     expect(actionYml.inputs["package-profile"]?.default).toBe("offline-full");
     expect(actionYml.inputs["emit-offline-full"]?.default).toBe("false");
     expect(actionYml.inputs["companion-offline-full"]?.default).toBe("false");
+    expect(actionYml.inputs["archive-format"]?.default).toBe("both");
 
     for (const jobName of ["build", "build-linux", "build-win32"]) {
       const buildStep = releaseYml.jobs[jobName]?.steps?.find(
         (step) => step.uses === "./.github/actions/desktop-build",
       );
-      expect(buildStep?.with?.["package-profile"]).toBe("slim");
+      expect(buildStep?.with?.["package-profile"]).toBe("offline-full");
+      expect(buildStep?.with?.["emit-offline-full"]).toBe("false");
     }
-    const linuxStep = releaseYml.jobs["build-linux"]?.steps?.find(
-      (step) => step.uses === "./.github/actions/desktop-build",
-    );
-    expect(linuxStep?.with?.["emit-offline-full"]).toBe("true");
-    for (const jobName of [
-      "build-darwin-offline-full",
-      "build-win32-offline-full",
-    ]) {
-      const companionStep = releaseYml.jobs[jobName]?.steps?.find(
+    for (const jobName of ["build", "build-linux"]) {
+      const buildStep = releaseYml.jobs[jobName]?.steps?.find(
         (step) => step.uses === "./.github/actions/desktop-build",
       );
-      expect(companionStep?.with?.["package-profile"]).toBe("offline-full");
-      expect(companionStep?.with?.["companion-offline-full"]).toBe("true");
+      expect(buildStep?.with?.["archive-format"]).toBe("gz");
     }
 
-    const webInstallerJob = releaseYml.jobs["build-web-installer"];
-    expect(webInstallerJob).toBeDefined();
-    const webInstallerRuns = (webInstallerJob?.steps ?? [])
-      .map((step) => step.run ?? "")
-      .join("\n");
-    expect(webInstallerRuns).toContain("apps/web-installer/scripts/build.sh");
-    expect(webInstallerRuns).toContain("--versioned-names");
-    expect(webInstallerRuns).toContain(
-      "apps/web-installer/scripts/sign-macos.py",
-    );
-    expect(webInstallerRuns).toContain("--app-bundle");
-    expect(webInstallerRuns).toContain("--output-dmg");
-    expect(webInstallerRuns).not.toContain("--out-dmg");
-    expect(webInstallerRuns).toContain(
-      "apps/web-installer/scripts/size-gate.sh",
-    );
+    // Retired multi-variant / packs jobs must not exist in release.yml.
+    expect(releaseYml.jobs["build-darwin-offline-full"]).toBeUndefined();
+    expect(releaseYml.jobs["build-win32-offline-full"]).toBeUndefined();
+    expect(releaseYml.jobs["build-web-installer"]).toBeUndefined();
+    expect(releaseYml.jobs["build-android-offline-full"]).toBeUndefined();
 
-    const androidRuns = [
-      ...(releaseYml.jobs["build-android"]?.steps ?? []),
-      ...(releaseYml.jobs["build-android-offline-full"]?.steps ?? []),
-    ]
+    const androidRuns = (releaseYml.jobs["build-android"]?.steps ?? [])
       .map((step) => step.run ?? "")
       .join("\n");
-    expect(androidRuns).toContain("-Plinger.bundleVoiceNativeLibs=false");
     expect(androidRuns).toContain("-Plinger.bundleVoiceNativeLibs=true");
-    expect(androidRuns).toContain("build-android-voice-pack.sh");
-    expect(androidRuns).toContain(
-      "LingerX-$RELEASE_VERSION-android-arm64-voice-pack.apk",
-    );
-    expect(androidRuns).toContain("voice-pack-manifest-arm64-v8a.json");
-    expect(androidRuns).toContain(
-      "LingerX-$RELEASE_VERSION-android-arm64-offline-full.apk",
-    );
+    expect(androidRuns).toContain("--expect-voice-bundled");
+    expect(androidRuns).toContain("LingerX-$RELEASE_VERSION-android-arm64.apk");
+    expect(androidRuns).not.toContain("build-android-voice-pack.sh");
+    expect(androidRuns).not.toContain("-offline-full.apk");
 
     const releaseJob = releaseYml.jobs.release;
-    expect(releaseJob?.needs).toContain("build-darwin-offline-full");
-    expect(releaseJob?.needs).toContain("build-win32-offline-full");
-    expect(releaseJob?.needs).toContain("build-web-installer");
-    expect(releaseJob?.needs).toContain("build-android");
-    expect(releaseJob?.needs).toContain("build-android-offline-full");
+    expect(releaseJob?.needs).toEqual([
+      "prepare",
+      "build",
+      "build-linux",
+      "build-win32",
+      "windows-smoke",
+      "build-android",
+    ]);
+    const releaseRuns = (releaseJob?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(releaseRuns).not.toContain("github-packs-release");
+    expect(releaseRuns).not.toContain("DESKTOP_PACKS_TAG");
+    expect(releaseRuns).not.toContain("--packs-dir");
+    expect(releaseRuns).not.toContain("--pr-list-file");
     const downloadSteps = (releaseJob?.steps ?? []).filter((step) =>
       step.uses?.startsWith("actions/download-artifact@"),
     );
@@ -713,12 +698,12 @@ describe("Wave 2B/3 desktop release integration", () => {
       downloadSteps.some((step) =>
         step.with?.pattern?.startsWith("LingerX-Installer-"),
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       downloadSteps.some(
         (step) => step.with?.name === "voice-pack-manifest-arm64-v8a.json",
       ),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("keeps release.yml and release-channels.yml expressions within allowed GitHub Actions contexts", () => {
@@ -831,7 +816,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     }
   });
 
-  it("wires native darwin-arm64 ULMO uploads and all 24 release deliverables across upload/download steps", () => {
+  it("wires native darwin-arm64 ULMO uploads and all 6 single-release deliverables across upload/download steps", () => {
     const releaseYml = parseYaml(
       readFileSync(
         path.join(repoRoot, ".github/workflows/release.yml"),
@@ -865,7 +850,7 @@ describe("Wave 2B/3 desktop release integration", () => {
       };
     };
 
-    // Native darwin-arm64 build uploads its final ULMO DMGs and archives directly
+    // Native darwin-arm64 build uploads its final ULMO DMG and update tarball directly
     // via desktop-build (no intermediate UDBZ artifact transfers).
     const darwinBuildStep = releaseYml.jobs.build?.steps?.find(
       (step) => step.uses === "./.github/actions/desktop-build",
@@ -873,7 +858,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     expect(darwinBuildStep?.with?.["upload-artifacts"]).toBe("true");
     expect(darwinBuildStep?.with?.["docker-image"]).toBe("");
 
-    // Extract the 24 expected deliverables from the `release` verification step.
+    // Extract the 6 expected core deliverables from the `release` verification step.
     const releaseSteps = releaseYml.jobs.release?.steps ?? [];
     const verifyStep = releaseSteps.find(
       (step) => step.name === "Verify complete release artifact matrix",
@@ -884,7 +869,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     const expectedFiles = [...(arrayBlock?.[1] ?? "").matchAll(/"([^"]+)"/g)]
       .map((m) => m[1] ?? "")
       .map((name) => name.replaceAll("$v", "0.6.0"));
-    expect(expectedFiles).toHaveLength(24);
+    expect(expectedFiles).toHaveLength(6);
 
     // Collect every raw artifact basename uploaded across release.yml jobs and
     // desktop-build/action.yml.

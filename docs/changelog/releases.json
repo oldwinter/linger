@@ -6,26 +6,28 @@
       "publishedAt": "2026-12-20",
       "zh": {
         "headline": "macOS 沙箱全后端运行修复（Antigravity、Claude 与 Pi）及发版前 P0 门禁加固",
+        "summary": "本次维护更新集中修复 macOS 沙箱下 Antigravity、Claude 与 Pi 助手的命令执行和回复投递故障，并接入跨后端沙箱自动化发版门禁，同时带来群组支线话题与菜单栏图标修复。",
         "highlights": [],
         "fixes": [
-          "修复 macOS 沙箱缺少伪终端权限导致 Antigravity 助手执行命令失败、无法发送房间回复的问题，并完善工具结构化错误状态识别",
-          "修复 macOS 沙箱下 Claude 助手命令行临时目录受限导致回复未送达的问题，将其隔离路由至单次运行临时目录并保持常驻会话复用",
-          "修复 macOS 沙箱拦截 Pi 1.5.2 凭证与配置锁目录创建导致启动失败的问题，同时修复外部模型网关覆盖层模式下的同类锁定崩溃并保持只读配置隔离",
-          "新增覆盖全部内置助手的 macOS 真实沙箱权限矩阵与跨后端回复投递自动化 P0 测试，并接入 CI 与发版前强制门禁",
-          "恢复桌面端缺失的菜单栏图标并强化图标校验，同时优化发版打包流水线稳定性与构建速度",
-          "同步包含群组对话支线话题与全员提及、独立技能导入、平静化实时运行与事项时间线、简洁模式例行规则详情及过期审批凭证脱敏修复"
+          "助手与沙箱：修复 macOS 沙箱缺少伪终端权限导致 Antigravity 助手执行命令失败、无法发送房间回复的问题，并完善工具结构化错误状态识别",
+          "助手与沙箱：修复 macOS 沙箱下 Claude 助手命令行临时目录受限导致回复未送达的问题，将其隔离路由至单次运行临时目录并保持常驻会话复用",
+          "助手与沙箱：修复 macOS 沙箱拦截 Pi 1.5.2 凭证与配置锁目录创建导致启动失败的问题，同时修复外部模型网关覆盖层模式下的同类锁定崩溃并保持只读配置隔离",
+          "发版与门禁：新增覆盖全部内置助手的 macOS 真实沙箱权限矩阵与跨后端回复投递自动化 P0 测试，并接入 CI 与发版前强制门禁",
+          "桌面端与界面：恢复桌面端缺失的菜单栏图标并强化图标校验，同时优化发版打包流水线稳定性与构建速度",
+          "协作与安全：同步包含群组对话支线话题与全员提及、独立技能导入、平静化实时运行与事项时间线、简洁模式例行规则详情及过期审批凭证脱敏修复"
         ]
       },
       "en": {
         "headline": "macOS sandbox runtime fixes for Antigravity, Claude, and Pi plus P0 release pre-flight gates",
+        "summary": "This maintenance release resolves macOS sandbox execution and reply-delivery regressions across Antigravity, Claude, and Pi agents, wires an automated P0 sandbox pre-flight gate, and restores desktop menubar icons.",
         "highlights": [],
         "fixes": [
-          "Fixed Antigravity command execution failing under the macOS sandbox due to missing pseudo-terminal access and improved structured tool failure detection so undelivered replies are classified accurately",
-          "Fixed Claude shell commands failing with permission errors under the macOS sandbox by isolating its temporary scratch directory per run while keeping resident sessions reusable",
-          "Fixed Pi 1.5.2 prompt failures caused by blocked lock directory creation in managed agent directories and external-gateway overlay mode while keeping managed configuration files read-only",
-          "Added automated P0 macOS sandbox permission matrix and cross-backend Room reply delivery gates across CI and release pre-flight workflows",
-          "Restored missing desktop menubar icons with stricter icon checks and accelerated release packaging stability",
-          "Includes Group Room side-chat threads and @everyone mention routing, one-click standalone skill import, calmer live-run and work-item timelines, full Simple-mode routine event rules, and expired-approval redaction fixes"
+          "Agents & Sandbox: Fixed Antigravity command execution failing under the macOS sandbox due to missing pseudo-terminal access and improved structured tool failure detection so undelivered replies are classified accurately",
+          "Agents & Sandbox: Fixed Claude shell commands failing with permission errors under the macOS sandbox by isolating its temporary scratch directory per run while keeping resident sessions reusable",
+          "Agents & Sandbox: Fixed Pi 1.5.2 prompt failures caused by blocked lock directory creation in managed agent directories and external-gateway overlay mode while keeping managed configuration files read-only",
+          "Release & CI Gates: Added automated P0 macOS sandbox permission matrix and cross-backend Room reply delivery gates across CI and release pre-flight workflows",
+          "Desktop & Packaging: Restored missing desktop menubar icons with stricter icon checks and accelerated release packaging stability",
+          "Collaboration & Security: Includes Group Room side-chat threads and @everyone mention routing, one-click standalone skill import, calmer live-run and work-item timelines, full Simple-mode routine event rules, and expired-approval redaction fixes"
         ]
       }
     },
@@ -34,28 +36,30 @@
       "publishedAt": "2026-12-20",
       "zh": {
         "headline": "macOS 沙箱运行修复（Antigravity 与 Codex）、防误中断重启保护与技能中心体验升级",
+        "summary": "修复 macOS 沙箱下 Antigravity 与 Codex 冷启动受阻问题，新增助手运行中重启与更新的防误中断保护，并全面焕新技能中心与本地待办审阅体验。",
         "highlights": [],
         "fixes": [
-          "修复 macOS 沙箱拦截本地回环端口监听导致冷启动 Antigravity 助手任务立即失败的问题，并统一预热常驻进程沙箱隔离与端口绑定失败提示",
-          "修复 macOS 沙箱下 Codex 助手冷启动读取配置受阻的问题，并加固隔离凭证投影与只读工具保护",
-          "桌面端在助手运行期间重启或应用更新前增加忙碌状态确认与优雅排空保护，避免中断进行中的任务",
-          "改进版本更新说明的核心亮点排序逻辑，确保纯修复补丁与功能版本合并展示清晰准确",
-          "全面焕新技能中心、聊天斜杠技能选择器与助手抽屉技能预览，并新增跨对话与会议的本地待办审阅及动作回执可见性控制",
-          "修复年度回顾横幅与桌面标题栏按钮重叠、最新消息处残留未读跳转按钮及本地知识库镜像页眉可读性问题",
-          "同步优化 Antigravity 首条消息启动延迟、输入意图本地模型前缀预热、macOS 悬浮画中画卡片栈及 Computer Use 实时截图流"
+          "助手与沙箱：修复 macOS 沙箱拦截本地回环端口监听导致冷启动 Antigravity 助手任务立即失败的问题，并统一预热常驻进程沙箱隔离与端口绑定失败提示",
+          "助手与沙箱：修复 macOS 沙箱下 Codex 助手冷启动读取配置受阻的问题，并加固隔离凭证投影与只读工具保护",
+          "桌面端与更新：桌面端在助手运行期间重启或应用更新前增加忙碌状态确认与优雅排空保护，避免中断进行中的任务",
+          "桌面端与更新：改进版本更新说明的核心亮点排序逻辑，确保纯修复补丁与功能版本合并展示清晰准确",
+          "技能与协作：全面焕新技能中心、聊天斜杠技能选择器与助手抽屉技能预览，并新增跨对话与会议的本地待办审阅及动作回执可见性控制",
+          "界面与体验：修复年度回顾横幅与桌面标题栏按钮重叠、最新消息处残留未读跳转按钮及本地知识库镜像页眉可读性问题",
+          "界面与体验：同步优化 Antigravity 首条消息启动延迟、输入意图本地模型前缀预热、macOS 悬浮画中画卡片栈及 Computer Use 实时截图流"
         ]
       },
       "en": {
         "headline": "macOS sandbox fixes for Antigravity and Codex, busy-restart protection, and Skills Hub polish",
+        "summary": "Resolves cold-start macOS sandbox blocks for Antigravity and Codex, protects active agent runs from abrupt desktop restarts or updates, and refreshes the Skills Hub experience.",
         "highlights": [],
         "fixes": [
-          "Fixed macOS sandbox blocking loopback TCP port binding on cold-started Antigravity runs, aligned prewarmed resident confinement, and distinguished loopback bind failures from runtime file-access errors",
-          "Fixed macOS sandbox startup failures for Codex runs and hardened isolated credential projection and read-only tool protection",
-          "Added busy-run confirmation and clean drain guards before Desktop app restarts and updates so active tasks are not interrupted",
-          "Improved What's New highlight ranking and release changelog validation across feature and bug-fix patch releases",
-          "Overhauled Skills Hub, chat slash-skill selection, and Agent drawer Skills preview, alongside local commitment review across chats and meetings and action receipt visibility controls",
-          "Fixed desktop titlebar overlap on the Wrapped banner, stale unread-jump buttons at the latest message, and vault mirror header readability",
-          "Synced faster Antigravity first-message startup, typing-intent local model prefix warm-up, simplified macOS Floating PiP card stacks, and streamed Computer Use screenshots"
+          "Agents & Sandbox: Fixed macOS sandbox blocking loopback TCP port binding on cold-started Antigravity runs, aligned prewarmed resident confinement, and distinguished loopback bind failures from runtime file-access errors",
+          "Agents & Sandbox: Fixed macOS sandbox startup failures for Codex runs and hardened isolated credential projection and read-only tool protection",
+          "Desktop & Updates: Added busy-run confirmation and clean drain guards before Desktop app restarts and updates so active tasks are not interrupted",
+          "Desktop & Updates: Improved What's New highlight ranking and release changelog validation across feature and bug-fix patch releases",
+          "Skills & Collaboration: Overhauled Skills Hub, chat slash-skill selection, and Agent drawer Skills preview, alongside local commitment review across chats and meetings and action receipt visibility controls",
+          "UI & Polish: Fixed desktop titlebar overlap on the Wrapped banner, stale unread-jump buttons at the latest message, and vault mirror header readability",
+          "UI & Polish: Synced faster Antigravity first-message startup, typing-intent local model prefix warm-up, simplified macOS Floating PiP card stacks, and streamed Computer Use screenshots"
         ]
       }
     },
@@ -64,26 +68,28 @@
       "publishedAt": "2026-12-20",
       "zh": {
         "headline": "自动更新回退、Windows 资源管理器枚举与运行稳定性修复",
+        "summary": "修复桌面端自动更新回退与 Windows 进程枚举缺失问题，同时消除本地模型队列并发竞态、嵌套沙箱回复失败及零外联监听异常。",
         "highlights": [],
         "fixes": [
-          "修复 latest 与 daily 更新频道在缺少增量清单时未回退至桌面壳更新、导致客户端检测不到新版本的问题",
-          "修复 Windows 端资源管理器进程枚举缺失的问题，恢复跨助手进程归因展示",
-          "修复本地模型队列恢复与规则持久化并发竞态，并支持按选定本地模型批量预览和处理表格行",
-          "修复嵌套沙箱环境下编程助手回复送达失败的问题，并补齐 Cursor 认证与内部错误分类",
-          "加固离线零外联状态监听异常处理，避免监听报错引发进程异常退出",
-          "修复 Web 端近期界面的空集合防御，并支持按 Escape 取消待确认的连接应用弹窗"
+          "桌面端与更新：修复 latest 与 daily 更新频道在缺少增量清单时未回退至桌面壳更新、导致客户端检测不到新版本的问题",
+          "桌面端与更新：修复 Windows 端资源管理器进程枚举缺失的问题，恢复跨助手进程归因展示",
+          "本地模型与运行：修复本地模型队列恢复与规则持久化并发竞态，并支持按选定本地模型批量预览和处理表格行",
+          "本地模型与运行：修复嵌套沙箱环境下编程助手回复送达失败的问题，并补齐 Cursor 认证与内部错误分类",
+          "安全与界面：加固离线零外联状态监听异常处理，避免监听报错引发进程异常退出",
+          "安全与界面：修复 Web 端近期界面的空集合防御，并支持按 Escape 取消待确认的连接应用弹窗"
         ]
       },
       "en": {
         "headline": "Desktop updater fallback, Windows resource listing, and runtime reliability fixes",
+        "summary": "Restores desktop shell update fallback and Windows process attribution while closing local-model queue races, nested-sandbox reply issues, and air-gap watcher errors.",
         "highlights": [],
         "fixes": [
-          "Fixed latest and daily update channels skipping Shell update fallback when no incremental bundle manifest exists",
-          "Fixed Windows Resource Manager process enumeration so per-agent process attribution displays reliably",
-          "Repaired model queue recovery and rule persistence races and added local-model table row batch preview and processing",
-          "Fixed nested-sandbox coding assistant reply delivery failures and classified Cursor ACP internal errors",
-          "Handled air-gapped state watcher errors safely without crashing the background service",
-          "Hardened recent Web payloads against null collections and allowed Escape to cancel pending Connected Apps dialogs"
+          "Desktop & Updates: Fixed latest and daily update channels skipping Shell update fallback when no incremental bundle manifest exists",
+          "Desktop & Updates: Fixed Windows Resource Manager process enumeration so per-agent process attribution displays reliably",
+          "Models & Runtimes: Repaired model queue recovery and rule persistence races and added local-model table row batch preview and processing",
+          "Models & Runtimes: Fixed nested-sandbox coding assistant reply delivery failures and classified Cursor ACP internal errors",
+          "Security & Web UI: Handled air-gapped state watcher errors safely without crashing the background service",
+          "Security & Web UI: Hardened recent Web payloads against null collections and allowed Escape to cancel pending Connected Apps dialogs"
         ]
       }
     },
@@ -92,6 +98,7 @@
       "publishedAt": "2026-12-20",
       "zh": {
         "headline": "对话分支对比、可撤销本地文件整理、模型并发可调与 Windows 沉浸式标题栏",
+        "summary": "带来直接对话分支对比、预览可撤销的本地文件整理、可视化本地模型并发配置，以及 Windows 一体化标题栏与 Android 石墨工作区。",
         "highlights": [
           {
             "icon": "message",
@@ -113,14 +120,15 @@
           }
         ],
         "fixes": [
-          "修复在文档中编辑评论时页面滚动位置意外跳动的问题",
-          "修复延迟加载的文档表格弹窗按 Escape 未正确取消的问题",
-          "支持在自动化草稿中对照历史已授权记录比对触发条件",
-          "修复发布频道晋升时输出缓冲溢出与就绪检查重复导入问题"
+          "文档与界面：修复在文档中编辑评论时页面滚动位置意外跳动的问题",
+          "文档与界面：修复延迟加载的文档表格弹窗按 Escape 未正确取消的问题",
+          "自动化与发布：支持在自动化草稿中对照历史已授权记录比对触发条件",
+          "自动化与发布：修复发布频道晋升时输出缓冲溢出与就绪检查重复导入问题"
         ]
       },
       "en": {
         "headline": "Direct chat branching, reversible file organization, configurable model concurrency, and Windows immersive title bar",
+        "summary": "Introduces direct chat branching, preview-and-undo local file organization, configurable local-model concurrency, the native Windows immersive title bar, and Android's Graphite workspace.",
         "highlights": [
           {
             "icon": "message",
@@ -142,10 +150,10 @@
           }
         ],
         "fixes": [
-          "Preserved document scroll position while editing comments",
-          "Allowed Escape to cancel the lazy-loaded document table dialog cleanly",
-          "Added authorized-history comparison for draft automation triggers",
-          "Prevented release-channel promotion buffer overflows and duplicate readiness imports"
+          "Docs & Web UI: Preserved document scroll position while editing comments",
+          "Docs & Web UI: Allowed Escape to cancel the lazy-loaded document table dialog cleanly",
+          "Automation & Release: Added authorized-history comparison for draft automation triggers",
+          "Automation & Release: Prevented release-channel promotion buffer overflows and duplicate readiness imports"
         ]
       }
     },
@@ -154,6 +162,7 @@
       "publishedAt": "2026-12-19",
       "zh": {
         "headline": "四级进程归因资源管理器、渐进式清爽界面、原生年度回顾与 Discord 个人渠道上线",
+        "summary": "重点推出按助手归因的四级资源管理器与渐进式清爽工作区，同步上线原生年度回顾、Discord 个人渠道、自动化 P2 与内置本机元搜索，并全面修正遥测与安全边界。",
         "highlights": [
           {
             "icon": "cpu",
@@ -176,18 +185,19 @@
           }
         ],
         "fixes": [
-          "修复多步工具调用下上下文占用圆环误算超窗的问题，统一端到端单步窗口占用口径",
-          "修复 Antigravity 切换 Orca 账号需重启才生效的问题，并优化配额提示与失败状态展示",
-          "修复 Room 时间线异常横向滚动条、设置搜索中文输入法按 Escape 误清空及多处空数据页面崩溃与重复提交",
-          "修复 Discord 外发消息并发所有权竞态与重启恢复边界问题，保障消息状态与送达一致",
-          "修复本地多模态模型（mflux / Wan2.1）在连字符开头提示词下触发参数解析报错的问题",
-          "修复移动端后台挂起与断网时的连接泄漏、账号切换随手记草稿串写及跨端引导文案偏差",
-          "更新进化星图至 v0.10.0，补齐 v0.9.0 与 v0.10.0 里程碑并修复顶部版本标尺回退跳转定位",
-          "加固企业权限隔离、零外联网络边界、本地凭据金库、离线 Wiki 图谱渲染与任务委派隔离"
+          "助手与运行：修复多步工具调用下上下文占用圆环误算超窗的问题，统一端到端单步窗口占用口径",
+          "助手与运行：修复 Antigravity 切换 Orca 账号需重启才生效的问题，并优化配额提示与失败状态展示",
+          "助手与运行：修复本地多模态模型（mflux / Wan2.1）在连字符开头提示词下触发参数解析报错的问题",
+          "界面与协作：修复 Room 时间线异常横向滚动条、设置搜索中文输入法按 Escape 误清空及多处空数据页面崩溃与重复提交",
+          "界面与协作：更新进化星图至 v0.10.0，补齐 v0.9.0 与 v0.10.0 里程碑并修复顶部版本标尺回退跳转定位",
+          "渠道与安全：修复 Discord 外发消息并发所有权竞态与重启恢复边界问题，保障消息状态与送达一致",
+          "渠道与安全：加固企业权限隔离、零外联网络边界、本地凭据金库、离线 Wiki 图谱渲染与任务委派隔离",
+          "移动端：修复移动端后台挂起与断网时的连接泄漏、账号切换随手记草稿串写及跨端引导文案偏差"
         ]
       },
       "en": {
         "headline": "4-tier Resource Manager, progressive workspace disclosure, Native Wrapped, and Discord personal IM channel",
+        "summary": "Ships the 4-tier per-agent Resource Manager, progressive Simple/Expert workspace disclosure, Native Wrapped, Discord personal IM, Automation P2, and built-in local web search alongside telemetry and security fixes.",
         "highlights": [
           {
             "icon": "cpu",
@@ -210,14 +220,14 @@
           }
         ],
         "fixes": [
-          "Fixed single-step context occupancy overcounting during multi-step tool turns across daemon, backend, Web, and Android",
-          "Made Antigravity follow Orca account switches in real time without restarting and surfaced active account details in quota errors",
-          "Eliminated Room timeline horizontal overflow, IME Escape search clearing, null-payload crashes, and duplicate write submissions",
-          "Hardened Discord outbound delivery ownership invariants, sync barriers, and restart recovery",
-          "Fixed local multimodal image and video generation failures when prompts begin with a leading hyphen",
-          "Closed Mobile background SSE suspend leaks, cross-account pocket draft contamination, and cross-platform UI edge cases",
-          "Upgraded Evolution Atlas to v0.10.0 with v0.9.0 and v0.10.0 milestones and fixed future spine-tick fallback targeting",
-          "Strengthened enterprise RBAC, air-gapped zero-egress boundaries, local vault handling, offline Wiki graph rendering, and delegation isolation"
+          "Agents & Runtimes: Fixed single-step context occupancy overcounting during multi-step tool turns across daemon, backend, Web, and Android",
+          "Agents & Runtimes: Made Antigravity follow Orca account switches in real time without restarting and surfaced active account details in quota errors",
+          "Agents & Runtimes: Fixed local multimodal image and video generation failures when prompts begin with a leading hyphen",
+          "Web UI & Atlas: Eliminated Room timeline horizontal overflow, IME Escape search clearing, null-payload crashes, and duplicate write submissions",
+          "Web UI & Atlas: Upgraded Evolution Atlas to v0.10.0 with v0.9.0 and v0.10.0 milestones and fixed future spine-tick fallback targeting",
+          "Channels & Security: Hardened Discord outbound delivery ownership invariants, sync barriers, and restart recovery",
+          "Channels & Security: Strengthened enterprise RBAC, air-gapped zero-egress boundaries, local vault handling, offline Wiki graph rendering, and delegation isolation",
+          "Mobile: Closed Mobile background SSE suspend leaks, cross-account pocket draft contamination, and cross-platform UI edge cases"
         ]
       }
     },
@@ -225,7 +235,8 @@
       "version": "0.9.0",
       "publishedAt": "2026-12-15",
       "zh": {
-        "headline": "全套个人智能协作套件、多平台 IM 渠道与新一代终端上线，Plan A 精简发布包正式启用",
+        "headline": "全套个人智能协作套件、多平台 IM 渠道与新一代终端上线",
+        "summary": "一次性落地 Live Panels、Teach-a-Task、Browser Open Kitchen、今日行动台与本地会议伴侣等个人协作套件，同时上线多平台 IM 渠道底座（Telegram）、新一代 WebGL 集成终端与本地凭据金库防线。",
         "highlights": [
           {
             "icon": "sparkles",
@@ -242,22 +253,22 @@
           {
             "icon": "shield",
             "module": "settings",
-            "title": "纵深安全防线与 Plan A 精简发布体系",
-            "summary": "引入本地 Fill-Not-Reveal 凭据金库与内联安全表单、审批载荷哈希锁与草稿先行外发卡、本地小模型自动评审与三轮渐进自治；主版本发布包按 Plan A 拆分为核心安装包与伴生扩展包，发布说明更清晰精简，并完全兼容旧版客户端自动更新。"
+            "title": "纵深安全防线与精简发布体系",
+            "summary": "引入本地 Fill-Not-Reveal 凭据金库与内联安全表单、审批载荷哈希锁与草稿先行外发卡、本地小模型自动评审与三轮渐进自治；主版本资产收束至 10 项核心交付物，同时保持旧版客户端自动更新零中断。"
           }
         ],
         "fixes": [
-          "修复 PostgreSQL 17 环境下 Agent 凭证鉴权、企业成员离职与停用及并发主机绑定等后端高危缺陷，并新增热路径数据库索引优化查询效率",
-          "全面加固 Teach-a-Task 隐私脱敏、Auto-Review 自动评审门禁、工作区软链边界、外发熔断与企业文档隔离",
-          "修复 Web 端空数组元素导致的页面崩溃、Live Panel 分享链接校验、Open Kitchen 暗色背景对比度、角色选择溢出及统计面板异常",
-          "修复安静自动化契约、事件监听升级建议、行动台静音与 IM 审批回执等场景下的边界缺陷与并发竞态",
-          "优化本地守护进程流读取上限、并发下载校验、活跃上下文读取与桌面桥接背压断连恢复",
-          "加固 Android 语音包恢复通知跳转与路径安全校验，适配 Plan A 拆分发布包的自更新与语音扩展包镜像解析",
-          "升级 Evolution Atlas 至 v0.8.0 并新增性能巡检内置技能与多项自动化回归防线"
+          "后端与安全：修复 PostgreSQL 17 环境下 Agent 凭证鉴权、企业成员离职与停用及并发主机绑定等高危缺陷，并新增热路径数据库索引",
+          "后端与安全：全面加固 Teach-a-Task 隐私脱敏、Auto-Review 自动评审门禁、工作区软链边界、外发熔断与企业文档隔离",
+          "Web 界面：修复空数组元素导致的页面崩溃、Live Panel 分享链接校验、Open Kitchen 暗色背景对比度、角色选择溢出及统计面板异常",
+          "自动化与协作：修复安静自动化契约、事件监听升级建议、行动台静音与 IM 审批回执等场景下的边界缺陷与并发竞态",
+          "守护进程与性能：优化本地守护进程流读取上限、并发下载校验、活跃上下文读取与桌面桥接背压断连恢复",
+          "移动端与工程：加固 Android 语音包恢复通知跳转与路径安全校验，并升级 Evolution Atlas 至 v0.8.0 与新增性能巡检内置技能"
         ]
       },
       "en": {
-        "headline": "Full personal AI workspace suite, multi-platform IM channels, upgraded terminal, and Plan A streamlined releases",
+        "headline": "Full personal AI workspace suite, multi-platform IM channels, and upgraded terminal",
+        "summary": "Launches Live Panels, Teach-a-Task, Browser Open Kitchen, Today's Action Desk, and the local meeting companion alongside pluggable IM channels (Telegram), a WebGL-upgraded Terminal, and defense-in-depth vault security.",
         "highlights": [
           {
             "icon": "sparkles",
@@ -274,18 +285,17 @@
           {
             "icon": "shield",
             "module": "settings",
-            "title": "Defense-in-depth security and Plan A streamlined packaging",
-            "summary": "Adds the Local Fill-Not-Reveal Vault and Inline Secure Forms, approval payload hash locks with draft-first outbound cards, and local small-model Auto-Review with 3-run graduated autonomy; splits releases into concise core installers plus companion packs with zero-breakage upgrades from v0.6.0-v0.8.0."
+            "title": "Defense-in-depth security and streamlined release packaging",
+            "summary": "Adds the Local Fill-Not-Reveal Vault and Inline Secure Forms, approval payload hash locks with draft-first outbound cards, and local small-model Auto-Review with 3-run graduated autonomy; trims main release assets to 10 core deliverables with zero-breakage upgrades from v0.6.0-v0.8.0."
           }
         ],
         "fixes": [
-          "Fixed PostgreSQL 17 agent credential authentication, enterprise member offboarding/suspension, and concurrent peer host binding regressions, and added hot-path database indexes",
-          "Hardened Teach-a-Task privacy redaction, Auto-Review permission gates, workspace symlink boundaries, outbound circuit breakers, and enterprise document isolation",
-          "Fixed Web null-element array crashes, Live Panel share URL sanitization, Open Kitchen dark-mode viewport contrast, role-selector overflow, and telemetry/benchmark defects",
-          "Resolved edge-case and concurrency bugs across quiet automations, event-upgrade suggestions, Action Desk muting, and IM approval receipts",
-          "Bounded Go daemon stream readers, decoupled lock/IO hot paths with in-flight download hashing, and hardened active context reads and desktop bridge backpressure",
-          "Hardened Android voice-pack resume notification intents and safe path validation, and added Plan A companion-tag lookup for Android self-update and voice packs",
-          "Upgraded Evolution Atlas to v0.8.0 and added the built-in linger-perf-audit skill plus new automated regression guards"
+          "Backend & Security: Fixed PostgreSQL 17 agent credential authentication, enterprise member offboarding/suspension, and concurrent peer host binding regressions, and added hot-path database indexes",
+          "Backend & Security: Hardened Teach-a-Task privacy redaction, Auto-Review permission gates, workspace symlink boundaries, outbound circuit breakers, and enterprise document isolation",
+          "Web UI: Fixed null-element array crashes, Live Panel share URL sanitization, Open Kitchen dark-mode viewport contrast, role-selector overflow, and telemetry/benchmark defects",
+          "Automation & Channels: Resolved edge-case and concurrency bugs across quiet automations, event-upgrade suggestions, Action Desk muting, and IM approval receipts",
+          "Daemon & Performance: Bounded Go daemon stream readers, decoupled lock/IO hot paths with in-flight download hashing, and hardened active context reads and desktop bridge backpressure",
+          "Mobile & Tooling: Hardened Android voice-pack resume notification intents and safe path validation, and upgraded Evolution Atlas to v0.8.0 alongside the built-in linger-perf-audit skill"
         ]
       }
     },

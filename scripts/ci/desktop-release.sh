@@ -150,6 +150,14 @@ package_profile() {
   esac
 }
 
+archive_format() {
+  local format="${LINGER_ARCHIVE_FORMAT:-both}"
+  case "$format" in
+    both|gz|zst) echo "$format" ;;
+    *) die "LINGER_ARCHIVE_FORMAT must be both, gz, or zst, not $format" ;;
+  esac
+}
+
 # Tags are v<semver> (avoiding upstream desktop-v<semver> collisions).
 # A bare version (a manual run) gets the tag it would be released under.
 cmd_version() {
@@ -537,7 +545,7 @@ sign_windows_setup() {
 }
 
 package_darwin() {
-  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" include_update="${5:-true}" output_suffix="${6:-}" dmg_format="${LINGER_MACOS_DMG_FORMAT:-auto}" args=()
+  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" include_update="${5:-true}" output_suffix="${6:-}" update_format="${7:-both}" dmg_format="${LINGER_MACOS_DMG_FORMAT:-auto}" args=()
   if [[ "${DESKTOP_REQUIRE_MACOS_SIGNING:-}" == true ]]; then
     [[ -n "${MACOS_DEVELOPER_ID_P12:-}" && -n "${MACOS_DEVELOPER_ID_PASSWORD_FILE:-}" && -n "${MACOS_NOTARY_KEY:-}" ]] ||
       die "MACOS_DEVELOPER_ID_P12, MACOS_DEVELOPER_ID_PASSWORD_FILE, and MACOS_NOTARY_KEY are required when DESKTOP_REQUIRE_MACOS_SIGNING=true (docs/desktop-release.md)"
@@ -556,17 +564,18 @@ package_darwin() {
     echo "desktop-release: no Developer ID or self-signed certificate; the app gets an ad-hoc signature" >&2
   fi
   if [[ "$include_update" == "true" ]]; then
-    args+=(--update-archive)
+    args+=(--update-archive --update-archive-format "$update_format")
   fi
   (cd "$desktop" && python3 packaging/mac/package.py "${args[@]}")
   mv "$pkg/$app_name-$version-arm64.dmg" "$assets/$app_name-$version-macos-arm64${output_suffix}.dmg"
   if [[ "$include_update" == "true" ]]; then
     # The installed app replaces itself with this archive (updater.ts).
-    # Ship solid .tar.zst alongside legacy .tar.gz for v0.5.0 auto-update compatibility.
     if [[ -f "$pkg/$app_name-$version-arm64.app.tar.zst" ]]; then
       mv "$pkg/$app_name-$version-arm64.app.tar.zst" "$assets/$app_name-$version-macos-arm64.app.tar.zst"
     fi
-    mv "$pkg/$app_name-$version-arm64.app.tar.gz" "$assets/$app_name-$version-macos-arm64.app.tar.gz"
+    if [[ -f "$pkg/$app_name-$version-arm64.app.tar.gz" ]]; then
+      mv "$pkg/$app_name-$version-arm64.app.tar.gz" "$assets/$app_name-$version-macos-arm64.app.tar.gz"
+    fi
   fi
 }
 
@@ -601,10 +610,11 @@ package_windows() {
 }
 
 cmd_package() {
-  local target="${1:-}" version profile out pkg assets
+  local target="${1:-}" version profile fmt out pkg assets
   check_target "$target"
   version="$(release_version)"
   profile="$(package_profile)"
+  fmt="$(archive_format)"
   [[ -d "$desktop/dist/installer" ]] || die "run '$0 compile $target' first"
   out="$(out_dir)"
   pkg="$out/package-$target"
@@ -620,8 +630,8 @@ cmd_package() {
     esac
   else
     case "$target" in
-      darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
-      linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
+      darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" "$fmt" ;;
+      linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" "$fmt" "" ;;
       win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
     esac
     if [[ "$profile" == "slim" ]]; then
@@ -1333,7 +1343,7 @@ cmd_publish() {
     trap cleanup_publish_temps EXIT
     render_args=(--file "$changelog_source" --version "$version" --out "$generated_notes_file")
     if [[ "$repo" == "$default_release_repo" && "$tag_prefix" == "v" ]]; then
-      render_args+=(--format lingerx --repo "$repo" --tag "$tag" --packs-tag "packs-$tag" --app-name "$app_name")
+      render_args+=(--format lingerx --repo "$repo" --tag "$tag" --app-name "$app_name")
     fi
     node "$changelog_script" render-notes "${render_args[@]}" >/dev/null
     notes_file="$generated_notes_file"

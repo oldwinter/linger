@@ -249,18 +249,43 @@ function verifyReleaseNotesContract({
         throw new Error(`Main release notes missing required link: ${ref}`);
       }
     }
-    const requiredPacksRefs = [
-      `/releases/download/${packsTag}/LingerX-Installer-${version}-macos-arm64.dmg`,
-      `/releases/download/${packsTag}/LingerX-Installer-${version}-windows-x64.exe`,
-      `/releases/download/${packsTag}/LingerX-Installer-${version}-linux-x64`,
-      `/releases/download/${packsTag}/LingerX-${version}-macos-arm64-offline-full.dmg`,
-      `/releases/download/${packsTag}/LingerX-${version}-android-arm64-offline-full.apk`,
-    ];
-    for (const ref of requiredPacksRefs) {
-      if (!notes.includes(ref)) {
-        throw new Error(
-          `Main release notes missing companion packs link: ${ref}`,
-        );
+    if (packsTag) {
+      const requiredPacksRefs = [
+        `/releases/download/${packsTag}/LingerX-Installer-${version}-macos-arm64.dmg`,
+        `/releases/download/${packsTag}/LingerX-Installer-${version}-windows-x64.exe`,
+        `/releases/download/${packsTag}/LingerX-Installer-${version}-linux-x64`,
+        `/releases/download/${packsTag}/LingerX-${version}-macos-arm64-offline-full.dmg`,
+        `/releases/download/${packsTag}/LingerX-${version}-android-arm64-offline-full.apk`,
+      ];
+      for (const ref of requiredPacksRefs) {
+        if (!notes.includes(ref)) {
+          throw new Error(
+            `Main release notes missing companion packs link: ${ref}`,
+          );
+        }
+      }
+    } else {
+      const forbiddenSingleRefs = [
+        {
+          token: `/releases/download/packs-`,
+          label: "companion packs download URL",
+        },
+        {
+          token: `/releases/tag/packs-`,
+          label: "companion packs release link",
+        },
+        { token: `LingerX-Installer-`, label: "retired Web Installer link" },
+        {
+          token: `-offline-full`,
+          label: "retired offline-full installer link",
+        },
+      ];
+      for (const { token, label } of forbiddenSingleRefs) {
+        if (notes.includes(token)) {
+          throw new Error(
+            `Single-release notes must not reference ${label} (${token})`,
+          );
+        }
       }
     }
     if (
@@ -268,7 +293,7 @@ function verifyReleaseNotesContract({
       !notes.includes("English Release Notes")
     ) {
       throw new Error(
-        "Main release notes must collapse auxiliary links and English Release Notes in <details>",
+        "Main release notes must collapse English Release Notes in <details>",
       );
     }
     const forbiddenPatterns = [
@@ -303,6 +328,193 @@ function verifyReleaseNotesContract({
       );
     }
   }
+}
+
+function verifySingleMainReleaseAssembly({
+  mainDir,
+  version,
+  tag,
+  notesFile,
+  dryRun,
+  allowUnsignedDryRun,
+  publicKeyPem,
+  repoRoot,
+}) {
+  if (!mainDir || !existsSync(mainDir)) {
+    throw new Error(`Main release directory does not exist: ${mainDir}`);
+  }
+
+  const expectedMainDeliverables = expectedMainDeliverablesForVersion(version);
+  const mainStatsByName = new Map();
+  const missingMain = [];
+  for (const file of expectedMainDeliverables) {
+    const full = path.join(mainDir, file);
+    if (!existsSync(full) || statSync(full).size <= 0) {
+      missingMain.push(file);
+      continue;
+    }
+    mainStatsByName.set(file, {
+      file,
+      sizeBytes: statSync(full).size,
+      sha256: sha256File(full),
+    });
+  }
+  if (missingMain.length > 0) {
+    throw new Error(
+      `Main release directory missing deliverables (${missingMain.length}): ${missingMain.join(", ")}`,
+    );
+  }
+
+  // Enforce strict <= 10 asset ceiling and zero auxiliary bloat on the single release.
+  const mainFilesOnDisk = listRegularFiles(mainDir);
+  const allowedMainFiles = new Set([
+    ...expectedMainDeliverables,
+    "manifest.json",
+    "manifest.json.sig",
+    "changelog.json",
+    "SHA256SUMS.txt",
+  ]);
+  const forbiddenInMain = mainFilesOnDisk.filter(
+    (name) =>
+      !allowedMainFiles.has(name) ||
+      name.includes("-optional-") ||
+      name.includes("-offline-full") ||
+      name.startsWith("LingerX-Installer-") ||
+      name.endsWith(".tar.zst") ||
+      name.includes("voice-pack"),
+  );
+  if (forbiddenInMain.length > 0) {
+    throw new Error(
+      `Main release (${tag}) contains forbidden auxiliary assets: ${forbiddenInMain.join(", ")}`,
+    );
+  }
+  if (mainFilesOnDisk.length > MAX_MAIN_RELEASE_ASSETS) {
+    throw new Error(
+      `Main release (${tag}) exceeds <= ${MAX_MAIN_RELEASE_ASSETS} asset ceiling (${mainFilesOnDisk.length} files)`,
+    );
+  }
+
+  const changelogPath = path.join(mainDir, "changelog.json");
+  if (!existsSync(changelogPath)) {
+    throw new Error(`Missing changelog.json in main release dir ${mainDir}`);
+  }
+  const changelogJson = JSON.parse(readFileSync(changelogPath, "utf8"));
+  if (
+    !changelogJson ||
+    changelogJson.schema !== 1 ||
+    !Array.isArray(changelogJson.releases)
+  ) {
+    throw new Error(`Invalid changelog.json in ${mainDir}`);
+  }
+  const isStableSemver = /^\d+\.\d+\.\d+$/.test(version);
+  if (
+    !dryRun &&
+    isStableSemver &&
+    !findReleaseEntry(changelogJson, version, { allowBaseVersion: false })
+  ) {
+    throw new Error(
+      `changelog.json in ${mainDir} is missing an entry for stable release ${version}`,
+    );
+  }
+
+  const manifestPath = path.join(mainDir, "manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Missing manifest.json in ${mainDir}`);
+  }
+  const manifestBytes = readFileSync(manifestPath);
+  const manifest = JSON.parse(manifestBytes.toString("utf8"));
+  if (!manifest || typeof manifest !== "object" || manifest.schema !== 2) {
+    throw new Error(
+      `Expected manifest.json schema 2, got ${String(manifest?.schema)}`,
+    );
+  }
+  if (manifest.version !== version) {
+    throw new Error(
+      `manifest.json version ${String(manifest.version)} does not match expected ${version}`,
+    );
+  }
+
+  const packages = manifest.packages ?? {};
+  for (const forbiddenKey of FORBIDDEN_PLAN_A_MANIFEST_PACKAGE_KEYS) {
+    if (Object.hasOwn(packages, forbiddenKey)) {
+      throw new Error(
+        `Single-release manifest.json must omit packages["${forbiddenKey}"] because .tar.zst archives are not published on ${tag}`,
+      );
+    }
+  }
+  for (const key of REQUIRED_PLAN_A_MANIFEST_PACKAGE_KEYS) {
+    const pkg = packages[key];
+    if (!pkg || typeof pkg !== "object") {
+      throw new Error(`manifest.json missing required packages["${key}"]`);
+    }
+    const stat = mainStatsByName.get(pkg.file);
+    if (!stat) {
+      throw new Error(
+        `manifest.json packages["${key}"].file (${pkg.file}) must exist in main release (${tag})`,
+      );
+    }
+    if (pkg.size !== stat.sizeBytes || pkg.sha256 !== stat.sha256) {
+      throw new Error(
+        `manifest.json packages["${key}"] digest/size mismatch for ${pkg.file}`,
+      );
+    }
+  }
+
+  if (Array.isArray(manifest.components) && manifest.components.length > 0) {
+    throw new Error(
+      `Single-release manifest.json must not declare optional components[] (found: ${manifest.components.map((c) => c?.id).join(", ")})`,
+    );
+  }
+
+  const { hasSig, signatureStatus } = verifyEd25519Signature({
+    dir: mainDir,
+    manifestBytes,
+    allowUnsignedDryRun,
+    publicKeyPem,
+    repoRoot,
+  });
+
+  const mainSumFiles = [
+    ...expectedMainDeliverables,
+    "manifest.json",
+    ...(hasSig ? ["manifest.json.sig"] : []),
+    "changelog.json",
+  ];
+  const mainSums = verifyExactSha256Sums(
+    mainDir,
+    mainSumFiles,
+    `Main (${tag})`,
+  );
+
+  verifyReleaseNotesContract({
+    notesFile,
+    packsNotesFile: undefined,
+    version,
+    tag,
+    packsTag: null,
+  });
+
+  const deliverables = expectedMainDeliverables.map((f) =>
+    mainStatsByName.get(f),
+  );
+
+  return {
+    ok: true,
+    layout: "single",
+    version,
+    tag,
+    dryRun,
+    deliverableCount: deliverables.length,
+    mainAssetCount: mainFilesOnDisk.length,
+    mainAssets: mainFilesOnDisk,
+    manifestSchema: manifest.schema,
+    manifestPackageKeys: Object.keys(packages).sort(),
+    componentIds: [],
+    signatureStatus,
+    sha256SumsEntries: mainSums.size,
+    webInstallers: [],
+    deliverables,
+  };
 }
 
 function verifySplitReleaseAssembly({
@@ -639,7 +851,7 @@ export function verifyReleaseAssembly({
   packsDir,
   version,
   tag = `v${version}`,
-  packsTag = `packs-${tag}`,
+  packsTag = packsDir ? `packs-${tag}` : "",
   notesFile,
   packsNotesFile,
   dryRun = false,
@@ -656,13 +868,25 @@ export function verifyReleaseAssembly({
       "--allow-unsigned-dry-run is permitted only when --dry-run true",
     );
   }
+  if (mainDir && !packsDir) {
+    return verifySingleMainReleaseAssembly({
+      mainDir,
+      version,
+      tag,
+      notesFile,
+      dryRun,
+      allowUnsignedDryRun,
+      publicKeyPem,
+      repoRoot,
+    });
+  }
   if (mainDir || packsDir) {
     return verifySplitReleaseAssembly({
       mainDir,
       packsDir,
       version,
       tag,
-      packsTag,
+      packsTag: packsTag || `packs-${tag}`,
       notesFile,
       packsNotesFile,
       dryRun,
@@ -855,37 +1079,58 @@ export function formatVerificationMarkdown(result) {
   const modeLabel = result.dryRun
     ? "Dry-Run (No Release / No Tag / No Channel Mutation)"
     : "Production Release";
+  const expectedDeliverableTotal =
+    result.layout === "single" && typeof result.mainAssetCount === "number"
+      ? 6
+      : 24;
   const lines = [
     `## LingerX Release Assembly Verification (${result.tag})`,
     "",
     `- **Mode**: ${modeLabel}`,
     `- **Version**: \`${result.version}\` (\`${result.tag}\`${result.packsTag ? ` + \`${result.packsTag}\`` : ""})`,
-    `- **Deliverables verified**: ${result.deliverableCount}/24 present and non-empty`,
+    `- **Deliverables verified**: ${result.deliverableCount}/${expectedDeliverableTotal} present and non-empty`,
     ...(result.layout === "split"
       ? [
           `- **Main Release (\`${result.tag}\`) assets**: ${result.mainAssetCount}/${MAX_MAIN_RELEASE_ASSETS} max (\`SHA256SUMS.txt\`: ${result.sha256SumsEntries} entries)`,
           `- **Companion Packs (\`${result.packsTag}\`, prerelease) assets**: ${result.packsAssetCount} (\`SHA256SUMS.txt\`: ${result.packsSha256SumsEntries} entries)`,
         ]
-      : [`- **SHA256SUMS.txt**: ${result.sha256SumsEntries} verified entries`]),
-    `- **Manifest**: Schema ${result.manifestSchema}, packages=[${result.manifestPackageKeys.join(", ")}], components=[${result.componentIds.join(", ")}]`,
+      : typeof result.mainAssetCount === "number"
+        ? [
+            `- **Release (\`${result.tag}\`) assets**: ${result.mainAssetCount}/${MAX_MAIN_RELEASE_ASSETS} max (\`SHA256SUMS.txt\`: ${result.sha256SumsEntries} entries)`,
+          ]
+        : [
+            `- **SHA256SUMS.txt**: ${result.sha256SumsEntries} verified entries`,
+          ]),
+    `- **Manifest**: Schema ${result.manifestSchema}, packages=[${result.manifestPackageKeys.join(", ")}]${result.componentIds.length > 0 ? `, components=[${result.componentIds.join(", ")}]` : ""}`,
     `- **Ed25519 signature**: \`${result.signatureStatus}\``,
     "",
-    "### Web Installer Size Gate (<= 10.00 MB)",
-    "",
-    "| Artifact | Bytes | MB | Status |",
-    "| --- | ---: | ---: | --- |",
-    ...result.webInstallers.map(
-      (item) =>
-        `| \`${item.file}\` | ${item.sizeBytes} | ${(item.sizeBytes / 1_000_000).toFixed(2)} | PASS |`,
-    ),
-    "",
   ];
+  if (Array.isArray(result.webInstallers) && result.webInstallers.length > 0) {
+    lines.push(
+      "### Web Installer Size Gate (<= 10.00 MB)",
+      "",
+      "| Artifact | Bytes | MB | Status |",
+      "| --- | ---: | ---: | --- |",
+      ...result.webInstallers.map(
+        (item) =>
+          `| \`${item.file}\` | ${item.sizeBytes} | ${(item.sizeBytes / 1_000_000).toFixed(2)} | PASS |`,
+      ),
+      "",
+    );
+  }
   if (result.layout === "split" && Array.isArray(result.mainAssets)) {
     lines.push(
       `### Plan A Asset Partition (${result.tag} vs ${result.packsTag})`,
       "",
       `- **\`${result.tag}\` (${result.mainAssets.length} assets)**: ${result.mainAssets.map((f) => `\`${f}\``).join(", ")}`,
       `- **\`${result.packsTag}\` (${result.packsAssets.length} assets)**: ${result.packsAssets.map((f) => `\`${f}\``).join(", ")}`,
+      "",
+    );
+  } else if (Array.isArray(result.mainAssets)) {
+    lines.push(
+      `### Release Assets (${result.tag})`,
+      "",
+      `- **\`${result.tag}\` (${result.mainAssets.length} assets)**: ${result.mainAssets.map((f) => `\`${f}\``).join(", ")}`,
       "",
     );
   }
@@ -945,7 +1190,7 @@ export function parseCliArgs(argv) {
     );
   }
   if (!opts.tag) opts.tag = `v${opts.version}`;
-  if (!opts.packsTag) opts.packsTag = `packs-${opts.tag}`;
+  if (!opts.packsTag && opts.packsDir) opts.packsTag = `packs-${opts.tag}`;
   return opts;
 }
 

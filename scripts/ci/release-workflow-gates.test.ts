@@ -25,6 +25,7 @@ import {
 import {
   MAX_MAIN_RELEASE_ASSETS,
   expectedDeliverablesForVersion,
+  expectedMainDeliverablesForVersion,
   verifyReleaseAssembly,
 } from "./verify-release-assembly.mjs";
 
@@ -243,16 +244,6 @@ function collectPythonArgparseFlags(scriptSource: string): {
     }
   }
   return { allFlags, requiredFlags };
-}
-
-function collectBashCaseFlags(scriptSource: string): Set<string> {
-  const flags = new Set<string>();
-  for (const match of scriptSource.matchAll(
-    /^\s*(--[A-Za-z0-9][A-Za-z0-9-]*)(?:\|[^)]*)?\)/gm,
-  )) {
-    if (match[1]) flags.add(match[1]);
-  }
-  return flags;
 }
 
 function collectNodeCliFlags(scriptSource: string): Set<string> {
@@ -477,36 +468,7 @@ describe("Release workflow & packaging static gates", () => {
           })),
     );
 
-    // 1. apps/web-installer/scripts/sign-macos.py
-    const signMacosSpec = collectPythonArgparseFlags(
-      readRepoFile("apps/web-installer/scripts/sign-macos.py"),
-    );
-    expect(signMacosSpec.allFlags.has("--bin")).toBe(false);
-    expect(signMacosSpec.allFlags.has("--out-dmg")).toBe(false);
-    let signMacosCount = 0;
-    for (const step of allReleaseRuns) {
-      for (const inv of extractCommandInvocations(
-        step.run,
-        "apps/web-installer/scripts/sign-macos.py",
-      )) {
-        signMacosCount += 1;
-        for (const flag of inv.flags) {
-          expect(
-            signMacosSpec.allFlags.has(flag),
-            `${step.location}: sign-macos.py does not declare flag ${flag} (declared: ${[...signMacosSpec.allFlags].sort().join(", ")})`,
-          ).toBe(true);
-        }
-        for (const requiredFlag of signMacosSpec.requiredFlags) {
-          expect(
-            inv.flags,
-            `${step.location}: sign-macos.py missing required flag ${requiredFlag}`,
-          ).toContain(requiredFlag);
-        }
-      }
-    }
-    expect(signMacosCount).toBeGreaterThan(0);
-
-    // 2. apps/desktop/packaging/mac/package.py (invoked directly by release.yml or via desktop-release.sh)
+    // 1. apps/desktop/packaging/mac/package.py (invoked directly by release.yml or via desktop-release.sh)
     const macPackageSpec = collectPythonArgparseFlags(
       readRepoFile("apps/desktop/packaging/mac/package.py"),
     );
@@ -545,7 +507,7 @@ describe("Release workflow & packaging static gates", () => {
     }
     expect(macPackageCount).toBeGreaterThan(0);
 
-    // 3. scripts/ci/desktop-release.sh (in release.yml and desktop-build/action.yml)
+    // 2. scripts/ci/desktop-release.sh (in release.yml and desktop-build/action.yml)
     const desktopReleaseSubcommands = collectDesktopReleaseSubcommands(
       readRepoFile("scripts/ci/desktop-release.sh"),
     );
@@ -581,7 +543,7 @@ describe("Release workflow & packaging static gates", () => {
     }
     expect(desktopReleaseCount).toBeGreaterThanOrEqual(4);
 
-    // 4. scripts/ci/windows-desktop-smoke.ps1
+    // 3. scripts/ci/windows-desktop-smoke.ps1
     const winSmokeSpec = collectPowerShellParams(
       readRepoFile("scripts/ci/windows-desktop-smoke.ps1"),
     );
@@ -614,47 +576,7 @@ describe("Release workflow & packaging static gates", () => {
     }
     expect(winSmokeCount).toBeGreaterThan(0);
 
-    // 5. Bash & Node helper scripts called by release.yml
-    const bashFlagScripts: Array<{
-      sourcePath: string;
-      invocationToken: string;
-    }> = [
-      {
-        sourcePath: "apps/web-installer/scripts/build.sh",
-        invocationToken: "apps/web-installer/scripts/build.sh",
-      },
-      {
-        sourcePath: "apps/web-installer/scripts/size-gate.sh",
-        invocationToken: "apps/web-installer/scripts/size-gate.sh",
-      },
-      {
-        sourcePath: "mobile/scripts/build-android-voice-pack.sh",
-        invocationToken: "scripts/build-android-voice-pack.sh",
-      },
-    ];
-    for (const { sourcePath, invocationToken } of bashFlagScripts) {
-      const declared = collectBashCaseFlags(readRepoFile(sourcePath));
-      let count = 0;
-      for (const step of allReleaseRuns) {
-        for (const inv of extractCommandInvocations(
-          step.run,
-          invocationToken,
-        )) {
-          count += 1;
-          for (const flag of inv.flags) {
-            expect(
-              declared.has(flag),
-              `${step.location}: ${sourcePath} does not declare flag ${flag}`,
-            ).toBe(true);
-          }
-        }
-      }
-      expect(
-        count,
-        `Expected ${sourcePath} to be called by release.yml`,
-      ).toBeGreaterThan(0);
-    }
-
+    // 4. Node helper scripts called by release.yml
     const nodeFlagScripts = [
       "scripts/ci/verify-release-assembly.mjs",
       "scripts/ci/prune-actions-caches.mjs",
@@ -1145,6 +1067,90 @@ describe("Release workflow & packaging static gates", () => {
       publicKeyPem: pubPem,
     });
     expect(stableOk.ok).toBe(true);
+
+    // Single-release main-dir contract (<= 10 assets, 6 core deliverables, zero packs-v* clutter).
+    const singleVersion = "0.10.5";
+    const singleDir = path.join(root, "single-main");
+    mkdirSync(singleDir, { recursive: true });
+    for (const name of expectedMainDeliverablesForVersion(singleVersion)) {
+      writeFileSync(path.join(singleDir, name), `fixture:${name}\n`);
+    }
+    writeFileSync(
+      path.join(singleDir, "changelog.json"),
+      JSON.stringify({
+        schema: 1,
+        generatedAt: "2026-12-20T00:00:00.000Z",
+        releases: [
+          {
+            version: singleVersion,
+            publishedAt: "2026-12-20",
+            zh: { headline: "0.10.5", highlights: [], fixes: ["fix"] },
+            en: { headline: "0.10.5", highlights: [], fixes: ["fix"] },
+          },
+        ],
+      }),
+    );
+    execFileSync("bash", [scriptCopy, "manifest", singleDir, singleVersion], {
+      env: {
+        ...process.env,
+        DESKTOP_UPDATE_KEY: keyFile,
+        DESKTOP_REQUIRE_UPDATE_KEY: "true",
+      },
+      encoding: "utf8",
+    });
+    execFileSync("bash", [scriptCopy, "checksums", singleDir, singleVersion], {
+      encoding: "utf8",
+    });
+    const singleNotesPath = path.join(root, "SINGLE_RELEASE_NOTES.md");
+    writeFileSync(
+      singleNotesPath,
+      renderLingerXReleaseNotes(null, {
+        version: singleVersion,
+        tag: `v${singleVersion}`,
+      }),
+    );
+    const singleResult = verifyReleaseAssembly({
+      mainDir: singleDir,
+      version: singleVersion,
+      tag: `v${singleVersion}`,
+      notesFile: singleNotesPath,
+      dryRun: false,
+      allowUnsignedDryRun: false,
+      publicKeyPem: pubPem,
+    });
+    expect(singleResult.ok).toBe(true);
+    expect(singleResult.layout).toBe("single");
+    expect(singleResult.deliverableCount).toBe(6);
+    expect(singleResult.mainAssetCount).toBe(10);
+    expect(singleResult.componentIds).toEqual([]);
+    expect(singleResult.manifestPackageKeys).toEqual([
+      "darwin-arm64",
+      "linux-x64",
+      "win32-x64",
+      "win32-x64-archive",
+    ]);
+
+    // Rejects legacy packs links in single-release notes.
+    const badSingleNotesPath = path.join(root, "BAD_SINGLE_NOTES.md");
+    writeFileSync(
+      badSingleNotesPath,
+      renderLingerXReleaseNotes(null, {
+        version: singleVersion,
+        tag: `v${singleVersion}`,
+        packsTag: `packs-v${singleVersion}`,
+      }),
+    );
+    expect(() =>
+      verifyReleaseAssembly({
+        mainDir: singleDir,
+        version: singleVersion,
+        tag: `v${singleVersion}`,
+        notesFile: badSingleNotesPath,
+        dryRun: false,
+        allowUnsignedDryRun: false,
+        publicKeyPem: pubPem,
+      }),
+    ).toThrow(/Single-release notes must not reference/);
   });
 
   it("passes bash -n on every extracted bash run block in release workflows and py_compile on all packaging Python scripts", () => {
