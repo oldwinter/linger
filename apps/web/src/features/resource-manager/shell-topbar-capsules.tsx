@@ -6,19 +6,6 @@ const LazyAirgapCapsule = lazy(
 const LazyResourceHealthCapsule = lazy(
   () => import("./resource-health-capsule"),
 );
-const LazyMemoryPressureBanner = lazy(() => import("./memory-pressure-banner"));
-
-export function ShellMemoryPressureBanner({
-  tenantId,
-}: {
-  readonly tenantId: string;
-}) {
-  return (
-    <Suspense fallback={null}>
-      <LazyMemoryPressureBanner tenantId={tenantId} />
-    </Suspense>
-  );
-}
 
 export function RoomResourceCapsule({
   compact = false,

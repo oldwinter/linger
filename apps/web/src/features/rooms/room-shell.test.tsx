@@ -1753,4 +1753,55 @@ describe("Room shell Tenant transition", () => {
     expect(screen.getByText("Shell content")).toBeVisible();
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
   });
+
+  it("keeps the topbar resource health capsule without rendering a full-width memory pressure banner under critical pressure", async () => {
+    const desktop = window as { lingerDesktop?: Record<string, unknown> };
+    const GIB = 1024 ** 3;
+    const MIB = 1024 ** 2;
+    desktop.lingerDesktop = {
+      platform: "darwin",
+      resources: {
+        getHealth: vi.fn(async () => ({
+          sampledAtMs: 1_765_000_000_000,
+          daemonReachable: true,
+          hostMemoryPressure: "critical",
+          hostRamTotalBytes: 24 * GIB,
+          hostRamAvailableBytes: 3.3 * GIB,
+          hostRamUsedBytes: 20.7 * GIB,
+          hostSwapUsedBytes: 4.8 * GIB,
+          hostSwapTotalBytes: 8 * GIB,
+          hostCompressedBytes: 2.2 * GIB,
+          loadAvg: [3.1, 2.7, 2.2],
+          activeOperationsCount: 1,
+          parkedResidentsCount: 1,
+          loadedModelsCount: 1,
+          knownOrphanCount: 2,
+          knownOrphanBytes: 480 * MIB,
+          reclaimableEstimateBytes: 4.5 * GIB,
+          backpressureActive: true,
+          electronMemoryBytes: 340 * MIB,
+          nativeServicesMemoryBytes: 260 * MIB,
+          totalLingerXMemoryBytes: 6.4 * GIB,
+        })),
+        getSnapshot: vi.fn(async () => null),
+        runAction: vi.fn(),
+        getPolicy: vi.fn(),
+        setPolicy: vi.fn(),
+        exportSnapshot: vi.fn(),
+      },
+    };
+    markDesktopShell();
+    try {
+      await renderAccountShell({
+        initialEntry: "/t/tenant-northstar/rooms",
+      });
+
+      const capsules = await screen.findAllByTestId("resource-health-capsule");
+      expect(capsules.length).toBeGreaterThan(0);
+      expect(screen.queryByTestId("memory-pressure-banner")).toBeNull();
+    } finally {
+      document.documentElement.removeAttribute("data-desktop-shell");
+      delete desktop.lingerDesktop;
+    }
+  });
 });

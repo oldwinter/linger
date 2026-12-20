@@ -61,7 +61,11 @@ export const libraryMessages = defineMessages("library", {
   searchDocumentsAndFolders: "Search documents and folders",
   searchDocumentsAndFoldersPlaceholder: "Search documents and folders...",
   clearSearch: "Clear search",
-  copyContents: "Copy contents",
+  copyLinkList: "Copy link list",
+  copyLinkListHint: {
+    one: "Copy the visible document link as a Markdown list",
+    other: "Copy all {count} visible document links as a Markdown list",
+  },
   copyFailed: "Copy failed",
   selectedDocuments: "Selected documents",
   selectedCount: "{count} selected",

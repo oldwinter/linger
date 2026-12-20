@@ -1,4 +1,9 @@
-import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
+import {
+  Cancel01Icon,
+  Copy01Icon,
+  Search01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -200,7 +205,7 @@ export function LibraryFolderListing({
       {/* An empty My pages lists the example guides, which search does not
           apply to. */}
       {examples ? null : (
-        <div className="workspace-file-filters">
+        <div className="workspace-file-filters mb-4 flex flex-wrap items-center justify-between gap-2.5">
           <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
             <Icon icon={Search01Icon} size={14} />
             <input
@@ -430,9 +435,15 @@ function FolderContentsCopyAction({
         disabled={disabled}
         onClick={copyContents}
         size="compact"
-        tone="secondary"
+        title={t(m.copyLinkListHint, { count: documents.length })}
+        tone="ghost"
       >
-        {t(m.copyContents)}
+        <Icon
+          className="shrink-0"
+          icon={state === "copied" ? Tick02Icon : Copy01Icon}
+          size={14}
+        />
+        {t(m.copyLinkList)}
       </Button>
     </div>
   );

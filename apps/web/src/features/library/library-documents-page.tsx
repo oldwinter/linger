@@ -616,7 +616,7 @@ function LibraryBulkBar({
   return (
     <div
       aria-label={t(m.selectedDocuments)}
-      className="flex flex-wrap items-center gap-2 border-b border-app-border pb-2 text-sm"
+      className="mb-3 flex flex-wrap items-center gap-2 border-b border-app-border pb-2.5 text-sm"
       role="group"
     >
       {count > 0 ? (

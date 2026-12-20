@@ -1,8 +1,10 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RoomDocumentMenuActions } from "@/features/rooms/documents/room-document-actions-menu";
-import { translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   filterLibraryDocuments,
@@ -10,36 +12,42 @@ import {
 } from "./library-folder-listing";
 import { libraryMessages as m } from "./library.messages";
 
+afterEach(() => {
+  resetLanguageForTest();
+});
+
 const noop = () => {};
 
 function renderListing(
   overrides: Partial<Parameters<typeof LibraryFolderListing>[0]> = {},
 ) {
   render(
-    <LibraryFolderListing
-      activeView={{ empty: "Empty", label: "My pages" }}
-      browsedError={null}
-      browsedPending={false}
-      documentActions={() => ({}) as RoomDocumentMenuActions}
-      documents={[]}
-      error={null}
-      folderId={undefined}
-      folders={[]}
-      onClearFilters={noop}
-      onCopy={noop}
-      onDismissError={noop}
-      onOpenFolder={noop}
-      onSearchQueryChange={noop}
-      onToggleSelected={noop}
-      pendingUploads={[]}
-      searchQuery=""
-      selectedDocumentIds={new Set()}
-      sortBy="updated"
-      tab="owned"
-      tenantId="tenant-northstar"
-      trail={[]}
-      {...overrides}
-    />,
+    <MemoryRouter>
+      <LibraryFolderListing
+        activeView={{ empty: "Empty", label: "My pages" }}
+        browsedError={null}
+        browsedPending={false}
+        documentActions={() => ({}) as RoomDocumentMenuActions}
+        documents={[]}
+        error={null}
+        folderId={undefined}
+        folders={[]}
+        onClearFilters={noop}
+        onCopy={noop}
+        onDismissError={noop}
+        onOpenFolder={noop}
+        onSearchQueryChange={noop}
+        onToggleSelected={noop}
+        pendingUploads={[]}
+        searchQuery=""
+        selectedDocumentIds={new Set()}
+        sortBy="updated"
+        tab="owned"
+        tenantId="tenant-northstar"
+        trail={[]}
+        {...overrides}
+      />
+    </MemoryRouter>,
   );
 }
 
@@ -128,5 +136,81 @@ describe("LibraryFolderListing controls", () => {
     expect(
       filterLibraryDocuments(docs, { sortBy: "updated" }).map((d) => d.id),
     ).toEqual(["doc-valid-updated", "doc-null-updated"]);
+  });
+
+  it("lays out the filter toolbar cleanly and labels the link-list copy action with a descriptive tooltip", async () => {
+    const docs = [
+      {
+        can_edit_native_content: true,
+        capabilities: {
+          comment: true,
+          delete: true,
+          duplicate: true,
+          export: true,
+          manage: true,
+          read: true,
+          use_as_context: true,
+          write: true,
+        },
+        format: "blocknote",
+        from: [],
+        id: "doc-one",
+        representation_format: "markdown",
+        status: "active",
+        title: "Alpha",
+        updated_at: "2026-12-02T00:00:00Z",
+      },
+      {
+        can_edit_native_content: true,
+        capabilities: {
+          comment: true,
+          delete: true,
+          duplicate: true,
+          export: true,
+          manage: true,
+          read: true,
+          use_as_context: true,
+          write: true,
+        },
+        format: "blocknote",
+        from: [],
+        id: "doc-two",
+        representation_format: "markdown",
+        status: "active",
+        title: "Beta",
+        updated_at: "2026-12-03T00:00:00Z",
+      },
+    ] as unknown as Parameters<typeof LibraryFolderListing>[0]["documents"];
+
+    renderListing({ documents: docs });
+    const search = screen.getByRole("searchbox", {
+      name: translate(m.searchDocumentsAndFolders),
+    });
+    const filterBar = search.closest(".workspace-file-filters");
+    expect(filterBar).toHaveClass(
+      "mb-4",
+      "flex",
+      "flex-wrap",
+      "items-center",
+      "justify-between",
+      "gap-2.5",
+    );
+
+    const copyButton = screen.getByRole("button", { name: "Copy link list" });
+    expect(copyButton).toHaveAttribute(
+      "title",
+      "Copy all 2 visible document links as a Markdown list",
+    );
+    expect(copyButton).toHaveClass("border-transparent");
+    expect(copyButton.querySelector("svg")).not.toBeNull();
+
+    await setLanguage("zh-CN");
+    const zhButton = await screen.findByRole("button", {
+      name: zhCN.library.copyLinkList,
+    });
+    expect(zhButton).toHaveAttribute(
+      "title",
+      zhCN.library.copyLinkListHint.other.replace("{count}", "2"),
+    );
   });
 });
