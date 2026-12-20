@@ -37,12 +37,14 @@ const SECRET_PREFIXES_CASE_SENSITIVE: readonly string[] = [
   "xoxs-",
   "glpat-",
   "npm_",
+  "whsec_",
   "AIza",
   "AKIA",
 ];
 
 const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
   "bearer:",
+  "bearer=",
   "authorization=",
   "authorization:",
   "cookie=",
@@ -66,17 +68,50 @@ const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
   "api_key:",
   "apikey=",
   "apikey:",
+  "x-api-key=",
+  "x-api-key:",
+  "x-auth-token=",
+  "x-auth-token:",
+  "private_key=",
+  "private_key:",
+  "client_secret=",
+  "client_secret:",
   "secret=",
   "secret:",
   "password=",
   "password:",
   "token=",
+  "token:",
 ];
 
 const STANDALONE_SENSITIVE_KEYS_LOWER = new Set([
   "decision_id",
   "payload_digest",
   "action_digest",
+  "api_key",
+  "apikey",
+  "x-api-key",
+  "x-auth-token",
+  "private_key",
+  "client_secret",
+  "access_token",
+  "refresh_token",
+  "authorization",
+  "password",
+  "secret",
+  "token",
+  "cookie",
+  "set-cookie",
+]);
+
+const AUTH_SCHEME_KEYWORDS_LOWER = new Set([
+  "bearer",
+  "basic",
+  "token",
+  "digest",
+  "oauth",
+  "apikey",
+  "aws4-hmac-sha256",
 ]);
 
 function isWrapperPunctuation(code: number): boolean {
@@ -129,9 +164,45 @@ function looksLikeSecretPrefix(core: string): boolean {
   return false;
 }
 
-function looksLikeSensitiveKeyValue(lower: string): boolean {
+function matchSensitiveKeyPrefix(lower: string): string | null {
   for (const prefix of SENSITIVE_KEY_PREFIXES_LOWER) {
-    if (lower.startsWith(prefix)) return true;
+    if (lower.startsWith(prefix)) return prefix;
+  }
+  return null;
+}
+
+/**
+ * Single-pass O(n) detector for URLs containing embedded `user:pass@host`
+ * credentials in the authority segment (never backtracks).
+ */
+function hasEmbeddedUrlCredentials(token: string): boolean {
+  const schemeSep = token.indexOf("://");
+  if (schemeSep <= 0) return false;
+  const authorityStart = schemeSep + 3;
+  let authorityEnd = token.length;
+  for (let i = authorityStart; i < token.length; i += 1) {
+    const code = token.charCodeAt(i);
+    if (
+      code === 0x2f /* / */ ||
+      code === 0x3f /* ? */ ||
+      code === 0x23 /* # */
+    ) {
+      authorityEnd = i;
+      break;
+    }
+  }
+  if (authorityEnd <= authorityStart) return false;
+  let atIndex = -1;
+  for (let i = authorityStart; i < authorityEnd; i += 1) {
+    if (token.charCodeAt(i) === 0x40 /* @ */) {
+      atIndex = i;
+    }
+  }
+  if (atIndex <= authorityStart) return false;
+  for (let i = authorityStart; i < atIndex; i += 1) {
+    if (token.charCodeAt(i) === 0x3a /* : */) {
+      return true;
+    }
   }
   return false;
 }
@@ -236,22 +307,32 @@ export function sanitizeDraftLabel(
     if (!core) continue;
     const lower = core.toLowerCase();
 
-    if (skipNextSecretToken) {
-      skipNextSecretToken = false;
-      pushRedacted();
-      continue;
-    }
-
     if (skipCookiePairs) {
       if (
         core.includes("=") ||
         lower === "cookie:" ||
         lower === "set-cookie:"
       ) {
+        skipNextSecretToken = false;
         pushRedacted();
         continue;
       }
       skipCookiePairs = false;
+    }
+
+    if (skipNextSecretToken) {
+      pushRedacted();
+      if (
+        core === "=" ||
+        core === ":" ||
+        AUTH_SCHEME_KEYWORDS_LOWER.has(lower)
+      ) {
+        // Keep active so the credential value following an auth scheme or
+        // standalone separator token is also redacted.
+        continue;
+      }
+      skipNextSecretToken = false;
+      continue;
     }
 
     if (lower === "bearer" || lower === "authorization:") {
@@ -262,15 +343,31 @@ export function sanitizeDraftLabel(
 
     if (lower === "cookie:" || lower === "set-cookie:") {
       skipCookiePairs = true;
+      skipNextSecretToken = true;
       pushRedacted();
       continue;
     }
 
-    if (
-      STANDALONE_SENSITIVE_KEYS_LOWER.has(lower) ||
-      looksLikeSensitiveKeyValue(lower) ||
-      looksLikeSecretPrefix(core)
-    ) {
+    const matchedKeyPrefix = matchSensitiveKeyPrefix(lower);
+    if (matchedKeyPrefix !== null) {
+      const valuePart = lower.slice(matchedKeyPrefix.length);
+      if (valuePart.length === 0 || AUTH_SCHEME_KEYWORDS_LOWER.has(valuePart)) {
+        skipNextSecretToken = true;
+      }
+      pushRedacted();
+      continue;
+    }
+
+    if (STANDALONE_SENSITIVE_KEYS_LOWER.has(lower)) {
+      if (lower === "cookie" || lower === "set-cookie") {
+        skipCookiePairs = true;
+      }
+      skipNextSecretToken = true;
+      pushRedacted();
+      continue;
+    }
+
+    if (looksLikeSecretPrefix(core) || hasEmbeddedUrlCredentials(core)) {
       pushRedacted();
       continue;
     }

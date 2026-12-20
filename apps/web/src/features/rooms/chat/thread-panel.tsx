@@ -812,6 +812,7 @@ function ThreadPanelContent({
           }
           currentActorId={currentActorId}
           items={queuedMessages.visibleItems}
+          key={threadRoomId ?? rootMessage.id}
           onCancel={queuedMessages.cancelMessage}
           onDismissError={queuedMessages.dismissError}
           onRestoreDraft={insertThreadComposerDraft}
