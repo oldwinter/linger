@@ -29,12 +29,14 @@ export type PanelAgentInfoSubTab =
   | "routines"
   | "look-around"
   | "connectors"
+  | "skills"
   | "memory";
 
 export interface PanelTab {
   id: string;
   kind: PanelTabKind;
   agentInfoTab?: PanelAgentInfoSubTab;
+  agentInfoTabRequestId?: number;
   activityRunStatusId?: string;
   activityRunId?: string;
   activityRoomId?: string;

@@ -1,8 +1,8 @@
 import {
   BubbleChatLockIcon,
   JudgeIcon,
+  Layers01Icon,
   MagicWand01Icon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -44,8 +44,12 @@ import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
+import type {
+  TeamHubActorRef,
+  TeamHubRoomMember,
+} from "@/features/teamhub/teamhub-types";
 import { ChannelBrandIcon } from "../channel-icon";
-import { useRoomOutletContext } from "../room-connectivity";
+import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
 import { useRoomComposeWarmup } from "../use-room-presence";
@@ -191,6 +195,20 @@ export function hasSingleWakeableAgentForCompose(input: {
   );
 }
 
+/** Resolves the target Agent whose right-drawer `Skills` tab should open in a Room. */
+export function resolveRoomSkillsDrawerAgent(input: {
+  readonly directAgentPeer?: TeamHubActorRef;
+  readonly roomMembers: readonly Pick<TeamHubRoomMember, "actor">[];
+  readonly scopedAgent?: TeamHubActorRef | null;
+}): TeamHubActorRef | undefined {
+  if (input.scopedAgent?.kind === "agent") return input.scopedAgent;
+  if (input.directAgentPeer?.kind === "agent") return input.directAgentPeer;
+  const roomAgents = input.roomMembers
+    .map((member) => member.actor)
+    .filter((actor) => actor.kind === "agent");
+  return roomAgents.length === 1 ? roomAgents[0] : undefined;
+}
+
 interface RoomChatComposerSectionProps {
   initialChat?: boolean;
   onStarterAvailabilityChange: (available: boolean) => void;
@@ -215,6 +233,7 @@ export function RoomChatComposerSection({
   const {
     onRequestRestoreHelper,
     openBtwCabin,
+    openPanelTab,
     reportMainRunSteerable,
     status,
   } = useRoomOutletContext();
@@ -510,9 +529,33 @@ export function RoomChatComposerSection({
     setJuryDialogState({ open: true, seedTopic: seedTopic ?? "" });
   }, []);
 
-  const openManageSkills = useCallback(() => {
-    void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
-  }, [navigate, tenantId]);
+  const openManageSkills = useCallback(
+    (scopedAgent?: TeamHubActorRef | null) => {
+      const targetAgent = resolveRoomSkillsDrawerAgent({
+        directAgentPeer,
+        roomMembers: members.items,
+        scopedAgent,
+      });
+      if (targetAgent && openPanelTab !== noopOpenPanelTab) {
+        navigation.openAgentInfo(targetAgent, "skills");
+        return;
+      }
+      const query = targetAgent
+        ? `?tab=agents&agent=${encodeURIComponent(targetAgent.id)}`
+        : "";
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/settings/skills${query}`,
+      );
+    },
+    [
+      directAgentPeer,
+      members.items,
+      navigate,
+      navigation,
+      openPanelTab,
+      tenantId,
+    ],
+  );
 
   const openTeachTaskFromComposer = useRoomTeachTask(
     roomId,
@@ -629,7 +672,7 @@ export function RoomChatComposerSection({
         title: t(composerMessages.slashSkillsTitle),
         description: t(composerMessages.slashSkillsDescription),
         hint: t(composerMessages.slashSkillsHint),
-        icon: SparklesIcon,
+        icon: Layers01Icon,
         keywords: ["skills", "skill", "manage", "upload", "library", "install"],
         onSelect: () => openManageSkills(),
       },

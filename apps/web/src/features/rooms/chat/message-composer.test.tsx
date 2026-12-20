@@ -2267,10 +2267,17 @@ describe("MessageComposer", () => {
       screen.getByRole("listbox", { name: "Skills for Reviewer" }),
     ).toBeVisible();
     // Both Skills (Custom, Local, Built-in) and Room actions (/btw with shortcut, /jury, /skills) are visible.
-    expect(
-      screen.getByRole("option", { name: /review-changes/i }),
-    ).toBeVisible();
-    expect(screen.getByRole("option", { name: /architect/i })).toBeVisible();
+    const reviewOption = screen.getByRole("option", {
+      name: /review-changes/i,
+    });
+    expect(reviewOption).toBeVisible();
+    // Desktop left column surfaces a 1-line description summary instead of repeating the slug.
+    expect(reviewOption).toHaveTextContent("Review diffs in the repository.");
+    const architectOption = screen.getByRole("option", { name: /architect/i });
+    expect(architectOption).toBeVisible();
+    expect(architectOption).toHaveTextContent(
+      "Sketch types and architecture before coding.",
+    );
     expect(screen.getByRole("option", { name: /digest/i })).toBeVisible();
     const btwOption = screen.getByRole("option", { name: /\/btw/i });
     expect(btwOption).toHaveTextContent("Side Cabin");

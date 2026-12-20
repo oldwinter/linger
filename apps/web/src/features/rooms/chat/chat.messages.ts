@@ -46,6 +46,7 @@ export const chatMessages = defineMessages("chat", {
   notSent: "Not sent",
   // File and Document attachments.
   openFile: "Open {name}",
+  inspectSkill: "Inspect Skill {name}",
   previewFile: "Preview {name}",
   fileUnavailable: "{name} is unavailable",
   loadingFile: "Loading {name}",

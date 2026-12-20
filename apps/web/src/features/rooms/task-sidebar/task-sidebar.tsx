@@ -775,6 +775,7 @@ function MountedPanelTab({
           actor={actor}
           hidden={hidden || activityOpen}
           initialTab={tab.agentInfoTab}
+          initialTabRequestId={tab.agentInfoTabRequestId}
           roomId={roomId}
           tenantId={tenantId}
         />

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   hasSingleWakeableAgentForCompose,
+  resolveRoomSkillsDrawerAgent,
   shouldWarnNoAgentMention,
   shouldWarnNoAgentMentionInThread,
 } from "./room-chat-composer-section";
@@ -141,5 +142,66 @@ describe("hasSingleWakeableAgentForCompose", () => {
         memberAgentTypes: ["anotherme", "anotherme"],
       }),
     ).toBe(false);
+  });
+});
+
+describe("resolveRoomSkillsDrawerAgent", () => {
+  const human = {
+    display_name: "Jenny",
+    id: "actor-jenny",
+    kind: "human" as const,
+    tenant_id: "tenant-1",
+  };
+  const codex = {
+    display_name: "Codex",
+    id: "actor-codex",
+    kind: "agent" as const,
+    tenant_id: "tenant-1",
+  };
+  const reviewer = {
+    display_name: "Reviewer",
+    id: "actor-reviewer",
+    kind: "agent" as const,
+    tenant_id: "tenant-1",
+  };
+
+  it("prefers an explicitly scoped Agent over Room defaults", () => {
+    expect(
+      resolveRoomSkillsDrawerAgent({
+        directAgentPeer: codex,
+        roomMembers: [{ actor: human }, { actor: codex }, { actor: reviewer }],
+        scopedAgent: reviewer,
+      }),
+    ).toEqual(reviewer);
+  });
+
+  it("uses the direct peer Agent in a Direct Room", () => {
+    expect(
+      resolveRoomSkillsDrawerAgent({
+        directAgentPeer: codex,
+        roomMembers: [{ actor: human }, { actor: codex }],
+      }),
+    ).toEqual(codex);
+  });
+
+  it("uses the sole Agent member in a single-Agent collaboration Room", () => {
+    expect(
+      resolveRoomSkillsDrawerAgent({
+        roomMembers: [{ actor: human }, { actor: reviewer }],
+      }),
+    ).toEqual(reviewer);
+  });
+
+  it("returns undefined when no Agent or multiple ambiguous Agents are present", () => {
+    expect(
+      resolveRoomSkillsDrawerAgent({
+        roomMembers: [{ actor: human }],
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveRoomSkillsDrawerAgent({
+        roomMembers: [{ actor: human }, { actor: codex }, { actor: reviewer }],
+      }),
+    ).toBeUndefined();
   });
 });

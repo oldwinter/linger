@@ -16,12 +16,14 @@ export const skillsMessages = defineMessages("skills", {
   // Library search & filters.
   searchPlaceholder: "Search Skills by name, description, or ID…",
   searchLabel: "Search Skills",
+  libraryFilterLabel: "Filter Library Skills",
   filterAll: "All",
   filterCustom: "Custom",
-  filterBuiltin: "Built-in",
+  filterPlatformLibrary: "Platform library",
+  filterBuiltin: "Default built-in",
   scopePersonal: "Personal",
   scopeWorkspace: "Workspace",
-  scopePlatform: "Built-in",
+  scopePlatform: "Default built-in",
   scopePlatformLibrary: "Platform library",
   availabilityDisabled: "Disabled",
   boundAgentsCount: {
@@ -56,8 +58,17 @@ export const skillsMessages = defineMessages("skills", {
   editSkillMd: "Edit SKILL.md",
   editingSkillMdHint:
     "Saving publishes a new immutable SemVer version and updates the bound Agent atomically.",
+  editingBindTargetNotice:
+    "Saving publishes a new version and binds it to {agent}.",
   editingSharedSkillForkNotice:
     "Saving creates and binds a private version for you without changing the shared original.",
+  editRequiresOwnedAgentHint:
+    "Create or own an Agent first to edit and publish new versions.",
+  selectEditTargetTitle: "Choose a target Agent",
+  selectEditTargetDescription:
+    "/{name} is not bound to any Agent yet. Select a target Agent to save and bind the new version.",
+  selectEditTargetListLabel: "Target Agent",
+  continueToEditButton: "Continue to edit",
   publishNewVersion: "Publish new version",
   publishing: "Publishing…",
   cancelEdit: "Cancel",
@@ -71,13 +82,20 @@ export const skillsMessages = defineMessages("skills", {
   packageFilesHeading: "Package files",
   assignedAgentsHeading: "Assigned Agents",
   assignedAgentsHint:
-    "Bind, toggle, or remove this Skill per Agent. Changes take effect on the Agent's next Run.",
+    "Toggle to bind or pause this Skill per Agent. Changes take effect on the Agent's next Run.",
   noOwnedAgents: "You do not have any Agents to assign this Skill to yet.",
   builtinAlwaysEnabledHint:
     "Built-in platform Skills are always active on eligible Agents and cannot be removed.",
   statusEnabled: "Enabled",
   statusDisabled: "Disabled",
   statusNotBound: "Not bound",
+  bindAndEnableAgentSwitch: "Enable /{skill} for {agent}",
+  disableAgentSwitch: "Disable /{skill} for {agent}",
+  removeSkillFromAgentAction: "Remove /{skill} from {agent}",
+  unbindFromAgentConfirmTitle: "Remove /{skill} from {agent}?",
+  unbindFromAgentConfirmDescription:
+    "{agent} will stop using this Skill on its next Run. The Skill remains available in your Library.",
+  selectAgentTabsLabel: "Select Agent",
   bindAction: "Bind",
   enableAction: "Enable",
   disableAction: "Disable",
@@ -222,4 +240,12 @@ export const skillsMessages = defineMessages("skills", {
   riskExecutables: "Contains executables",
   showExcerpt: "Preview SKILL.md",
   hideExcerpt: "Hide preview",
+
+  // Chat /skill chip read-only modal.
+  modalReadOnlyVersionDescription: "Read-only Skill preview · v{version}",
+  modalReadOnlyDescription: "Read-only Skill preview",
+  modalUnavailableTitle: "Skill details are not available here",
+  modalUnavailableDescription:
+    "This Skill may be inherited locally on your computer or no longer published in this workspace. Open the Agent's Skills tab to view installed and local Skills.",
+  modalOpenAgentDrawerAction: "Open Agent Skills",
 });

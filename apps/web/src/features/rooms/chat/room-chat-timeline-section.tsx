@@ -16,7 +16,7 @@ import type {
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { useRoomOutletContext } from "../room-connectivity";
+import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
 
@@ -27,6 +27,10 @@ import {
 } from "./earlier-conversation";
 import { formatMessageTime, timelineMessages } from "./message-grouping";
 import { JumpToLatestButton } from "./jump-to-latest-button";
+import {
+  MessageSkillOpenProvider,
+  type MessageSkillReference,
+} from "./message-markdown";
 import { MessageTimeline } from "./message-timeline";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
@@ -65,6 +69,10 @@ const RoomActionReceiptCollector = lazy(async () => ({
     .RoomActionReceiptCollector,
 }));
 
+const LazySkillReferenceModal = lazy(
+  () => import("@/features/skills/skill-reference-modal"),
+);
+
 interface RoomChatTimelineSectionProps {
   canStart: boolean;
   actions: RoomChatTimelineActions;
@@ -84,7 +92,8 @@ export function RoomChatTimelineSection({
   const translation = useTranslation();
   const { t } = translation;
   const interfaceMode = useInterfaceMode();
-  const { onForkToSideChat, onSaveHelperSnippet } = useRoomOutletContext();
+  const { onForkToSideChat, onSaveHelperSnippet, openPanelTab } =
+    useRoomOutletContext();
   const {
     actorItems,
     client,
@@ -93,6 +102,7 @@ export function RoomChatTimelineSection({
     linkedMessageId,
     members,
     messages,
+    navigate,
     navigation,
     room,
     setCreateIssueMessage,
@@ -131,6 +141,17 @@ export function RoomChatTimelineSection({
     workItemInspection?.roomId === room.id ? workItemInspection.item : null;
   const inspectWorkItem = (item: TeamHubWorkItem) =>
     setWorkItemInspection({ item, roomId: room.id });
+  const [skillInspection, setSkillInspection] = useState<{
+    readonly roomId: string;
+    readonly skill: MessageSkillReference;
+  } | null>(null);
+  const inspectedSkill =
+    skillInspection?.roomId === room.id ? skillInspection.skill : null;
+  const onOpenSkill = useCallback(
+    (skill: MessageSkillReference) =>
+      setSkillInspection({ roomId: room.id, skill }),
+    [room.id],
+  );
   const earlierEnd = earlierConversationEnd(presentedMessages, asOf);
   const visibleMessages = useMemo(
     () =>
@@ -215,6 +236,44 @@ export function RoomChatTimelineSection({
       }
     },
     [actorItems, navigation],
+  );
+  const handleOpenSkillAgentDrawer = useCallback(
+    (targetActorId?: string) => {
+      const targetAgent =
+        (targetActorId
+          ? actorItems.find(
+              (candidate) =>
+                candidate.id === targetActorId && candidate.kind === "agent",
+            )
+          : undefined) ??
+        directAgentPeer ??
+        (() => {
+          const roomAgents = members.items
+            .map((member) => member.actor)
+            .filter((actor) => actor.kind === "agent");
+          return roomAgents.length === 1 ? roomAgents[0] : undefined;
+        })();
+      if (targetAgent && openPanelTab !== noopOpenPanelTab) {
+        navigation.openAgentInfo(targetAgent, "skills");
+        return;
+      }
+      const query = inspectedSkill?.skillId
+        ? `?tab=library&skill=${encodeURIComponent(inspectedSkill.skillId)}`
+        : "";
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/settings/skills${query}`,
+      );
+    },
+    [
+      actorItems,
+      directAgentPeer,
+      inspectedSkill?.skillId,
+      members.items,
+      navigate,
+      navigation,
+      openPanelTab,
+      tenantId,
+    ],
   );
   const onEarlierConversation = useMemo(
     () =>
@@ -351,121 +410,137 @@ export function RoomChatTimelineSection({
           rewound
         />
       ) : null}
-      <RoomTimelineViewport
-        agentComputerByActorId={agentComputerByActorId}
-        agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
-        agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
-        awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
-        emptyState={
-          showDirectEmptyWorkItems && directAgentPeer ? (
-            <Suspense fallback={null}>
-              <LazyDirectRoomWorkItemsEmptyState
-                activeItems={directRoomWorkItems.active}
-                onInspect={inspectWorkItem}
-                peer={directAgentPeer}
-                recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
+      <MessageSkillOpenProvider onOpenSkill={onOpenSkill}>
+        <RoomTimelineViewport
+          agentComputerByActorId={agentComputerByActorId}
+          agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
+          agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
+          awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
+          emptyState={
+            showDirectEmptyWorkItems && directAgentPeer ? (
+              <Suspense fallback={null}>
+                <LazyDirectRoomWorkItemsEmptyState
+                  activeItems={directRoomWorkItems.active}
+                  onInspect={inspectWorkItem}
+                  peer={directAgentPeer}
+                  recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
+                />
+              </Suspense>
+            ) : (
+              <MessageTimelineEmptyState
+                helper={
+                  showHelperIntro ? actions.directAgentRegistration : undefined
+                }
+                members={emptyStateMembers}
+                onSelectStarterPrompt={
+                  canStart ? onSelectStarterPrompt : undefined
+                }
               />
-            </Suspense>
-          ) : (
-            <MessageTimelineEmptyState
-              helper={
-                showHelperIntro ? actions.directAgentRegistration : undefined
-              }
-              members={emptyStateMembers}
-              onSelectStarterPrompt={
-                canStart ? onSelectStarterPrompt : undefined
-              }
-            />
-          )
-        }
-        onEarlierConversation={onEarlierConversation}
-        onJumpToLatest={onJumpToLatest}
-        actorDisplayNames={actions.actorDisplayNames}
-        canLoadOlder={messages.hasNextPage}
-        currentActorId={currentActorId}
-        directAgentPeer={directAgentPeer}
-        directPeerId={room.kind === "direct" ? room.direct_peer?.id : undefined}
-        documentTitles={documentTitles}
-        documentMetadata={documentMetadata}
-        loadingDocumentIds={loadingDocumentIds}
-        initialScrollReady={timeline.initialScrollReady}
-        loadingOlder={messages.isFetchingNextPage}
-        linkedSource={linkedSource}
-        messages={visibleMessages}
-        messagesArriving={onboarding.messagesHeld}
-        settledLiveReplyMessageIds={settledLiveReplyMessageIds}
-        voiceLiveDraft={voiceLiveDraft ?? undefined}
-        voiceLiveReplies={voiceLiveReplies}
-        redeliverRoomRun={dock.redeliverRoomRun}
-        resumeRoomRun={dock.resumeRoomRun}
-        runStatuses={conversation.streamingRunStatuses}
-        runtimePresentationEventsByRunStatusId={
-          agentStreaming.runtimePresentationEventsByRunStatusId
-        }
-        scopeKey={dock.scopeKey}
-        terminalNotice={terminalNotice}
-        waitingDecisionSince={dock.waitingDecisionSince}
-        mentionableActorIds={isChannelRoom ? undefined : mentionableActorIds}
-        memberActorIds={memberActorIds}
-        onCancel={delivery.cancelMessage}
-        onCardDecision={actions.timelineActions.onCardDecision}
-        onCloseLinkedSource={navigation.closeLinkedMessage}
-        onToggleReaction={
-          isChannelRoom ? undefined : conversation.toggleReaction
-        }
-        onTogglePin={conversation.togglePin}
-        pinnedMessageIds={conversation.pinnedMessageIds}
-        actorKinds={actions.actorKinds}
-        onCreateIssueMessage={setCreateIssueMessage}
-        onForkToSideChat={onForkToSideChat}
-        onForwardMessage={setForwardMessage}
-        onSaveToHelper={onSaveToHelper}
-        onMentionAuthor={isChannelRoom ? undefined : interactions.mentionAuthor}
-        onOpenMessageFile={navigation.openMessageFile}
-        onOpenArtifact={navigation.previewArtifact}
-        onOpenProfile={actions.openActorProfile}
-        onOpenAgentActivity={onOpenAgentActivity}
-        onOpenDirectChat={actions.openDirectChat}
-        onOpenUrl={actions.timelineActions.onOpenUrl}
-        onOpenThread={isChannelRoom ? undefined : navigation.openThread}
-        onReply={isChannelRoom ? undefined : interactions.replyToMessage}
-        onQuickFollowUp={isChannelRoom ? undefined : onQuickFollowUp}
-        onReplyWithQuote={
-          // A structured reply already stages the same Message as context, so
-          // the quote action steps aside rather than stacking a second strip.
-          isChannelRoom || interactions.selectedContextMessages.length
-            ? undefined
-            : interactions.stageQuoteReply
-        }
-        onRestoreToDraft={onRestoreToDraft}
-        onRetry={delivery.retryMessage}
-        pendingMessages={conversation.pendingMessages}
-        presentations={actions.resolvedPresentations}
-        selectedContextMessageIds={selectedContextMessageIds}
-        tenantId={tenantId}
-        workspaceAgentIds={actions.workspaceAgentIds}
-        focusedMessageId={linkedInTimeline ? linkedMessageId : undefined}
-        focusedMessageHighlight={
-          linkedInTimeline ? navigation.linkedMessageHighlight : undefined
-        }
-        focusedMessageNonce={navigation.linkedJumpNonce}
-        linkedSourceHighlight={
-          !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
-        }
-        onJumpToUnread={timeline.jumpToUnreadDivider}
-        showUnreadJump={shouldShowRoomUnreadJump({
-          awayFromLatest: timeline.awayFromLatest,
-          dividerVisible: timeline.unreadDividerVisible,
-          hasUnreadDivider: unreadDividerIndex !== undefined,
-          initialScrollReady: timeline.initialScrollReady,
-        })}
-        unreadDividerIndex={unreadDividerIndex}
-        unreadDividerRef={timeline.unreadDividerRef}
-        viewportOnScroll={viewportOnScroll}
-        viewportRef={timeline.timelineRef}
-        voiceCallSummaries={voiceCallSummaries}
-        meetingCompanionRecaps={roomMeetingRecaps}
-      />
+            )
+          }
+          onEarlierConversation={onEarlierConversation}
+          onJumpToLatest={onJumpToLatest}
+          actorDisplayNames={actions.actorDisplayNames}
+          canLoadOlder={messages.hasNextPage}
+          currentActorId={currentActorId}
+          directAgentPeer={directAgentPeer}
+          directPeerId={
+            room.kind === "direct" ? room.direct_peer?.id : undefined
+          }
+          documentTitles={documentTitles}
+          documentMetadata={documentMetadata}
+          loadingDocumentIds={loadingDocumentIds}
+          initialScrollReady={timeline.initialScrollReady}
+          loadingOlder={messages.isFetchingNextPage}
+          linkedSource={linkedSource}
+          messages={visibleMessages}
+          messagesArriving={onboarding.messagesHeld}
+          settledLiveReplyMessageIds={settledLiveReplyMessageIds}
+          voiceLiveDraft={voiceLiveDraft ?? undefined}
+          voiceLiveReplies={voiceLiveReplies}
+          redeliverRoomRun={dock.redeliverRoomRun}
+          resumeRoomRun={dock.resumeRoomRun}
+          runStatuses={conversation.streamingRunStatuses}
+          runtimePresentationEventsByRunStatusId={
+            agentStreaming.runtimePresentationEventsByRunStatusId
+          }
+          scopeKey={dock.scopeKey}
+          terminalNotice={terminalNotice}
+          waitingDecisionSince={dock.waitingDecisionSince}
+          mentionableActorIds={isChannelRoom ? undefined : mentionableActorIds}
+          memberActorIds={memberActorIds}
+          onCancel={delivery.cancelMessage}
+          onCardDecision={actions.timelineActions.onCardDecision}
+          onCloseLinkedSource={navigation.closeLinkedMessage}
+          onToggleReaction={
+            isChannelRoom ? undefined : conversation.toggleReaction
+          }
+          onTogglePin={conversation.togglePin}
+          pinnedMessageIds={conversation.pinnedMessageIds}
+          actorKinds={actions.actorKinds}
+          onCreateIssueMessage={setCreateIssueMessage}
+          onForkToSideChat={onForkToSideChat}
+          onForwardMessage={setForwardMessage}
+          onSaveToHelper={onSaveToHelper}
+          onMentionAuthor={
+            isChannelRoom ? undefined : interactions.mentionAuthor
+          }
+          onOpenMessageFile={navigation.openMessageFile}
+          onOpenArtifact={navigation.previewArtifact}
+          onOpenProfile={actions.openActorProfile}
+          onOpenAgentActivity={onOpenAgentActivity}
+          onOpenDirectChat={actions.openDirectChat}
+          onOpenUrl={actions.timelineActions.onOpenUrl}
+          onOpenThread={isChannelRoom ? undefined : navigation.openThread}
+          onReply={isChannelRoom ? undefined : interactions.replyToMessage}
+          onQuickFollowUp={isChannelRoom ? undefined : onQuickFollowUp}
+          onReplyWithQuote={
+            // A structured reply already stages the same Message as context, so
+            // the quote action steps aside rather than stacking a second strip.
+            isChannelRoom || interactions.selectedContextMessages.length
+              ? undefined
+              : interactions.stageQuoteReply
+          }
+          onRestoreToDraft={onRestoreToDraft}
+          onRetry={delivery.retryMessage}
+          pendingMessages={conversation.pendingMessages}
+          presentations={actions.resolvedPresentations}
+          selectedContextMessageIds={selectedContextMessageIds}
+          tenantId={tenantId}
+          workspaceAgentIds={actions.workspaceAgentIds}
+          focusedMessageId={linkedInTimeline ? linkedMessageId : undefined}
+          focusedMessageHighlight={
+            linkedInTimeline ? navigation.linkedMessageHighlight : undefined
+          }
+          focusedMessageNonce={navigation.linkedJumpNonce}
+          linkedSourceHighlight={
+            !linkedInTimeline ? navigation.linkedMessageHighlight : undefined
+          }
+          onJumpToUnread={timeline.jumpToUnreadDivider}
+          showUnreadJump={shouldShowRoomUnreadJump({
+            awayFromLatest: timeline.awayFromLatest,
+            dividerVisible: timeline.unreadDividerVisible,
+            hasUnreadDivider: unreadDividerIndex !== undefined,
+            initialScrollReady: timeline.initialScrollReady,
+          })}
+          unreadDividerIndex={unreadDividerIndex}
+          unreadDividerRef={timeline.unreadDividerRef}
+          viewportOnScroll={viewportOnScroll}
+          viewportRef={timeline.timelineRef}
+          voiceCallSummaries={voiceCallSummaries}
+          meetingCompanionRecaps={roomMeetingRecaps}
+        />
+      </MessageSkillOpenProvider>
+      {inspectedSkill ? (
+        <Suspense fallback={null}>
+          <LazySkillReferenceModal
+            onClose={() => setSkillInspection(null)}
+            onOpenAgentSkills={handleOpenSkillAgentDrawer}
+            skill={inspectedSkill}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
       {inspectedWorkItem ? (
         <Suspense fallback={null}>
           <LazyDirectRoomWorkItemInspector

@@ -1,13 +1,15 @@
 import {
+  FileCodeIcon,
   LaptopIcon,
+  Layers01Icon,
   MagicWand01Icon,
   Settings01Icon,
-  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import { useLayoutEffect, useRef } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { formatLocalSkillRuntimeLabel } from "@/features/skills/skill-frontmatter";
+import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
@@ -57,8 +59,8 @@ function skillFilterLabel(
 
 function skillRowIcon(source: MessageSkillSource | undefined) {
   if (source === "local") return LaptopIcon;
-  if (source === "builtin") return MagicWand01Icon;
-  return SparklesIcon;
+  if (source === "builtin") return Layers01Icon;
+  return FileCodeIcon;
 }
 
 /**
@@ -86,7 +88,7 @@ export function ComposerSlashMenu({
   availableSources: readonly SkillSourceFilter[];
   items: readonly SlashPickerItem[];
   listId: string;
-  onManageSkills?: () => void;
+  onManageSkills?: (scopedAgent?: TeamHubActorRef | null) => void;
   onSelectCommand: (command: ComposerSlashCommand) => void;
   onSelectSkill: (skill: MessageSkillOption) => void;
   onSelectionChange: (index: number) => void;
@@ -224,7 +226,7 @@ export function ComposerSlashMenu({
           ) : (
             <>
               <span className="grid size-5 shrink-0 place-items-center rounded bg-app-surface-soft text-app-ink">
-                <Icon icon={SparklesIcon} size={13} />
+                <Icon icon={Layers01Icon} size={13} />
               </span>
               <span className="min-w-0 truncate text-xs font-medium text-app-ink">
                 {t(composerMessages.skillsAndCommands)}
@@ -368,19 +370,16 @@ export function ComposerSlashMenu({
                         <span className="truncate font-mono text-xs font-semibold text-app-ink">
                           {token}
                         </span>
-                        <span className="shrink-0 rounded-full border border-border/70 bg-app-surface-soft px-1.5 py-0 text-[10px] font-medium text-app-muted">
-                          {badge}
-                        </span>
-                      </span>
-                      <span className="mt-0.5 flex items-center gap-1.5 text-[12px] text-app-subtle">
-                        <span className="truncate">{skill.name}</span>
                         {showAgentChip ? (
-                          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-app-surface-soft px-1 py-0 text-[10px] text-app-muted">
+                          <span className="inline-flex shrink-0 items-center rounded bg-app-surface-soft px-1 py-0 text-[10px] text-app-muted">
                             @{skill.agent.display_name}
                           </span>
                         ) : null}
+                        <span className="ml-auto shrink-0 rounded-full border border-border/70 bg-app-surface-soft px-1.5 py-0 text-[10px] font-medium text-app-muted">
+                          {badge}
+                        </span>
                       </span>
-                      <span className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-app-subtle sm:hidden">
+                      <span className="mt-0.5 block truncate text-[12px] leading-4 text-app-subtle">
                         {skill.description || t(composerMessages.noDescription)}
                       </span>
                     </span>
@@ -501,7 +500,7 @@ export function ComposerSlashMenu({
         {onManageSkills ? (
           <button
             className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium text-app-ink transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover"
-            onClick={onManageSkills}
+            onClick={() => onManageSkills(scopedAgent)}
             onMouseDown={(event) => event.preventDefault()}
             type="button"
           >

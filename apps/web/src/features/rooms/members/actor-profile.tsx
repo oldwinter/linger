@@ -249,6 +249,7 @@ function AgentProfileDialogGroup({
 interface AgentProfileContentProps {
   actor: TeamHubActor;
   initialTab?: AgentInfoTab;
+  initialTabRequestId?: number;
   onAfterDelete?: () => void;
   roomId?: string;
   tenantId: string;
@@ -270,6 +271,7 @@ function useAgentProfileData(client: TeamHubClient, tenantId: string) {
 export function AgentProfileContent({
   actor,
   initialTab,
+  initialTabRequestId,
   onAfterDelete,
   roomId,
   tenantId,
@@ -384,6 +386,7 @@ export function AgentProfileContent({
       canEditIdentity={canEditAvatar}
       canEditName={canEditName && !agentBusy}
       initialTab={initialTab}
+      initialTabRequestId={initialTabRequestId}
       nameBusy={updateAgent.isPending}
       nameError={updateAgent.error?.message}
       onSaveName={(name) => updateAgent.mutateAsync({ name })}
