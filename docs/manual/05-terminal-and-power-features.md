@@ -1,6 +1,6 @@
 # 05 · 集成终端、跨设备协同与进阶能力
 
-本章涵盖 LingerX 的高频进阶工作台能力，包括 **Herdr Core 集成终端与 Git Worktree 审查**、**多设备 LAN/Tailscale Hub 与 Compute Mesh 算力协同**、**Android 伴侣端与外部消息通道**、**LingerX Companion（零知识 E2EE 同步、盲中继与托管知识花园）**、**本地可读镜像与时光机回滚**、**智能体导入导出迁移**、**`linger://` 深度链接协议**、**核心模块生命周期开关（Core Modules）**、**Labs 实验开关（含声景与远方电波 World Radio）** 以及 **企业内网安全 AI 工作台**。
+本章涵盖 LingerX 的高频进阶工作台能力，包括 **Herdr Core 集成终端与 Git Worktree 审查**、**多设备 LAN/Tailscale Hub 与 Compute Mesh 算力协同**、**Android 伴侣端（含端侧原生大模型与 Phone Pi 共存）与原生 Swift iOS 伴侣端**、**6 大外部消息通道**、**LingerX Companion（零知识 E2EE 同步、盲中继与托管知识花园）**、**本地可读镜像与时光机回滚**、**智能体导入导出迁移**、**`linger://` 深度链接协议**、**Evolution Atlas 进化星图（含次版本演示视频影院）**、**核心模块生命周期开关（Core Modules）**、**Labs 实验开关（含声景与远方电波 World Radio）** 以及 **企业内网安全 AI 工作台**。
 
 ## HerdrCore集成终端与工作树审查
 
@@ -74,24 +74,45 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 
 Android Mobile App 现在使用统一的 Graphite 工作区布局。顶部保留搜索与电脑切换，底部提供 **Messages、Live、Work、Library、More** 入口；**More** 集中连接状态、助手、任务、语音与可搜索设置。待处理请求可以直接回到原消息，Library 先打开文件列表，Live 显示运行概览。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
 
-### 外部消息通道（WeChat 与 macOS iMessage）
+### Android 原生端侧模型与手机 Pi 助手
 
-前往 **Settings › Channels**（`/t/:tenantId/settings/channels`），可将外部聊天通道桥接到 Another Me（每个通道在独立房间中与 Another Me 对话）：
+除连接桌面主机外，Android 版 LingerX 现已内置 **原生端侧大模型离线对话（LiteRT-LM）**，并与已配对的电脑主机完全共存：
+
+- **三处快捷入口与零预置权重**：无需先配对电脑即可在连接页点击 **先在手机本机离线对话**，或在会话列表顶部卡片、**More › 本机端侧模型 / Edge AI** 中打开。APK 不捆绑模型权重，按需从 **Hugging Face** 或 **`hf-mirror.com`** 下载 `.litertlm` 端侧模型（内置精选目录包含 `Qwen3-4B-Instruct-2507`、`Qwen3-1.7B`、`Qwen3-0.6B`、`Gemma 4 E2B` 与 `Gemma 4 E4B`），或直接导入手机本地 `.litertlm` 文件，支持断点暂停/继续下载与删除清理。
+- **硬件适配与纯本机隐私边界**：支持 **Auto（优先 GPU，初始化失败自动回退 CPU）/ GPU / CPU / NPU（实验）** 加速器选择、上下文长度调节、思考过程折叠展示以及可选的**本机安全小工具**（离线读取时间、电量内存与检索本地缓存消息）；所有离线对话仅存手机本机，不会写入桌面同步记录，全程零数据出网。
+- **三种本机执行后端与 Phone Pi Agent 共存**：在进阶设置中除 `LiteRT-LM` 端侧引擎外，还支持接入本机 `127.0.0.1` OpenAI 兼容模型服务，或通过仓内零依赖脚本 `mobile/scripts/android-pi-bridge.mjs` 桥接 Termux 中运行的 **手机本机 Pi 助手**（实时查看工具执行状态）。同时提供默认关闭的 **应用内模型共享服务**（严格仅绑定 `127.0.0.1`、丢弃非回环连接并强制常量时间 Bearer Token 鉴权），让 Termux Pi 直接复用 LingerX 已加载的单个模型权重，避免 12 GB 内存手机因重复加载触发 OOM。
+
+### 原生 Swift iOS 伴侣端
+
+仓库 `mobile/ios/` 现已合入完整的原生 **Swift 6 / SwiftUI iOS 客户端**（支持 **iOS 17.0+** 的 iPhone 与 iPad，Bundle ID `dev.oldwinter.lingerx.ios` 及小组件扩展 `dev.oldwinter.lingerx.ios.widgets`，复用同一套 Go `LingerCore.xcframework` 核心）：
+
+- **已完成 Waves 1–9 功能对齐**：覆盖 Graphite 视觉与双界面模式、多主机配对与隔离、Face ID / Touch ID 应用锁、房间流式 Markdown 与附件、14+1 类决策卡片与外发草稿核对、Live Ops 运行观察与算力遥测、Work Center / Automations 编辑与历史 / My Helpers 管理、Library / 文档 / 个人 Wiki / 全局搜索 / Herdr 终端与工作区 Diff、LiveKit 实时语音 / QuickTalk / 通勤简报 / World Radio / 置顶卡片、深度设置与搜索，以及 WidgetKit 桌面小组件、Live Activities 实时活动、App Intents、Share Intake 与 APNs 推送桥接。
+- **当前分发定位**：上述全部能力均已在 `main` 分支源码落地并通过模拟器验证闭环；由于 Apple Developer 团队签名与中继 APNs `.p8` 凭据属于外部发版配置，GitHub Releases 暂未提供预签名 IPA 或公开 TestFlight，目前需在 macOS（Xcode 16+）上通过 `mobile/ios/Makefile`（`make core && make gen`）从源码自行签名构建。
+
+### 外部消息通道（WeChat、iMessage、Feishu、Slack、Telegram、Discord）
+
+前往 **Settings › Channels**（`/t/:tenantId/settings/channels`），可将以下 **6 种外部个人 IM 通道**桥接到 Another Me（每个通道在独立房间中与 Another Me 对话，凭证均加密存于本机且保存后不再明文回显；开启 **Air-Gapped Mode** 后全部自动显示 `Paused (Air-Gapped)` 暂停收发）：
 
 - **WeChat**：通过扫码配对（必要时输入微信内验证码）将微信账号连接到 Another Me，支持随时重连或断开。
 - **iMessage（仅 macOS 桌面端）**：
   - 为避免自发自收循环，**需要在该 Mac 的「信息」应用中登录一个专用的独立 Apple ID** 作为 Another Me 的收发账号。
   - 引导会自动下载校验 `imsg` 组件并提示授予 **Full Disk Access** 与 **控制「信息」应用（Automation）** 权限。
   - 支持扫码发验证码或手动添加白名单号码/邮箱（最多 10 个发件人，Another Me 仅读取白名单发来的消息）。
+- **Feishu / Lark（飞书 / 国际版 Lark，纯出站长连接）**：无需公网 Webhook 或反向代理，支持切换 **Feishu China（`feishu.cn`）** 与 **Lark Global（`larksuite.com`）** 区域。在开放平台创建企业自建应用并开启 Bot 能力、配置 **App ID** 与 **App Secret**、在事件与回调中启用**使用长连接接收事件**（订阅 `im.message.receive_v1` 与 `card.action.trigger`），测试保存后在私聊向机器人发送一次性 6 位配对码即可锁定拥有者账号（已加固交互卡片回调生命周期与重试保护）。
+- **Slack（Socket Mode 纯出站个人 IM）**：无需公网域名。设置向导内置一键 **Copy App Manifest JSON** 创建应用并开启 **Socket Mode**，填入 **App-Level Token（`xapp-…`）** 与 **Bot Token（`xoxb-…`）**，测试保存后在 Slack 私聊向机器人发送 6 位一次性配对码锁定拥有者账号（具备卡片 WAL 与媒体边界护栏，支持随时重配、更换 Token 或断开清理）。
+- **Telegram / Discord**：各自提供 3 步引导向导，粘贴 Bot Token（Discord 须在 Developer Portal 开启 **Message Content Intent**）后通过私聊发送一次性 6 位配对码绑定私密机器人。
 
-### Chrome 浏览器扩展与 Bean 语音硬件
+### Chrome 浏览器扩展、语音通话与 Bean 语音硬件
 
 - **Chrome 扩展（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，让授权助手直接在你现有的浏览器会话中协作（无需重复登录）。可在 **Settings › Computers** 中连接与管理。
-- **语音设置与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制与朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。
+- **语音设置、Standard Live 超时优化与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制与朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。Standard Live 语音模式的单轮模型等待超时已放宽至 **45 秒**以保护较慢回复不被误断，并按识别出的主要语音语种时长自动选用对应语言的超时提示。
 
 ### Open Kitchen 浏览器协作与人工接管
 
-当助手需要在隔离浏览器中操作网页时，房间运行区会显示 **Open Kitchen** 实时视口。你可以看到经过脱敏的域名、页面标题、光标和当前步骤，并在遇到登录、二维码、验证码、Passkey 或双重验证时点击 **Take Over**，在隔离窗口中完成这一步后点击 **Hand Back** 让助手继续。Open Kitchen 不会绕过验证，也不会把 Cookie 或完整 URL 展示给房间。**Stop** 会取消当前操作并关闭隔离标签页。前往 **Settings › Computers** 可逐站退出登录或清除隔离浏览器会话。打开 Air-Gapped Mode 后，外部浏览会被阻断并记录为 0 B。
+当助手需要在隔离浏览器中操作网页时，房间运行区会显示 **Open Kitchen** 实时视口。你可以看到经过脱敏的域名、页面标题、光标和当前步骤，并在遇到登录、二维码、验证码、Passkey 或双重验证时点击 **Take Over**，在隔离窗口中完成这一步后点击 **Hand Back** 让助手继续：
+
+- **平静计时器与交接备注**：等待与接管期间显示低调的耗时指示（`Waiting · {elapsed}` / `Your turn · {elapsed}`）与累计接管次数徽章；归还控制权前可点 **Add a quick note** 附带简短说明（**Hand back with note**）告知助手你刚完成的操作。
+- **隐私边界与异常恢复**：Open Kitchen 不会绕过验证，也不会把 Cookie 或完整 URL 展示给房间。若隔离浏览器意外中断，界面会给出明确恢复卡（**Check again** / **Dismiss**）；**Stop** 会取消当前操作并关闭隔离标签页。前往 **Settings › Computers** 可逐站退出登录或清除隔离浏览器会话。打开 Air-Gapped Mode 后，外部浏览会被阻断并记录为 0 B。
 
 ## LingerXCompanion零知识同步与远程接入
 
@@ -180,10 +201,11 @@ LingerX Desktop 同时注册了 `lingerx://` 与 `linger://` 深度链接协议�
 
 ## EvolutionAtlas进化星图
 
-在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图：
+在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图（现已同步至 **`v0.11.0`**）：
 
 - 以 5 个演进纪元（`Genesis / Silicon / Airlock / Craft / Horizon`）与 6 条能力谱系（`Sovereignty / Craft / Orchestration / Workbench / Knowledge / Horizon`，支持数字键 `1`–`6` 快捷聚焦）直观呈现 LingerX 从分叉起点至今的全部真实里程碑，并严格区分已发布版本（`released`）、当前 `main` 已合入（`on_main`）与开发中方向（`horizon`）。
 - 点击任意节点可查看关联的 PR/提交因果脉络，并可直接点击按钮跳转到对应真实功能页面或实验室设置。
+- **次版本演示视频影院（Release Film Theater）与 R2 按需代理网关**：演进主轴刻度与版本详情抽屉现已集成 **`v0.1.0` 至 `v0.11.0`** 的次版本演示影片入口，点击即可在影院弹窗中观看。在桌面端，影片由本机 `local-daemon` 内置的 **R2 按需代理网关**（仅绑定 `127.0.0.1`，单影片上限 64 MiB，支持环境变量 `LINGERX_ATLAS_VIDEO_BASE_URL` 覆盖源址）按需拉取并持久缓存到本地以供离线回放；每次按需拉取均会记入 **Network Activity**，开启 **Air-Gapped Mode** 时仅播放已缓存影片、未缓存影片保持零出站阻断。
 
 ## 核心模块生命周期开关CoreModules
 

@@ -1,88 +1,58 @@
 # 01 · 安装与首次上手
 
-本章介绍如何在 **macOS、Windows、Linux 与 Android** 上获取并安装 LingerX，说明在线引导安装器、精简版、离线完整包与按需能力包的区别，并带你完成首次环境检查、模型源配置以及极简模式下的第一次对话。
+本章介绍如何在 **macOS、Windows、Linux、Android（以及源码编译的原生 iOS）** 上获取并安装 LingerX，说明统一单包发布策略、桌面端 3+1 增量热更新与 Docker Compose 自托管方式，并带你完成首次环境检查、模型源配置以及极简模式下的第一次对话。
 
 ## 系统要求
 
 根据当前 `main` 分支的打包与运行时检查逻辑，各平台要求如下：
 
-| 平台        | 架构与系统要求                                      | 说明                                                                            |
-| ----------- | --------------------------------------------------- | ------------------------------------------------------------------------------- |
-| **macOS**   | Apple Silicon（`arm64`），**macOS 14.0** 及以上     | 桌面端暂不提供 Intel Mac 安装包；Intel Mac 可使用 Docker Compose 方式运行服务端 |
-| **Windows** | **Windows x64**（`win32-x64`）                      | 无需安装 WSL；提供安装版、免安装便携版、在线引导安装器与离线完整包              |
-| **Linux**   | **Linux x64**（`linux-x64`），**glibc 2.35** 及以上 | 提供 `tar.zst` / `tar.gz` 归档包与在线引导安装器                                |
-| **Android** | **ARM64（`arm64-v8a`）**                            | 原生 Jetpack Compose + 共享 Go 核心（Hybrid v2），不依赖 Google 移动服务（GMS） |
+| 平台                | 架构与系统要求                                      | 说明                                                                                                                   |
+| ------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **macOS**           | Apple Silicon（`arm64`），**macOS 14.0** 及以上     | 桌面端暂不提供 Intel Mac 安装包；Intel Mac 可使用 Docker Compose 方式运行服务端                                        |
+| **Windows**         | **Windows x64**（`win32-x64`）                      | 无需安装 WSL；提供无需管理员权限的个人安装版与免安装便携版 ZIP                                                         |
+| **Linux**           | **Linux x64**（`linux-x64`），**glibc 2.35** 及以上 | 提供解压即用的 `tar.gz` 归档包                                                                                         |
+| **Android**         | **ARM64（`arm64-v8a`）**                            | 原生 Jetpack Compose + 共享 Go 核心（Hybrid v2），不依赖 GMS；同时内置 LiteRT-LM 原生端侧离线对话与 Phone Pi 共存      |
+| **iOS（源码编译）** | **iOS 17.0** 及以上（iPhone / iPad）                | 原生 Swift 6 + 共享 Go `LingerCore.xcframework` 已完成 Waves 1–9 源码对齐；当前需通过 Xcode 本地构建，暂未发布签包 IPA |
 
 > [!TIP]
 > 本地托管大模型（由 LingerX 自动下载并运行）需要 **Apple Silicon Mac** 或 **NVIDIA GPU**（Windows / Linux CUDA 驱动满足引擎最低版本要求）。若设备使用 AMD/Intel 显卡或仅使用 CPU，可直接选择 **Model API key（BYOK）**（含复用已运行的本地模型服务）或 **Subscription（订阅制 CLI）**。
 
 ## 下载与安装方式
 
-所有正式发布的 LingerX 安装包均托管在 [`oldwinter/linger` GitHub Releases](https://github.com/oldwinter/linger/releases)，并采用**主版本精简页（`vX.Y.Z`，仅保留 9–10 个核心安装包与 `manifest.json` / `manifest.json.sig` / `changelog.json` / `SHA256SUMS.txt`）+ 配套扩展预发布页（`packs-vX.Y.Z`，托管在线引导安装器、全量离线包、按需能力包、`.tar.zst` 核心归档及 Android 语音扩展包，并附独立 `SHA256SUMS.txt`）**的双 Tag 结构。客户端自动更新、在线引导安装器、按需扩展下载与 Android 语音包管理器均会自动跨 Tag 校验签名与 SHA-256，无需手动定位。
-
-### 方式一：在线引导安装器（推荐，10 MB 以内）
-
-LingerX 提供基于原生 Go 构建的签名在线引导安装器（`apps/web-installer`，单文件体积受 10 MB 硬门禁约束），可将初始下载体积从数百 MB 的完整包压缩至 10 MB 以内：
-
-| 平台                  | 发布产物文件名                                | 默认安装位置（无需管理员权限）                                                      |
-| --------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------- |
-| macOS (Apple Silicon) | `LingerX-Installer-<version>-macos-arm64.dmg` | `/Applications/LingerX.app`（不可写时回退至 `~/Applications/LingerX.app`）          |
-| Windows (x64)         | `LingerX-Installer-<version>-windows-x64.exe` | `%LOCALAPPDATA%\Programs\LingerX`（同时注册当前用户 HKCU 卸载项与开始菜单快捷方式） |
-| Linux (x64)           | `LingerX-Installer-<version>-linux-x64`       | `~/.local/share/lingerx`（软链 `~/.local/bin/lingerx` 并写入 `.desktop` 快捷方式）  |
-
-在线安装器的核心安全与透明特性：
-
-- **先验证、后下载**：下载任何组件前会先校验证书内置的 Ed25519 签名清单，展示每个目标域名、完整 URL、版本号、精确字节数、签名状态（`Ed25519 OK`）与 SHA-256 校验值；支持 `--dry-run` 仅预览网络计划而不下载。
-- **默认精简核心（`--mode simple`）**：默认仅安装核心运行环境；需要完整工作台或可选扩展时可指定 `--mode expert` 或 `--components voice,computer-use`。
-- **区域镜像与断点续传**：支持 `--mirror auto|global|cn`（或自定义 `--mirror-url`）自动优选镜像并支持断点续传。
-- **原子替换与失败自动回滚**：在临时目录完成 SHA-256 校验与安全解包后再原子替换，任何步骤失败都会完整保留或恢复原有安装。
-- **永久安装审计记录**：写入 `~/.lingerx/installer/install-audit.json`，后续可在桌面端 **Settings › System › Network activity** 中回溯首次安装的完整网络来源。
-
-常用命令行参数示例（完整参数见 [06 · lingerx-installer CLI](./06-cli-and-troubleshooting.md#2-在线安装器lingerx-installer)）：
-
-```bash
-# 预览签名验证后的网络下载计划（不实际下载）
-lingerx-installer --dry-run
-
-# 静默安装精简核心并优先使用中国大陆镜像
-lingerx-installer --mode simple --mirror cn --yes
-
-# 静默安装专家模式及语音、电脑操控扩展
-lingerx-installer --mode expert --components voice,computer-use --mirror auto --yes
-```
-
-### 方式二：桌面精简包与离线完整包
-
-如果你更习惯直接下载桌面安装包，每次 Release 均同时提供 **精简版（`slim`）** 与 **离线完整版（`offline-full`）** 两种规格：
-
-| 平台              | 精简版（核心功能，可选能力包按需下载）                                                   | 离线完整版（预置全部可选能力包，适合离线/受限网络）    |
-| ----------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| **macOS (arm64)** | `LingerX-<version>-macos-arm64.dmg`（及 `.app.tar.zst` / `.app.tar.gz`）                 | `LingerX-<version>-macos-arm64-offline-full.dmg`       |
-| **Windows (x64)** | `LingerX-<version>-windows-x64-setup.exe` / `LingerX-<version>-windows-x64-portable.zip` | `LingerX-<version>-windows-x64-offline-full-setup.exe` |
-| **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.zst` / `.tar.gz`                                        | `LingerX-<version>-linux-x64-offline-full.tar.zst`     |
+所有正式发布的 LingerX 安装包均托管在 [`oldwinter/linger` GitHub Releases](https://github.com/oldwinter/linger/releases)。从统一单包发布策略起，每次发版仅发布**单一 `vX.Y.Z` GitHub Release（共 10 个核心产物）**——包含 6 个开箱即用的全功能平台安装包/归档，以及供内置自动更新与完整性校验使用的 `manifest.json`、`manifest.json.sig`（Ed25519 签名）、`changelog.json` 与 `SHA256SUMS.txt`；Release Notes 采用混合精简格式（中文主说明、按领域分组的修复摘要、近两版回顾、4 平台精简下载表与折叠英文说明）。
 
 > [!NOTE]
->
-> - 精简版安装后，当你需要使用语音通话/会议录制、桌面 GUI 操控（Computer-Use）或 Windows 独立 Shell 环境时，可在 **Settings › System › Network activity**（或相关能力入口）审查来源域名、SHA-256 与 Ed25519 签名后按需下载以下可选能力包（解压至 `extensions/<pack-id>`）：
->   - `voice`（Voice Calls & Meeting Recorder）：LiveKit SFU、精简版 FFmpeg/FFprobe、voice-runtime 等（全平台）。
->   - `computer-use`（Computer-Use & Browser Agent）：CuaDriver 桌面自动化、Playwright MCP 浏览器代理等（全平台；macOS 校验 Apple Team ID `YCK386LBJ7` 代码签名）。
->   - `windows-shell`（Windows Expert Shell Pack）：精简版 PortableGit 与 PowerShell 7 运行时（仅 Windows x64，当本机未安装 Git Bash / `pwsh` 时使用）。
-> - 在 Windows 上关闭主窗口默认会退到系统托盘继续运行；如需彻底停止本地服务，请右键点击托盘图标并选择 **Quit LingerX**。
+> 旧版发布采用的 `packs-vX.Y.Z` 伴随预发布页、独立 `offline-full` 重复包、独立在线引导安装器（`LingerX-Installer`）与拆分扩展包（`voice` / `computer-use` / `windows-shell` / Android `voice-pack`）已从正式 Release 产物中退役——现在每个平台下载的单一主包均已内置全部桌面与语音能力，同时完整保留对已安装旧版客户端自动更新器的向后兼容（在线安装器源码 `apps/web-installer` 仍保留在仓库供自行构建参考）。
 
-### 方式三：Android 伴侣 App 安装
+### 方式一：桌面端单包直接安装（推荐）
 
-Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）同样提供精简版与离线完整版 APK：
+每个桌面平台只需下载对应单一全功能安装包即可开箱使用（均已内置实时语音、Computer-Use 桌面操控及 Windows Shell 依赖，无需再额外下载扩展包）：
 
-- **精简主包**：`LingerX-<version>-android-arm64.apk`（不含 LiveKit 语音原生库，体积更小）。
-- **按需语音 Split APK**：`LingerX-<version>-android-arm64-voice-pack.apk`（配套 `voice-pack-manifest-arm64-v8a.json`，需要实时语音时按需安装）。
-- **离线完整版 APK**：`LingerX-<version>-android-arm64-offline-full.apk`（已内置全部语音原生库，单包直装）。
+| 平台              | 推荐安装包 / 便携归档                                                                     | 说明                                                                                                  |
+| ----------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| **macOS (arm64)** | `LingerX-<version>-macos-arm64.dmg`（同页 `*.app.tar.gz` 供内置自动更新器使用，无需手下） | 拖入「应用程序」即可使用；已内置原生 ScreenCaptureKit 辅助组件                                        |
+| **Windows (x64)** | `LingerX-<version>-windows-x64-setup.exe` / `LingerX-<version>-windows-x64-portable.zip`  | 个人安装版无需管理员权限；便携版解压即用。关闭主窗口默认退到托盘，彻底退出请右键托盘 **Quit LingerX** |
+| **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.gz`                                                      | 解压即用（需 glibc 2.35+）                                                                            |
 
-安装后打开 App，即可体验面向移动端的 **15 秒快速配对与首聊闭环**：
+- **3+1 统一增量与本地模型双轨热更新（Schema 3）**：桌面端内置自动更新器支持将 `web`、`backend` 与 `localmodels` / `localmodels-python` 引擎包纳入统一签名清单（Schema 3 manifest）增量升级——当版本仅更新本地模型引擎或 Python 运行时时，桌面端会在后台静默完成热切换（零遮罩、零服务重启），并与 Web/Backend 隔离失败域（失败仅写入本地 `localmodels-denylist.json` 回退而不连带回滚主应用）；**Settings › Models** 详情页不再保留独立的本地模型运行时手动更新界面。
 
-1. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
-2. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（详见 [05 · Android 伴侣与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
-3. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
-4. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
+### 方式二：Android 伴侣与端侧离线 App 安装
+
+Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）在每个 Release 中提供**单一全功能 APK**（已内置 LiveKit 语音原生库，无需另装 Voice Split APK；不捆绑大模型权重以控制包体）：
+
+- **安装包**：`LingerX-<version>-android-arm64.apk`
+
+安装后打开 App，既可免连电脑直接离线使用，也可在 15 秒内配对电脑端：
+
+1. **免连电脑先试手机本机离线对话**：在连接页可直接点击 **先在手机本机离线对话**（或在已配对后的会话列表顶部 / **More › 本机端侧模型** 进入），按需下载 `.litertlm` 端侧模型或导入手机本地 `.litertlm` 文件，断网与电脑休眠时也能纯本地零出网对话，并与已配对电脑完全共存（详见 [05 · Android 原生端侧模型与手机 Pi 助手](./05-terminal-and-power-features.md#android-原生端侧模型与手机-pi-助手)）。
+2. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **手机本机离线对话**、**先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
+3. **统一单二维码扫码配对**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接），App 会按 **LAN 直连 → Tailscale → 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
+4. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
+5. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
+
+### 方式三：原生 Swift iOS 伴侣端（当前需源码编译）
+
+仓库 `mobile/ios/` 现已合入原生 Swift 6 / SwiftUI iOS 客户端（最低 **iOS 17.0**，支持 iPhone 与 iPad，Bundle ID `dev.oldwinter.lingerx.ios` 及 `LingerXWidgets` 扩展，共享同一套 Go `LingerCore.xcframework` 核心并完成 Waves 1–9 功能对齐）。由于 Apple 开发者账号签名与中继 APNs 凭据属于外部发版配置，GitHub Releases 暂不分发已签名 IPA 或 TestFlight，如需体验请在 macOS（Xcode 16+）上通过 `mobile/ios/Makefile` 构建（`make core && make gen` 后在 Xcode 中配置签名并运行，能力详情见 [05 · 原生 Swift iOS 伴侣端](./05-terminal-and-power-features.md#原生-swift-ios-伴侣端)）。
 
 ### 方式四：Docker Compose 自托管与引导脚本
 
@@ -115,13 +85,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install\install.ps1
 
 LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可同时安装并运行在同一台电脑上而互不覆盖数据：
 
-| 项目                             | LingerX 专属标识与路径                                                                                                                                                             |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 应用名称与 Bundle ID             | `LingerX.app` / `LingerX.exe` / `lingerx`；桌面 ID `dev.oldwinter.lingerx.desktop`；Android ID `dev.oldwinter.lingerx.mobile`                                                      |
-| 深度链接协议                     | `lingerx://` 与 `linger://`（支持唤起桌面、跳转助手/房间/设置、预填不自动发送的 `ask`、知识库 Vault、飞行模式安全确认及移动配对链接 `lingerx://pair?d=...` / `linger://pair?...`） |
-| 本地安装主目录（`LINGER_HOME`）  | 默认 `~/.lingerx`（存放安装审计日志、本地实例与运行态元数据）                                                                                                                      |
-| 桌面端用户数据目录（`userData`） | macOS：`~/Library/Application Support/LingerX`<br>Windows：`%APPDATA%\LingerX`<br>Linux：`~/.config/LingerX`（可通过环境变量 `LINGER_DESKTOP_USER_DATA` 覆盖）                     |
-| 更新源（Feed URL）               | 默认指向 `https://github.com/oldwinter/linger/releases`，使用独立 Ed25519 公钥验签                                                                                                 |
+| 项目                             | LingerX 专属标识与路径                                                                                                                                                                                          |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 应用名称与 Bundle ID             | `LingerX.app` / `LingerX.exe` / `lingerx`；桌面 ID `dev.oldwinter.lingerx.desktop`；Android ID `dev.oldwinter.lingerx.mobile`；iOS ID `dev.oldwinter.lingerx.ios`（小组件 `dev.oldwinter.lingerx.ios.widgets`） |
+| 深度链接协议                     | `lingerx://` 与 `linger://`（支持唤起桌面、跳转助手/房间/设置、预填不自动发送的 `ask`、知识库 Vault、飞行模式安全确认及移动配对链接 `lingerx://pair?d=...` / `linger://pair?...`）                              |
+| 本地安装主目录（`LINGER_HOME`）  | 默认 `~/.lingerx`（存放安装审计日志、本地实例与运行态元数据）                                                                                                                                                   |
+| 桌面端用户数据目录（`userData`） | macOS：`~/Library/Application Support/LingerX`<br>Windows：`%APPDATA%\LingerX`<br>Linux：`~/.config/LingerX`（可通过环境变量 `LINGER_DESKTOP_USER_DATA` 覆盖）                                                  |
+| 更新源（Feed URL）               | 默认指向 `https://github.com/oldwinter/linger/releases`，使用独立 Ed25519 公钥验签                                                                                                                              |
 
 ## 首次引导与环境检查
 
@@ -131,7 +101,7 @@ LingerX 与上游 Linger 保持完整的**端侧并存隔离**，两套应用可
 
 引导会自动检测本机内存、显存、磁盘空间、GPU 型号、CUDA 驱动版本以及本地端口占用情况，提供三种模型来源：
 
-- **Local model（本地模型）**：自动根据本机硬件推荐最优档位（标注 Quality、Speed、Context、VRAM / System RAM 占用与引擎），支持点击 **Change** 更换其他适配模型，下载一次后完全在本地离线运行。
+- **Local model（本地模型）**：自动根据本机硬件推荐最优档位（标注 Quality、Speed、Context、VRAM / System RAM 占用与引擎），支持点击 **Change** 更换其他适配模型，下载一次后完全在本地离线运行。硬件资格判断会合理容忍系统保留内存与可回收统一内存，避免误报过高的内存需求；当设备确不满足条件时会直接禁用模型选择器并引导选用云端/订阅来源。
   - 若 Windows NVIDIA 驱动 CUDA 版本过旧，引导会直接提示所需最低驱动版本并提供驱动升级指引或自动更新入口。
   - 若其他程序占用了显存/内存或本地模型网关端口，引导会给出明确原因与 **Check again** 复检按钮。
 - **Model API key（BYOK）**：使用自己的云端 API Key 或已有本地模型服务（如 Ollama / LM Studio / oMLX）。支持常见服务商预设（含 Zhipu GLM、Volcano Engine Ark 及自定义 OpenAI/Anthropic 兼容端点），内置 **List models** 拉取模型列表与 **Test** 连通性检测，API Key 仅保存在本机。
