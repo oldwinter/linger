@@ -1076,11 +1076,8 @@ describe("Library Documents", () => {
   it("creates Markdown directly without a native HTML creation path", async () => {
     const runtime = await signedInRuntime();
     seedFolder(runtime, "native-html-parent", { name: "HTML Plans" });
-    const created = seedNativeDocument(runtime, "native-html-created");
-    runtime.server.on(
-      "POST",
-      "/v0/tenants/{tenantId}/documents",
-      () => created,
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/documents", () =>
+      seedNativeDocument(runtime, "native-html-created"),
     );
     const uploadWiki = vi.spyOn(runtime.client, "uploadPersonalWikiDocument");
     renderTree(runtime);
