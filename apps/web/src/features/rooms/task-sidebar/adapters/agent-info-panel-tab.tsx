@@ -98,7 +98,7 @@ export function AgentActivityLog({
         {t(agentInfoMessages.recentActivity)}
       </p>
       {visible.length ? (
-        <ul className="overflow-hidden rounded-xl border border-app-border">
+        <ul className="overflow-hidden rounded-xl bg-app-surface shadow-outline">
           {visible.map((entry) => (
             <li key={entry.id}>
               <button

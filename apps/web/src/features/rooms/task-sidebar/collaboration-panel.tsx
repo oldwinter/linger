@@ -223,7 +223,7 @@ export function CollaborationPanel({
         </div>
       ) : query.data ? (
         <>
-          <div className="mx-3 mt-2.5 mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="mx-4 mt-2.5 mb-2.5 flex flex-wrap items-center justify-between gap-2">
             <div
               aria-label={t(tm.viewSwitcherLabel)}
               className="inline-flex w-fit items-center gap-1 rounded-lg bg-app-sidebar p-0.5 text-xs"
@@ -423,7 +423,7 @@ export function CollaborationGraph({
       <h3 className="mx-4 mb-3.5 mt-1 text-[15px] font-semibold leading-[1.4] text-pretty break-words text-app-ink">
         {document.task_goal}
       </h3>
-      <div className="mx-3 overflow-hidden rounded-xl border border-app-border">
+      <div className="mx-4 overflow-hidden rounded-xl border border-app-border">
         <div
           className="workspace-scrollbar overflow-x-auto overflow-y-hidden"
           ref={canvasRef}

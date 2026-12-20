@@ -6,6 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { listHelperKnowledgeSources } from "@/features/local-vaults/api";
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "@/features/rooms/task-sidebar/right-sidebar-layout";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
@@ -102,10 +106,10 @@ export function HelperStyleProfileSection({
   return (
     <section
       aria-label={t(m.helperSectionTitle)}
-      className="px-1.5"
+      className={AGENT_INFO_SECTION_INSET_CLASS}
       data-testid="helper-style-profile-section"
     >
-      <div className="space-y-2.5 rounded-xl border border-app-border bg-app-surface px-4 py-3">
+      <div className={`space-y-2.5 px-4 py-3 ${AGENT_INFO_CARD_SURFACE_CLASS}`}>
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">

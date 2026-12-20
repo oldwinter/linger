@@ -41,6 +41,15 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { roomQueryOptions } from "../room-queries";
+import {
+  AGENT_INFO_INTERACTIVE_CARD_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+  AGENT_INFO_SUBTAB_FADE_LEFT_CLASS,
+  AGENT_INFO_SUBTAB_FADE_RIGHT_CLASS,
+  AGENT_INFO_TAB_PANEL_CLASS,
+  AGENT_INFO_TAB_STACK_CLASS,
+  agentInfoBasicTabPanelClass,
+} from "../task-sidebar/right-sidebar-layout";
 import { ActorAvatar } from "./actor-avatar";
 import { AvatarEditButton } from "./avatar-edit-button";
 import { agentInfoMessages } from "./agent-info.messages";
@@ -216,7 +225,7 @@ export function AgentInfoContent({
           {tabOverflow.left ? (
             <button
               aria-hidden="true"
-              className="absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-sidebar via-sidebar/90 to-transparent pl-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              className={AGENT_INFO_SUBTAB_FADE_LEFT_CLASS}
               onClick={() =>
                 tablistRef.current?.scrollBy?.({
                   left: -120,
@@ -279,7 +288,7 @@ export function AgentInfoContent({
           {tabOverflow.right ? (
             <button
               aria-hidden="true"
-              className="absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-sidebar via-sidebar/90 to-transparent pr-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              className={AGENT_INFO_SUBTAB_FADE_RIGHT_CLASS}
               onClick={() =>
                 tablistRef.current?.scrollBy?.({
                   left: 120,
@@ -296,18 +305,18 @@ export function AgentInfoContent({
       </div>
       <div
         hidden={tab !== "basic"}
-        className={`agent-settings-column workspace-scrollbar flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto pt-4 [overflow-anchor:none] [scrollbar-gutter:stable_both-edges] ${detailsActions ? "" : "pb-6"}`}
+        className={agentInfoBasicTabPanelClass(Boolean(detailsActions))}
         role="tabpanel"
         id={`${tabId}-basic`}
         aria-labelledby={`${tabId}-tab-basic`}
       >
         {details}
         {batchAccountId ? (
-          <div className="px-1.5">
+          <div className={AGENT_INFO_SECTION_INSET_CLASS}>
             <button
               type="button"
               aria-haspopup="dialog"
-              className="flex min-h-12 w-full items-center gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+              className={`flex min-h-12 w-full items-center gap-3 px-4 py-3 text-left ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
               onClick={() => setBatchOpen(true)}
             >
               <Icon
@@ -343,9 +352,9 @@ export function AgentInfoContent({
             ) : null}
           </div>
         ) : null}
-        <div className="px-1.5">
+        <div className={AGENT_INFO_SECTION_INSET_CLASS}>
           <button
-            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+            className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
             onClick={() => setTab("skills")}
             type="button"
           >
@@ -369,9 +378,9 @@ export function AgentInfoContent({
             />
           </button>
         </div>
-        <div className="px-1.5">
+        <div className={AGENT_INFO_SECTION_INSET_CLASS}>
           <Link
-            className="flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+            className={`flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
             to={`/t/${encodeURIComponent(tenantId)}/settings/recovery?agent=${encodeURIComponent(actor.id)}`}
           >
             <span className="flex min-w-0 flex-1 items-start gap-3">
@@ -398,11 +407,11 @@ export function AgentInfoContent({
         {runtimeDetails ? (
           <section
             aria-label={t(agentInfoMessages.modelAndRuntime)}
-            className="px-1.5"
+            className={AGENT_INFO_SECTION_INSET_CLASS}
           >
             <button
               aria-expanded={showRuntimeDetails}
-              className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-app-border bg-app-surface px-4 py-3 text-left text-xs font-medium text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+              className={`flex min-h-11 w-full items-center justify-between gap-3 px-4 py-3 text-left text-xs font-medium text-app-ink ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
               onClick={() => setShowRuntimeDetails((value) => !value)}
               type="button"
             >
@@ -425,7 +434,6 @@ export function AgentInfoContent({
             ) : null}
           </section>
         ) : null}
-        {detailsActions}
         <Suspense fallback={null}>
           <HelperStyleProfileSection
             agentActorId={actor.id}
@@ -433,18 +441,21 @@ export function AgentInfoContent({
             tenantId={tenantId}
           />
         </Suspense>
-        <Suspense fallback={null}>
-          <HelperLocalVaultsSection
-            agentActorId={actor.id}
-            agentHandle={actor.handle}
-            canEdit={canEditIdentity}
-            tenantId={tenantId}
-          />
-        </Suspense>
+        <div className={detailsActions ? "pb-3" : undefined}>
+          <Suspense fallback={null}>
+            <HelperLocalVaultsSection
+              agentActorId={actor.id}
+              agentHandle={actor.handle}
+              canEdit={canEditIdentity}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        </div>
+        {detailsActions}
       </div>
       {tab === "tasks" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
           id={`${tabId}-tasks`}
           aria-labelledby={`${tabId}-tab-tasks`}
@@ -470,7 +481,7 @@ export function AgentInfoContent({
       ) : null}
       {tab === "look-around" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
           id={`${tabId}-look-around`}
           aria-labelledby={`${tabId}-tab-look-around`}
@@ -486,22 +497,24 @@ export function AgentInfoContent({
       ) : null}
       {tab === "connectors" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
           id={`${tabId}-connectors`}
           aria-labelledby={`${tabId}-tab-connectors`}
         >
-          <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
-          <AgentMcpServersSection agentId={actor.id} tenantId={tenantId} />
-          <AgentExternalChannelsSection
-            agentId={actor.id}
-            tenantId={tenantId}
-          />
+          <div className={AGENT_INFO_TAB_STACK_CLASS}>
+            <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
+            <AgentMcpServersSection agentId={actor.id} tenantId={tenantId} />
+            <AgentExternalChannelsSection
+              agentId={actor.id}
+              tenantId={tenantId}
+            />
+          </div>
         </div>
       ) : null}
       {tab === "skills" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pt-4 pb-6 [scrollbar-gutter:stable_both-edges]"
+          className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
           id={`${tabId}-skills`}
           aria-labelledby={`${tabId}-tab-skills`}
@@ -517,7 +530,7 @@ export function AgentInfoContent({
       ) : null}
       {tab === "memory" ? (
         <div
-          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          className={AGENT_INFO_TAB_PANEL_CLASS}
           role="tabpanel"
           id={`${tabId}-memory`}
           aria-labelledby={`${tabId}-tab-memory`}

@@ -11,6 +11,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  AGENT_INFO_INTERACTIVE_CARD_CLASS,
+  AGENT_INFO_SECTION_HEADER_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "../task-sidebar/right-sidebar-layout";
+import {
   DirectRoomWorkItemInspector,
   workItemStatusBadgeClassName,
   workItemStatusDotClassName,
@@ -121,7 +126,7 @@ export function DirectRoomWorkItemsPanel({
   return (
     <section
       aria-label={t(m.panelTitle)}
-      className="flex flex-col gap-4 px-4 py-2"
+      className={`flex flex-col gap-5 ${AGENT_INFO_SECTION_INSET_CLASS}`}
       data-testid="direct-room-work-items-panel"
     >
       {workItems.isPending && !hasItems ? (
@@ -217,13 +222,13 @@ function PanelWorkItemGroup({
 
   return (
     <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between px-1">
+      <div className={AGENT_INFO_SECTION_HEADER_CLASS}>
         <h3 className="text-xs font-medium text-app-muted">{title}</h3>
-        <span className="text-[11px] tabular-nums text-app-subtle">
+        <span className="text-xs tabular-nums text-app-muted">
           {displayCount}
         </span>
       </div>
-      <ul className="flex flex-col gap-1.5">
+      <ul className="flex flex-col gap-2">
         {items.map((item) => {
           const statusKind = roomWorkItemStatusKind(item);
           const statusLabel = roomWorkItemStatusLabel(item, t);
@@ -237,14 +242,14 @@ function PanelWorkItemGroup({
             <li key={item.id}>
               <button
                 aria-label={t(m.inspectTask, { title: item.title })}
-                className="flex w-full items-center gap-2.5 rounded-xl bg-card px-3 py-2.5 text-left shadow-outline transition-colors hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus"
+                className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
                 onClick={() => onInspect(item)}
                 type="button"
               >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "size-2 shrink-0 rounded-full",
+                    "mt-1.5 size-2 shrink-0 self-start rounded-full",
                     workItemStatusDotClassName(statusKind),
                   )}
                 />

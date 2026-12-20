@@ -9,6 +9,10 @@ import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "@/features/rooms/task-sidebar/right-sidebar-layout";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -117,20 +121,24 @@ export function HelperLocalVaultsSection({
 
   return (
     <section
-      className="min-w-0 space-y-3 border-t border-border px-4 py-4"
+      className={`min-w-0 ${AGENT_INFO_SECTION_INSET_CLASS}`}
       data-helper-local-vaults-section="true"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-            <Icon icon={BookOpen01Icon} size={15} />
+      <div className={`space-y-3 p-3.5 ${AGENT_INFO_CARD_SURFACE_CLASS}`}>
+        <div className="min-w-0 space-y-1">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-app-ink">
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={BookOpen01Icon}
+              size={15}
+            />
             <span>{t(m.helperSectionTitle)}</span>
           </div>
-          <p className="text-xs text-muted-foreground">
+          <p className="text-xs leading-5 text-app-muted">
             {t(m.helperSectionDescription)}
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
             className="h-7 px-2 text-[11px]"
             onClick={() => {
@@ -149,23 +157,23 @@ export function HelperLocalVaultsSection({
             </span>
           </Button>
           <Link
-            className="inline-flex h-7 items-center rounded-md px-2 text-[11px] font-medium text-primary hover:underline"
+            className="inline-flex h-7 items-center rounded-md px-2 text-[11px] font-medium text-primary hover:bg-app-hover hover:underline"
             to={`/t/${encodeURIComponent(tenantId)}/settings/knowledge-vaults`}
           >
             {t(m.manageAllVaultsLink)}
           </Link>
         </div>
-      </div>
 
-      <LocalVaultsPanel
-        agentRef={agentSlug}
-        attachedVaultIds={attachedVaultIds}
-        compact
-        computerId={activeComputer?.computer_id}
-        onToggleAttach={canEdit ? handleToggleAttach : undefined}
-        showSearchBox
-        tenantId={tenantId}
-      />
+        <LocalVaultsPanel
+          agentRef={agentSlug}
+          attachedVaultIds={attachedVaultIds}
+          compact
+          computerId={activeComputer?.computer_id}
+          onToggleAttach={canEdit ? handleToggleAttach : undefined}
+          showSearchBox
+          tenantId={tenantId}
+        />
+      </div>
     </section>
   );
 }
