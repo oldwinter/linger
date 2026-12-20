@@ -1,5 +1,6 @@
 import LingerCoreBridge
 import LingerDesignSystem
+import LingerDomain
 import SwiftUI
 
 public struct LiveShellView: View {
@@ -13,13 +14,15 @@ public struct LiveShellView: View {
     }
 
     public var body: some View {
+        let status = store.headerStatus(colors: colors)
+        let scope = store.core.identityScopeKey(nativeCoreActive: store.diagnostics.isNativeActive)
         VStack(spacing: 0) {
             WorkspaceHeader(
                 title: TownL10n.string("live_title", language: language),
-                hostLabel: store.core.activeHost?.name ?? TownL10n.string("rooms_host_demo", language: language),
-                statusLabel: TownL10n.string(store.core.isConnected ? "status_online" : "status_offline", language: language),
-                statusDot: store.core.isConnected ? colors.successDot : colors.dangerDot,
-                onHostTap: { store.activeTab = .more },
+                hostLabel: store.headerHostLabel,
+                statusLabel: status.label,
+                statusDot: status.dot,
+                onHostTap: { store.showHostSwitcher = true },
                 actions: {
                     TownCompactIconButton(
                         icon: .townRefresh,
@@ -58,58 +61,66 @@ public struct LiveShellView: View {
                         .padding(.horizontal, 16)
                     } else {
                         ForEach(store.liveScope.pendingDecisions) { pending in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(spacing: 10) {
-                                    TownAgentAvatarView(
-                                        spec: store.avatarSpec(
-                                            forActorId: pending.card.requester?.id ?? "",
-                                            fallbackSeed: pending.roomName
-                                        ),
-                                        size: 38,
-                                        presence: .warning
-                                    )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pending.card.title)
-                                            .font(TownTypography.cardTitle)
-                                            .foregroundStyle(colors.ink)
-                                        Text(pending.roomName)
-                                            .font(TownTypography.meta)
-                                            .foregroundStyle(colors.inkMuted)
-                                    }
-                                    Spacer()
-                                }
-                                if let intent = pending.card.intent, !intent.isEmpty {
-                                    Text(intent)
-                                        .font(TownTypography.body)
-                                        .foregroundStyle(colors.inkSecondary)
-                                }
-                                HStack {
-                                    Spacer()
-                                    Button {
-                                        Task { await store.approvePendingDecision(pending) }
-                                    } label: {
-                                        Text(TownL10n.string("decisions_approve", language: language))
-                                            .font(TownTypography.button)
-                                            .foregroundStyle(colors.onPrimary)
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                                    .fill(colors.ink)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(14)
-                            .background(
-                                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                                    .fill(colors.surface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                                            .stroke(colors.borderHairline, lineWidth: 0.75)
-                                    )
+                            let attempt = OutboundAttempt(
+                                scope: scope,
+                                roomId: pending.roomId,
+                                decisionId: pending.card.decisionId,
+                                version: pending.card.version
                             )
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text(pending.roomName)
+                                        .font(TownTypography.badge.weight(.semibold))
+                                        .foregroundStyle(colors.inkSecondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if !pending.roomId.isEmpty {
+                                        Button {
+                                            store.selectTab(.rooms)
+                                            Task {
+                                                await store.openRoom(
+                                                    pending.roomId,
+                                                    focusMessageId: pending.messageId.isEmpty ? nil : pending.messageId
+                                                )
+                                            }
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(TownL10n.string("graphite_source", language: language))
+                                                    .font(TownTypography.badge.weight(.medium))
+                                                    .foregroundStyle(colors.info)
+                                                TownIcon(.townChevronRight, size: 11, tint: colors.info)
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 4)
+
+                                // hidePendingStatusBadge = true avoids duplicate "Pending" badge directly beneath Needs Attention heading!
+                                DecisionCardView(
+                                    roomId: pending.roomId,
+                                    card: pending.card,
+                                    currentActorId: store.effectiveActorIdForDecisions,
+                                    online: store.effectiveOnline,
+                                    defaultExpanded: false,
+                                    hidePendingStatusBadge: true,
+                                    forceStackButtons: store.debugForceStackDecisionButtons,
+                                    deliveryOutcomeOverride: store.outboundDeliveryTracker.outcomesByDecisionId[pending.card.decisionId],
+                                    isOutboundAttemptLocked: store.outboundDeliveryTracker.isAttemptLocked(attempt),
+                                    reviewDraftKey: store.reviewDraftKey(roomId: pending.roomId, card: pending.card),
+                                    scopedDrafts: store.isolation.scopedDrafts,
+                                    loadConnections: { await store.fetchExternalConnections() },
+                                    fetchScreenshot: { decisionId, force in
+                                        await store.fetchDecisionScreenshot(decisionId: decisionId, forceRefresh: force)
+                                    },
+                                    onVerifyDelivery: {
+                                        store.showToast(TownL10n.string("ios_draft_verify_delivery_toast", language: language))
+                                    },
+                                    onSubmit: { submission in
+                                        await store.submitDecision(roomId: pending.roomId, card: pending.card, submission: submission)
+                                    }
+                                )
+                            }
                             .padding(.horizontal, 16)
                         }
                     }

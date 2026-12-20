@@ -1,4 +1,7 @@
+import CryptoKit
 import Foundation
+import LingerCoreBridge
+import os
 
 public enum InterfaceMode: String, CaseIterable, Codable, Sendable, Identifiable {
     case simple
@@ -13,7 +16,7 @@ public enum AdvancedAction: String, Codable, Sendable {
     case jury
 }
 
-/// Progressive Simple -> Expert mode state machine mirroring Android `ModeHistory` (`InterfaceMode.kt`).
+/// Progressive Simple -> Expert mode state machine mirroring Android `ModeHistory` (`InterfaceMode.kt`, PR #920).
 public struct ModeHistory: Codable, Equatable, Sendable {
     public var choice: InterfaceMode?
     public var upgraded: Bool
@@ -80,7 +83,7 @@ public struct ModeHistory: Codable, Equatable, Sendable {
         return lastAction
     }
 
-    public func choosing(_ selected: InterfaceMode) -> ModeHistory {
+    public func choosing(_ selected: InterfaceMode?) -> ModeHistory {
         ModeHistory(
             choice: selected,
             upgraded: upgraded,
@@ -90,5 +93,362 @@ public struct ModeHistory: Codable, Equatable, Sendable {
             explored: true,
             prompted: true
         )
+    }
+
+    public func finishingPrompt() -> ModeHistory {
+        choosing(choice)
+    }
+
+    public func markingExplored() -> ModeHistory {
+        var copy = self
+        copy.explored = true
+        copy.activeDays = []
+        return copy
+    }
+}
+
+/// Single-credit receipt tied to one user gesture (matches Android `ActionReceipt`).
+public final class ActionReceipt: Sendable {
+    private let done = OSAllocatedUnfairLock(initialState: false)
+    private let credit: @Sendable () -> Void
+
+    public init(credit: @escaping @Sendable () -> Void) {
+        self.credit = credit
+    }
+
+    public func success() {
+        let shouldFire = done.withLock { already -> Bool in
+            if already { return false }
+            already = true
+            return true
+        }
+        if shouldFire {
+            credit()
+        }
+    }
+}
+
+/// Key-value persistence abstraction for non-secret device preferences (never used for tokens/secrets).
+public protocol KeyValueStorage: Sendable {
+    func string(forKey key: String) -> String?
+    func set(_ value: String?, forKey key: String)
+    func stringSet(forKey key: String) -> Set<String>?
+    func set(_ value: Set<String>?, forKey key: String)
+    func contains(key: String) -> Bool
+    func remove(forKey key: String)
+}
+
+public final class UserDefaultsKeyValueStorage: KeyValueStorage, @unchecked Sendable {
+    private let defaults: UserDefaults
+
+    public init(suiteName: String = "dev.oldwinter.lingerx.ios.interface_modes_v1") {
+        self.defaults = UserDefaults(suiteName: suiteName) ?? .standard
+    }
+
+    public func string(forKey key: String) -> String? {
+        defaults.string(forKey: key)
+    }
+
+    public func set(_ value: String?, forKey key: String) {
+        if let value {
+            defaults.set(value, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    public func stringSet(forKey key: String) -> Set<String>? {
+        guard let arr = defaults.stringArray(forKey: key) else { return nil }
+        return Set(arr)
+    }
+
+    public func set(_ value: Set<String>?, forKey key: String) {
+        if let value {
+            defaults.set(Array(value).sorted(), forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    public func contains(key: String) -> Bool {
+        defaults.object(forKey: key) != nil
+    }
+
+    public func remove(forKey key: String) {
+        defaults.removeObject(forKey: key)
+    }
+}
+
+public final class InMemoryKeyValueStorage: KeyValueStorage, Sendable {
+    private struct Backing {
+        var strings: [String: String] = [:]
+        var sets: [String: Set<String>] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: Backing())
+
+    public init() {}
+
+    public func string(forKey key: String) -> String? {
+        state.withLock { $0.strings[key] }
+    }
+
+    public func set(_ value: String?, forKey key: String) {
+        state.withLock { $0.strings[key] = value }
+    }
+
+    public func stringSet(forKey key: String) -> Set<String>? {
+        state.withLock { $0.sets[key] }
+    }
+
+    public func set(_ value: Set<String>?, forKey key: String) {
+        state.withLock { $0.sets[key] = value }
+    }
+
+    public func contains(key: String) -> Bool {
+        state.withLock { $0.strings[key] != nil || $0.sets[key] != nil }
+    }
+
+    public func remove(forKey key: String) {
+        state.withLock {
+            _ = $0.strings.removeValue(forKey: key)
+            _ = $0.sets.removeValue(forKey: key)
+        }
+    }
+}
+
+// MARK: - Deterministic SHA-256 Account / Target Keys (1:1 with InterfaceMode.kt)
+
+public func localKey(_ parts: String...) -> String {
+    let joined = parts.joined(separator: "\u{0000}")
+    let digest = SHA256.hash(data: Data(joined.utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+public extension CoreScopeDTO {
+    func modeAccount() -> String? {
+        if demoMode { return "demo" }
+        let liveAccountId = identity?.account?.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let persistedAccountId = activeHost?.accountId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = (liveAccountId?.isEmpty == false ? liveAccountId : nil)
+            ?? (persistedAccountId?.isEmpty == false ? persistedAccountId : nil)
+        if let id {
+            return localKey("account", id)
+        }
+        let actor = currentActorId()
+        if actor.isEmpty { return nil }
+        return localKey("actor", tenantId ?? "", actor)
+    }
+
+    func draftTarget(owner: String) -> String {
+        let hostId = activeHost?.id ?? ""
+        let resolvedTenant: String
+        if let tid = tenantId, !tid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedTenant = tid
+        } else {
+            resolvedTenant = activeHost?.tenantId ?? ""
+        }
+        return localKey(owner, hostId, resolvedTenant)
+    }
+}
+
+public func legacyOwners(hosts: [HostProfileDTO]) -> Set<String> {
+    let owners = Set(hosts.map { host -> String in
+        if let acc = host.accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !acc.isEmpty {
+            return localKey("account", acc)
+        }
+        return localKey("host", host.id)
+    })
+    return owners.isEmpty ? ["first"] : owners
+}
+
+public func currentLocalEpochDay(date: Date = Date(), calendar: Calendar = .current) -> Int {
+    let startOfDay = calendar.startOfDay(for: date)
+    let comps = calendar.dateComponents([.year, .month, .day], from: startOfDay)
+    var utcCal = Calendar(identifier: .gregorian)
+    utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+    let utcMidnight = utcCal.date(from: comps) ?? startOfDay
+    return Int(floor(utcMidnight.timeIntervalSince1970 / 86_400.0))
+}
+
+/// Observable per-account Mode session mirroring Android `ModeSession`.
+@MainActor
+@Observable
+public final class ModeSession {
+    public let target: String
+    public private(set) var history: ModeHistory
+    public private(set) var preview: Bool = false
+
+    private let today: () -> Int
+    private let save: (ModeHistory) -> Void
+
+    public var isSimple: Bool {
+        !preview && history.mode == .simple
+    }
+
+    public var effectiveMode: InterfaceMode {
+        isSimple ? .simple : .expert
+    }
+
+    public init(
+        target: String,
+        initial: ModeHistory,
+        today: @escaping () -> Int = { currentLocalEpochDay() },
+        save: @escaping (ModeHistory) -> Void
+    ) {
+        self.target = target
+        self.history = initial
+        self.today = today
+        self.save = save
+    }
+
+    private func update(_ next: ModeHistory) {
+        if next != history {
+            save(next)
+            history = next
+        }
+    }
+
+    public func recordActiveDay() {
+        update(history.recordingActive(day: today()))
+    }
+
+    public func markExplored() {
+        update(history.markingExplored())
+    }
+
+    public func recordCompleted(_ action: AdvancedAction) {
+        update(history.recordingCompleted(day: today(), action: action))
+    }
+
+    public func invitation() -> AdvancedAction? {
+        history.invitation(day: today())
+    }
+
+    public func markInvitationShown() {
+        update(history.finishingPrompt())
+    }
+
+    public func choose(_ mode: InterfaceMode) {
+        update(history.choosing(mode))
+        preview = false
+    }
+
+    public func previewExpert() {
+        preview = true
+    }
+
+    public func returnToSimple() {
+        preview = false
+    }
+}
+
+/// Device-private, account-scoped Simple vs Expert mode store (1:1 with Android `InterfaceModeStore`, PR #920).
+/// Fresh installs default to Simple; existing upgraded installs preserve Expert for legacy accounts only.
+@MainActor
+public final class InterfaceModeStore {
+    private static let legacyKey = "legacy"
+
+    private let storage: any KeyValueStorage
+    private let today: () -> Int
+    public private(set) var current: ModeSession?
+
+    public init(
+        storage: any KeyValueStorage = UserDefaultsKeyValueStorage(),
+        hadPriorCoreDataDirectory: Bool,
+        today: @escaping () -> Int = { currentLocalEpochDay() }
+    ) {
+        self.storage = storage
+        self.today = today
+        // Fresh installs have no prior `linger-core` directory before CoreBridge.start -> empty legacy set -> Simple default.
+        if !storage.contains(key: Self.legacyKey) && !hadPriorCoreDataDirectory {
+            storage.set(Set<String>(), forKey: Self.legacyKey)
+        }
+    }
+
+    public func migrate(hosts: [HostProfileDTO]) {
+        if !storage.contains(key: Self.legacyKey) {
+            storage.set(legacyOwners(hosts: hosts), forKey: Self.legacyKey)
+        }
+    }
+
+    public func interact(route: AppScreenRoute, core: CoreScopeDTO) {
+        if route != .connect && !core.biometricLocked && !core.demoMode {
+            current?.recordActiveDay()
+        }
+    }
+
+    @discardableResult
+    public func bind(core: CoreScopeDTO) -> ModeSession {
+        let hostKey = localKey("host", core.activeHost?.id ?? "")
+        let account = core.modeAccount()
+        let owner = account ?? hostKey
+        let target = core.draftTarget(owner: owner)
+
+        if let existing = current, existing.target == target {
+            return existing
+        }
+
+        let historyKey = "history.\(owner)"
+        let legacy = storage.stringSet(forKey: Self.legacyKey)
+        let upgraded = legacy == nil || legacy!.contains(owner) || legacy!.contains(hostKey) || legacy!.contains("first")
+
+        let saved: ModeHistory?
+        if let raw = storage.string(forKey: historyKey), let data = raw.data(using: .utf8) {
+            saved = try? CoreBridgeCodec.decoder.decode(ModeHistory.self, from: data)
+        } else {
+            saved = nil
+        }
+
+        let initial = saved ?? ModeHistory(upgraded: upgraded)
+        if var remainingLegacy = legacy, upgraded, account != nil, !core.demoMode {
+            remainingLegacy.remove(owner)
+            remainingLegacy.remove(hostKey)
+            remainingLegacy.remove("first")
+            storage.set(remainingLegacy, forKey: Self.legacyKey)
+            persist(history: initial, key: historyKey)
+        }
+
+        let session = ModeSession(target: target, initial: initial, today: today) { [weak self] value in
+            self?.persist(history: value, key: historyKey)
+        }
+        current = session
+        return session
+    }
+
+    private func persist(history: ModeHistory, key: String) {
+        if let data = try? CoreBridgeCodec.encoder.encode(history),
+           let raw = String(data: data, encoding: .utf8)
+        {
+            storage.set(raw, forKey: key)
+        }
+    }
+
+    /// Evaluates whether the foreground idle Expert invitation banner is allowed to surface.
+    public static func canShowInvitation(
+        route: AppScreenRoute,
+        core: CoreScopeDTO,
+        roomsScope: RoomsScopeDTO,
+        liveScope: LiveScopeDTO,
+        busy: Bool,
+        isRefreshing: Bool,
+        hasToastOrError: Bool
+    ) -> Bool {
+        let pendingCount = max(
+            max(core.pendingDecisionCount, liveScope.pendingDecisions.count, roomsScope.pendingDecisions.count)
+                + max(core.blockedTerminalCount, liveScope.blockedTerminals.count),
+            core.needsYouAvailable ? core.needsYouCounts.needsYou : 0
+        )
+        return route == .main(.rooms)
+            && core.isConnected
+            && core.online
+            && !core.demoMode
+            && !core.biometricLocked
+            && !core.suspended
+            && !busy
+            && !isRefreshing
+            && !hasToastOrError
+            && pendingCount == 0
+            && !roomsScope.workingRoomIds.values.contains(true)
     }
 }

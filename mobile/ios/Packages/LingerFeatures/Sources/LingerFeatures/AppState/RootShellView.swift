@@ -3,8 +3,9 @@ import LingerDesignSystem
 import LingerDomain
 import SwiftUI
 
-/// Scheme A Graphite Workbench root shell supporting compact bottom navigation
-/// and regular-width / iPad split navigation with live theme & locale switching.
+/// Scheme A Graphite Workbench root shell routing between ConnectView and the adaptive
+/// compact/split workspace shell, overlaid with Mode Preview bar, Offline/Expired banners,
+/// Host Switcher, Deep-Link Pair Confirmation, and Biometric Privacy/Lock cover.
 public struct RootShellView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -25,37 +26,138 @@ public struct RootShellView: View {
 
     private var visibleTabs: [RootTab] {
         RootTab.visibleBottomTabs(
-            simpleMode: store.interfaceMode == .simple,
+            simpleMode: store.isSimpleMode,
             active: store.activeTab
         )
     }
 
+    private var showLockCover: Bool {
+        store.lockController.isLocked || store.lockController.isPrivacyShieldVisible
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
-            Group {
-                if horizontalSizeClass == .regular {
-                    regularSplitShell
-                } else {
-                    compactBottomBarShell
+            VStack(spacing: 0) {
+                if store.modeSession.preview && store.route != .connect {
+                    ModePreviewBanner(
+                        onReturnToSimple: { store.returnToSimpleMode() },
+                        onSetExpertDefault: { store.setInterfaceMode(.expert) }
+                    )
                 }
+
+                if store.shouldShowSessionExpiredBanner {
+                    SessionExpiredRecoveryBanner(
+                        onRePair: { store.openConnect(returnTo: store.route) },
+                        onReconnect: { Task { await store.reconnectActiveHost() } }
+                    )
+                } else if store.shouldShowOfflineBanner {
+                    OfflineWorkspaceBanner(
+                        hostName: store.headerHostLabel,
+                        isReconnecting: store.effectivePhase == "reconnecting" || store.effectivePhase == "connecting",
+                        busy: store.isRefreshing,
+                        onReconnect: { Task { await store.reconnectActiveHost() } },
+                        onSwitchHost: { store.showHostSwitcher = true }
+                    )
+                }
+
+                Group {
+                    if store.route == .connect {
+                        ConnectView(store: store)
+                    } else if horizontalSizeClass == .regular {
+                        regularSplitShell
+                    } else {
+                        compactBottomBarShell
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            if let toast = store.toastMessage {
-                TownToastBar(message: toast, isError: store.toastIsError) {
+            if let toast = store.toastMessage, !showLockCover {
+                TownToastBar(
+                    message: toast,
+                    isError: store.toastIsError,
+                    actionLabel: store.toastActionLabel,
+                    onAction: store.toastAction
+                ) {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, horizontalSizeClass == .regular ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if showLockCover {
+                BiometricLockOverlay(
+                    isLocked: store.lockController.isLocked,
+                    availability: store.lockController.availability,
+                    isAuthenticating: store.lockController.isAuthenticating,
+                    error: store.lockController.lastError,
+                    onUnlockBiometric: {
+                        Task { _ = await store.attemptBiometricUnlock(allowPasscodeFallback: true) }
+                    },
+                    onUnlockPasscode: {
+                        Task { _ = await store.attemptBiometricUnlock(allowPasscodeFallback: true) }
+                    },
+                    onDismissError: {
+                        store.lockController.clearError()
+                    },
+                    onRecoverDisableLock: {
+                        Task { await store.recoverUnlockByDisablingLock() }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(100)
             }
         }
         .environment(\.townColors, colors)
         .environment(\.townLanguage, store.languagePreference)
         .preferredColorScheme(store.themePreference.preferredColorScheme)
+        .sheet(isPresented: $store.showHostSwitcher) {
+            HostSwitcherSheet(store: store) {
+                store.showHostSwitcher = false
+            }
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
+        .sheet(isPresented: $store.showModePicker) {
+            InterfaceModeSheet(
+                currentChoice: store.modeSession.history.mode,
+                isSimpleActive: store.isSimpleMode,
+                onChoose: { store.setInterfaceMode($0) },
+                onPreviewExpert: { store.previewExpertMode() },
+                onDismiss: { store.showModePicker = false }
+            )
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { !showLockCover && store.pendingPairConfirmation != nil },
+                set: { if !$0 { store.cancelPendingPair() } }
+            )
+        ) {
+            if let pending = store.pendingPairConfirmation {
+                DeepLinkPairConfirmSheet(
+                    pending: pending,
+                    activeHost: store.activeHostProfile,
+                    busy: store.isBusy,
+                    onConfirm: { Task { await store.confirmPendingPair() } },
+                    onDismiss: { store.cancelPendingPair() }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, store.languagePreference)
+            }
+        }
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayDemo {
+            if store.autoplayWave4 {
+                await runWave4AutoplayWalkthrough()
+            } else if store.autoplayWave3 {
+                await runWave3AutoplayWalkthrough()
+            } else if store.autoplayWave2 {
+                await runWave2AutoplayWalkthrough()
+            } else if store.autoplayDemo {
                 await runAutoplayWalkthrough()
             }
             #endif
@@ -63,6 +165,164 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave4AutoplayWalkthrough() async {
+        // 1. Rooms Home showing top "Needs confirmation" item (Chinese Weekly Report Outbound Draft)
+        store.updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: "")
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // 2. Jump directly from Rooms Home pending item to the exact draft card via MessageFocusCoordinator
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId, focusMessageId: Wave4DemoFixtures.weeklyDraftMessageId)
+        try? await Task.sleep(for: .milliseconds(2000))
+
+        // 3. Edit the outbound draft body & recipients in ScopedDraftsStore, then toggle Dark -> Light -> Dark proving preservation
+        let card = Wave4DemoFixtures.makeWeeklyDraftCard(language: store.languagePreference)
+        let key = store.reviewDraftKey(roomId: Wave3DemoFixtures.weeklyRoomId, card: card)
+        let revisedBody = TownL10n.string("ios_demo_w4_weekly_draft_edited_body", language: store.languagePreference)
+        store.isolation.scopedDrafts.saveReviewDraft(
+            DecisionReviewDraft(
+                isEditing: true,
+                isArmedForConfirmation: false,
+                revisedBody: revisedBody,
+                revisedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+                revisedCc: ["product-ops@linger.dev"],
+                revisedBcc: ["weekly-archive@linger.dev"]
+            ),
+            for: key
+        )
+        // Re-focus so card hydrates live revised draft visibly
+        store.draftRevision &+= 1
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 4. Move from edit -> mandatory two-step revised confirmation review panel -> confirm send!
+        store.isolation.scopedDrafts.saveReviewDraft(
+            DecisionReviewDraft(
+                isEditing: false,
+                isArmedForConfirmation: true,
+                revisedBody: revisedBody,
+                revisedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+                revisedCc: ["product-ops@linger.dev"],
+                revisedBcc: ["weekly-archive@linger.dev"]
+            ),
+            for: key
+        )
+        store.draftRevision &+= 1
+        await store.refreshRoomDetail(roomId: Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2000))
+
+        let submission = DecisionSubmission(
+            decision: DecisionVerb.approve,
+            expectedVersion: card.version,
+            editedBody: revisedBody,
+            editedTo: ["exec-team@linger.dev", "mobile-lead@linger.dev"],
+            editedCc: ["product-ops@linger.dev"],
+            editedBcc: ["weekly-archive@linger.dev"],
+            expectedDigest: card.payloadDigest,
+            outbound: true
+        )
+        _ = await store.submitDecision(roomId: Wave3DemoFixtures.weeklyRoomId, card: card, submission: submission)
+        try? await Task.sleep(for: .milliseconds(1600))
+
+        // 5. Scroll to Self vs Peer multi-select Answer Receipts and expand original question & all options
+        store.debugExpandAnswerReceipts = true
+        store.requestMessageFocus(roomId: Wave3DemoFixtures.weeklyRoomId, messageId: Wave4DemoFixtures.selfReceiptMessageId)
+        try? await Task.sleep(for: .milliseconds(2200))
+
+        // 6. Focus Outcome Unknown card showing no-auto-resend guard
+        store.requestMessageFocus(roomId: Wave3DemoFixtures.weeklyRoomId, messageId: Wave4DemoFixtures.unknownOutcomeMessageId)
+        try? await Task.sleep(for: .milliseconds(1800))
+    }
+
+    private func runWave3AutoplayWalkthrough() async {
+        // 1. Rooms Home with Scheme A status grouping (Needs confirmation / In progress / Completed)
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        try? await Task.sleep(for: .milliseconds(1800))
+
+        // 2. Open Weekly Report chat showing rich Markdown, GFM table, obsidian Swift code plate & attachments
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2200))
+
+        // 3. Type scoped draft and toggle Light -> Dark appearance proving draft retention
+        let sampleDraft = TownL10n.string("ios_demo_weekly_draft_sample", language: store.languagePreference)
+        store.updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: sampleDraft)
+        try? await Task.sleep(for: .milliseconds(1200))
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 4. Scroll up away from bottom (showing Jump-to-Latest pill) then tap Jump-to-Latest
+        store.debugScrollUpTrigger &+= 1
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.debugJumpToLatestTrigger &+= 1
+        try? await Task.sleep(for: .milliseconds(1400))
+
+        // 5. Return to Rooms Home, open search & filter
+        store.popCurrentRoom()
+        try? await Task.sleep(for: .milliseconds(1100))
+        store.roomsSearchOpen = true
+        store.roomsInitialSearchQuery = "Scout"
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.roomsSearchOpen = false
+        store.roomsInitialSearchQuery = ""
+        try? await Task.sleep(for: .milliseconds(1000))
+    }
+
+    private func runWave2AutoplayWalkthrough() async {
+        store.seedMultiHostDemoFixtures()
+        // 1. Connect screen -> open PIN / manual pairing -> enter workspace
+        store.route = .connect
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.activeConnectSheet = .manualUrl
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.activeConnectSheet = nil
+        try? await Task.sleep(for: .milliseconds(600))
+        await store.enterDemoMode()
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 2. Host switcher -> switch to Office Mac Mini (E2EE Relay) -> open Connection Diagnostics
+        store.showHostSwitcher = true
+        try? await Task.sleep(for: .milliseconds(1500))
+        if let office = store.savedHosts.first(where: { $0.id == "host_office_relay" }) {
+            store.showHostSwitcher = false
+            await store.switchHost(office)
+        }
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.dismissToast()
+        store.openMoreConnectionDetails()
+        try? await Task.sleep(for: .milliseconds(1600))
+        await store.exportDiagnostics()
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.diagnosticsReportText = nil
+
+        // 3. Switch Simple <-> Expert mode & Dark <-> Light appearance
+        store.openMoreSettings()
+        try? await Task.sleep(for: .milliseconds(1200))
+        store.setInterfaceMode(.simple)
+        store.selectTab(.rooms)
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.previewExpertMode()
+        try? await Task.sleep(for: .milliseconds(1400))
+        store.setInterfaceMode(.expert)
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1000))
+
+        // 4. Trigger App Lock & unlock cleanly
+        await store.triggerLockNow()
+        try? await Task.sleep(for: .milliseconds(1800))
+        await store.recoverUnlockByDisablingLock()
+        try? await Task.sleep(for: .milliseconds(1200))
+    }
+
     private func runAutoplayWalkthrough() async {
         try? await Task.sleep(for: .milliseconds(1600))
         if let pending = store.roomsScope.pendingDecisions.first {
@@ -88,20 +348,23 @@ public struct RootShellView: View {
     #endif
 
     private var compactBottomBarShell: some View {
-        VStack(spacing: 0) {
+        let hideBottomBar = store.activeTab == .rooms && !store.chatNavigationPath.isEmpty
+        return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            TownHairline(color: colors.borderHairline)
+            if !hideBottomBar {
+                TownHairline(color: colors.borderHairline)
 
-            HStack(spacing: 0) {
-                ForEach(visibleTabs) { tab in
-                    bottomBarButton(tab)
+                HStack(spacing: 0) {
+                    ForEach(visibleTabs) { tab in
+                        bottomBarButton(tab)
+                    }
                 }
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .background(colors.dockGlass)
             }
-            .padding(.top, 6)
-            .padding(.bottom, 4)
-            .background(colors.dockGlass)
         }
         .background(colors.canvasFlush.ignoresSafeArea())
     }
@@ -110,11 +373,11 @@ public struct RootShellView: View {
         NavigationSplitView {
             List(visibleTabs, selection: Binding<RootTab?>(
                 get: { store.activeTab },
-                set: { if let next = $0 { store.activeTab = next } }
+                set: { if let next = $0 { store.selectTab(next) } }
             )) { tab in
                 HStack(spacing: 10) {
                     TownIcon(tab.icon, size: 18, tint: store.activeTab == tab ? colors.ink : colors.inkMuted)
-                    Text(tab.title(language: store.languagePreference, simpleMode: store.interfaceMode == .simple))
+                    Text(tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode))
                         .font(TownTypography.rowTitle)
                         .foregroundStyle(colors.ink)
                     Spacer()
@@ -139,10 +402,10 @@ public struct RootShellView: View {
     private func bottomBarButton(_ tab: RootTab) -> some View {
         let selected = store.activeTab == tab
         let badge = badgeCount(for: tab)
-        let label = tab.title(language: store.languagePreference, simpleMode: store.interfaceMode == .simple)
+        let label = tab.title(language: store.languagePreference, simpleMode: store.isSimpleMode)
 
         return Button {
-            store.activeTab = tab
+            store.selectTab(tab)
         } label: {
             VStack(spacing: 3) {
                 ZStack(alignment: .topTrailing) {

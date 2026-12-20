@@ -274,11 +274,21 @@ public struct TownToastBar: View {
 
     public let message: String
     public let isError: Bool
+    public let actionLabel: String?
+    public let onAction: (() -> Void)?
     public let onDismiss: () -> Void
 
-    public init(message: String, isError: Bool = false, onDismiss: @escaping () -> Void) {
+    public init(
+        message: String,
+        isError: Bool = false,
+        actionLabel: String? = nil,
+        onAction: (() -> Void)? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
         self.message = message
         self.isError = isError
+        self.actionLabel = actionLabel
+        self.onAction = onAction
         self.onDismiss = onDismiss
     }
 
@@ -292,6 +302,16 @@ public struct TownToastBar: View {
                 .foregroundStyle(colors.ink)
                 .lineLimit(2)
             Spacer(minLength: 4)
+            if let actionLabel, let onAction {
+                Button(action: onAction) {
+                    Text(actionLabel)
+                        .font(TownTypography.button)
+                        .foregroundStyle(colors.info)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+            }
             Button(action: onDismiss) {
                 TownIcon(.townClose, size: 14, tint: colors.inkMuted)
                     .frame(width: 28, height: 28)

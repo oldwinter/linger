@@ -125,8 +125,9 @@ zh = parse_strings(zh_path)
 missing_en = sorted(expected_keys - set(en))
 missing_zh = sorted(expected_keys - set(zh))
 extra_zh = sorted(set(zh) - set(en))
-if missing_en or missing_zh or extra_zh:
-    sys.exit(f"ERROR: iOS strings drift: missing_en={missing_en[:5]}, missing_zh={missing_zh[:5]}, extra_zh={extra_zh[:5]}")
+extra_en = sorted(set(en) - set(zh))
+if missing_en or missing_zh or extra_zh or extra_en:
+    sys.exit(f"ERROR: iOS strings drift: missing_en={missing_en[:5]}, missing_zh={missing_zh[:5]}, extra_zh={extra_zh[:5]}, extra_en={extra_en[:5]}")
 
 for key in sorted(en):
     fe = sorted(m for m in fmt_re.findall(en[key]) if m != "%%")

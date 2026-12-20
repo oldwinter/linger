@@ -5,6 +5,8 @@ import SwiftUI
 
 @main
 struct LingerXApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var store = LingerAppStore(
         bridge: CoreBridgeRuntime(),
         launchConfig: LaunchConfiguration.parse()
@@ -14,15 +16,11 @@ struct LingerXApp: App {
         WindowGroup {
             RootShellView(store: store)
                 .onOpenURL { url in
-                    switch DeepLinkRoutes.resolve(url.absoluteString) {
-                    case .approvals:
-                        store.activeTab = .live
-                    case .room:
-                        store.activeTab = .rooms
-                    case .pair, .helpers, .helper:
-                        store.activeTab = .more
-                    case .none:
-                        break
+                    store.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { _, nextPhase in
+                    Task {
+                        await store.handleScenePhase(nextPhase)
                     }
                 }
         }

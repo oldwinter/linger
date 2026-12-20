@@ -1,6 +1,17 @@
 import Foundation
 import LingerDesignSystem
 
+public enum AppScreenRoute: Equatable, Hashable, Sendable {
+    case connect
+    case main(RootTab)
+}
+
+public enum MoreSubPage: String, Equatable, Hashable, Sendable {
+    case home
+    case connection
+    case settings
+}
+
 public enum RootTab: Int, CaseIterable, Codable, Sendable, Identifiable {
     case rooms = 0
     case live = 1
@@ -11,13 +22,13 @@ public enum RootTab: Int, CaseIterable, Codable, Sendable, Identifiable {
     public var id: Int { rawValue }
 
     /// Scheme A Graphite Workbench primary bottom-bar tabs (Messages, Live, Library, More).
-    /// Work remains reachable from More and deep links, matching Android `visibleDestinations`.
+    /// Matches Android `visibleDestinations(simple, active)`: keeps the active tool tab
+    /// reachable when navigated into directly without pinning Work after leaving.
     public static func visibleBottomTabs(simpleMode: Bool, active: RootTab) -> [RootTab] {
-        let baseOrder: [RootTab] = [.rooms, .live, .library, .more]
-        return baseOrder.filter { tab in
+        RootTab.allCases.filter { tab in
             if tab == active { return true }
             if tab == .rooms || tab == .more { return true }
-            return !simpleMode
+            return !simpleMode && (tab == .live || tab == .library)
         }
     }
 

@@ -1,0 +1,501 @@
+import LingerCoreBridge
+import LingerDesignSystem
+import LingerDomain
+import SwiftUI
+
+/// New conversation & assistant selector sheet supporting both Group Conversations
+/// (with multi-select assistants) and Direct Assistant chats (`rooms.openDirect`).
+public struct CreateRoomSheet: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+
+    public enum CreationMode: String, CaseIterable, Identifiable {
+        case group
+        case direct
+        public var id: String { rawValue }
+    }
+
+    @Bindable public var store: LingerAppStore
+    @State private var mode: CreationMode = .group
+    @State private var name: String = ""
+    @State private var topic: String = ""
+    @State private var selectedAgentIds: Set<String> = []
+    @State private var assistantSearch: String = ""
+
+    public init(store: LingerAppStore) {
+        self.store = store
+    }
+
+    private var availableAssistants: [TenantAgentDTO] {
+        let base = store.libraryScope.agents
+        let q = assistantSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return base }
+        return base.filter {
+            $0.actor.displayName.lowercased().contains(q)
+                || $0.description.lowercased().contains(q)
+        }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                Picker("", selection: $mode) {
+                    Text(TownL10n.string("ios_rooms_create_group_tab", language: language)).tag(CreationMode.group)
+                    Text(TownL10n.string("ios_rooms_create_direct_tab", language: language)).tag(CreationMode.direct)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+
+                if mode == .group {
+                    groupForm
+                } else {
+                    directAssistantList
+                }
+            }
+            .background(colors.canvas.ignoresSafeArea())
+            .navigationTitle(TownL10n.string("rooms_create_title", language: language))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(TownL10n.string("common_cancel", language: language)) {
+                        dismiss()
+                    }
+                    .foregroundStyle(colors.inkSecondary)
+                }
+                if mode == .group {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(TownL10n.string("common_create", language: language)) {
+                            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !cleanName.isEmpty else { return }
+                            Task {
+                                await store.createGroupRoom(
+                                    name: cleanName,
+                                    description: topic,
+                                    memberIds: Array(selectedAgentIds)
+                                )
+                                dismiss()
+                            }
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var groupForm: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(TownL10n.string("rooms_create_name_hint", language: language))
+                        .font(TownTypography.eyebrow)
+                        .foregroundStyle(colors.inkMuted)
+                    TextField(TownL10n.string("rooms_create_name_hint", language: language), text: $name)
+                        .font(TownTypography.body)
+                        .foregroundStyle(colors.ink)
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                .fill(colors.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                        .stroke(colors.borderHairline, lineWidth: 0.75)
+                                )
+                        )
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(TownL10n.string("rooms_create_topic_hint", language: language))
+                        .font(TownTypography.eyebrow)
+                        .foregroundStyle(colors.inkMuted)
+                    TextField(TownL10n.string("rooms_create_topic_hint", language: language), text: $topic)
+                        .font(TownTypography.body)
+                        .foregroundStyle(colors.ink)
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                .fill(colors.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                        .stroke(colors.borderHairline, lineWidth: 0.75)
+                                )
+                        )
+                }
+
+                if !store.libraryScope.agents.isEmpty {
+                    Text(TownL10n.string("ios_rooms_create_pick_assistants", language: language))
+                        .font(TownTypography.eyebrow)
+                        .foregroundStyle(colors.inkMuted)
+                        .padding(.top, 4)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(store.libraryScope.agents.enumerated()), id: \.element.id) { idx, agent in
+                            let selected = selectedAgentIds.contains(agent.actor.id)
+                            Button {
+                                if selected {
+                                    selectedAgentIds.remove(agent.actor.id)
+                                } else {
+                                    selectedAgentIds.insert(agent.actor.id)
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    TownAgentAvatarView(
+                                        spec: store.avatarSpec(
+                                            forActorId: agent.actor.id,
+                                            fallbackSeed: agent.actor.displayName
+                                        ),
+                                        size: 36
+                                    )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(agent.actor.displayName)
+                                            .font(TownTypography.rowTitle)
+                                            .foregroundStyle(colors.ink)
+                                        if !agent.description.isEmpty {
+                                            Text(agent.description)
+                                                .font(TownTypography.badge)
+                                                .foregroundStyle(colors.inkMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? colors.ink : colors.borderStrong)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if idx < store.libraryScope.agents.count - 1 {
+                                TownHairline(startInset: 60, color: colors.dividerInset)
+                            }
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                            .fill(colors.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                    .stroke(colors.borderHairline, lineWidth: 0.75)
+                            )
+                    )
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private var directAssistantList: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                TownIcon(.townSearch, size: 15, tint: colors.inkMuted)
+                TextField(TownL10n.string("rooms_search_placeholder", language: language), text: $assistantSearch)
+                    .font(TownTypography.body)
+                    .foregroundStyle(colors.ink)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(colors.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(colors.borderHairline, lineWidth: 0.75)
+                    )
+            )
+            .padding(.horizontal, 16)
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(availableAssistants.enumerated()), id: \.element.id) { idx, agent in
+                        Button {
+                            Task {
+                                await store.openDirectConversation(with: agent.actor)
+                                dismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                TownAgentAvatarView(
+                                    spec: store.avatarSpec(
+                                        forActorId: agent.actor.id,
+                                        fallbackSeed: agent.actor.displayName
+                                    ),
+                                    size: 40
+                                )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(agent.actor.displayName)
+                                        .font(TownTypography.rowTitle)
+                                        .foregroundStyle(colors.ink)
+                                    if !agent.description.isEmpty {
+                                        Text(agent.description)
+                                            .font(TownTypography.meta)
+                                            .foregroundStyle(colors.inkMuted)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                TownIcon(.townChevronRight, size: 14, tint: colors.inkSubtle)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < availableAssistants.count - 1 {
+                            TownHairline(startInset: 66, color: colors.dividerInset)
+                        }
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                        .fill(colors.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                .stroke(colors.borderHairline, lineWidth: 0.75)
+                        )
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+        }
+    }
+}
+
+/// Room sorting & custom sections manager matching Android `RoomOrganizeSheet`.
+public struct RoomOrganizeSheet: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+
+    @Bindable public var store: LingerAppStore
+    public let unpinnedOrder: [String]
+
+    @State private var newSectionName: String = ""
+
+    public init(store: LingerAppStore, unpinnedOrder: [String]) {
+        self.store = store
+        self.unpinnedOrder = unpinnedOrder
+    }
+
+    private var activeSortMode: RoomSortMode {
+        RoomSortMode.normalize(store.roomsScope.organization.sortMode)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(TownL10n.string("room_admin_org_sort_heading", language: language))
+                            .font(TownTypography.eyebrow)
+                            .foregroundStyle(colors.inkMuted)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(RoomSortMode.allCases.enumerated()), id: \.element.id) { idx, mode in
+                                Button {
+                                    Task { await store.setRoomSortMode(mode, unpinnedOrder: unpinnedOrder) }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(TownL10n.string(mode.titleKey, language: language))
+                                            .font(TownTypography.rowTitle)
+                                            .foregroundStyle(colors.ink)
+                                        Spacer()
+                                        if activeSortMode == mode {
+                                            TownIcon(.townCheck, size: 16, tint: colors.ink)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < RoomSortMode.allCases.count - 1 {
+                                    TownHairline(startInset: 14, color: colors.dividerInset)
+                                }
+                            }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                .fill(colors.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                        .stroke(colors.borderHairline, lineWidth: 0.75)
+                                )
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(TownL10n.string("room_admin_org_sections_heading", language: language))
+                            .font(TownTypography.eyebrow)
+                            .foregroundStyle(colors.inkMuted)
+
+                        HStack(spacing: 8) {
+                            TextField(
+                                TownL10n.string("room_admin_org_editor_name_placeholder", language: language),
+                                text: $newSectionName
+                            )
+                            .font(TownTypography.body)
+                            .foregroundStyle(colors.ink)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                    .fill(colors.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                            .stroke(colors.borderHairline, lineWidth: 0.75)
+                                    )
+                            )
+
+                            Button {
+                                let clean = newSectionName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !clean.isEmpty else { return }
+                                newSectionName = ""
+                                Task { await store.createCustomSection(name: clean) }
+                            } label: {
+                                Text(TownL10n.string("common_create", language: language))
+                                    .font(TownTypography.button)
+                                    .foregroundStyle(colors.onPrimary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                            .fill(colors.ink)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(newSectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+
+                        if store.roomsScope.organization.customSections.isEmpty {
+                            Text(TownL10n.string("room_admin_org_sections_empty", language: language))
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkMuted)
+                                .padding(.vertical, 8)
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(store.roomsScope.organization.customSections.enumerated()), id: \.element.id) { idx, section in
+                                    HStack(spacing: 10) {
+                                        TownIcon(.townFolder, size: 16, tint: colors.inkSecondary)
+                                        Text(section.name)
+                                            .font(TownTypography.rowTitle)
+                                            .foregroundStyle(colors.ink)
+                                        Spacer()
+                                        Text("\(section.roomIds.count)")
+                                            .font(TownTypography.badge)
+                                            .monospacedDigit()
+                                            .foregroundStyle(colors.inkMuted)
+                                        Button {
+                                            Task { await store.deleteCustomSection(section) }
+                                        } label: {
+                                            TownIcon(.townTrash, size: 15, tint: colors.danger)
+                                                .frame(width: 34, height: 34)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+
+                                    if idx < store.roomsScope.organization.customSections.count - 1 {
+                                        TownHairline(startInset: 14, color: colors.dividerInset)
+                                    }
+                                }
+                            }
+                            .background(
+                                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                    .fill(colors.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                                            .stroke(colors.borderHairline, lineWidth: 0.75)
+                                    )
+                            )
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(colors.canvas.ignoresSafeArea())
+            .navigationTitle(TownL10n.string("room_admin_org_sheet_title", language: language))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(TownL10n.string("common_done", language: language)) { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+/// Picker assigning a room to a custom section or removing it from its current section.
+public struct MoveRoomToSectionSheet: View {
+    @Environment(\.townColors) private var colors
+    @Environment(\.townLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+
+    @Bindable public var store: LingerAppStore
+    public let room: RoomListItemDTO
+
+    public init(store: LingerAppStore, room: RoomListItemDTO) {
+        self.store = store
+        self.room = room
+    }
+
+    private var currentSectionId: String? {
+        RoomOrganizationEngine.findRoomCustomSectionId(store.roomsScope.organization, roomId: room.id)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.roomsScope.organization.customSections) { sec in
+                    Button {
+                        Task {
+                            await store.assignRoomToSection(roomId: room.id, sectionId: sec.id, sectionName: sec.name)
+                            dismiss()
+                        }
+                    } label: {
+                        HStack {
+                            Text(sec.name)
+                                .font(TownTypography.rowTitle)
+                                .foregroundStyle(colors.ink)
+                            Spacer()
+                            if currentSectionId == sec.id {
+                                TownIcon(.townCheck, size: 15, tint: colors.ink)
+                            }
+                        }
+                    }
+                }
+                if currentSectionId != nil {
+                    Button(role: .destructive) {
+                        Task {
+                            await store.assignRoomToSection(roomId: room.id, sectionId: "", sectionName: nil)
+                            dismiss()
+                        }
+                    } label: {
+                        Text(TownL10n.string("room_admin_org_remove_from_section", language: language))
+                    }
+                }
+            }
+            .navigationTitle(TownL10n.string("room_admin_org_move_to_section", language: language))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(TownL10n.string("common_cancel", language: language)) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+}

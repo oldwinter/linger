@@ -57,36 +57,669 @@ public extension CoreBridgeClient {
 }
 
 /// Deterministic in-memory mock bridge for SwiftUI previews and isolated unit tests.
+/// Supports multi-host switching, pairing, diagnostics, biometric lock, and offline transitions.
 public actor MockCoreBridge: CoreBridgeClient {
     private var running = false
     private var rev: UInt64 = 1
     private var dispatches = 0
     private var snapshots = 0
-    private var theme = "system"
-    private var language = "system"
-    private var demoMode = true
+    private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
 
-    public init() {}
+    public var prefs = AppPreferencesDTO()
+    public var simulateNativeActive = false
+    public var demoMode = true
+    public var phase = "connected"
+    public var online = true
+    public var suspended = false
+    public var biometricLocked = false
+    public var relayPendingCode = ""
+    public var hosts: [HostProfileDTO]
+    public var activeHostId: String?
+    public var discovered: [DiscoveredHostDTO]
+    public var companionDevices: [CompanionDeviceDTO]
+    public var roomsByHost: [String: [RoomListItemDTO]]
+    public var messagesByRoom: [String: [MessageDTO]] = [:]
+    public var organizationByHost: [String: RoomSidebarOrganizationDTO] = [:]
+    public var workingRoomsByHost: [String: [String: Bool]] = [:]
+    public var decisionsByHost: [String: [PendingDecisionDTO]]
+    public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var externalConnections: [ExternalConnectionDTO] = [
+        ExternalConnectionDTO(id: "conn_gmail_1", provider: "gmail", status: "connected", identityLabel: "alex@linger.dev"),
+        ExternalConnectionDTO(id: "conn_slack_1", provider: "slack", status: "connected", identityLabel: "Acme HQ"),
+    ]
+    public var simulatedConnectorDeliveryStatus: String = "succeeded"
+    public var mailCanvases: [String: MailCanvasStateDTO] = [:]
+    public var skills: [SkillManifestDTO] = [
+        SkillManifestDTO(skillId: "sk_weekly", name: "weekly-report", packageName: "ops", description: "Draft structured weekly progress summary"),
+        SkillManifestDTO(skillId: "sk_audit", name: "code-review", packageName: "dev", description: "Audit changes for safety and edge cases"),
+    ]
+    public var routeDiagnostics: RouteDiagnosticsDTO?
+    public var diagnosticsText: String = "LingerX iOS Diagnostics\nRoute: LAN Direct (9 ms)\nTLS: SPKI Pinned"
+    public var nextErrorByAction: [String: (code: String, message: String)] = [:]
+    public var pendingPairUri: String = ""
+    public var pendingDeepLink: String = ""
+
+    public init(
+        hosts: [HostProfileDTO] = [
+            HostProfileDTO(
+                id: "host_studio_mac",
+                name: "Studio Mac",
+                mode: "companion",
+                primaryUrl: "https://192.168.1.42:48210",
+                tailscaleUrl: "https://studio-mac.tail99.ts.net:48210",
+                relayUrl: "wss://relay.lingerx.cloud",
+                relayUrls: ["wss://relay.lingerx.cloud"],
+                hostPublicKey: "oKGiq6OkrqWmq6inqaqqq6ytrq6vsLGys7S1tre4ubq=",
+                preferredRoute: RoutePreference.auto,
+                tls: true,
+                tlsFingerprint: "7A4C-9E21-5F08-12AB",
+                desktopVersion: "0.4.2",
+                accountEmail: "alex@studio.local",
+                accountId: "acc_alex",
+                tenantId: "ten_studio",
+                lastRttMs: 9
+            ),
+            HostProfileDTO(
+                id: "host_work_mini",
+                name: "Office Mac Mini",
+                mode: "relay",
+                primaryUrl: "https://10.0.4.18:48210",
+                relayUrl: "wss://relay.lingerx.cloud",
+                relayUrls: ["wss://relay.lingerx.cloud"],
+                hostPublicKey: "uLi5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dY=",
+                preferredRoute: RoutePreference.relay,
+                tls: true,
+                desktopVersion: "0.4.2",
+                accountEmail: "work@acme.io",
+                accountId: "acc_work",
+                tenantId: "ten_acme",
+                lastRttMs: 38
+            ),
+        ]
+    ) {
+        self.hosts = hosts
+        self.activeHostId = hosts.first?.id
+        self.discovered = [
+            DiscoveredHostDTO(
+                instanceName: "Studio Mac._linger._tcp.local.",
+                hostId: "host_studio_mac",
+                name: "Studio Mac",
+                host: "192.168.1.42",
+                port: 48210,
+                protocolVersion: 1,
+                tls: true,
+                tlsFingerprint: "DEMO-7A4C-9E21-5F08",
+                pairingOpen: true,
+                baseUrl: "https://192.168.1.42:48210"
+            ),
+        ]
+        self.companionDevices = [
+            CompanionDeviceDTO(
+                deviceId: "dev_iphone_current",
+                deviceName: "Alex's iPhone",
+                platform: "ios",
+                appVersion: "0.1.0",
+                lastSeenAt: "2026-12-20T06:00:00Z",
+                isCurrent: true,
+                activeConnections: 1
+            ),
+            CompanionDeviceDTO(
+                deviceId: "dev_ipad_desk",
+                deviceName: "Studio iPad",
+                platform: "ios",
+                appVersion: "0.1.0",
+                lastSeenAt: "2026-12-19T18:30:00Z",
+                isCurrent: false,
+                activeConnections: 1
+            ),
+        ]
+        self.roomsByHost = [
+            "host_studio_mac": [
+                RoomListItemDTO(id: "room_studio_1", tenantId: "ten_studio", name: "Studio Launch", unreadMessageCount: 2),
+            ],
+            "host_work_mini": [
+                RoomListItemDTO(id: "room_work_1", tenantId: "ten_acme", name: "Acme Engineering", unreadMessageCount: 1),
+            ],
+        ]
+        self.decisionsByHost = [
+            "host_studio_mac": [
+                PendingDecisionDTO(
+                    roomId: "room_studio_1",
+                    roomName: "Studio Launch",
+                    card: DecisionCardDTO(decisionId: "dec_studio", kind: "runtime_permission", title: "Run Studio build")
+                ),
+            ],
+            "host_work_mini": [
+                PendingDecisionDTO(
+                    roomId: "room_work_1",
+                    roomName: "Acme Engineering",
+                    card: DecisionCardDTO(decisionId: "dec_work", kind: "connector_write", title: "Send Acme update")
+                ),
+            ],
+        ]
+        self.routeDiagnostics = RouteDiagnosticsDTO(
+            activeTier: "lan",
+            activeEndpoint: "https://192.168.1.42:48210",
+            preferredRoute: RoutePreference.auto,
+            spkiPinned: true,
+            spkiPinCount: 1,
+            e2eEncrypted: true,
+            rttMs: 9
+        )
+    }
+
+    public func setActionError(_ type: String, code: String, message: String) {
+        nextErrorByAction[type] = (code, message)
+    }
+
+    public func setConnectionState(phase: String, online: Bool) {
+        self.phase = phase
+        self.online = online
+        rev += 1
+    }
+
+    public func setSimulateNativeActive(_ active: Bool) {
+        simulateNativeActive = active
+    }
+
+    public func setSimulatedConnectorDeliveryStatus(_ status: String) {
+        simulatedConnectorDeliveryStatus = status
+    }
+
+    public func setMessages(_ messages: [MessageDTO], forRoom roomId: String) {
+        messagesByRoom[roomId] = messages
+        rev += 1
+    }
+
+    public func setPendingDecisions(_ decisions: [PendingDecisionDTO], forHost hostId: String) {
+        decisionsByHost[hostId] = decisions
+        rev += 1
+    }
+
+    public func recordedActionPayloads() -> [(type: String, payload: JSONValue?)] {
+        dispatchedHistory
+    }
+
+    public func recordedActions() -> [String] {
+        dispatchedHistory.map(\.type)
+    }
 
     public func start(config: StartConfigDTO) async throws {
         running = true
         demoMode = config.demoMode
+        if prefs.biometricLock {
+            biometricLocked = true
+        }
         rev += 1
     }
 
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
         dispatches += 1
         rev += 1
-        if type == "prefs.setTheme", let next = payload?.objectValue?["theme"]?.stringValue {
-            theme = next
-        } else if type == "prefs.setLanguage", let next = payload?.objectValue?["language"]?.stringValue {
-            language = next
-        } else if type == "demo.enable" {
-            demoMode = true
-        } else if type == "demo.disable" {
-            demoMode = false
+        dispatchedHistory.append((type, payload))
+
+        if let injected = nextErrorByAction.removeValue(forKey: type) {
+            return ActionResponseDTO(id: id, ok: false, rev: rev, code: injected.code, message: injected.message)
         }
+
+        switch type {
+        case "prefs.setTheme":
+            if let next = payload?.objectValue?["theme"]?.stringValue { prefs.theme = next }
+        case "prefs.setLanguage":
+            if let next = payload?.objectValue?["language"]?.stringValue { prefs.language = next }
+        case "prefs.setHaptics":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
+        case "prefs.setBiometric":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.biometricLock = enabled }
+        case "prefs.setComposerReturnSends":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
+        case "lifecycle.setBiometricLocked":
+            if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
+        case "lifecycle.setSuspended":
+            if let next = payload?.objectValue?["suspended"]?.boolValue {
+                suspended = next
+                if next && prefs.biometricLock { biometricLocked = true }
+            }
+        case "lifecycle.openUrl":
+            let url = payload?.objectValue?["url"]?.stringValue ?? ""
+            if url.lowercased().contains("://pair") {
+                pendingPairUri = url
+                return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["kind": .string("pair"), "raw_uri": .string(url)]))
+            }
+            pendingDeepLink = url
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["kind": .string("route"), "raw_uri": .string(url)]))
+        case "lifecycle.consumePendingPairUri":
+            let uri = pendingPairUri
+            pendingPairUri = ""
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["uri": .string(uri)]))
+        case "lifecycle.consumePendingDeepLink":
+            let uri = pendingDeepLink
+            pendingDeepLink = ""
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["uri": .string(uri)]))
+        case "demo.enable":
+            demoMode = true
+            phase = "connected"
+            online = true
+        case "demo.disable":
+            demoMode = false
+        case "host.connect":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let target = hosts.first(where: { $0.id == hostId })
+            {
+                activeHostId = target.id
+                demoMode = false
+                phase = "connected"
+                online = true
+                let isRelay = target.mode == "relay" || target.effectivePreferredRoute == RoutePreference.relay
+                routeDiagnostics = RouteDiagnosticsDTO(
+                    activeTier: isRelay ? "relay" : "lan",
+                    activeEndpoint: isRelay ? (target.relayUrl ?? target.primaryUrl) : target.primaryUrl,
+                    preferredRoute: target.effectivePreferredRoute,
+                    relayHost: isRelay ? extractEndpointHost(target.relayUrl) : "",
+                    staticPublicKeyPinned: isRelay,
+                    spkiPinned: target.tls,
+                    spkiPinCount: target.tls ? 1 : 0,
+                    e2eEncrypted: target.tls || isRelay,
+                    rttMs: Int64(target.lastRttMs ?? 12)
+                )
+            }
+        case "host.disconnect":
+            phase = "disconnected"
+            demoMode = false
+            relayPendingCode = ""
+        case "host.reconnect", "host.refresh":
+            phase = "connected"
+            online = true
+        case "host.updateMeta":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let idx = hosts.firstIndex(where: { $0.id == hostId })
+            {
+                if let name = payload?.objectValue?["name"]?.stringValue, !name.isEmpty {
+                    hosts[idx].name = name
+                }
+                if let ts = payload?.objectValue?["tailscale_url"]?.stringValue {
+                    hosts[idx].tailscaleUrl = ts.isEmpty ? nil : ts
+                }
+            }
+        case "host.setPreferredRoute":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let route = payload?.objectValue?["route"]?.stringValue,
+               let idx = hosts.firstIndex(where: { $0.id == hostId })
+            {
+                hosts[idx].preferredRoute = route
+            }
+        case "host.unpair":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue {
+                hosts.removeAll { $0.id == hostId }
+                if activeHostId == hostId {
+                    activeHostId = hosts.first?.id
+                    if activeHostId == nil { phase = "disconnected" }
+                }
+            }
+        case "host.probe":
+            let hostId = payload?.objectValue?["host_id"]?.stringValue ?? (activeHostId ?? "")
+            let target = hosts.first { $0.id == hostId }
+            let probe = HostProbeDTO(
+                hostId: hostId,
+                reachable: online,
+                via: target?.mode == "relay" ? "relay" : "lan",
+                rttMs: target?.lastRttMs ?? 11
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(probe))
+        case "host.tryLanUpgrade":
+            let diag = RouteDiagnosticsDTO(
+                activeTier: "lan",
+                activeEndpoint: activeHost?.primaryUrl ?? "https://192.168.1.42:48210",
+                preferredRoute: RoutePreference.auto,
+                spkiPinned: true,
+                spkiPinCount: 1,
+                e2eEncrypted: true,
+                rttMs: 6,
+                upgradeCount: 1
+            )
+            routeDiagnostics = diag
+            let result = TryLanUpgradeResultDTO(upgraded: true, routeDiagnostics: diag)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(result))
+        case "pair.probePin":
+            let probe = PairProbeDTO(
+                protocolVersion: 1,
+                hostId: "host_probed",
+                hostName: "Studio Mac",
+                desktopVersion: "0.4.2",
+                pairingOpen: true,
+                tls: true,
+                tlsFingerprint: "0102-0304-0506-0708",
+                observedFingerprint: "0102-0304-0506-0708",
+                shortCode: "0102-0304-0506-0708",
+                rttMs: 8
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(probe))
+        case "pair.withPin", "pair.withUri", "auth.loginDirect":
+            demoMode = false
+            phase = "connected"
+            online = true
+        case "pair.withRelayUri":
+            demoMode = false
+            relayPendingCode = "886200"
+        case "companion.revokeDevice":
+            if let deviceId = payload?.objectValue?["device_id"]?.stringValue {
+                companionDevices.removeAll { $0.deviceId == deviceId }
+            }
+        case "rooms.sendMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let text = payload?.objectValue?["text"]?.stringValue ?? ""
+            let replyTo = payload?.objectValue?["reply_to_id"]?.stringValue
+            let uploadIds = payload?.objectValue?["upload_ids"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let seq = Int64((messagesByRoom[roomId]?.count ?? 0) + 1)
+            let attachments = uploadIds.enumerated().map { idx, upId in
+                MessageAttachmentDTO(
+                    documentId: "doc_\(upId)",
+                    documentVersionId: "dv_\(upId)",
+                    filename: "attachment_\(idx + 1).png",
+                    mediaType: "image/png",
+                    sizeBytes: 2048
+                )
+            }
+            let author = ActorRefDTO(
+                id: "act_\(activeHost?.accountId ?? "demo")",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "human",
+                displayName: activeHost?.name ?? "You"
+            )
+            let msg = MessageDTO(
+                id: "msg_mock_\(rev)",
+                tenantId: activeHost?.tenantId ?? "",
+                roomId: roomId,
+                roomSeq: seq,
+                author: author,
+                rawMessage: text,
+                attachments: attachments,
+                replyToMessageId: replyTo,
+                createdAt: ISO8601DateFormatter().string(from: Date())
+            )
+            messagesByRoom[roomId, default: []].append(msg)
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].latestMessage = LatestMessageSummaryDTO(
+                    id: msg.id,
+                    roomSeq: seq,
+                    rawMessage: text.isEmpty ? "[\(attachments.count) attachment(s)]" : text,
+                    author: author,
+                    createdAt: msg.createdAt
+                )
+                roomsByHost[hid]?[idx].unreadMessageCount = 0
+                roomsByHost[hid]?[idx].updatedAt = msg.createdAt
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["message": (try? JSONValue.from(msg)) ?? .null]))
+        case "rooms.togglePin":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let pinned = payload?.objectValue?["pinned"]?.boolValue ?? false
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].pinnedAt = pinned ? ISO8601DateFormatter().string(from: Date()) : nil
+            }
+        case "rooms.markRead":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].unreadMessageCount = 0
+            }
+        case "rooms.markAllRead":
+            if let hid = activeHost?.id, var list = roomsByHost[hid] {
+                for idx in list.indices { list[idx].unreadMessageCount = 0 }
+                roomsByHost[hid] = list
+            }
+        case "rooms.setParticipation":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let status = payload?.objectValue?["status"]?.stringValue ?? "joined"
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].participation = status
+            }
+        case "rooms.archive":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let archived = payload?.objectValue?["archived"]?.boolValue ?? false
+            if let hid = activeHost?.id,
+               let idx = roomsByHost[hid]?.firstIndex(where: { $0.id == roomId })
+            {
+                roomsByHost[hid]?[idx].archivedAt = archived ? ISO8601DateFormatter().string(from: Date()) : nil
+            }
+        case "rooms.create":
+            let name = payload?.objectValue?["name"]?.stringValue ?? "New Room"
+            let desc = payload?.objectValue?["description"]?.stringValue
+            let newRoom = RoomListItemDTO(
+                id: "room_mock_\(rev)",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "group",
+                name: name,
+                description: desc,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            if let hid = activeHost?.id {
+                roomsByHost[hid, default: []].insert(newRoom, at: 0)
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["room": (try? JSONValue.from(newRoom)) ?? .null]))
+        case "rooms.openDirect":
+            let peerId = payload?.objectValue?["peer_actor_id"]?.stringValue ?? "act_peer"
+            let newRoom = RoomListItemDTO(
+                id: "room_dm_\(peerId)",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "direct",
+                name: peerId,
+                directPeer: ActorRefDTO(id: peerId, tenantId: activeHost?.tenantId ?? "", kind: "agent", displayName: peerId),
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            if let hid = activeHost?.id,
+               !(roomsByHost[hid]?.contains(where: { $0.id == newRoom.id }) ?? false)
+            {
+                roomsByHost[hid, default: []].insert(newRoom, at: 0)
+            }
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["room": (try? JSONValue.from(newRoom)) ?? .null]))
+        case "rooms.uploadAttachment":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let filename = payload?.objectValue?["filename"]?.stringValue ?? "upload.bin"
+            let mediaType = payload?.objectValue?["media_type"]?.stringValue ?? "application/octet-stream"
+            let up = MessageAttachmentUploadDTO(
+                id: "up_mock_\(rev)",
+                roomId: roomId,
+                filename: filename,
+                mediaType: mediaType,
+                sizeBytes: 1024,
+                status: "ready"
+            )
+            return ActionResponseDTO(
+                id: id,
+                ok: true,
+                rev: rev,
+                data: try? JSONValue.from(UploadAttachmentResponseDTO(upload: up, demo: true))
+            )
+        case "rooms.pinMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            pinnedMessageIdsByRoom[roomId, default: []].insert(msgId)
+        case "rooms.unpinMessage":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            pinnedMessageIdsByRoom[roomId, default: []].remove(msgId)
+        case "rooms.openThread":
+            let msgId = payload?.objectValue?["message_id"]?.stringValue ?? ""
+            let resp = OpenThreadResponseDTO(threadRoomId: "thread_\(msgId)", demo: true)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "rooms.setSortMode":
+            let mode = payload?.objectValue?["sort_mode"]?.stringValue ?? "default"
+            if let hid = activeHost?.id {
+                var org = organizationByHost[hid] ?? RoomSidebarOrganizationDTO()
+                org.sortMode = mode
+                organizationByHost[hid] = org
+            }
+        case "rooms.inspect":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let room = activeHost.flatMap { roomsByHost[$0.id]?.first(where: { $0.id == roomId }) }
+            let inspect = RoomInspectDTO(roomId: roomId, room: room, pins: messagesByRoom[roomId]?.filter { pinnedMessageIdsByRoom[roomId]?.contains($0.id) == true } ?? [])
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(inspect))
+        case "rooms.decideCard":
+            let roomId = payload?.objectValue?["room_id"]?.stringValue ?? ""
+            let decisionId = payload?.objectValue?["decision_id"]?.stringValue ?? ""
+            let reqObj = payload?.objectValue?["request"]?.objectValue
+            let decisionVerb = (reqObj?["decision"]?.stringValue ?? payload?.objectValue?["decision"]?.stringValue ?? "approve").lowercased()
+            let actor = ActorRefDTO(
+                id: "act_\(activeHost?.accountId ?? "demo")",
+                tenantId: activeHost?.tenantId ?? "",
+                kind: "human",
+                displayName: activeHost?.name ?? "You"
+            )
+            var updatedMsg: MessageDTO?
+            if var list = messagesByRoom[roomId],
+               let idx = list.firstIndex(where: { $0.card?.decisionId == decisionId }),
+               var card = list[idx].card
+            {
+                let nextStatus: String
+                if card.kind == "connector_write" && decisionVerb == "approve" {
+                    nextStatus = simulatedConnectorDeliveryStatus
+                } else if card.kind == "question" && decisionVerb == "submit" {
+                    nextStatus = "answered"
+                } else {
+                    switch decisionVerb {
+                    case "approve": nextStatus = "approved"
+                    case "deny": nextStatus = "denied"
+                    case "connected": nextStatus = "connected"
+                    case "done": nextStatus = "done"
+                    case "skipped": nextStatus = "skipped"
+                    default: nextStatus = decisionVerb
+                    }
+                }
+                card.status = nextStatus
+                card.outcome = nextStatus
+                card.decidedBy = actor
+                card.decidedAt = ISO8601DateFormatter().string(from: Date())
+                if let reqObj {
+                    var answerMap: [String: JSONValue] = ["decision": .string(decisionVerb)]
+                    if let ans = reqObj["answers"] { answerMap["answers"] = ans }
+                    if let comment = reqObj["comment"] { answerMap["comment"] = comment }
+                    if let connId = reqObj["connection_id"] { answerMap["connection_id"] = connId }
+                    if let editedBody = reqObj["edited_body"] { answerMap["edited_body"] = editedBody }
+                    card.answer = .object(answerMap)
+                }
+                list[idx].card = card
+                messagesByRoom[roomId] = list
+                updatedMsg = list[idx]
+            }
+            if let hid = activeHost?.id {
+                decisionsByHost[hid]?.removeAll { $0.roomId == roomId && $0.card.decisionId == decisionId }
+            }
+            if let updatedMsg {
+                return ActionResponseDTO(
+                    id: id,
+                    ok: true,
+                    rev: rev,
+                    data: .object(["message": (try? JSONValue.from(updatedMsg)) ?? .null])
+                )
+            }
+        case "settings.integrations.get":
+            let resp = SettingsIntegrationsResponseDTO(connections: externalConnections)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "decisions.screenshot":
+            let decId = payload?.objectValue?["decision_id"]?.stringValue ?? ""
+            guard !decId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "missing decision_id")
+            }
+            let fetched = MediaFetchResultDTO(path: "", mime: "image/png", bytes: 0, cached: false)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(fetched))
+        case "mail.get":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let state = mailCanvases[docId] ?? MailCanvasStateDTO(
+                to: "team@linger.dev",
+                cc: "ops@linger.dev",
+                subject: "Weekly Milestone Update",
+                body: "All release checks are green.",
+                status: "draft",
+                target: "Gmail",
+                sourceDigest: "sha256:" + String(repeating: "a", count: 64),
+                canEdit: true
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: state)))
+        case "mail.send":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let existing = mailCanvases[docId] ?? MailCanvasStateDTO(to: "team@linger.dev", subject: "Weekly Milestone Update", body: "All release checks are green.", status: "draft", target: "Gmail", sourceDigest: "sha256:" + String(repeating: "a", count: 64), canEdit: true)
+            let sent = MailCanvasStateDTO(
+                to: existing.to,
+                cc: existing.cc,
+                bcc: existing.bcc,
+                subject: existing.subject,
+                body: existing.body,
+                status: "sent",
+                target: existing.target,
+                sourceDigest: existing.sourceDigest,
+                canEdit: existing.canEdit,
+                messageId: "mail_msg_\(rev)"
+            )
+            mailCanvases[docId] = sent
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: sent)))
+        case "mail.decline":
+            let docId = payload?.objectValue?["document_id"]?.stringValue ?? ""
+            let existing = mailCanvases[docId] ?? MailCanvasStateDTO(to: "team@linger.dev", subject: "Weekly Milestone Update", body: "All release checks are green.", status: "draft", target: "Gmail", sourceDigest: "sha256:" + String(repeating: "a", count: 64), canEdit: true)
+            let declined = MailCanvasStateDTO(
+                to: existing.to,
+                cc: existing.cc,
+                bcc: existing.bcc,
+                subject: existing.subject,
+                body: existing.body,
+                status: "declined",
+                target: existing.target,
+                sourceDigest: existing.sourceDigest,
+                canEdit: false
+            )
+            mailCanvases[docId] = declined
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(MailCanvasResultDTO(documentId: docId, mail: declined)))
+        case "rooms.juryGuard":
+            let guardStatus = JuryMemoryGuardStatusDTO(
+                hostTotalMemoryBytes: 24 * 1024 * 1024 * 1024,
+                constrained16Gb: false,
+                constrained24Gb: true,
+                maxActiveDebates: 1,
+                activeDebates: 0,
+                maxConcurrency: 1,
+                heavyModelSingleConcurrency: true,
+                defaultMaxTokensPerTurn: 384,
+                defaultMaxTotalTokens: 4096,
+                estimatedKvBudgetCeilingMib: 2048
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(guardStatus))
+        case "rooms.juryDebate":
+            let topic = payload?.objectValue?["topic"]?.stringValue ?? "Architecture check"
+            let card = JuryVerdictCardDTO(
+                schemaVersion: 1,
+                debateId: "deb_mock_\(rev)",
+                topic: topic,
+                juryMode: "single_local_multi_persona",
+                summary: "Panel reached consensus with single-model memory guard.",
+                verdictLabel: "consensus",
+                tallies: JuryVerdictTalliesDTO(support: 2, caution: 1, oppose: 0, abstain: 0),
+                jurors: [
+                    JuryJurorVerdictDTO(personaId: "pragmatic_architect", name: "Pragmatic Architect", provider: "local", stance: "support", light: "green", headline: "Low migration overhead.", latencyMs: 320),
+                    JuryJurorVerdictDTO(personaId: "paranoid_security", name: "Security Auditor", provider: "local", stance: "caution", light: "amber", headline: "Verify payload lock before release.", latencyMs: 410),
+                ],
+                consensus: ["Keep single-flight outbound lock enabled."],
+                recommendedNextSteps: ["Verify CC-only and BCC-only regression cases."],
+                roundsCompleted: 2,
+                totalTokens: 860,
+                memoryGuard: JuryVerdictMemoryGuardDTO(constrained24Gb: true, maxActiveDebates: 1, effectiveConcurrency: 1, estimatedKvDeltaMib: 256)
+            )
+            let resp = LocalArenaDebateResponseDTO(debateId: card.debateId, topic: topic, completedRounds: 2, totalTokens: 860, verdictCard: card)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        default:
+            break
+        }
+
         return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["mock": .bool(true)]))
+    }
+
+    private var activeHost: HostProfileDTO? {
+        hosts.first { $0.id == activeHostId } ?? hosts.first
     }
 
     public func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
@@ -95,22 +728,113 @@ public actor MockCoreBridge: CoreBridgeClient {
             return SnapshotResponseDTO(ok: true, rev: rev, unchanged: true)
         }
         var data: [String: JSONValue] = [:]
+        let current = activeHost
+        let currentRooms = current.flatMap { roomsByHost[$0.id] } ?? []
+        let currentDecisions = current.flatMap { decisionsByHost[$0.id] } ?? []
+        let currentIdentity = current.map { host in
+            CurrentIdentityDTO(
+                actors: [ActorRefDTO(id: "act_\(host.accountId ?? "demo")", tenantId: host.tenantId ?? "", kind: "human", displayName: host.name)],
+                account: host.accountId.map { AccountRefDTO(id: $0, email: host.accountEmail) }
+            )
+        }
+
         if scopes.contains("core") {
             let core = CoreScopeDTO(
                 demoMode: demoMode,
-                activeHost: HostProfileDTO(id: "host_studio_mac", name: "Studio Mac"),
-                prefs: AppPreferencesDTO(theme: theme, language: language),
-                activeLocale: language == "zh-Hans" ? "zh-Hans" : "en",
-                phase: "connected",
-                online: true,
-                rttMs: 9,
-                activeVia: "lan",
-                activeRouteTier: "lan",
-                pendingDecisionCount: 1,
-                unreadRoomTotal: 3
+                activeHost: current,
+                prefs: prefs,
+                activeLocale: prefs.language == "zh-Hans" ? "zh-Hans" : "en",
+                phase: phase,
+                online: online,
+                suspended: suspended,
+                biometricLocked: biometricLocked,
+                rttMs: Int(routeDiagnostics?.rttMs ?? Int64(current?.lastRttMs ?? 9)),
+                activeVia: routeDiagnostics?.activeTier ?? "lan",
+                activeRouteTier: routeDiagnostics?.activeTier ?? "lan",
+                activeEndpoint: routeDiagnostics?.activeEndpoint ?? current?.primaryUrl,
+                relayEncrypted: routeDiagnostics?.e2eEncrypted ?? true,
+                relayHost: routeDiagnostics?.relayHost,
+                staticPublicKeyPinned: routeDiagnostics?.staticPublicKeyPinned ?? false,
+                spkiPinned: routeDiagnostics?.spkiPinned ?? true,
+                routeDiagnostics: routeDiagnostics,
+                relayPendingCode: relayPendingCode,
+                tenantId: current?.tenantId,
+                identity: currentIdentity,
+                pendingDecisionCount: currentDecisions.count,
+                unreadRoomTotal: currentRooms.reduce(0) { $0 + $1.unreadMessageCount },
+                pendingPairUri: pendingPairUri,
+                pendingDeepLink: pendingDeepLink,
+                composerReturnSends: prefs.composerReturnSends
             )
             if let encoded = try? JSONValue.from(core) {
                 data["core"] = encoded
+            }
+        }
+        if scopes.contains("hosts"), let encoded = try? JSONValue.from(hosts) {
+            data["hosts"] = encoded
+        }
+        if scopes.contains("discovered"), let encoded = try? JSONValue.from(discovered) {
+            data["discovered"] = encoded
+        }
+        if scopes.contains("rooms") {
+            let org = current.flatMap { organizationByHost[$0.id] } ?? RoomSidebarOrganizationDTO()
+            let working = current.flatMap { workingRoomsByHost[$0.id] } ?? [:]
+            let scope = RoomsScopeDTO(
+                rooms: currentRooms,
+                organization: org,
+                workingRoomIds: working,
+                pendingDecisions: currentDecisions
+            )
+            if let encoded = try? JSONValue.from(scope) {
+                data["rooms"] = encoded
+            }
+        }
+        for scopeName in scopes where scopeName.hasPrefix("room:") {
+            let rid = String(scopeName.dropFirst("room:".count))
+            let roomObj = currentRooms.first { $0.id == rid }
+            let detail = RoomDetailScopeDTO(
+                roomId: rid,
+                room: roomObj,
+                messages: messagesByRoom[rid] ?? [],
+                hasMore: false
+            )
+            if let encoded = try? JSONValue.from(detail) {
+                data[scopeName] = encoded
+            }
+        }
+        if scopes.contains("library") {
+            let scope = LibraryScopeDTO(skillManifests: skills)
+            if let encoded = try? JSONValue.from(scope) {
+                data["library"] = encoded
+            }
+        }
+        if scopes.contains("live") {
+            let scope = LiveScopeDTO(pendingDecisions: currentDecisions)
+            if let encoded = try? JSONValue.from(scope) {
+                data["live"] = encoded
+            }
+        }
+        if scopes.contains("settings") {
+            let scope = SettingsScopeDTO(
+                prefs: prefs,
+                activeLocale: prefs.language == "zh-Hans" ? "zh-Hans" : "en",
+                hosts: hosts,
+                activeHost: current,
+                companionDevices: companionDevices,
+                routeDiagnostics: routeDiagnostics,
+                cacheStats: CacheStatsDTO(rooms: Int64(currentRooms.count), messages: 42, documents: 6)
+            )
+            if let encoded = try? JSONValue.from(scope) {
+                data["settings"] = encoded
+            }
+        }
+        if scopes.contains("diagnostics") {
+            let scope = DiagnosticsScopeDTO(
+                text: diagnosticsText,
+                cacheStats: CacheStatsDTO(rooms: Int64(currentRooms.count), messages: 42, documents: 6)
+            )
+            if let encoded = try? JSONValue.from(scope) {
+                data["diagnostics"] = encoded
             }
         }
         return SnapshotResponseDTO(ok: true, rev: rev, data: data)
@@ -123,7 +847,7 @@ public actor MockCoreBridge: CoreBridgeClient {
 
     public func diagnostics() async -> CoreBridgeDiagnostics {
         CoreBridgeDiagnostics(
-            isNativeActive: false,
+            isNativeActive: simulateNativeActive,
             isRunning: running,
             startCount: running ? 1 : 0,
             dispatchCount: dispatches,
