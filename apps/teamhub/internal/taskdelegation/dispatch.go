@@ -189,7 +189,7 @@ func (s *Service) Dispatch(
 			taskName = deriveDispatchTaskTitle(input.Content)
 		}
 		taskID, _, startErr := startForAgentWithOptionsInTx(ctx, tx, authorization, input.AgentID, taskName, input.Content,
-			"agent_dispatch:"+operationKey(authorization, input.InvocationID), nil, taskexecution.TaskWorktreeSpec{}, "", crewBriefPrefix)
+			"agent_dispatch:"+operationKey(authorization, input.InvocationID), nil, taskexecution.TaskWorktreeSpec{}, "", crewBriefPrefix, s.effectiveMaxRunningTasks())
 		if startErr != nil {
 			return DispatchResult{}, startErr
 		}

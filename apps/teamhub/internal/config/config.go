@@ -113,8 +113,12 @@ type Config struct {
 	LocalMedia            LocalMediaConfig
 	RoutinePrecheck       RoutinePrecheckConfig
 	BackgroundApprovalTTL time.Duration
-	Enterprise            EnterpriseConfig
-	Companion             CompanionConfig
+	// MaxRunningTasks is TEAMHUB_MAX_RUNNING_TASKS: the maximum number of
+	// concurrent delegated Tasks allowed per executing Agent (default 30,
+	// valid range 1..100).
+	MaxRunningTasks int
+	Enterprise      EnterpriseConfig
+	Companion       CompanionConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -331,6 +335,9 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyBackgroundApprovalTTL(&cfg); err != nil {
 		return Config{}, err
 	}
+	if err := applyMaxRunningTasks(&cfg); err != nil {
+		return Config{}, err
+	}
 	if err := applyEnterpriseEnvironment(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -475,6 +482,7 @@ func Default() Config {
 			Timeout: DefaultRoutinePrecheckTimeout,
 		},
 		BackgroundApprovalTTL: DefaultBackgroundApprovalTTL,
+		MaxRunningTasks:       DefaultMaxRunningTasks,
 		Enterprise:            defaultEnterpriseConfig(),
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
@@ -645,6 +653,9 @@ func validate(cfg *Config) error {
 		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
 	}
 	if err := validateBackgroundApprovalTTL(cfg); err != nil {
+		return err
+	}
+	if err := validateMaxRunningTasks(cfg); err != nil {
 		return err
 	}
 	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {

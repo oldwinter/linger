@@ -10,7 +10,7 @@ import type { RunWakeKind } from "./types.js";
 
 export type AgentWakeStreamHandle = TeamHubWakeStreamHandle;
 
-const CONTEXT_DISPATCH_CONCURRENCY = 4;
+export const CONTEXT_DISPATCH_CONCURRENCY = 20;
 const PENDING_HINT_CAPACITY = 256;
 const OVERFLOW_RECONCILE_INTERVAL_MS = 1_000;
 // Reconcile wakes the Task Worker, so a persistently failing reconcile must

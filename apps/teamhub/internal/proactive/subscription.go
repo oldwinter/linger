@@ -18,7 +18,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomattention"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	"github.com/simplexai-labs/linger/secguard-go/fence"
@@ -537,7 +536,7 @@ func (s *Service) deliverSubscribedEvent(
 		NormalizedSourceKey: locked.NormalizedSourceKey,
 		ActorKind:           actorKindForDB(actorKind),
 		AllowResumeEnded:    isHuman,
-		MaxRunningTasks:     taskdelegation.MaxRunningTasks,
+		MaxRunningTasks:     s.maxRunningTasksLimit(),
 		Body:                body,
 	})
 	if errors.Is(err, taskexecution.ErrNotFound) {

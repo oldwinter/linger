@@ -22,6 +22,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicecaptureqa"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicelive"
@@ -55,7 +56,10 @@ type Deps struct {
 	QuickNotes voicequicknotes.Writer
 	// VoiceMedia is nil when no voice media provider is configured.
 	VoiceMedia voicemedia.Plane
-	Logger     *slog.Logger
+	// MaxRunningTasks overrides the per-Agent cap on concurrent delegated Tasks
+	// started by voice tools; non-positive values default to taskdelegation.DefaultMaxRunningTasks.
+	MaxRunningTasks int
+	Logger          *slog.Logger
 }
 
 const (
@@ -83,6 +87,7 @@ type Service struct {
 	answerer           voicecaptureqa.Answerer
 	quickNotes         voicequicknotes.Writer
 	voiceMedia         voicemedia.Plane
+	maxRunningTasks    int64
 	logger             *slog.Logger
 	// lifecycleMu guards closed, baseCtx, and baseCancel, and serializes
 	// bgWG.Add(1) against Close's bgWG.Wait().
@@ -183,13 +188,30 @@ type savedCanvasDraft struct {
 // New builds the Service.
 func New(deps Deps) *Service {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	limit := int64(taskdelegation.DefaultMaxRunningTasks)
+	if deps.MaxRunningTasks > 0 {
+		limit = int64(deps.MaxRunningTasks)
+	}
 	return &Service{
 		pool: deps.Pool, queries: store.New(deps.Pool), artifacts: deps.Artifacts,
 		documents: deps.Documents, documentComments: deps.DocumentComments, collaboration: deps.Collaboration, canvas: deps.Canvas,
 		agentConnectedApps: deps.AgentConnectedApps, agents: deps.Agents, reminders: deps.Reminders, workItems: deps.WorkItems, typedCards: deps.TypedCards,
-		memory: deps.Memory, localComputers: deps.LocalComputers, answerer: deps.Answerer, quickNotes: deps.QuickNotes, voiceMedia: deps.VoiceMedia, logger: deps.Logger,
+		memory: deps.Memory, localComputers: deps.LocalComputers, answerer: deps.Answerer, quickNotes: deps.QuickNotes, voiceMedia: deps.VoiceMedia,
+		maxRunningTasks: limit, logger: deps.Logger,
 		baseCtx: baseCtx, baseCancel: baseCancel,
 	}
+}
+
+// MaxRunningTasks returns the effective per-Agent cap on concurrent delegated Tasks.
+func (s *Service) MaxRunningTasks() int {
+	return int(s.effectiveMaxRunningTasks())
+}
+
+func (s *Service) effectiveMaxRunningTasks() int64 {
+	if s == nil || s.maxRunningTasks <= 0 {
+		return taskdelegation.DefaultMaxRunningTasks
+	}
+	return s.maxRunningTasks
 }
 
 // Close cancels pending draft-sync timers and waits for all background voice

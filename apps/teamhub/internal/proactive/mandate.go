@@ -149,7 +149,7 @@ func (s *Service) Act(ctx context.Context, contexts agentauth.Authorizer, token 
 		if keyErr != nil {
 			return ActResult{}, keyErr
 		}
-		result.WorkItemID, err = taskdelegation.StartInTx(ctx, tx, auth, input.Title, input.Brief, "proactive_mandate:"+hex.EncodeToString(digest[:]))
+		result.WorkItemID, err = taskdelegation.StartWithLimitInTx(ctx, tx, auth, input.Title, input.Brief, "proactive_mandate:"+hex.EncodeToString(digest[:]), s.maxRunningTasksLimit())
 		if err == nil {
 			err = workitem.RecordMandateInTx(ctx, queries, result.WorkItemID, auth.TenantID, auth.AgentActorID, mandate)
 		}

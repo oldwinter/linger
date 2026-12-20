@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  CONTEXT_DISPATCH_CONCURRENCY,
   createTeamHubAgentWakeStream,
   parseContextChanged,
   parseContextHint,
@@ -473,6 +474,112 @@ describe("TeamHub Agent wake stream", () => {
     }
   });
 
+  it("dispatches up to 20 distinct contexts concurrently while serializing same-context hints", async () => {
+    expect(CONTEXT_DISPATCH_CONCURRENCY).toBe(20);
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const gates = new Map<string, () => void>();
+    const activeByContext = new Map<string, number>();
+    const maxByContext = new Map<string, number>();
+    const completedByContext = new Map<string, string[]>();
+    let activeTotal = 0;
+    let peakTotal = 0;
+
+    const onContextChanged = vi.fn(
+      async (contextKey: string, stateRevision: string) => {
+        const ctxActive = (activeByContext.get(contextKey) ?? 0) + 1;
+        activeByContext.set(contextKey, ctxActive);
+        maxByContext.set(
+          contextKey,
+          Math.max(maxByContext.get(contextKey) ?? 0, ctxActive),
+        );
+        peakTotal = Math.max(peakTotal, ++activeTotal);
+        await new Promise<void>((resolve) => {
+          gates.set(`${contextKey}@${stateRevision}`, resolve);
+        });
+        activeTotal -= 1;
+        activeByContext.set(
+          contextKey,
+          (activeByContext.get(contextKey) ?? 1) - 1,
+        );
+        const history = completedByContext.get(contextKey) ?? [];
+        history.push(stateRevision);
+        completedByContext.set(contextKey, history);
+      },
+    );
+
+    const handle = createTeamHubAgentWakeStream({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "service-token",
+      fetch: async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(source) {
+              controller = source;
+            },
+          }),
+        ),
+      logger: { log: vi.fn(), child: vi.fn() },
+      onRunWake: vi.fn(),
+      onContextChanged,
+      onReconcile: vi.fn(),
+    });
+
+    try {
+      handle.start();
+      await vi.waitFor(() => expect(controller).toBeDefined());
+
+      // Send 25 distinct contexts plus two follow-up revisions for context-1
+      // while context-1 is busy.
+      const events = [
+        ...Array.from(
+          { length: 25 },
+          (_, index) =>
+            `event: context.changed\ndata: {"context_key":"context-${index + 1}","state_revision":"1"}\n\n`,
+        ),
+        'event: context.changed\ndata: {"context_key":"context-1","state_revision":"2"}\n\n',
+        'event: context.changed\ndata: {"context_key":"context-1","state_revision":"3"}\n\n',
+      ];
+      controller.enqueue(encoder.encode(events.join("")));
+
+      await vi.waitFor(() =>
+        expect(onContextChanged).toHaveBeenCalledTimes(20),
+      );
+      expect(peakTotal).toBe(20);
+      expect(activeTotal).toBe(20);
+      expect(maxByContext.get("context-1")).toBe(1);
+      expect(gates.has("context-21@1")).toBe(false);
+      expect(gates.has("context-1@2")).toBe(false);
+      expect(gates.has("context-1@3")).toBe(false);
+
+      // Release context-1 rev 1: next queued slot should start without running
+      // context-1 concurrently with itself; superseded rev 2 must be coalesced.
+      gates.get("context-1@1")!();
+      await vi.waitFor(() =>
+        expect(onContextChanged).toHaveBeenCalledTimes(21),
+      );
+      expect(maxByContext.get("context-1")).toBe(1);
+
+      // Drain all remaining gates until every context and context-1 rev 3 finish.
+      await vi.waitFor(() => {
+        for (const [key, release] of [...gates]) {
+          gates.delete(key);
+          release();
+        }
+        expect(onContextChanged).toHaveBeenCalledTimes(26);
+      });
+
+      expect(peakTotal).toBe(20);
+      for (const maxConcurrent of maxByContext.values()) {
+        expect(maxConcurrent).toBe(1);
+      }
+      expect(completedByContext.get("context-1")).toEqual(["1", "3"]);
+    } finally {
+      for (const release of gates.values()) release();
+      await handle.close();
+    }
+  });
+
   it.each(["during", "after"])(
     "observes a final drop %s the first overflow reconcile, even after drain",
     async (when) => {
@@ -487,10 +594,13 @@ describe("TeamHub Agent wake stream", () => {
         if (snapshot === 1) await first;
         visible = snapshot;
       });
+      const capacity = CONTEXT_DISPATCH_CONCURRENCY + 256;
       const stream = saturatedStream(reconcile);
       try {
-        await stream.send(261);
-        expect(stream.changed).toHaveBeenCalledTimes(4);
+        await stream.send(capacity + 1);
+        expect(stream.changed).toHaveBeenCalledTimes(
+          CONTEXT_DISPATCH_CONCURRENCY,
+        );
         expect(reconcile).toHaveBeenCalledOnce();
         if (when === "after") {
           finish();
@@ -504,8 +614,8 @@ describe("TeamHub Agent wake stream", () => {
         finish();
         stream.release();
         await vi.advanceTimersByTimeAsync(1_000);
-        expect(stream.changed).toHaveBeenCalledTimes(260);
-        expect(stream.peak()).toBe(4);
+        expect(stream.changed).toHaveBeenCalledTimes(capacity);
+        expect(stream.peak()).toBe(CONTEXT_DISPATCH_CONCURRENCY);
         expect(visible).toBe(2);
         expect(reconcile).toHaveBeenCalledTimes(2);
       } finally {
@@ -523,7 +633,7 @@ describe("TeamHub Agent wake stream", () => {
     });
     const stream = saturatedStream(reconcile);
     try {
-      await stream.send(261);
+      await stream.send(CONTEXT_DISPATCH_CONCURRENCY + 256 + 1);
       for (let burst = 1; burst <= 35; burst++) {
         await vi.advanceTimersByTimeAsync(100);
         revision = burst;
@@ -533,7 +643,9 @@ describe("TeamHub Agent wake stream", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       expect(reconcile).toHaveBeenCalledTimes(5);
       expect(visible).toBe(35);
-      expect(stream.changed).toHaveBeenCalledTimes(4);
+      expect(stream.changed).toHaveBeenCalledTimes(
+        CONTEXT_DISPATCH_CONCURRENCY,
+      );
     } finally {
       await stream.close();
     }
@@ -543,7 +655,7 @@ describe("TeamHub Agent wake stream", () => {
     const reconcile = vi.fn().mockRejectedValue(new Error("unavailable"));
     const stream = saturatedStream(reconcile);
     try {
-      await stream.send(262);
+      await stream.send(CONTEXT_DISPATCH_CONCURRENCY + 256 + 2);
       stream.disconnect();
       await vi.advanceTimersByTimeAsync(1_000);
       expect(reconcile).toHaveBeenCalledTimes(2);
@@ -557,7 +669,9 @@ describe("TeamHub Agent wake stream", () => {
       expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(reconcile).toHaveBeenCalledTimes(3);
-      expect(stream.changed).toHaveBeenCalledTimes(4);
+      expect(stream.changed).toHaveBeenCalledTimes(
+        CONTEXT_DISPATCH_CONCURRENCY,
+      );
     } finally {
       await stream.close();
     }

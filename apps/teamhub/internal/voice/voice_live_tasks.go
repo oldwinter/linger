@@ -231,7 +231,7 @@ func (s *Service) startVoiceLiveTask(ctx context.Context, session voicelive.Sess
 	if err != nil {
 		return "", err
 	}
-	if running >= taskdelegation.MaxRunningTasks {
+	if running >= s.effectiveMaxRunningTasks() {
 		return voicelive.ErrorOutput("too_many_tasks"), nil
 	}
 	// The confirmation is used only together with the Task it starts.
