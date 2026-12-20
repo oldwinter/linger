@@ -328,6 +328,11 @@ export async function reconcilePendingQuestionDeliveryCommit(
         nextCard: committedNextState,
       });
     }
+    const activeCardRef = extractActiveCardRef(mergedPatch);
+    if (activeCardRef) {
+      runner.initialActiveCardRef = activeCardRef;
+      runner.adapter.syncAdapterCardState?.(mergedPatch);
+    }
     runner.pendingCard = committedNextState;
     runner.adapter.syncPendingCard?.(committedNextState);
   }
@@ -1475,6 +1480,11 @@ export async function resumePendingQuestionDelivery(
       currentCard.version === wal.version &&
       currentCard.currentIndex < wal.stepIndex);
   if (canInstallNext) {
+    const activeCardRef = extractActiveCardRef(qProgress.sendPatch);
+    if (activeCardRef) {
+      runner.initialActiveCardRef = activeCardRef;
+      runner.adapter.syncAdapterCardState?.(qProgress.sendPatch);
+    }
     runner.pendingCard = committedNextState;
     runner.adapter.syncPendingCard?.(committedNextState);
   }

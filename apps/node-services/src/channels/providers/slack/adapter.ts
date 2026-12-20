@@ -740,6 +740,48 @@ export class SlackAdapter implements ChannelAdapter {
     );
   }
 
+  #cardLogicalIdentityMatches(
+    ref: SlackPersistedCardRef,
+    channel?: string,
+  ): boolean {
+    const active = this.#activeCardRef;
+    const context = this.#cardContext;
+    return Boolean(
+      active &&
+      context &&
+      (!channel || context.channel === channel) &&
+      active.messageId === ref.messageId &&
+      active.tag === ref.tag &&
+      active.decisionId === ref.decisionId &&
+      active.kind === ref.kind &&
+      active.version === ref.version &&
+      active.stepIndex === ref.stepIndex &&
+      context.messageTs === ref.messageId,
+    );
+  }
+
+  #pendingRedrawMatches(ref: SlackPersistedCardRef): boolean {
+    const redraw = this.#pendingRedraw;
+    if (!redraw) return false;
+    const matchesOptional = (key: string, expected: unknown): boolean => {
+      const value = redraw[key];
+      return value === undefined || value === expected;
+    };
+    const expectedChannel =
+      text((ref as unknown as Record<string, unknown>).channel) ||
+      this.#cardContext?.channel;
+    return (
+      text(redraw.messageId) === text(ref.messageId) &&
+      typeof redraw.selectionRevision === "number" &&
+      redraw.selectionRevision === ref.selectionRevision &&
+      matchesOptional("channel", expectedChannel) &&
+      matchesOptional("decisionId", ref.decisionId) &&
+      matchesOptional("kind", ref.kind) &&
+      matchesOptional("version", ref.version) &&
+      matchesOptional("stepIndex", ref.stepIndex)
+    );
+  }
+
   #enqueueCardUpdate(item: CardUpdateInput): void {
     if (
       item.attempt > MAX_CARD_UPDATE_RETRIES ||
@@ -802,22 +844,46 @@ export class SlackAdapter implements ChannelAdapter {
             baseOriginOverride: this.#baseOriginOverride,
           });
           if (item.clearPendingRedraw) {
-            const persisted = await item.ctx
-              .onStatus({
-                runtimeStatus: "connected",
-                adapterStatePatch: { pending_card_redraw: null },
-              })
-              .then((result) => result !== false)
-              .catch(() => false);
-            if (!persisted)
-              throw new Error("pending card redraw status failed");
-            this.#pendingRedraw = undefined;
+            let redrawCleared = false;
+            await this.#withInteractionLock(item.key, async () => {
+              if (
+                !this.#cardIdentityMatches(item.ref) ||
+                !this.#pendingRedrawMatches(item.ref)
+              )
+                return;
+              const persisted = await item.ctx
+                .onStatus({
+                  runtimeStatus: "connected",
+                  adapterStatePatch: {
+                    active_card_ref: this.#activeCardRef,
+                    pending_card_redraw: null,
+                  },
+                })
+                .then((result) => result !== false)
+                .catch(() => false);
+              if (
+                persisted &&
+                this.#cardIdentityMatches(item.ref) &&
+                this.#pendingRedrawMatches(item.ref)
+              ) {
+                this.#pendingRedraw = undefined;
+                redrawCleared = true;
+              }
+            });
+            if (!redrawCleared) continue;
           }
           if (item.allowClearedCard && this.#cardIdentityMatches(item.ref)) {
             this.#activeCardRef = undefined;
             this.#cardContext = undefined;
           }
         } catch {
+          const current = this.#cardUpdates.get(item.key);
+          if (
+            item.controller.signal.aborted ||
+            item.ctx.signal.aborted ||
+            current !== item
+          )
+            continue;
           this.#enqueueCardUpdate({
             key: item.key,
             channel: item.channel,
@@ -1064,9 +1130,10 @@ export class SlackAdapter implements ChannelAdapter {
     if (
       !currentActive ||
       !currentContext ||
-      !this.#cardIdentityMatches(active) ||
-      currentActive.selectionRevision !== parsed.selectionRevision ||
-      currentContext.revision !== parsed.selectionRevision
+      !this.#cardLogicalIdentityMatches(active, channel) ||
+      parsed.selectionRevision === undefined ||
+      parsed.selectionRevision > (currentActive.selectionRevision ?? 0) ||
+      currentContext.revision !== currentActive.selectionRevision
     ) {
       if (
         ctx.shouldDeferCardCallback?.(
@@ -1095,6 +1162,10 @@ export class SlackAdapter implements ChannelAdapter {
           pending_card_redraw: {
             messageId: nextRef.messageId,
             channel,
+            decisionId: nextRef.decisionId,
+            kind: nextRef.kind,
+            version: nextRef.version,
+            stepIndex: nextRef.stepIndex,
             selectionRevision: nextRevision,
           },
         },
@@ -1198,8 +1269,8 @@ export class SlackAdapter implements ChannelAdapter {
         (parsed.kind === "checkbox_toggle" ||
           parsed.kind === "checkbox_submit") &&
         (parsed.selectionRevision === undefined ||
-          parsed.selectionRevision !== active.selectionRevision ||
-          parsed.selectionRevision !== (this.#cardContext?.revision ?? 0))
+          parsed.selectionRevision > (active.selectionRevision ?? 0) ||
+          parsed.selectionRevision > (this.#cardContext?.revision ?? 0))
       ) {
         deferIfNeeded();
         return;
@@ -1238,8 +1309,12 @@ export class SlackAdapter implements ChannelAdapter {
         if (
           !currentActive ||
           !currentPending ||
-          !this.#cardIdentityMatches(active) ||
-          currentActive.selectionRevision !== active.selectionRevision
+          !this.#cardLogicalIdentityMatches(active, channel) ||
+          (parsed.kind === "checkbox_submit" &&
+            (parsed.selectionRevision === undefined ||
+              parsed.selectionRevision >
+                (currentActive.selectionRevision ?? 0))) ||
+          currentActive.selectionRevision !== (this.#cardContext?.revision ?? 0)
         )
           return;
         const preSubmitRef = { ...currentActive };

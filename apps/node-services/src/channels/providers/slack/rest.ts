@@ -122,7 +122,7 @@ async function readResponseBytes(
 
 async function readJson<T>(
   response: Response,
-): Promise<{ readonly value: T; readonly received: number }> {
+): Promise<{ readonly value: T | undefined; readonly received: number }> {
   const bytes = await readResponseBytes(response, SLACK_MAX_API_RESPONSE_BYTES);
   try {
     return {
@@ -130,12 +130,7 @@ async function readJson<T>(
       received: bytes.byteLength,
     };
   } catch {
-    throw new SlackApiError({
-      endpoint: "response",
-      httpStatus: response.status,
-      message: "Slack returned an invalid response.",
-      confirmedNotSent: response.status >= 400 && response.status < 500,
-    });
+    return { value: undefined, received: bytes.byteLength };
   }
 }
 
@@ -254,10 +249,11 @@ export async function slackApiRequest<T = Record<string, unknown>>(
       }
       const slackRejected = slackResponseRejected(envelope);
       const ambiguous = Boolean(
-        (options.nonIdempotent &&
+        !slackRejected &&
+        ((options.nonIdempotent &&
           physicalFetchStarted &&
           response.status >= 500) ||
-        (!slackResponseOk(envelope) && !slackRejected && response.status < 400),
+          (!slackResponseOk(envelope) && response.status < 400)),
       );
       throw new SlackApiError({
         endpoint: options.path,
@@ -272,7 +268,7 @@ export async function slackApiRequest<T = Record<string, unknown>>(
       });
     }
     state = "complete";
-    return envelope;
+    return envelope as T;
   } catch (error) {
     if (error instanceof SlackApiError && !error.ambiguousDelivery) {
       if (error.intentCasConflict) throw error;
@@ -290,6 +286,7 @@ export async function slackApiRequest<T = Record<string, unknown>>(
         });
       throw error;
     }
+    if (error instanceof SlackApiError) throw error;
     if (error instanceof AirgapBlockedError) {
       if (!(options.nonIdempotent && physicalFetchStarted)) throw error;
       throw new SlackApiError({
@@ -893,11 +890,15 @@ export async function sendSlackOutboundMedia(options: {
       return {
         ok: false,
         retryable:
-          slackError?.httpStatus === 429 ||
-          (slackError?.httpStatus ?? 0) >= 500 ||
-          slackError?.httpStatus === 0,
-        confirmedNotSent: slackError?.confirmedNotSent ?? false,
+          !slackError?.intentCasConflict &&
+          (slackError?.httpStatus === 429 ||
+            (slackError?.httpStatus ?? 0) >= 500 ||
+            slackError?.httpStatus === 0),
+        confirmedNotSent: slackError?.intentCasConflict
+          ? false
+          : (slackError?.confirmedNotSent ?? false),
         ambiguousDelivery: slackError?.ambiguousDelivery ?? uploadAmbiguous,
+        intentCasConflict: slackError?.intentCasConflict,
         errorCode:
           slackError?.ambiguousDelivery || uploadAmbiguous
             ? "CHANNEL_AMBIGUOUS_DELIVERY"
