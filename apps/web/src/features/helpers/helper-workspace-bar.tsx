@@ -10,7 +10,7 @@ import {
   PlusSignIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -101,6 +101,7 @@ export function parseHelperMaterialEntries({
 export function HelperWorkspaceBar({
   activeRunsCount = 0,
   documents = [],
+  guardrailsSlot,
   helper,
   knowledgeSources = [],
   memoryMarkdown = "",
@@ -118,6 +119,7 @@ export function HelperWorkspaceBar({
 }: {
   readonly activeRunsCount?: number;
   readonly documents?: readonly TeamHubDocument[];
+  readonly guardrailsSlot?: ReactNode;
   readonly helper: HelperProfileSummary;
   readonly knowledgeSources?: readonly TeamHubHelperKnowledgeSource[];
   readonly memoryMarkdown?: string;
@@ -163,9 +165,17 @@ export function HelperWorkspaceBar({
     [documents, knowledgeSources, memoryMarkdown],
   );
 
-  // Legacy agents without an explicit helper purpose stay completely unobtrusive.
+  // Legacy agents without an explicit helper purpose stay completely unobtrusive
+  // when no guardrails pill is supplied (preserves existing unit test contract).
   if (!helper.archived && !helper.purpose) {
-    return null;
+    return guardrailsSlot ? (
+      <div
+        className="mx-3 mt-2 flex items-center"
+        data-testid="helper-guardrails-standalone-slot"
+      >
+        {guardrailsSlot}
+      </div>
+    ) : null;
   }
 
   // Archived helper read-only summary bar
@@ -236,17 +246,22 @@ export function HelperWorkspaceBar({
             ) : null}
           </div>
         </div>
-        {onConfigureReminders ? (
-          <Button
-            onClick={onConfigureReminders}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            {activeCount > 0
-              ? t(m.workspacePauseReminders)
-              : t(m.workspaceConfigureReminders)}
-          </Button>
+        {guardrailsSlot || onConfigureReminders ? (
+          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0">
+            {guardrailsSlot}
+            {onConfigureReminders ? (
+              <Button
+                onClick={onConfigureReminders}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {activeCount > 0
+                  ? t(m.workspacePauseReminders)
+                  : t(m.workspaceConfigureReminders)}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
       </section>
     );
@@ -289,16 +304,21 @@ export function HelperWorkspaceBar({
               size={14}
             />
           </button>
-          {helper.canWriteMaterials && onAddMaterial ? (
-            <Button
-              onClick={onAddMaterial}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              <Icon icon={PlusSignIcon} size={13} />
-              {t(m.workspaceAddMaterial)}
-            </Button>
+          {guardrailsSlot || (helper.canWriteMaterials && onAddMaterial) ? (
+            <div className="flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0">
+              {guardrailsSlot}
+              {helper.canWriteMaterials && onAddMaterial ? (
+                <Button
+                  onClick={onAddMaterial}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={PlusSignIcon} size={13} />
+                  {t(m.workspaceAddMaterial)}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
         {expanded ? (
@@ -412,6 +432,7 @@ export function HelperWorkspaceBar({
           />
         </button>
         <div className="flex flex-wrap items-center justify-end gap-1.5 sm:shrink-0">
+          {guardrailsSlot}
           {goalSummary.completedGoals.length > 0 && onReuseExperience ? (
             <Button
               onClick={onReuseExperience}

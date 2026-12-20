@@ -21,6 +21,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
+import { ActiveGuardrailsPill } from "./guardrails-lingerx/active-guardrails-pill";
 import {
   archiveHelper,
   buildHelperDirectory,
@@ -378,6 +379,18 @@ export function HelperRoomWorkspace({
       <HelperWorkspaceBar
         activeRunsCount={activeRunsCount}
         documents={documents}
+        guardrailsSlot={
+          !helper.archived && resolvedAgent ? (
+            <ActiveGuardrailsPill
+              agent={resolvedAgent}
+              canEdit={helper.canEdit}
+              embeddedInWorkspaceBar
+              knowledgeSources={knowledgeSources}
+              roomId={room.id}
+              tenantId={tenantId}
+            />
+          ) : undefined
+        }
         helper={helper}
         knowledgeSources={knowledgeSources}
         memoryMarkdown={memoryMarkdown}
