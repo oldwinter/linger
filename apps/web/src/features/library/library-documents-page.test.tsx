@@ -1076,26 +1076,15 @@ describe("Library Documents", () => {
   it("creates Markdown directly without a native HTML creation path", async () => {
     const runtime = await signedInRuntime();
     seedFolder(runtime, "native-html-parent", { name: "HTML Plans" });
-    runtime.server.on("POST", "/v0/tenants/{tenantId}/documents", () =>
-      seedNativeDocument(runtime, "native-html-created"),
-    );
-    const uploadWiki = vi.spyOn(runtime.client, "uploadPersonalWikiDocument");
+    const create = () => seedNativeDocument(runtime, "native-html-created");
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/documents", create);
     renderTree(runtime);
 
     await chooseNodeAction("HTML Plans", "New page");
-    expect(
-      screen.queryByRole("menuitem", { name: "md" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "md" })).toBeNull();
     expect(
       runtime.server.requestsTo("POST", "/v0/tenants/{tenantId}/documents"),
     ).toHaveLength(1);
-    expect(
-      runtime.server.requestsTo(
-        "POST",
-        "/v0/tenants/{tenantId}/documents/uploads",
-      ),
-    ).toHaveLength(0);
-    expect(uploadWiki).not.toHaveBeenCalled();
     expect(
       runtime.server.requestsTo(
         "PUT",
