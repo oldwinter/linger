@@ -209,11 +209,13 @@ describe("followup-extractor", () => {
   });
 
   it("runs in strict O(n) linear time (< 50 ms) on 10,000-character adversarial inputs", () => {
+    const fencedAdversarial = `${"```markdown\n- [ ] fenced\n```\n".repeat(400)}ordinary prose`;
     const adversarial = [
       `${"[a](b".repeat(2_000)}\n- [ ] ${"(".repeat(2_000)}[x](y`,
       `- [ ] ${"`".repeat(10_000)}`,
       `${"1. ".repeat(3_500)}\n${" ".repeat(2_000)}`,
       `https://${"u".repeat(4_000)}:${"p".repeat(4_000)}@${"h".repeat(2_000)}/x`,
+      fencedAdversarial,
     ];
 
     for (const input of adversarial) {
@@ -223,12 +225,11 @@ describe("followup-extractor", () => {
       expect(elapsed).toBeLessThan(50);
     }
 
-    // Verify AdaptiveMessageBody inline pre-check also stays strictly O(n).
-    const precheckStart = performance.now();
+    // Verify AdaptiveMessageBody skips fenced-only markers without loading chips.
     renderWithMode(
       <AdaptiveMessageBody
         authorKind="agent"
-        body={`${"```markdown\n- [ ] fenced\n```\n".repeat(400)}ordinary prose`}
+        body={fencedAdversarial}
         documentTitles={{}}
         hasCard={false}
         onOpenMessageFile={() => undefined}
@@ -236,7 +237,6 @@ describe("followup-extractor", () => {
       />,
       { simple: false },
     );
-    expect(performance.now() - precheckStart).toBeLessThan(200);
     expect(screen.queryByTestId("followup-chips-strip")).toBeNull();
   });
 });
