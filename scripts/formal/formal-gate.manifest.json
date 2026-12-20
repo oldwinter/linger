@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "checker": {
+    "name": "TLC",
+    "version": "1.7.4",
+    "seed": "deterministic-bfs",
+    "tracePolicy": "temporary-workspace-equivalent-to-noGenerateSpecTE"
+  },
+  "tlaTs": {
+    "package": "tla",
+    "version": "0.0.22",
+    "seed": 20261219,
+    "fingerprintPolynomial": 29,
+    "models": [
+      {
+        "id": "pressure-cooldown",
+        "script": "scripts/formal/tla-ts/models/pressureCooldown.tla.ts"
+      },
+      {
+        "id": "pressure-progress",
+        "script": "scripts/formal/tla-ts/models/pressureProgress.tla.ts"
+      },
+      {
+        "id": "cooldown-recovery",
+        "script": "scripts/formal/tla-ts/models/cooldownRecovery.tla.ts"
+      },
+      {
+        "id": "library-drops",
+        "script": "scripts/formal/tla-ts/models/libraryDrops.tla.ts"
+      },
+      {
+        "id": "retry-dismiss",
+        "script": "scripts/formal/tla-ts/models/retryDismiss.tla.ts"
+      }
+    ]
+  },
+  "models": [
+    {
+      "id": "document-durability",
+      "skill": ".agents/skills/document-durability",
+      "script": ".agents/skills/document-durability/scripts/check.mjs",
+      "config": ".agents/skills/document-durability/DocumentDurability.cfg",
+      "expectedChecks": [
+        "NoDeadlock",
+        "CommittedEditsPreserved",
+        "ResidentHasAppliedChange"
+      ]
+    },
+    {
+      "id": "runner-operation-lifecycle",
+      "skill": ".agents/skills/runner-operation-lifecycle",
+      "script": ".agents/skills/runner-operation-lifecycle/scripts/check.mjs",
+      "config": ".agents/skills/runner-operation-lifecycle/RunnerOperationLifecycle.cfg",
+      "expectedChecks": [
+        "NoDeadlock",
+        "LeaseCountersConsistent",
+        "NoExecutionAfterAcceptance",
+        "AtMostOneNativeExecution",
+        "TerminalOperationReleasesLease",
+        "ReplacementConnectionIsolated",
+        "ProbeIsolation",
+        "ProbeWaveConsistent",
+        "BoundedAntigravityRecovery"
+      ]
+    }
+  ]
+}

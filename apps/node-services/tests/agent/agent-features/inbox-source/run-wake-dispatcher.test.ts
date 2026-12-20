@@ -56,6 +56,21 @@ describe("RunWakeDispatcher", () => {
     dispatcher.close();
   });
 
+  it("does not claim an early wake after the dispatcher closes", async () => {
+    const claimContext = vi.fn(async () => true);
+    const dispatcher = new RunWakeDispatcher({
+      claimContext,
+      listWaitingContexts: async () => [],
+      logger: logger(),
+    });
+    dispatcher.wake(key, "queued");
+    dispatcher.close();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(claimContext).not.toHaveBeenCalled();
+  });
+
   it("refreshes a repeated hint without hiding expired keys behind it", () => {
     let now = 0;
     const dispatcher = new RunWakeDispatcher({
@@ -95,7 +110,6 @@ describe("RunWakeDispatcher", () => {
     expect(fresh.kinds).toEqual(["queued"]);
     dispatcher.close();
   });
-
   it("drops early wakes after their time to live", () => {
     let now = 0;
     const dispatcher = new RunWakeDispatcher({

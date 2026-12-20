@@ -41,6 +41,9 @@ minimumReleaseAgeExclude:
   - "@anomaly/tear-cli-linux-x64@0.3.0"
   - "@anomaly/tear-cli-win32-arm64@0.3.0"
   - "@anomaly/tear-cli-win32-x64@0.3.0"
+  # TLA-ts is the repository's formal model checker. Its current release is
+  # intentionally reviewed here because the formal gate pins it exactly.
+  - tla@0.0.22
   - proxy-chain@3.0.4
 overrides:
   xlsx: "npm:@e965/xlsx@0.20.3"
