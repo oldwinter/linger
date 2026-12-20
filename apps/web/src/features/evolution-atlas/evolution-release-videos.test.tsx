@@ -75,8 +75,8 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.7.0",
       "v0.8.0",
       "v0.9.0",
+      "v0.10.0",
     ]);
-    expect(resolveAtlasReleaseVideo("v0.10.0")?.status).toBe("upcoming");
     expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("upcoming");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
@@ -149,15 +149,12 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 9 ready releases show spine play micro-badges; v0.10.0 and v0.11.0 show quiet upcoming indicators.
+    // All 10 ready releases show spine play micro-badges; v0.11.0 shows a quiet upcoming indicator.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
       ).toBeInTheDocument();
     }
-    expect(
-      screen.getByTestId("evolution-spine-video-upcoming-v0.10.0"),
-    ).toBeInTheDocument();
     expect(
       screen.getByTestId("evolution-spine-video-upcoming-v0.11.0"),
     ).toBeInTheDocument();
