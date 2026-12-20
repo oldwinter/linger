@@ -72,7 +72,7 @@ export function buildSpineTicks(
   }
 
   const startX = 128;
-  const endX = 716;
+  const endX = 736;
   const step = items.length > 1 ? (endX - startX) / (items.length - 1) : 0;
   return items.map((item, index) => ({
     ...item,
@@ -481,7 +481,7 @@ export function EvolutionGenesisStrip({
                       </g>
                     ) : null}
 
-                    {/* Ultra-quiet muted indicator for upcoming v0.10.0 slot */}
+                    {/* Ultra-quiet muted indicator for upcoming release slots */}
                     {videoEntry && isVideoUpcoming ? (
                       <g
                         aria-label={t(vm.tickUpcomingAria, {
@@ -575,8 +575,8 @@ export function EvolutionGenesisStrip({
                             fontFamily="var(--app-font-mono)"
                             fontSize="10"
                             fontWeight="600"
-                            textAnchor="middle"
-                            x={tick.x}
+                            textAnchor="start"
+                            x={tick.x - 18}
                             y="86"
                           >
                             {tickLabelText}

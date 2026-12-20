@@ -57,7 +57,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "SHA-256 verification failed for the downloaded file. Nothing was cached.",
     fallbackKeyHighlightsLabel: "Release highlights",
 
-    // 10 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 11 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -107,6 +107,12 @@ export const evolutionReleaseVideoMessages = defineMessages(
     release_v0_10_0_motif: "Production Cut Pending",
     release_v0_10_0_summary:
       "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel. Release showcase film is currently in production.",
+
+    release_v0_11_0_title:
+      "Native Swift iOS Parity, Feishu & Slack Channels & Atlas Theater",
+    release_v0_11_0_motif: "Production Cut Pending",
+    release_v0_11_0_summary:
+      "Completes native Swift iOS Waves 4–9 and Android on-device LLM chat, adds pure-outbound Feishu / Lark and Slack channels, Group threads, steer-first chat, element-snapping Point & Chat, and single-package releases. Release showcase film is currently in production.",
   },
 );
 

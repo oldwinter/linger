@@ -141,6 +141,20 @@
       "posterSha256": "",
       "posterSizeBytes": 0,
       "status": "upcoming"
+    },
+    {
+      "version": "v0.11.0",
+      "baselineVersion": "v0.10.0",
+      "accentHex": "#0EA5E9",
+      "surfaceHex": "#101826",
+      "durationSec": 0,
+      "videoKey": "v0.11.0/lingerx-v0.11.0-atlas.mp4",
+      "posterKey": "v0.11.0/poster.webp",
+      "sha256": "",
+      "sizeBytes": 0,
+      "posterSha256": "",
+      "posterSizeBytes": 0,
+      "status": "upcoming"
     }
   ]
 }
