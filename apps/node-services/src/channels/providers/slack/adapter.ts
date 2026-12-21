@@ -81,6 +81,7 @@ interface QueueItem {
   readonly message: SlackMessage;
   readonly ctx: AdapterRunContext;
   readonly attempt: number;
+  readonly connectionGeneration: number;
 }
 interface CardContext {
   readonly messageTs: string;
@@ -152,6 +153,7 @@ export class SlackAdapter implements ChannelAdapter {
   #cooldownUntilMs: number;
   #rateLimitGeneration = 0;
   #connectionGeneration = 0;
+  #connected = false;
   #runSignal: AbortSignal | undefined;
   #client: SlackSocketClient | undefined;
   #draining = false;
@@ -463,6 +465,7 @@ export class SlackAdapter implements ChannelAdapter {
         ? { baseOriginOverride: this.#baseOriginOverride }
         : {}),
       onConnected: () => {
+        this.#connected = true;
         this.#connectionGeneration += 1;
         void ctx.onStatus({
           runtimeStatus: "connected",
@@ -473,6 +476,7 @@ export class SlackAdapter implements ChannelAdapter {
         });
       },
       onDisconnected: () => {
+        this.#connected = false;
         this.#connectionGeneration += 1;
       },
       onEnvelope: (envelope) => this.#onEnvelope(envelope, ctx),
@@ -491,6 +495,8 @@ export class SlackAdapter implements ChannelAdapter {
       await this.#client.start(signal);
     } finally {
       offAirgap();
+      this.#connected = false;
+      this.#connectionGeneration += 1;
       this.#client.close();
       this.#client = undefined;
       this.#runSignal = undefined;
@@ -798,7 +804,13 @@ export class SlackAdapter implements ChannelAdapter {
     if (!payload) return;
     if (envelope.type === "events_api") {
       const event = record(payload.event);
-      if (event) this.#enqueue({ message: event, ctx, attempt: 0 });
+      if (event)
+        this.#enqueue({
+          message: event,
+          ctx,
+          attempt: 0,
+          connectionGeneration: this.#connectionGeneration,
+        });
       return;
     }
     if (envelope.type === "interactive") {
@@ -826,7 +838,12 @@ export class SlackAdapter implements ChannelAdapter {
       ) {
         const item = this.#queue.shift();
         if (item)
-          await this.#handleMessage(item.message, item.ctx, item.attempt);
+          await this.#handleMessage(
+            item.message,
+            item.ctx,
+            item.attempt,
+            item.connectionGeneration,
+          );
       }
     } finally {
       this.#draining = false;
@@ -1123,6 +1140,7 @@ export class SlackAdapter implements ChannelAdapter {
     message: SlackMessage,
     ctx: AdapterRunContext,
     attempt: number,
+    connectionGeneration: number,
   ): Promise<void> {
     if (
       message.type !== "message" ||
@@ -1159,16 +1177,43 @@ export class SlackAdapter implements ChannelAdapter {
             signal: ctx.signal,
             beforeAttempt: ctx.verifyBindingActive,
           });
-          await ctx.onStatus({
-            runtimeStatus: "connected",
-            errorCode: null,
-            cooldownUntil: null,
-            conditionalRuntimeClear: true,
-            adapterStatePatch: {
-              remote_user_id: this.#remoteUserId,
-              ...(greeting.ok ? (greeting.adapterStatePatch ?? {}) : {}),
-            },
-          });
+          const adapterStatePatch: Record<string, unknown> = {
+            remote_user_id: this.#remoteUserId,
+            ...(greeting.ok ? (greeting.adapterStatePatch ?? {}) : {}),
+          };
+          const connectionStillCurrent =
+            this.#connected &&
+            this.#connectionGeneration === connectionGeneration;
+          if (!connectionStillCurrent) {
+            await ctx.onStatus({
+              runtimeStatus: "connected",
+              preserveRuntimeStatus: true,
+              adapterStatePatch,
+            });
+          } else {
+            const persisted = await ctx
+              .onStatus({
+                runtimeStatus: "connected",
+                errorCode: null,
+                cooldownUntil: null,
+                conditionalRuntimeClear: true,
+                expectedConnectionGeneration: connectionGeneration,
+                adapterStatePatch,
+              })
+              .then((result) => result !== false)
+              .catch(() => false);
+            if (
+              !persisted &&
+              (!this.#connected ||
+                this.#connectionGeneration !== connectionGeneration)
+            ) {
+              await ctx.onStatus({
+                runtimeStatus: "connected",
+                preserveRuntimeStatus: true,
+                adapterStatePatch,
+              });
+            }
+          }
         }
         this.#completeDuplicate(message);
         return;
@@ -1206,7 +1251,12 @@ export class SlackAdapter implements ChannelAdapter {
                 ctx.signal,
               ).catch(() => undefined);
               if (!ctx.signal.aborted)
-                this.#enqueue({ message, ctx, attempt: attempt + 1 });
+                this.#enqueue({
+                  message,
+                  ctx,
+                  attempt: attempt + 1,
+                  connectionGeneration,
+                });
               return;
             }
           }
@@ -1236,7 +1286,12 @@ export class SlackAdapter implements ChannelAdapter {
           ctx.signal,
         ).catch(() => undefined);
         if (!ctx.signal.aborted)
-          this.#enqueue({ message, ctx, attempt: attempt + 1 });
+          this.#enqueue({
+            message,
+            ctx,
+            attempt: attempt + 1,
+            connectionGeneration,
+          });
         return;
       }
       this.#completeDuplicate(message);
@@ -1248,7 +1303,12 @@ export class SlackAdapter implements ChannelAdapter {
           ctx.signal,
         ).catch(() => undefined);
         if (!ctx.signal.aborted)
-          this.#enqueue({ message, ctx, attempt: attempt + 1 });
+          this.#enqueue({
+            message,
+            ctx,
+            attempt: attempt + 1,
+            connectionGeneration,
+          });
       } else {
         this.#completeDuplicate(message);
       }

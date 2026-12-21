@@ -28,7 +28,13 @@ import {
   reconcilePendingQuestionDeliveryCommit,
   type PendingCardReplyRunner,
 } from "../../src/channels/pending-question-wal.js";
-import { handleRunnerAdapterStatus } from "../../src/channels/supervisor-drain.js";
+import {
+  executeRunnerPairingClaim,
+  handleRunnerAdapterStatus,
+  runSupervisorDrainLoop,
+  type SupervisorDrainDeps,
+  type SupervisorDrainRunner,
+} from "../../src/channels/supervisor-drain.js";
 import { hydrateInitialRunnerStartupState } from "../../src/channels/supervisor-room-state.js";
 import type {
   ChannelsTeamHubClient,
@@ -3217,5 +3223,801 @@ describe("Slack outbound media Round 2 reconnect cooldown and deadline anchoring
       cooldownSec: 17,
       cooldownUntil: expectedUntil,
     });
+  });
+});
+
+describe("Slack pairing Round 3 status clear and generation safety (PR #1968)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function requestUrl(input: RequestInfo | URL): string {
+    return typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  }
+
+  function createPairingHarness(options: {
+    readonly fetchImpl: typeof fetch;
+    readonly remoteUserId?: string;
+    readonly initialRuntimeStatus?: InternalIMChannelBinding["runtime_status"];
+    readonly initialRuntimeErrorCode?: string;
+    readonly initialCooldownUntil?: string;
+    readonly outboundItems?: InternalIMChannelOutboundEvent[];
+    readonly onReportStatus?: (
+      report: InternalIMChannelStatusReport,
+      db: {
+        adapterState: Record<string, unknown>;
+        remoteUserId: string | undefined;
+        roomId: string;
+        roomSeq: number;
+        roomEpoch: number;
+        runtimeStatus: InternalIMChannelBinding["runtime_status"];
+        runtimeErrorCode: string | undefined;
+        cooldownUntil: string | undefined;
+      },
+    ) => StatusReportOutcome | undefined;
+  }) {
+    const db = {
+      adapterState: {} as Record<string, unknown>,
+      remoteUserId: options.remoteUserId,
+      roomId: "room_slack",
+      roomSeq: 0,
+      roomEpoch: 1,
+      runtimeStatus: options.initialRuntimeStatus ?? "starting",
+      runtimeErrorCode: options.initialRuntimeErrorCode,
+      cooldownUntil: options.initialCooldownUntil,
+    };
+    const outboundItems = options.outboundItems ?? [];
+    const reports: InternalIMChannelStatusReport[] = [];
+    const statusUpdates: AdapterStatusUpdate[] = [];
+    const statusOutcomes: StatusReportOutcome[] = [];
+    const sockets: SlackTestSocket[] = [];
+    const logger = createJsonLogger({ service: "slack-test", write: () => {} });
+
+    const makeBinding = (): InternalIMChannelBinding => ({
+      id: "binding_slack",
+      tenant_id: "ten_1",
+      account_id: "acc_1",
+      human_actor_id: "human_1",
+      provider: "slack",
+      enabled: true,
+      credentials: { app_token: APP_TOKEN, bot_token: BOT_TOKEN },
+      config: db.remoteUserId ? { remote_user_id: db.remoteUserId } : {},
+      adapter_state: structuredClone(db.adapterState),
+      another_me_actor_id: "another_me_1",
+      another_me_room_id: db.roomId,
+      outbound_room_id: db.roomId,
+      outbound_room_seq: db.roomSeq,
+      outbound_room_epoch: db.roomEpoch,
+      runtime_status: db.runtimeStatus,
+      ...(db.runtimeErrorCode
+        ? { runtime_error_code: db.runtimeErrorCode }
+        : {}),
+      ...(db.cooldownUntil ? { cooldown_until: db.cooldownUntil } : {}),
+    });
+
+    const applyReport = (
+      report: InternalIMChannelStatusReport,
+    ): StatusReportOutcome => {
+      reports.push(structuredClone(report));
+      const override = options.onReportStatus?.(report, db);
+      if (override) return override;
+      if (report.adapter_state_patch) {
+        for (const [k, v] of Object.entries(report.adapter_state_patch)) {
+          if (v === null) delete db.adapterState[k];
+          else db.adapterState[k] = structuredClone(v);
+        }
+      }
+      if (report.outbound_room_seq !== undefined) {
+        db.roomSeq = Math.max(db.roomSeq, report.outbound_room_seq);
+      }
+      let runtimeCleared: boolean | undefined;
+      if (report.conditional_runtime_clear) {
+        const matches =
+          db.runtimeStatus === report.expected_runtime_status &&
+          (db.runtimeErrorCode ?? "") ===
+            (report.expected_runtime_error_code ?? "") &&
+          (report.expected_cooldown_absent
+            ? db.cooldownUntil === undefined
+            : db.cooldownUntil === report.expected_cooldown_until);
+        runtimeCleared = matches;
+        if (matches) {
+          db.runtimeStatus = report.runtime_status ?? "connected";
+          if (report.clear_error_code) db.runtimeErrorCode = undefined;
+          if (report.clear_cooldown) db.cooldownUntil = undefined;
+        }
+      } else {
+        if (report.runtime_status) db.runtimeStatus = report.runtime_status;
+        if (report.clear_error_code) db.runtimeErrorCode = undefined;
+        else if (report.runtime_error_code !== undefined)
+          db.runtimeErrorCode = report.runtime_error_code;
+        if (report.clear_cooldown) db.cooldownUntil = undefined;
+        else if (report.cooldown_until !== undefined)
+          db.cooldownUntil = report.cooldown_until;
+      }
+      return {
+        ok: true,
+        ...(runtimeCleared !== undefined ? { runtimeCleared } : {}),
+        runtimeState: {
+          runtimeStatus: db.runtimeStatus,
+          ...(db.runtimeErrorCode ? { errorCode: db.runtimeErrorCode } : {}),
+          ...(db.cooldownUntil ? { cooldownUntil: db.cooldownUntil } : {}),
+        },
+      };
+    };
+
+    const teamHub: ChannelsTeamHubClient = {
+      async listEnabledBindings() {
+        return [makeBinding()];
+      },
+      async listEnabledBindingsSnapshot() {
+        return { bindings: [makeBinding()], epoch: 1 };
+      },
+      async verifyBindingActive() {
+        return "active";
+      },
+      async reportStatus(_bindingId, report) {
+        return applyReport(report).ok;
+      },
+      async reportStatusDetailed(_bindingId, report) {
+        return applyReport(report);
+      },
+      async ingestInbound() {
+        return { ok: false, status: 500, retryable: false };
+      },
+      async claimPairing(_bindingId, request) {
+        db.remoteUserId = request.sender_external_id;
+        if (request.adapter_state_patch) {
+          for (const [k, v] of Object.entries(request.adapter_state_patch)) {
+            if (v === null) delete db.adapterState[k];
+            else db.adapterState[k] = structuredClone(v);
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          value: {
+            claimed: true,
+            remote_user_id: request.sender_external_id,
+          },
+        };
+      },
+      async listOutbound(_bindingId, afterSeq) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const items = outboundItems.filter((item) => item.room_seq > afterSeq);
+        const latestSeq = outboundItems.reduce(
+          (max, item) => Math.max(max, item.room_seq),
+          db.roomSeq,
+        );
+        return {
+          room_id: db.roomId,
+          another_me_actor_id: "another_me_1",
+          human_actor_id: "human_1",
+          latest_room_seq: latestSeq,
+          has_more: false,
+          items,
+        };
+      },
+    };
+
+    const controller = new AbortController();
+    const adapter = new SlackAdapter({
+      bindingId: "binding_slack",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      ...(options.remoteUserId ? { remoteUserId: options.remoteUserId } : {}),
+      logger,
+      fetchImpl: options.fetchImpl,
+      webSocketFactory: () => {
+        const socket = new SlackTestSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      sleepImpl: async () => undefined,
+    });
+
+    const runner: SupervisorDrainRunner & {
+      ownerExternalId: string | undefined;
+    } = {
+      bindingId: "binding_slack",
+      adapter,
+      controller,
+      signal: controller.signal,
+      roomId: db.roomId,
+      ownerExternalId: options.remoteUserId,
+      persistedOutboundRoomId: db.roomId,
+      outboundRoomEpoch: db.roomEpoch,
+      outboundRoomEpochConfirmed: true,
+      strictEpochRequired: true,
+      initialOutboundSynced: false,
+      drainQueued: false,
+      anotherMeActorId: "another_me_1",
+      humanActorId: "human_1",
+      outboundSeq: 0,
+      pendingCard: undefined,
+    };
+
+    const drainDeps: SupervisorDrainDeps = {
+      teamHub,
+      logger,
+      isStopped: () => controller.signal.aborted,
+      isRevoked: () => false,
+      confirmedBindingEpochs: new Map(),
+      maxConfirmedEpochs: 32,
+      syncRunnerConfirmedEpoch: () => undefined,
+      reconcileBestEffort: () => undefined,
+      setTypingBestEffort: () => undefined,
+      scheduleRetry: () => undefined,
+      onBindingRevoked: () => undefined,
+      enqueueQuestionWalRecovery: () => undefined,
+    };
+
+    let drainInFlight: Promise<void> | undefined;
+    const triggerDrain = (): Promise<void> => {
+      if (drainInFlight) {
+        runner.drainQueued = true;
+        return drainInFlight;
+      }
+      const run = runSupervisorDrainLoop(runner, drainDeps).finally(() => {
+        drainInFlight = undefined;
+      });
+      drainInFlight = run;
+      return run;
+    };
+
+    const adapterCtx: AdapterRunContext = {
+      signal: controller.signal,
+      onInbound: async () => true,
+      onClaimPairing: (claim) =>
+        executeRunnerPairingClaim(runner, claim, {
+          teamHub,
+          onClaimed: () => {
+            void triggerDrain();
+          },
+        }),
+      onStatus: async (update) => {
+        statusUpdates.push(structuredClone(update));
+        const outcome = await handleRunnerAdapterStatus(runner, update, {
+          teamHub,
+          isLive: (sig) => !controller.signal.aborted && !sig?.aborted,
+        });
+        statusOutcomes.push(structuredClone(outcome));
+        return outcome.ok;
+      },
+    };
+
+    return {
+      adapter,
+      runner,
+      drainDeps,
+      adapterCtx,
+      controller,
+      teamHub,
+      db,
+      reports,
+      statusUpdates,
+      statusOutcomes,
+      sockets,
+      triggerDrain,
+    };
+  }
+
+  it("P2-1: clears persisted SLACK_NOT_PAIRED via exact CAS after pairing with backlog in both connected and starting states", async () => {
+    for (const initialStatus of ["connected", "starting"] as const) {
+      const postedTexts: string[] = [];
+      let failInitialConnected = initialStatus === "starting";
+      const harness = createPairingHarness({
+        initialRuntimeStatus: "starting",
+        outboundItems: [
+          {
+            room_seq: 1,
+            event_type: "message_created",
+            message_id: "msg_backlog_1",
+            author_actor_id: "another_me_1",
+            author_kind: "agent",
+            message_kind: "conversation",
+            raw_message: "Pending backlog reply",
+          },
+        ],
+        fetchImpl: async (input, init) => {
+          const url = requestUrl(input);
+          if (url.endsWith("apps.connections.open")) {
+            return jsonResponse({
+              ok: true,
+              url: "wss://wss-primary.slack.com/socket",
+            });
+          }
+          if (url.endsWith("conversations.open")) {
+            return jsonResponse({ ok: true, channel: { id: "DOWNER" } });
+          }
+          if (url.endsWith("chat.postMessage")) {
+            const rawBody = typeof init?.body === "string" ? init.body : "{}";
+            const body = JSON.parse(rawBody) as {
+              text?: string;
+            };
+            postedTexts.push(body.text ?? "");
+            return jsonResponse({ ok: true, ts: "1710000001.100000" });
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        },
+        onReportStatus: (report) => {
+          if (failInitialConnected && report.conditional_runtime_clear) {
+            failInitialConnected = false;
+            return { ok: false, reason: "uncertain", status: 503 };
+          }
+          return undefined;
+        },
+      });
+
+      const running = harness.adapter.start(harness.adapterCtx);
+      await waitForCondition(() => harness.sockets.length === 1);
+      harness.sockets[0]!.open();
+      await waitForCondition(() => harness.statusOutcomes.length >= 1);
+      expect(harness.db.runtimeStatus, initialStatus).toBe(initialStatus);
+
+      // Unpaired drain writes SLACK_NOT_PAIRED without advancing watermark.
+      await harness.triggerDrain();
+      expect(harness.db.runtimeStatus, initialStatus).toBe(initialStatus);
+      expect(harness.db.runtimeErrorCode, initialStatus).toBe(
+        "SLACK_NOT_PAIRED",
+      );
+      expect(harness.db.roomSeq, initialStatus).toBe(0);
+
+      // While still unpaired, a conditional connected clear MUST NOT clear SLACK_NOT_PAIRED.
+      const unpairedClear = await handleRunnerAdapterStatus(
+        harness.runner,
+        {
+          runtimeStatus: "connected",
+          errorCode: null,
+          cooldownUntil: null,
+          conditionalRuntimeClear: true,
+          expectedConnectionGeneration:
+            harness.adapter.getConnectionGeneration(),
+        },
+        {
+          teamHub: harness.teamHub,
+          isLive: () => true,
+        },
+      );
+      expect(unpairedClear, initialStatus).toMatchObject({
+        ok: false,
+        reason: "conflict",
+        status: 409,
+        runtimeCleared: false,
+      });
+      expect(harness.db.runtimeErrorCode, initialStatus).toBe(
+        "SLACK_NOT_PAIRED",
+      );
+
+      // User completes pairing via DM pairing code.
+      const priorOutcomes = harness.statusOutcomes.length;
+      harness.sockets[0]!.emit({
+        envelope_id: `env_pair_${initialStatus}`,
+        type: "events_api",
+        payload: {
+          event: {
+            type: "message",
+            channel_type: "im",
+            channel: "DOWNER",
+            user: "UOWNER",
+            text: "pair ABC234",
+            ts: "1710000001.000100",
+            event_id: `EvPair_${initialStatus}`,
+          },
+        },
+      });
+
+      await waitForCondition(
+        () =>
+          harness.statusOutcomes.length > priorOutcomes &&
+          harness.db.roomSeq === 1,
+        `pairing and backlog delivery did not complete for ${initialStatus}`,
+      );
+
+      expect(postedTexts.length, initialStatus).toBeGreaterThanOrEqual(2);
+      expect(
+        postedTexts.some((entry) => entry.includes("Pending backlog reply")),
+        initialStatus,
+      ).toBe(true);
+      expect(harness.statusOutcomes.at(-1), initialStatus).toMatchObject({
+        ok: true,
+        runtimeCleared: true,
+      });
+      expect(harness.db.runtimeStatus, initialStatus).toBe("connected");
+      expect(harness.db.runtimeErrorCode, initialStatus).toBeUndefined();
+      expect(harness.db.cooldownUntil, initialStatus).toBeUndefined();
+      expect(harness.db.adapterState.remote_user_id, initialStatus).toBe(
+        "UOWNER",
+      );
+      expect(harness.db.adapterState.dm_channel_id, initialStatus).toBe(
+        "DOWNER",
+      );
+      expect(
+        harness.reports.some(
+          (report) =>
+            report.conditional_runtime_clear === true &&
+            report.expected_runtime_status === initialStatus &&
+            report.expected_runtime_error_code === "SLACK_NOT_PAIRED" &&
+            report.expected_cooldown_absent === true &&
+            report.clear_error_code === true &&
+            report.clear_cooldown === true,
+        ),
+        initialStatus,
+      ).toBe(true);
+
+      harness.controller.abort();
+      await running;
+    }
+  });
+
+  it("P2-1: keeps non-SLACK_NOT_PAIRED errors, error status, and active cooldowns protected while allowing exact CAS clear from disconnected", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = new Date("2026-12-22T03:30:00.000Z").getTime();
+    vi.setSystemTime(now);
+    const futureCooldown = new Date(now + 45_000).toISOString();
+
+    const protectedCases: ReadonlyArray<{
+      readonly label: string;
+      readonly runtimeStatus: InternalIMChannelBinding["runtime_status"];
+      readonly runtimeErrorCode: string;
+      readonly cooldownUntil?: string;
+    }> = [
+      {
+        label: "auth error on connected",
+        runtimeStatus: "connected",
+        runtimeErrorCode: "SLACK_INVALID_TOKEN",
+      },
+      {
+        label: "send error on error status",
+        runtimeStatus: "error",
+        runtimeErrorCode: "SLACK_SEND_FAILED",
+      },
+      {
+        label: "SLACK_NOT_PAIRED on disallowed error status",
+        runtimeStatus: "error",
+        runtimeErrorCode: "SLACK_NOT_PAIRED",
+      },
+      {
+        label: "active rate-limit cooldown",
+        runtimeStatus: "cooldown",
+        runtimeErrorCode: "SLACK_RATE_LIMITED",
+        cooldownUntil: futureCooldown,
+      },
+      {
+        label: "SLACK_NOT_PAIRED with active future cooldown",
+        runtimeStatus: "connected",
+        runtimeErrorCode: "SLACK_NOT_PAIRED",
+        cooldownUntil: futureCooldown,
+      },
+    ];
+
+    for (const testCase of protectedCases) {
+      const harness = createPairingHarness({
+        remoteUserId: "UOWNER",
+        initialRuntimeStatus: testCase.runtimeStatus,
+        initialRuntimeErrorCode: testCase.runtimeErrorCode,
+        initialCooldownUntil: testCase.cooldownUntil,
+        fetchImpl: async () => {
+          throw new Error("unexpected network call");
+        },
+      });
+      const outcome = await handleRunnerAdapterStatus(
+        harness.runner,
+        {
+          runtimeStatus: "connected",
+          errorCode: null,
+          cooldownUntil: null,
+          conditionalRuntimeClear: true,
+        },
+        {
+          teamHub: harness.teamHub,
+          isLive: () => true,
+        },
+      );
+      expect(outcome, testCase.label).toMatchObject({
+        ok: false,
+        reason: "conflict",
+        status: 409,
+        runtimeCleared: false,
+      });
+      expect(harness.db.runtimeStatus, testCase.label).toBe(
+        testCase.runtimeStatus,
+      );
+      expect(harness.db.runtimeErrorCode, testCase.label).toBe(
+        testCase.runtimeErrorCode,
+      );
+      expect(harness.db.cooldownUntil, testCase.label).toBe(
+        testCase.cooldownUntil,
+      );
+      if (testCase.cooldownUntil) {
+        expect(harness.adapter.canSend(), testCase.label).toMatchObject({
+          ok: false,
+          runtimeStatus: "cooldown",
+          errorCode: "SLACK_RATE_LIMITED",
+        });
+      }
+    }
+
+    // Disconnected + SLACK_NOT_PAIRED on a confirmed-paired non-cooling Slack clears cleanly via exact CAS.
+    const disconnectedHarness = createPairingHarness({
+      remoteUserId: "UOWNER",
+      initialRuntimeStatus: "disconnected",
+      initialRuntimeErrorCode: "SLACK_NOT_PAIRED",
+      fetchImpl: async () => {
+        throw new Error("unexpected network call");
+      },
+    });
+    const cleared = await handleRunnerAdapterStatus(
+      disconnectedHarness.runner,
+      {
+        runtimeStatus: "connected",
+        errorCode: null,
+        cooldownUntil: null,
+        conditionalRuntimeClear: true,
+      },
+      {
+        teamHub: disconnectedHarness.teamHub,
+        isLive: () => true,
+      },
+    );
+    expect(cleared).toMatchObject({ ok: true, runtimeCleared: true });
+    expect(disconnectedHarness.db.runtimeStatus).toBe("connected");
+    expect(disconnectedHarness.db.runtimeErrorCode).toBeUndefined();
+    expect(disconnectedHarness.reports).toContainEqual(
+      expect.objectContaining({
+        conditional_runtime_clear: true,
+        expected_runtime_status: "disconnected",
+        expected_runtime_error_code: "SLACK_NOT_PAIRED",
+        expected_cooldown_absent: true,
+        clear_error_code: true,
+        clear_cooldown: true,
+      }),
+    );
+  });
+
+  it("P2-2: preserves starting status with zero open sockets when disconnecting before pairing greeting returns", async () => {
+    let connectionsOpenCalls = 0;
+    let releaseSecondSocketOpen!: () => void;
+    const secondSocketOpenGate = new Promise<void>((resolve) => {
+      releaseSecondSocketOpen = resolve;
+    });
+
+    let greetingStarted = false;
+    let releaseGreeting!: () => void;
+    const greetingGate = new Promise<void>((resolve) => {
+      releaseGreeting = resolve;
+    });
+
+    let failFirstConnected = true;
+    const harness = createPairingHarness({
+      initialRuntimeStatus: "starting",
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("apps.connections.open")) {
+          connectionsOpenCalls += 1;
+          if (connectionsOpenCalls === 2) {
+            await secondSocketOpenGate;
+          }
+          return jsonResponse({
+            ok: true,
+            url: "wss://wss-primary.slack.com/socket",
+          });
+        }
+        if (url.endsWith("conversations.open")) {
+          return jsonResponse({ ok: true, channel: { id: "DOWNER" } });
+        }
+        if (url.endsWith("chat.postMessage")) {
+          greetingStarted = true;
+          await greetingGate;
+          return jsonResponse({ ok: true, ts: "1710000002.100000" });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+      onReportStatus: (report) => {
+        if (failFirstConnected && report.conditional_runtime_clear) {
+          failFirstConnected = false;
+          return { ok: false, reason: "uncertain", status: 503 };
+        }
+        return undefined;
+      },
+    });
+
+    const running = harness.adapter.start(harness.adapterCtx);
+    await waitForCondition(() => harness.sockets.length === 1);
+    harness.sockets[0]!.open();
+    await waitForCondition(() => harness.statusOutcomes.length >= 1);
+    expect(harness.db.runtimeStatus).toBe("starting");
+    expect(harness.adapter.getConnectionGeneration()).toBe(1);
+
+    // Generation 1 receives pairing DM and starts sending greeting.
+    harness.sockets[0]!.emit({
+      envelope_id: "env_pair_gen_race",
+      type: "events_api",
+      payload: {
+        event: {
+          type: "message",
+          channel_type: "im",
+          channel: "DOWNER",
+          user: "UOWNER",
+          text: "pair ABC234",
+          ts: "1710000002.000100",
+          event_id: "EvPairGenRace",
+        },
+      },
+    });
+
+    await waitForCondition(
+      () => greetingStarted,
+      "pairing greeting did not start",
+    );
+
+    // Socket 1 disconnects before greeting responds; generation advances to 2 with zero open sockets.
+    harness.sockets[0]!.close(1006, "dropped before greeting response");
+    await waitForCondition(
+      () => harness.adapter.getConnectionGeneration() === 2,
+      "disconnect did not advance connection generation",
+    );
+    expect(harness.sockets).toHaveLength(1);
+
+    // Release greeting response while disconnected.
+    const updatesBeforeGreetingDone = harness.statusUpdates.length;
+    releaseGreeting();
+    await waitForCondition(
+      () => harness.statusOutcomes.length > updatesBeforeGreetingDone,
+      "post-pairing status patch did not finish",
+    );
+
+    // Pairing patch must persist via preserveRuntimeStatus while status strictly remains "starting".
+    expect(harness.statusUpdates.at(-1)).toMatchObject({
+      preserveRuntimeStatus: true,
+      adapterStatePatch: {
+        remote_user_id: "UOWNER",
+        dm_channel_id: "DOWNER",
+      },
+    });
+    expect(harness.reports.at(-1)).toEqual({
+      adapter_state_patch: {
+        remote_user_id: "UOWNER",
+        dm_channel_id: "DOWNER",
+      },
+    });
+    expect(harness.db.adapterState.remote_user_id).toBe("UOWNER");
+    expect(harness.db.adapterState.dm_channel_id).toBe("DOWNER");
+    expect(harness.db.runtimeStatus).toBe("starting");
+
+    // Once Socket 2 actually opens (generation 3), onConnected cleanly promotes starting -> connected.
+    releaseSecondSocketOpen();
+    await waitForCondition(() => harness.sockets.length === 2);
+    harness.sockets[1]!.open();
+    await waitForCondition(
+      () => harness.db.runtimeStatus === "connected",
+      "new socket onConnected did not promote starting to connected",
+    );
+    expect(harness.adapter.getConnectionGeneration()).toBe(3);
+
+    harness.controller.abort();
+    await running;
+  });
+
+  it("P2-2: aborts stale CAS retry and falls back to preserveRuntimeStatus when disconnecting mid-flight during post-pairing status clear", async () => {
+    let connectionsOpenCalls = 0;
+    let releaseSecondSocketOpen!: () => void;
+    const secondSocketOpenGate = new Promise<void>((resolve) => {
+      releaseSecondSocketOpen = resolve;
+    });
+
+    let failFirstConnected = true;
+    let droppedDuringAttempt1 = false;
+    const harness = createPairingHarness({
+      initialRuntimeStatus: "starting",
+      initialRuntimeErrorCode: "SLACK_NOT_PAIRED",
+      fetchImpl: async (input) => {
+        const url = requestUrl(input);
+        if (url.endsWith("apps.connections.open")) {
+          connectionsOpenCalls += 1;
+          if (connectionsOpenCalls === 2) {
+            await secondSocketOpenGate;
+          }
+          return jsonResponse({
+            ok: true,
+            url: "wss://wss-primary.slack.com/socket",
+          });
+        }
+        if (url.endsWith("conversations.open")) {
+          return jsonResponse({ ok: true, channel: { id: "DOWNER" } });
+        }
+        if (url.endsWith("chat.postMessage")) {
+          return jsonResponse({ ok: true, ts: "1710000003.100000" });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      },
+      onReportStatus: (report, db) => {
+        if (failFirstConnected && report.conditional_runtime_clear) {
+          failFirstConnected = false;
+          return { ok: false, reason: "uncertain", status: 503 };
+        }
+        if (
+          !droppedDuringAttempt1 &&
+          report.conditional_runtime_clear &&
+          report.adapter_state_patch?.remote_user_id === "UOWNER"
+        ) {
+          droppedDuringAttempt1 = true;
+          // Socket 1 disconnects while Attempt 1 is in flight and misses SLACK_NOT_PAIRED.
+          harness.sockets[0]!.close(1006, "dropped mid-flight");
+          return {
+            ok: true,
+            runtimeCleared: false,
+            runtimeState: {
+              runtimeStatus: db.runtimeStatus,
+              ...(db.runtimeErrorCode
+                ? { errorCode: db.runtimeErrorCode }
+                : {}),
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+
+    const running = harness.adapter.start(harness.adapterCtx);
+    await waitForCondition(() => harness.sockets.length === 1);
+    harness.sockets[0]!.open();
+    await waitForCondition(() => harness.statusOutcomes.length >= 1);
+    expect(harness.db.runtimeStatus).toBe("starting");
+
+    harness.sockets[0]!.emit({
+      envelope_id: "env_pair_midflight_drop",
+      type: "events_api",
+      payload: {
+        event: {
+          type: "message",
+          channel_type: "im",
+          channel: "DOWNER",
+          user: "UOWNER",
+          text: "pair ABC234",
+          ts: "1710000003.000100",
+          event_id: "EvPairMidflightDrop",
+        },
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        droppedDuringAttempt1 &&
+        harness.db.adapterState.remote_user_id === "UOWNER" &&
+        harness.db.adapterState.dm_channel_id === "DOWNER" &&
+        harness.statusUpdates.some(
+          (update) => update.preserveRuntimeStatus === true,
+        ),
+      "mid-flight disconnect fallback did not persist pairing patch",
+    );
+
+    // Attempt 2 must NOT run on stale generation; status remains starting with zero open sockets.
+    expect(harness.db.runtimeStatus).toBe("starting");
+    expect(harness.db.runtimeErrorCode).toBe("SLACK_NOT_PAIRED");
+    expect(
+      harness.reports.some(
+        (report) =>
+          report.conditional_runtime_clear === true &&
+          report.expected_runtime_error_code === "SLACK_NOT_PAIRED",
+      ),
+    ).toBe(false);
+
+    // Socket 2 connects -> onConnected clears SLACK_NOT_PAIRED via exact CAS and promotes to connected.
+    releaseSecondSocketOpen();
+    await waitForCondition(() => harness.sockets.length === 2);
+    harness.sockets[1]!.open();
+    await waitForCondition(
+      () =>
+        harness.db.runtimeStatus === "connected" &&
+        harness.db.runtimeErrorCode === undefined,
+      "Socket 2 onConnected did not clear SLACK_NOT_PAIRED after pairing",
+    );
+
+    harness.controller.abort();
+    await running;
   });
 });
