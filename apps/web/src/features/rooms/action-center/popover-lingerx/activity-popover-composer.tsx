@@ -6,7 +6,9 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  type ChangeEvent,
   type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   useCallback,
   useEffect,
@@ -16,6 +18,7 @@ import {
 } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import {
   type TeamHubCompositionAttachmentInput,
   useOptionalTeamHubRuntime,
@@ -25,27 +28,35 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
 
+import type { ComposerAttachment } from "../../chat/composer-attachment-drafts";
 import { roomMessageSender } from "../../chat/room-message-sender";
 import {
   filesFromClipboard,
   useComposerAttachments,
 } from "../../chat/use-composer-attachments";
+import { releaseLocalImage } from "../../files/local-message-images";
+import { useInterfaceMode } from "../../interface-mode/workspace-context";
 import {
   activityPopoverAttachmentKey,
   beginActivityPopoverSubmit,
   bumpActivityPopoverDraftVersion,
   clearActivityPopoverDraftIfUnchanged,
+  deleteActivityPopoverAttachmentRoom,
   endActivityPopoverSubmit,
+  getActivityPopoverAttachmentRoom,
+  setActivityPopoverAttachmentRoom,
+  setActivityPopoverPendingIdempotencyKey,
   type ActivityPopoverDraftTarget,
   useActivityPopoverDraft,
 } from "./activity-popover-drafts";
+import { formatPopoverError } from "./activity-popover-types";
 import { activityPopoverMessages as pm } from "./activity-popover.messages";
 
 export interface ActivityPopoverComposerSubmitPayload {
   readonly attachments: TeamHubCompositionAttachmentInput[];
   readonly body: string;
   readonly deliveryMode: TeamHubMessageDeliveryMode;
-  readonly idempotencyKey?: string;
+  readonly idempotencyKey: string;
   readonly noteOnly: boolean;
   readonly targetRoomId?: string;
 }
@@ -71,10 +82,10 @@ export interface ActivityPopoverComposerProps {
 
 /**
  * Orca-style persistent bottom composer for the Activity Popover.
- * Keeps unsent text, locked target/mode, and staged attachments in memory per
- * itemKey, guards submissions across unmount/remount switches, refuses to
- * silently retarget an existing draft when underlying state changes, and
- * surfaces explicit conflicts when attachments exist in a Note-only mode.
+ * Keeps unsent text, locked target/mode, per-file origin room, and staged
+ * attachments in memory per itemKey, freezes all mutations while submitting,
+ * reuses a stable idempotencyKey across retries, and blocks cross-room uploads
+ * or retries whenever the target room drifts.
  */
 export function ActivityPopoverComposer({
   attachmentRoomId,
@@ -94,6 +105,8 @@ export function ActivityPopoverComposer({
 }: ActivityPopoverComposerProps) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = Boolean(interfaceMode?.simple);
   const { draft, submitting, update } = useActivityPopoverDraft(itemKey);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -126,67 +139,144 @@ export function ActivityPopoverComposer({
       ? lockedTarget?.roomId
       : resolvedDefaultRoomId;
 
-  const attachmentEnabled = Boolean(
-    !effectiveNoteOnly &&
-    !hasRoomTargetChanged &&
-    canSendToRoom &&
-    attachmentRoomId &&
-    runtime?.client &&
-    typeof runtime.client.uploadMessageAttachment === "function",
-  );
-
   const sender = useMemo(
     () => (runtime?.client ? roomMessageSender(runtime.client) : null),
     [runtime?.client],
   );
 
+  const canUploadForCurrentTarget = Boolean(
+    !effectiveNoteOnly &&
+    !hasRoomTargetChanged &&
+    !disabled &&
+    !submitting &&
+    canSendToRoom &&
+    attachmentRoomId &&
+    effectiveTargetRoomId === attachmentRoomId &&
+    runtime?.client &&
+    typeof runtime.client.uploadMessageAttachment === "function",
+  );
+
+  const blockUploadsRef = useRef(false);
+
   const attachments = useComposerAttachments({
     attachmentDraftKey: activityPopoverAttachmentKey(itemKey),
-    attachmentEnabled,
-    disabled: disabled || hasRoomTargetChanged,
-    onCancelAttachment:
-      sender && effectiveTargetRoomId
-        ? ({ attachmentClientId, idempotencyKey }) =>
-            sender.cancelAttachment({
-              attachmentClientId,
-              idempotencyKey,
-              roomId: effectiveTargetRoomId,
-            })
-        : undefined,
+    attachmentEnabled: canUploadForCurrentTarget,
+    disabled: disabled || submitting || hasRoomTargetChanged,
+    onCancelAttachment: sender
+      ? ({ attachmentClientId, idempotencyKey }) => {
+          const originRoomId =
+            getActivityPopoverAttachmentRoom(itemKey, attachmentClientId) ??
+            effectiveTargetRoomId;
+          if (!originRoomId) return Promise.resolve();
+          return sender.cancelAttachment({
+            attachmentClientId,
+            idempotencyKey,
+            roomId: originRoomId,
+          });
+        }
+      : undefined,
     onStageAttachment:
-      sender && attachmentRoomId
-        ? ({ attachment, idempotencyKey, onProgress, signal }) =>
-            sender.stageAttachment({
+      sender && canUploadForCurrentTarget && effectiveTargetRoomId
+        ? ({ attachment, idempotencyKey, onProgress, signal }) => {
+            const stagedRoomId = getActivityPopoverAttachmentRoom(
+              itemKey,
+              attachment.clientId,
+            );
+            if (
+              blockUploadsRef.current ||
+              (stagedRoomId && stagedRoomId !== effectiveTargetRoomId)
+            ) {
+              return Promise.reject(
+                new Error(t(pm.attachmentUploadFailedSimple)),
+              );
+            }
+            setActivityPopoverAttachmentRoom(
+              itemKey,
+              attachment.clientId,
+              effectiveTargetRoomId,
+            );
+            return sender.stageAttachment({
               attachment,
               idempotencyKey,
               onProgress,
-              roomId: attachmentRoomId,
+              roomId: effectiveTargetRoomId,
               signal,
-            })
+            });
+          }
         : undefined,
     submitting,
     voiceModeEntered: false,
   });
 
+  // Backfill origin room metadata for any attachment staged before room
+  // tracking (e.g. seeded tests) only while the target has not drifted.
+  useEffect(() => {
+    if (!effectiveTargetRoomId || hasRoomTargetChanged || effectiveNoteOnly) {
+      return;
+    }
+    for (const file of attachments.selectedFiles) {
+      if (!getActivityPopoverAttachmentRoom(itemKey, file.clientId)) {
+        setActivityPopoverAttachmentRoom(
+          itemKey,
+          file.clientId,
+          effectiveTargetRoomId,
+        );
+      }
+    }
+  }, [
+    attachments.selectedFiles,
+    effectiveNoteOnly,
+    effectiveTargetRoomId,
+    hasRoomTargetChanged,
+    itemKey,
+  ]);
+
+  const crossRoomAttachments = attachments.selectedFiles.filter((file) => {
+    const stagedRoomId = getActivityPopoverAttachmentRoom(
+      itemKey,
+      file.clientId,
+    );
+    if (!stagedRoomId) return false;
+    if (effectiveTargetRoomId && stagedRoomId !== effectiveTargetRoomId) {
+      return true;
+    }
+    if (
+      !effectiveNoteOnly &&
+      resolvedDefaultRoomId &&
+      stagedRoomId !== resolvedDefaultRoomId
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  const hasCrossRoomAttachments =
+    !effectiveNoteOnly && crossRoomAttachments.length > 0;
+  const targetConflictActive = hasRoomTargetChanged || hasCrossRoomAttachments;
+  const attachmentEnabled =
+    canUploadForCurrentTarget && !hasCrossRoomAttachments;
+  blockUploadsRef.current = !attachmentEnabled || targetConflictActive;
+
   const hasDraftContent =
     draft.text.trim().length > 0 || attachments.selectedFiles.length > 0;
 
   // Track attachment mutations so draft version advances whenever files are
-  // added or removed, preventing a late submission callback from wiping newly
-  // attached files.
+  // added or removed outside an active submission, preventing a late callback
+  // from wiping newly attached files.
   const prevAttachmentSigRef = useRef<string | null>(null);
   const currentAttachmentSig = attachments.selectedFiles
     .map((file) => `${file.clientId}:${file.status}`)
     .join("|");
   useEffect(() => {
     if (
+      !submitting &&
       prevAttachmentSigRef.current !== null &&
       prevAttachmentSigRef.current !== currentAttachmentSig
     ) {
       bumpActivityPopoverDraftVersion(itemKey);
     }
     prevAttachmentSigRef.current = currentAttachmentSig;
-  }, [currentAttachmentSig, itemKey]);
+  }, [currentAttachmentSig, itemKey, submitting]);
 
   // Reset attachment signature tracking when switching items so switching items
   // doesn't falsely bump the newly selected item's draft version.
@@ -197,10 +287,10 @@ export function ActivityPopoverComposer({
 
   // Clear stale target lock once the user empties both text and attachments.
   useEffect(() => {
-    if (!hasDraftContent && draft.lockedTarget !== undefined) {
+    if (!submitting && !hasDraftContent && draft.lockedTarget !== undefined) {
       update({ lockedTarget: undefined });
     }
-  }, [draft.lockedTarget, hasDraftContent, update]);
+  }, [draft.lockedTarget, hasDraftContent, submitting, update]);
 
   const resizeTextarea = useCallback(() => {
     const el = textareaRef.current;
@@ -224,7 +314,43 @@ export function ActivityPopoverComposer({
     [lockDraftTarget, resolvedDefaultRoomId],
   );
 
+  const handleRemoveAttachment = (file: ComposerAttachment) => {
+    if (submitting) return;
+    attachments.removeAttachment(file);
+    releaseLocalImage(file.file);
+    deleteActivityPopoverAttachmentRoom(itemKey, file.clientId);
+  };
+
+  const handleRemoveAllAttachments = () => {
+    if (submitting) return;
+    for (const file of [...attachments.selectedFiles]) {
+      attachments.removeAttachment(file);
+      releaseLocalImage(file.file);
+      deleteActivityPopoverAttachmentRoom(itemKey, file.clientId);
+    }
+    attachments.setAttachmentError(null);
+  };
+
+  const handleRetryAttachment = (file: ComposerAttachment) => {
+    if (!attachmentEnabled || disabled || submitting || targetConflictActive) {
+      return;
+    }
+    const stagedRoomId = getActivityPopoverAttachmentRoom(
+      itemKey,
+      file.clientId,
+    );
+    if (
+      stagedRoomId &&
+      effectiveTargetRoomId &&
+      stagedRoomId !== effectiveTargetRoomId
+    ) {
+      return;
+    }
+    attachments.retryAttachment(file);
+  };
+
   const handleTextChange = (nextText: string) => {
+    if (submitting) return;
     const nextHasContent =
       nextText.trim().length > 0 || attachments.selectedFiles.length > 0;
     const nextLockedTarget = !nextHasContent
@@ -239,7 +365,13 @@ export function ActivityPopoverComposer({
     });
   };
 
+  const handleDeliveryModeChange = (mode: TeamHubMessageDeliveryMode) => {
+    if (submitting || disabled || draft.deliveryMode === mode) return;
+    update({ deliveryMode: mode });
+  };
+
   const handleToggleNoteOnly = () => {
+    if (submitting || disabled || !canSendToRoom) return;
     const nextNoteOnly = !effectiveNoteOnly;
     update({
       lockedTarget: hasDraftContent
@@ -250,13 +382,22 @@ export function ActivityPopoverComposer({
   };
 
   const handleConfirmSwitchToCurrentChat = () => {
-    if (!resolvedDefaultRoomId) return;
-    // Remove attachments that were staged for a different room so they cannot
-    // fail or leak across rooms.
+    if (submitting || !resolvedDefaultRoomId) return;
+    // Always cancel & purge attachments staged for another room before switching
+    // the draft target so stale upload IDs can never cross rooms.
     if (attachments.selectedFiles.length > 0) {
       for (const file of [...attachments.selectedFiles]) {
-        attachments.removeAttachment(file);
+        const stagedRoomId = getActivityPopoverAttachmentRoom(
+          itemKey,
+          file.clientId,
+        );
+        if (!stagedRoomId || stagedRoomId !== resolvedDefaultRoomId) {
+          attachments.removeAttachment(file);
+          releaseLocalImage(file.file);
+          deleteActivityPopoverAttachmentRoom(itemKey, file.clientId);
+        }
       }
+      attachments.setAttachmentError(null);
     }
     update({
       lockedTarget: { mode: "room", roomId: resolvedDefaultRoomId },
@@ -265,25 +406,47 @@ export function ActivityPopoverComposer({
   };
 
   const handleConfirmSaveAsNote = () => {
+    if (submitting) return;
     update({
       lockedTarget: { mode: "note" },
       noteOnly: true,
     });
   };
 
-  const handleRemoveAllAttachments = () => {
-    for (const file of [...attachments.selectedFiles]) {
-      attachments.removeAttachment(file);
-    }
-    attachments.setAttachmentError(null);
-  };
-
   const addFilesWithLock = (files: File[]) => {
-    if (!attachmentEnabled || files.length === 0) return;
+    if (
+      !attachmentEnabled ||
+      disabled ||
+      submitting ||
+      targetConflictActive ||
+      files.length === 0
+    ) {
+      return;
+    }
     if (!draft.lockedTarget) {
       update({ lockedTarget: buildCurrentTargetLock(false) });
     }
     attachments.addFiles(files);
+  };
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    if (!attachmentEnabled || disabled || submitting || targetConflictActive) {
+      event.target.value = "";
+      return;
+    }
+    if (!draft.lockedTarget && event.target.files?.length) {
+      update({ lockedTarget: buildCurrentTargetLock(false) });
+    }
+    attachments.handleFiles(event);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLFormElement>) => {
+    if (!event.dataTransfer?.files?.length) return;
+    event.preventDefault();
+    if (!attachmentEnabled || disabled || submitting || targetConflictActive) {
+      return;
+    }
+    addFilesWithLock(Array.from(event.dataTransfer.files));
   };
 
   const hasUploadingAttachment = attachments.selectedFiles.some(
@@ -296,7 +459,7 @@ export function ActivityPopoverComposer({
     attachments.selectedFiles.length > 0 &&
     (effectiveNoteOnly || !canSendToRoom || !attachmentRoomId);
   const readyAttachments =
-    effectiveNoteOnly || hasUnsupportedAttachments
+    effectiveNoteOnly || hasUnsupportedAttachments || hasCrossRoomAttachments
       ? []
       : attachments.selectedFiles
           .filter((file) => file.status === "ready")
@@ -305,7 +468,7 @@ export function ActivityPopoverComposer({
   const canSubmit =
     !disabled &&
     !submitting &&
-    !hasRoomTargetChanged &&
+    !targetConflictActive &&
     !hasUnsupportedAttachments &&
     !hasUploadingAttachment &&
     !hasFailedAttachment &&
@@ -329,7 +492,11 @@ export function ActivityPopoverComposer({
     const submittedDeliveryMode = draft.deliveryMode;
     const submittedNoteOnly = effectiveNoteOnly;
     const submittedTargetRoomId = effectiveTargetRoomId;
-    const submittedIdempotencyKey = attachments.attachmentIntentKeyRef.current;
+    const stableIdempotencyKey =
+      attachments.attachmentIntentKeyRef.current ??
+      draft.pendingIdempotencyKey ??
+      createTeamHubIdempotencyKey();
+    setActivityPopoverPendingIdempotencyKey(itemKey, stableIdempotencyKey);
 
     setSubmitError(null);
     try {
@@ -337,7 +504,7 @@ export function ActivityPopoverComposer({
         attachments: readyAttachments,
         body: submittedBody,
         deliveryMode: submittedDeliveryMode,
-        idempotencyKey: submittedIdempotencyKey,
+        idempotencyKey: stableIdempotencyKey,
         noteOnly: submittedNoteOnly,
         targetRoomId: submittedTargetRoomId,
       });
@@ -350,18 +517,22 @@ export function ActivityPopoverComposer({
         attachments.setAttachmentError(null);
       }
     } catch (error) {
-      setSubmitError(
-        error instanceof Error && error.message
-          ? error.message
-          : t(pm.sendFailed),
-      );
+      setSubmitError(formatPopoverError(error, t(pm.sendFailed), isSimpleMode));
     } finally {
       endActivityPopoverSubmit(itemKey);
     }
   }
 
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
-    if (!attachmentEnabled || !event.clipboardData) return;
+    if (
+      !attachmentEnabled ||
+      disabled ||
+      submitting ||
+      targetConflictActive ||
+      !event.clipboardData
+    ) {
+      return;
+    }
     const pasted = filesFromClipboard(event.clipboardData);
     if (pasted.length > 0) {
       event.preventDefault();
@@ -374,11 +545,24 @@ export function ActivityPopoverComposer({
     effectiveNoteOnly && placeholderNoteOnly
       ? placeholderNoteOnly
       : placeholder;
+  const shownError =
+    submitError ??
+    (attachments.attachmentError
+      ? isSimpleMode
+        ? t(pm.attachmentUploadFailedSimple)
+        : attachments.attachmentError
+      : null);
 
   return (
     <form
       className="shrink-0 border-t border-border/75 bg-card/90 px-4 py-3"
       data-testid="activity-popover-composer"
+      onDragOver={(event) => {
+        if (event.dataTransfer?.types.includes("Files")) {
+          event.preventDefault();
+        }
+      }}
+      onDrop={handleDrop}
       onSubmit={(event) => void handleFormSubmit(event)}
     >
       {showNoteOnlyToggle || showDeliveryModeToggle || activeHint ? (
@@ -396,13 +580,14 @@ export function ActivityPopoverComposer({
                 <button
                   aria-pressed={draft.deliveryMode === "queue"}
                   className={cn(
-                    "rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50",
                     draft.deliveryMode === "queue"
                       ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                   data-testid="activity-popover-mode-queue"
-                  onClick={() => update({ deliveryMode: "queue" })}
+                  disabled={disabled || submitting}
+                  onClick={() => handleDeliveryModeChange("queue")}
                   type="button"
                 >
                   {t(pm.deliveryModeQueue)}
@@ -410,13 +595,14 @@ export function ActivityPopoverComposer({
                 <button
                   aria-pressed={draft.deliveryMode === "steer"}
                   className={cn(
-                    "rounded px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    "rounded px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50",
                     draft.deliveryMode === "steer"
                       ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                   data-testid="activity-popover-mode-steer"
-                  onClick={() => update({ deliveryMode: "steer" })}
+                  disabled={disabled || submitting}
+                  onClick={() => handleDeliveryModeChange("steer")}
                   type="button"
                 >
                   {t(pm.deliveryModeSteer)}
@@ -434,7 +620,7 @@ export function ActivityPopoverComposer({
                     : "border-border/80 bg-app-surface-soft/75 text-muted-foreground hover:text-foreground",
                 )}
                 data-testid="activity-popover-note-only-toggle"
-                disabled={!canSendToRoom || submitting}
+                disabled={!canSendToRoom || disabled || submitting}
                 onClick={handleToggleNoteOnly}
                 role="switch"
                 type="button"
@@ -455,18 +641,23 @@ export function ActivityPopoverComposer({
         </div>
       ) : null}
 
-      {hasRoomTargetChanged ? (
+      {targetConflictActive ? (
         <div
           className="mb-2 flex flex-col gap-2 rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-2.5 py-2 text-xs text-(--app-status-warning-text)"
           data-testid="activity-popover-target-changed-banner"
           role="alert"
         >
-          <p className="leading-4">{t(pm.draftTargetChangedHint)}</p>
+          <p className="leading-4">
+            {hasCrossRoomAttachments && !hasRoomTargetChanged
+              ? t(pm.crossRoomAttachmentsHint)
+              : t(pm.draftTargetChangedHint)}
+          </p>
           <div className="flex flex-wrap items-center gap-1.5">
             {resolvedDefaultRoomId && canSendToRoom ? (
               <button
-                className="inline-flex h-6 items-center rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
+                className="inline-flex h-6 items-center rounded-md bg-foreground px-2 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
                 data-testid="activity-popover-confirm-retarget-chat"
+                disabled={submitting}
                 onClick={handleConfirmSwitchToCurrentChat}
                 type="button"
               >
@@ -475,8 +666,9 @@ export function ActivityPopoverComposer({
             ) : null}
             {showNoteOnlyToggle ? (
               <button
-                className="inline-flex h-6 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+                className="inline-flex h-6 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
                 data-testid="activity-popover-confirm-retarget-note"
+                disabled={submitting}
                 onClick={handleConfirmSaveAsNote}
                 type="button"
               >
@@ -497,9 +689,10 @@ export function ActivityPopoverComposer({
             {t(pm.attachmentsUnsupportedInNoteMode)}
           </span>
           <button
-            className="inline-flex h-6 shrink-0 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+            className="inline-flex h-6 shrink-0 items-center rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
             data-testid="activity-popover-remove-all-attachments"
             data-voice-risk="never"
+            disabled={submitting}
             onClick={handleRemoveAllAttachments}
             type="button"
           >
@@ -513,59 +706,74 @@ export function ActivityPopoverComposer({
           className="mb-2 flex flex-wrap gap-1.5"
           data-testid="activity-popover-attachments"
         >
-          {attachments.selectedFiles.map((file) => (
-            <div
-              className={cn(
-                "inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]",
-                file.status === "failed" || hasUnsupportedAttachments
-                  ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-                  : "border-border bg-app-surface-soft text-foreground",
-              )}
-              key={file.clientId}
-            >
-              <Icon
-                className="shrink-0 text-muted-foreground"
-                icon={File01Icon}
-                size={12}
-              />
-              <span className="max-w-36 truncate">{file.file.name}</span>
-              {file.status === "uploading" ? (
-                <span className="shrink-0 tabular-nums text-muted-foreground">
-                  {file.progress > 0 && file.progress < 1
-                    ? `${Math.round(file.progress * 100)}%`
-                    : t(pm.uploadingAttachment)}
-                </span>
-              ) : null}
-              {file.status === "failed" && !hasUnsupportedAttachments ? (
+          {attachments.selectedFiles.map((file) => {
+            const canRetryFile =
+              file.status === "failed" &&
+              attachmentEnabled &&
+              !disabled &&
+              !submitting &&
+              !targetConflictActive &&
+              !hasUnsupportedAttachments;
+            return (
+              <div
+                className={cn(
+                  "inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]",
+                  file.status === "failed" ||
+                    hasUnsupportedAttachments ||
+                    hasCrossRoomAttachments
+                    ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                    : "border-border bg-app-surface-soft text-foreground",
+                )}
+                key={file.clientId}
+              >
+                <Icon
+                  className="shrink-0 text-muted-foreground"
+                  icon={File01Icon}
+                  size={12}
+                />
+                <span className="max-w-36 truncate">{file.file.name}</span>
+                {file.status === "uploading" ? (
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {file.progress > 0 && file.progress < 1
+                      ? `${Math.round(file.progress * 100)}%`
+                      : t(pm.uploadingAttachment)}
+                  </span>
+                ) : null}
+                {file.status === "failed" && !hasUnsupportedAttachments ? (
+                  <button
+                    className="inline-flex items-center gap-0.5 font-medium underline disabled:cursor-not-allowed disabled:opacity-45"
+                    data-testid={`activity-popover-retry-attachment-${file.clientId}`}
+                    disabled={!canRetryFile}
+                    onClick={() => handleRetryAttachment(file)}
+                    type="button"
+                  >
+                    <Icon icon={RefreshIcon} size={10} />
+                    <span>{t(pm.retryUpload)}</span>
+                  </button>
+                ) : null}
                 <button
-                  className="inline-flex items-center gap-0.5 font-medium underline"
-                  onClick={() => attachments.retryAttachment(file)}
+                  aria-label={t(pm.removeAttachment, { name: file.file.name })}
+                  className="inline-flex size-4 shrink-0 items-center justify-center rounded hover:bg-accent disabled:opacity-40"
+                  data-voice-risk="never"
+                  disabled={submitting}
+                  onClick={() => handleRemoveAttachment(file)}
                   type="button"
                 >
-                  <Icon icon={RefreshIcon} size={10} />
-                  <span>{t(pm.retryUpload)}</span>
+                  <Icon icon={Cancel01Icon} size={10} />
                 </button>
-              ) : null}
-              <button
-                aria-label={t(pm.removeAttachment, { name: file.file.name })}
-                className="inline-flex size-4 shrink-0 items-center justify-center rounded hover:bg-accent"
-                data-voice-risk="never"
-                onClick={() => attachments.removeAttachment(file)}
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={10} />
-              </button>
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
       ) : null}
 
-      {submitError || attachments.attachmentError ? (
+      {shownError ? (
         <p
           className="mb-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-xs text-(--app-status-danger-text)"
+          data-testid="activity-popover-composer-error"
           role="alert"
         >
-          {submitError ?? attachments.attachmentError}
+          {shownError}
         </p>
       ) : null}
 
@@ -576,12 +784,7 @@ export function ActivityPopoverComposer({
               aria-hidden="true"
               className="hidden"
               multiple
-              onChange={(event) => {
-                if (!draft.lockedTarget && event.target.files?.length) {
-                  update({ lockedTarget: buildCurrentTargetLock(false) });
-                }
-                attachments.handleFiles(event);
-              }}
+              onChange={handleFileInputChange}
               ref={attachments.fileInputRef}
               tabIndex={-1}
               type="file"
@@ -590,7 +793,7 @@ export function ActivityPopoverComposer({
               aria-label={t(pm.attachFile)}
               className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
               data-testid="activity-popover-attach"
-              disabled={disabled || submitting}
+              disabled={disabled || submitting || targetConflictActive}
               onClick={() => attachments.fileInputRef.current?.click()}
               title={t(pm.attachFile)}
               type="button"

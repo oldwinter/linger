@@ -76,7 +76,11 @@ import {
   liveCenterRoomChatPath,
   sidebarMessages as tm,
 } from "./live-center-ui";
-import { isExplicitJumpClick } from "./popover-lingerx/activity-popover-types";
+import {
+  isExplicitJumpClick,
+  parseStrictThreadParam,
+  resolveTrackingRoomTarget,
+} from "./popover-lingerx/activity-popover-types";
 import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
 import type { SnoozePresetId } from "./use-needs-you-inbox";
 
@@ -1684,6 +1688,17 @@ export function resolveTrackingItemSourceLink(
   const raw = sourceRef?.trim();
   if (!raw) return null;
 
+  // Reject malformed or conflicting `?thread=` parameters consistently across
+  // both jump links and quick-reply routing so a bad link never drops into the
+  // parent conversation.
+  const strictRoomTarget = resolveTrackingRoomTarget(raw, roomsById, tenantId);
+  if (
+    strictRoomTarget?.kind === "invalid_target" &&
+    strictRoomTarget.reason === "malformed_thread"
+  ) {
+    return null;
+  }
+
   const teamHubRoomMatch =
     /^teamhub:\/\/rooms?\/([^/?#]+)(?:\/(?:messages?|msg)\/([^/?#]+)|\/(?:messages?|chat))?(?:\?([^#]*))?(?:#(.*))?$/i.exec(
       raw,
@@ -1693,13 +1708,16 @@ export function resolveTrackingItemSourceLink(
     const query = teamHubRoomMatch[3]
       ? new URLSearchParams(teamHubRoomMatch[3])
       : null;
+    const threadParam = parseStrictThreadParam(query);
+    if (threadParam.kind === "invalid") return null;
     const messageId =
       teamHubRoomMatch[2] ||
       query?.get("message") ||
       query?.get("msg") ||
       query?.get("m") ||
       undefined;
-    const threadId = query?.get("thread") || undefined;
+    const threadId =
+      threadParam.kind === "valid" ? threadParam.threadId : undefined;
     const targetRoom = roomsById?.get(roomId);
     const label = targetRoom ? roomDisplayName(targetRoom) : raw;
     return {
@@ -1771,12 +1789,15 @@ export function resolveTrackingItemSourceLink(
     const query = shortRoomMatch[3]
       ? new URLSearchParams(shortRoomMatch[3])
       : null;
+    const threadParam = parseStrictThreadParam(query);
+    if (threadParam.kind === "invalid") return null;
     const messageId =
       shortRoomMatch[2] ||
       query?.get("message") ||
       query?.get("msg") ||
       undefined;
-    const threadId = query?.get("thread") || undefined;
+    const threadId =
+      threadParam.kind === "valid" ? threadParam.threadId : undefined;
     const targetRoom = roomsById?.get(roomId);
     return {
       external: false,

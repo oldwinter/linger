@@ -76,6 +76,11 @@ import {
   ActivityPopoverComposer,
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
+import {
+  markWorkItemMigratedNoteRetry,
+  useWorkItemMigratedNoteRetry,
+} from "../activity-popover-drafts";
+import { formatPopoverError } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import { PopoverMessageTimeline } from "../popover-message-timeline";
 import {
@@ -159,6 +164,7 @@ export function WorkItemPopoverView({
   const [taskRunExpanded, setTaskRunExpanded] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [stoppingTask, setStoppingTask] = useState(false);
+  const migratedNoteRetry = useWorkItemMigratedNoteRetry(workItemId);
   const [closeGuardBlock, setCloseGuardBlock] = useState<{
     error: TeamHubError;
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
@@ -389,9 +395,7 @@ export function WorkItemPopoverView({
       });
     } catch (err) {
       setActionError(
-        err instanceof Error && err.message
-          ? err.message
-          : t(sm.mutationFailed),
+        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
       );
     }
   }
@@ -409,9 +413,7 @@ export function WorkItemPopoverView({
       });
     } catch (err) {
       setActionError(
-        err instanceof Error && err.message
-          ? err.message
-          : t(sm.mutationFailed),
+        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
       );
     }
   }
@@ -424,9 +426,7 @@ export function WorkItemPopoverView({
       await cancelTask(item.id);
     } catch (err) {
       setActionError(
-        err instanceof Error && err.message
-          ? err.message
-          : t(sm.mutationFailed),
+        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
       );
     } finally {
       setStoppingTask(false);
@@ -442,8 +442,9 @@ export function WorkItemPopoverView({
     if (payload.noteOnly) {
       await createComment.mutateAsync({
         body: payload.body,
-        idempotencyKey: createTeamHubIdempotencyKey(),
+        idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
       });
+      markWorkItemMigratedNoteRetry(item.id, false);
       await Promise.all([
         timelineQuery.refetch(),
         queryClient.invalidateQueries({
@@ -457,8 +458,9 @@ export function WorkItemPopoverView({
     if (!destinationRoomId) {
       await createComment.mutateAsync({
         body: payload.body,
-        idempotencyKey: createTeamHubIdempotencyKey(),
+        idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
       });
+      markWorkItemMigratedNoteRetry(item.id, false);
       await Promise.all([
         timelineQuery.refetch(),
         queryClient.invalidateQueries({
@@ -962,6 +964,16 @@ export function WorkItemPopoverView({
           )}
         </section>
       </div>
+
+      {migratedNoteRetry ? (
+        <div
+          className="shrink-0 border-t border-app-warning/35 bg-(--app-status-warning-surface) px-4 py-2 text-xs text-(--app-status-warning-text)"
+          data-testid="activity-popover-suggestion-retry-hint"
+          role="alert"
+        >
+          {t(pm.suggestionNoteRetryHint)}
+        </div>
+      ) : null}
 
       {/* Bottom dual-mode composer: default wakes linked chat, optional "Note only" */}
       <ActivityPopoverComposer

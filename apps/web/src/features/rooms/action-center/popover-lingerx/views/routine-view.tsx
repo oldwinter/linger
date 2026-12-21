@@ -68,12 +68,19 @@ import {
 } from "../activity-popover-composer";
 import {
   beginActivityPopoverSubmit,
+  clearActivityPopoverDraft,
   clearActivityPopoverDraftIfUnchanged,
   endActivityPopoverSubmit,
   getActivityPopoverDraft,
+  markWorkItemMigratedNoteRetry,
+  setActivityPopoverDraft,
+  setActivityPopoverPendingIdempotencyKey,
   useActivityPopoverDraft,
 } from "../activity-popover-drafts";
-import type { PopoverSuggestionTarget } from "../activity-popover-types";
+import {
+  formatPopoverError,
+  type PopoverSuggestionTarget,
+} from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import {
   buildPopoverRoomReplyPayload,
@@ -231,10 +238,7 @@ export function RoutinePopoverView({
       ),
     onError: (cause) => {
       showToast({
-        message:
-          !isSimpleMode && cause instanceof Error && cause.message
-            ? cause.message
-            : t(rm.updateFailed),
+        message: formatPopoverError(cause, t(rm.updateFailed), isSimpleMode),
         tone: "danger",
       });
     },
@@ -257,10 +261,7 @@ export function RoutinePopoverView({
       ),
     onError: (cause) => {
       showToast({
-        message:
-          !isSimpleMode && cause instanceof Error && cause.message
-            ? cause.message
-            : t(rm.runFailed),
+        message: formatPopoverError(cause, t(rm.runFailed), isSimpleMode),
         tone: "danger",
       });
     },
@@ -297,10 +298,11 @@ export function RoutinePopoverView({
       ]);
     } catch (cause) {
       showToast({
-        message:
-          !isSimpleMode && cause instanceof Error && cause.message
-            ? cause.message
-            : t(rrm.cancelRunFailed),
+        message: formatPopoverError(
+          cause,
+          t(rrm.cancelRunFailed),
+          isSimpleMode,
+        ),
         tone: "danger",
       });
     } finally {
@@ -632,12 +634,22 @@ export function SuggestionPopoverView({
   const { t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = Boolean(interfaceMode?.simple);
   const { submitting } = useActivityPopoverDraft(itemKey);
   const [dismissing, setDismissing] = useState(false);
   const [promotedWorkItemId, setPromotedWorkItemId] = useState<string | null>(
     () => promotedSuggestionWorkItems.get(itemKey) ?? null,
   );
   const [noteRetryHint, setNoteRetryHint] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setPromotedWorkItemId(promotedSuggestionWorkItems.get(itemKey) ?? null);
@@ -647,12 +659,19 @@ export function SuggestionPopoverView({
   const busy = submitting || dismissing;
 
   // Unified promotion + optional comment path shared by both the top "Start"
-  // button and the bottom composer. If promotion succeeds and the comment post
-  // fails, remembers `workItemId` and rethrows so the draft stays intact and a
-  // retry posts ONLY the comment without creating a duplicate task.
-  async function executeStartOrRetryNote(extraInstruction?: string) {
+  // button and the bottom composer. Reuses a stable idempotencyKey across
+  // retries, and if promotion succeeds while the follow-up comment fails,
+  // migrates the note draft & retry banner onto `work_item:<createdId>` and
+  // hands off focus there so the user never loses the retry entry even after
+  // the promoted suggestion disappears from the open Up Next list.
+  async function executeStartOrRetryNote(
+    extraInstruction: string | undefined,
+    commentIdempotencyKey: string,
+  ) {
     if (!suggestion.canManage) return;
-    setNoteRetryHint(null);
+    if (mountedRef.current) {
+      setNoteRetryHint(null);
+    }
 
     let createdId =
       promotedWorkItemId ?? promotedSuggestionWorkItems.get(itemKey) ?? null;
@@ -666,7 +685,9 @@ export function SuggestionPopoverView({
       createdId = result?.work_item_id ?? null;
       if (createdId) {
         promotedSuggestionWorkItems.set(itemKey, createdId);
-        setPromotedWorkItemId(createdId);
+        if (mountedRef.current) {
+          setPromotedWorkItemId(createdId);
+        }
       }
       await Promise.all([
         queryClient.invalidateQueries({
@@ -692,20 +713,41 @@ export function SuggestionPopoverView({
               segments: [{ content: trimmed, type: "text" }],
             },
             params: {
-              header: { "Idempotency-Key": createTeamHubIdempotencyKey() },
+              header: { "Idempotency-Key": commentIdempotencyKey },
               path: { workItemId: createdId },
             },
           }),
         );
       } catch (cause) {
-        setNoteRetryHint(t(pm.suggestionNoteRetryHint));
+        // Migrate the unsent note + stable idempotency key to the newly
+        // created Work Item so it stays retryable even after the open
+        // suggestion vanishes or the user switches items.
+        const workItemKey = `work_item:${createdId}`;
+        setActivityPopoverDraft(workItemKey, {
+          lockedTarget: { mode: "note" },
+          noteOnly: true,
+          pendingIdempotencyKey: commentIdempotencyKey,
+          text: trimmed,
+        });
+        markWorkItemMigratedNoteRetry(createdId, true);
+        clearActivityPopoverDraft(itemKey);
+        if (mountedRef.current) {
+          setNoteRetryHint(t(pm.suggestionNoteRetryHint));
+          onPromoted(createdId);
+        }
         throw cause;
       }
     }
 
     promotedSuggestionWorkItems.delete(itemKey);
-    setPromotedWorkItemId(null);
+    if (createdId) {
+      markWorkItemMigratedNoteRetry(createdId, false);
+    }
+    if (mountedRef.current) {
+      setPromotedWorkItemId(null);
+    }
     showToast({ message: t(pm.suggestionPromoted), tone: "neutral" });
+    if (!mountedRef.current) return;
     if (createdId) {
       onPromoted(createdId);
     } else {
@@ -717,15 +759,24 @@ export function SuggestionPopoverView({
     if (!suggestion.canManage || busy) return;
     if (!beginActivityPopoverSubmit(itemKey)) return;
     const currentDraft = getActivityPopoverDraft(itemKey);
+    const stableKey =
+      currentDraft.pendingIdempotencyKey ?? createTeamHubIdempotencyKey();
+    setActivityPopoverPendingIdempotencyKey(itemKey, stableKey);
     try {
-      await executeStartOrRetryNote(currentDraft.text);
+      await executeStartOrRetryNote(currentDraft.text, stableKey);
       clearActivityPopoverDraftIfUnchanged(itemKey, currentDraft.version);
     } catch (cause) {
+      const migratedId = promotedSuggestionWorkItems.get(itemKey);
+      if (migratedId && currentDraft.text.trim()) {
+        // The draft has already been migrated safely to `work_item:<migratedId>`.
+        clearActivityPopoverDraft(itemKey);
+      }
       showToast({
-        message:
-          cause instanceof Error && cause.message
-            ? cause.message
-            : t(m.upNextActionFailed),
+        message: formatPopoverError(
+          cause,
+          t(m.upNextActionFailed),
+          isSimpleMode,
+        ),
         tone: "danger",
       });
     } finally {
@@ -751,17 +802,22 @@ export function SuggestionPopoverView({
         ],
       });
       showToast({ message: t(pm.suggestionDismissed), tone: "neutral" });
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (cause) {
       showToast({
-        message:
-          cause instanceof Error && cause.message
-            ? cause.message
-            : t(m.upNextActionFailed),
+        message: formatPopoverError(
+          cause,
+          t(m.upNextActionFailed),
+          isSimpleMode,
+        ),
         tone: "danger",
       });
     } finally {
-      setDismissing(false);
+      if (mountedRef.current) {
+        setDismissing(false);
+      }
     }
   }
 
@@ -854,7 +910,7 @@ export function SuggestionPopoverView({
           itemKey={itemKey}
           lockDraftTarget={false}
           onSubmit={async (payload) => {
-            await executeStartOrRetryNote(payload.body);
+            await executeStartOrRetryNote(payload.body, payload.idempotencyKey);
           }}
           placeholder={t(pm.composerPlaceholderSuggestion)}
           submitLabel={startActionLabel}

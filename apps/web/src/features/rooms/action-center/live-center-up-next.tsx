@@ -5,6 +5,7 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  type QueryClient,
   QueryClientContext,
   useMutation,
   useQueries,
@@ -37,7 +38,7 @@ import type { PopoverSuggestionTarget } from "./popover-lingerx/activity-popover
 import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
 
 const MAX_SUGGESTION_AGENTS = 10;
-const MAX_COMPACT_SUGGESTIONS = 4;
+export const MAX_COMPACT_SUGGESTIONS = 4;
 
 export interface LiveCenterUpNextAgentOption extends LiveCenterAgentOption {
   /** Whether the signed-in user owns this Agent and can run, start, or dismiss Look Around items. Defaults to true when omitted. */
@@ -99,15 +100,19 @@ export function useLiveCenterUpNextData({
   agentActorId,
   agentOptions,
   query,
+  queryClient: explicitQueryClient,
   tenantId,
 }: {
   agentActorId: string | null;
   agentOptions: readonly LiveCenterUpNextAgentOption[];
   query: string;
+  queryClient?: QueryClient;
   tenantId: string;
 }) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
+  const contextQueryClient = useContext(QueryClientContext);
+  const resolvedQueryClient = explicitQueryClient ?? contextQueryClient;
   const canFetch = Boolean(
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
@@ -132,48 +137,54 @@ export function useLiveCenterUpNextData({
     return prioritized.slice(0, MAX_SUGGESTION_AGENTS);
   }, [agentActorId, agentOptions]);
 
-  const configQueries = useQueries({
-    queries: targetAgents.map((agent) => ({
-      enabled: canFetch && agent.canManage !== false,
-      queryFn: () =>
-        teamHubData(
-          runtime!.client.api.GET(
-            "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
-            {
-              params: { path: { agentId: agent.actorId, tenantId } },
-            },
-          ),
-        ),
-      queryKey: agentLookAroundConfigQueryKey(tenantId, agent.actorId),
-      retry: false,
-      staleTime: 60_000,
-    })),
-  });
-
-  const suggestionQueries = useQueries({
-    queries: targetAgents.map((agent) => ({
-      enabled: canFetch,
-      queryFn: () =>
-        teamHubData(
-          runtime!.client.api.GET(
-            "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
-            {
-              params: {
-                path: { agentId: agent.actorId, tenantId },
-                query: { status: "open" },
+  const configQueries = useQueries(
+    {
+      queries: targetAgents.map((agent) => ({
+        enabled: canFetch && agent.canManage !== false,
+        queryFn: () =>
+          teamHubData(
+            runtime!.client.api.GET(
+              "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+              {
+                params: { path: { agentId: agent.actorId, tenantId } },
               },
-            },
+            ),
           ),
+        queryKey: agentLookAroundConfigQueryKey(tenantId, agent.actorId),
+        retry: false,
+        staleTime: 60_000,
+      })),
+    },
+    resolvedQueryClient,
+  );
+
+  const suggestionQueries = useQueries(
+    {
+      queries: targetAgents.map((agent) => ({
+        enabled: canFetch,
+        queryFn: () =>
+          teamHubData(
+            runtime!.client.api.GET(
+              "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+              {
+                params: {
+                  path: { agentId: agent.actorId, tenantId },
+                  query: { status: "open" },
+                },
+              },
+            ),
+          ),
+        queryKey: agentLookAroundSuggestionsQueryKey(
+          tenantId,
+          agent.actorId,
+          "open",
         ),
-      queryKey: agentLookAroundSuggestionsQueryKey(
-        tenantId,
-        agent.actorId,
-        "open",
-      ),
-      retry: false,
-      staleTime: 60_000,
-    })),
-  });
+        retry: false,
+        staleTime: 60_000,
+      })),
+    },
+    resolvedQueryClient,
+  );
 
   const enabledAgentIds = useMemo(() => {
     const ids: string[] = [];

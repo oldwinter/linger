@@ -129,7 +129,11 @@ import {
   sidebarMessages as tm,
   useDesktopComputer,
 } from "./live-center-ui";
-import { LiveCenterUpNextSection } from "./live-center-up-next";
+import {
+  LiveCenterUpNextSection,
+  MAX_COMPACT_SUGGESTIONS,
+  useLiveCenterUpNextData,
+} from "./live-center-up-next";
 import { useActivityPopoverDraftLookup } from "./popover-lingerx/activity-popover-drafts";
 import {
   type ActivityPopoverTarget,
@@ -534,18 +538,24 @@ export function LiveCenterPanel({
     [handleSelectTarget],
   );
 
-  const handleClosePopover = useCallback(() => {
-    setSelectedTarget(null);
-    const restoreId = lastOpenedItemIdRef.current;
-    if (restoreId) {
-      requestAnimationFrame(() => {
-        const node = rowRefs.current.get(restoreId);
-        if (node?.isConnected) {
-          node.focus();
-        }
-      });
-    }
-  }, []);
+  const handleClosePopover = useCallback(
+    (options?: { restoreFocus?: boolean }) => {
+      setSelectedTarget(null);
+      if (options?.restoreFocus === false) {
+        return;
+      }
+      const restoreId = lastOpenedItemIdRef.current;
+      if (restoreId) {
+        requestAnimationFrame(() => {
+          const node = rowRefs.current.get(restoreId);
+          if (node?.isConnected) {
+            node.focus();
+          }
+        });
+      }
+    },
+    [],
+  );
 
   const handleExplicitJump = useCallback(() => {
     setSelectedTarget(null);
@@ -843,6 +853,17 @@ export function LiveCenterPanel({
     ],
   );
 
+  const upNextData = useLiveCenterUpNextData({
+    agentActorId: filter.agentActorId,
+    agentOptions:
+      canFetch && (view === "all" || view === "schedule")
+        ? upNextAgentOptions
+        : [],
+    query: filter.query,
+    queryClient: queryClient ?? detachedQueryClient,
+    tenantId,
+  });
+
   const selectableTargets = useMemo<ActivityPopoverTarget[]>(() => {
     const ordered: ActivityPopoverTarget[] = [];
     const seen = new Set<string>();
@@ -866,6 +887,12 @@ export function LiveCenterPanel({
           roomId: entry.roomId,
           routine: entry.routine,
           routineId: entry.routine.id,
+        });
+      }
+      for (const suggestion of upNextData.suggestions) {
+        push({
+          ...suggestion,
+          kind: "suggestion",
         });
       }
       return ordered;
@@ -963,6 +990,15 @@ export function LiveCenterPanel({
           routineId: entry.routine.id,
         });
       }
+      for (const suggestion of upNextData.suggestions.slice(
+        0,
+        MAX_COMPACT_SUGGESTIONS,
+      )) {
+        push({
+          ...suggestion,
+          kind: "suggestion",
+        });
+      }
       if (!isCollapsed("closed")) {
         for (const entry of model.groups.closed.slice(0, closedLimit)) {
           push({
@@ -994,6 +1030,7 @@ export function LiveCenterPanel({
     hideInProgressHeader,
     hideNeedsYouHeader,
     model,
+    upNextData.suggestions,
     view,
     visibleAutomations,
   ]);

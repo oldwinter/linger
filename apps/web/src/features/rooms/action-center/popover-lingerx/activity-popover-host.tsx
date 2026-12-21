@@ -61,7 +61,7 @@ export interface ActivityPopoverHostProps {
   readonly mode: "sidebar" | "overlay";
   readonly model: LiveCenterModel;
   readonly nowMs: number;
-  readonly onClose: () => void;
+  readonly onClose: (options?: { restoreFocus?: boolean }) => void;
   readonly onExplicitJump: () => void;
   readonly onJumpToRoom: (
     roomId: string,
@@ -136,6 +136,34 @@ export function ActivityPopoverHost({
   const skipFocusRestoreRef = useRef(false);
   const targetKey = activityPopoverTargetKey(target);
 
+  // Track selection generation so late async completions from a previously
+  // viewed item A can never close or hijack a newly selected item B.
+  const activeTargetKeyRef = useRef(targetKey);
+  const selectionGenRef = useRef(0);
+  if (activeTargetKeyRef.current !== targetKey) {
+    activeTargetKeyRef.current = targetKey;
+    selectionGenRef.current += 1;
+  }
+  const currentGen = selectionGenRef.current;
+
+  const isStillCurrent = (expectedGen: number, expectedKey: string) =>
+    selectionGenRef.current === expectedGen &&
+    activeTargetKeyRef.current === expectedKey;
+
+  const closeIfCurrent = (expectedGen: number, expectedKey: string) => {
+    if (!isStillCurrent(expectedGen, expectedKey)) return;
+    onClose();
+  };
+
+  const selectIfCurrent = (
+    expectedGen: number,
+    expectedKey: string,
+    next: ActivityPopoverTarget,
+  ) => {
+    if (!isStillCurrent(expectedGen, expectedKey)) return;
+    onSelectTarget(next);
+  };
+
   const currentIndex = selectableTargets.findIndex(
     (candidate) => activityPopoverTargetKey(candidate) === targetKey,
   );
@@ -161,7 +189,7 @@ export function ActivityPopoverHost({
     threadRootId?: string,
   ) => {
     skipFocusRestoreRef.current = true;
-    onClose();
+    onClose({ restoreFocus: false });
     onJumpToRoom(roomId, messageId, threadRootId);
   };
 
@@ -464,12 +492,15 @@ export function ActivityPopoverHost({
             mentions={mentions}
             nowMs={nowMs}
             onDismissFailedRun={(runId) => {
+              const capturedGen = currentGen;
+              const capturedKey = targetKey;
               void actions.handleDismissFailedRun(runId);
-              onClose();
+              closeIfCurrent(capturedGen, capturedKey);
             }}
             onMarkRead={(room) => actions.handleMarkRoomRead(room)}
             onOpenFailedRunLogs={(run, href) => {
-              onClose();
+              skipFocusRestoreRef.current = true;
+              onClose({ restoreFocus: false });
               onOpenFailedRunLogs(run, href);
             }}
             room={resolvedRoom}
@@ -553,9 +584,12 @@ export function ActivityPopoverHost({
         <SuggestionPopoverView
           itemKey={targetKey}
           key={targetKey}
-          onClose={onClose}
+          onClose={() => closeIfCurrent(currentGen, targetKey)}
           onPromoted={(workItemId) =>
-            onSelectTarget({ kind: "work_item", workItemId })
+            selectIfCurrent(currentGen, targetKey, {
+              kind: "work_item",
+              workItemId,
+            })
           }
           suggestion={target}
           tenantId={tenantId}
@@ -573,21 +607,22 @@ export function ActivityPopoverHost({
         const roomTarget = resolveTrackingRoomTarget(
           item.source_ref,
           roomsById,
+          tenantId,
         );
         const resolvedRoomTarget =
           roomTarget?.kind === "resolved" ? roomTarget : null;
         const unresolvedThreadTarget =
           roomTarget?.kind === "unresolved_thread" ? roomTarget : null;
+        const invalidSourceTarget =
+          roomTarget?.kind === "invalid_target" ? roomTarget : null;
         const targetRoom = resolvedRoomTarget
           ? roomsById.get(resolvedRoomTarget.roomId)
           : unresolvedThreadTarget
             ? roomsById.get(unresolvedThreadTarget.parentRoomId)
             : undefined;
-        const sourceLink = resolveTrackingItemSourceLink(
-          item.source_ref,
-          tenantId,
-          roomsById,
-        );
+        const sourceLink = invalidSourceTarget
+          ? null
+          : resolveTrackingItemSourceLink(item.source_ref, tenantId, roomsById);
         const openInChatAction = resolvedRoomTarget
           ? () =>
               jumpFromPopover(
@@ -626,9 +661,10 @@ export function ActivityPopoverHost({
             itemKey={targetKey}
             key={targetKey}
             nowMs={nowMs}
-            onClose={onClose}
+            onClose={() => closeIfCurrent(currentGen, targetKey)}
             onNavigate={() => {
-              onClose();
+              skipFocusRestoreRef.current = true;
+              onClose({ restoreFocus: false });
               onExplicitJump();
             }}
             onSnooze={

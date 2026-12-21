@@ -6,7 +6,7 @@ import {
   CheckmarkCircle02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -29,6 +29,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
 
+import { useInterfaceMode } from "../../../interface-mode/workspace-context";
 import { SourceJumpLink } from "../../../source-jump-link";
 import { SnoozePresetBar } from "../../action-center-items";
 import { roomDisplayName } from "../../action-center-room-avatar";
@@ -45,7 +46,10 @@ import {
   ActivityPopoverComposer,
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
-import { resolveTrackingRoomTarget } from "../activity-popover-types";
+import {
+  formatPopoverError,
+  resolveTrackingRoomTarget,
+} from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import { PopoverMessageTimeline } from "../popover-message-timeline";
 import {
@@ -87,12 +91,25 @@ export function TrackingPopoverView({
   const locale = formatLocale(language);
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = Boolean(interfaceMode?.simple);
+
   const [acting, setActing] = useState<"complete" | "reschedule" | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [latestRevision, setLatestRevision] = useState<number | null>(null);
+  const [conflictRevision, setConflictRevision] = useState<number | null>(null);
+  const [itemGone, setItemGone] = useState(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    setLatestRevision(null);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setConflictRevision(null);
+    setItemGone(false);
     setActionError(null);
   }, [item.id]);
 
@@ -102,26 +119,54 @@ export function TrackingPopoverView({
   const matchingActionHomeItem = actionHomeQuery.data?.items.find(
     (entry) => entry.tracking_item?.tracking_item_id === item.id,
   );
-  // Never guess revision = 1; always use the authoritative revision returned by
-  // Action Home or a prior mutation receipt.
-  const resolvedRevision =
-    latestRevision ?? matchingActionHomeItem?.tracking_item?.revision;
-  const revisionLoading =
-    resolvedRevision === undefined && actionHomeQuery.isPending;
+  const feedRevision = matchingActionHomeItem?.tracking_item?.revision;
 
-  const roomTarget = resolveTrackingRoomTarget(item.source_ref, roomsById);
+  // If the Action Home feed has fetched and the item is absent, treat it as
+  // gone (or handled elsewhere) instead of keeping a stale conflict revision.
+  const vanishedFromFeed = Boolean(
+    actionHomeQuery.isFetched &&
+    !actionHomeQuery.isError &&
+    !actionHomeQuery.isFetching &&
+    !matchingActionHomeItem,
+  );
+  const isItemUnavailable = itemGone || vanishedFromFeed;
+
+  useEffect(() => {
+    if (vanishedFromFeed && conflictRevision !== null) {
+      setConflictRevision(null);
+    }
+  }, [conflictRevision, vanishedFromFeed]);
+
+  // Always pick the newest authoritative revision across the live feed and any
+  // conflict/mutation receipt so an older conflict revision can never shadow a
+  // newer feed revision. Never guess 1.
+  const resolvedRevision = isItemUnavailable
+    ? undefined
+    : feedRevision !== undefined && conflictRevision !== null
+      ? Math.max(feedRevision, conflictRevision)
+      : (feedRevision ?? conflictRevision ?? undefined);
+  const revisionLoading =
+    resolvedRevision === undefined &&
+    !isItemUnavailable &&
+    actionHomeQuery.isPending;
+
+  const roomTarget = resolveTrackingRoomTarget(
+    item.source_ref,
+    roomsById,
+    tenantId,
+  );
   const resolvedRoomTarget =
     roomTarget?.kind === "resolved" ? roomTarget : null;
   const unresolvedThreadTarget =
     roomTarget?.kind === "unresolved_thread" ? roomTarget : null;
+  const invalidSourceTarget =
+    roomTarget?.kind === "invalid_target" ? roomTarget : null;
   const targetRoom = resolvedRoomTarget
     ? roomsById.get(resolvedRoomTarget.roomId)
     : undefined;
-  const sourceLink = resolveTrackingItemSourceLink(
-    item.source_ref,
-    tenantId,
-    roomsById,
-  );
+  const sourceLink = invalidSourceTarget
+    ? null
+    : resolveTrackingItemSourceLink(item.source_ref, tenantId, roomsById);
   const unresolvedThreadHref = unresolvedThreadTarget
     ? roomMessageHref(
         tenantId,
@@ -153,20 +198,28 @@ export function TrackingPopoverView({
         : t(m.trackingKindTodo);
 
   async function runTrackingAction(action: "complete" | "reschedule") {
-    if (acting) return;
+    if (acting || isItemUnavailable) return;
     setActing(action);
     setActionError(null);
     try {
       let revision = resolvedRevision;
       if (revision === undefined) {
         const refreshed = await actionHomeQuery.refetch();
-        revision = refreshed.data?.items.find(
+        if (!mountedRef.current) return;
+        const freshMatch = refreshed.data?.items.find(
           (entry) => entry.tracking_item?.tracking_item_id === item.id,
-        )?.tracking_item?.revision;
-      }
-      if (revision === undefined) {
-        setActionError(t(pm.trackingRevisionMissingHint));
-        return;
+        );
+        revision = freshMatch?.tracking_item?.revision;
+        if (revision === undefined) {
+          if (!refreshed.isError && refreshed.data) {
+            setItemGone(true);
+            setConflictRevision(null);
+            setActionError(t(pm.trackingItemGoneHint));
+          } else {
+            setActionError(t(pm.trackingRevisionMissingHint));
+          }
+          return;
+        }
       }
 
       const updated = await teamHubData(
@@ -193,8 +246,8 @@ export function TrackingPopoverView({
           },
         ),
       );
-      if (typeof updated?.revision === "number") {
-        setLatestRevision(updated.revision);
+      if (mountedRef.current && typeof updated?.revision === "number") {
+        setConflictRevision(updated.revision);
       }
       await Promise.all([
         queryClient.invalidateQueries({
@@ -211,31 +264,49 @@ export function TrackingPopoverView({
             : t(pm.moveToTomorrowSuccess),
         tone: "neutral",
       });
-      if (action === "complete") {
+      if (action === "complete" && mountedRef.current) {
         onClose();
       }
     } catch (error) {
-      if (error instanceof TeamHubError && error.status === 409) {
-        const refreshed = await actionHomeQuery.refetch();
-        const freshRev = refreshed.data?.items.find(
-          (entry) => entry.tracking_item?.tracking_item_id === item.id,
-        )?.tracking_item?.revision;
-        if (typeof freshRev === "number") {
-          setLatestRevision(freshRev);
-        }
+      if (!mountedRef.current) return;
+      if (error instanceof TeamHubError && error.status === 404) {
+        setItemGone(true);
+        setConflictRevision(null);
+        setActionError(t(pm.trackingItemGoneHint));
         void queryClient.invalidateQueries({
           queryKey: needsYouInboxQueryKey(tenantId),
         });
-        setActionError(t(pm.trackingConflictRefreshedHint));
+        return;
+      }
+      if (error instanceof TeamHubError && error.status === 409) {
+        const refreshed = await actionHomeQuery.refetch();
+        if (!mountedRef.current) return;
+        const freshMatch = refreshed.data?.items.find(
+          (entry) => entry.tracking_item?.tracking_item_id === item.id,
+        );
+        const freshRev = freshMatch?.tracking_item?.revision;
+        void queryClient.invalidateQueries({
+          queryKey: needsYouInboxQueryKey(tenantId),
+        });
+        if (typeof freshRev === "number") {
+          setConflictRevision(freshRev);
+          setActionError(t(pm.trackingConflictRefreshedHint));
+        } else if (!refreshed.isError && refreshed.data) {
+          setItemGone(true);
+          setConflictRevision(null);
+          setActionError(t(pm.trackingItemGoneHint));
+        } else {
+          setActionError(t(pm.trackingRevisionMissingHint));
+        }
         return;
       }
       setActionError(
-        error instanceof Error && error.message
-          ? error.message
-          : t(pm.trackingActionFailed),
+        formatPopoverError(error, t(pm.trackingActionFailed), isSimpleMode),
       );
     } finally {
-      setActing(null);
+      if (mountedRef.current) {
+        setActing(null);
+      }
     }
   }
 
@@ -312,7 +383,7 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg bg-foreground px-3 text-xs font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
               data-testid="activity-popover-tracking-complete"
-              disabled={acting !== null || revisionLoading}
+              disabled={acting !== null || revisionLoading || isItemUnavailable}
               onClick={() => void runTrackingAction("complete")}
               type="button"
             >
@@ -323,7 +394,7 @@ export function TrackingPopoverView({
             <button
               className="inline-flex h-7.5 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
               data-testid="activity-popover-tracking-reschedule"
-              disabled={acting !== null || revisionLoading}
+              disabled={acting !== null || revisionLoading || isItemUnavailable}
               onClick={() => void runTrackingAction("reschedule")}
               type="button"
             >
@@ -334,7 +405,7 @@ export function TrackingPopoverView({
             {item.snoozed && onUnsnooze ? (
               <button
                 className="inline-flex h-7.5 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
-                disabled={pending}
+                disabled={pending || isItemUnavailable}
                 onClick={() => void onUnsnooze()}
                 type="button"
               >
@@ -342,7 +413,10 @@ export function TrackingPopoverView({
                 <span>{t(m.unsnooze)}</span>
               </button>
             ) : !item.snoozed && onSnooze ? (
-              <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+              <SnoozePresetBar
+                disabled={pending || isItemUnavailable}
+                onSnooze={onSnooze}
+              />
             ) : null}
 
             {sourceLink && !roomTarget ? (
@@ -378,8 +452,26 @@ export function TrackingPopoverView({
             >
               {actionError}
             </p>
+          ) : isItemUnavailable ? (
+            <p
+              className="rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-muted-foreground"
+              data-testid="activity-popover-tracking-gone"
+              role="status"
+            >
+              {t(pm.trackingItemGoneHint)}
+            </p>
           ) : null}
         </div>
+
+        {invalidSourceTarget ? (
+          <div
+            className="rounded-xl border border-app-warning/40 bg-(--app-status-warning-surface) px-3.5 py-3 text-xs text-(--app-status-warning-text)"
+            data-testid="activity-popover-tracking-source-invalid"
+            role="status"
+          >
+            <p className="leading-5">{t(pm.trackingSourceInvalidHint)}</p>
+          </div>
+        ) : null}
 
         {unresolvedThreadTarget && unresolvedThreadHref ? (
           <div

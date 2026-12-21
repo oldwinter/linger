@@ -194,6 +194,7 @@ export function DecisionPopoverView({
         itemKey={itemKey}
         onSubmit={handleFollowUpSubmit}
         placeholder={t(pm.composerPlaceholderDecision)}
+        targetRoomId={decision.room_id}
       />
     </div>
   );

@@ -3,6 +3,8 @@ import { defineMessages } from "@/i18n/messages";
 export const activityPopoverMessages = defineMessages("activityPopover", {
   assistantFallback: "Assistant",
   attachFile: "Attach file",
+  attachmentUploadFailedSimple:
+    "Could not upload this file. Remove it or try again.",
   attachmentsUnsupportedInNoteMode:
     "Attachments cannot be saved in Note only mode. Remove attachments or switch back to chat.",
   attentionThreadUnavailable:
@@ -37,6 +39,8 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
     "Sends directly to the active task and wakes the assistant.",
   conversationContextHeading: "Recent conversation",
   conversationSubtitle: "Recent conversation",
+  crossRoomAttachmentsHint:
+    "Staged files belong to a previous conversation. Confirm switching chats to clear them before sending.",
   deliveryModeQueue: "Queue",
   deliveryModeSteer: "Steer now",
   deliveryModeTooltip:
@@ -100,8 +104,12 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
     "This follow-up changed elsewhere. We refreshed it—please try again.",
   trackingDueAt: "Due {time}",
   trackingHeading: "Follow-up",
+  trackingItemGoneHint:
+    "This follow-up is no longer open or has already been handled.",
   trackingRevisionMissingHint:
     "Latest follow-up state is unavailable right now. Refresh or snooze instead.",
+  trackingSourceInvalidHint:
+    "This follow-up points to an unrecognized conversation link and cannot be replied to directly here.",
   trackingThreadUnresolvedHint:
     "This follow-up belongs to a thread that cannot be opened directly here. Use Open in chat to reply in that thread.",
   unreadMentionsTitle: "Unread mentions",

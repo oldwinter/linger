@@ -2,6 +2,7 @@
   "activityPopover": {
     "assistantFallback": "助手",
     "attachFile": "添加附件",
+    "attachmentUploadFailedSimple": "附件上传失败，请移除后重试。",
     "attachmentsUnsupportedInNoteMode": "「仅记备注」模式不支持附件，请先移除附件，或切回发送到对话。",
     "attentionThreadUnavailable": "该子话题已不可达，你的草稿已安全保留，不会误发到父对话。",
     "automationActive": "已启用",
@@ -31,6 +32,7 @@
     "composerWakeRunningTaskHint": "将直达当前运行中的任务并唤醒助手。",
     "conversationContextHeading": "近期对话上下文",
     "conversationSubtitle": "近期对话",
+    "crossRoomAttachmentsHint": "已选附件属于之前的对话，请先确认切换对话并清理旧附件后再发送。",
     "deliveryModeQueue": "排队",
     "deliveryModeSteer": "插话引导",
     "deliveryModeTooltip": "选择让消息排队等待，或立即引导正在运行中的助手。",
@@ -85,7 +87,9 @@
     "trackingConflictRefreshedHint": "该跟进事项已在别处更新，已刷新最新状态，请重试。",
     "trackingDueAt": "截止于 {time}",
     "trackingHeading": "到期跟进",
+    "trackingItemGoneHint": "该跟进事项已处理或已不存在。",
     "trackingRevisionMissingHint": "暂无法获取该跟进事项的最新版本，请稍后刷新或先暂缓提醒。",
+    "trackingSourceInvalidHint": "该跟进的来源对话链接无效或不属于当前工作区，无法在此直接回复。",
     "trackingThreadUnresolvedHint": "该跟进属于子话题，无法在此直接定位。请点击「在对话中打开」前往原话题回复。",
     "unreadMentionsTitle": "未读提及",
     "uploadingAttachment": "上传中…"

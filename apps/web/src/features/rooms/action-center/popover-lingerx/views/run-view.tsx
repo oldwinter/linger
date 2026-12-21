@@ -15,6 +15,7 @@ import {
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { useInterfaceMode } from "../../../interface-mode/workspace-context";
 import { selectPrimaryActiveTaskRun } from "../../../runtime-status/background-task-status-derive";
 import { TaskConversationRun } from "../../../task-sidebar/adapters/task-conversation-dialog";
 import { TaskInputBubble } from "../../../task-sidebar/adapters/task-input-bubble";
@@ -27,6 +28,7 @@ import {
   ActivityPopoverComposer,
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
+import { formatPopoverError } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import { PopoverMessageTimeline } from "../popover-message-timeline";
 import {
@@ -63,6 +65,8 @@ export function RunningTaskPopoverView({
   const { t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const interfaceMode = useInterfaceMode();
+  const isSimpleMode = Boolean(interfaceMode?.simple);
   const [stopError, setStopError] = useState<string | null>(null);
 
   const activities = useTaskActivities({
@@ -88,14 +92,22 @@ export function RunningTaskPopoverView({
   });
 
   // Strictly bind running background task messaging & attachments to its
-  // resolved work_room_id; never fall back to task.origin_room_id.
+  // resolved work_room_id; never fall back to task.origin_room_id. Detect
+  // parent-query failure (e.g. 403/404) explicitly so disabled child queries
+  // cannot trap the view in an eternal "Connecting..." state.
   const workRoomId =
     activities.roomId || activities.item.data?.work_room_id || undefined;
+  const workRoomError = Boolean(
+    activities.item.isError ||
+    activities.execution.isError ||
+    activities.activities.isError,
+  );
   const workRoomLoading =
     !workRoomId &&
+    !workRoomError &&
     (activities.item.isPending ||
-      activities.execution.isPending ||
-      activities.activities.isPending);
+      (Boolean(activities.item.data) &&
+        (activities.execution.isPending || activities.activities.isPending)));
   const targetRoom = workRoomId ? roomsById.get(workRoomId) : undefined;
   const messages = usePopoverRoomMessages({
     activeRoomId,
@@ -122,11 +134,7 @@ export function RunningTaskPopoverView({
     try {
       await onStopTask();
     } catch (error) {
-      setStopError(
-        error instanceof Error && error.message
-          ? error.message
-          : t(m.actionFailed),
-      );
+      setStopError(formatPopoverError(error, t(m.actionFailed), isSimpleMode));
     }
   }
 
@@ -192,6 +200,15 @@ export function RunningTaskPopoverView({
           {task.latest_summary ? (
             <p className="text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">
               {task.latest_summary}
+            </p>
+          ) : null}
+          {!workRoomId && !workRoomLoading ? (
+            <p
+              className="rounded-lg border border-app-warning/40 bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+              data-testid="activity-popover-task-room-unavailable"
+              role="status"
+            >
+              {t(pm.runningTaskRoomUnavailable)}
             </p>
           ) : null}
           {stopError ? (
