@@ -48,6 +48,8 @@
     "voiceSectionAsrDesc": "下载、卸载并选择本机离线转写模型，所有更改都会即时同步到语音设置。",
     "voiceSectionTtsTitle": "本地语音合成 (TTS)",
     "voiceSectionTtsDesc": "安装本机离线朗读音色包并设置默认发音人，所有更改都会即时同步到语音设置。",
+    "voiceLocalSpeechDisabledTitle": "当前服务端未开启本地语音模型服务",
+    "voiceLocalSpeechDisabledBody": "该服务端未启用本地语音识别与合成能力，可前往「语音设置」配置云端或系统语音选项。",
     "openVoiceSettingsLink": "完整语音设置",
     "retrievalSectionTitle": "向量嵌入与检索重排",
     "retrievalSectionDesc": "本地向量嵌入与重排模型为私人记忆、知识库与文档检索提供离线加速。",

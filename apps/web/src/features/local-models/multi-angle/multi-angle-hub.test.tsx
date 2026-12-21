@@ -22,6 +22,8 @@ import { type LocalModelAngle, ModelAngleTabs } from "./model-angle-tabs";
 import {
   MultiAngleMultimodalPanel,
   OcrComingNextCard,
+  useVoiceModelCounts,
+  VoiceModelsUnifiedSection,
 } from "./multi-angle-sections";
 
 const tenantId = "tenant-northstar";
@@ -249,5 +251,93 @@ describe("Local Models Multi-Angle Hub", () => {
       screen.getByRole("button", { name: "Browse Vision (VLM) models" }),
     );
     expect(onOpenVision).toHaveBeenCalledTimes(1);
+  });
+
+  it("gates local speech and TTS queries behind voice-media-policy.local_speech_enabled", async () => {
+    let speechRequests = 0;
+    let ttsRequests = 0;
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/voice-media-policy", () => ({
+        live_supported: false,
+        local_speech_available: false,
+        local_speech_enabled: false,
+        voice_media_supported: false,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
+        () => {
+          speechRequests += 1;
+          return {
+            available: false,
+            computer: {
+              computer_id: computerId,
+              display_name: "Mac Studio",
+              status: "online" as const,
+            },
+            models: [],
+            viewer_is_owner: true,
+          };
+        },
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts",
+        () => {
+          ttsRequests += 1;
+          return {
+            available: false,
+            computer: {
+              computer_id: computerId,
+              display_name: "Mac Studio",
+              status: "online" as const,
+            },
+            models: [],
+            viewer_is_owner: true,
+          };
+        },
+      );
+
+    function CountsProbe() {
+      const counts = useVoiceModelCounts({
+        computerId,
+        enabled: true,
+        tenantId,
+      });
+      return (
+        <output data-testid="voice-counts">
+          {String(counts.asrTotal)}:{String(counts.ttsTotal)}
+        </output>
+      );
+    }
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <CountsProbe />
+            <VoiceModelsUnifiedSection
+              computerId={computerId}
+              computerName="Mac Studio"
+              computerOffline={false}
+              mode="asr"
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Local speech and voice models are disabled on this server",
+        ),
+      ).toBeVisible();
+    });
+    expect(screen.getByTestId("voice-counts")).toHaveTextContent("null:null");
+    expect(speechRequests).toBe(0);
+    expect(ttsRequests).toBe(0);
   });
 });

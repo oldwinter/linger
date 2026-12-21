@@ -12,6 +12,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubUpdateVoiceSettingsRequest } from "@/features/teamhub/teamhub-types";
 import { VoiceLocalModelsSection } from "@/features/voice-settings/voice-local-models-section";
@@ -256,6 +257,8 @@ export function VoiceModelsUnifiedSection({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const policy = useVoiceMediaPolicy(tenantId, Boolean(tenantId));
+  const localSpeechEnabled = policy?.local_speech_enabled === true;
 
   const voiceSettingsQuery = useQuery({
     ...voiceSettingsQueryOptions(client, tenantId),
@@ -272,7 +275,12 @@ export function VoiceModelsUnifiedSection({
       patch: TeamHubUpdateVoiceSettingsRequest;
     }) => {
       const updated = await updateVoiceSettings(client, tenantId, patch);
-      if (forwardTtsConfigure && !computerOffline && computerId) {
+      if (
+        forwardTtsConfigure &&
+        localSpeechEnabled &&
+        !computerOffline &&
+        computerId
+      ) {
         const configureBody: {
           action: "configure";
           model_id?: string;
@@ -323,7 +331,19 @@ export function VoiceModelsUnifiedSection({
         </Link>
       </div>
 
-      {mode === "asr" ? (
+      {!localSpeechEnabled ? (
+        <section
+          className="rounded-2xl border border-border bg-card px-4 py-4"
+          data-voice-local-disabled=""
+        >
+          <p className="text-sm font-medium text-foreground">
+            {t(m.voiceLocalSpeechDisabledTitle)}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+            {t(m.voiceLocalSpeechDisabledBody)}
+          </p>
+        </section>
+      ) : mode === "asr" ? (
         <VoiceLocalModelsSection
           computerId={computerId}
           computerName={computerName}
@@ -337,7 +357,7 @@ export function VoiceModelsUnifiedSection({
           computerName={computerName}
           computerOffline={computerOffline}
           localInUse={localTtsInUse}
-          localSpeech
+          localSpeech={localSpeechEnabled}
           onUpdateSettings={(patch, options) => {
             updateSettingsMutation.mutate({
               forwardTtsConfigure: options?.forwardTtsConfigure,
@@ -355,7 +375,9 @@ export function VoiceModelsUnifiedSection({
 
 /**
  * Shared hook to read live ASR and TTS model counts for angle tab badges
- * without breaking or duplicating Voice settings query keys.
+ * without breaking or duplicating Voice settings query keys. Gates local
+ * speech/TTS queries behind `voice-media-policy.local_speech_enabled` so
+ * servers without local speech enabled never emit 503 console errors.
  */
 export function useVoiceModelCounts({
   computerId,
@@ -367,13 +389,20 @@ export function useVoiceModelCounts({
   readonly tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const policy = useVoiceMediaPolicy(
+    tenantId,
+    Boolean(enabled && tenantId && computerId),
+  );
+  const localSpeechEnabled = Boolean(
+    enabled && tenantId && computerId && policy?.local_speech_enabled === true,
+  );
   const speechQuery = useQuery({
     ...localSpeechQueryOptions(client, tenantId, computerId),
-    enabled: Boolean(enabled && tenantId && computerId),
+    enabled: localSpeechEnabled,
   });
   const ttsQuery = useQuery({
     ...localTtsQueryOptions(client, tenantId, computerId),
-    enabled: Boolean(enabled && tenantId && computerId),
+    enabled: localSpeechEnabled,
   });
 
   const asrModels = speechQuery.data?.available

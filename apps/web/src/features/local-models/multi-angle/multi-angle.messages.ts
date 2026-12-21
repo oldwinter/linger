@@ -69,6 +69,10 @@ export const localModelsMultiAngleMessages = defineMessages(
     voiceSectionTtsTitle: "Local text-to-speech (TTS)",
     voiceSectionTtsDesc:
       "Install local read-aloud voice packs and pick your default speaker. Changes sync immediately with Voice settings.",
+    voiceLocalSpeechDisabledTitle:
+      "Local speech and voice models are disabled on this server",
+    voiceLocalSpeechDisabledBody:
+      "This server does not have local speech services enabled. Open Voice settings to configure cloud or system speech options.",
     openVoiceSettingsLink: "Voice settings",
 
     // Cross-platform Retrieval & Media panels
