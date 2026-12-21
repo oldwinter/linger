@@ -8,6 +8,7 @@ import { loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit } from "./concurrency.js";
 import { runDailyCli } from "./daily-cli.js";
 import { runMemoryModelChain } from "./llm.js";
+import { runNightlyWikiLintStep } from "./nightly-wiki-lint.js";
 import { agentMemoryRoot } from "./paths.js";
 import { localDate } from "./date.js";
 import { readWikiFilePathsMap } from "./published-memory-files.js";
@@ -26,7 +27,6 @@ import {
 } from "./task-state.js";
 import {
   tryTeamHubWikiAccess,
-  type PublishedWiki,
   type TeamHubWikiAccess,
 } from "./teamhub-wiki.js";
 import { runTeamHubPublishedWikiLint } from "./wiki-lint-writeback.js";
@@ -146,8 +146,8 @@ export async function runMemoryTask(
       if (runtime.nightly || wikiPending || result.updatedSessionCount > 0) {
         // Raw is staged and indexed on every run; only a meeting and the run
         // that closes a day ask for a Wiki refresh. The Wiki reads Sessions
-        // from the index, so the sync indexes before it asks. No refresh is
-        // awaited: the Daily reads the raw conversations, not the Wiki.
+        // from the index, so the sync indexes before it asks. Nightly lint
+        // defers long waits so Daily can proceed from the raw conversations.
         const closesDay =
           runtime.nightly || (runtime.rebuild && input.date < localDate());
         const syncResults = await runWikiSyncStep(steps, runtime, [
@@ -161,18 +161,31 @@ export async function runMemoryTask(
               ? []
               : ["--index-only"]),
         ]);
-        if (runtime.nightly) {
-          const hasPendingRefresh = syncResults.some(
-            (item) =>
-              item.refresh_status === "accepted" ||
-              item.refresh_status === "in_progress",
-          );
-          await runNightlyWikiLintStep(steps, runtime, {
-            memoryRoot,
+        const lint =
+          runtime.wikiLint ??
+          steps.wikiLint ??
+          (steps === taskSteps ? runNightlyWikiLintForSubject : undefined);
+        const refresh = syncResults.find(
+          (item) => item.memory_subject_key === input.memorySubjectKey,
+        )?.refresh_status;
+        if (runtime.nightly && refresh === "no_sources") {
+          writeMemoryLog("memory_nightly_wiki_lint_skipped", {
+            memory_subject_key: input.memorySubjectKey,
             date: input.date,
-            memorySubjectKey: input.memorySubjectKey,
-            ...(hasPendingRefresh ? { awaitRefresh: true } : {}),
+            reason: refresh,
           });
+        } else if (runtime.nightly && lint) {
+          await runNightlyWikiLintStep(
+            {
+              memoryRoot,
+              date: input.date,
+              memorySubjectKey: input.memorySubjectKey,
+              ...(refresh === "accepted" || refresh === "in_progress"
+                ? { awaitRefresh: true }
+                : {}),
+            },
+            lint,
+          );
         }
         // A Session that arrives for a closed date brings that date's Daily
         // up to date. Calendar hourly work does not re-run Daily here.
@@ -259,10 +272,7 @@ export async function runNightlyWikiLintForSubject(
   dependencies?: {
     readonly loadSubjects?: typeof loadAnotherMeSubjects;
     readonly wikiAccess?: TeamHubWikiAccess | null;
-    readonly waitForIdle?: (
-      access: TeamHubWikiAccess,
-      actorId: string,
-    ) => Promise<PublishedWiki | undefined>;
+    readonly pollMs?: number;
   },
 ): Promise<WikiLintRunResult> {
   const wikiRoot = path.join(
@@ -335,11 +345,14 @@ export async function runNightlyWikiLintForSubject(
         : { runModelChain: runMemoryModelChain }),
       onLog: writeMemoryLog,
       localOnly: input.localOnly ?? true,
-      ...(dependencies?.waitForIdle
-        ? { waitForIdle: dependencies.waitForIdle }
-        : {}),
+      pollMs: dependencies?.pollMs,
     });
   }
+
+  if (input.awaitRefresh)
+    throw new Error(
+      "Cannot verify Personal Wiki publication without TeamHub access",
+    );
 
   const mirrorMaps = await readWikiFilePathsMap(
     input.memoryRoot,
@@ -362,44 +375,6 @@ export async function runNightlyWikiLintForSubject(
       ? { canonicalKeyByRelativePath: mirrorMaps.canonicalKeyByMirrorPath }
       : {}),
   });
-}
-
-async function runNightlyWikiLintStep(
-  steps: MemoryTaskSteps,
-  runtime: MemoryTaskRuntime,
-  input: NightlyWikiLintTaskInput,
-): Promise<void> {
-  const lintHandler =
-    runtime.wikiLint ??
-    steps.wikiLint ??
-    (steps === taskSteps ? runNightlyWikiLintForSubject : undefined);
-  if (!lintHandler) return;
-  try {
-    const result = await lintHandler(input);
-    writeMemoryLog("memory_nightly_wiki_lint_completed", {
-      memory_subject_key: input.memorySubjectKey,
-      date: input.date,
-      scanned_pages: result.scannedPages,
-      skipped_unchanged_pages: result.skippedUnchangedPages,
-      linted_pages: result.lintedPages,
-      updated_pages: result.updatedPages,
-      warnings_written: result.warningsWritten,
-      failed_pages: result.failedPages,
-      local_only_skipped: result.localOnlySkipped,
-      ...(result.skippedReason ? { skipped_reason: result.skippedReason } : {}),
-    });
-  } catch (error) {
-    // Fault isolation: a nightly lint failure must never fail the primary Wiki refresh.
-    writeMemoryLog(
-      "memory_nightly_wiki_lint_failed",
-      {
-        memory_subject_key: input.memorySubjectKey,
-        date: input.date,
-        error: error instanceof Error ? error.message : String(error),
-      },
-      "ERROR",
-    );
-  }
 }
 
 async function listMemorySubjectKeys(): Promise<string[]> {

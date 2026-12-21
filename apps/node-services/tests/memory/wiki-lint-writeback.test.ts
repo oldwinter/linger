@@ -249,20 +249,12 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
       },
       {
         wikiAccess: access,
-        waitForIdle: async (wikiAccess, actorId) => {
-          // Verify waitForCurrentPublishedWiki transitions from refreshing -> idle.
-          const { waitForCurrentPublishedWiki } =
-            await import("../../src/memory/teamhub-wiki.js");
-          return waitForCurrentPublishedWiki(wikiAccess, actorId, {
-            until: "idle",
-            pollMs: 1,
-            sleep: async () => {},
-          });
-        },
+        pollMs: 1,
       },
     );
 
-    expect(revisionChecks).toBe(2);
+    // Two publication polls, a freshness check per model and one before POST.
+    expect(revisionChecks).toBe(5);
     expect(call).toHaveBeenCalledTimes(2);
     expect(result).toMatchObject({
       scannedPages: 2,
@@ -341,6 +333,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
   });
 
   it("passes awaitRefresh=true to nightly wikiLint when wikiSync queues an async refresh", async () => {
+    const memoryRoot = await makeTempDir();
     const wikiLint = vi.fn().mockResolvedValue({
       scannedPages: 0,
       skippedUnchangedPages: 0,
@@ -356,7 +349,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
       markWikiPending: vi.fn(async () => {}),
     };
     await runMemoryTask(
-      "/data/agents",
+      memoryRoot,
       {
         task: "wiki",
         date: "2026-12-13",
@@ -383,7 +376,7 @@ describe("Nightly Wiki lint TeamHub writeback loop", () => {
     );
 
     expect(wikiLint).toHaveBeenCalledExactlyOnceWith({
-      memoryRoot: "/data/agents",
+      memoryRoot,
       date: "2026-12-13",
       memorySubjectKey: "agent_1",
       awaitRefresh: true,

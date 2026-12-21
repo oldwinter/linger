@@ -15,7 +15,8 @@ import { rebuildHoldsOwner, runRebuildStep } from "./rebuild.js";
 import { setMemoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import { SessionTriggerMonitor } from "./session-triggers.js";
 import { startMemoryServer } from "./server.js";
-import { runMemoryTask } from "./tasks.js";
+import { runMemoryTask, runNightlyWikiLintForSubject } from "./tasks.js";
+import { retryDueNightlyWikiLints } from "./nightly-wiki-lint.js";
 import {
   CHUNK_SYNC_INTERVAL_MS,
   createMemoryChunkIndexFromEnvironment,
@@ -89,6 +90,20 @@ export async function startMemoryService({
       name: "session_triggers",
       everyMs: MEMORY_SCHEDULER_FALLBACK_MS,
       run: (now) => triggers.poll(now),
+    },
+    {
+      name: "nightly_wiki_lint",
+      everyMs: MEMORY_SCHEDULER_FALLBACK_MS,
+      run: (now) =>
+        retryDueNightlyWikiLints(
+          config.dataRoot,
+          now,
+          (subject, work) =>
+            scheduler.enqueue(async () => {
+              if (!scheduler.rebuildHolds().has(subject)) await work();
+            }, subject),
+          runNightlyWikiLintForSubject,
+        ),
     },
     {
       name: "file_retention",

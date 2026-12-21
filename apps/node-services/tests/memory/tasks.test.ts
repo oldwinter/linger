@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { localDate } from "../../src/memory/date.js";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { MemoryScheduledTask } from "../../src/memory/scheduler.js";
 import type { DailyRunResult } from "../../src/memory/daily-cli.js";
@@ -20,6 +20,12 @@ import {
 } from "../../src/memory/task-state.js";
 
 const memoryRoot = "/data/agents";
+
+async function nightlyRoot() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "nightly-task-"));
+  onTestFinished(() => fs.rm(root, { recursive: true, force: true }));
+  return root;
+}
 
 function steps() {
   return {
@@ -653,6 +659,7 @@ describe("runMemoryTask", () => {
   });
 
   it("runs nightly Wiki lint after nightly Wiki sync and skips it on non-nightly runs", async () => {
+    const memoryRoot = await nightlyRoot();
     const taskSteps = steps();
     const wikiLint = vi.fn().mockResolvedValue({
       scannedPages: 2,
@@ -698,6 +705,7 @@ describe("runMemoryTask", () => {
   });
 
   it("isolates nightly Wiki lint failures so the primary Wiki refresh still succeeds", async () => {
+    const memoryRoot = await nightlyRoot();
     const taskSteps = steps();
     const wikiLint = vi
       .fn()

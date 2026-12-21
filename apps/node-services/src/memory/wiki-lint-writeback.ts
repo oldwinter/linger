@@ -25,16 +25,24 @@ import {
 import {
   applyPublishedWikiLintWarnings,
   downloadPublishedWikiPage,
-  PersonalWikiGenerationFailedError,
+  isSettledWikiPublication,
   readPublishedWiki,
   waitForCurrentPublishedWiki,
-  type PublishedWiki,
   type TeamHubWikiAccess,
   type WikiLintWritebackRequest,
+  type WikiReadCache,
 } from "./teamhub-wiki.js";
 
 const DEFAULT_MAX_PAGES_PER_RUN = 50;
-const DEFAULT_WAIT_FOR_REFRESH_TIMEOUT_MS = 10 * 60_000;
+// Release the subject lane for Daily. Longer refreshes use the scheduler's
+// deferred lint passes instead of holding the midnight task open.
+const DEFAULT_WAIT_FOR_REFRESH_TIMEOUT_MS = 30_000;
+
+export class WikiLintPublicationChangedError extends Error {
+  constructor() {
+    super("Personal Wiki publication changed during lint");
+  }
+}
 
 export interface TeamHubPublishedWikiLintOptions {
   readonly memoryRoot: string;
@@ -52,10 +60,7 @@ export interface TeamHubPublishedWikiLintOptions {
   readonly waitTimeoutMs?: number;
   readonly now?: () => Date;
   readonly signal?: AbortSignal;
-  readonly waitForIdle?: (
-    access: TeamHubWikiAccess,
-    actorId: string,
-  ) => Promise<PublishedWiki | undefined>;
+  readonly pollMs?: number;
 }
 
 /**
@@ -74,45 +79,37 @@ export async function runTeamHubPublishedWikiLint(
   );
   const now = options.now ?? (() => new Date());
 
-  let published: PublishedWiki | undefined;
-  try {
-    published = options.waitForIdle
-      ? await options.waitForIdle(options.access, options.owner.ownerActorId)
-      : await waitForCurrentPublishedWiki(
-          options.access,
-          options.owner.ownerActorId,
-          {
-            until: "idle",
-            timeoutMs:
-              options.waitTimeoutMs ?? DEFAULT_WAIT_FOR_REFRESH_TIMEOUT_MS,
-            ...(options.signal ? { signal: options.signal } : {}),
-          },
-        );
-  } catch (error) {
-    if (error instanceof PersonalWikiGenerationFailedError) {
-      published = await readPublishedWiki(
-        options.access,
-        options.owner.ownerActorId,
-        {
-          ...(options.signal ? { signal: options.signal } : {}),
-        },
-      );
-    } else {
-      throw error;
-    }
-  }
-
-  if (!published) {
-    return {
-      scannedPages: 0,
-      skippedUnchangedPages: 0,
-      lintedPages: 0,
-      updatedPages: 0,
-      warningsWritten: 0,
-      failedPages: 0,
-      localOnlySkipped: false,
-    };
-  }
+  const cache: WikiReadCache = {};
+  const published = await waitForCurrentPublishedWiki(
+    options.access,
+    options.owner.ownerActorId,
+    {
+      until: "current_and_idle",
+      cache,
+      timeoutMs: options.waitTimeoutMs ?? DEFAULT_WAIT_FOR_REFRESH_TIMEOUT_MS,
+      pollMs: options.pollMs,
+      signal: options.signal,
+    },
+  );
+  // A refresh can start while downloading a page or running a model. Use
+  // conditional reads and keep the revision/version/hash checks on the POST.
+  const assertCurrent = async () => {
+    const latest = await readPublishedWiki(
+      options.access,
+      options.owner.ownerActorId,
+      {
+        cache,
+        signal: options.signal,
+        failOnGenerationFailure: true,
+      },
+    );
+    if (
+      !latest ||
+      !isSettledWikiPublication(latest) ||
+      latest.revision !== published.revision
+    )
+      throw new WikiLintPublicationChangedError();
+  };
 
   const candidates = published.pages
     .filter((page) => isLintCandidateWikiPageKey(page.path))
@@ -199,6 +196,7 @@ export async function runTeamHubPublishedWikiLint(
       continue;
     }
 
+    await assertCurrent();
     try {
       const linted = await lintWikiMarkdownPage(
         {
@@ -265,6 +263,7 @@ export async function runTeamHubPublishedWikiLint(
 
   let updatedPages = 0;
   let warningsWritten = 0;
+  await assertCurrent();
   if (pendingUpdates.length > 0) {
     const writeResult = await applyPublishedWikiLintWarnings(
       options.access,
