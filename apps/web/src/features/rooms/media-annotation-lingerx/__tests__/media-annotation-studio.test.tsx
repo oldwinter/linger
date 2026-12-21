@@ -28,6 +28,7 @@ import {
   useOptionalMediaAnnotationHost,
 } from "../media-annotation-context";
 import { mediaAnnotationEntryMessages } from "../media-annotation-entry.messages";
+import { resolveTimestampBadgePlacement } from "../media-annotation-geometry";
 import { mediaAnnotationMessages } from "../media-annotation.messages";
 import { MediaAnnotationStudio } from "../media-annotation-studio";
 import * as videoCaptureModule from "../media-annotation-video-capture";
@@ -605,6 +606,82 @@ describe("MediaAnnotationStudio interactions", () => {
     expect(screen.getByTestId("media-annotation-submit")).toBeDisabled();
     fireEvent.click(screen.getByTestId("media-annotation-close"));
     expect(onClose).toHaveBeenCalledWith(1);
+  });
+
+  it("positions the live preview video timestamp using the exact collision-free geometry shared with export", async () => {
+    stubStageBounds({ height: 540, width: 960 }, { height: 640, width: 1080 });
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          durationSec: 45,
+          filename: "corners-preview.mp4",
+          initialFrame: {
+            dataUrl: "data:image/png;base64,CORNERS",
+            naturalHeight: 1080,
+            naturalWidth: 1920,
+            timestampSec: 14,
+          },
+          initialTimestampSec: 14,
+          kind: "video",
+          videoUrl: "blob:corners-preview",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    const cornerPoints = [
+      { x: 0.075, y: 0.064 },
+      { x: 0.94, y: 0.064 },
+      { x: 0.075, y: 0.936 },
+      { x: 0.94, y: 0.936 },
+    ];
+    for (let i = 0; i < cornerPoints.length; i += 1) {
+      const pt = cornerPoints[i]!;
+      fireEvent.pointerDown(stage, {
+        button: 0,
+        clientX: pt.x * 960,
+        clientY: pt.y * 540,
+        pointerId: i + 1,
+      });
+      const input = await screen.findByTestId("media-annotation-note-input");
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+
+    // Wait for layout measurement on the 1080x640 viewport -> fitted stage size (1080-36=1044, 640-36=604 -> 960x540 scale = min(1044/1920, 604/1080) = 0.54375 -> 1044x587).
+    const stageWidth = Number.parseFloat(stage.style.width) || 960;
+    const stageHeight = Number.parseFloat(stage.style.height) || 540;
+    const expected = resolveTimestampBadgePlacement({
+      annotations: cornerPoints.map((pt, idx) => ({
+        id: `p-${idx + 1}`,
+        kind: "pin" as const,
+        note: "",
+        number: idx + 1,
+        x: pt.x,
+        y: pt.y,
+      })),
+      height: stageHeight,
+      label: "00:14",
+      width: stageWidth,
+    });
+
+    const pillEl = screen.getByTestId("media-annotation-stage-timestamp");
+    const leftPct = Number.parseFloat(pillEl.style.left);
+    const topPct = Number.parseFloat(pillEl.style.top);
+    const widthPct = Number.parseFloat(pillEl.style.width);
+    const heightPct = Number.parseFloat(pillEl.style.height);
+
+    // Live preview moves off the occupied corners to the exact top-center coordinate from resolveTimestampBadgePlacement.
+    expect(leftPct).toBeCloseTo((expected.x / stageWidth) * 100, 2);
+    expect(topPct).toBeCloseTo((expected.y / stageHeight) * 100, 2);
+    expect(widthPct).toBeCloseTo((expected.width / stageWidth) * 100, 2);
+    expect(heightPct).toBeCloseTo((expected.height / stageHeight) * 100, 2);
+    // Confirm the pill moved well away from both left and right corners toward center.
+    expect(leftPct).toBeGreaterThan(30);
+    expect(leftPct + widthPct).toBeLessThan(70);
   });
 });
 

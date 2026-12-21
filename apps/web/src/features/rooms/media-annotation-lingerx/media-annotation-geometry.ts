@@ -464,11 +464,35 @@ function overlapArea(a: ObstacleRect, b: ObstacleRect): number {
   return w * h;
 }
 
+function quadrantForRect(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  canvasWidth: number,
+  canvasHeight: number,
+): TimestampCorner {
+  const cx = x + width / 2;
+  const cy = y + height / 2;
+  const isRight = cx > canvasWidth / 2;
+  const isBottom = cy > canvasHeight / 2;
+  if (isBottom) {
+    return isRight ? "bottom-right" : "bottom-left";
+  }
+  return isRight ? "top-right" : "top-left";
+}
+
 /**
- * Chooses the cleanest corner (`top-left`, `top-right`, `bottom-left`,
- * `bottom-right`) and orientation (`horizontal` or `vertical` for ultra-narrow
- * portrait frames such as `32x2048`) for the video timestamp pill, ensuring
- * the pill and its text stay strictly within `[0, width] x [0, height]`.
+ * Chooses the cleanest collision-free position and orientation (`horizontal`
+ * or `vertical` for ultra-narrow portrait frames such as `32x2048`) for the
+ * video timestamp pill, ensuring the pill and its text stay strictly within
+ * `[0, width] x [0, height]`.
+ *
+ * Placement order:
+ * 1. Standard 4 corners (`top-left`, `top-right`, `bottom-left`, `bottom-right`).
+ * 2. Edge midpoints (long edges first) when all 4 corners collide with markers.
+ * 3. Obstacle-adjacent escape slots & uniform samples along all 4 safe edges.
+ * 4. Interior grid sweep fallback, minimizing text/pill overlap if wall-to-wall.
  */
 export function resolveTimestampBadgePlacement(input: {
   readonly annotations: readonly MediaAnnotationItem[];
@@ -524,7 +548,7 @@ export function resolveTimestampBadgePlacement(input: {
   let dotGap = Math.max(2, Math.round(fontSize * 0.45));
 
   const approxTextWidth =
-    input.measuredTextWidth ?? input.label.length * fontSize * 0.62;
+    input.measuredTextWidth ?? input.label.length * fontSize * 0.66;
   const neededLength = padX * 2 + dotRadius * 2 + dotGap + approxTextWidth;
 
   if (neededLength > availableLength && neededLength > 0) {
@@ -549,7 +573,7 @@ export function resolveTimestampBadgePlacement(input: {
     Math.ceil(
       input.measuredTextWidth !== undefined && neededLength <= availableLength
         ? input.measuredTextWidth
-        : input.label.length * fontSize * 0.62,
+        : input.label.length * fontSize * 0.66,
     ),
   );
   const pillLength = Math.min(
@@ -572,83 +596,232 @@ export function resolveTimestampBadgePlacement(input: {
   );
   const pinPlacements = resolvePinPlacements(pins, safeWidth, safeHeight);
   const clearance = Math.max(4, Math.round(metrics.unit * 8));
-  const obstacles: ObstacleRect[] = [
+
+  const rawObstacles: ObstacleRect[] = [
     ...pinPlacements.map((pin) => ({
-      bottom: Math.max(pin.badgeY + pin.radius, pin.anchorY) + clearance,
-      left: Math.min(pin.badgeX - pin.radius, pin.anchorX) - clearance,
-      right: Math.max(pin.badgeX + pin.radius, pin.anchorX) + clearance,
-      top: Math.min(pin.badgeY - pin.radius, pin.anchorY) - clearance,
+      bottom: Math.max(
+        pin.badgeY + pin.radius,
+        pin.anchorY + (pin.hasCallout ? pin.anchorDotRadius : 0),
+      ),
+      left: Math.min(
+        pin.badgeX - pin.radius,
+        pin.anchorX - (pin.hasCallout ? pin.anchorDotRadius : 0),
+      ),
+      right: Math.max(
+        pin.badgeX + pin.radius,
+        pin.anchorX + (pin.hasCallout ? pin.anchorDotRadius : 0),
+      ),
+      top: Math.min(
+        pin.badgeY - pin.radius,
+        pin.anchorY - (pin.hasCallout ? pin.anchorDotRadius : 0),
+      ),
     })),
     ...boxes.map((box) => {
       const resolved = resolveBoxPlacement(box, safeWidth, safeHeight);
       return {
-        bottom:
-          Math.max(
-            resolved.y + resolved.height,
-            resolved.badgeY + resolved.radius,
-          ) + clearance,
-        left:
-          Math.min(resolved.x, resolved.badgeX - resolved.radius) - clearance,
-        right:
-          Math.max(
-            resolved.x + resolved.width,
-            resolved.badgeX + resolved.radius,
-          ) + clearance,
-        top:
-          Math.min(resolved.y, resolved.badgeY - resolved.radius) - clearance,
+        bottom: Math.max(
+          resolved.y + resolved.height,
+          resolved.badgeY + resolved.radius,
+        ),
+        left: Math.min(resolved.x, resolved.badgeX - resolved.radius),
+        right: Math.max(
+          resolved.x + resolved.width,
+          resolved.badgeX + resolved.radius,
+        ),
+        top: Math.min(resolved.y, resolved.badgeY - resolved.radius),
       };
     }),
   ];
 
-  const rightX = clamp(
-    safeWidth - margin - pillWidth,
-    0,
-    Math.max(0, safeWidth - pillWidth),
-  );
-  const bottomY = clamp(
-    safeHeight - margin - pillHeight,
-    0,
-    Math.max(0, safeHeight - pillHeight),
-  );
-  const leftX = clamp(margin, 0, Math.max(0, safeWidth - pillWidth));
-  const topY = clamp(margin, 0, Math.max(0, safeHeight - pillHeight));
+  const paddedObstacles: ObstacleRect[] = rawObstacles.map((obs) => ({
+    bottom: obs.bottom + clearance,
+    left: obs.left - clearance,
+    right: obs.right + clearance,
+    top: obs.top - clearance,
+  }));
 
-  const corners: readonly {
-    readonly corner: TimestampCorner;
+  const maxAllowedX = Math.max(0, safeWidth - pillWidth);
+  const maxAllowedY = Math.max(0, safeHeight - pillHeight);
+  const leftX = clamp(margin, 0, maxAllowedX);
+  const rightX = clamp(safeWidth - margin - pillWidth, 0, maxAllowedX);
+  const topY = clamp(margin, 0, maxAllowedY);
+  const bottomY = clamp(safeHeight - margin - pillHeight, 0, maxAllowedY);
+  const midX = clamp((safeWidth - pillWidth) / 2, leftX, rightX);
+  const midY = clamp((safeHeight - pillHeight) / 2, topY, bottomY);
+
+  interface PlacementCandidate {
+    readonly corner?: TimestampCorner;
     readonly x: number;
     readonly y: number;
-  }[] = [
-    { corner: "top-left", x: leftX, y: topY },
-    { corner: "top-right", x: rightX, y: topY },
-    { corner: "bottom-left", x: leftX, y: bottomY },
-    { corner: "bottom-right", x: rightX, y: bottomY },
-  ];
+  }
 
-  let best = corners[0]!;
-  let bestScore = Number.POSITIVE_INFINITY;
-  for (const candidate of corners) {
-    const rect: ObstacleRect = {
+  const candidates: PlacementCandidate[] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (
+    x: number,
+    y: number,
+    corner?: TimestampCorner,
+  ): void => {
+    const cx = clamp(x, leftX, rightX);
+    const cy = clamp(y, topY, bottomY);
+    const key = `${Math.round(cx * 2)},${Math.round(cy * 2)}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidates.push({ corner, x: cx, y: cy });
+  };
+
+  // 1. Standard 4 corners first so uncluttered frames keep familiar corner placement.
+  pushCandidate(leftX, topY, "top-left");
+  pushCandidate(rightX, topY, "top-right");
+  pushCandidate(leftX, bottomY, "bottom-left");
+  pushCandidate(rightX, bottomY, "bottom-right");
+
+  // 2. Edge midpoints (long edges prioritized first for extreme strips like 32x2048 & 2048x32).
+  const landscape = safeWidth >= safeHeight;
+  if (landscape) {
+    pushCandidate(midX, topY);
+    pushCandidate(midX, bottomY);
+    pushCandidate(leftX, midY);
+    pushCandidate(rightX, midY);
+  } else {
+    pushCandidate(leftX, midY);
+    pushCandidate(rightX, midY);
+    pushCandidate(midX, topY);
+    pushCandidate(midX, bottomY);
+  }
+
+  // 3. Obstacle-adjacent tight escape slots along all 4 safe edges.
+  const escapeSets = [paddedObstacles, rawObstacles] as const;
+  for (const obsList of escapeSets) {
+    const extraGap = obsList === rawObstacles ? 2 : 0;
+    for (const obs of obsList) {
+      if (landscape) {
+        pushCandidate(obs.right + extraGap, topY);
+        pushCandidate(obs.left - pillWidth - extraGap, topY);
+        pushCandidate(obs.right + extraGap, bottomY);
+        pushCandidate(obs.left - pillWidth - extraGap, bottomY);
+        pushCandidate(leftX, obs.bottom + extraGap);
+        pushCandidate(leftX, obs.top - pillHeight - extraGap);
+        pushCandidate(rightX, obs.bottom + extraGap);
+        pushCandidate(rightX, obs.top - pillHeight - extraGap);
+      } else {
+        pushCandidate(leftX, obs.bottom + extraGap);
+        pushCandidate(leftX, obs.top - pillHeight - extraGap);
+        pushCandidate(rightX, obs.bottom + extraGap);
+        pushCandidate(rightX, obs.top - pillHeight - extraGap);
+        pushCandidate(obs.right + extraGap, topY);
+        pushCandidate(obs.left - pillWidth - extraGap, topY);
+        pushCandidate(obs.right + extraGap, bottomY);
+        pushCandidate(obs.left - pillWidth - extraGap, bottomY);
+      }
+    }
+  }
+
+  // 4. Uniform sampling along all 4 safe edges so any open edge span is discovered.
+  const sampleSteps = 16;
+  const spanX = rightX - leftX;
+  const spanY = bottomY - topY;
+  for (let step = 1; step < sampleSteps; step += 1) {
+    const ratio = step / sampleSteps;
+    const sx = leftX + spanX * ratio;
+    const sy = topY + spanY * ratio;
+    if (landscape) {
+      pushCandidate(sx, topY);
+      pushCandidate(sx, bottomY);
+      pushCandidate(leftX, sy);
+      pushCandidate(rightX, sy);
+    } else {
+      pushCandidate(leftX, sy);
+      pushCandidate(rightX, sy);
+      pushCandidate(sx, topY);
+      pushCandidate(sx, bottomY);
+    }
+  }
+
+  // 5. Interior grid sweep if the entire perimeter is saturated with markers.
+  const gridSteps = 5;
+  for (let gy = 1; gy < gridSteps; gy += 1) {
+    const iy = topY + (spanY * gy) / gridSteps;
+    for (let gx = 1; gx < gridSteps; gx += 1) {
+      const ix = leftX + (spanX * gx) / gridSteps;
+      pushCandidate(ix, iy);
+    }
+  }
+
+  let best = candidates[0]!;
+  let bestTier = 0;
+  let bestPenalty = Number.POSITIVE_INFINITY;
+
+  for (const candidate of candidates) {
+    const pillRect: ObstacleRect = {
       bottom: candidate.y + pillHeight,
       left: candidate.x,
       right: candidate.x + pillWidth,
       top: candidate.y,
     };
-    const score = obstacles.reduce(
-      (sum, obstacle) => sum + overlapArea(rect, obstacle),
+    const paddedOverlap = paddedObstacles.reduce(
+      (sum, obstacle) => sum + overlapArea(pillRect, obstacle),
       0,
     );
-    if (score === 0) {
+    if (paddedOverlap === 0) {
       best = candidate;
       break;
     }
-    if (score < bestScore) {
-      bestScore = score;
-      best = candidate;
+
+    const rawOverlap = rawObstacles.reduce(
+      (sum, obstacle) => sum + overlapArea(pillRect, obstacle),
+      0,
+    );
+    if (rawOverlap === 0) {
+      if (bestTier < 2 || (bestTier === 2 && paddedOverlap < bestPenalty)) {
+        bestTier = 2;
+        bestPenalty = paddedOverlap;
+        best = candidate;
+      }
+      continue;
+    }
+
+    if (bestTier <= 1) {
+      const textRect: ObstacleRect =
+        orientation === "vertical"
+          ? {
+              bottom: candidate.y + pillHeight - padX,
+              left: candidate.x + padY,
+              right: candidate.x + pillWidth - padY,
+              top: candidate.y + padX + dotRadius * 2 + dotGap,
+            }
+          : {
+              bottom: candidate.y + pillHeight - padY,
+              left: candidate.x + padX + dotRadius * 2 + dotGap,
+              right: candidate.x + pillWidth - padX,
+              top: candidate.y + padY,
+            };
+      const textOverlap = rawObstacles.reduce(
+        (sum, obstacle) => sum + overlapArea(textRect, obstacle),
+        0,
+      );
+      const weightedPenalty = textOverlap * 4 + rawOverlap;
+      if (bestTier < 1 || weightedPenalty < bestPenalty) {
+        bestTier = 1;
+        bestPenalty = weightedPenalty;
+        best = candidate;
+      }
     }
   }
 
+  const corner =
+    best.corner ??
+    quadrantForRect(
+      best.x,
+      best.y,
+      pillWidth,
+      pillHeight,
+      safeWidth,
+      safeHeight,
+    );
+
   return {
-    corner: best.corner,
+    corner,
     dotGap,
     dotRadius,
     fontSize,

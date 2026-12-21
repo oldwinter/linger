@@ -461,6 +461,210 @@ describe("shared marker geometry, edge callouts, ultra-flat bounds, and timestam
     expect(ultraFlat.x + ultraFlat.width).toBeLessThanOrEqual(2048);
     expect(ultraFlat.y + ultraFlat.height).toBeLessThanOrEqual(32);
   });
+
+  it("places video timestamps along open edge spans with zero badge intersection when all corners or strip ends are occupied", async () => {
+    const rectsIntersect = (
+      a: { left: number; top: number; right: number; bottom: number },
+      b: { left: number; top: number; right: number; bottom: number },
+    ) =>
+      Math.min(a.right, b.right) > Math.max(a.left, b.left) &&
+      Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top);
+
+    const assertCollisionFreeTimestamp = (input: {
+      readonly height: number;
+      readonly label: string;
+      readonly measuredTextWidth?: number;
+      readonly pins: readonly {
+        readonly id: string;
+        readonly kind: "pin";
+        readonly note: string;
+        readonly number: number;
+        readonly x: number;
+        readonly y: number;
+      }[];
+      readonly width: number;
+    }) => {
+      const pill = resolveTimestampBadgePlacement({
+        annotations: input.pins,
+        height: input.height,
+        label: input.label,
+        measuredTextWidth: input.measuredTextWidth,
+        width: input.width,
+      });
+      expect(pill.x).toBeGreaterThanOrEqual(0);
+      expect(pill.y).toBeGreaterThanOrEqual(0);
+      expect(pill.x + pill.width).toBeLessThanOrEqual(input.width);
+      expect(pill.y + pill.height).toBeLessThanOrEqual(input.height);
+
+      const pillRect = {
+        bottom: pill.y + pill.height,
+        left: pill.x,
+        right: pill.x + pill.width,
+        top: pill.y,
+      };
+      const placedPins = resolvePinPlacements(
+        input.pins,
+        input.width,
+        input.height,
+      );
+      for (const pin of placedPins) {
+        const badgeRect = {
+          bottom: pin.badgeY + pin.radius,
+          left: pin.badgeX - pin.radius,
+          right: pin.badgeX + pin.radius,
+          top: pin.badgeY - pin.radius,
+        };
+        expect(rectsIntersect(pillRect, badgeRect)).toBe(false);
+      }
+      return { pill, placedPins };
+    };
+
+    // 1. 1920x1080 with all 4 corners occupied -> moves to open edge span with zero badge overlap
+    const fourCornerPins = [
+      {
+        id: "p1",
+        kind: "pin" as const,
+        note: "TL",
+        number: 1,
+        x: 0.075,
+        y: 0.064,
+      },
+      {
+        id: "p2",
+        kind: "pin" as const,
+        note: "TR",
+        number: 2,
+        x: 0.94,
+        y: 0.064,
+      },
+      {
+        id: "p3",
+        kind: "pin" as const,
+        note: "BL",
+        number: 3,
+        x: 0.075,
+        y: 0.936,
+      },
+      {
+        id: "p4",
+        kind: "pin" as const,
+        note: "BR",
+        number: 4,
+        x: 0.94,
+        y: 0.936,
+      },
+    ];
+    const hd1080 = assertCollisionFreeTimestamp({
+      height: 1080,
+      label: "00:14",
+      measuredTextWidth: 110,
+      pins: fourCornerPins,
+      width: 1920,
+    });
+    expect(hd1080.pill.orientation).toBe("horizontal");
+
+    // Verify exported Canvas fillText coordinates on 1920x1080 also have zero badge overlap
+    const fakeCtx = createFake2dContext({
+      measureText: vi.fn(
+        (text: string) => ({ width: text.length * 22 }) as TextMetrics,
+      ),
+    });
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob(["png-data"], { type: "image/png" }));
+    });
+    const exported1080 = await renderAnnotatedImageFile({
+      annotations: fourCornerPins,
+      filename: "corners-00-14-annotated.png",
+      naturalHeight: 1080,
+      naturalWidth: 1920,
+      source: document.createElement("img"),
+      timestampLabel: "00:14",
+    });
+    expect(exported1080.ok).toBe(true);
+    const tsCall = vi
+      .mocked(fakeCtx.fillText)
+      .mock.calls.find(([label]) => label === "00:14")!;
+    expect(tsCall).toBeDefined();
+    const tsTextX = Number(tsCall[1]);
+    const tsTextY = Number(tsCall[2]);
+    const tsTextRect = {
+      bottom: tsTextY + 18,
+      left: tsTextX,
+      right: tsTextX + 110,
+      top: tsTextY - 18,
+    };
+    for (const pin of hd1080.placedPins) {
+      expect(
+        rectsIntersect(tsTextRect, {
+          bottom: pin.badgeY + pin.radius,
+          left: pin.badgeX - pin.radius,
+          right: pin.badgeX + pin.radius,
+          top: pin.badgeY - pin.radius,
+        }),
+      ).toBe(false);
+    }
+
+    // 2. 32x2048 narrow portrait strip with both ends pinned (both "00:14" and "00:14.9")
+    const portraitEndPins = [
+      {
+        id: "p1",
+        kind: "pin" as const,
+        note: "Top",
+        number: 1,
+        x: 0.5,
+        y: 0.025,
+      },
+      {
+        id: "p2",
+        kind: "pin" as const,
+        note: "Bot",
+        number: 2,
+        x: 0.5,
+        y: 0.975,
+      },
+    ];
+    for (const label of ["00:14", "00:14.9"]) {
+      const portrait = assertCollisionFreeTimestamp({
+        height: 2048,
+        label,
+        measuredTextWidth: label.length * 10,
+        pins: portraitEndPins,
+        width: 32,
+      });
+      expect(portrait.pill.orientation).toBe("vertical");
+    }
+
+    // 3. 2048x32 ultra-flat strip with both ends pinned (both "00:14" and "00:14.9")
+    const landscapeEndPins = [
+      {
+        id: "p1",
+        kind: "pin" as const,
+        note: "Left",
+        number: 1,
+        x: 0.025,
+        y: 0.5,
+      },
+      {
+        id: "p2",
+        kind: "pin" as const,
+        note: "Right",
+        number: 2,
+        x: 0.975,
+        y: 0.5,
+      },
+    ];
+    for (const label of ["00:14", "00:14.9"]) {
+      const flat = assertCollisionFreeTimestamp({
+        height: 32,
+        label,
+        measuredTextWidth: label.length * 10,
+        pins: landscapeEndPins,
+        width: 2048,
+      });
+      expect(flat.pill.orientation).toBe("horizontal");
+    }
+  });
 });
 
 describe("media-annotation reducer state machine", () => {

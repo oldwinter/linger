@@ -6,6 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -256,8 +257,10 @@ function MessageVideo({
     }
 
     try {
-      const { captureVideoElementFrame } =
-        await import("../media-annotation-lingerx/media-annotation-video-capture");
+      const { captureVideoElementFrame } = await withLocalPreloadRetry(
+        () =>
+          import("../media-annotation-lingerx/media-annotation-video-capture"),
+      );
       const captured = captureVideoElementFrame(videoEl);
       if (captured.ok) {
         mediaAnnotation.openVideoAnnotation({

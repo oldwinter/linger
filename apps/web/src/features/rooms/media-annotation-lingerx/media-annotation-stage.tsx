@@ -21,7 +21,6 @@ import {
   resolveTimestampBadgePlacement,
   type ResolvedBoxPlacement,
   type ResolvedPinPlacement,
-  type TimestampCorner,
 } from "./media-annotation-geometry";
 import {
   MIN_BOX_DRAG_PX,
@@ -124,13 +123,6 @@ type DragInteraction =
 const DRAG_CLICK_THRESHOLD_PX = 4;
 const POPOVER_TARGET_WIDTH_PX = 272;
 const POPOVER_EDGE_MARGIN_PX = 12;
-
-const TIMESTAMP_CORNER_CLASS: Readonly<Record<TimestampCorner, string>> = {
-  "bottom-left": "bottom-3 left-3",
-  "bottom-right": "bottom-3 right-3",
-  "top-left": "top-3 left-3",
-  "top-right": "top-3 right-3",
-};
 
 /**
  * Interactive Pin & Box annotation stage. Keeps the interactive overlay locked
@@ -588,23 +580,29 @@ export function MediaAnnotationStage({
 
         {timestampLabel && timestampPlacement ? (
           <div
-            className={`pointer-events-none absolute z-10 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/80 font-mono text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur-xs ${
-              timestampPlacement.orientation === "vertical"
-                ? "px-1 py-2"
-                : "px-2.5 py-1"
-            } ${TIMESTAMP_CORNER_CLASS[timestampPlacement.corner]}`}
+            className="pointer-events-none absolute z-10 flex items-center justify-center overflow-hidden rounded-full border border-white/20 bg-black/85 font-mono font-semibold leading-none whitespace-nowrap tabular-nums text-white shadow-md backdrop-blur-xs"
             data-corner={timestampPlacement.corner}
             data-orientation={timestampPlacement.orientation}
             data-testid="media-annotation-stage-timestamp"
-            style={
-              timestampPlacement.orientation === "vertical"
-                ? { writingMode: "vertical-rl" }
-                : undefined
-            }
+            style={{
+              fontSize: `${timestampPlacement.fontSize}px`,
+              gap: `${timestampPlacement.dotGap}px`,
+              height: `${(timestampPlacement.height / Math.max(1, renderStageSize.height)) * 100}%`,
+              left: `${(timestampPlacement.x / Math.max(1, renderStageSize.width)) * 100}%`,
+              top: `${(timestampPlacement.y / Math.max(1, renderStageSize.height)) * 100}%`,
+              width: `${(timestampPlacement.width / Math.max(1, renderStageSize.width)) * 100}%`,
+              ...(timestampPlacement.orientation === "vertical"
+                ? { writingMode: "vertical-rl" as const }
+                : {}),
+            }}
           >
             <span
-              className="size-2 shrink-0 rounded-full"
-              style={{ backgroundColor: ANNOTATION_MARKER_FILL }}
+              className="shrink-0 rounded-full"
+              style={{
+                backgroundColor: ANNOTATION_MARKER_FILL,
+                height: `${timestampPlacement.dotRadius * 2}px`,
+                width: `${timestampPlacement.dotRadius * 2}px`,
+              }}
             />
             <span>{timestampLabel}</span>
           </div>
