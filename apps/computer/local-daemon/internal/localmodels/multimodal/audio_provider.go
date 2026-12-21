@@ -1842,7 +1842,7 @@ func (p *AudioProvider) cancelModelDownloadWithEngine(ctx context.Context, entry
 		// progress/failure notifications are never dropped.
 		if engineSucceeded && modelFailedUnexpected {
 			p.mu.Lock()
-			if cur := p.downloads[entry.ID]; cur != nil && cur.gen == trackerGen {
+			if cur := p.downloads[entry.ID]; tr != nil && cur == tr && cur.gen == trackerGen {
 				cur.engineStarted = false
 			}
 			p.mu.Unlock()
@@ -1856,7 +1856,7 @@ func (p *AudioProvider) cancelModelDownloadWithEngine(ctx context.Context, entry
 	if modelSucceeded || engineSucceeded {
 		var prevCancel context.CancelFunc
 		p.mu.Lock()
-		if cur := p.downloads[entry.ID]; cur != nil && (!hadTracker || cur.gen == trackerGen) {
+		if cur := p.downloads[entry.ID]; tr != nil && cur == tr && cur.gen == trackerGen {
 			prevCancel = cur.cancel
 			cur.active = false
 			cur.cancel = nil

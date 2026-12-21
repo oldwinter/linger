@@ -1669,3 +1669,214 @@ func TestRound2_P2_1_TtsOnlyKeepLoaded15sNotOverriddenByDefaultSpeech900s(t *tes
 		t.Fatalf("expected TTS-only worker idle timeout 15s (not default ASR 900s), got %d", idleSecs)
 	}
 }
+
+func TestRound3_StaleTrackerlessCancelDoesNotDeleteNewDownloadTrackerOrSkipEngineCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell shim test uses POSIX sh")
+	}
+
+	// Run both interleaved scenarios:
+	// 1) Stale trackerless cancel finishes during active gen=1 download -> gen=1
+	//    tracker stays intact and delivers its terminal notification when settled.
+	// 2) Stale trackerless cancel finishes during active gen=1 download -> a
+	//    subsequent cancel still sees engineStarted=true and cancels the engine.
+	for _, scenario := range []string{"terminal_notify", "subsequent_engine_cancel"} {
+		t.Run(scenario, func(t *testing.T) {
+			stateDir := t.TempDir()
+			shimDir := t.TempDir()
+			shimPy := filepath.Join(shimDir, "fake-python-r3.sh")
+			holdOldCancelFlag := filepath.Join(shimDir, "hold_old_cancel")
+			oldCancelInStatusFlag := filepath.Join(shimDir, "old_cancel_in_status")
+			releaseOldCancelFlag := filepath.Join(shimDir, "release_old_cancel")
+			settleDownloadFlag := filepath.Join(shimDir, "settle_download")
+			engineCancelCalledFlag := filepath.Join(shimDir, "engine_cancel_called")
+			downloadStartedFlag := filepath.Join(shimDir, "download_started")
+
+			script := `#!/bin/sh
+CMD=""
+SUB=""
+for arg in "$@"; do
+  if [ "$arg" = "status" ] || [ "$arg" = "engine" ] || [ "$arg" = "model" ]; then
+    CMD="$arg"
+    shift
+    break
+  fi
+  shift
+done
+SUB="$1"
+
+if [ "$CMD" = "model" ] && [ "$SUB" = "cancel" ]; then
+  if [ ! -f "` + downloadStartedFlag + `" ]; then
+    # Arm the Status pause specifically for the old trackerless cancel's post-cancel Status call.
+    touch "` + holdOldCancelFlag + `"
+  fi
+  echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
+  exit 0
+fi
+
+if [ "$CMD" = "engine" ] && [ "$SUB" = "cancel" ]; then
+  touch "` + engineCancelCalledFlag + `"
+  echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
+  exit 0
+fi
+
+if [ "$CMD" = "model" ] && [ "$SUB" = "download" ]; then
+  touch "` + downloadStartedFlag + `"
+  echo '{"schema":"linger.localmodels.multimodal.event.v1","event":"done","status":"running"}'
+  exit 0
+fi
+
+if [ "$CMD" = "engine" ] && [ "$SUB" = "install" ]; then
+  echo '{"schema":"linger.localmodels.multimodal.event.v1","event":"done","status":"running"}'
+  exit 0
+fi
+
+if [ "$CMD" = "status" ]; then
+  # Only the first Status call triggered by the old trackerless cancel pauses here.
+  if [ -f "` + holdOldCancelFlag + `" ] && [ ! -f "` + oldCancelInStatusFlag + `" ]; then
+    if mkdir "` + oldCancelInStatusFlag + `" 2>/dev/null; then
+      while [ ! -f "` + releaseOldCancelFlag + `" ]; do
+        sleep 0.02
+      done
+    fi
+  fi
+  if [ -f "` + settleDownloadFlag + `" ]; then
+    echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines":[{"id":"sherpa-onnx","state":"installed","installed":true,"can_install":false}],"models":[{"id":"lx-kokoro-v1.1-multi","engine":"sherpa-onnx","state":"installed","installed":true,"can_download":true,"can_remove":true}]}'
+    exit 0
+  fi
+  if [ -f "` + downloadStartedFlag + `" ]; then
+    echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines":[{"id":"sherpa-onnx","state":"installing","installed":false,"can_install":true}],"models":[{"id":"lx-kokoro-v1.1-multi","engine":"sherpa-onnx","state":"downloading","installed":false,"can_download":true,"can_remove":false}]}'
+    exit 0
+  fi
+  echo '{"schema":"linger.localmodels.multimodal.status.v1","version":"1","engines":[{"id":"sherpa-onnx","state":"absent","installed":false,"can_install":true}],"models":[{"id":"lx-kokoro-v1.1-multi","engine":"sherpa-onnx","state":"absent","installed":false,"can_download":true,"can_remove":false}]}'
+  exit 0
+fi
+
+echo '{"schema":"linger.localmodels.multimodal.action.v1","ok":true}'
+`
+			if err := os.WriteFile(shimPy, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			mgr, err := NewManager(ManagerConfig{
+				StateDirectory:           stateDir,
+				PythonPath:               shimPy,
+				AllowUnsupportedPlatform: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			terminalReady := make(chan struct{}, 2)
+			var prov *AudioProvider
+			prov, err = NewAudioProvider(AudioProviderConfig{
+				Manager:        mgr,
+				StateDirectory: stateDir,
+				HostGOOS:       "darwin",
+				HostGOARCH:     "arm64",
+				OnTtsChanged: func() {
+					if _, err := os.Stat(settleDownloadFlag); err != nil {
+						return
+					}
+					snap := prov.MergeTtsSnapshot(context.Background(), wire.LocalTtsSnapshot{})
+					for _, m := range snap.Models {
+						if m.ID == ModelIDKokoroV11 && m.State == "idle" {
+							select {
+							case terminalReady <- struct{}{}:
+							default:
+							}
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = prov.Close(context.Background()) }()
+
+			// 1. Start old cancel with NO active tracker (tr == nil, hadTracker == false).
+			oldCancelDone := make(chan *wire.LocalTtsActionRefusal, 1)
+			go func() {
+				ref, _ := prov.ActTts(context.Background(), localmodels.TtsAction{
+					Name:  localmodels.TtsActionCancel,
+					Model: ModelIDKokoroV11,
+				}, time.Now().Add(10*time.Second))
+				oldCancelDone <- ref
+			}()
+
+			// Wait until old cancel has finished model cancel and is paused inside Status.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(oldCancelInStatusFlag); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("timed out waiting for old trackerless cancel to block in Status")
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+
+			// 2. While old cancel is paused, start a brand-new download (registers gen=1 tracker + poller).
+			dlRef, dlAns := prov.ActTts(context.Background(), localmodels.TtsAction{
+				Name:  localmodels.TtsActionDownload,
+				Model: ModelIDKokoroV11,
+			}, time.Now().Add(5*time.Second))
+			if !dlAns || dlRef != nil {
+				t.Fatalf("new download failed: ans=%v ref=%+v", dlAns, dlRef)
+			}
+
+			prov.mu.Lock()
+			newTracker := prov.downloads[ModelIDKokoroV11]
+			prov.mu.Unlock()
+			if newTracker == nil || newTracker.gen != 1 || !newTracker.active || !newTracker.engineStarted {
+				t.Fatalf("expected active gen=1 tracker with engineStarted=true, got %+v", newTracker)
+			}
+
+			// 3. Release old trackerless cancel and wait for it to finish.
+			if err := os.WriteFile(releaseOldCancelFlag, []byte("go"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case ref := <-oldCancelDone:
+				if ref != nil {
+					t.Fatalf("expected old trackerless cancel to return nil refusal, got %+v", ref)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for old cancel to return")
+			}
+
+			// 4. Verify the new gen=1 tracker was NOT deleted or deactivated by old cancel!
+			prov.mu.Lock()
+			afterTracker := prov.downloads[ModelIDKokoroV11]
+			stillIntact := afterTracker == newTracker && afterTracker.gen == 1 && afterTracker.active && afterTracker.engineStarted && afterTracker.cancel != nil
+			prov.mu.Unlock()
+			if !stillIntact {
+				t.Fatalf("old trackerless cancel clobbered new gen=1 tracker: got %+v", afterTracker)
+			}
+
+			if scenario == "terminal_notify" {
+				// 5a. Mark engine+model settled and verify gen=1 poller still delivers terminal notification.
+				if err := os.WriteFile(settleDownloadFlag, []byte("done"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-terminalReady:
+				case <-time.After(5 * time.Second):
+					t.Fatal("gen=1 download poller failed to emit terminal idle notification after stale cancel")
+				}
+			} else {
+				// 5b. Subsequent cancel MUST still cancel the engine because gen=1 tracker survived.
+				ref2, ans2 := prov.ActTts(context.Background(), localmodels.TtsAction{
+					Name:  localmodels.TtsActionCancel,
+					Model: ModelIDKokoroV11,
+				}, time.Now().Add(5*time.Second))
+				if !ans2 || ref2 != nil {
+					t.Fatalf("subsequent cancel failed: ans=%v ref=%+v", ans2, ref2)
+				}
+				if _, err := os.Stat(engineCancelCalledFlag); err != nil {
+					t.Fatalf("expected subsequent cancel to invoke engine cancel, flag missing: %v", err)
+				}
+			}
+		})
+	}
+}
