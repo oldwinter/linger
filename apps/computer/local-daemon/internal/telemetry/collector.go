@@ -1416,11 +1416,6 @@ func (c *Collector) fetchLlamaMetricsWithStatus(ctx context.Context, baseURL, ap
 	return counters, status, parsed
 }
 
-func (c *Collector) fetchLlamaSlots(ctx context.Context, baseURL, apiKey, modelID string) ([]wire.SystemTelemetrySlot, bool) {
-	slots, _, ok := c.fetchLlamaSlotsWithStatus(ctx, baseURL, apiKey, modelID)
-	return slots, ok
-}
-
 func (c *Collector) fetchLlamaSlotsWithStatus(ctx context.Context, baseURL, apiKey, modelID string) ([]wire.SystemTelemetrySlot, int, bool) {
 	body, status, ok := c.loopbackGetWithStatus(ctx, baseURL+"/slots", apiKey, maxSlotsResponseSize)
 	if !ok {
@@ -1428,11 +1423,6 @@ func (c *Collector) fetchLlamaSlotsWithStatus(ctx context.Context, baseURL, apiK
 	}
 	slots, parsed := ParseLlamaSlots(body, modelID)
 	return slots, status, parsed
-}
-
-func (c *Collector) loopbackGet(ctx context.Context, rawURL, apiKey string, limit int64) ([]byte, bool) {
-	body, _, ok := c.loopbackGetWithStatus(ctx, rawURL, apiKey, limit)
-	return body, ok
 }
 
 func (c *Collector) loopbackGetWithStatus(ctx context.Context, rawURL, apiKey string, limit int64) ([]byte, int, bool) {

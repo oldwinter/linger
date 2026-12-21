@@ -849,6 +849,7 @@ function WorkloadRouteCard({
               {draft.customTemperature !== null ? (
                 <Button
                   data-testid="workload-temperature-reset"
+                  data-voice-risk="confirm"
                   disabled={busy}
                   onClick={() =>
                     setDraft((previous) => ({
