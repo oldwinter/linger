@@ -150,7 +150,7 @@ export function ConnectedAppsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
-  const webSearch = useQuery(webSearchBackendsQueryOptions(client));
+  const webSearch = useQuery(webSearchBackendsQueryOptions(client, tenantId));
   const tenantsQuery = useQuery({
     enabled: !tenantId,
     queryFn: () => teamHubData(client.api.GET("/v0/tenants")),

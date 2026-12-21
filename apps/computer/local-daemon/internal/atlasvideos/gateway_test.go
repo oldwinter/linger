@@ -92,7 +92,7 @@ func TestDefaultManifestValidatesAllElevenEntries(t *testing.T) {
 		t.Fatalf("unexpected v0.10.0 entry: ok=%v %+v", ok, v10)
 	}
 	v11, ok := m.Lookup("v0.11.0")
-	if !ok || v11.Status != StatusUpcoming {
+	if !ok || v11.Status != StatusReady || v11.VideoKey != "v0.11.0/lingerx-v0.11.0-atlas.mp4" {
 		t.Fatalf("unexpected v0.11.0 entry: ok=%v %+v", ok, v11)
 	}
 }

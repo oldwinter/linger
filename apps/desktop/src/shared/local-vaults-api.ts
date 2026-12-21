@@ -144,7 +144,9 @@ export type DesktopDeepLinkSettingsSection =
   | "mobile"
   | "voice"
   | "computers"
-  | "workspaces";
+  | "workspaces"
+  | "mcp"
+  | "tools";
 
 export type DesktopDeepLinkEvent =
   | {

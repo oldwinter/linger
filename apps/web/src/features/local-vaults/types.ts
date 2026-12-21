@@ -93,7 +93,9 @@ export type DeepLinkSettingsSection =
   | "mobile"
   | "voice"
   | "computers"
-  | "workspaces";
+  | "workspaces"
+  | "mcp"
+  | "tools";
 
 export type DesktopDeepLinkEvent =
   | {
@@ -277,6 +279,10 @@ export function resolveSettingsSectionPath(
       return `${base}/phones`;
     case "workspaces":
       return `${base}/computers`;
+    case "mcp":
+      return `${base}/mcp`;
+    case "tools":
+      return `${base}/tools/computer-use`;
     default:
       return `${base}/${section}`;
   }

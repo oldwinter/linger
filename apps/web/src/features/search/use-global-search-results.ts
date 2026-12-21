@@ -42,6 +42,7 @@ import {
   BACKEND_PAGE_LIMIT,
   buildSearchCommands,
   buildSearchPlaces,
+  isSearchPlaceVisibleInSimpleMode,
   buildStartViewQuickCommands,
   byName,
   GROUP_ORDER,
@@ -436,6 +437,7 @@ export function useSearchGroups({
     const placeEntries = buildSearchPlaces(tenantId, cachedMeetings, t)
       .filter(
         (place) =>
+          (!mode?.simple || isSearchPlaceVisibleInSimpleMode(place.id)) &&
           labs.isJumpPlaceVisible(place.id) &&
           coreModules.isJumpPlaceVisible(place.id) &&
           matches([place.title, place.detail, ...(place.keywords ?? [])]),
@@ -503,6 +505,7 @@ export function useSearchGroups({
     interfaceModeContext,
     labs,
     messageSearch.data,
+    mode?.simple,
     roomItems,
     t,
     tenantId,

@@ -1458,3 +1458,80 @@ func TestCustomThresholdsGovernNonNativeHostMemoryPressure(t *testing.T) {
 		t.Fatalf("custom warn=5%%/crit=2%% with 7%% avail = %+v, want normal & backpressure=false", h)
 	}
 }
+
+func TestBinaryNameExtractionAndRedaction(t *testing.T) {
+	now := time.Unix(1_700_000_500, 0)
+	baseStartNS := now.Add(-5 * time.Second).UnixNano()
+	svc := NewService(Dependencies{
+		StateDirectory:   t.TempDir(),
+		DaemonPID:        500,
+		DaemonInstanceID: "daemon-500",
+		Now:              func() time.Time { return now },
+		SampleHostMemory: fixedHostMemory("normal", 24, 12, 1),
+		ActiveOperations: func() []ActiveOperation {
+			return []ActiveOperation{{OperationID: "op-1", AgentID: "agent-a", RuntimeType: "codex"}}
+		},
+		ScanHostProcesses: func() ([]rawOSProcess, error) {
+			return []rawOSProcess{
+				{
+					PID:         500,
+					PPID:        1,
+					PGID:        500,
+					StartTimeNS: baseStartNS,
+					Name:        "linger-computer-",
+					ExecPath:    "/Users/alice/bin/linger-computer-daemon",
+					MemoryBytes: 80 << 20,
+				},
+				{
+					PID:         601,
+					PPID:        500,
+					PGID:        601,
+					StartTimeNS: baseStartNS,
+					Name:        "node",
+					ExecPath:    "/opt/homebrew/bin/node",
+					Args:        []string{"/opt/homebrew/bin/node", "vitest", "run"},
+					MemoryBytes: 400 << 20,
+					Env: map[string]string{
+						localproc.EnvManaged:        "1",
+						localproc.EnvDaemonInstance: "daemon-500",
+						localproc.EnvDaemonPID:      "500",
+						localproc.EnvOperationID:    "op-1",
+					},
+				},
+				{
+					PID:         602,
+					PPID:        601,
+					PGID:        601,
+					StartTimeNS: baseStartNS,
+					Name:        "python3.12",
+					ExecPath:    `C:\Users\secretuser\AppData\Local\Programs\Python\python3.12.exe`,
+					MemoryBytes: 200 << 20,
+				},
+			}, nil
+		},
+	})
+
+	snap, err := svc.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPID := map[int]ProcessNode{}
+	var walk func([]ProcessNode)
+	walk = func(list []ProcessNode) {
+		for _, n := range list {
+			byPID[n.PID] = n
+			walk(n.Children)
+		}
+	}
+	walk(snap.Processes)
+
+	if got := byPID[500].BinaryName; got != "linger-computer-daemon" {
+		t.Fatalf("pid 500 BinaryName = %q, want linger-computer-daemon", got)
+	}
+	if got := byPID[601].BinaryName; got != "node" {
+		t.Fatalf("pid 601 BinaryName = %q, want node", got)
+	}
+	if got := byPID[602].BinaryName; got != "python3.12.exe" || strings.Contains(got, "secretuser") {
+		t.Fatalf("pid 602 BinaryName = %q, want sanitized python3.12.exe", got)
+	}
+}
