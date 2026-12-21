@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 
+export {
+  formatRunReceipt,
+  parseChannelRunCommand,
+  type RunCommand,
+  type ChannelRunSummary,
+} from "./channel-run-commands-lingerx.js";
+
 // Pure helpers shared by network IM channels (Node Services) and local IM
 // bridges (Desktop) for Markdown-to-plain-text formatting, grapheme-safe
 // chunking, numbered question-card replies, and idempotency keys.

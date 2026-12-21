@@ -1,0 +1,107 @@
+post:
+  post:
+    operationId: runAgentLocalOcr
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Run on-device local PP-OCRv6 text recognition on the Agent's placed Local Computer.
+    description: >-
+      Accepts a raster image (PNG, JPEG, WebP, BMP, or TIFF up to 12 MiB) via
+      multipart/form-data or JSON base64 and executes offline ONNX Runtime
+      PP-OCRv6 text detection and recognition on the Local Computer with zero
+      outbound model traffic.
+    requestBody:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [image]
+            properties:
+              image:
+                type: string
+                format: binary
+                description: Raw image bytes (PNG, JPEG, WebP, BMP, or TIFF, up to 12 MiB).
+              mime_type:
+                type: string
+                maxLength: 64
+              model:
+                type: string
+                maxLength: 128
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [image_base64]
+            properties:
+              image_base64:
+                type: string
+                minLength: 1
+              mime_type:
+                type: string
+                maxLength: 64
+              model:
+                type: string
+                maxLength: 128
+    responses:
+      "200":
+        description: Recognized text lines, confidences, bounding polygons, latency, and active ONNX provider.
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text, lines, latency_ms, provider, model]
+              properties:
+                text:
+                  type: string
+                lines:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [text, confidence, box]
+                    properties:
+                      text:
+                        type: string
+                      confidence:
+                        type: number
+                        minimum: 0
+                        maximum: 1
+                      box:
+                        type: array
+                        items:
+                          type: array
+                          minItems: 2
+                          maxItems: 2
+                          items:
+                            type: number
+                latency_ms:
+                  type: number
+                  minimum: 0
+                provider:
+                  type: string
+                model:
+                  type: string
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "429":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/TooManyRequests"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: The Local Computer or upstream runtime did not complete the OCR request in time.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

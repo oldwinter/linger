@@ -6,6 +6,11 @@ import {
   DocumentNormalizationError,
   MAX_DOCUMENT_PAGES,
 } from "./document-normalizer.js";
+import {
+  encodeRawPixelsAsPng,
+  isLocalOcrFallbackConfigured,
+  recognizeImageViaLocalOcr,
+} from "./local-ocr-fallback.js";
 
 const PDFJS_MODULE_URL = import.meta.resolve("pdfjs-dist/legacy/build/pdf.mjs");
 
@@ -22,7 +27,10 @@ function resolvePdfjsAssetDirectory(relativeDirectory: string): string {
   );
 }
 
-export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
+export async function extractPdfMarkdown(
+  source: Uint8Array,
+  options?: { readonly ocrBudgetMs?: number },
+): Promise<string> {
   if (!Buffer.from(source.subarray(0, 1024)).includes(Buffer.from("%PDF-"))) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
@@ -41,6 +49,12 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
     if (document.numPages > MAX_DOCUMENT_PAGES) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
+    const ocrConfigured = isLocalOcrFallbackConfigured();
+    const ocrBudgetMs = Math.max(
+      0,
+      options?.ocrBudgetMs ?? MAX_PDF_DOCUMENT_OCR_BUDGET_MS,
+    );
+    const ocrDeadlineMs = ocrConfigured ? Date.now() + ocrBudgetMs : 0;
     const pages: string[] = [];
     for (let number = 1; number <= document.numPages; number++) {
       const page = await document.getPage(number);
@@ -53,7 +67,14 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
           .join("")
           .replace(/ +\n/g, "\n")
           .trim();
-        pages.push(native);
+        if (native) {
+          pages.push(native);
+        } else if (ocrConfigured && Date.now() < ocrDeadlineMs) {
+          const ocrText = await extractPdfPageOcrFallback(page, ocrDeadlineMs);
+          pages.push(ocrText);
+        } else {
+          pages.push("");
+        }
       } finally {
         page.cleanup();
       }
@@ -64,5 +85,121 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   } finally {
     await loading.destroy().catch(() => undefined);
+  }
+}
+
+const MAX_OCR_IMAGES_PER_PDF_PAGE = 4;
+const MAX_PDF_DOCUMENT_OCR_BUDGET_MS = 45_000;
+const MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS = 20_000;
+
+interface PdfImageObjectLike {
+  readonly width?: number;
+  readonly height?: number;
+  readonly kind?: number;
+  readonly data?: Uint8Array | Uint8ClampedArray;
+}
+
+interface PdfPageLike {
+  getOperatorList(): Promise<{
+    readonly fnArray: readonly number[];
+    readonly argsArray: readonly unknown[];
+  }>;
+  readonly objs: {
+    has(name: string): boolean;
+    get(name: string): unknown;
+  };
+  readonly commonObjs: {
+    has(name: string): boolean;
+    get(name: string): unknown;
+  };
+}
+
+function resolvePdfImageObject(
+  page: PdfPageLike,
+  name: string,
+): PdfImageObjectLike | null {
+  try {
+    if (page.objs.has(name)) {
+      return page.objs.get(name) as PdfImageObjectLike;
+    }
+    if (page.commonObjs.has(name)) {
+      return page.commonObjs.get(name) as PdfImageObjectLike;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function extractPdfPageOcrFallback(
+  page: PdfPageLike,
+  ocrDeadlineMs: number,
+): Promise<string> {
+  try {
+    const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const opList = await page.getOperatorList();
+    const seen = new Set<string>();
+    const snippets: string[] = [];
+    let attempts = 0;
+
+    for (let i = 0; i < opList.fnArray.length; i++) {
+      if (attempts >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
+      const remainingMs = ocrDeadlineMs - Date.now();
+      if (remainingMs <= 0) break;
+      const fn = opList.fnArray[i];
+      const args = opList.argsArray[i];
+      let imageObj: PdfImageObjectLike | null = null;
+
+      if (
+        (fn === OPS.paintImageXObject || fn === OPS.paintImageXObjectRepeat) &&
+        Array.isArray(args) &&
+        typeof args[0] === "string"
+      ) {
+        const objName = args[0];
+        if (seen.has(objName)) continue;
+        seen.add(objName);
+        imageObj = resolvePdfImageObject(page, objName);
+      } else if (
+        fn === OPS.paintInlineImageXObject &&
+        Array.isArray(args) &&
+        args[0] &&
+        typeof args[0] === "object"
+      ) {
+        imageObj = args[0] as PdfImageObjectLike;
+      }
+
+      if (
+        !imageObj ||
+        typeof imageObj.width !== "number" ||
+        typeof imageObj.height !== "number" ||
+        !(
+          imageObj.data instanceof Uint8Array ||
+          imageObj.data instanceof Uint8ClampedArray
+        )
+      ) {
+        continue;
+      }
+
+      const pngBytes = encodeRawPixelsAsPng(
+        imageObj.width,
+        imageObj.height,
+        imageObj.kind,
+        imageObj.data,
+      );
+      if (!pngBytes) continue;
+
+      attempts += 1;
+      const text = await recognizeImageViaLocalOcr(pngBytes, {
+        mimeType: "image/png",
+        timeoutMs: Math.min(MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS, remainingMs),
+      });
+      if (text) {
+        snippets.push(text);
+      }
+    }
+
+    return snippets.join("\n\n").trim();
+  } catch {
+    return "";
   }
 }

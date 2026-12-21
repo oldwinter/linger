@@ -11,6 +11,8 @@ export type TeamHubDecisionRequest = Schemas["DecisionRequest"];
 export type TeamHubMessageCreated = Schemas["MessageSnapshotPayload"];
 export type TeamHubCardChanged = Schemas["CardChangedPayload"];
 export type TeamHubRoomChannel = Schemas["RoomChannel"];
+export type TeamHubRoomRun = Schemas["RoomRunStatus"];
+export type TeamHubCancelResult = Schemas["RoomRunCancelResult"];
 
 // `status` 0: no response (network, timeout).
 export type TeamHubResult<T> =
@@ -61,6 +63,14 @@ export interface IMessageTeamHub {
     tenantId?: string,
   ): Promise<TeamHubResult<{ roomId: string }>>;
   latestRoomSeq(roomId: string): Promise<TeamHubResult<number>>;
+  roomRuns?(
+    roomId: string,
+  ): Promise<TeamHubResult<Schemas["RoomRunStatusList"]>>;
+  cancelRun?(
+    roomId: string,
+    runId: string,
+    requestId: string,
+  ): Promise<TeamHubResult<TeamHubCancelResult>>;
   postMessage(
     roomId: string,
     idempotencyKey: string,
@@ -258,6 +268,38 @@ export class IMessageTeamHubClient implements IMessageTeamHub {
     return result.ok
       ? { ok: true, value: result.value.latest_room_seq }
       : result;
+  }
+
+  async roomRuns(
+    roomId: string,
+  ): Promise<TeamHubResult<Schemas["RoomRunStatusList"]>> {
+    return this.#json(`/v0/rooms/${encodeURIComponent(roomId)}/run-statuses`);
+  }
+
+  async cancelRun(
+    roomId: string,
+    runId: string,
+    requestId: string,
+  ): Promise<TeamHubResult<TeamHubCancelResult>> {
+    const response = await this.#call(
+      `/v0/rooms/${encodeURIComponent(roomId)}/runs/${encodeURIComponent(runId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          request_id: requestId,
+        } satisfies Schemas["RoomRunCancelRequest"]),
+        headers: { "content-type": "application/json" },
+      },
+    );
+    if (!response.ok) return response;
+    try {
+      return {
+        ok: true,
+        value: (await response.value.json()) as TeamHubCancelResult,
+      };
+    } catch {
+      return { ok: false, status: 0 };
+    }
   }
 
   async postMessage(

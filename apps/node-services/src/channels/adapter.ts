@@ -301,6 +301,7 @@ export function isRateLimitRuntimeErrorCode(
   return (
     errorCode === "DISCORD_RATE_LIMITED" ||
     errorCode === "TELEGRAM_RATE_LIMITED" ||
+    errorCode === "SLACK_RATE_LIMITED" ||
     errorCode === "WECHAT_SESSION_COOLDOWN"
   );
 }

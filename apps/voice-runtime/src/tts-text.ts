@@ -168,10 +168,9 @@ export function softenAutoregressiveTtsPunctuation(text: string): string {
  * single lock rather than streaming audio frames incrementally.
  */
 export function isWholeChunkSentenceTts(modelId: string | undefined): boolean {
-  return (
-    typeof modelId === "string" &&
-    modelId.trim().toLowerCase().startsWith("kokoro")
-  );
+  if (typeof modelId !== "string") return false;
+  const normalized = modelId.trim().toLowerCase();
+  return normalized.startsWith("kokoro") || normalized.startsWith("lx-kokoro");
 }
 
 function clamp(value: number, min: number, max: number): number {

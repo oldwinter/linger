@@ -1647,6 +1647,89 @@ components:
         active_model:
           type: string
           maxLength: 128
+    LocalMultimodalOcrStatus:
+      description: Live local ONNX Runtime and PP-OCRv6 OCR status.
+      type: object
+      additionalProperties: false
+      required: [installed, engine_ready, model_installed, running]
+      properties:
+        installed:
+          type: boolean
+        engine_ready:
+          type: boolean
+        model_installed:
+          type: boolean
+        running:
+          type: boolean
+        active_provider:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 128
+    LocalOcrLine:
+      description: One recognized text line from on-device PP-OCRv6 inference.
+      type: object
+      additionalProperties: false
+      required: [text, confidence, box]
+      properties:
+        text:
+          type: string
+          maxLength: 4000
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        box:
+          description: Four corner [x, y] pixel coordinates ordered clockwise around the text region.
+          type: array
+          maxItems: 8
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: number
+    LocalOcrRequest:
+      description: Base64-encoded image submitted for on-device local OCR recognition.
+      type: object
+      additionalProperties: false
+      required: [image_base64]
+      properties:
+        image_base64:
+          description: Base64-encoded PNG, JPEG, WebP, BMP, or TIFF image bytes (up to 2.5 MiB raw).
+          type: string
+          minLength: 1
+          maxLength: 3600000
+        mime_type:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 128
+    LocalOcrResponse:
+      description: Local PP-OCRv6 text recognition result produced on an owned Local Computer.
+      type: object
+      additionalProperties: false
+      required: [text, lines, latency_ms, provider, model]
+      properties:
+        text:
+          type: string
+          maxLength: 200000
+        lines:
+          type: array
+          maxItems: 2000
+          items:
+            $ref: "#/components/schemas/LocalOcrLine"
+        latency_ms:
+          type: number
+          minimum: 0
+        provider:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 128
     LocalMultimodalJobStatus:
       description: Live progress of one active multimodal engine install or model download job.
       type: object
@@ -1722,24 +1805,27 @@ components:
       properties:
         id:
           type: string
-          enum: [omlx, mflux, mlx-video]
+          enum: [omlx, mflux, mlx-video, onnx-runtime]
           x-enum-varnames:
             [
               LocalMultimodalEngineViewIdOmlx,
               LocalMultimodalEngineViewIdMflux,
               LocalMultimodalEngineViewIdMlxVideo,
+              LocalMultimodalEngineViewIdOnnxRuntime,
             ]
         name:
           type: string
           maxLength: 64
         modality:
           type: string
-          enum: [retrieval, image, video]
+          enum: [retrieval, image, video, ocr, onnx]
           x-enum-varnames:
             [
               LocalMultimodalEngineViewModalityRetrieval,
               LocalMultimodalEngineViewModalityImage,
               LocalMultimodalEngineViewModalityVideo,
+              LocalMultimodalEngineViewModalityOcr,
+              LocalMultimodalEngineViewModalityOnnx,
             ]
         state:
           type: string
@@ -1828,21 +1914,23 @@ components:
           maxLength: 128
         engine:
           type: string
-          enum: [omlx, mflux, mlx-video]
+          enum: [omlx, mflux, mlx-video, onnx-runtime]
           x-enum-varnames:
             [
               LocalMultimodalModelViewEngineOmlx,
               LocalMultimodalModelViewEngineMflux,
               LocalMultimodalModelViewEngineMlxVideo,
+              LocalMultimodalModelViewEngineOnnxRuntime,
             ]
         modality:
           type: string
-          enum: [retrieval, image, video]
+          enum: [retrieval, image, video, ocr]
           x-enum-varnames:
             [
               LocalMultimodalModelViewModalityRetrieval,
               LocalMultimodalModelViewModalityImage,
               LocalMultimodalModelViewModalityVideo,
+              LocalMultimodalModelViewModalityOcr,
             ]
         role:
           type: string
@@ -2076,6 +2164,8 @@ components:
           $ref: "#/components/schemas/LocalMultimodalImageStatus"
         video:
           $ref: "#/components/schemas/LocalMultimodalVideoStatus"
+        ocr:
+          $ref: "#/components/schemas/LocalMultimodalOcrStatus"
         arbiter:
           $ref: "#/components/schemas/LocalMultimodalArbiterStatus"
         engines:

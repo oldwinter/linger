@@ -94,6 +94,14 @@ var (
 	ErrUnavailable = errors.New("local media gateway is unavailable")
 	// ErrNotInstalled reports that mflux is not installed on the target computer.
 	ErrNotInstalled = errors.New("local image engine mflux is not installed")
+	// ErrAirgapBlocked reports that air-gapped mode blocks missing local engine/model weights.
+	ErrAirgapBlocked = errors.New("local media inference blocked by air-gapped mode")
+	// ErrPayloadTooLarge reports that an uploaded media payload exceeds size bounds.
+	ErrPayloadTooLarge = errors.New("local media payload exceeds size limit")
+	// ErrTimeout reports that a local media inference call timed out.
+	ErrTimeout = errors.New("local media request timed out")
+	// ErrComputerMismatch reports that the target computer does not match the co-located daemon gateway.
+	ErrComputerMismatch = errors.New("target computer does not match local media gateway")
 	// ErrNotFound reports an unknown, expired, or unauthorized job/artifact ID.
 	ErrNotFound = errors.New("local media resource not found")
 	// ErrBudgetExceeded reports that the request exceeds the host's 24 GB safe ceiling.
@@ -132,6 +140,7 @@ func (e *UpstreamError) Unwrap() error {
 type Config struct {
 	GatewayURL            string
 	GatewayToken          string
+	GatewayComputerID     string
 	GatewayDescriptorFile string
 	RequestTimeout        time.Duration
 	ControlTimeout        time.Duration

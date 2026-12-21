@@ -612,12 +612,12 @@ func TestLocalMediaManageActionViaLocalAiController(t *testing.T) {
 		t.Fatalf("expected management_available=true, got %+v", statusMap)
 	}
 	engines, ok := statusMap["managed_engines"].([]multimodal.ManagedEngineStatus)
-	if !ok || len(engines) != 3 {
-		t.Fatalf("expected 3 managed engines, got %T %+v", statusMap["managed_engines"], statusMap["managed_engines"])
+	if !ok || len(engines) != 6 {
+		t.Fatalf("expected 6 managed engines, got %T %+v", statusMap["managed_engines"], statusMap["managed_engines"])
 	}
 	models, ok := statusMap["managed_models"].([]multimodal.ManagedModelStatus)
-	if !ok || len(models) != 5 {
-		t.Fatalf("expected 5 managed models, got %T %+v", statusMap["managed_models"], statusMap["managed_models"])
+	if !ok || len(models) != 12 {
+		t.Fatalf("expected 12 managed models, got %T %+v", statusMap["managed_models"], statusMap["managed_models"])
 	}
 
 	startRes, err := ctrl.Execute("local_media_manage", json.RawMessage(`{"target_type":"engine","target_id":"omlx","action":"start"}`))

@@ -250,7 +250,7 @@ def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
 
 
 def _probe_installed_package_version(venv_python: Path, package_name: str, env: Dict[str, str]) -> str:
-    probe_name = package_name.split("==")[0].split(">=")[0].strip()
+    probe_name = package_name.split()[0].split("==")[0].split(">=")[0].split("<=")[0].split("<")[0].strip()
     if probe_name.startswith("git+"):
         probe_name = "mlx-video"
     try:
@@ -272,6 +272,163 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
+
+
+def _python_fits_version_bounds(
+    python_exe: str,
+    min_ver: Optional[Tuple[int, int]],
+    max_exclusive: Optional[Tuple[int, int]],
+) -> bool:
+    if min_ver is None and max_exclusive is None:
+        return True
+    try:
+        if os.path.abspath(python_exe) == os.path.abspath(sys.executable):
+            cur = (sys.version_info.major, sys.version_info.minor)
+        else:
+            proc = subprocess.run(
+                [python_exe, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False
+            parts = (proc.stdout or "").strip().split()
+            if len(parts) != 2:
+                return False
+            cur = (int(parts[0]), int(parts[1]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if min_ver is not None and cur < min_ver:
+        return False
+    if max_exclusive is not None and cur >= max_exclusive:
+        return False
+    return True
+
+
+def _parse_python_version_bounds(spec_str: str) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    min_ver: Optional[Tuple[int, int]] = None
+    max_exc: Optional[Tuple[int, int]] = None
+    for part in spec_str.split(","):
+        token = part.strip()
+        if token.startswith(">="):
+            nums = token[2:].strip().split(".")
+            if len(nums) >= 2 and nums[0].isdigit() and nums[1].isdigit():
+                min_ver = (int(nums[0]), int(nums[1]))
+        elif token.startswith("<") and not token.startswith("<="):
+            nums = token[1:].strip().split(".")
+            if len(nums) >= 2 and nums[0].isdigit() and nums[1].isdigit():
+                max_exc = (int(nums[0]), int(nums[1]))
+    return min_ver, max_exc
+
+
+def _effective_python_version_spec(spec: EngineSpec, platform_info: Dict[str, Any]) -> str:
+    os_name = str(platform_info.get("os") or "").strip().lower()
+    raw_arch = str(platform_info.get("arch") or "").strip().lower()
+    arch = "x86_64" if raw_arch in ("x64", "amd64", "x86_64") else ("arm64" if raw_arch in ("aarch64", "arm64") else raw_arch)
+    key = f"{os_name}/{arch}"
+    for plat, py_spec in spec.platform_python_version_specs:
+        if plat.strip().lower() == key and py_spec.strip():
+            return py_spec.strip()
+    if spec.python_version_spec.strip():
+        return spec.python_version_spec.strip()
+    if spec.min_python.strip():
+        return f">={spec.min_python.strip()}"
+    return ""
+
+
+def _find_compatible_system_python(
+    min_ver: Optional[Tuple[int, int]],
+    max_exc: Optional[Tuple[int, int]],
+) -> Optional[str]:
+    candidates: List[str] = []
+    # Prefer the highest supported Python 3.x minor version within bounds.
+    preferred_names = ["python3.13", "python3.12", "python3.11", "python3"]
+    if max_exc is not None and max_exc >= (3, 15):
+        preferred_names.insert(0, "python3.14")
+    for name in preferred_names:
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    if sys.platform == "darwin":
+        for prefix in ("/usr/local/bin", "/opt/homebrew/bin", "/Library/Frameworks/Python.framework/Versions/3.13/bin", "/Library/Frameworks/Python.framework/Versions/3.12/bin", "/Library/Frameworks/Python.framework/Versions/3.11/bin"):
+            for name in ("python3.13", "python3.12", "python3.11"):
+                cand = os.path.join(prefix, name)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    candidates.append(cand)
+    seen = set()
+    for cand in candidates:
+        norm = os.path.abspath(cand)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if _python_fits_version_bounds(norm, min_ver, max_exc):
+            return norm
+    return None
+
+
+def _resolve_engine_python_selector(
+    spec: EngineSpec,
+    platform_info: Dict[str, Any],
+    *,
+    python_bin: Optional[str],
+    uv_path: Optional[str],
+) -> Tuple[str, str]:
+    """Return (base_python, venv_python_selector) enforcing per-platform Python bounds.
+
+    Raises MultimodalError(PYTHON_VERSION_UNSUPPORTED) when no compatible Python
+    exists and uv cannot provision one (e.g. Intel Mac running Python 3.14
+    without uv, where onnxruntime has no cp314 wheel).
+    """
+    base_python = python_bin or sys.executable
+    effective_spec = _effective_python_version_spec(spec, platform_info)
+    if not effective_spec:
+        return base_python, base_python
+
+    min_v, max_v = _parse_python_version_bounds(effective_spec)
+    if _python_fits_version_bounds(base_python, min_v, max_v):
+        return base_python, base_python
+
+    if uv_path and not python_bin:
+        return base_python, effective_spec
+
+    if not python_bin:
+        alt = _find_compatible_system_python(min_v, max_v)
+        if alt:
+            return alt, alt
+
+    os_name = str(platform_info.get("os") or "").strip().lower()
+    raw_arch = str(platform_info.get("arch") or "").strip().lower()
+    arch = "x86_64" if raw_arch in ("x64", "amd64", "x86_64") else raw_arch
+    raise MultimodalError(
+        "PYTHON_VERSION_UNSUPPORTED",
+        f"{spec.name} on {os_name}/{arch} requires Python {effective_spec} for prebuilt wheels; install uv or a compatible Python version (e.g. Python 3.11-3.13) and retry.",
+    )
+
+
+def _write_engine_launcher(
+    venv_bin: Path,
+    launcher_name: str,
+    launcher_module: str,
+    trusted_root: Path,
+) -> Path:
+    if os.name == "nt":
+        launcher_path = venv_bin / f"{launcher_name}.cmd"
+        body = f'@echo off\r\n"%~dp0python.exe" -P -s -m {launcher_module} %*\r\n'
+    else:
+        launcher_path = venv_bin / launcher_name
+        body = (
+            "#!/bin/sh\n"
+            'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            f'exec "$DIR/python" -P -s -m {launcher_module} "$@"\n'
+        )
+    assert_no_symlink_in_tree(launcher_path, trusted_root)
+    launcher_path.write_text(body, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(launcher_path, 0o700)
+    return launcher_path
 
 
 def _resolve_install_host(pkg_spec: str, env: Dict[str, str]) -> str:
@@ -414,19 +571,51 @@ def install_engine(
         venv_python = venv_bin / ("python.exe" if os.name == "nt" else "python")
 
         uv_path = None if disable_uv else _find_uv(paths.resolved_home())
-        base_python = python_bin or sys.executable
+        if package_override:
+            base_python = python_bin or sys.executable
+            venv_python_selector = base_python
+        else:
+            base_python, venv_python_selector = _resolve_engine_python_selector(
+                spec,
+                platform_info,
+                python_bin=python_bin,
+                uv_path=uv_path,
+            )
+
+        install_packages: List[str] = (
+            [package_override]
+            if package_override
+            else (list(spec.packages) if spec.packages else [pkg_spec, *spec.extra_packages])
+        )
+        prefer_wheels = bool(spec.prefer_binary_wheels and not package_override)
 
         if uv_path:
-            _run_checked([uv_path, "venv", "--python", base_python, str(staging_venv)], env)
+            _run_checked([uv_path, "venv", "--python", venv_python_selector, str(staging_venv)], env)
             record_progress("install", f"Installing {spec.name} via uv")
             install_attempted = True
-            _run_checked([uv_path, "pip", "install", "--python", str(venv_python), pkg_spec], env)
+            uv_install_argv = [uv_path, "pip", "install", "--python", str(venv_python)]
+            if prefer_wheels:
+                uv_install_argv.append("--only-binary=:all:")
+            uv_install_argv.extend(install_packages)
+            _run_checked(uv_install_argv, env)
         else:
             _run_checked([base_python, "-m", "venv", str(staging_venv)], env)
             pip_bin = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
             record_progress("install", f"Installing {spec.name} via pip")
             install_attempted = True
-            _run_checked([str(pip_bin), "install", "--no-cache-dir", pkg_spec], env)
+            pip_install_argv = [str(pip_bin), "install", "--no-cache-dir"]
+            if prefer_wheels:
+                pip_install_argv.append("--only-binary=:all:")
+            pip_install_argv.extend(install_packages)
+            _run_checked(pip_install_argv, env)
+
+        if spec.verify_imports and not package_override:
+            record_progress("verify", f"Verifying {spec.name} Python runtime imports")
+            import_stmt = "; ".join(f"import {mod}" for mod in spec.verify_imports)
+            _run_checked([str(venv_python), "-c", import_stmt], env)
+
+        if spec.launcher_name and spec.launcher_module:
+            _write_engine_launcher(venv_bin, spec.launcher_name, spec.launcher_module, trusted_tools_root)
 
         record_progress("verify", f"Verifying {spec.name} CLI executables")
         found_bin = _find_in_dir(venv_bin, spec.executables)
@@ -436,7 +625,8 @@ def install_engine(
                 f"Installed {spec.name}, but none of the expected executables ({', '.join(spec.executables)}) were found.",
             )
 
-        version = _probe_installed_package_version(venv_python, pkg_spec, env)
+        version_target = install_packages[0] if install_packages else pkg_spec
+        version = _probe_installed_package_version(venv_python, version_target, env)
         atomic_write_json(
             staging_root / ".installed.json",
             {

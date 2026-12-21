@@ -5,13 +5,72 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
+	if explicit != nil {
+		return explicit
+	}
+	trimmed := strings.TrimSpace(stateDirectory)
+	if trimmed == "" {
+		return nil
+	}
+	arbiter := sharedArbiter
+	if arbiter == nil {
+		hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+		var llmCtrl multimodal.LLMController
+		if lib != nil {
+			if snapReader, ok := lib.(localModelSnapshotReader); ok {
+				llmCtrl = multimodal.NewSnapshotLLMController(
+					snapReader.Snapshot,
+					func(ctx context.Context, modelID string) error {
+						refusal, answered := lib.Act(ctx, localmodels.Action{
+							Name:  localmodels.ActionUnload,
+							Model: modelID,
+						}, time.Now().Add(multimodal.DefaultUnloadTimeout))
+						if !answered {
+							return errors.New("unload local LLM timed out")
+						}
+						if refusal != nil {
+							return errors.New(refusal.Code)
+						}
+						return nil
+					},
+				)
+			}
+		}
+		arbiter = multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes:     hostTotal,
+			HostMetalWorkingSetBytes: hostMetal,
+			PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
+			LLM:                      llmCtrl,
+		})
+	}
+	var pyResolver func() string
+	if lib != nil {
+		if pp, ok := lib.(localModelPythonProvider); ok {
+			pyResolver = pp.ManagedPythonPath
+		}
+	}
+	provider, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
+		StateDirectory: trimmed,
+		PythonResolver: pyResolver,
+		Arbiter:        arbiter,
+	})
+	if err != nil {
+		slog.Warn("local_speech.audio_provider_init_failed", "error", err)
+		return nil
+	}
+	return provider
+}
 
 // serviceFeatureLocalVoiceAsr in runner.welcome's service_features says the
 // Agent Service accepts runner.local_speech snapshots and sends
@@ -36,11 +95,16 @@ type LocalSpeechLibrary interface {
 func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
 	d.localSpeechMu.Lock()
 	defer d.localSpeechMu.Unlock()
+	baseCopy := snapshot
+	d.lastSpeechBase = &baseCopy
 	d.connectionMu.Lock()
 	stream := d.localSpeechStream
 	d.connectionMu.Unlock()
 	if stream == nil {
 		return
+	}
+	if d.audioProvider != nil {
+		snapshot = d.audioProvider.MergeSpeechSnapshot(context.Background(), snapshot)
 	}
 	if !d.localSpeechForwardCompat.Load() {
 		snapshot = downgradeLocalSpeechSnapshot(snapshot)
@@ -69,6 +133,25 @@ func (d *Daemon) PublishLocalSpeech(snapshot wire.LocalSpeechSnapshot) {
 	if err != nil {
 		slog.Warn("local_speech.snapshot_not_sent", "revision", d.localSpeechRevision, "error", err)
 	}
+}
+
+func (d *Daemon) republishMergedLocalSpeech() {
+	if d == nil {
+		return
+	}
+	d.localSpeechMu.Lock()
+	var base wire.LocalSpeechSnapshot
+	if d.lastSpeechBase != nil {
+		base = *d.lastSpeechBase
+	} else {
+		base = wire.LocalSpeechSnapshot{
+			Available:  false,
+			ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			Models:     []wire.LocalSpeechModel{},
+		}
+	}
+	d.localSpeechMu.Unlock()
+	d.PublishLocalSpeech(base)
 }
 
 func downgradeLocalSpeechSnapshot(snapshot wire.LocalSpeechSnapshot) wire.LocalSpeechSnapshot {
@@ -138,8 +221,22 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 	case !d.acceptsLocalSpeech(stream):
 		slog.Warn("local_speech.command_rejected", "reason", "service_features", "action", request.Action)
 		refusal = &wire.LocalSpeechActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the Agent Service did not announce local_voice_asr on this connection"}
-	case d.localSpeech == nil:
+	case d.audioProvider != nil && multimodal.IsAudioSpeechModelID(action.Model):
+		slog.Info("local_speech.audio_provider_command_received", "action", action.Name, "model", action.Model)
+		var answered bool
+		refusal, answered = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+		if !answered {
+			slog.Info("local_speech.answer_missed_deadline", "action", action.Name, "model", action.Model)
+			return nil
+		}
+	case d.localSpeech == nil && d.audioProvider == nil:
 		refusal = &wire.LocalSpeechActionRefusal{Code: localmodels.CodeToolNotInstalled}
+	case d.localSpeech == nil && d.audioProvider != nil:
+		var answered bool
+		refusal, answered = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+		if !answered {
+			return nil
+		}
 	default:
 		slog.Info("local_speech.command_received", "action", action.Name, "model", action.Model)
 		var answered bool
@@ -147,6 +244,20 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 		if !answered {
 			slog.Info("local_speech.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
+		}
+		if d.audioProvider != nil && refusal == nil {
+			switch action.Name {
+			case localmodels.SpeechActionRefresh:
+				_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+			case localmodels.SpeechActionConfigure:
+				_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+			case localmodels.SpeechActionUnload:
+				// Only unload lx-* ASR models on a global speech unload (empty target);
+				// targeting a specific upstream model never touches lx-* workers.
+				if strings.TrimSpace(action.Model) == "" {
+					_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+				}
+			}
 		}
 	}
 	route := protocol.EventCapabilityLocalSpeechActionAccepted
@@ -248,24 +359,31 @@ func (d *Daemon) handleLocalAsrTranscribeCommand(ctx context.Context, stream tra
 		})
 	}
 
+	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleSpeechTranscribe(request.ModelID)
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
 		return sendFailed("OWNER_MISMATCH", "the command does not name this Computer's owner", false)
 	case !d.acceptsLocalSpeech(stream):
 		return sendFailed("LOCAL_VOICE_ASR_UNSUPPORTED", "the Agent Service did not announce local_voice_asr on this connection", false)
-	case d.localSpeech == nil:
+	case !useAudioProvider && d.localSpeech == nil:
 		return sendFailed(localmodels.CodeToolNotInstalled, "localmodels tool is not installed", false)
 	}
 
 	runCtx, cancel := context.WithDeadline(ctx, expiresAt)
 	defer cancel()
-	result, err := d.localSpeech.Transcribe(runCtx, localmodels.SpeechTranscribeRequest{
+	transcribeReq := localmodels.SpeechTranscribeRequest{
 		ModelID:           request.ModelID,
 		Language:          request.Language,
 		UseGPU:            request.UseGpu,
 		KeepLoadedSeconds: request.KeepLoadedSeconds,
 		AudioWavBase64:    request.AudioWavBase64,
-	})
+	}
+	var result localmodels.SpeechTranscribeResult
+	if useAudioProvider {
+		result, err = d.audioProvider.Transcribe(runCtx, transcribeReq)
+	} else {
+		result, err = d.localSpeech.Transcribe(runCtx, transcribeReq)
+	}
 	if err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !expiresAt.After(time.Now()) {
 			return nil

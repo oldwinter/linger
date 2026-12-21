@@ -3950,6 +3950,7 @@ export interface components {
         | "local_media_status"
         | "local_media_models"
         | "local_media_manage"
+        | "local_ocr"
         | "hardware_accel_get"
         | "hardware_accel_set"
         | "local_benchmark_start"

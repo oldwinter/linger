@@ -290,6 +290,7 @@ export type BoundInboundIntent =
       readonly stepIndex?: number;
     }
   | BoundReactionInboundIntent
+  | { readonly kind: "command" }
   | {
       readonly kind: "chat";
     };
@@ -311,7 +312,9 @@ export function parseInboundIntents(
       typeof item.externalId === "string" ? item.externalId.trim() : "";
     if (!externalId || !isRecord(item.intent)) continue;
     const rawIntent = item.intent;
-    if (rawIntent.kind === "chat") {
+    if (rawIntent.kind === "command") {
+      map.set(externalId, { kind: "command" });
+    } else if (rawIntent.kind === "chat") {
       map.set(externalId, { kind: "chat" });
     } else if (rawIntent.kind === "card") {
       const decisionId =

@@ -11,6 +11,11 @@ import {
   SettingsCard,
   SettingsSection,
 } from "@/features/settings/settings-ui";
+import { localModelsVoiceEnginesMessages as ve } from "@/features/local-models/multi-angle/voice-engines.messages";
+import {
+  formatPhase3TtsVoiceLabel,
+  hasBilingualTtsPreview,
+} from "@/features/local-models/multi-angle/voice-models-enhanced";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -506,6 +511,11 @@ export function VoiceTtsSection({
     tenantId,
   ]);
 
+  const bilingualPreview = hasBilingualTtsPreview(library.selectedModel?.id);
+  const previewSampleText = bilingualPreview
+    ? t(ve.bilingualPreviewSample)
+    : t(m.ttsPreviewSample);
+
   const staticPreviewUrl = staticTtsPreviewUrl(
     library.selectedModel?.id,
     activeLocalVoiceId,
@@ -545,7 +555,7 @@ export function VoiceTtsSection({
         speed: savedSpeed,
         ...(staticPreviewUrl ? { staticPreviewUrl } : {}),
         tenantId,
-        text: t(m.ttsPreviewSample),
+        text: previewSampleText,
         voice: voiceParam,
         volume: savedVolume,
       });
@@ -626,7 +636,9 @@ export function VoiceTtsSection({
                       device: playback.device.toUpperCase(),
                     })
                   : t(m.ttsPreviewPlaying)
-              : undefined
+              : bilingualPreview
+                ? t(ve.bilingualPreviewHint, { sample: previewSampleText })
+                : undefined
           }
           footer={
             previewError || showCloneReminder ? (
@@ -694,13 +706,15 @@ export function VoiceTtsSection({
               ) : (
                 localVoices.map((voice) => (
                   <SelectItem key={voice.id} value={voice.id}>
-                    {formatTtsVoiceLabel(voice)}
+                    {formatPhase3TtsVoiceLabel(voice, t) ??
+                      formatTtsVoiceLabel(voice)}
                   </SelectItem>
                 ))
               )}
             </Select>
           </div>
           <Button
+            data-voice-bilingual-preview={bilingualPreview ? "true" : "false"}
             disabled={!canPreview && playback.status === "idle"}
             onClick={() => void handleTogglePreview()}
             size="compact"
@@ -713,7 +727,9 @@ export function VoiceTtsSection({
             />
             <span>
               {playback.status === "idle"
-                ? t(m.ttsPreviewAction)
+                ? bilingualPreview
+                  ? t(ve.bilingualPreviewAction)
+                  : t(m.ttsPreviewAction)
                 : t(m.ttsPreviewStop)}
             </span>
           </Button>

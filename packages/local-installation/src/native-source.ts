@@ -2326,17 +2326,18 @@ async function runNativeSource(
             options.daemonStateDirectory,
             env,
           );
+        const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+          options.daemonStateDirectory,
+          env,
+        );
         const nodeServicesSettings = JSON.stringify({
           ...shared,
           ...proxied,
           ...(memoryLocalOmlxDescriptorFile
             ? { memoryLocalOmlxDescriptorFile }
             : {}),
+          ...(localMediaGatewayFile ? { localMediaGatewayFile } : {}),
         });
-        const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
-          options.daemonStateDirectory,
-          env,
-        );
         // TeamHub also restarts for a new identity key or search-tools state;
         // the digest keeps the key itself out of the process record.
         const buildTeamhubSettings = () =>
@@ -2544,6 +2545,12 @@ async function runNativeSource(
                         ? {
                             MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE:
                               memoryLocalOmlxDescriptorFile,
+                          }
+                        : {}),
+                      ...(localMediaGatewayFile
+                        ? {
+                            TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE:
+                              localMediaGatewayFile,
                           }
                         : {}),
                     }
@@ -3766,11 +3773,19 @@ export async function switchNativeRelease(
       }
 
       if (nsCmd) {
+        const nsMergedEnv = {
+          ...baseEnv,
+          ...nsCmd.env,
+        };
         const memoryLocalOmlxDescriptorFile =
-          resolveMemoryLocalOMLXDescriptorFile(options.daemonStateDirectory, {
-            ...baseEnv,
-            ...nsCmd.env,
-          });
+          resolveMemoryLocalOMLXDescriptorFile(
+            options.daemonStateDirectory,
+            nsMergedEnv,
+          );
+        const nsLocalMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+          options.daemonStateDirectory,
+          nsMergedEnv,
+        );
         const nodeExecutable = existsSync(nsCmd.command)
           ? nsCmd.command
           : process.execPath;
@@ -3793,6 +3808,11 @@ export async function switchNativeRelease(
                     memoryLocalOmlxDescriptorFile,
                 }
               : {}),
+            ...(nsLocalMediaGatewayFile
+              ? {
+                  TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: nsLocalMediaGatewayFile,
+                }
+              : {}),
           },
           redactions: identityKey ? [identityKey] : [],
           signal,
@@ -3803,6 +3823,9 @@ export async function switchNativeRelease(
             proxy: proxyEnv.HTTPS_PROXY ?? "",
             ...(memoryLocalOmlxDescriptorFile
               ? { memoryLocalOmlxDescriptorFile }
+              : {}),
+            ...(nsLocalMediaGatewayFile
+              ? { localMediaGatewayFile: nsLocalMediaGatewayFile }
               : {}),
           }),
           restartOnConfigurationChange: true,
@@ -4124,12 +4147,21 @@ async function restoreBaselineServicesLocked(
           options.daemonStateDirectory,
           baselineEnv,
         );
+      const nsLocalMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+        options.daemonStateDirectory,
+        baselineEnv,
+      );
       const nsEnv: NodeJS.ProcessEnv = {
         ...baselineEnv,
         ...proxyEnv,
         ...(memoryLocalOmlxDescriptorFile
           ? {
               MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE: memoryLocalOmlxDescriptorFile,
+            }
+          : {}),
+        ...(nsLocalMediaGatewayFile
+          ? {
+              TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: nsLocalMediaGatewayFile,
             }
           : {}),
       };

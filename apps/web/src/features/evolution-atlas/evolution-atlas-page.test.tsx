@@ -75,7 +75,7 @@ describe("EvolutionAtlasPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders v0.11.0 Genesis telemetry with interactive v0.6.0–v0.11.0 ticks and starts with desktop inspector collapsed", () => {
+  it("renders v0.12.0 Genesis telemetry with interactive v0.6.0–v0.12.0 ticks and starts with desktop inspector collapsed", () => {
     expect(hasUnseenEvolutionPulse()).toBe(true);
 
     renderAtlas();
@@ -94,7 +94,7 @@ describe("EvolutionAtlasPage", () => {
     );
     expect(strip).toHaveTextContent(String(GENESIS_TELEMETRY.upstreamSyncs));
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      "v0.11.0 · NOW",
+      "v0.12.0 · NOW",
     );
 
     // Intermediate minor releases are never skipped and are keyboard-reachable buttons
@@ -106,6 +106,7 @@ describe("EvolutionAtlasPage", () => {
       "v0.9.0",
       "v0.10.0",
       "v0.11.0",
+      "v0.12.0",
     ]) {
       const tick = screen.getByTestId(`evolution-spine-tick-${label}`);
       expect(tick).toHaveAttribute("role", "button");
@@ -205,7 +206,7 @@ describe("EvolutionAtlasPage", () => {
     ).toBe("collapsed");
   });
 
-  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0/v0.10.0/v0.11.0", () => {
+  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0–v0.12.0", () => {
     renderAtlas();
 
     const desktopCraft = screen.getByTestId("epoch-section-desktop-craft");
@@ -272,6 +273,20 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
     expect(v11ScrollSpy).toHaveBeenCalled();
     expect(v11Node).toHaveAttribute("data-selected", "true");
+
+    const v12Node = screen.getByTestId(
+      "atlas-node-local-models-voice-gateway-v012",
+    );
+    const v12ScrollSpy = vi.fn();
+    v12Node.scrollIntoView = v12ScrollSpy;
+    Object.defineProperty(v12Node, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.12.0"));
+    expect(v12ScrollSpy).toHaveBeenCalled();
+    expect(v12Node).toHaveAttribute("data-selected", "true");
   });
 
   it("tracks dynamic running desktop and app-bundle versions on the genesis ruler and focuses the latest Era IV node for unmapped future versions (#1676)", async () => {
@@ -283,35 +298,35 @@ describe("EvolutionAtlasPage", () => {
     };
     const previous = win.lingerDesktop;
     win.lingerDesktop = {
-      version: "0.11.0",
+      version: "0.12.0",
       update: {
-        getInfo: vi.fn(async () => ({ appVersion: "0.12.0" })),
+        getInfo: vi.fn(async () => ({ appVersion: "0.13.0" })),
       },
     };
     try {
       renderAtlas();
       expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-        "v0.11.0 · NOW",
+        "v0.12.0 · NOW",
       );
       await vi.waitFor(() => {
         expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-          "v0.12.0 · NOW",
+          "v0.13.0 · NOW",
         );
       });
-      expect(
-        screen.getByTestId("evolution-spine-tick-v0.9.0"),
-      ).toBeInTheDocument();
       expect(
         screen.getByTestId("evolution-spine-tick-v0.10.0"),
       ).toBeInTheDocument();
       expect(
         screen.getByTestId("evolution-spine-tick-v0.11.0"),
       ).toBeInTheDocument();
-
-      // Clicking unmapped future v0.12.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.12.0"));
       expect(
-        screen.getByTestId("atlas-node-cloud-passthrough-concurrency-v011"),
+        screen.getByTestId("evolution-spine-tick-v0.12.0"),
+      ).toBeInTheDocument();
+
+      // Clicking unmapped future v0.13.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
+      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.13.0"));
+      expect(
+        screen.getByTestId("atlas-node-point-chat-shield-region-auto-v012"),
       ).toHaveAttribute("data-selected", "true");
       expect(
         screen.getByTestId("atlas-node-network-activity-telemetry"),
@@ -403,13 +418,13 @@ describe("EvolutionAtlasPage", () => {
   it("converges empty-search reset buttons and keeps card accessible names free of duplicated version text", () => {
     renderAtlas();
 
-    // Recent delta card accessible name does not duplicate version (e.g. "v0.10.0 v0.10.0")
-    const v10Card = screen.getByTestId(
-      "atlas-node-horizon-phase2-resource-manager",
+    // Recent delta card accessible name does not duplicate version (e.g. "v0.12.0 v0.12.0")
+    const v12Card = screen.getByTestId(
+      "atlas-node-local-models-voice-gateway-v012",
     );
-    expect(v10Card.textContent).not.toMatch(/v0\.10\.0\s+v0\.10\.0/u);
+    expect(v12Card.textContent).not.toMatch(/v0\.12\.0\s+v0\.12\.0/u);
     expect(
-      screen.getByTestId("atlas-delta-dot-horizon-phase2-resource-manager"),
+      screen.getByTestId("atlas-delta-dot-local-models-voice-gateway-v012"),
     ).toHaveAttribute("aria-hidden", "true");
 
     // Search with no matches shows a single reset CTA in the empty state + dedicated Clear search icon
@@ -448,15 +463,18 @@ describe("EvolutionAtlasPage", () => {
       screen.queryByTestId("atlas-node-living-wiki-diff"),
     ).not.toBeInTheDocument();
 
-    // Toggle Recent pulse filter -> shows v0.10.0 / v0.11.0 milestones, hides v0.9.0 & v0.8.0
+    // Toggle Recent pulse filter -> shows v0.11.0 / v0.12.0 milestones, hides v0.10.0 & v0.9.0
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByTestId("evolution-filter-delta"));
+    expect(
+      screen.getByTestId("atlas-node-local-models-voice-gateway-v012"),
+    ).toBeInTheDocument();
     expect(
       screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
     ).toBeInTheDocument();
     expect(
-      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("atlas-node-horizon-phase2-resource-manager"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("atlas-node-personal-suite-plan-a-v09"),
     ).not.toBeInTheDocument();
@@ -610,16 +628,16 @@ describe("EvolutionAtlasPage", () => {
     await setLanguage("zh-CN");
     renderAtlas();
 
-    // 1) zh-CN renders localized page chrome and shipped v0.10.0 / v0.11.0 milestones without hardcoded English Horizon labels
+    // 1) zh-CN renders localized page chrome and shipped v0.11.0 / v0.12.0 milestones without hardcoded English Horizon labels
     const pageText =
       screen.getByTestId("evolution-atlas-page").textContent ?? "";
     expect(pageText).not.toContain("Open PRs");
     expect(pageText).not.toContain("Upcoming");
     expect(pageText).toContain(
-      zhCN.evolutionAtlas.node_horizon_phase2_resource_manager_title,
+      zhCN.evolutionAtlas.node_ios_swift_android_local_v011_title,
     );
     expect(pageText).toContain(
-      zhCN.evolutionAtlas.node_ios_swift_android_local_v011_title,
+      zhCN.evolutionAtlas.node_local_models_voice_gateway_v012_title,
     );
 
     // 2) Genesis SVG sits in an overflow-x-auto wrapper with readable min-width

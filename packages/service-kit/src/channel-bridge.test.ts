@@ -14,9 +14,22 @@ import {
   isReachableExternalUrl,
   matchQuotedRoomMessage,
   parseAtxHeading,
+  parseChannelRunCommand,
   parseNumberedAnswer,
   readBoundedBytes,
 } from "./channel-bridge.js";
+
+describe("Telegram run command suffixes", () => {
+  it.each([
+    { telegram: true },
+    { telegram: true, username: "" },
+    { telegram: true, username: "  " },
+  ])("requires a known username for a suffix with %o", (bot) => {
+    expect(parseChannelRunCommand("/stop@other_bot", bot)).toBeUndefined();
+    expect(parseChannelRunCommand("/status@other_bot", bot)).toBeUndefined();
+    expect(parseChannelRunCommand("/stop", bot)).toBe("stop");
+  });
+});
 
 describe("channelPlainText", () => {
   it("strips markdown markers while preserving code and links", () => {

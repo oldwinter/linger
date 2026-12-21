@@ -75,8 +75,41 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if len(initial.Engines) != 3 || len(initial.Models) != 5 {
-		t.Fatalf("unexpected catalog counts: engines=%d models=%d", len(initial.Engines), len(initial.Models))
+	wantEngines := []string{"omlx", "mflux", "mlx-video", ONNXEngineID, "sherpa-onnx", "mlx-audio"}
+	wantModels := []string{
+		"qwen3-embedding-0.6b",
+		"qwen3-reranker-0.6b",
+		"flux2-klein-4b",
+		"z-image-turbo",
+		"wan2.1-t2v-1.3b",
+		ONNXModelEmbeddingID,
+		ONNXModelRerankerID,
+		ONNXModelOCRID,
+		"lx-kokoro-v1.1-multi",
+		"lx-funasr-nano-int8",
+		"lx-qwen3-asr-1.7b-8bit",
+		"lx-qwen3-tts-0.6b-customvoice",
+	}
+	if len(initial.Engines) != len(wantEngines) || len(initial.Models) != len(wantModels) {
+		t.Fatalf("unexpected catalog counts: engines=%d (want %d) models=%d (want %d)", len(initial.Engines), len(wantEngines), len(initial.Models), len(wantModels))
+	}
+	gotEngines := make(map[string]bool, len(initial.Engines))
+	for _, e := range initial.Engines {
+		gotEngines[e.ID] = true
+	}
+	for _, id := range wantEngines {
+		if !gotEngines[id] {
+			t.Fatalf("missing expected engine %q in catalog", id)
+		}
+	}
+	gotModels := make(map[string]bool, len(initial.Models))
+	for _, m := range initial.Models {
+		gotModels[m.ID] = true
+	}
+	for _, id := range wantModels {
+		if !gotModels[id] {
+			t.Fatalf("missing expected model %q in catalog", id)
+		}
 	}
 
 	if _, err := mgr.Act(ctx, ManagerActionRequest{

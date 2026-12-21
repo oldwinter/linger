@@ -46,11 +46,13 @@ import {
   formatCompactFutureTime,
   formatCompactRelativeTime,
 } from "./agent-task-sidebar-model";
+import { agentTaskSidebarArchivedMessages as am } from "./agent-task-sidebar-archived.messages";
 import { agentTaskSidebarMessages as m } from "./agent-task-sidebar.messages";
 
 interface AgentTaskAutomationsSectionProps {
   agentActorId?: string;
   agentName: string;
+  assistantArchived?: boolean;
   isDirectRoom: boolean;
   mentionOptions: readonly TeamHubActorRef[];
   nowMs: number;
@@ -75,6 +77,7 @@ function safeTrim(value: unknown): string {
 export function AgentTaskAutomationsSection({
   agentActorId,
   agentName,
+  assistantArchived = false,
   isDirectRoom,
   mentionOptions,
   nowMs,
@@ -91,6 +94,22 @@ export function AgentTaskAutomationsSection({
     null | "new" | TeamHubScheduledRoutine
   >(null);
   const [createSessionKey, setCreateSessionKey] = useState(0);
+
+  // Clear open routine dialog / editing target when the room becomes archived
+  // or switches rooms so restoring later never ghost-reopens a stale dialog.
+  const [prevDialogScope, setPrevDialogScope] = useState({
+    roomArchived,
+    roomId,
+  });
+  if (
+    prevDialogScope.roomArchived !== roomArchived ||
+    prevDialogScope.roomId !== roomId
+  ) {
+    setPrevDialogScope({ roomArchived, roomId });
+    if (roomArchived || prevDialogScope.roomId !== roomId) {
+      setDialogTarget(null);
+    }
+  }
 
   const memoryQuery = useQuery({
     ...agentMemoryQueryOptions(client, tenantId, agentActorId ?? ""),
@@ -179,7 +198,9 @@ export function AgentTaskAutomationsSection({
     ? t(m.tidyMemoryUpdated, {
         when: formatCompactRelativeTime(memoryUpdatedAt, nowMs, locale),
       })
-    : t(m.tidyMemoryAutoBadge);
+    : assistantArchived
+      ? t(m.routinePaused)
+      : t(m.tidyMemoryAutoBadge);
 
   return (
     <section
@@ -217,8 +238,13 @@ export function AgentTaskAutomationsSection({
             aria-label={t(m.tidyMemoryOpenLabel)}
             className="group/row flex min-h-7 w-full items-center gap-2 rounded-sm px-2 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             data-testid="agent-tidy-memory-row"
+            data-voice-risk="never"
             onClick={onOpenMemory}
-            title={t(m.tidyMemoryNightly)}
+            title={t(
+              assistantArchived
+                ? am.tidyMemoryArchivedHint
+                : m.tidyMemoryNightly,
+            )}
             type="button"
           >
             <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
@@ -251,17 +277,25 @@ export function AgentTaskAutomationsSection({
             safeTrim(routine.name) ||
             (listener ? listenerApp : safeTrim(routine.instruction)) ||
             (scheduled ? safeTrim(routine.cadence?.kind) : "");
-          const nextLabel = !routine.enabled
-            ? t(m.routinePaused)
-            : listener || isEventListener
-              ? t(m.routineListenerWatching)
-              : isPrWatch
-                ? t(m.routinePrWatchBadge)
-                : routine.next_run_at
-                  ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
-                  : isWait && routine.cadence?.wait_event_source
-                    ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
-                    : "";
+          const nextLabel =
+            roomArchived || !routine.enabled
+              ? t(m.routinePaused)
+              : listener || isEventListener
+                ? t(m.routineListenerWatching)
+                : isPrWatch
+                  ? t(m.routinePrWatchBadge)
+                  : routine.next_run_at
+                    ? formatCompactFutureTime(
+                        routine.next_run_at,
+                        nowMs,
+                        locale,
+                      )
+                    : isWait && routine.cadence?.wait_event_source
+                      ? waitEventSourceLabel(
+                          routine.cadence.wait_event_source,
+                          t,
+                        )
+                      : "";
           const editable =
             !roomArchived && scheduled && isEditableRoutine(routine);
           const isRrule = scheduled && routine.cadence?.kind === "rrule";
@@ -316,7 +350,7 @@ export function AgentTaskAutomationsSection({
                 <span
                   className={cn(
                     "min-w-0 flex-1 truncate text-[13px] leading-5",
-                    routine.enabled
+                    routine.enabled && !roomArchived
                       ? "text-foreground"
                       : "text-muted-foreground",
                   )}
@@ -372,14 +406,22 @@ export function AgentTaskAutomationsSection({
             )}
             data-testid="agent-automations-empty-prompt"
           >
-            {isDirectRoom
-              ? t(m.automationsEmptyPrompt, { name: agentName })
-              : t(rm.emptyTitle)}
+            {roomArchived
+              ? assistantArchived
+                ? t(am.automationsArchivedAssistantEmptyPrompt, {
+                    name: agentName,
+                  })
+                : isDirectRoom
+                  ? t(am.automationsArchivedConversationEmptyPrompt)
+                  : t(am.automationsArchivedRoomEmptyPrompt)
+              : isDirectRoom
+                ? t(m.automationsEmptyPrompt, { name: agentName })
+                : t(rm.emptyTitle)}
           </p>
         ) : null}
       </div>
 
-      {dialogTarget ? (
+      {dialogTarget && !roomArchived ? (
         <RoutineDialog
           agentScoped={Boolean(agentActorId)}
           client={client}

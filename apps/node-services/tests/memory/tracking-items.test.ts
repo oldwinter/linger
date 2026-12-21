@@ -1,6 +1,10 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { promptRoot } from "../../src/memory/paths.js";
 import { MAX_PART_CHARS } from "../../src/memory/session-parts.js";
 import {
+  normalizeTrackingOutput,
   refreshPocketNoteTrackingItems,
   trackingSessionPath,
   updateTrackingItems,
@@ -454,5 +458,183 @@ describe("daytime Pocket Note refresh", () => {
       },
     );
     expect(phases).toEqual(["extract", "reconcile"]);
+  });
+
+  it("sanitizes XML tool-call leaks, coerces N/A due fields to null, and validates tracking_extract", async () => {
+    const prompt = await fs.readFile(
+      path.join(promptRoot, "tracking", "tracking-items.md"),
+      "utf8",
+    );
+    expect(prompt).toContain("zero XML tool tags");
+    expect(prompt).toContain('{"create":[]}');
+
+    const normalized = normalizeTrackingOutput(
+      {
+        create: [
+          {
+            kind: "todo",
+            content:
+              'Send pricing to Alice."}</arg_value></tool_call><tool_call>{',
+            due_at: "N/A",
+            due_text: "N/A",
+            source_ref: "S1",
+          },
+        ],
+      },
+      "tracking_extract",
+    );
+    expect(normalized).toEqual({
+      create: [
+        {
+          kind: "todo",
+          content: "Send pricing to Alice.",
+          due_at: null,
+          due_text: null,
+          source_ref: "S1",
+        },
+      ],
+    });
+
+    const { store, apply } = setup();
+    let extractValidator:
+      | ((
+          output: Record<string, unknown>,
+        ) => string | undefined | Promise<string | undefined>)
+      | undefined;
+    await updateTrackingItems(
+      input,
+      store,
+      async ({ user, normalize, validate }) => {
+        const req = JSON.parse(user) as { phase: string };
+        if (req.phase === "extract") {
+          extractValidator = validate;
+          const raw = {
+            create: [
+              {
+                kind: "todo",
+                content: "Send pricing}</arg_value></tool_call>{",
+                due_at: "N/A",
+                due_text: "",
+                source_ref: "S1",
+              },
+            ],
+          };
+          return normalize ? normalize(raw) : raw;
+        }
+        return { matched: [], update: [] };
+      },
+    );
+    expect(extractValidator).toBeDefined();
+    expect(
+      await extractValidator!({
+        create: [{ ...fields, source_ref: "S9" }],
+      }),
+    ).toContain("Unknown Tracking Item source");
+    expect(apply).toHaveBeenCalledWith(
+      owner,
+      expect.objectContaining({
+        create: [
+          expect.objectContaining({
+            content: "Send pricing",
+            due_at: null,
+            due_text: null,
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("rejects non-existent calendar days in due_at and stores valid leap days as UTC", async () => {
+    for (const dueAt of [
+      "2026-04-31T09:00:00+08:00",
+      "2026-02-29T09:00:00Z",
+      "2026-06-01T99:99:99+99:99",
+    ]) {
+      const { store, apply } = setup();
+      await expect(
+        updateTrackingItems(input, store, async () => ({
+          create: [{ ...fields, due_at: dueAt }],
+        })),
+      ).rejects.toThrow("Tracking Item due_at is not an ISO time");
+      expect(apply).not.toHaveBeenCalled();
+    }
+
+    const { store, apply } = setup();
+    await updateTrackingItems(input, store, async ({ user }) =>
+      JSON.parse(user).phase === "extract"
+        ? { create: [{ ...fields, due_at: "2028-02-29T09:00:00+08:00" }] }
+        : { matched: [], update: [] },
+    );
+    expect(apply.mock.calls[0]![1].create).toEqual([
+      expect.objectContaining({ due_at: "2028-02-29T01:00:00.000Z" }),
+    ]);
+  });
+
+  it("never sanitizes retract IDs, source_ref, kind, or due_at control fields", async () => {
+    const kept = noteItem(1, "Send pricing");
+    const removed = noteItem(2, "Book dentist");
+    // Retract IDs with leaked XML tags must stay untouched so validation rejects them.
+    expect(
+      normalizeTrackingOutput(
+        { retract: [`${removed.id}</arg_value></tool_call>`] },
+        "tracking_retract",
+      ),
+    ).toEqual({ retract: [`${removed.id}</arg_value></tool_call>`] });
+
+    let retractValidator:
+      | ((
+          output: Record<string, unknown>,
+        ) => string | undefined | Promise<string | undefined>)
+      | undefined;
+    const { store } = setup([kept, removed]);
+    await refreshPocketNoteTrackingItems(
+      refresh("- Send pricing"),
+      store,
+      async ({ user, normalize, validate }) => {
+        const req = JSON.parse(user) as { phase: string };
+        if (req.phase === "retract") {
+          retractValidator = validate;
+          const polluted = {
+            retract: [`${removed.id}</arg_value></tool_call>`],
+          };
+          const normalized = normalize ? normalize(polluted) : polluted;
+          expect(await validate?.(normalized)).toContain(
+            "unknown retract item id",
+          );
+          return { retract: [] };
+        }
+        return req.phase === "extract"
+          ? { create: [] }
+          : { matched: [], update: [] };
+      },
+    );
+    expect(retractValidator).toBeDefined();
+
+    // source_ref, kind, and due_at are also never sanitized into valid values.
+    const pollutedExtract = normalizeTrackingOutput(
+      {
+        create: [
+          {
+            kind: "todo</arg_value></tool_call>",
+            content: "Send pricing",
+            due_at: "2026-10-18T10:00:00Z</arg_value></tool_call>",
+            due_text: null,
+            source_ref: "S1</arg_value></tool_call>",
+          },
+        ],
+      },
+      "tracking_extract",
+    );
+    expect(pollutedExtract).toEqual({
+      create: [
+        {
+          kind: "todo</arg_value></tool_call>",
+          content: "Send pricing",
+          due_at: "2026-10-18T10:00:00Z</arg_value></tool_call>",
+          due_text: null,
+          source_ref: "S1</arg_value></tool_call>",
+        },
+      ],
+    });
   });
 });

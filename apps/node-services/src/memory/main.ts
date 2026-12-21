@@ -15,7 +15,8 @@ import { rebuildHoldsOwner, runRebuildStep } from "./rebuild.js";
 import { setMemoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import { SessionTriggerMonitor } from "./session-triggers.js";
 import { startMemoryServer } from "./server.js";
-import { runMemoryTask } from "./tasks.js";
+import { runMemoryTask, runNightlyWikiLintForSubject } from "./tasks.js";
+import { retryDueNightlyWikiLints } from "./nightly-wiki-lint.js";
 import {
   CHUNK_SYNC_INTERVAL_MS,
   createMemoryChunkIndexFromEnvironment,
@@ -37,6 +38,28 @@ import {
   type MemoryCompanionHealth,
 } from "../companion-health.js";
 import { type JsonLogger } from "@linger/service-kit/node";
+
+// enqueue tracks work for idle(). Let the scan finish so that later ticks
+// can admit newly due subjects even while another subject's lane is busy.
+export function createNightlyWikiLintLane(scheduler: MemoryScheduler) {
+  const queued = new Set<string>();
+  return (subject: string, work: () => Promise<void>) => {
+    if (scheduler.rebuildHolds().has(subject) || queued.has(subject)) return;
+    queued.add(subject);
+    void scheduler
+      .enqueue(async () => {
+        if (!scheduler.rebuildHolds().has(subject)) await work();
+      }, subject)
+      .catch(() => {
+        writeMemoryLog(
+          "memory_nightly_wiki_lint_dispatch_failed",
+          { memory_subject_key: subject },
+          "ERROR",
+        );
+      })
+      .finally(() => queued.delete(subject));
+  };
+}
 
 export async function startMemoryService({
   http,
@@ -83,12 +106,24 @@ export async function startMemoryService({
     (input, period, reason, isReady) =>
       scheduler.runTarget(input, period, reason, isReady),
   );
+  const lintShutdown = new AbortController();
   // The scheduler's one timer drives every periodic Memory pass.
   const periodic: MemoryPeriodicWork[] = [
     {
       name: "session_triggers",
       everyMs: MEMORY_SCHEDULER_FALLBACK_MS,
       run: (now) => triggers.poll(now),
+    },
+    {
+      name: "nightly_wiki_lint",
+      everyMs: MEMORY_SCHEDULER_FALLBACK_MS,
+      run: () =>
+        retryDueNightlyWikiLints(
+          config.dataRoot,
+          lintLane,
+          runNightlyWikiLintForSubject,
+          lintShutdown.signal,
+        ),
     },
     {
       name: "file_retention",
@@ -130,6 +165,7 @@ export async function startMemoryService({
             indexSessionRaw: (agentId) => chunkIndex.syncRawSources(agentId),
             rebuild: reason === "rebuild",
             nightly: reason === "hourly" && period.endsWith("T00"),
+            wikiLintSignal: lintShutdown.signal,
             subjectLane,
             // The scheduler's periodic report reconciliation retries a
             // failure, so a failed index does not fail the report task.
@@ -147,6 +183,7 @@ export async function startMemoryService({
     periodic,
     calendar,
   );
+  const lintLane = createNightlyWikiLintLane(scheduler);
   const indexHold = (agentId: string) => scheduler.rebuildHolds().has(agentId);
   chunkIndex.indexHold = indexHold;
   wikiIndex.indexHold = indexHold;
@@ -210,8 +247,12 @@ export async function startMemoryService({
       wikiIndex.clearOwner(subject.tenantId, subject.representedHumanActorId),
   });
 
-  const stop = async () => {
+  const stopping = () => {
+    lintShutdown.abort();
     scheduler.stop();
+  };
+  const stop = async () => {
+    stopping();
     await server.close();
     await scheduler.idle();
     await wikiIndex.close();
@@ -267,7 +308,7 @@ export async function startMemoryService({
     // stops before it; the scheduler runs only while the model call can be
     // there.
     started: () => scheduler.start(),
-    stopping: () => scheduler.stop(),
+    stopping,
     stop,
   };
 }

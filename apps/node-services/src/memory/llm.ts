@@ -8,6 +8,11 @@ import type {
   ModelChain,
   ModelChainSpec,
 } from "../runtime-model-call.js";
+import {
+  sanitizeStructuredOutput,
+  type SanitizeFieldContext,
+} from "../structured-output-sanitize.js";
+import { memoryLogger } from "./run-telemetry.js";
 
 let memoryModelCall: () => ModelCall | undefined = () => undefined;
 
@@ -19,6 +24,68 @@ export function setMemoryModelCall(source: () => ModelCall | undefined): void {
 
 interface MemoryModelDependencies {
   modelCall?: ModelCall;
+}
+
+function shouldSanitizeMemoryField(
+  schemaName: string,
+  { fieldPath, parent }: SanitizeFieldContext,
+): boolean {
+  if (schemaName === "tracking_extract") {
+    return /^create\[\d+\]\.(?:content|due_text)$/u.test(fieldPath);
+  }
+  if (schemaName === "tracking_reconcile") {
+    return /^update\[\d+\]\.(?:content|due_text)$/u.test(fieldPath);
+  }
+  if (schemaName === "user_memory_update") {
+    return (
+      fieldPath === "change_note" ||
+      (/^edits\[\d+\]\.text$/u.test(fieldPath) &&
+        (parent?.op === "add" || parent?.op === "replace"))
+    );
+  }
+  if (schemaName === "proactive_guideline_update") {
+    return (
+      fieldPath === "change_note" ||
+      /^specific\[\d+\]$/u.test(fieldPath) ||
+      /^clues\[\d+\]\.(?:matter|time)$/u.test(fieldPath)
+    );
+  }
+  if (schemaName === "memory_update") {
+    return (
+      /^files\[\d+\]\.content$/u.test(fieldPath) ||
+      fieldPath === "title" ||
+      fieldPath === "description" ||
+      /^daily_work\[\d+\]\.(?:topic|text)$/u.test(fieldPath) ||
+      /^(?:resolved_items|unresolved_items|changes_compared_to_yesterday|pattern)\[\d+\]$/u.test(
+        fieldPath,
+      ) ||
+      /^tomorrow_focus\[\d+\]\.text$/u.test(fieldPath)
+    );
+  }
+  return false;
+}
+
+function sanitizeMemoryOutput(
+  schemaName: string,
+  output: Record<string, unknown>,
+): Record<string, unknown> {
+  if (schemaName === "tracking_retract") {
+    return output;
+  }
+  const sanitized = sanitizeStructuredOutput(output, {
+    shouldSanitize: (context) => shouldSanitizeMemoryField(schemaName, context),
+  });
+  if (sanitized.strippedCount > 0) {
+    memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
+      schemaName,
+      strippedCount: sanitized.strippedCount,
+      removedBytes: sanitized.removedBytes,
+      affectedFields: sanitized.affectedFields,
+      matchedTags: sanitized.matchedTags,
+      matchedTagCounts: sanitized.matchedTagCounts,
+    });
+  }
+  return sanitized.value;
 }
 
 /**
@@ -40,7 +107,10 @@ export async function runValidatedMemoryModelUpdate(
     } = {},
 ): Promise<string> {
   const write = (output: Record<string, unknown>) =>
-    fs.writeFile(artifacts.outputPath, `${JSON.stringify(output, null, 2)}\n`);
+    fs.writeFile(
+      artifacts.outputPath,
+      `${JSON.stringify(sanitizeMemoryOutput("memory_update", output), null, 2)}\n`,
+    );
   const output = await requestMemoryModel(
     {
       owner,
@@ -79,11 +149,16 @@ export async function requestMemoryStructuredOutput(
     schemaName: string;
     schema: Record<string, unknown>;
     reasoningEffort?: ModelCallEffort;
+    normalize?: ModelCallRequest["normalize"];
     validate?: ModelCallRequest["validate"];
   },
   dependencies: MemoryModelDependencies = {},
 ): Promise<Record<string, unknown>> {
-  return requestMemoryModel(
+  const normalize: NonNullable<ModelCallRequest["normalize"]> = (raw) => {
+    const cleaned = sanitizeMemoryOutput(request.schemaName, raw);
+    return request.normalize ? request.normalize(cleaned) : cleaned;
+  };
+  const output = await requestMemoryModel(
     {
       owner: request.owner,
       effort: request.reasoningEffort ?? "low",
@@ -91,10 +166,12 @@ export async function requestMemoryStructuredOutput(
       input: request.user,
       schemaName: request.schemaName,
       outputSchema: request.schema,
+      normalize,
       ...(request.validate ? { validate: request.validate } : {}),
     },
     dependencies,
   );
+  return sanitizeMemoryOutput(request.schemaName, output);
 }
 
 /** Runs a Memory flow that splits or corrects itself; see runMemoryModelChain. */

@@ -1448,6 +1448,75 @@ func (e InternalIMChannelOutboundEventEventType) Valid() bool {
 	}
 }
 
+// Defines values for InternalIMChannelRunCommandRequestCommand.
+const (
+	IMRunStatus InternalIMChannelRunCommandRequestCommand = "status"
+	IMRunStop   InternalIMChannelRunCommandRequestCommand = "stop"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunCommandRequestCommand enum.
+func (e InternalIMChannelRunCommandRequestCommand) Valid() bool {
+	switch e {
+	case IMRunStatus:
+		return true
+	case IMRunStop:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelRunSummaryPhase.
+const (
+	IMRunBackground InternalIMChannelRunSummaryPhase = "background"
+	IMRunQueued     InternalIMChannelRunSummaryPhase = "queued"
+	IMRunRunning    InternalIMChannelRunSummaryPhase = "running"
+	IMRunStarting   InternalIMChannelRunSummaryPhase = "starting"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunSummaryPhase enum.
+func (e InternalIMChannelRunSummaryPhase) Valid() bool {
+	switch e {
+	case IMRunBackground:
+		return true
+	case IMRunQueued:
+		return true
+	case IMRunRunning:
+		return true
+	case IMRunStarting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for InternalIMChannelRunSummaryStopStatus.
+const (
+	IMStopCanceled    InternalIMChannelRunSummaryStopStatus = "canceled"
+	IMStopRequested   InternalIMChannelRunSummaryStopStatus = "cancel_requested"
+	IMStopTerminal    InternalIMChannelRunSummaryStopStatus = "already_terminal"
+	IMStopUnavailable InternalIMChannelRunSummaryStopStatus = "unavailable"
+	IMStopUnconfirmed InternalIMChannelRunSummaryStopStatus = "unconfirmed"
+)
+
+// Valid indicates whether the value is a known member of the InternalIMChannelRunSummaryStopStatus enum.
+func (e InternalIMChannelRunSummaryStopStatus) Valid() bool {
+	switch e {
+	case IMStopCanceled:
+		return true
+	case IMStopRequested:
+		return true
+	case IMStopTerminal:
+		return true
+	case IMStopUnavailable:
+		return true
+	case IMStopUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelArchitecture.
 const (
 	LocalModelArchitectureDense LocalModelArchitecture = "dense"
@@ -5874,6 +5943,44 @@ type InternalIMChannelRecentMessages struct {
 	Items []InternalIMChannelRecentMessage `json:"items"`
 }
 
+// InternalIMChannelRunCommandRequest defines model for InternalIMChannelRunCommandRequest.
+type InternalIMChannelRunCommandRequest struct {
+	Command InternalIMChannelRunCommandRequestCommand `json:"command"`
+
+	// ExpectedRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ExpectedRoomId   *Id    `json:"expected_room_id,omitempty"`
+	SenderExternalId string `json:"sender_external_id"`
+
+	// SentAt UTC timestamp in RFC 3339 format with an explicit offset.
+	SentAt *Timestamp `json:"sent_at,omitempty"`
+}
+
+// InternalIMChannelRunCommandRequestCommand defines model for InternalIMChannelRunCommandRequest.Command.
+type InternalIMChannelRunCommandRequestCommand string
+
+// InternalIMChannelRunCommandResponse defines model for InternalIMChannelRunCommandResponse.
+type InternalIMChannelRunCommandResponse struct {
+	Runs []InternalIMChannelRunSummary `json:"runs"`
+}
+
+// InternalIMChannelRunSummary defines model for InternalIMChannelRunSummary.
+type InternalIMChannelRunSummary struct {
+	AgentName string `json:"agent_name"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp                              `json:"created_at"`
+	EventOrdinal int64                                  `json:"event_ordinal"`
+	Phase        InternalIMChannelRunSummaryPhase       `json:"phase"`
+	StopStatus   *InternalIMChannelRunSummaryStopStatus `json:"stop_status,omitempty"`
+	TotalTokens  *int64                                 `json:"total_tokens,omitempty"`
+}
+
+// InternalIMChannelRunSummaryPhase defines model for InternalIMChannelRunSummary.Phase.
+type InternalIMChannelRunSummaryPhase string
+
+// InternalIMChannelRunSummaryStopStatus defines model for InternalIMChannelRunSummary.StopStatus.
+type InternalIMChannelRunSummaryStopStatus string
+
 // InternalIMChannelStatusReport defines model for InternalIMChannelStatusReport.
 type InternalIMChannelStatusReport struct {
 	AdapterStatePatch *map[string]interface{} `json:"adapter_state_patch,omitempty"`
@@ -8552,6 +8659,9 @@ type DecideInternalIMChannelDecisionJSONRequestBody = InternalIMChannelDecisionR
 
 // IngestInternalIMChannelInboundJSONRequestBody defines body for IngestInternalIMChannelInbound for application/json ContentType.
 type IngestInternalIMChannelInboundJSONRequestBody = InternalIMChannelInboundRequest
+
+// ExecuteInternalIMChannelRunCommandJSONRequestBody defines body for ExecuteInternalIMChannelRunCommand for application/json ContentType.
+type ExecuteInternalIMChannelRunCommandJSONRequestBody = InternalIMChannelRunCommandRequest
 
 // ReportInternalIMChannelStatusJSONRequestBody defines body for ReportInternalIMChannelStatus for application/json ContentType.
 type ReportInternalIMChannelStatusJSONRequestBody = InternalIMChannelStatusReport

@@ -22,6 +22,7 @@ import { VoiceFailure } from "./voice-failure.js";
 import {
   chunkSpeechText,
   interSegmentPauseMs,
+  isWholeChunkSentenceTts,
   sanitizeTextForSpeech,
   softenAutoregressiveTtsPunctuation,
   weightedSpeechLength,
@@ -188,6 +189,16 @@ describe("tts-text sanitizer and adaptive chunker", () => {
     ).toEqual([
       "Weather looks great today. Currently mild with light clouds and sun later. Bring a light jacket for tonight.",
     ]);
+  });
+
+  it("identifies whole-chunk sentence TTS engines including Phase 3 lx-kokoro", () => {
+    expect(isWholeChunkSentenceTts("kokoro-en-v0_19")).toBe(true);
+    expect(isWholeChunkSentenceTts("lx-kokoro-v1.1-multi")).toBe(true);
+    expect(isWholeChunkSentenceTts("lx-qwen3-tts-0.6b-customvoice")).toBe(
+      false,
+    );
+    expect(isWholeChunkSentenceTts("moss-tts-nano-100m")).toBe(false);
+    expect(isWholeChunkSentenceTts(undefined)).toBe(false);
   });
 });
 
