@@ -17,6 +17,7 @@ import type {
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { tenantRoomActivityQueryKey } from "@/features/rooms/room-queries";
 import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DesktopPowerAwakeIndicator } from "./desktop-power-awake-indicator";
 import { DesktopPowerAwakeSettings } from "./desktop-power-awake-settings";
@@ -243,6 +244,7 @@ describe("DesktopPowerAwakeSettings", () => {
     expect(lowBatterySwitch).not.toBeChecked();
 
     // Switch mode to Off via keyboard ArrowRight -> disables low-battery switch and hides live bar.
+    // Because keepOnlineActive was pushed true above, P2-D immediately shows the honest Keep Online hint!
     fireEvent.keyDown(displayRadio, { key: "ArrowRight" });
     await waitFor(() =>
       expect(mock.update).toHaveBeenCalledWith({ mode: "off" }),
@@ -250,6 +252,38 @@ describe("DesktopPowerAwakeSettings", () => {
     expect(offRadio).toHaveAttribute("aria-checked", "true");
     expect(lowBatterySwitch).toBeDisabled();
     expect(screen.queryByTestId("power-awake-live-status")).toBeNull();
+    expect(screen.getByTestId("power-awake-mode-hint")).toHaveTextContent(
+      /Keep Online is still enabled/i,
+    );
+    expect(screen.getByTestId("power-awake-mode-hint")).not.toHaveTextContent(
+      /standard sleep settings at all times/i,
+    );
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByTestId("power-awake-mode-hint")).toHaveTextContent(
+      zhCN.powerAwake.modeOffKeepOnlineHint,
+    );
+    expect(screen.getByTestId("power-awake-mode-hint")).not.toHaveTextContent(
+      zhCN.powerAwake.modeOffHint,
+    );
+
+    // Turning Keep Online off restores the normal system sleep hint.
+    await act(async () => {
+      await setLanguage("en");
+      mock.push(
+        makeState({
+          mode: "off",
+          effectiveState: "off",
+          blocking: false,
+          keepOnlineActive: false,
+        }),
+      );
+    });
+    expect(screen.getByTestId("power-awake-mode-hint")).toHaveTextContent(
+      /Follow your computer's standard sleep settings at all times/i,
+    );
   });
 });
 
@@ -424,27 +458,12 @@ describe("DesktopPowerAwakeSync", () => {
         },
       ],
     });
-    // Seed fresh room-activity for current tenant.
+    // P1-D: Room-level running_room_ids alone (e.g. human question or queued run) MUST NOT emit active runs.
     queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
-      running_room_ids: ["room-running", "room-waiting"],
+      running_room_ids: ["room-question-only"],
       failed_room_ids: [],
       failed_rooms: [],
-      running_tasks: [
-        {
-          task_id: "t-run",
-          title: "Running task",
-          status: "running",
-          origin_room_id: "room-running",
-          assignee_room_id: "room-running",
-        },
-        {
-          task_id: "t-wait",
-          title: "Waiting task",
-          status: "waiting_for_approval",
-          origin_room_id: "room-waiting",
-          assignee_room_id: "room-waiting",
-        },
-      ],
+      running_tasks: [],
     });
 
     const { unmount } = render(
@@ -461,11 +480,68 @@ describe("DesktopPowerAwakeSync", () => {
 
     expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([
       "local-model-download:qwen3-8b",
-      "web:room:room-running",
-      "web:task:t-run",
     ]);
     // Zero network requests made!
     expect(fetchSpy).not.toHaveBeenCalled();
+
+    // P1-D: Same room with 1 waiting_for_approval + 1 running + 1 queued -> emits ONLY running task ID!
+    await act(async () => {
+      queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
+        running_room_ids: ["room-shared", "room-question-only"],
+        failed_room_ids: [],
+        failed_rooms: [],
+        running_tasks: [
+          {
+            task_id: "t-wait",
+            title: "Waiting task in same room",
+            status: "waiting_for_approval",
+            origin_room_id: "room-shared",
+            assignee_room_id: "room-shared",
+          },
+          {
+            task_id: "t-run",
+            title: "Running task in same room",
+            status: "running",
+            origin_room_id: "room-shared",
+            assignee_room_id: "room-shared",
+          },
+          {
+            task_id: "t-queued",
+            title: "Queued task",
+            status: "queued" as never,
+            origin_room_id: "room-shared",
+            assignee_room_id: "room-shared",
+          },
+        ],
+      });
+    });
+
+    expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([
+      "local-model-download:qwen3-8b",
+      "task:t-run",
+    ]);
+
+    // When t-run finishes while t-wait and running_room_ids remain -> drops task:t-run immediately!
+    await act(async () => {
+      queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
+        running_room_ids: ["room-shared"],
+        failed_room_ids: [],
+        failed_rooms: [],
+        running_tasks: [
+          {
+            task_id: "t-wait",
+            title: "Waiting task in same room",
+            status: "waiting_for_approval",
+            origin_room_id: "room-shared",
+            assignee_room_id: "room-shared",
+          },
+        ],
+      });
+    });
+
+    expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([
+      "local-model-download:qwen3-8b",
+    ]);
 
     // Advance past 60s cache freshness window -> stale cached entries drop to [] instead of renewing!
     await act(async () => {

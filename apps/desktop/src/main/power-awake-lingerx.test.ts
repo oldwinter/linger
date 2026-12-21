@@ -8,6 +8,8 @@ import {
   type PowerAwakeActiveBlockerMode,
   type PowerAwakeStateSnapshot,
 } from "../shared/power-awake-api.js";
+import { CredentialStore } from "./computer-credential.js";
+import { ComputerDaemonModule, type DaemonChild } from "./computer-daemon.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
 import { PocketHandoffModule } from "./pocket-handoff.js";
@@ -635,7 +637,7 @@ describe("battery parsers and PocketHandoff extraction", () => {
     });
   });
 
-  it("filters out waiting_for_approval tasks in extractActivePocketRunIds", () => {
+  it("filters out waiting_for_approval tasks and coarse room-level lamps in extractActivePocketRunIds (P1-D)", () => {
     expect(
       extractActivePocketRunIds([
         {
@@ -659,7 +661,7 @@ describe("battery parsers and PocketHandoff extraction", () => {
           roomId: "r3",
         },
       ]),
-    ).toEqual(["pocket:task:active", "pocket:room:r3"]);
+    ).toEqual(["task:active"]);
   });
 });
 
@@ -1067,11 +1069,12 @@ describe("registerPowerAwakeIpc", () => {
     await host.stop("quit");
   });
 
-  it("P1-3: retains unconfirmed blocker IDs when stop() or isStarted() throws and retries cleanly across mode-off, mode-switch, and module stop", async () => {
+  it("P1-3 & P1-A: prevents ID proliferation when isStarted() throws, reports strongest live blocker mode on downgrade failure, and retries boundedly on module stop()", async () => {
     let nextId = 0;
     const active = new Map<number, PowerAwakeActiveBlockerMode>();
-    const failStopOnce = new Set<number>();
-    let throwIsStartedFor: number | undefined;
+    const failStopRemaining = new Map<number, number>();
+    let throwIsStartedAll = false;
+    let stopCalls = 0;
 
     const flakyBlocker = {
       start(mode: PowerAwakeActiveBlockerMode): number {
@@ -1080,40 +1083,60 @@ describe("registerPowerAwakeIpc", () => {
         return nextId;
       },
       stop(id: number): void {
-        if (failStopOnce.has(id)) {
-          failStopOnce.delete(id);
-          throw new Error(`transient stop failure for ${String(id)}`);
+        stopCalls += 1;
+        const left = failStopRemaining.get(id) ?? 0;
+        if (left > 0) {
+          failStopRemaining.set(id, left - 1);
+          throw new Error(`stop failure for ${String(id)}`);
         }
         active.delete(id);
       },
       isStarted(id: number): boolean {
-        if (throwIsStartedFor === id) {
-          throw new Error(`transient isStarted error for ${String(id)}`);
+        if (throwIsStartedAll) {
+          throw new Error(`persistent isStarted error for ${String(id)}`);
         }
         return active.has(id);
       },
     };
 
-    const guard = new PowerAwakeLingerxModule({
-      host: { blocker: flakyBlocker },
-      releaseDebounceMs: 0,
-      reconcileIntervalMs: 0,
-    });
-    const host = testHost([
-      stubModule("Config"),
-      {
-        ...stubModule("ComputerDaemon"),
-        running: () => 0,
-        modelInvokes: () => 0,
-      } as never,
-      guard,
-    ]);
+    const makeGuardHost = () => {
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: flakyBlocker },
+        releaseDebounceMs: 0,
+        reconcileIntervalMs: 0,
+      });
+      const host = testHost([
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          modelInvokes: () => 0,
+        } as never,
+        guard,
+      ]);
+      return { guard, host };
+    };
+
+    const { guard, host } = makeGuardHost();
     await host.start();
 
-    // Case 1: Mode switched to "off" while stop(1) throws -> UI honestly reports blocking=true, retry releases ID 1!
+    // Case 1 (P1-A): Persistent isStarted() throw on same-mode blocker across start + 5 reconciles
+    // MUST reuse ID 1 (zero ID proliferation, zero spurious stop() calls!).
+    throwIsStartedAll = true;
     guard.addActiveRun("run-1", "test");
-    expect(active.has(1)).toBe(true);
-    failStopOnce.add(1);
+    expect(active.size).toBe(1);
+    expect(nextId).toBe(1);
+    for (let i = 0; i < 5; i += 1) {
+      await guard.reconcileNow();
+    }
+    expect(active.size).toBe(1);
+    expect(nextId).toBe(1);
+    expect(stopCalls).toBe(0);
+    expect(guard.snapshot().blocking).toBe(true);
+    throwIsStartedAll = false;
+
+    // Case 2: Mode switched to "off" while stop(1) throws -> honestly reports blocking=true, retry releases ID 1!
+    failStopRemaining.set(1, 1);
     guard.updatePreferences({ mode: "off" });
     expect(active.has(1)).toBe(true);
     expect(guard.snapshot().blocking).toBe(true);
@@ -1121,30 +1144,48 @@ describe("registerPowerAwakeIpc", () => {
     expect(active.has(1)).toBe(false);
     expect(guard.snapshot().blocking).toBe(false);
 
-    // Case 2: Hot mode switch while stop(2) throws -> ID 2 stays tracked beside ID 3 and retries cleanly!
-    guard.updatePreferences({ mode: "prevent-app-suspension" });
-    expect(active.has(2)).toBe(true);
-    failStopOnce.add(2);
+    // Case 3 (P1-A): Downgrading prevent-display-sleep (ID 2) -> prevent-app-suspension (ID 3)
+    // when stop(2) fails MUST honestly report the stronger "prevent-display-sleep" mode until ID 2 stops!
     guard.updatePreferences({ mode: "prevent-display-sleep" });
-    expect(active.has(2)).toBe(true);
-    expect(active.has(3)).toBe(true);
+    expect(active.get(2)).toBe("prevent-display-sleep");
+    failStopRemaining.set(2, 1);
+    guard.updatePreferences({ mode: "prevent-app-suspension" });
+    expect(active.get(2)).toBe("prevent-display-sleep");
+    expect(active.get(3)).toBe("prevent-app-suspension");
+    expect(guard.snapshot()).toMatchObject({
+      blocking: true,
+      blockingMode: "prevent-display-sleep",
+    });
     await guard.reconcileNow();
     expect(active.has(2)).toBe(false);
-    expect(active.has(3)).toBe(true);
+    expect(active.get(3)).toBe("prevent-app-suspension");
+    expect(guard.snapshot()).toMatchObject({
+      blocking: true,
+      blockingMode: "prevent-app-suspension",
+    });
 
-    // Case 3: isStarted() throwing is treated as unknown (still blocking), not stopped.
-    throwIsStartedFor = 3;
-    expect(guard.snapshot().blocking).toBe(true);
-    throwIsStartedFor = undefined;
-
-    // Case 4: Module stop() encounters stop(3) throwing -> ID 3 remains tracked and is released on forceRelease()!
-    failStopOnce.add(3);
+    // Case 4 (P1-A): Module stop() with a single transient stop(3) throw MUST retry boundedly and
+    // clean up ID 3 WITHOUT leaving an orphan lock or needing external forceRelease()!
+    failStopRemaining.set(3, 1);
     await host.stop("quit");
-    expect(active.has(3)).toBe(true);
-    expect(guard.snapshot().blocking).toBe(true);
-    guard.forceRelease("process_exit");
     expect(active.size).toBe(0);
     expect(guard.snapshot().blocking).toBe(false);
+
+    // Case 5 (P1-A): Persistent stop() throw across all 3 bounded attempts in stop() stays bounded,
+    // keeps ID 4 tracked (honest blocking=true), and cleans up when forceRelease() runs after recovery.
+    const second = makeGuardHost();
+    await second.host.start();
+    second.guard.addActiveRun("run-2", "test");
+    expect(active.has(4)).toBe(true);
+    const stopsBefore = stopCalls;
+    failStopRemaining.set(4, 3);
+    await second.host.stop("quit");
+    expect(stopCalls - stopsBefore).toBe(3);
+    expect(active.has(4)).toBe(true);
+    expect(second.guard.snapshot().blocking).toBe(true);
+    second.guard.forceRelease("process_exit");
+    expect(active.size).toBe(0);
+    expect(second.guard.snapshot().blocking).toBe(false);
   });
 
   it("P2-5: rejects missing Windows/Linux battery percentages and excludes Linux peripheral Device batteries", async () => {
@@ -1396,7 +1437,7 @@ describe("registerPowerAwakeIpc", () => {
     const snap1 = pocket.powerAwakeActivity();
     expect(snap1.authenticated).toBe(true);
     expect(snap1.remoteObservedAtMs).toBe(nowMs);
-    expect(snap1.remoteActiveRunIds).toContain("pocket:task:run-9");
+    expect(snap1.remoteActiveRunIds).toContain("task:run-9");
     expect(snap1.remoteActiveRunIds.some((id) => id.includes("wait-"))).toBe(
       false,
     );
@@ -1411,5 +1452,439 @@ describe("registerPowerAwakeIpc", () => {
     expect(snap2.remoteObservedAtMs).toBeUndefined();
 
     await host.stop("quit");
+  });
+
+  it("P1-D: ignores room-level running_room_ids lamps while holding lock for concurrent executing task alongside waiting task in the same room", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    let roomActivityPayload: Record<string, unknown> = {
+      running_room_ids: ["room-question-only"],
+      running_tasks: [],
+      failed_rooms: [],
+    };
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          return new Response(JSON.stringify(roomActivityPayload), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 1,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+
+    // 1. executing=0, running_tasks=[], running_room_ids=['room-question-only'] MUST NOT lock!
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    // 2. Same room has 1 waiting_for_approval + 1 running + 1 queued -> holds lock for t-exec only!
+    nowMs += 5_000;
+    roomActivityPayload = {
+      running_room_ids: ["room-shared"],
+      running_tasks: [
+        {
+          task_id: "t-wait",
+          title: "Waiting task",
+          status: "waiting_for_approval",
+          origin_room_id: "room-shared",
+        },
+        {
+          task_id: "t-exec",
+          title: "Running task",
+          status: "running",
+          origin_room_id: "room-shared",
+        },
+        {
+          task_id: "t-queued",
+          title: "Queued task",
+          status: "queued",
+          origin_room_id: "room-shared",
+        },
+      ],
+      failed_rooms: [],
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["task:t-exec"]);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    // 3. Running task completes while waiting task + room lamp remain -> releases lock!
+    nowMs += 5_000;
+    roomActivityPayload = {
+      running_room_ids: ["room-shared"],
+      running_tasks: [
+        {
+          task_id: "t-wait",
+          title: "Waiting task",
+          status: "waiting_for_approval",
+          origin_room_id: "room-shared",
+        },
+      ],
+      failed_rooms: [],
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("P1-F: real ComputerDaemonModule emits coherent status frames so same-frame gateway->model and op->model handoffs never reset paused_manual", async () => {
+    const dir = tempDirectory();
+    const credentials = new CredentialStore(path.join(dir, "credential.json"));
+    credentials.write({
+      computerId: "cmp-1",
+      gatewayUrl: "wss://linger.example/v1/runner-gateway",
+      token: "sr1.test-credential-0123456789abcdefghij",
+    });
+
+    const lines: ((line: string) => void)[] = [];
+    const exits: ((code: number | null, reason?: string) => void)[] = [];
+    const fakeChild: DaemonChild = {
+      mode: "stdio",
+      onExit(cb) {
+        exits.push(cb);
+      },
+      onLine(cb) {
+        lines.push(cb);
+      },
+      write() {},
+      stop() {
+        for (const cb of exits.splice(0)) cb(0);
+      },
+      kill() {},
+    };
+    const emitStatusFrame = (extra: Record<string, unknown>) => {
+      const payload = JSON.stringify({
+        type: "status",
+        gateway_state: "connected",
+        active_operations: 0,
+        executing_operations: 0,
+        active_model_invokes: 0,
+        active_gateway_requests: 0,
+        local_model_busy_ids: [],
+        ...extra,
+      });
+      for (const cb of lines) cb(payload);
+    };
+
+    const daemon = new ComputerDaemonModule({
+      spawn: () => fakeChild,
+      credentials,
+      directory: path.join(dir, "computer"),
+      env: { HOME: dir },
+      stopGraceMs: 50,
+      killFallbackMs: 50,
+    });
+    const blocker = createFakeBlocker();
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const host = testHost(
+      [stubModule("Config"), stubModule("WorkspaceGrants"), daemon, guard],
+      {
+        computerId: "cmp-1",
+        tenantId: "tenant-1",
+        displayName: "Demo Mac",
+        workspaceGrants: [
+          {
+            grantId: "g-1",
+            path: dir,
+            label: "Work",
+            access: "read_write",
+            createdAt: "2026-12-01T00:00:00Z",
+          },
+        ],
+      },
+    );
+
+    await host.start();
+
+    // Frame 1: Gateway request active -> locks -> user clicks temporary pause.
+    emitStatusFrame({ active_gateway_requests: 1, local_model_busy_ids: [] });
+    expect(guard.snapshot().effectiveState).toBe("blocking");
+    guard.setTemporaryPause(true);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+
+    // Frame 2 (same frame): gateway 1->0 AND local model []->["qwen3-14b"] MUST NOT reset paused_manual!
+    emitStatusFrame({
+      active_gateway_requests: 0,
+      local_model_busy_ids: ["qwen3-14b"],
+    });
+    expect(guard.activeRunIds()).toEqual(["gateway:model:qwen3-14b"]);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+
+    // Frame 3 (same frame): local model ["qwen3-14b"]->[] AND executing_operations 0->1 -> STILL paused_manual!
+    emitStatusFrame({
+      active_operations: 1,
+      executing_operations: 1,
+      local_model_busy_ids: [],
+    });
+    expect(guard.activeRunIds()).toEqual(["daemon:op:1"]);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+
+    // Frame 4 (same frame): executing_operations 1->0 AND local model []->["qwen3-14b"] -> STILL paused_manual!
+    emitStatusFrame({
+      active_operations: 0,
+      executing_operations: 0,
+      local_model_busy_ids: ["qwen3-14b"],
+    });
+    expect(guard.activeRunIds()).toEqual(["gateway:model:qwen3-14b"]);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+
+    // Frame 5: All sources truly 0 -> manual pause resets cleanly to idle!
+    emitStatusFrame({
+      active_operations: 0,
+      executing_operations: 0,
+      active_gateway_requests: 0,
+      local_model_busy_ids: [],
+    });
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "idle",
+      temporarilyPaused: false,
+      blocking: false,
+    });
+
+    await host.stop("quit");
+  });
+
+  it("P2-A: skips local Unified Gateway HTTP GET probes across 6 consecutive reconcileNow() calls when mode is off or modern daemon pushes complete fields", async () => {
+    let probeStatusCalls = 0;
+    let probeModelsCalls = 0;
+    const fakeGateway = {
+      probeStatus: async () => {
+        probeStatusCalls += 1;
+        return {
+          ok: true as const,
+          status: {
+            running: true,
+            daemonReachable: true,
+            activeRequests: 0,
+          },
+        };
+      },
+      getStatus: async () => {
+        probeStatusCalls += 1;
+        return { running: true, daemonReachable: true, activeRequests: 0 };
+      },
+      probeModels: async () => {
+        probeModelsCalls += 1;
+        return { ok: true as const, models: [] };
+      },
+      listModels: async () => {
+        probeModelsCalls += 1;
+        return [];
+      },
+    };
+
+    // Case 1: mode === "off" -> 0 HTTP GETs across start + 6 consecutive reconcileNow() calls.
+    const guardOff = new PowerAwakeLingerxModule({
+      host: { blocker: createFakeBlocker().api },
+      reconcileIntervalMs: 0,
+      gatewayPollIntervalMs: 0,
+      unifiedGateway: fakeGateway as never,
+    });
+    const hostOff = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          modelInvokes: () => 0,
+        } as never,
+        guardOff,
+      ],
+      { powerAwake: { mode: "off", pauseOnLowBattery: true } },
+    );
+    await hostOff.start();
+    for (let i = 0; i < 6; i += 1) {
+      await guardOff.reconcileNow();
+    }
+    expect(probeStatusCalls).toBe(0);
+    expect(probeModelsCalls).toBe(0);
+    await hostOff.stop("quit");
+
+    // Case 2: mode === "prevent-app-suspension" with modern daemon pushing gateway + local_model_busy_ids -> 0 HTTP GETs!
+    const guardModern = new PowerAwakeLingerxModule({
+      host: { blocker: createFakeBlocker().api },
+      reconcileIntervalMs: 0,
+      gatewayPollIntervalMs: 0,
+      unifiedGateway: fakeGateway as never,
+    });
+    const hostModern = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        running: () => 0,
+        executingOperations: () => 0,
+        reportsExecutingOperations: () => true,
+        modelInvokes: () => 0,
+        gatewayActiveRequests: () => 0,
+        localModelBusyIds: () => [],
+      } as never,
+      guardModern,
+    ]);
+    await hostModern.start();
+    for (let i = 0; i < 6; i += 1) {
+      await guardModern.reconcileNow();
+    }
+    expect(probeStatusCalls).toBe(0);
+    expect(probeModelsCalls).toBe(0);
+    await hostModern.stop("quit");
+  });
+
+  it("P2-C: modern daemon authoritative local_model_busy_ids supersedes stale Web local-model-download cache while preserving non-model Web tasks and legacy daemon fallback", async () => {
+    vi.useFakeTimers();
+
+    // Case 1: Modern daemon reports localModelBusyIds -> stale Web cache cannot keep lock alive!
+    let busyModels: string[] = ["qwen3-14b"];
+    const blockerModern = createFakeBlocker();
+    const guardModern = new PowerAwakeLingerxModule({
+      host: { blocker: blockerModern.api },
+      releaseDebounceMs: 4_000,
+      reconcileIntervalMs: 0,
+    });
+    const hostModern = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        running: () => 0,
+        executingOperations: () => 0,
+        reportsExecutingOperations: () => true,
+        modelInvokes: () => 0,
+        gatewayActiveRequests: () => 0,
+        localModelBusyIds: () => busyModels,
+      } as never,
+      guardModern,
+    ]);
+    await hostModern.start();
+    expect(guardModern.snapshot().blocking).toBe(true);
+
+    // Web also reports cached download -> ignored because modern daemon is authoritative.
+    guardModern.syncRendererActiveRuns(["local-model-download:qwen3-14b"]);
+    expect(guardModern.activeRunIds()).toEqual(["gateway:model:qwen3-14b"]);
+
+    // Daemon clears local_model_busy_ids -> Web heartbeats stale cache again -> STILL releases after 4s!
+    busyModels = [];
+    hostModern.ctx.bus.emit("runtime.activity_frame", {
+      running: 0,
+      executing: 0,
+      modelInvokes: 0,
+      gatewayActiveRequests: 0,
+      localModelBusyIds: [],
+    });
+    guardModern.syncRendererActiveRuns(["local-model-download:qwen3-14b"]);
+    expect(guardModern.activeRunIds()).toEqual([]);
+    vi.advanceTimersByTime(4_000);
+    expect(guardModern.snapshot().blocking).toBe(false);
+    expect(blockerModern.active.size).toBe(0);
+
+    // Non-model Web task sent alongside stale local-model-download IS still honored.
+    guardModern.syncRendererActiveRuns([
+      "task:cloud-1",
+      "local-model-download:qwen3-14b",
+    ]);
+    expect(guardModern.activeRunIds()).toEqual(["task:cloud-1"]);
+    expect(guardModern.snapshot().blocking).toBe(true);
+    await hostModern.stop("quit");
+
+    // Case 2: Legacy daemon (no localModelBusyIds) still accepts Web local-model-download fallback!
+    const blockerLegacy = createFakeBlocker();
+    const guardLegacy = new PowerAwakeLingerxModule({
+      host: { blocker: blockerLegacy.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const hostLegacy = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        running: () => 0,
+        modelInvokes: () => 0,
+      } as never,
+      guardLegacy,
+    ]);
+    await hostLegacy.start();
+    guardLegacy.syncRendererActiveRuns(["local-model-download:qwen3-14b"]);
+    expect(guardLegacy.activeRunIds()).toEqual([
+      "local-model-download:qwen3-14b",
+    ]);
+    expect(guardLegacy.snapshot().blocking).toBe(true);
+    await hostLegacy.stop("quit");
   });
 });

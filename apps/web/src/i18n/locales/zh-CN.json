@@ -12931,6 +12931,7 @@
     "modeDisplayHint": "电脑与屏幕同时保持唤醒，适合盯着实时进度或演示时使用。",
     "modeOff": "关闭",
     "modeOffHint": "完全交由电脑自带的休眠与电源设置控制。",
+    "modeOffKeepOnlineHint": "已关闭助手运行期自动防休眠，但「保持在线」仍处于开启状态，关闭前电脑仍会保持不休眠。",
     "modeSleep": "仅防止电脑休眠（推荐）",
     "modeSleepHint": "允许屏幕自动息屏省电，同时保证本地助手与本地模型持续跑完。",
     "popoverBodyDisplay": "正在保持电脑与屏幕常亮，直到本次任务完成。",

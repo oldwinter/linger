@@ -3192,7 +3192,8 @@
               const showStatus =
                 pa.effectiveState === "blocking" ||
                 pa.effectiveState === "paused_manual" ||
-                pa.effectiveState === "paused_low_battery";
+                pa.effectiveState === "paused_low_battery" ||
+                (pa.mode === "off" && Boolean(pa.keepOnlineActive));
               statusRow.classList.toggle("hidden", !showStatus);
               if (pa.effectiveState === "blocking") {
                 statusTitle.textContent = t("powerAwakePillActive");
@@ -3211,6 +3212,14 @@
                 statusDetail.textContent = pa.keepOnlineActive
                   ? t("powerAwakeStatusPausedKeepOnline")
                   : t("powerAwakeStatusLowBatteryDetail");
+                pauseBtn.classList.add("hidden");
+              } else if (pa.mode === "off" && pa.keepOnlineActive) {
+                statusTitle.textContent = t(
+                  "powerAwakeStatusOffKeepOnlineTitle",
+                );
+                statusDetail.textContent = t(
+                  "powerAwakeStatusOffKeepOnlineDetail",
+                );
                 pauseBtn.classList.add("hidden");
               } else {
                 pauseBtn.classList.add("hidden");

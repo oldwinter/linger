@@ -275,6 +275,9 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
     "Stay-awake is paused for the rest of this run and will automatically turn back on for the next task.",
   powerAwakeStatusPausedKeepOnline:
     "Automatic stay-awake is paused for this run, but Keep Online is still enabled so this computer will stay awake.",
+  powerAwakeStatusOffKeepOnlineTitle: "Off · Keep Online active",
+  powerAwakeStatusOffKeepOnlineDetail:
+    "Automatic stay-awake is off, but Keep Online is still enabled so this computer will stay awake until you turn Keep Online off.",
   powerAwakeStatusLowBatteryDetail:
     "Paused to protect battery power while unplugged below 20%. Plug in to resume automatically.",
   powerAwakeActionPause: "Pause for this run",

@@ -27,7 +27,10 @@ function isQueryFresh(query: Query | undefined, nowMs: number): boolean {
 
 /**
  * Passively reads the current tenant's cached `room-activity` snapshot without
- * initiating any network fetch or polling timer.
+ * initiating any network fetch or polling timer. Emits only explicitly running
+ * task IDs (`status === "running"`), excluding waiting-for-approval / queued /
+ * non-running tasks and never inferring active execution from coarse room-level
+ * lamps (`running_room_ids`).
  */
 function readCachedRoomActivityIds(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -41,38 +44,17 @@ function readCachedRoomActivityIds(
   const data = query?.state.data as CachedRoomActivity | undefined;
   if (!data || typeof data !== "object") return [];
 
-  const runningRoomIds = Array.isArray(data.running_room_ids)
-    ? data.running_room_ids.filter(
-        (id): id is string => typeof id === "string" && id.trim().length > 0,
-      )
-    : [];
   const runningTasks = Array.isArray(data.running_tasks)
     ? data.running_tasks
     : [];
 
   const ids = new Set<string>();
-  const waitingCoveredRooms = new Set<string>();
-  const activeCoveredRooms = new Set<string>();
-
   for (const task of runningTasks) {
     if (!task || typeof task !== "object") continue;
-    if (task.status === "waiting_for_approval") {
-      if (task.origin_room_id) waitingCoveredRooms.add(task.origin_room_id);
-      if (task.assignee_room_id) waitingCoveredRooms.add(task.assignee_room_id);
-      continue;
-    }
+    if (task.status !== "running") continue;
     if (typeof task.task_id === "string" && task.task_id.trim()) {
-      ids.add(`web:task:${task.task_id.trim()}`);
+      ids.add(`task:${task.task_id.trim()}`);
     }
-    if (task.origin_room_id) activeCoveredRooms.add(task.origin_room_id);
-    if (task.assignee_room_id) activeCoveredRooms.add(task.assignee_room_id);
-  }
-
-  for (const roomId of runningRoomIds) {
-    if (waitingCoveredRooms.has(roomId) && !activeCoveredRooms.has(roomId)) {
-      continue;
-    }
-    ids.add(`web:room:${roomId}`);
   }
 
   return [...ids];

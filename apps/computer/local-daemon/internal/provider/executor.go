@@ -372,9 +372,36 @@ func (e *Execution) markReady() {
 }
 
 // WaitingForHuman reports whether this execution is currently blocked awaiting
-// human approval or interactive input via its native interaction bridge.
+// human approval or interactive input via its native interaction bridge (and
+// not running automated machine requests such as stop hooks or machine
+// permission reviews).
 func (e *Execution) WaitingForHuman() bool {
-	return e != nil && e.interactions != nil && e.interactions.Waiting()
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	bridge, done := e.interactions, e.done
+	e.mu.Unlock()
+	if bridge == nil || done {
+		return false
+	}
+	return bridge.WaitingForHuman()
+}
+
+// HasActiveMachineInteraction reports whether this execution currently has an
+// automated non-human bridge request (such as a stop hook or machine
+// permission review) in flight.
+func (e *Execution) HasActiveMachineInteraction() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	bridge, done := e.interactions, e.done
+	e.mu.Unlock()
+	if bridge == nil || done {
+		return false
+	}
+	return bridge.HasActiveMachineRequest()
 }
 
 type SteerError struct {

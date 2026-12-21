@@ -260,6 +260,8 @@
     "powerAwakePillSettingsHint": "前往快捷设置",
     "powerAwakeStatusBlockingDetail": "本地模型忙碌期间将保持电脑唤醒，完成后自动恢复正常省电。",
     "powerAwakeStatusLowBatteryDetail": "当前未插电且电量低于 20%，已自动暂停防休眠；插回电源后将自动恢复。",
+    "powerAwakeStatusOffKeepOnlineDetail": "已关闭模型运行期自动防休眠，但「保持在线」仍处于开启状态，关闭前电脑仍会保持不休眠。",
+    "powerAwakeStatusOffKeepOnlineTitle": "已关闭 · 保持在线生效中",
     "powerAwakeStatusPausedDetail": "本次运行剩余时间将按系统默认策略休眠，下一次新任务启动时会自动重新开启防休眠。",
     "powerAwakeStatusPausedKeepOnline": "本次运行的自动防休眠已暂停，但「保持在线」仍处于开启状态，电脑将继续保持唤醒。",
     "pressureCritical": "危急",

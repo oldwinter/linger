@@ -664,6 +664,9 @@ func (op *activeOperation) isWaitingForHuman() bool {
 	if op == nil {
 		return false
 	}
+	if op.execution != nil && op.execution.HasActiveMachineInteraction() {
+		return false
+	}
 	if op.execution != nil && op.execution.WaitingForHuman() {
 		return true
 	}

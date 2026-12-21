@@ -71,6 +71,10 @@ export function DesktopPowerAwakeSettings({
   const selectedOption =
     MODE_OPTIONS.find((option) => option.value === state.mode) ??
     MODE_OPTIONS[0];
+  const modeHint =
+    state.mode === "off" && state.keepOnlineActive
+      ? t(m.modeOffKeepOnlineHint)
+      : t(selectedOption.hint);
   const lowBatteryDisabled = saving || state.mode === "off";
 
   function handleRadioKeyDown(
@@ -173,7 +177,7 @@ export function DesktopPowerAwakeSettings({
           className="text-xs leading-relaxed text-muted-foreground"
           data-testid="power-awake-mode-hint"
         >
-          {t(selectedOption.hint)}
+          {modeHint}
         </p>
 
         <label

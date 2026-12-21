@@ -339,7 +339,8 @@ export function createPlatformBatteryReader(options?: {
 
 /**
  * Extracts actively executing run IDs from PocketHandoff's live running preview
- * list while explicitly excluding items waiting for human approval or input.
+ * list while explicitly excluding items waiting for human approval/input and
+ * never inferring active execution from coarse room-level activity lamps.
  */
 export function extractActivePocketRunIds(
   runningItems: readonly LiveRunningPreviewItem[] | undefined,
@@ -349,13 +350,9 @@ export function extractActivePocketRunIds(
   for (const item of runningItems) {
     if (!item || typeof item !== "object") continue;
     if (item.kind === "task") {
-      // Tasks paused awaiting human approval must NOT hold a sleep blocker.
-      if (item.status === "waiting_for_approval") continue;
-      ids.push(`pocket:${item.id}`);
-      continue;
-    }
-    if (item.kind === "room") {
-      ids.push(`pocket:room:${item.roomId}`);
+      // Tasks paused awaiting human approval or non-running states must NOT hold a sleep blocker.
+      if (item.status !== "running") continue;
+      ids.push(item.id);
       continue;
     }
     if (item.kind === "terminal") {
@@ -547,6 +544,47 @@ export class PowerAwakeLingerxModule implements Module {
     }
 
     this.#unsubscribe.push(
+      ctx.bus.on("runtime.activity_frame", (frame) => {
+        if (frame.executing !== undefined) {
+          this.#daemonReportsExecuting = true;
+          this.#setSourceRuns(
+            "daemon:ops",
+            syntheticCountIds("daemon:op", frame.executing),
+          );
+        } else if (
+          !this.#daemonReportsExecuting &&
+          !daemon.reportsExecutingOperations?.()
+        ) {
+          this.#setSourceRuns(
+            "daemon:ops",
+            syntheticCountIds("daemon:op", frame.running),
+          );
+        }
+        this.#setSourceRuns(
+          "daemon:model",
+          syntheticCountIds("daemon:model", frame.modelInvokes),
+        );
+        if (frame.gatewayActiveRequests !== undefined) {
+          this.#daemonReportsGatewayActivity = true;
+          this.#setSourceRuns(
+            "gateway:requests",
+            syntheticCountIds("gateway:req", frame.gatewayActiveRequests),
+          );
+        } else if (this.#daemonReportsGatewayActivity) {
+          this.#setSourceRuns("gateway:requests", []);
+        }
+        if (frame.localModelBusyIds !== undefined) {
+          this.#daemonReportsLocalModelBusy = true;
+          this.#setSourceRuns("renderer:local-models", []);
+          this.#setSourceRuns(
+            "gateway:models",
+            frame.localModelBusyIds.map((id) => `gateway:model:${id}`),
+          );
+        } else if (this.#daemonReportsLocalModelBusy) {
+          this.#setSourceRuns("gateway:models", []);
+        }
+        this.#evaluate();
+      }),
       ctx.bus.on("runtime.executing_activity", (executing) => {
         this.#daemonReportsExecuting = true;
         this.reconcileSource(
@@ -581,6 +619,7 @@ export class PowerAwakeLingerxModule implements Module {
       }),
       ctx.bus.on("runtime.local_model_activity", (busyModelIds) => {
         this.#daemonReportsLocalModelBusy = true;
+        this.#setSourceRuns("renderer:local-models", []);
         this.reconcileSource(
           "gateway:models",
           busyModelIds.map((id) => `gateway:model:${id}`),
@@ -627,6 +666,7 @@ export class PowerAwakeLingerxModule implements Module {
           // daemon/gateway/download sources active seamlessly without
           // triggering a premature zero-run evaluation.
           this.#setSourceRuns("renderer:runs", []);
+          this.#setSourceRuns("renderer:local-models", []);
           this.#setSourceRuns("pocket:remote", []);
           this.#setSourceRuns("pocket:local", []);
         }
@@ -712,6 +752,16 @@ export class PowerAwakeLingerxModule implements Module {
     this.#runsBySource.clear();
     this.#temporarilyPaused = false;
     this.#releaseBlockerNow("stop");
+    // Perform bounded retries on any blocker whose stop() transiently threw,
+    // without dropping unconfirmed IDs if the OS blocker remains stuck.
+    for (
+      let attempt = 1;
+      attempt <= 2 && this.#pendingReleaseIds.size > 0;
+      attempt += 1
+    ) {
+      await Promise.resolve();
+      this.#drainPendingReleases(`stop_retry_${String(attempt)}`);
+    }
     this.#emitIfChanged();
     this.#ctx = undefined;
   }
@@ -730,6 +780,9 @@ export class PowerAwakeLingerxModule implements Module {
     this.#runsBySource.clear();
     this.#temporarilyPaused = false;
     this.#releaseBlockerNow(reason);
+    if (this.#pendingReleaseIds.size > 0) {
+      this.#drainPendingReleases(`${reason}_retry`);
+    }
     this.#emitIfChanged();
   }
 
@@ -810,6 +863,9 @@ export class PowerAwakeLingerxModule implements Module {
     });
     // Mode change to "off" or enabling low-battery protection takes effect immediately.
     this.#evaluate({ immediateRelease: nextMode === "off" });
+    if (currentMode === "off" && nextMode !== "off") {
+      void this.#runExternalProbe();
+    }
     if (nextPause && !currentPause) {
       void this.refreshBatteryStatus(true);
     }
@@ -839,12 +895,34 @@ export class PowerAwakeLingerxModule implements Module {
   /**
    * Atomically replaces the active run IDs reported by a renderer (Web SPA)
    * with a lease TTL so renderer crashes or reloads never leak orphan locks.
+   * When a modern local daemon authoritatively pushes `local_model_busy_ids`,
+   * renderer-cached `local-model-download:*` entries are ignored so stale Web
+   * Query caches never outlive the daemon's live state.
    */
   syncRendererActiveRuns(runIds: readonly string[]): PowerAwakeStateSnapshot {
     if (this.#stopped || this.#quitting) return this.snapshot();
-    this.reconcileSource("renderer:runs", runIds, {
+    const generalIds: string[] = [];
+    const localModelIds: string[] = [];
+    for (const raw of runIds) {
+      const id = typeof raw === "string" ? raw.trim() : "";
+      if (!id) continue;
+      if (id.startsWith("local-model-download:")) {
+        localModelIds.push(id);
+      } else {
+        generalIds.push(id);
+      }
+    }
+    this.#setSourceRuns("renderer:runs", generalIds, {
       ttlMs: this.#rendererLeaseTtlMs,
     });
+    if (this.#daemonReportsLocalModelBusy) {
+      this.#setSourceRuns("renderer:local-models", []);
+    } else {
+      this.#setSourceRuns("renderer:local-models", localModelIds, {
+        ttlMs: this.#rendererLeaseTtlMs,
+      });
+    }
+    this.#evaluate();
     return this.snapshot();
   }
 
@@ -1124,6 +1202,7 @@ export class PowerAwakeLingerxModule implements Module {
     const busyModels = daemon.localModelBusyIds?.();
     if (Array.isArray(busyModels)) {
       this.#daemonReportsLocalModelBusy = true;
+      this.#setSourceRuns("renderer:local-models", []);
       this.#setSourceRuns(
         "gateway:models",
         busyModels.map((id) => `gateway:model:${id}`),
@@ -1236,6 +1315,22 @@ export class PowerAwakeLingerxModule implements Module {
     readonly deferEvaluate?: boolean;
   }): Promise<void> {
     if (this.#stopped || this.#quitting) return;
+    if (!this.#probeExternal) {
+      // Short-circuit local HTTP GET probes whenever the guard is turned off
+      // or a modern local daemon already pushes authoritative gateway and
+      // local model busy fields over the bridge.
+      if (
+        this.#configuredMode() === "off" ||
+        (this.#daemonReportsGatewayActivity &&
+          this.#daemonReportsLocalModelBusy)
+      ) {
+        this.#syncOptionalPackSources();
+        if (!options?.deferEvaluate) {
+          this.#evaluate();
+        }
+        return;
+      }
+    }
     if (this.#externalProbeInFlight) return this.#externalProbeInFlight;
     const run = Promise.resolve().then(async () => {
       try {
@@ -1439,12 +1534,17 @@ export class PowerAwakeLingerxModule implements Module {
     readonly blocking: boolean;
     readonly mode: PowerAwakeActiveBlockerMode | null;
   } {
+    let strongestMode: PowerAwakeActiveBlockerMode | null = null;
+    const mergeMode = (mode: PowerAwakeActiveBlockerMode): void => {
+      if (strongestMode === "prevent-display-sleep") return;
+      strongestMode = mode;
+    };
     if (this.#activeBlocker) {
       const state = this.#probeBlockerId(this.#activeBlocker.id);
       if (state === "stopped") {
         this.#activeBlocker = undefined;
       } else {
-        return { blocking: true, mode: this.#activeBlocker.mode };
+        mergeMode(this.#activeBlocker.mode);
       }
     }
     for (const [id, mode] of [...this.#pendingReleaseIds.entries()]) {
@@ -1452,10 +1552,12 @@ export class PowerAwakeLingerxModule implements Module {
       if (state === "stopped") {
         this.#pendingReleaseIds.delete(id);
       } else {
-        return { blocking: true, mode };
+        mergeMode(mode);
       }
     }
-    return { blocking: false, mode: null };
+    return strongestMode
+      ? { blocking: true, mode: strongestMode }
+      : { blocking: false, mode: null };
   }
 
   #clearReleaseTimer(): void {
@@ -1568,7 +1670,10 @@ export class PowerAwakeLingerxModule implements Module {
     this.#drainPendingReleases("ensure_blocker");
     if (this.#activeBlocker) {
       const state = this.#probeBlockerId(this.#activeBlocker.id);
-      if (state === "started" && this.#activeBlocker.mode === mode) {
+      // Reuse the existing same-mode blocker both when confirmed started AND
+      // when isStarted() threw ("unknown") so persistent probe errors never
+      // proliferate additional blocker IDs.
+      if (state !== "stopped" && this.#activeBlocker.mode === mode) {
         return;
       }
       if (state === "stopped") {

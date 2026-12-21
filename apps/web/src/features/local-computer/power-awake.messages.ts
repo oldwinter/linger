@@ -12,6 +12,8 @@ export const powerAwakeMessages = defineMessages("powerAwake", {
   modeDisplayHint:
     "Keeps both your computer and display awake—helpful when watching live progress or presenting.",
   modeOffHint: "Follow your computer's standard sleep settings at all times.",
+  modeOffKeepOnlineHint:
+    "Automatic stay-awake is off, but Keep Online is still enabled so this computer will stay awake until you turn Keep Online off.",
   lowBatteryTitle: "Pause automatically on low battery",
   lowBatteryHint:
     "When unplugged and below {percent}% battery, pause stay-awake to protect your laptop battery.",

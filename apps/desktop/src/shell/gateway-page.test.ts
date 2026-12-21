@@ -2080,6 +2080,27 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       zhCN.gatewayConsole.powerAwakeStatusPausedKeepOnline,
     );
 
+    // P2-D: Off mode while Keep Online is still enabled shows honest Keep Online note in Quick Settings.
+    gwPowerAwake.__pushState({
+      mode: "off",
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "off",
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 0,
+      temporarilyPaused: false,
+      battery: { supported: true, onBattery: false, percent: 80, isLow: false },
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    });
+    expect(topBtn.classList.contains("hidden")).toBe(true);
+    expect(statusRow.classList.contains("hidden")).toBe(false);
+    expect(resumeBtn.classList.contains("hidden")).toBe(true);
+    expect(mounted.byId.get("power-awake-status-detail")!.textContent).toBe(
+      zhCN.gatewayConsole.powerAwakeStatusOffKeepOnlineDetail,
+    );
+
     // P2-6: Tray navigate event switches console directly to Quick Settings panel.
     gwPowerAwake.__triggerNavigate({
       tab: "settings",

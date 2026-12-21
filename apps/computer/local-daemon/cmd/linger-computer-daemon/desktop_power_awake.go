@@ -96,30 +96,18 @@ func (s *daemonDesktopStatusSource) LocalModelBusyIDs() []string {
 		}
 	}
 	if s.localModels != nil {
-		if snap := s.localModels.Snapshot(); snap != nil {
-			for _, m := range snap.Models {
-				if m.State == "downloading" || m.State == "loading" {
-					add(m.ID)
-				}
-			}
+		for _, id := range s.localModels.BusyModelIDs() {
+			add(id)
 		}
 	}
 	if s.localSpeech != nil {
-		if snap := s.localSpeech.Snapshot(); snap != nil {
-			for _, m := range snap.Models {
-				if m.State == "downloading" || m.State == "loading" {
-					add("speech:" + m.ID)
-				}
-			}
+		for _, id := range s.localSpeech.BusyModelIDs() {
+			add("speech:" + id)
 		}
 	}
 	if s.localTts != nil {
-		if snap := s.localTts.Snapshot(); snap != nil {
-			for _, m := range snap.Models {
-				if m.State == "downloading" || m.State == "loading" {
-					add("tts:" + m.ID)
-				}
-			}
+		for _, id := range s.localTts.BusyModelIDs() {
+			add("tts:" + id)
 		}
 	}
 	if s.unifiedGateway != nil {

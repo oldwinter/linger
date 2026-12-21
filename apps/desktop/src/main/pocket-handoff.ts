@@ -510,6 +510,8 @@ export class PocketHandoffModule implements Module {
   #lastEmittedSignature: string | undefined;
   #pollTimer: NodeJS.Timeout | undefined;
   #refreshInFlight: Promise<void> | undefined;
+  #refreshInFlightEpoch = -1;
+  #remoteSyncEpoch = 0;
   #handoffQueue: Promise<void> = Promise.resolve();
 
   #herdrAvailable = false;
@@ -573,16 +575,16 @@ export class PocketHandoffModule implements Module {
 
     const onStatusChanged = (): void => {
       const status = ctx.get<StatusModule>("Status").current();
-      if (status.tone === "online" || status.tone === "busy") {
+      const online = status.tone === "online" || status.tone === "busy";
+      if (online) {
         this.#authBackoff = false;
+      } else {
+        this.#invalidateRemoteCache();
       }
       this.#updateBurstProgress();
       this.#emitUpdated();
       this.#schedulePoll();
-      if (
-        (status.tone === "online" || status.tone === "busy") &&
-        this.#canQueryServer()
-      ) {
+      if (online && this.#canQueryServer()) {
         void this.#refreshIfNeeded(false);
       }
     };
@@ -602,7 +604,7 @@ export class PocketHandoffModule implements Module {
       }),
       ctx.bus.on("server.changed", () => {
         this.#authBackoff = false;
-        this.#lastInboxSyncAt = undefined;
+        this.#invalidateRemoteCache();
         this.#lastTargetsSyncAt = undefined;
         this.#dropTargets = [];
         this.#needsYouItems = [];
@@ -610,10 +612,6 @@ export class PocketHandoffModule implements Module {
         this.#inboxBlockedTerminals = [];
         this.#inboxBlockedTerminalsCount = 0;
         this.#waitingWorkItemsCount = 0;
-        this.#runningTasks = [];
-        this.#runningTaskRoomCoverage = new Set<string>();
-        this.#runningRoomIds = [];
-        this.#failedRooms = [];
         this.#roomDisplayNames.clear();
         this.#anotherMeRoomId = undefined;
         this.#anotherMeName = undefined;
@@ -643,6 +641,7 @@ export class PocketHandoffModule implements Module {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#remoteSyncEpoch += 1;
     this.#lastEmittedSignature = undefined;
     this.#clearPollTimer();
     for (const off of this.#unsubscribe.splice(0)) off();
@@ -787,8 +786,10 @@ export class PocketHandoffModule implements Module {
 
   /**
    * Untruncated snapshot of actively executing runs for PowerAwakeGuard.
-   * Excludes tasks waiting for human approval/input, avoids the Top-8 tray
-   * preview cap, reports the exact timestamp of the last successful poll
+   * Includes only explicitly running task IDs (never coarse room-level activity
+   * lamps such as `running_room_ids` that also cover human-question or queued
+   * runs), excludes tasks waiting for human approval/input, avoids the Top-8
+   * tray preview cap, reports the exact timestamp of the last successful poll
    * (so stale caches cannot renew their own lease), and returns empty remote
    * runs whenever authentication is lost or the server is offline.
    */
@@ -798,29 +799,14 @@ export class PocketHandoffModule implements Module {
     const remoteActiveRunIds: string[] = [];
     if (online && authenticated) {
       const seen = new Set<string>();
-      const waitingCoveredRooms = new Set<string>();
-      const activeCoveredRooms = new Set<string>();
       for (const task of this.#runningTasks) {
-        if (task.status === "waiting_for_approval") {
-          if (task.roomId) waitingCoveredRooms.add(task.roomId);
-          continue;
-        }
-        const id = `pocket:${task.id}`;
-        if (!seen.has(id)) {
-          seen.add(id);
-          remoteActiveRunIds.push(id);
-        }
-        if (task.roomId) activeCoveredRooms.add(task.roomId);
-      }
-      for (const roomId of this.#runningRoomIds) {
-        if (this.#runningTaskRoomCoverage.has(roomId)) continue;
         if (
-          waitingCoveredRooms.has(roomId) &&
-          !activeCoveredRooms.has(roomId)
+          task.status !== "running" ||
+          (task.rawStatus !== undefined && task.rawStatus !== "running")
         ) {
           continue;
         }
-        const id = `pocket:room:${roomId}`;
+        const id = task.id;
         if (!seen.has(id)) {
           seen.add(id);
           remoteActiveRunIds.push(id);
@@ -848,6 +834,12 @@ export class PocketHandoffModule implements Module {
       authenticated,
       online,
     };
+  }
+
+  #invalidateRemoteCache(): void {
+    this.#remoteSyncEpoch += 1;
+    this.#lastInboxSyncAt = undefined;
+    this.#clearRemoteActivityCache();
   }
 
   #clearRemoteActivityCache(): void {
@@ -1060,7 +1052,10 @@ export class PocketHandoffModule implements Module {
     } = {},
   ): Promise<void> {
     if (this.#stopped || !this.#ctx) return Promise.resolve();
-    if (this.#refreshInFlight) return this.#refreshInFlight;
+    const syncEpoch = this.#remoteSyncEpoch;
+    if (this.#refreshInFlight && this.#refreshInFlightEpoch === syncEpoch) {
+      return this.#refreshInFlight;
+    }
     if (
       !force &&
       this.#lastInboxSyncAt !== undefined &&
@@ -1068,12 +1063,15 @@ export class PocketHandoffModule implements Module {
     ) {
       return Promise.resolve();
     }
+    this.#refreshInFlightEpoch = syncEpoch;
     const task = this.#refreshState(
       options.timeoutMs,
       options.skipTargets ?? false,
+      syncEpoch,
     ).finally(() => {
       if (this.#refreshInFlight === task) {
         this.#refreshInFlight = undefined;
+        this.#refreshInFlightEpoch = -1;
       }
     });
     this.#refreshInFlight = task;
@@ -1083,6 +1081,7 @@ export class PocketHandoffModule implements Module {
   async #refreshState(
     timeoutMs = DEFAULT_INBOX_TIMEOUT_MS,
     skipTargets = false,
+    syncEpoch = this.#remoteSyncEpoch,
   ): Promise<void> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopped) return;
@@ -1099,9 +1098,14 @@ export class PocketHandoffModule implements Module {
     }
     this.#updateBurstProgress();
 
+    if (syncEpoch !== this.#remoteSyncEpoch) {
+      this.#emitUpdated();
+      return;
+    }
+
     if (!this.#canQueryServer()) {
       if (!this.#isOnline()) {
-        this.#clearRemoteActivityCache();
+        this.#invalidateRemoteCache();
       }
       this.#emitUpdated();
       return;
@@ -1109,7 +1113,7 @@ export class PocketHandoffModule implements Module {
 
     const { serverUrl, tenantId } = ctx.config.get();
     if (!serverUrl || !tenantId) {
-      this.#clearRemoteActivityCache();
+      this.#invalidateRemoteCache();
       this.#emitUpdated();
       return;
     }
@@ -1120,10 +1124,11 @@ export class PocketHandoffModule implements Module {
     } catch {
       cookie = undefined;
     }
-    if (!cookie || this.#stopped) {
+    if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
+    if (!cookie) {
       this.#authenticated = false;
       this.#authBackoff = true;
-      this.#clearRemoteActivityCache();
+      this.#invalidateRemoteCache();
       this.#clearPollTimer();
       this.#emitUpdated();
       return;
@@ -1164,7 +1169,13 @@ export class PocketHandoffModule implements Module {
       isLocalServer ? this.#readDaemonNetworkSnapshot() : Promise.resolve(null),
       fetchLocalModelCheckupSummary(fetchJson, encodedTenant, this.#now()),
     ]);
-    if (this.#stopped) return;
+    if (
+      this.#stopped ||
+      syncEpoch !== this.#remoteSyncEpoch ||
+      !this.#isOnline()
+    ) {
+      return;
+    }
 
     if (
       (inboxSettled.ok &&
@@ -1175,7 +1186,7 @@ export class PocketHandoffModule implements Module {
     ) {
       this.#authenticated = false;
       this.#authBackoff = true;
-      this.#clearRemoteActivityCache();
+      this.#invalidateRemoteCache();
       this.#clearPollTimer();
       this.#emitUpdated();
       return;
@@ -1189,7 +1200,13 @@ export class PocketHandoffModule implements Module {
         try {
           const body =
             (await inboxSettled.res.json()) as Partial<NeedsYouInboxResponse>;
-          if (this.#stopped) return;
+          if (
+            this.#stopped ||
+            syncEpoch !== this.#remoteSyncEpoch ||
+            !this.#isOnline()
+          ) {
+            return;
+          }
           syncedAny = true;
           this.#authenticated = true;
 
@@ -1237,7 +1254,13 @@ export class PocketHandoffModule implements Module {
       try {
         const body =
           (await activitySettled.res.json()) as Partial<TenantRoomActivity>;
-        if (this.#stopped) return;
+        if (
+          this.#stopped ||
+          syncEpoch !== this.#remoteSyncEpoch ||
+          !this.#isOnline()
+        ) {
+          return;
+        }
         syncedAny = true;
         this.#authenticated = true;
         const parsed = parseRoomActivitySnapshot(body, this.#roomDisplayNames);
@@ -1255,7 +1278,7 @@ export class PocketHandoffModule implements Module {
 
     if (isLocalServer) {
       await this.#updateNetworkPrivacy(networkSettled, daemonNetwork);
-      if (this.#stopped) return;
+      if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
     } else {
       this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
     }
@@ -1269,6 +1292,7 @@ export class PocketHandoffModule implements Module {
     if (
       !skipTargets &&
       !this.#stopped &&
+      syncEpoch === this.#remoteSyncEpoch &&
       syncedAny &&
       (this.#lastTargetsSyncAt === undefined ||
         this.#now() - this.#lastTargetsSyncAt > DROP_TARGETS_TTL_MS)
@@ -1276,6 +1300,7 @@ export class PocketHandoffModule implements Module {
       await this.#fetchDropTargets();
     }
 
+    if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
     this.#emitUpdated();
   }
 
