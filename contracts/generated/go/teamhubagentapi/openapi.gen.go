@@ -14561,7 +14561,7 @@ type GetAgentMagpieStatusParams struct {
 // CommunicateAgentRunParams defines parameters for CommunicateAgentRun.
 type CommunicateAgentRunParams struct {
 	// XTeamHubRunGrant Private capability obtained during the authenticated Daemon token exchange.
-	XTeamHubRunGrant string `json:"X-TeamHub-Run-Grant"`
+	XTeamHubRunGrant *string `json:"X-TeamHub-Run-Grant,omitempty"`
 }
 
 // GetAgentStudioSnapshotParams defines parameters for GetAgentStudioSnapshot.

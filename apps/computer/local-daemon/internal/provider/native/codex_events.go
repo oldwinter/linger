@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
@@ -377,7 +378,8 @@ func (op *codexOperation) item(method string, item *codexItem) {
 		// The request handler emits the redacted, verified outcome.
 		return
 	}
-	if !started && item.Type == "commandExecution" && codexStatus(item.Status) == "declined" {
+	if !started && item.Type == "commandExecution" && codexStatus(item.Status) == "declined" &&
+		permission.IsTeamHubMessageWriteCommand(codexJSONString(item.Command)) {
 		op.runToolDenied.Store(true)
 	}
 	if !started {

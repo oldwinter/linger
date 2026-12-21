@@ -49,12 +49,13 @@ func TestCodexRunToolsOnlyAcceptExplicitBoundActions(t *testing.T) {
 
 type runCommunicationReviewer struct {
 	verdict permission.Decision
+	message string
 	count   int
 }
 
 func (review *runCommunicationReviewer) Request(_ string, _ map[string]any, respond func(json.RawMessage) error) error {
 	review.count++
-	value, err := json.Marshal(permission.Verdict{Decision: review.verdict})
+	value, err := json.Marshal(permission.Verdict{Decision: review.verdict, Message: review.message})
 	if err != nil {
 		return err
 	}
@@ -161,8 +162,43 @@ func TestCodexRunToolUsesLiveReviewedOperationOnly(t *testing.T) {
 		t.Fatal("review grant accepted without its reviewer")
 	}
 	declined := operation()
-	declined.item("item/completed", &codexItem{Type: "commandExecution", Status: "declined"})
+	declined.item("item/completed", &codexItem{Type: "commandExecution", Status: "declined", Command: json.RawMessage(`"teamhub message send --content rejected"`)})
 	if got := declined.runTool(call); got != runcommunication.Denied || deliveries.Load() != 1 || review.count != 3 {
 		t.Fatal("an explicit rejection was followed by native delivery")
+	}
+	unrelated := operation()
+	unrelated.item("item/completed", &codexItem{Type: "commandExecution", Status: "declined", Command: json.RawMessage(`"git push origin main"`)})
+	review.verdict = permission.Allow
+	call.Arguments = json.RawMessage(`{"text":"Explicit answer"}`)
+	if got := unrelated.runTool(call); got != runcommunication.Confirmed || deliveries.Load() != 2 || review.count != 4 {
+		t.Fatalf("unrelated command rejection blocked native delivery: state=%q deliveries=%d reviews=%d", got, deliveries.Load(), review.count)
+	}
+}
+
+func TestCodexRunToolNeedsApprovalPreservesMessageWithoutPoisoningWrites(t *testing.T) {
+	var deliveries atomic.Int32
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deliveries.Add(1)
+		_, _ = w.Write([]byte(`{"state":"confirmed"}`))
+	}))
+	defer hub.Close()
+	client := runcommunication.New(
+		clicredential.RunTokenRequest{TenantID: "tenant", AgentID: "agent", RunID: "run", ContextKind: "room", ContextID: "room", PolicyMode: "default"},
+		clicredential.IssuedRunToken{CommunicationGrant: "synthetic-grant", AccessToken: "th_run_synthetic.fixture", RunID: "run", ContextKind: "room", ContextID: "room", PolicyMode: "default", ExpiresAt: time.Now().Add(time.Minute), Profile: clicredential.Profile{TenantID: "tenant", AgentID: "agent", URL: hub.URL}},
+	)
+	review := &runCommunicationReviewer{verdict: permission.NeedsApproval, message: "Approval card sent, retry after approval"}
+	proc := &codexProcess{threadID: "thread"}
+	spec := RunSpec{Communication: client, PermissionReviewer: &permission.Reviewer{Requester: review, Environment: permission.Environment{RuntimeVersion: "0.179.0"}}, CodexPermissionHook: &permission.CodexHook{ReviewPermissions: true}}
+	op := newCodexOperation(proc, Profile{}, spec, "", 1, false, true, slog.Default())
+	op.streamCtx, op.steerable, op.gateArmed = t.Context(), true, true
+	op.gateTurn, op.turnID = "turn", "turn"
+	proc.op = op
+	call := codexRunCall{CallID: "call", ThreadID: "thread", TurnID: "turn", Tool: "teamhub_run_reply", Arguments: json.RawMessage(`{"text":"Answer"}`)}
+	result := op.runToolResult(call)
+	if result.state != runcommunication.Denied || !result.needsApproval || result.message != review.message {
+		t.Fatalf("needs approval result = %+v", result)
+	}
+	if op.runWriteUncertain || op.runToolDenied.Load() || deliveries.Load() != 0 {
+		t.Fatalf("needs approval poisoned operation: uncertain=%v denied=%v deliveries=%d", op.runWriteUncertain, op.runToolDenied.Load(), deliveries.Load())
 	}
 }

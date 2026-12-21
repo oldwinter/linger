@@ -70,6 +70,25 @@ func TestShellAllowsTeamHubCommandsWithLocalStepsInTheWorkspace(t *testing.T) {
 	}
 }
 
+func TestIsTeamHubMessageWriteCommandScopesDeclinedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{command: "teamhub message send --content done", want: true},
+		{command: "teamhub message ask-user --title Pick", want: true},
+		{command: "echo pwd && teamhub message direct --content done", want: true},
+		{command: "teamhub message read", want: false},
+		{command: "teamhub message pins", want: false},
+		{command: "git push origin main", want: false},
+		{command: `echo 'teamhub message send'`, want: false},
+	} {
+		if got := IsTeamHubMessageWriteCommand(tc.command); got != tc.want {
+			t.Errorf("IsTeamHubMessageWriteCommand(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
 func TestShellRunsAConfirmedCommandAloneBeforeAnyReview(t *testing.T) {
 	workspace, _ := shellWorkspace(t)
 	for command, confirm := range map[string]string{

@@ -7,6 +7,17 @@ package permission
 
 import "strings"
 
+// IsTeamHubRunCommunicationTool reports whether tool is one of the four
+// fixed native actions backed by a signed TeamHub Run capability.
+func IsTeamHubRunCommunicationTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "teamhub_run_reply", "teamhub_run_progress", "teamhub_run_decision", "teamhub_run_status":
+		return true
+	default:
+		return false
+	}
+}
+
 // Request is one pending tool call in the shape of TeamHub's permission
 // review request (context, Run, and request ids are added by Agent Service).
 type Request struct {

@@ -12,7 +12,7 @@ runCommunication:
     parameters:
       - in: header
         name: X-TeamHub-Run-Grant
-        required: true
+        required: false
         description: Private capability obtained during the authenticated Daemon token exchange.
         schema: { type: string, minLength: 1, maxLength: 2048 }
     requestBody:

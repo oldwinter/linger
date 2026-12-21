@@ -10755,9 +10755,9 @@ export interface operations {
   communicateAgentRun: {
     parameters: {
       query?: never;
-      header: {
+      header?: {
         /** @description Private capability obtained during the authenticated Daemon token exchange. */
-        "X-TeamHub-Run-Grant": string;
+        "X-TeamHub-Run-Grant"?: string;
       };
       path?: never;
       cookie?: never;

@@ -111,14 +111,16 @@ func exerciseSignedRun(t *testing.T, scenario string) {
 	token, grant := exchange()
 	const endpoint = "/api/agent/v1/run-communication"
 	const answer = `{"action":"reply","text":"Public result"}`
-	post := func(ctx context.Context, credential, payload string) (int, string) {
+	postWithGrants := func(ctx context.Context, credential, payload string, grants ...string) (int, string) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, env.server.URL+endpoint, bytes.NewBufferString(payload))
 		if err != nil {
 			return 0, ""
 		}
 		req.Header.Set("Authorization", "Bearer "+credential)
-		if grant != "" {
-			req.Header.Set("X-TeamHub-Run-Grant", grant)
+		for _, value := range grants {
+			if value != "" {
+				req.Header.Add("X-TeamHub-Run-Grant", value)
+			}
 		}
 		req.Header.Set("Content-Type", "application/json")
 		res, err := env.server.Client().Do(req)
@@ -134,6 +136,12 @@ func exerciseSignedRun(t *testing.T, scenario string) {
 		}
 		return res.StatusCode, result.State
 	}
+	post := func(ctx context.Context, credential, payload string) (int, string) {
+		if grant == "" {
+			return postWithGrants(ctx, credential, payload)
+		}
+		return postWithGrants(ctx, credential, payload, grant)
+	}
 	expect := func(payload string, want int, state string) {
 		t.Helper()
 		if status, got := post(ctx, token, payload); status != want || got != state {
@@ -142,6 +150,15 @@ func exerciseSignedRun(t *testing.T, scenario string) {
 	}
 	if code, _ := post(ctx, ordinary.AccessToken, answer); code != http.StatusUnauthorized && code != http.StatusForbidden {
 		t.Fatalf("legacy credential status %d", code)
+	}
+	if code, _ := postWithGrants(ctx, "invalid-run-token", answer); code != http.StatusUnauthorized {
+		t.Fatalf("missing grant must preserve bearer 401, got %d", code)
+	}
+	if code, _ := postWithGrants(ctx, "invalid-run-token", answer, grant, grant); code != http.StatusUnauthorized {
+		t.Fatalf("duplicate grant must preserve bearer 401, got %d", code)
+	}
+	if code, _ := postWithGrants(ctx, token, answer, grant, grant); code != http.StatusForbidden {
+		t.Fatalf("duplicate valid grant must be forbidden, got %d", code)
 	}
 	previous := grant
 	grant = ""

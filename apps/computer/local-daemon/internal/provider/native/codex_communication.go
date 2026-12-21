@@ -78,6 +78,12 @@ type codexRunCall struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+type runToolResult struct {
+	state         runcommunication.State
+	message       string
+	needsApproval bool
+}
+
 func (call codexRunCall) request() (runcommunication.Request, bool) {
 	action := runAction(call.Tool)
 	var args struct {
@@ -118,14 +124,19 @@ func (op *codexOperation) liveRunCall(c codexRunCall) bool {
 // Emit only the tool name and outcome. Public text is exclusively the
 // explicit action's authorized argument, never any accumulated assistant output.
 func (op *codexOperation) runTool(call codexRunCall) runcommunication.State {
+	result := op.runToolResult(call)
+	return result.state
+}
+
+func (op *codexOperation) runToolResult(call codexRunCall) runToolResult {
 	action := runAction(call.Tool)
 	if call.Namespace != "" || action == "" || call.CallID == "" || call.ThreadID == "" || call.TurnID == "" {
-		return runcommunication.Denied
+		return runToolResult{state: runcommunication.Denied}
 	}
 	op.runToolMu.Lock()
 	defer op.runToolMu.Unlock()
 	if !op.liveRunCall(call) {
-		return runcommunication.Denied
+		return runToolResult{state: runcommunication.Denied}
 	}
 	kind := ActivityMessage
 	if action == "status" {
@@ -135,36 +146,45 @@ func (op *codexOperation) runTool(call codexRunCall) runcommunication.State {
 	// action even then, so the Agent Service does not prompt another write.
 	op.emit(Event{Kind: EventToolCall, ToolName: call.Tool, InvocationID: call.CallID, ActivityKind: kind,
 		Input: map[string]any{"run_communication_action": action}})
-	state := op.executeRunTool(call)
+	result := op.executeRunTool(call)
+	state := result.state
 	status := "failed"
 	switch state {
 	case runcommunication.Confirmed:
 		status = "completed"
 	case runcommunication.Denied:
-		op.runToolDenied.Store(true)
-		status = "declined"
+		if result.needsApproval {
+			status = "needs_approval"
+		} else {
+			op.runToolDenied.Store(true)
+			status = "declined"
+		}
 	default:
 		if action != "status" {
 			op.runWriteUncertain = true
 		}
 	}
-	op.emit(Event{Kind: EventToolOutput, ToolName: call.Tool, InvocationID: call.CallID, ActivityKind: kind, Status: status, IsError: state != runcommunication.Confirmed, Output: string(state)})
-	return state
+	output := result.message
+	if output == "" {
+		output = string(state)
+	}
+	op.emit(Event{Kind: EventToolOutput, ToolName: call.Tool, InvocationID: call.CallID, ActivityKind: kind, Status: status, IsError: state != runcommunication.Confirmed, Output: output})
+	return result
 }
 
-func (op *codexOperation) executeRunTool(call codexRunCall) runcommunication.State {
+func (op *codexOperation) executeRunTool(call codexRunCall) runToolResult {
 	r, ok := call.request()
 	if !ok || !op.supportsRunTools() || op.runToolDenied.Load() {
-		return runcommunication.Denied
+		return runToolResult{state: runcommunication.Denied}
 	}
 	// A receipt lookup is the only safe operation after an ambiguous write.
 	if op.runWriteUncertain && r.Action != "status" {
-		return runcommunication.Unknown
+		return runToolResult{state: runcommunication.Unknown}
 	}
 	if reviewer := op.spec.PermissionReviewer; reviewer != nil {
 		input, err := json.Marshal(r)
 		if err != nil {
-			return runcommunication.Denied
+			return runToolResult{state: runcommunication.Denied}
 		}
 		verdict := reviewer.Review(op.streamCtx, permission.Request{Action: permission.Action{
 			Runtime: "codex", Surface: "connected_app", Tool: call.Tool, Input: string(input),
@@ -172,25 +192,32 @@ func (op *codexOperation) executeRunTool(call codexRunCall) runcommunication.Sta
 		switch verdict.Decision {
 		case permission.Allow:
 		case permission.Deny:
-			return runcommunication.Denied
+			return runToolResult{state: runcommunication.Denied, message: verdict.Message}
+		case permission.NeedsApproval:
+			return runToolResult{state: runcommunication.Denied, message: verdict.Message, needsApproval: true}
 		default:
-			return runcommunication.Unknown
+			return runToolResult{state: runcommunication.Unknown, message: verdict.Message}
 		}
 	}
 	if !op.liveRunCall(call) || op.runToolDenied.Load() {
-		return runcommunication.Denied
+		return runToolResult{state: runcommunication.Denied}
 	}
-	return op.spec.Communication.Execute(op.streamCtx, r)
+	return runToolResult{state: op.spec.Communication.Execute(op.streamCtx, r)}
 }
 
 func (p *codexProcess) answerRunCall(op *codexOperation, id json.RawMessage, params json.RawMessage) {
 	var call codexRunCall
 	state := runcommunication.Denied
+	message := ""
 	if json.Unmarshal(params, &call) == nil && op != nil {
-		state = op.runTool(call)
+		result := op.runToolResult(call)
+		state, message = result.state, result.message
+	}
+	if message == "" {
+		message = string(state)
 	}
 	p.transport.reply(id, map[string]any{
 		"success":      state == runcommunication.Confirmed,
-		"contentItems": []any{map[string]any{"type": "inputText", "text": string(state)}},
+		"contentItems": []any{map[string]any{"type": "inputText", "text": message}},
 	}, nil)
 }

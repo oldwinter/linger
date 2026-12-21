@@ -180,6 +180,27 @@ func isBareShellTeamHub(word string) bool {
 	return word == "teamhub" || strings.EqualFold(word, "teamhub.exe")
 }
 
+// IsTeamHubMessageWriteCommand reports whether a parsed shell command contains
+// a native TeamHub message mutation. It is used only to scope a declined
+// command marker, so unrelated shell denials cannot suppress native Run
+// communication in the same turn.
+func IsTeamHubMessageWriteCommand(command string) bool {
+	steps, ok := parseShell(command)
+	if !ok {
+		return false
+	}
+	for _, step := range steps {
+		if len(step.words) < 3 || !isBareShellTeamHub(step.words[0]) || !strings.EqualFold(step.words[1], "message") {
+			continue
+		}
+		switch strings.ToLower(step.words[2]) {
+		case "send", "direct", "ask-user", "pin", "unpin", "react", "unreact":
+			return true
+		}
+	}
+	return false
+}
+
 // tccutil resets privacy grants; an AppleScript aimed at System Settings can
 // switch a grant on. The check matches program names and bundle ids, never
 // prose, and reads the raw command because a heredoc or a nested shell hides

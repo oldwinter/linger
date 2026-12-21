@@ -150,6 +150,9 @@ func canonicalHost(host string) string {
 // ExtractTargetDomain inspects EvalRequest fields and tool JSON/command arguments
 // to find the primary external domain or connector service being targeted.
 func ExtractTargetDomain(req EvalRequest) string {
+	if toolpermission.IsTeamHubRunCommunicationTool(req.Tool) {
+		return ""
+	}
 	if d := NormalizeDomain(req.TargetDomain); d != "" {
 		return d
 	}
@@ -452,6 +455,25 @@ func collectConnectedAppInnerSlugs(node any, out *[]string) {
 
 func classifyConnectedApp(rawTool, rawInput, combined, domain string) ActionClassification {
 	toolLower := strings.ToLower(strings.TrimSpace(rawTool))
+	if toolpermission.IsTeamHubRunCommunicationTool(toolLower) {
+		category := "connected_app.teamhub_run"
+		reason := "teamhub_run_communication"
+		rationale := "Native TeamHub Run communication is scoped to the current Room and signed Run capability."
+		if toolLower == "teamhub_run_status" {
+			category = "connected_app.read"
+			reason = "connected_app_read"
+			rationale = "Native TeamHub Run receipt lookup is read-only."
+		}
+		return ActionClassification{
+			Surface:         "connected_app",
+			ActionCategory:  category,
+			RiskTier:        RiskLow,
+			TargetDomain:    "",
+			ReasonCode:      reason,
+			Rationale:       rationale,
+			DefaultDecision: DecisionAllow,
+		}
+	}
 	toolTokens := normalizeIdentifierTokens(rawTool)
 	innerSlugs := extractConnectedAppInnerSlugs(rawInput)
 	innerTokens := normalizeIdentifierTokens(strings.Join(innerSlugs, " "))

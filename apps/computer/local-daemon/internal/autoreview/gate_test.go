@@ -563,6 +563,28 @@ func TestGateHardeningHighRiskSnakeCaseAskOverrideRequireLocalModelAndProxyNil(t
 	})
 }
 
+func TestClassifyNativeTeamHubRunCommunicationWithoutOutboundBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		tool     string
+		category string
+	}{
+		{tool: "teamhub_run_status", category: "connected_app.read"},
+		{tool: "teamhub_run_reply", category: "connected_app.teamhub_run"},
+		{tool: "teamhub_run_progress", category: "connected_app.teamhub_run"},
+		{tool: "teamhub_run_decision", category: "connected_app.teamhub_run"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tc.tool, Input: `{"text":"Room update"}`})
+			if class.ActionCategory != tc.category || class.RiskTier != RiskLow || class.DefaultDecision != DecisionAllow || class.TargetDomain != "" {
+				t.Fatalf("ClassifyAction(%s) = %+v, want %s/low/allow with no target", tc.tool, class, tc.category)
+			}
+			if class.IrreversibleBoundary != BoundaryNone {
+				t.Fatalf("ClassifyAction(%s) crossed irreversible boundary %q", tc.tool, class.IrreversibleBoundary)
+			}
+		})
+	}
+}
+
 func TestOutboundCircuitBreakerOverflowCapAndHardBucketLimit1511(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	breaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{
