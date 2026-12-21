@@ -124,6 +124,9 @@ export const anotherMeChannelsMessages = defineMessages("anotherMeChannels", {
   imessageDesktopOnlyTitle: "iMessage",
   imessageDesktopOnlyDescription:
     "iMessage runs through the LingerX desktop app on your Mac. Open Settings \u203a Channels in LingerX for Mac to connect or manage iMessage.",
+  imessageDeferredPairingHint:
+    "Pair your iPhone or add a sender to start syncing iMessage replies.",
+  imessageStartPairing: "Start pairing",
 
   // Localized Mark-all-as-read status report
   markAllReadSuccess: {

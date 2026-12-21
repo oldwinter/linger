@@ -95,6 +95,23 @@ function resolveChannelStatus(
   return statusByProvider.get(provider) ?? FALLBACK_UNKNOWN_STATUS;
 }
 
+/**
+ * Unified single-channel unread count shared by expanded channel rows and the
+ * collapsed Another Me rollup capsule. Avoids double-counting when both
+ * `unread_message_count` and `unread_mention_count` are populated while still
+ * preserving mention-only unread states (`unread_message_count === 0`).
+ */
+export function resolveChannelRoomUnreadCount(
+  room: Pick<
+    TeamHubRoomListItem,
+    "unread_message_count" | "unread_mention_count"
+  >,
+): number {
+  const messages = room.unread_message_count ?? 0;
+  if (messages > 0) return messages;
+  return room.unread_mention_count ?? 0;
+}
+
 function compareEntriesByRecency(
   left: AnotherMePrimaryEntry,
   right: AnotherMePrimaryEntry,
@@ -191,13 +208,12 @@ export function buildAnotherMeTreeModel({
     const iso = channelRoomActivityIso(room);
     const ms = channelRoomActivityMs(room);
     const status = resolveChannelStatus(room, channelStatusByProvider);
-    const roomUnread =
-      (room.unread_message_count ?? 0) + (room.unread_mention_count ?? 0);
+    const roomUnread = resolveChannelRoomUnreadCount(room);
     const roomRunning = runningRoomIds.has(room.id);
     const roomFailed = !roomRunning && failedRoomIds.has(room.id);
 
     trackActivity(iso, ms);
-    unreadCount += room.unread_message_count ?? 0;
+    unreadCount += roomUnread;
     if (roomRunning) hasRunningChild = true;
     if (roomFailed) hasFailedChild = true;
     if (status.health === "danger" || roomFailed) {
@@ -228,7 +244,7 @@ export function buildAnotherMeTreeModel({
     const iso = channelRoomActivityIso(thread);
     const ms = channelRoomActivityMs(thread);
     trackActivity(iso, ms);
-    unreadCount += thread.unread_message_count ?? 0;
+    unreadCount += resolveChannelRoomUnreadCount(thread);
     if (runningRoomIds.has(thread.id)) hasRunningChild = true;
     if (failedRoomIds.has(thread.id)) {
       hasFailedChild = true;
@@ -287,18 +303,17 @@ export function buildAnotherMeTreeModel({
     if (filterMode === "unread") {
       return entry.kind === "side-chat"
         ? (entry.sideChat.unread_message_count ?? 0) > 0
-        : (entry.room.unread_message_count ?? 0) > 0 ||
-            (entry.room.unread_mention_count ?? 0) > 0;
+        : resolveChannelRoomUnreadCount(entry.room) > 0;
     }
     if (filterMode === "running") {
       return entry.kind === "side-chat"
         ? isSideChatRunning(entry.sideChat, runningRoomIds)
         : runningRoomIds.has(entry.room.id);
     }
-    // "mentions": 1:1 external channel rooms do not carry @mentions unless explicit
-    return entry.kind === "channel"
-      ? (entry.room.unread_mention_count ?? 0) > 0
-      : false;
+    // "mentions": external 1:1 channel rooms are excluded from Mentions counts
+    // in RoomSecondaryNavigation; only the currently active channel (matched
+    // above via `entry.id === activeRoomId`) stays visible while open.
+    return false;
   };
 
   const matchesHistory = (entry: ChannelTreeEntry): boolean =>

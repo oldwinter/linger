@@ -58,6 +58,7 @@ import {
 import { isSideChatRunning, sideChatActivityIso } from "../sidebar-side-chats";
 import { anotherMeChannelsMessages as m } from "./another-me-channels.messages";
 import {
+  resolveChannelRoomUnreadCount,
   type AnotherMeTreeModel,
   type AnotherMeTreeRollup,
   type ChannelTreeEntry,
@@ -393,11 +394,11 @@ function ChannelSideChatRow({
   const navigate = useNavigate();
   const { room, status } = entry;
   const displayName = channelDisplayName(room.channel, t, room.name);
-  const unreadCount = room.unread_message_count ?? 0;
-  const hasUnread = unreadCount > 0 || (room.unread_mention_count ?? 0) > 0;
+  const unreadCount = resolveChannelRoomUnreadCount(room);
+  const hasUnread = unreadCount > 0;
   const unreadLabel = hasUnread
     ? t(roomListMessages.unreadMessages, {
-        count: unreadCount || room.unread_mention_count,
+        count: unreadCount,
       })
     : undefined;
   const activityLabel = formatRelativeActivityTime(
@@ -549,9 +550,7 @@ function ChannelSideChatRow({
               className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-[10px] leading-none font-medium text-(--app-unread-foreground) tabular-nums"
               title={unreadLabel}
             >
-              {(unreadCount || room.unread_mention_count) > 99
-                ? "99+"
-                : unreadCount || room.unread_mention_count}
+              {unreadCount > 99 ? "99+" : unreadCount}
             </span>
           ) : null}
           {activityLabel ? (
@@ -938,7 +937,6 @@ export function AnotherMeSubItemsTree({
                   activeRoomId={activeRoomId}
                   entries={model.historyChannels}
                   failedRoomIds={failedRoomIds}
-                  keyPrefix="history-channel"
                   locale={locale}
                   onCloseMobile={onCloseMobile}
                   onMarkRoomRead={onMarkRoomRead}
@@ -955,7 +953,6 @@ export function AnotherMeSubItemsTree({
             activeRoomId={activeRoomId}
             entries={model.historyChannels}
             failedRoomIds={failedRoomIds}
-            keyPrefix="history-channel"
             locale={locale}
             onCloseMobile={onCloseMobile}
             onMarkRoomRead={onMarkRoomRead}
@@ -974,7 +971,6 @@ function ChannelRowsList({
   activeRoomId,
   entries,
   failedRoomIds,
-  keyPrefix,
   locale,
   onCloseMobile,
   onMarkRoomRead,
@@ -986,7 +982,6 @@ function ChannelRowsList({
   readonly activeRoomId?: string;
   readonly entries: readonly ChannelTreeEntry[];
   readonly failedRoomIds: ReadonlySet<string>;
-  readonly keyPrefix: string;
   readonly locale: string;
   readonly onCloseMobile?: () => void;
   readonly onMarkRoomRead?: (roomId: string, throughRoomSeq: number) => void;
@@ -1007,7 +1002,7 @@ function ChannelRowsList({
             active={entry.room.id === activeRoomId}
             entry={entry}
             failed={!isRunning && failedRoomIds.has(entry.room.id)}
-            key={`${keyPrefix}:${entry.room.id}`}
+            key={`channel:${entry.room.id}`}
             locale={locale}
             onCloseMobile={onCloseMobile}
             onMarkRead={onMarkRoomRead}

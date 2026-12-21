@@ -8,9 +8,16 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { dispatchRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { RoomHeaderMenu } from "@/features/rooms/room-header-menu";
 import { RoomSecondaryNavigation } from "@/features/rooms/room-secondary-navigation";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
@@ -45,6 +52,7 @@ import {
 import {
   buildAnotherMeTreeModel,
   HISTORY_CHANNELS_COLLAPSE_THRESHOLD,
+  resolveChannelRoomUnreadCount,
 } from "./another-me-tree-model";
 import {
   IM_CHANNELS_QUERY_KEY,
@@ -484,7 +492,6 @@ describe("RoomSecondaryNavigation unified Another Me channel tree", () => {
   });
 
   it("offers zero-channel '+' menu & right-click menu with zero resting placeholder", async () => {
-    const onCreateSideChat = vi.fn();
     const runtime = makeRuntime();
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -525,7 +532,6 @@ describe("RoomSecondaryNavigation unified Another Me channel tree", () => {
     expect(screen.getByTestId("location-probe")).toHaveTextContent(
       "/t/tenant-a/settings/channels",
     );
-    expect(onCreateSideChat).not.toHaveBeenCalled();
   });
 
   it("folds >4 historical channels, enforces safe channel context menu, and includes channels in filters & mark-all-read", async () => {
@@ -1992,5 +1998,521 @@ describe("Round 2 P1 & P2 regression coverage", () => {
         "room-feishu",
       );
     });
+  });
+});
+
+describe("Round 3 closure regression coverage", () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+    localStorage.clear();
+  });
+
+  afterEach(async () => {
+    await setLanguage("en");
+  });
+
+  it("clears filterOverride when re-entering a historical channel or revealing current across unread, running, and mentions filters (P1-5)", async () => {
+    const scrollTargets: HTMLElement[] = [];
+    const scrollSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement) {
+        scrollTargets.push(this);
+      });
+
+    try {
+      const filterModes: readonly ("unread" | "running" | "mentions")[] = [
+        "unread",
+        "running",
+        "mentions",
+      ];
+
+      for (const filterName of filterModes) {
+        sessionStorage.clear();
+        scrollTargets.length = 0;
+        const runtime = makeRuntime({
+          getHandler: async (path) => {
+            if (path === "/v0/channels") {
+              return {
+                data: {
+                  available: true,
+                  supported_providers: ["slack"],
+                  bindings: [
+                    {
+                      created_at: "2026-12-20T09:00:00Z",
+                      enabled: false,
+                      id: "b-slack",
+                      provider: "slack",
+                      runtime_status: "disconnected",
+                      updated_at: "2026-12-20T09:00:00Z",
+                    },
+                  ],
+                },
+              };
+            }
+            return { data: { items: [] } };
+          },
+        });
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const rooms = [
+          makeAnotherMeRoom(),
+          makeRoom("room-slack", { channel: "slack", name: "Slack" }),
+          makeRoom("room-general", {
+            unread_mention_count: 1,
+            unread_message_count: 1,
+          }),
+        ];
+
+        function RoutedSidebar() {
+          const location = useLocation();
+          const navigate = useNavigate();
+          const match = location.pathname.match(/\/rooms\/([^/]+)\/chat/);
+          const activeRoomId = match?.[1] ?? "room-slack";
+          return (
+            <>
+              <button
+                data-testid="nav-to-linger"
+                onClick={() =>
+                  void navigate("/t/tenant-a/rooms/room-another-me/chat")
+                }
+                type="button"
+              >
+                Go Linger
+              </button>
+              <button
+                data-testid="nav-to-slack"
+                onClick={() =>
+                  void navigate("/t/tenant-a/rooms/room-slack/chat")
+                }
+                type="button"
+              >
+                Go Slack
+              </button>
+              <RoomSecondaryNavigation
+                activeRoomId={activeRoomId}
+                anotherMeRoomId="room-another-me"
+                onCloseMobile={() => undefined}
+                onCreateRoom={() => undefined}
+                rooms={rooms}
+                runningRoomIds={
+                  filterName === "running" ? ["room-general"] : []
+                }
+                tenant={{
+                  created_at: "2026-12-20T09:00:00Z",
+                  id: "tenant-a",
+                  name: "Northstar",
+                }}
+              />
+            </>
+          );
+        }
+
+        const { unmount } = render(
+          <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-slack/chat"]}>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <RoutedSidebar />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </MemoryRouter>,
+        );
+
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("sidebar-channel-row-room-slack"),
+          ).toHaveAttribute("data-channel-historical", "true");
+        });
+
+        // Enter filter mode
+        fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+        const popover = await screen.findByTestId(
+          "sidebar-filter-sort-popover",
+        );
+        const filterBtn = popover.querySelector<HTMLElement>(
+          `[data-filter-mode="${filterName}"]`,
+        );
+        expect(filterBtn).not.toBeNull();
+        if (filterBtn) fireEvent.click(filterBtn);
+        expect(
+          screen.getByTestId("sidebar-channel-row-room-slack"),
+        ).toBeVisible();
+
+        // Manual collapse during filter stay works and must not write sessionStorage
+        const toggle = screen.getByTestId("another-me-subitems-toggle");
+        fireEvent.click(toggle);
+        expect(toggle).toHaveAttribute("aria-expanded", "false");
+        expect(
+          screen.queryByTestId("sidebar-channel-row-room-slack"),
+        ).toBeNull();
+        expect(
+          sessionStorage.getItem("linger:another-me-subitems:tenant-a"),
+        ).toBeNull();
+
+        // Leave Slack -> Linger -> re-enter Slack: filterOverride must clear & expand
+        fireEvent.click(screen.getByTestId("nav-to-linger"));
+        fireEvent.click(screen.getByTestId("nav-to-slack"));
+        await waitFor(() => {
+          expect(
+            screen.getByTestId("sidebar-channel-row-room-slack"),
+          ).toHaveAttribute("data-channel-historical", "true");
+        });
+        expect(
+          screen.getByTestId("another-me-subitems-toggle"),
+        ).toHaveAttribute("aria-expanded", "true");
+
+        // Collapse again, then dispatchRevealCurrent("messages") must expand & scroll mounted row
+        fireEvent.click(screen.getByTestId("another-me-subitems-toggle"));
+        expect(
+          screen.queryByTestId("sidebar-channel-row-room-slack"),
+        ).toBeNull();
+        act(() => {
+          dispatchRevealCurrent("messages");
+        });
+        const revealedSlack = await screen.findByTestId(
+          "sidebar-channel-row-room-slack",
+        );
+        expect(revealedSlack).toBeVisible();
+        expect(
+          screen.getByTestId("another-me-subitems-toggle"),
+        ).toHaveAttribute("aria-expanded", "true");
+        expect(
+          scrollTargets.some(
+            (target) => target === revealedSlack && target.isConnected,
+          ),
+        ).toBe(true);
+        expect(
+          sessionStorage.getItem("linger:another-me-subitems:tenant-a"),
+        ).toBeNull();
+
+        unmount();
+      }
+    } finally {
+      scrollSpy.mockRestore();
+    }
+  });
+
+  it("suppresses auto start_pairing on ?open=imessage with 0 paired handles until explicit click (P1-1)", async () => {
+    const win = window as unknown as { lingerDesktop?: unknown };
+    const previous = win.lingerDesktop;
+    const zeroHandleStatus: DesktopIMessageStatus = {
+      bridge: "stopped",
+      enabled: true,
+      fullDisk: "granted",
+      handles: [],
+      iMessageAccount: "mac@icloud.com",
+      iMessageSignedIn: "yes",
+      messagesAutomation: "granted",
+      ready: false,
+      runtime: "ready",
+    };
+    const actSpy = vi.fn(async (_action: string) => ({ ...zeroHandleStatus }));
+
+    try {
+      win.lingerDesktop = {
+        imessage: {
+          act: actSpy,
+          getStatus: vi.fn(async () => ({ ...zeroHandleStatus })),
+          onStatus: vi.fn(() => () => undefined),
+          set: vi.fn(),
+        },
+      };
+      const runtime = makeRuntime({
+        getHandler: async (path) => {
+          if (path === "/v0/channels") {
+            return {
+              data: {
+                available: true,
+                supported_providers: ["wechat"],
+                bindings: [],
+              },
+            };
+          }
+          return { data: { items: [] } };
+        },
+      });
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <MemoryRouter
+          initialEntries={["/t/tenant-a/settings/channels?open=imessage"]}
+        >
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <Routes>
+                <Route
+                  element={<ChannelsSettingsPage />}
+                  path="/t/:tenantId/settings/channels"
+                />
+              </Routes>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      const startBtn = await screen.findByTestId(
+        "imessage-start-pairing-button",
+      );
+      expect(startBtn).toBeVisible();
+      expect(
+        actSpy.mock.calls.filter((call) => call[0] === "start_pairing"),
+      ).toHaveLength(0);
+
+      // Explicit user click enters pairing and invokes start_pairing once
+      fireEvent.click(startBtn);
+      await waitFor(() => {
+        expect(
+          actSpy.mock.calls.filter((call) => call[0] === "start_pairing"),
+        ).toHaveLength(1);
+      });
+    } finally {
+      win.lingerDesktop = previous;
+    }
+  });
+
+  it("excludes non-active external channels with unread_mention_count under Mentions filter to match filter counts (P1-3)", async () => {
+    const runtime = makeRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const slackRoom = makeRoom("room-slack", {
+      channel: "slack",
+      name: "Slack",
+    });
+    const wechatMentionRoom = makeRoom("room-wechat", {
+      channel: "wechat",
+      name: "WeChat",
+      unread_mention_count: 1,
+      unread_message_count: 0,
+    });
+
+    const treeModel = buildAnotherMeTreeModel({
+      activeRoomId: "room-slack",
+      channelRooms: [slackRoom, wechatMentionRoom],
+      failedRoomIds: new Set(),
+      filterMode: "mentions",
+      runningRoomIds: new Set(),
+      runningTasks: [],
+      sideChats: [],
+      threads: [],
+    });
+    expect(treeModel.primaryItems.map((entry) => entry.id)).toEqual([
+      "room-slack",
+    ]);
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-slack/chat"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RoomSecondaryNavigation
+              activeRoomId="room-slack"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[
+                makeAnotherMeRoom(),
+                slackRoom,
+                wechatMentionRoom,
+                makeRoom("room-general"),
+              ]}
+              tenant={{
+                created_at: "2026-12-20T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("sidebar-filter-sort-trigger"));
+    const popover = await screen.findByTestId("sidebar-filter-sort-popover");
+    const mentionsBtn = popover.querySelector<HTMLElement>(
+      '[data-filter-mode="mentions"]',
+    );
+    expect(mentionsBtn).not.toBeNull();
+    // Count excludes external channels -> no count in accessible name (0 mentions)
+    expect(mentionsBtn).not.toHaveAttribute("aria-label");
+    expect(
+      within(popover).queryByRole("menuitemradio", {
+        name: /Mentions \(\d+\)/i,
+      }),
+    ).toBeNull();
+    if (mentionsBtn) fireEvent.click(mentionsBtn);
+
+    expect(screen.getByTestId("sidebar-channel-row-room-slack")).toBeVisible();
+    expect(screen.queryByTestId("sidebar-channel-row-room-wechat")).toBeNull();
+  });
+
+  it("waits for async desktop imessageStatus without flashing Web notice and scrolls to connected DesktopIMessageCard once (P2-A)", async () => {
+    const scrollTargets: HTMLElement[] = [];
+    const scrollSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement) {
+        scrollTargets.push(this);
+      });
+    const win = window as unknown as { lingerDesktop?: unknown };
+    const previous = win.lingerDesktop;
+    let resolveStatus!: (status: DesktopIMessageStatus) => void;
+    let statusListener: ((next: DesktopIMessageStatus) => void) | undefined;
+    const readyStatus: DesktopIMessageStatus = {
+      bridge: "running",
+      enabled: true,
+      fullDisk: "granted",
+      handles: ["me@icloud.com"],
+      iMessageAccount: "mac@icloud.com",
+      iMessageSignedIn: "yes",
+      messagesAutomation: "granted",
+      ready: true,
+      runtime: "ready",
+    };
+
+    try {
+      win.lingerDesktop = {
+        imessage: {
+          act: vi.fn(async () => readyStatus),
+          getStatus: vi.fn(
+            () =>
+              new Promise<DesktopIMessageStatus>((resolve) => {
+                resolveStatus = resolve;
+              }),
+          ),
+          onStatus: vi.fn((cb: (next: DesktopIMessageStatus) => void) => {
+            statusListener = cb;
+            return () => undefined;
+          }),
+          set: vi.fn(),
+        },
+      };
+      const runtime = makeRuntime({
+        getHandler: async (path) => {
+          if (path === "/v0/channels") {
+            return {
+              data: {
+                available: true,
+                supported_providers: ["wechat"],
+                bindings: [],
+              },
+            };
+          }
+          return { data: { items: [] } };
+        },
+      });
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <MemoryRouter
+          initialEntries={["/t/tenant-a/settings/channels?open=imessage"]}
+        >
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <Routes>
+                <Route
+                  element={<ChannelsSettingsPage />}
+                  path="/t/:tenantId/settings/channels"
+                />
+              </Routes>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      // While getStatus() is still pending, never render Web-only notice or consume scroll
+      expect(screen.queryByTestId("imessage-desktop-only-notice")).toBeNull();
+      expect(scrollTargets).toHaveLength(0);
+
+      // Resolve desktop bridge status -> scrolls once onto real connected DesktopIMessageCard
+      await act(async () => {
+        resolveStatus(readyStatus);
+      });
+      await waitFor(() => expect(scrollTargets).toHaveLength(1));
+      const target = scrollTargets[0];
+      expect(target).toBeDefined();
+      if (!target) throw new Error("Expected scroll target element");
+      expect(target.isConnected).toBe(true);
+      expect(target.getAttribute("data-channel-settings-provider")).toBe(
+        "imessage",
+      );
+      expect(target.getAttribute("data-testid")).not.toBe(
+        "imessage-desktop-only-notice",
+      );
+      expect(screen.queryByTestId("imessage-desktop-only-notice")).toBeNull();
+
+      // Subsequent status refreshes must NOT re-scroll
+      await act(async () => {
+        statusListener?.({ ...readyStatus });
+        statusListener?.({ ...readyStatus });
+      });
+      expect(scrollTargets).toHaveLength(1);
+    } finally {
+      win.lingerDesktop = previous;
+      scrollSpy.mockRestore();
+    }
+  });
+
+  it("syncs mention-only channel unread count (unread_message_count: 0, unread_mention_count: 1) between row and collapsed rollup capsule without double counting (P2-B)", async () => {
+    expect(
+      resolveChannelRoomUnreadCount({
+        unread_mention_count: 1,
+        unread_message_count: 0,
+      }),
+    ).toBe(1);
+    expect(
+      resolveChannelRoomUnreadCount({
+        unread_mention_count: 1,
+        unread_message_count: 2,
+      }),
+    ).toBe(2);
+
+    const runtime = makeRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-another-me/chat"]}>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RoomSecondaryNavigation
+              activeRoomId="room-another-me"
+              anotherMeRoomId="room-another-me"
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              rooms={[
+                makeAnotherMeRoom(),
+                makeRoom("room-wechat", {
+                  channel: "wechat",
+                  name: "WeChat",
+                  unread_mention_count: 1,
+                  unread_message_count: 0,
+                }),
+              ]}
+              tenant={{
+                created_at: "2026-12-20T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const row = await screen.findByTestId("sidebar-channel-row-room-wechat");
+    expect(within(row).getByText("1")).toBeVisible();
+
+    const toggle = screen.getByTestId("another-me-subitems-toggle");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.getByTestId("another-me-collapsed-unread-dot"),
+    ).toHaveTextContent("1");
+    expect(toggle.getAttribute("aria-label")).toContain("1 unread");
+    expect(toggle.getAttribute("title")).toContain("1 unread");
   });
 });

@@ -687,6 +687,7 @@ export function ChannelsSettingsPage() {
   const scrolledTargetKeyRef = useRef<string | null>(null);
   const imessage = useDesktopIMessage();
   const imessageStatus = imessage?.status;
+  const hasDesktopIMessageBridge = Boolean(imessage);
   const hasDesktopIMessageCard = Boolean(imessage && imessageStatus);
 
   const openParam = normalizeChannelProvider(searchParams.get("open"));
@@ -891,7 +892,7 @@ export function ChannelsSettingsPage() {
           </FormFeedback>
         ) : null}
 
-        {openIMessage && !hasDesktopIMessageCard ? (
+        {openIMessage && !hasDesktopIMessageBridge ? (
           <section
             aria-label={t(anotherMeChannelsMessages.imessageDesktopOnlyTitle)}
             className="flex items-start gap-3.5 rounded-2xl border border-border bg-card px-4 py-3.5 shadow-outline"
@@ -926,6 +927,7 @@ export function ChannelsSettingsPage() {
                 headerAction={viewChatAction("imessage")}
                 imessage={imessage}
                 status={imessageStatus}
+                suppressAutoPairing={openIMessage && !addIMessage}
               />
             ) : null}
 

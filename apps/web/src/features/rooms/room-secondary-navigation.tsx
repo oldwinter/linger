@@ -3386,13 +3386,32 @@ function AnotherMeCard({
   // automatically resets whenever navigation leaves that child so re-entering
   // it (or reloading directly onto it) always reveals the active child row.
   const [prevActiveChildId, setPrevActiveChildId] = useState(activeChildId);
+  const [prevFilterMode, setPrevFilterMode] = useState(filterMode);
   const [collapsedForActiveChildId, setCollapsedForActiveChildId] = useState<
     string | null
   >(null);
+  // Filter-scoped collapse override: keeps filter toggles responsive during
+  // the current stay without silently mutating the user's persisted
+  // sessionStorage preference. Cleared whenever the active child, filter mode,
+  // or reveal nonce changes so re-entering a child or revealing current always
+  // expands and mounts the row.
+  const [filterOverride, setFilterOverride] = useState<{
+    readonly expanded: boolean;
+    readonly mode: RoomFilterMode;
+  } | null>(null);
   if (prevActiveChildId !== activeChildId) {
     setPrevActiveChildId(activeChildId);
     if (collapsedForActiveChildId !== null) {
       setCollapsedForActiveChildId(null);
+    }
+    if (filterOverride !== null) {
+      setFilterOverride(null);
+    }
+  }
+  if (prevFilterMode !== filterMode) {
+    setPrevFilterMode(filterMode);
+    if (filterOverride !== null) {
+      setFilterOverride(null);
     }
   }
   const [handledRevealNonce, setHandledRevealNonce] =
@@ -3402,18 +3421,12 @@ function AnotherMeCard({
     if (collapsedForActiveChildId !== null) {
       setCollapsedForActiveChildId(null);
     }
-    if (savedPreference !== "expanded") {
+    if (filterOverride !== null) {
+      setFilterOverride(null);
+    }
+    if (filterMode === "all" && savedPreference !== "expanded") {
       setSavedPreference("expanded");
     }
-  }
-  // Filter-scoped collapse override: keeps filter toggles responsive without
-  // silently mutating the user's persisted sessionStorage preference.
-  const [filterOverride, setFilterOverride] = useState<{
-    readonly expanded: boolean;
-    readonly mode: RoomFilterMode;
-  } | null>(null);
-  if (filterMode === "all" && filterOverride !== null) {
-    setFilterOverride(null);
   }
   const isStayingOnManuallyCollapsedChild =
     Boolean(activeChildId) && collapsedForActiveChildId === activeChildId;

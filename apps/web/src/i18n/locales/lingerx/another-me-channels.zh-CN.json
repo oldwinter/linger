@@ -41,8 +41,10 @@
     "historyChannelsLabel": {
       "other": "历史渠道（{count}）"
     },
+    "imessageDeferredPairingHint": "配对 iPhone 或添加发件人后，即可开始同步 iMessage 回复。",
     "imessageDesktopOnlyDescription": "iMessage 需要通过 Mac 上的 LingerX 桌面端运行。请在 Mac 上打开 LingerX 的「设置 › 渠道」进行连接或管理。",
     "imessageDesktopOnlyTitle": "iMessage",
+    "imessageStartPairing": "开始配对",
     "manageChannelAction": "管理渠道",
     "markAllReadPartial": "已将 {read} 个对话标为已读，{failed} 个失败。",
     "markAllReadSuccess": {
