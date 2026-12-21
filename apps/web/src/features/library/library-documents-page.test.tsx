@@ -59,6 +59,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { translate } from "@/i18n/language";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { libraryMessages } from "./library.messages";
 
 const selectFile = (fileName: string) =>
@@ -2467,15 +2468,29 @@ describe("Library Documents", () => {
     const bravo = seedNativeDocument(runtime, "bulk-trash-bravo");
     bravo.title = "Bravo plan";
     const trashed: string[] = [];
-    runtime.server.on("DELETE", "/v0/documents/{documentId}", ({ params }) => {
-      const documentId = params.documentId!;
-      if (documentId === alpha.id) {
-        return teamHubErrorResponse(503, "DOCUMENT_DELETION_UNAVAILABLE");
+    runtime.server.on("POST", "/v0/documents/batch-trash", ({ body }) => {
+      const ids = (body as { document_ids: string[] }).document_ids;
+      const succeeded: string[] = [];
+      const failed: Array<{
+        code: string;
+        document_id: string;
+        message: string;
+      }> = [];
+      for (const documentId of ids) {
+        if (documentId === alpha.id) {
+          failed.push({
+            code: "DOCUMENT_DELETION_UNAVAILABLE",
+            document_id: documentId,
+            message: "Unavailable",
+          });
+          continue;
+        }
+        trashed.push(documentId);
+        succeeded.push(documentId);
+        const document = documentSeeds(runtime).documents.get(documentId);
+        if (document) showDocument(runtime, { ...document, status: "trashed" });
       }
-      trashed.push(documentId);
-      const document = documentSeeds(runtime).documents.get(documentId);
-      if (document) showDocument(runtime, { ...document, status: "trashed" });
-      return undefined;
+      return { failed, succeeded };
     });
     renderPage(runtime);
 
@@ -2772,7 +2787,7 @@ describe("Library Documents", () => {
     expect(
       screen.getByRole("dialog", { name: "Delete Document?" }),
     ).toBeVisible();
-    expect(screen.getByText(/cannot currently be restored/i)).toBeVisible();
+    expect(screen.getByText(/restore it from Trash/i)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
 
     await waitFor(() =>
@@ -2939,45 +2954,273 @@ describe("Library Documents", () => {
     );
   });
 
-  it("does not expose an Undo receipt for a completed deletion", async () => {
+  it("quick-deletes a file with an 8-second Undo toast that restores it", async () => {
+    clearToasts();
     const runtime = await signedInRuntime();
-    const document = seedNativeDocument(
-      runtime,
-      "library-undo-document-create",
+    const document = seedNativeDocument(runtime, "library-quick-delete-undo");
+    document.title = "Quick Note";
+    declareTrashResponse(runtime, document);
+    const restoreSpy = vi.fn(
+      ({ params }: { params: Record<string, string> }) => {
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "active" });
+        return undefined;
+      },
     );
-    showDocument(runtime, { ...document, status: "trashed" });
-    renderPage(runtime, {
-      trashedDocumentId: document.id,
-      trashedDocumentTitle: document.title,
+    runtime.server.on("POST", "/v0/documents/{documentId}/restore", restoreSpy);
+    renderPage(runtime);
+
+    const quickDeleteButton = await screen.findByRole("button", {
+      name: "Move Quick Note.md to Trash",
+    });
+    fireEvent.click(quickDeleteButton);
+
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.durationMs === 8_000 && toast.action?.label === "Undo",
+        ),
+      ).toBe(true);
     });
 
-    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Trash" }),
-    ).not.toBeInTheDocument();
-    await expect(
-      readDocument(runtime.client, document.id),
-    ).resolves.toMatchObject({
-      status: "trashed",
+    const undoToast = getToastsSnapshot().find(
+      (toast) => toast.action?.label === "Undo",
+    );
+    expect(undoToast).toBeDefined();
+    act(() => {
+      undoToast!.action!.onClick();
     });
+
+    await waitFor(() =>
+      expect(restoreSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ params: { documentId: document.id } }),
+      ),
+    );
+    clearToasts();
   });
 
-  it("ignores legacy trash receipt state instead of promising restore", async () => {
+  it("opens Trash drawer, restores a file, and empties Trash with freed-space receipt", async () => {
+    clearToasts();
     const runtime = await signedInRuntime();
-    const document = seedNativeDocument(
-      runtime,
-      "library-undo-failure-document-create",
-    );
-    showDocument(runtime, { ...document, status: "trashed" });
-    renderPage(runtime, {
-      trashedDocumentId: document.id,
-      trashedDocumentTitle: document.title,
-    });
+    const docA = seedNativeDocument(runtime, "library-trash-drawer-a");
+    docA.title = "Archived Report";
+    docA.size_bytes = 2_000_000;
+    const docB = seedNativeDocument(runtime, "library-trash-drawer-b");
+    docB.title = "Old Export";
+    docB.size_bytes = 5_000_000;
+    showDocument(runtime, { ...docA, status: "trashed" });
+    showDocument(runtime, { ...docB, status: "trashed" });
 
-    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    const restoreSpy = vi.fn(
+      ({ params }: { params: Record<string, string> }) => {
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "active" });
+        return undefined;
+      },
+    );
+    const purgeSpy = vi.fn(() => {
+      documentSeeds(runtime).documents.delete(docB.id);
+      return {
+        freed_bytes: 5_000_000,
+        purged_documents: 1,
+        skipped_documents: 0,
+      };
+    });
+    runtime.server.on("POST", "/v0/documents/{documentId}/restore", restoreSpy);
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      purgeSpy,
+    );
+    renderPage(runtime);
+
+    const trashButton = await screen.findByTestId("library-trash-button");
+    await waitFor(() => expect(trashButton).toHaveTextContent("2"));
+    fireEvent.click(trashButton);
+
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Archived Report")).toBeVisible();
+    expect(within(drawer).getByText("Old Export")).toBeVisible();
+
+    const restoreButtons = within(drawer).getAllByRole("button", {
+      name: "Restore",
+    });
+    fireEvent.click(restoreButtons[0]!);
+    await waitFor(() => expect(restoreSpy).toHaveBeenCalledTimes(1));
+
+    const emptyButton = await within(drawer).findByRole("button", {
+      name: /Empty Trash/i,
+    });
+    fireEvent.click(emptyButton);
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Empty Trash permanently?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: "Delete permanently",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(purgeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ body: { purge_all: true } }),
+      ),
+    );
+    clearToasts();
+  });
+
+  it("supports Shared with me folder actions and recursive dual-option delete modal", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const sharedFolder: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "shared-folder-agent",
+      name: "Agent Dumps",
+      node_kind: "folder",
+      sort_key: "a",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const sharedDoc = seedNativeDocument(runtime, "shared-agent-file");
+    sharedDoc.title = "Scrape Output";
+    sharedDoc.size_bytes = 8_000_000;
+    sharedDoc.owner = {
+      display_name: "Research Assistant",
+      id: "actor-agent-1",
+      kind: "agent",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, sharedDoc);
+    let sharedItems: TeamHubDocumentPlacementNode[] = [
+      sharedFolder,
+      {
+        created_at: sharedDoc.created_at,
+        document: {
+          can_edit_native_content: false,
+          capabilities: sharedDoc.capabilities,
+          format: sharedDoc.format,
+          id: sharedDoc.id,
+          owner: sharedDoc.owner,
+          representation_format: sharedDoc.representation_format,
+          size_bytes: sharedDoc.size_bytes,
+          status: "active",
+          title: sharedDoc.title,
+          updated_at: sharedDoc.updated_at,
+        },
+        document_id: sharedDoc.id,
+        id: "shared-doc-pl-1",
+        node_kind: "document",
+        parent_id: sharedFolder.id,
+        sort_key: "b",
+        updated_at: sharedDoc.updated_at,
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: sharedItems }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      () => ({
+        deletable_document_count: 1,
+        document_count: 2,
+        folder_count: 1,
+        total_size_bytes: 9_000_000,
+      }),
+    );
+    const deleteSharedSpy = vi.fn(({ query }: { query: URLSearchParams }) => {
+      sharedItems = [];
+      return {
+        deleted_folders: 2,
+        kept_documents: query.get("mode") === "folder_only" ? 2 : 1,
+        trashed_documents: query.get("mode") === "folder_only" ? 0 : 1,
+      };
+    });
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      deleteSharedSpy,
+    );
+    renderPage(runtime);
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Shared with me" }),
+    );
+
+    const folderMenuBtn = await screen.findByRole("button", {
+      name: "Actions for Agent Dumps",
+    });
+    fireEvent.click(folderMenuBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Delete folder" });
+    expect(await within(dialog).findByText(/1 folder, 2 files/i)).toBeVisible();
     expect(
-      runtime.server.requestsTo("POST", "/v0/documents/{documentId}/restore"),
-    ).toHaveLength(0);
+      within(dialog).getByRole("radio", {
+        name: /Delete folder and move my deletable assistant files to Trash/i,
+      }),
+    ).toBeChecked();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    );
+
+    await waitFor(() =>
+      expect(deleteSharedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: {
+            folderId: "shared-folder-agent",
+            tenantId: "tenant-northstar",
+          },
+        }),
+      ),
+    );
+    expect(deleteSharedSpy.mock.calls[0]?.[0].query.get("recursive")).toBe(
+      "true",
+    );
+    expect(deleteSharedSpy.mock.calls[0]?.[0].query.get("mode")).toBe(
+      "include_deletable_documents",
+    );
+    clearToasts();
+  });
+
+  it("supports folder checkboxes, Select all, quick filters, and sort by largest", async () => {
+    const runtime = await signedInRuntime();
+    seedFolder(runtime, "folder-select-1", { name: "Exports" });
+    const smallDoc = seedNativeDocument(runtime, "filter-small");
+    smallDoc.title = "Small Note";
+    smallDoc.size_bytes = 1_024;
+    const largeDoc = seedNativeDocument(runtime, "filter-large");
+    largeDoc.title = "Huge Video Export";
+    largeDoc.size_bytes = 12 * 1024 * 1024;
+    showDocument(runtime, smallDoc);
+    showDocument(runtime, largeDoc);
+    renderPage(runtime);
+
+    const files = await screen.findByLabelText("My pages documents");
+    expect(
+      within(files).getByRole("checkbox", { name: "Select Exports" }),
+    ).toBeVisible();
+
+    // Select all checks both folder and files and opens floating bulk bar.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    expect(
+      within(files).getByRole("checkbox", { name: "Select Exports" }),
+    ).toBeChecked();
+    expect(screen.getByTestId("library-floating-bulk-bar")).toHaveTextContent(
+      "1 folder · 2 files",
+    );
+
+    // Quick filter "Large files (>5 MB)" shows only Huge Video Export.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Large files (>5 MB)" }),
+    );
+    expect(files).toHaveTextContent("Huge Video Export.md");
+    expect(files).not.toHaveTextContent("Small Note.md");
   });
 });
 

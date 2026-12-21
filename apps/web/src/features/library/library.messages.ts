@@ -39,6 +39,85 @@ export const libraryMessages = defineMessages("library", {
   sortDocuments: "Sort documents",
   sortByModified: "Sort by last modified",
   sortByName: "Sort by name",
+  sortBySize: "Sort by largest",
+  quickFilters: "Quick filters",
+  filterLargeFiles: "Large files (>5 MB)",
+  filterAssistantOutputs: "Assistant outputs",
+  filterUnlinked: "Unlinked",
+  selectAll: "Select all",
+  deselectAll: "Deselect all",
+  selectedFileCount: { one: "{count} file", other: "{count} files" },
+  selectedFolderCount: { one: "{count} folder", other: "{count} folders" },
+  moveToTrash: "Move to Trash",
+  quickDeleteFile: "Move {name} to Trash",
+  movedToTrashToast: "Moved {title} to Trash",
+  undo: "Undo",
+  restoredToast: "Restored {title}",
+  restoreFailed: "Could not restore {title}.",
+  trashButton: "Trash",
+  trashTitle: "Trash",
+  trashEmptyTitle: "Trash is empty",
+  trashEmptyBody:
+    "Files you delete stay here until you restore them or empty Trash to free up space.",
+  trashSummary: {
+    one: "{count} file · {size}",
+    other: "{count} files · {size}",
+  },
+  trashLoading: "Loading Trash…",
+  trashUnavailable: "Trash is unavailable.",
+  trashRestore: "Restore",
+  trashRestoreSelected: "Restore selected ({count})",
+  trashPurgeSelected: "Delete permanently ({count})",
+  trashEmptyAction: "Empty Trash (Free {size})",
+  trashEmptyConfirmTitle: "Empty Trash permanently?",
+  trashEmptyConfirmBody: {
+    one: "Permanently remove {count} file and free up to {size} of disk space? This cannot be undone.",
+    other:
+      "Permanently remove {count} files and free up to {size} of disk space? This cannot be undone.",
+  },
+  trashPurgeSelectedConfirmTitle: "Delete selected files permanently?",
+  trashPurgeSelectedConfirmBody: {
+    one: "Permanently remove {count} selected file? This cannot be undone.",
+    other: "Permanently remove {count} selected files? This cannot be undone.",
+  },
+  trashPurgeConfirmButton: "Delete permanently",
+  trashPurgedToast: {
+    one: "Permanently cleared {count} file, freed {size}.",
+    other: "Permanently cleared {count} files, freed {size}.",
+  },
+  trashPurgeFailed: "Could not clear Trash.",
+  trashDeletedAt: "Deleted {time}",
+  deleteFolderLoadingSummary: "Checking folder contents…",
+  deleteFolderContains: "Contains {details} ({size})",
+  deleteFolderOwnedRecursiveNote:
+    "All files inside will be moved to Trash and can be restored later.",
+  deleteSharedFolderOptionInclude:
+    "Delete folder and move my deletable assistant files to Trash",
+  deleteSharedFolderOptionIncludeAll: {
+    one: "{count} file ({size}) will move to Trash.",
+    other: "{count} files ({size}) will move to Trash.",
+  },
+  deleteSharedFolderOptionIncludePartial:
+    "{deletable} of {total} files ({size}) will move to Trash; {kept} protected file(s) will stay at the top level.",
+  deleteSharedFolderOptionFolderOnly:
+    "Delete folder only and keep files at the top level",
+  deleteSharedFolderOptionFolderOnlyHint:
+    "Removes the folder structure without deleting any files inside.",
+  deleteFolderReceiptTrashed: {
+    one: "Deleted folder and moved {count} file to Trash.",
+    other: "Deleted folder and moved {count} files to Trash.",
+  },
+  deleteFolderReceiptPartial:
+    "Deleted folder, moved {trashed} file(s) to Trash, and kept {kept} at the top level.",
+  deleteFolderReceiptFolderOnly: {
+    one: "Deleted folder and kept {count} file at the top level.",
+    other: "Deleted folder and kept {count} files at the top level.",
+  },
+  deleteFolderReceiptEmpty: "Deleted folder {name}.",
+  bulkDeleteMixedTitle: "Delete selected items?",
+  bulkDeleteMixedBody:
+    "Move {items} to Trash? Deletable files inside selected folders will also move to Trash.",
+  bulkDeletedWithFolders: "Deleted {items}.",
   dismiss: "Dismiss",
   retryUpload: "Retry",
   retryAllUploads: "Retry all",
@@ -79,6 +158,7 @@ export const libraryMessages = defineMessages("library", {
   bulkDeletedPartial: "Deleted {succeeded} of {documents}. Failed: {names}.",
   deleteFolderTitle: "Delete folder",
   deleteFolderBody: "Delete <name>{name}</name>? This action cannot be undone.",
+  deleteFolderBodyNonEmpty: "Delete <name>{name}</name>?",
   deleteFolderConfirm: "Delete folder",
 
   // The upload queue and what went wrong in it.
@@ -180,7 +260,7 @@ export const libraryMessages = defineMessages("library", {
   fileName: "File name",
   deleteDocumentTitle: "Delete Document?",
   deleteDocumentBody:
-    "{title} will be deleted from all Rooms and shared locations. It cannot currently be restored from the product.",
+    "{title} will be deleted from all Rooms and shared locations. You can restore it from Trash or empty Trash to free space.",
   copyToMyDocuments: "Copy to My Documents",
   copyToMyDocumentsDescription: "Save an independent copy to My pages",
   destination: "Destination",

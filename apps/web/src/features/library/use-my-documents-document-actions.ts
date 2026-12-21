@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
+import { showToast } from "@/components/ui/toast-store";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
@@ -17,7 +18,11 @@ import { useT } from "@/i18n/use-translation";
 
 import { documentFileName } from "./document-display-name";
 import { documentAfterRemoval } from "./document-tree-order";
-import { libraryDocumentsTenantQueryKey } from "./library-queries";
+import {
+  libraryDocumentsTenantQueryKey,
+  libraryTrashQueryKey,
+  sharedDocumentTreeQueryKey,
+} from "./library-queries";
 import { libraryMessages as m } from "./library.messages";
 import {
   myDocumentTreeQueryKey,
@@ -114,7 +119,44 @@ export function useMyDocumentsDocumentActions({
     }
   }
 
-  async function trashDocument(document: TeamHubDocumentTreeSummary) {
+  async function restoreTrashedDocument(documentId: string, title: string) {
+    try {
+      await teamHubDone(
+        client.api.POST("/v0/documents/{documentId}/restore", {
+          params: { path: { documentId } },
+        }),
+      );
+      await Promise.all([
+        onChanged(),
+        queryClient.invalidateQueries({
+          queryKey: myDocumentTreeQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: sharedDocumentTreeQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: libraryDocumentsTenantQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: libraryTrashQueryKey(tenantId),
+        }),
+      ]);
+      showToast({
+        message: t(m.restoredToast, { title }),
+        tone: "success",
+      });
+    } catch {
+      showToast({
+        message: t(m.restoreFailed, { title }),
+        tone: "danger",
+      });
+    }
+  }
+
+  async function trashDocument(
+    document: TeamHubDocumentTreeSummary,
+    options?: { skipDialogReopen?: boolean },
+  ) {
     if (trashPendingRef.current || trashPending) return;
     trashPendingRef.current = true;
     setTrashPending(true);
@@ -156,12 +198,30 @@ export function useMyDocumentsDocumentActions({
       await Promise.all([
         onChanged(),
         queryClient.invalidateQueries({
+          queryKey: sharedDocumentTreeQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
           queryKey: libraryDocumentsTenantQueryKey(tenantId),
         }),
+        queryClient.invalidateQueries({
+          queryKey: libraryTrashQueryKey(tenantId),
+        }),
       ]);
+      const displayName = documentFileName(document);
+      showToast({
+        action: {
+          label: t(m.undo),
+          onClick: () => void restoreTrashedDocument(document.id, displayName),
+        },
+        durationMs: 8_000,
+        message: t(m.movedToTrashToast, { title: displayName }),
+        tone: "neutral",
+      });
     } catch (trashError) {
       rollback();
-      setTrashingDocument(document);
+      if (!options?.skipDialogReopen) {
+        setTrashingDocument(document);
+      }
       setError(
         trashError instanceof Error
           ? trashError.message
@@ -177,6 +237,8 @@ export function useMyDocumentsDocumentActions({
     copyLink,
     duplicateDocument,
     exportDocument,
+    quickTrashDocument: (document: TeamHubDocumentTreeSummary) =>
+      trashDocument(document, { skipDialogReopen: true }),
     setTrashingDocument,
     trashDocument,
     trashingDocument,

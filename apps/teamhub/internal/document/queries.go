@@ -30,6 +30,7 @@ SELECT document.id,document.tenant_id,document.title,document.format,
        access.content_role,access.access_sources,
        EXISTS(SELECT 1 FROM document_context_bindings WHERE document_id=document.id
               AND tenant_id=document.tenant_id AND binding_kind='wiki_page' AND status='active'),
+       ` + documentSizeBytesExprSQL + `,
        access.actor_id,clock_timestamp()`
 
 // effectiveDocumentSQL returns no row unless resolve_human_document_access_v2
@@ -70,6 +71,7 @@ func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, e
 		&versionID, &versionNumber, &versionSHA,
 		&manage, &write, &comment, &draftAvailable,
 		&projection.role, &projection.sourcesJSON, &wikiPage,
+		&value.SizeBytes,
 		&value.currentActorID, &value.readAt,
 	)
 	if err != nil {

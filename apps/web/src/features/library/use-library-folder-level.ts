@@ -27,10 +27,11 @@ import {
 } from "./library-folder-browser";
 import type { WorkspaceTab } from "./library-workspace-tabs";
 
-export type LibraryView = "recent" | "shared";
+export type LibraryView = "owned" | "recent" | "shared";
 
 interface LibraryFolderLevelInput {
   client: TeamHubClient;
+  includeOwnedSources?: boolean;
   requestedFolder: string | null;
   searchQuery?: string;
   tab: WorkspaceTab;
@@ -40,10 +41,12 @@ interface LibraryFolderLevelInput {
 
 /**
  * The open folder level of the active tab; Shared with me rows join their
- * "Visible in" sources from the smart view.
+ * "Visible in" sources from the smart view (and My pages optionally joins them
+ * when filtering by Unlinked).
  */
 export function useLibraryFolderLevel({
   client,
+  includeOwnedSources = false,
   requestedFolder,
   searchQuery,
   tab,
@@ -79,13 +82,15 @@ export function useLibraryFolderLevel({
         folders: folderDescendantFolders(browsedItems, folderId),
       }
     : folderChildren(browsedItems, folderId);
-  // The smart view only supplies each row's "Visible in" sources, which only
-  // Shared with me shows; My pages rows say when they were last edited.
-  const library = useLibraryDocuments(tenantId, "shared", tab === "shared");
+  const sourcesView: LibraryView = tab === "shared" ? "shared" : "owned";
+  const sourcesEnabled =
+    tab === "shared" || (tab === "owned" && includeOwnedSources);
+  const library = useLibraryDocuments(tenantId, sourcesView, sourcesEnabled);
   const { fetchNextPage, hasNextPage, isFetchingNextPage } = library;
   useEffect(() => {
-    if (hasNextPage && !isFetchingNextPage) void fetchNextPage();
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
+    if (sourcesEnabled && hasNextPage && !isFetchingNextPage)
+      void fetchNextPage();
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage, sourcesEnabled]);
   const sourcesById = new Map(
     (library.data?.pages ?? []).flatMap((page) =>
       (Array.isArray(page?.items) ? page.items : [])
@@ -102,7 +107,14 @@ export function useLibraryFolderLevel({
   const levelDocuments: LibraryRowDocument[] = openedFolder.documents
     .filter((document) => Boolean(document?.id))
     .map((document) => ({ ...document, from: sourcesById.get(document.id) }));
-  return { browsedTree, folderId, levelDocuments, openedFolder, trail };
+  return {
+    browsedItems,
+    browsedTree,
+    folderId,
+    levelDocuments,
+    openedFolder,
+    trail,
+  };
 }
 
 export function useLibraryDocuments(

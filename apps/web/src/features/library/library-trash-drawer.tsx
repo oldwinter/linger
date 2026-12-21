@@ -1,0 +1,436 @@
+import { Delete02Icon, RotateClockwiseIcon } from "@hugeicons/core-free-icons";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
+import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type { TeamHubLibraryTrashDocument } from "@/features/teamhub/teamhub-types";
+import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
+import { formatBytes } from "@/lib/format-bytes";
+
+import {
+  libraryDocumentsTenantQueryKey,
+  libraryTrashQueryKey,
+  myDocumentTreeQueryKey,
+  sharedDocumentTreeQueryKey,
+} from "./library-queries";
+import { libraryMessages as m } from "./library.messages";
+import { WorkspaceFileIcon } from "./workspace-file-icon";
+
+export function useLibraryTrashQuery(
+  client: TeamHubClient,
+  tenantId: string,
+  enabled = true,
+) {
+  return useQuery({
+    enabled,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/library/trash", {
+          params: { path: { tenantId }, query: { limit: 100 } },
+        }),
+      ),
+    queryKey: libraryTrashQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+export function LibraryTrashDrawer({
+  client,
+  onClose,
+  onRestored,
+  tenantId,
+}: {
+  client: TeamHubClient;
+  onClose: () => void;
+  onRestored?: () => Promise<unknown>;
+  tenantId: string;
+}) {
+  const translation = useTranslation();
+  const { t } = translation;
+  const queryClient = useQueryClient();
+  const trash = useLibraryTrashQuery(client, tenantId, true);
+  const items = useMemo(() => trash.data?.items ?? [], [trash.data?.items]);
+  const totalCount = trash.data?.total_count ?? items.length;
+  const totalSizeBytes = trash.data?.total_size_bytes ?? 0;
+
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<"all" | "selected" | null>(
+    null,
+  );
+  const [error, setError] = useState<string | null>(null);
+
+  const selectedItems = useMemo(
+    () => items.filter((item) => selectedIds.has(item.id)),
+    [items, selectedIds],
+  );
+
+  async function invalidateAll() {
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: libraryTrashQueryKey(tenantId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: myDocumentTreeQueryKey(tenantId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: sharedDocumentTreeQueryKey(tenantId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: libraryDocumentsTenantQueryKey(tenantId),
+      }),
+      onRestored ? onRestored() : Promise.resolve(),
+    ]);
+  }
+
+  function toggleItem(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function restoreSingle(item: TeamHubLibraryTrashDocument) {
+    if (restoringId || bulkBusy) return;
+    setRestoringId(item.id);
+    setError(null);
+    try {
+      await teamHubDone(
+        client.api.POST("/v0/documents/{documentId}/restore", {
+          params: { path: { documentId: item.id } },
+        }),
+      );
+      setSelectedIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      await invalidateAll();
+      showToast({
+        message: t(m.restoredToast, { title: item.title }),
+        tone: "success",
+      });
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : t(m.restoreFailed, { title: item.title }),
+      );
+    } finally {
+      setRestoringId(null);
+    }
+  }
+
+  async function restoreSelected() {
+    if (selectedItems.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      const results = await Promise.allSettled(
+        selectedItems.map((item) =>
+          teamHubDone(
+            client.api.POST("/v0/documents/{documentId}/restore", {
+              params: { path: { documentId: item.id } },
+            }),
+          ),
+        ),
+      );
+      const restored = selectedItems.filter(
+        (_item, index) => results[index]?.status === "fulfilled",
+      );
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const item of restored) next.delete(item.id);
+        return next;
+      });
+      await invalidateAll();
+      if (restored.length > 0) {
+        showToast({
+          message: t(m.restoredToast, {
+            title:
+              restored.length === 1
+                ? restored[0]!.title
+                : t(m.selectedFileCount, { count: restored.length }),
+          }),
+          tone: "success",
+        });
+      }
+      if (restored.length < selectedItems.length) {
+        setError(t(m.trashUnavailable));
+      }
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function executePurge(mode: "all" | "selected") {
+    if (bulkBusy) return;
+    setBulkBusy(true);
+    setError(null);
+    try {
+      const result = await teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
+          params: { path: { tenantId } },
+          body:
+            mode === "all"
+              ? { purge_all: true }
+              : { document_ids: selectedItems.map((item) => item.id) },
+        }),
+      );
+      setConfirmMode(null);
+      setSelectedIds(new Set());
+      await invalidateAll();
+      showToast({
+        message: t(m.trashPurgedToast, {
+          count: result.purged_documents,
+          size: formatBytes(result.freed_bytes),
+        }),
+        tone: "success",
+      });
+    } catch (cause) {
+      setConfirmMode(null);
+      setError(cause instanceof Error ? cause.message : t(m.trashPurgeFailed));
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  const busy = bulkBusy || Boolean(restoringId);
+
+  return (
+    <>
+      <ModalDialog
+        closeOnBackdrop={!busy}
+        description={
+          totalCount > 0
+            ? t(m.trashSummary, {
+                count: totalCount,
+                size: formatBytes(totalSizeBytes),
+              })
+            : undefined
+        }
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedItems.length > 0 ? (
+                <>
+                  <Button
+                    disabled={busy}
+                    onClick={() => void restoreSelected()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={RotateClockwiseIcon} size={14} />
+                    {t(m.trashRestoreSelected, { count: selectedItems.length })}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    disabled={busy}
+                    onClick={() => setConfirmMode("selected")}
+                    size="compact"
+                    tone="danger"
+                  >
+                    <Icon icon={Delete02Icon} size={14} />
+                    {t(m.trashPurgeSelected, { count: selectedItems.length })}
+                  </Button>
+                </>
+              ) : null}
+            </div>
+            <div className="ml-auto flex items-center gap-2">
+              {totalCount > 0 ? (
+                <Button
+                  data-voice-risk="never"
+                  disabled={busy}
+                  onClick={() => setConfirmMode("all")}
+                  tone="danger"
+                >
+                  <Icon icon={Delete02Icon} size={14} />
+                  {t(m.trashEmptyAction, {
+                    size: formatBytes(totalSizeBytes),
+                  })}
+                </Button>
+              ) : null}
+              <Button disabled={busy} onClick={onClose} tone="secondary">
+                {t(commonMessages.close)}
+              </Button>
+            </div>
+          </div>
+        }
+        onClose={() => {
+          if (!busy) onClose();
+        }}
+        size="lg"
+        title={t(m.trashTitle)}
+      >
+        <div className="max-h-[60vh] overflow-y-auto px-5 py-4">
+          {error ? (
+            <p
+              className="mb-3 rounded-lg border border-[var(--app-danger-border)] bg-[var(--app-danger-hover)] px-3 py-2 text-sm text-app-danger"
+              role="alert"
+            >
+              {error}
+            </p>
+          ) : null}
+          {trash.isPending ? (
+            <div
+              className="flex items-center justify-center gap-2 py-12 text-sm text-app-muted"
+              role="status"
+            >
+              <Spinner size={16} />
+              {t(m.trashLoading)}
+            </div>
+          ) : trash.error ? (
+            <p
+              className="py-10 text-center text-sm text-app-danger"
+              role="alert"
+            >
+              {trash.error.message || t(m.trashUnavailable)}
+            </p>
+          ) : items.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+              <span className="flex size-11 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+                <Icon icon={Delete02Icon} size={20} />
+              </span>
+              <p className="text-sm font-medium text-app-ink">
+                {t(m.trashEmptyTitle)}
+              </p>
+              <p className="max-w-sm text-xs text-app-muted">
+                {t(m.trashEmptyBody)}
+              </p>
+            </div>
+          ) : (
+            <ul className="divide-y divide-border/70">
+              {items.map((item) => {
+                const exactTitle = Number.isFinite(Date.parse(item.trashed_at))
+                  ? formatDateTime(
+                      item.trashed_at,
+                      undefined,
+                      formatLocale(translation.language),
+                    )
+                  : undefined;
+                const isRestoring = restoringId === item.id;
+                return (
+                  <li
+                    className="flex items-center gap-3 py-3 first:pt-0 last:pb-0"
+                    key={item.id}
+                  >
+                    <input
+                      aria-label={t(m.selectFile, { fileName: item.title })}
+                      checked={selectedIds.has(item.id)}
+                      className="size-4 shrink-0 accent-primary"
+                      disabled={busy}
+                      onChange={() => toggleItem(item.id)}
+                      type="checkbox"
+                    />
+                    <WorkspaceFileIcon filename={item.title} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-app-ink">
+                        {item.title}
+                      </p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-app-muted">
+                        <span className="inline-flex items-center gap-1">
+                          <ActorAvatar
+                            actorId={item.owner.id}
+                            kind={item.owner.kind}
+                            name={item.owner.display_name}
+                            size="micro"
+                          />
+                          <span>{item.owner.display_name}</span>
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="tabular-nums">
+                          {formatBytes(item.size_bytes)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <time dateTime={item.trashed_at} title={exactTitle}>
+                          {t(m.trashDeletedAt, {
+                            time: formatUpdatedAt(
+                              item.trashed_at,
+                              undefined,
+                              translation,
+                            ),
+                          })}
+                        </time>
+                      </div>
+                    </div>
+                    <Button
+                      disabled={busy}
+                      loading={isRestoring}
+                      onClick={() => void restoreSingle(item)}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={RotateClockwiseIcon} size={13} />
+                      {t(m.trashRestore)}
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </ModalDialog>
+      {confirmMode ? (
+        <ModalDialog
+          closeOnBackdrop={!bulkBusy}
+          description={
+            confirmMode === "all"
+              ? t(m.trashEmptyConfirmBody, {
+                  count: totalCount,
+                  size: formatBytes(totalSizeBytes),
+                })
+              : t(m.trashPurgeSelectedConfirmBody, {
+                  count: selectedItems.length,
+                })
+          }
+          footer={
+            <>
+              <Button
+                disabled={bulkBusy}
+                onClick={() => setConfirmMode(null)}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={bulkBusy}
+                onClick={() => void executePurge(confirmMode)}
+                tone="danger"
+              >
+                {t(m.trashPurgeConfirmButton)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!bulkBusy) setConfirmMode(null);
+          }}
+          size="sm"
+          title={
+            confirmMode === "all"
+              ? t(m.trashEmptyConfirmTitle)
+              : t(m.trashPurgeSelectedConfirmTitle)
+          }
+        >
+          {null}
+        </ModalDialog>
+      ) : null}
+    </>
+  );
+}

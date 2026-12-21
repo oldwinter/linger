@@ -1,0 +1,56 @@
+package document
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
+	svc := New(nil)
+	ctx := context.Background()
+
+	if _, err := svc.GetFolderSummary(ctx, FolderSummaryInput{AccountID: "", TenantID: "t1", PlacementID: "p1"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("GetFolderSummary empty account err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.GetFolderSummary(ctx, FolderSummaryInput{AccountID: "a1", TenantID: "t1", PlacementID: "p\x001"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("GetFolderSummary nul placement err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.GetSharedFolderSummary(ctx, SharedFolderSummaryInput{AccountID: "a1", TenantID: "", FolderID: "f1"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("GetSharedFolderSummary empty tenant err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.DeleteSharedFolderWithResult(ctx, DeleteSharedFolderInput{
+		AccountID: "a1", TenantID: "t1", FolderID: "f1", Recursive: true, Mode: SharedFolderDeleteMode("bad_mode"),
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("DeleteSharedFolderWithResult bad mode err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: nil}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("BatchTrash empty ids err=%v want ErrInvalidInput", err)
+	}
+	tooMany := make([]string, MaxBatchDocumentIDs+1)
+	for i := range tooMany {
+		tooMany[i] = "doc_" + strings.Repeat("a", 4)
+	}
+	if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: tooMany}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("BatchTrash >200 ids err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: []string{"doc\x00evil"}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("BatchTrash nul id err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.ListTrash(ctx, ListTrashInput{AccountID: "a1", TenantID: "t1", Limit: 0}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ListTrash limit=0 err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.ListTrash(ctx, ListTrashInput{AccountID: "a1", TenantID: "t1", Limit: 101}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ListTrash limit=101 err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash neither ids nor purge_all err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true, DocumentIDs: []string{"doc_1"}}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash both purge_all and ids err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", DocumentIDs: tooMany}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash >200 ids err=%v want ErrInvalidInput", err)
+	}
+}

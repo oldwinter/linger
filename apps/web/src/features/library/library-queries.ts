@@ -22,6 +22,10 @@ export function sharedDocumentTreeQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "shared-document-tree"] as const;
 }
 
+export function libraryTrashQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "library-trash"] as const;
+}
+
 export function filterDocumentTreeItems<T>(
   items: readonly (T | null | undefined)[] | null | undefined,
 ): T[] {

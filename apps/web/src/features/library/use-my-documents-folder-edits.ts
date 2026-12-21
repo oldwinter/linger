@@ -4,8 +4,13 @@ import { useRef, useState } from "react";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
+import { showToast } from "@/components/ui/toast-store";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  libraryDocumentsTenantQueryKey,
+  libraryTrashQueryKey,
+} from "./library-queries";
 import { libraryMessages as m } from "./library.messages";
 
 import {
@@ -130,7 +135,10 @@ export function useMyDocumentsFolderEdits({
     }
   }
 
-  async function deleteFolder(folderId: string) {
+  async function deleteFolder(
+    folderId: string,
+    options?: { recursive?: boolean },
+  ) {
     if (deletingFolderRef.current || deletingFolderId) return;
     deletingFolderRef.current = true;
     setDeletingFolderId(folderId);
@@ -141,13 +149,57 @@ export function useMyDocumentsFolderEdits({
       (current) => current.filter((item) => item.id !== folderId),
     );
     try {
-      await teamHubDone(
-        client.api.DELETE(
-          "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
-          { params: { path: { tenantId, placementId: folderId } } },
-        ),
-      );
-      await onChanged();
+      if (options?.recursive) {
+        const result = await teamHubData(
+          client.api.DELETE(
+            "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+            {
+              params: {
+                path: { tenantId, placementId: folderId },
+                query: { recursive: true },
+              },
+            },
+          ),
+        );
+        await Promise.all([
+          onChanged(),
+          queryClient.invalidateQueries({
+            queryKey: libraryTrashQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: libraryDocumentsTenantQueryKey(tenantId),
+          }),
+        ]);
+        if ((result?.kept_documents ?? 0) > 0) {
+          showToast({
+            message: t(m.deleteFolderReceiptPartial, {
+              kept: result?.kept_documents ?? 0,
+              trashed: result?.trashed_documents ?? 0,
+            }),
+            tone: "neutral",
+          });
+        } else {
+          showToast({
+            message: t(m.deleteFolderReceiptTrashed, {
+              count: result?.trashed_documents ?? 0,
+            }),
+            tone: "success",
+          });
+        }
+      } else {
+        await teamHubDone(
+          client.api.DELETE(
+            "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+            { params: { path: { tenantId, placementId: folderId } } },
+          ),
+        );
+        await Promise.all([
+          onChanged(),
+          queryClient.invalidateQueries({
+            queryKey: libraryTrashQueryKey(tenantId),
+          }),
+        ]);
+      }
     } catch (deleteError) {
       rollback();
       setError(

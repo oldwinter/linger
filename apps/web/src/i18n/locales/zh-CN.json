@@ -8148,9 +8148,10 @@
     "currentFileUpload": "当前文件的上传进度",
     "defaultFolderName": "新建文件夹",
     "defaultFolderNameNumbered": "新建文件夹 {index}",
-    "deleteDocumentBody": "{title} 将从所有 Room 和共享位置中删除，目前无法在产品内恢复。",
+    "deleteDocumentBody": "{title} 将从所有 Room 和共享位置中移入回收站。你可以随时恢复，或清空回收站以释放磁盘空间。",
     "deleteDocumentTitle": "删除文档？",
     "deleteFolderBody": "确定删除 <name>{name}</name>？此操作无法撤销。",
+    "deleteFolderBodyNonEmpty": "确定删除 <name>{name}</name>？",
     "deleteFolderConfirm": "删除文件夹",
     "deleteFolderTitle": "删除文件夹？",
     "destination": "目标位置",
@@ -8288,7 +8289,74 @@
     "whatChangedThisWeek": "本周变更",
     "wikiSidebar": "Wiki 侧边栏",
     "duplicateDescription": "在当前位置创建一份副本",
-    "copyToMyDocumentsDescription": "保存一份独立副本到「我的页面」"
+    "copyToMyDocumentsDescription": "保存一份独立副本到「我的页面」",
+    "sortBySize": "按体积从大到小",
+    "quickFilters": "快捷筛选",
+    "filterLargeFiles": "大文件 (>5 MB)",
+    "filterAssistantOutputs": "助手产出",
+    "filterUnlinked": "未关联文档",
+    "selectAll": "全选",
+    "deselectAll": "取消全选",
+    "selectedFileCount": {
+      "other": "{count} 个文件"
+    },
+    "selectedFolderCount": {
+      "other": "{count} 个文件夹"
+    },
+    "moveToTrash": "移入回收站",
+    "quickDeleteFile": "将 {name} 移入回收站",
+    "movedToTrashToast": "已将「{title}」移入回收站",
+    "undo": "撤销",
+    "restoredToast": "已恢复「{title}」",
+    "restoreFailed": "无法恢复「{title}」。",
+    "trashButton": "回收站",
+    "trashTitle": "回收站",
+    "trashEmptyTitle": "回收站是空的",
+    "trashEmptyBody": "你删除的文件会先保留在这里，随时可以恢复，或清空回收站以释放磁盘空间。",
+    "trashSummary": {
+      "other": "{count} 个文件 · 共 {size}"
+    },
+    "trashLoading": "正在加载回收站…",
+    "trashUnavailable": "回收站暂时不可用。",
+    "trashRestore": "恢复",
+    "trashRestoreSelected": "恢复已选 ({count})",
+    "trashPurgeSelected": "彻底清理已选 ({count})",
+    "trashEmptyAction": "清空回收站（释放 {size}）",
+    "trashEmptyConfirmTitle": "彻底清空回收站？",
+    "trashEmptyConfirmBody": {
+      "other": "确定彻底清理 {count} 个文件并释放最多 {size} 磁盘空间吗？此操作无法撤销。"
+    },
+    "trashPurgeSelectedConfirmTitle": "彻底清理已选文件？",
+    "trashPurgeSelectedConfirmBody": {
+      "other": "确定彻底清理已选的 {count} 个文件吗？此操作无法撤销。"
+    },
+    "trashPurgeConfirmButton": "立即清理",
+    "trashPurgedToast": {
+      "other": "已彻底清理 {count} 个文件，释放 {size}。"
+    },
+    "trashPurgeFailed": "清理回收站失败。",
+    "trashDeletedAt": "删除于 {time}",
+    "deleteFolderLoadingSummary": "正在统计文件夹内容…",
+    "deleteFolderContains": "内含 {details}（共 {size}）",
+    "deleteFolderOwnedRecursiveNote": "文件夹内的全部文件都会移入回收站，随时可以恢复。",
+    "deleteSharedFolderOptionInclude": "删除文件夹并将我可删的助手文件一并移入回收站",
+    "deleteSharedFolderOptionIncludeAll": {
+      "other": "共 {count} 个文件（{size}）将移入回收站。"
+    },
+    "deleteSharedFolderOptionIncludePartial": "{deletable} / {total} 个文件（{size}）将移入回收站，其余 {kept} 个无权删除的文件将安全保留在根目录。",
+    "deleteSharedFolderOptionFolderOnly": "仅删除文件夹，里面的文件保留到根目录",
+    "deleteSharedFolderOptionFolderOnlyHint": "仅移除文件夹归类，不会删除里面的任何文件。",
+    "deleteFolderReceiptTrashed": {
+      "other": "已删除文件夹，并将 {count} 个文件移入回收站。"
+    },
+    "deleteFolderReceiptPartial": "已删除文件夹，{trashed} 个文件已移入回收站，{kept} 个文件保留在根目录。",
+    "deleteFolderReceiptFolderOnly": {
+      "other": "已删除文件夹，{count} 个文件已保留在根目录。"
+    },
+    "deleteFolderReceiptEmpty": "已删除文件夹「{name}」。",
+    "bulkDeleteMixedTitle": "删除已选项目？",
+    "bulkDeleteMixedBody": "确定将 {items} 移入回收站吗？所选文件夹内的可删文件也会一并移入回收站。",
+    "bulkDeletedWithFolders": "已删除 {items}。"
   },
   "libraryGuides": {
     "addFirstPage": "添加你的第一个页面",

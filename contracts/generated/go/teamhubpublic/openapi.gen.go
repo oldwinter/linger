@@ -16646,6 +16646,24 @@ func (e GetLocalComputerPerfRollupParamsWindow) Valid() bool {
 	}
 }
 
+// Defines values for DeleteMySharedDocumentFolderParamsMode.
+const (
+	FolderOnly                DeleteMySharedDocumentFolderParamsMode = "folder_only"
+	IncludeDeletableDocuments DeleteMySharedDocumentFolderParamsMode = "include_deletable_documents"
+)
+
+// Valid indicates whether the value is a known member of the DeleteMySharedDocumentFolderParamsMode enum.
+func (e DeleteMySharedDocumentFolderParamsMode) Valid() bool {
+	switch e {
+	case FolderOnly:
+		return true
+	case IncludeDeletableDocuments:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListPersonalGoalsParamsStatus.
 const (
 	ListPersonalGoalsParamsStatusAchieved ListPersonalGoalsParamsStatus = "achieved"
@@ -21319,11 +21337,14 @@ type Document struct {
 	From            []UnifiedDocumentFrom             `json:"from"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                   Id                    `json:"id"`
-	Owner                UnifiedDocumentActor  `json:"owner"`
-	RepresentationFormat string                `json:"representation_format"`
-	SearchMatch          *DocumentSearchMatch  `json:"search_match,omitempty"`
-	Status               UnifiedDocumentStatus `json:"status"`
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+	SearchMatch          *DocumentSearchMatch `json:"search_match,omitempty"`
+
+	// SizeBytes Approximate current payload size in bytes (current version or native body plus active assets).
+	SizeBytes *int64                `json:"size_bytes,omitempty"`
+	Status    UnifiedDocumentStatus `json:"status"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id     `json:"tenant_id"`
@@ -21472,6 +21493,26 @@ type DocumentAssetUploadRequest struct {
 
 // DocumentAuthorizationModeV2 defines model for DocumentAuthorizationModeV2.
 type DocumentAuthorizationModeV2 string
+
+// DocumentBatchTrashFailure defines model for DocumentBatchTrashFailure.
+type DocumentBatchTrashFailure struct {
+	Code string `json:"code"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Message    string `json:"message"`
+}
+
+// DocumentBatchTrashRequest defines model for DocumentBatchTrashRequest.
+type DocumentBatchTrashRequest struct {
+	DocumentIds []Id `json:"document_ids"`
+}
+
+// DocumentBatchTrashResult defines model for DocumentBatchTrashResult.
+type DocumentBatchTrashResult struct {
+	Failed    []DocumentBatchTrashFailure `json:"failed"`
+	Succeeded []Id                        `json:"succeeded"`
+}
 
 // DocumentComment defines model for DocumentComment.
 type DocumentComment struct {
@@ -21738,6 +21779,21 @@ type DocumentFolderCreateRequest struct {
 	ParentId *Id `json:"parent_id,omitempty"`
 }
 
+// DocumentFolderDeleteResult defines model for DocumentFolderDeleteResult.
+type DocumentFolderDeleteResult struct {
+	DeletedFolders   int `json:"deleted_folders"`
+	KeptDocuments    int `json:"kept_documents"`
+	TrashedDocuments int `json:"trashed_documents"`
+}
+
+// DocumentFolderSummary defines model for DocumentFolderSummary.
+type DocumentFolderSummary struct {
+	DeletableDocumentCount int   `json:"deletable_document_count"`
+	DocumentCount          int   `json:"document_count"`
+	FolderCount            int   `json:"folder_count"`
+	TotalSizeBytes         int64 `json:"total_size_bytes"`
+}
+
 // DocumentHistoryCheckpoint defines model for DocumentHistoryCheckpoint.
 type DocumentHistoryCheckpoint struct {
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -21979,11 +22035,14 @@ type DocumentTreeSummary struct {
 	Format               string                      `json:"format"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                   Id                    `json:"id"`
-	Owner                UnifiedDocumentActor  `json:"owner"`
-	RepresentationFormat string                `json:"representation_format"`
-	Status               UnifiedDocumentStatus `json:"status"`
-	Title                string                `json:"title"`
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+
+	// SizeBytes Approximate current payload size in bytes (current version or native body plus active assets).
+	SizeBytes *int64                `json:"size_bytes,omitempty"`
+	Status    UnifiedDocumentStatus `json:"status"`
+	Title     string                `json:"title"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -24608,6 +24667,42 @@ type LatestMessageSummary struct {
 
 	// RoomSeq Monotonically increasing sequence allocated within one Room.
 	RoomSeq RoomSeq `json:"room_seq"`
+}
+
+// LibraryTrashDocument defines model for LibraryTrashDocument.
+type LibraryTrashDocument struct {
+	Format string `json:"format"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+	SizeBytes            int64                `json:"size_bytes"`
+	Title                string               `json:"title"`
+
+	// TrashedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	TrashedAt Timestamp `json:"trashed_at"`
+}
+
+// LibraryTrashPage defines model for LibraryTrashPage.
+type LibraryTrashPage struct {
+	Items          []LibraryTrashDocument `json:"items"`
+	Page           PageMeta               `json:"page"`
+	TotalCount     int                    `json:"total_count"`
+	TotalSizeBytes int64                  `json:"total_size_bytes"`
+}
+
+// LibraryTrashPurgeRequest defines model for LibraryTrashPurgeRequest.
+type LibraryTrashPurgeRequest struct {
+	DocumentIds *[]Id `json:"document_ids,omitempty"`
+	PurgeAll    *bool `json:"purge_all,omitempty"`
+}
+
+// LibraryTrashPurgeResult defines model for LibraryTrashPurgeResult.
+type LibraryTrashPurgeResult struct {
+	FreedBytes       int64 `json:"freed_bytes"`
+	PurgedDocuments  int   `json:"purged_documents"`
+	SkippedDocuments int   `json:"skipped_documents"`
 }
 
 // LifeAlchemyOverviewResponse defines model for LifeAlchemyOverviewResponse.
@@ -37446,6 +37541,12 @@ type GetNeedsYouInboxParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
+type ListLibraryTrashDocumentsParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetLifeAlchemyOverviewParams defines parameters for GetLifeAlchemyOverview.
 type GetLifeAlchemyOverviewParams struct {
 	Redact *bool   `form:"redact,omitempty" json:"redact,omitempty"`
@@ -37492,6 +37593,11 @@ type GetLocalComputerPerfRollupParams struct {
 // GetLocalComputerPerfRollupParamsWindow defines parameters for GetLocalComputerPerfRollup.
 type GetLocalComputerPerfRollupParamsWindow string
 
+// DeleteTenantMyDocumentFolderParams defines parameters for DeleteTenantMyDocumentFolder.
+type DeleteTenantMyDocumentFolderParams struct {
+	Recursive *bool `form:"recursive,omitempty" json:"recursive,omitempty"`
+}
+
 // ListPocketNotesParams defines parameters for ListPocketNotes.
 type ListPocketNotesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -37503,6 +37609,15 @@ type PutTodayPocketNoteParams struct {
 	// ExpectedDate Only write if this is still the TeamHub calendar day. A mismatch returns 409 POCKET_NOTE_CONFLICT without changing any page.
 	ExpectedDate *PocketNoteDate `form:"expected_date,omitempty" json:"expected_date,omitempty"`
 }
+
+// DeleteMySharedDocumentFolderParams defines parameters for DeleteMySharedDocumentFolder.
+type DeleteMySharedDocumentFolderParams struct {
+	Recursive *bool                                   `form:"recursive,omitempty" json:"recursive,omitempty"`
+	Mode      *DeleteMySharedDocumentFolderParamsMode `form:"mode,omitempty" json:"mode,omitempty"`
+}
+
+// DeleteMySharedDocumentFolderParamsMode defines parameters for DeleteMySharedDocumentFolder.
+type DeleteMySharedDocumentFolderParamsMode string
 
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
@@ -38007,6 +38122,9 @@ type DeleteRoomDocumentCommentJSONRequestBody = DocumentCommentVersionRequest
 // UpdateRoomDocumentCommentJSONRequestBody defines body for UpdateRoomDocumentComment for application/json ContentType.
 type UpdateRoomDocumentCommentJSONRequestBody = DocumentCommentUpdateRequest
 
+// BatchTrashDocumentsJSONRequestBody defines body for BatchTrashDocuments for application/json ContentType.
+type BatchTrashDocumentsJSONRequestBody = DocumentBatchTrashRequest
+
 // UpdateDocumentMetadataJSONRequestBody defines body for UpdateDocumentMetadata for application/json ContentType.
 type UpdateDocumentMetadataJSONRequestBody = DocumentMetadataUpdateRequest
 
@@ -38423,6 +38541,9 @@ type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
 
 // UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
 type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
+
+// PurgeLibraryTrashDocumentsJSONRequestBody defines body for PurgeLibraryTrashDocuments for application/json ContentType.
+type PurgeLibraryTrashDocumentsJSONRequestBody = LibraryTrashPurgeRequest
 
 // RecordLifeAlchemyFlashbackActionJSONRequestBody defines body for RecordLifeAlchemyFlashbackAction for application/json ContentType.
 type RecordLifeAlchemyFlashbackActionJSONRequestBody = LifeFlashbackActionRequest

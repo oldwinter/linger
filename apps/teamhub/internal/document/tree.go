@@ -54,6 +54,7 @@ type PlacementDocumentSummary struct {
 	Capabilities                                    Capabilities
 	CanEditNativeContent                            bool
 	AccessSources                                   []AccessSourceV2
+	SizeBytes                                       int64
 	UpdatedAt                                       time.Time
 }
 
@@ -70,6 +71,7 @@ type UpdatePlacementInput struct {
 
 type DeleteFolderInput struct {
 	AccountID, TenantID, PlacementID string
+	Recursive                        bool
 }
 
 func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
@@ -84,7 +86,8 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 		       coalesce(CASE WHEN document.format='blocknote' THEN document.native_representation_format ELSE document.format END,''),
 		       coalesce(document.status,''),coalesce(owner.id,''),coalesce(owner.kind,''),
 		       coalesce(owner.display_name,''),coalesce(greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),placement.updated_at),
-		       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id)
+		       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id),
+		       CASE WHEN placement.node_kind='document' THEN `+documentSizeBytesExprSQL+` ELSE 0::bigint END
 		FROM document_placements placement
 		JOIN actors actor ON actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
 		                 AND actor.id=placement.owner_human_actor_id
@@ -106,10 +109,11 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 		var title, format, representation, status, ownerID, ownerKind, ownerName string
 		var documentUpdatedAt time.Time
 		var draftAvailable bool
+		var sizeBytes int64
 		if err := rows.Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID,
 			&item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt,
 			&title, &format, &representation, &status, &ownerID, &ownerKind, &ownerName,
-			&documentUpdatedAt, &draftAvailable); err != nil {
+			&documentUpdatedAt, &draftAvailable, &sizeBytes); err != nil {
 			return nil, err
 		}
 		if item.NodeKind == "document" {
@@ -119,7 +123,7 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 				Status: status, Owner: Actor{ID: ownerID, TenantID: tenantID, Kind: ownerKind, DisplayName: ownerName},
 				Capabilities: Capabilities{Read: true, Write: active, Manage: true, Delete: active,
 					Duplicate: active, Export: active, Comment: active, UseAsContext: active},
-				CanEditNativeContent: format == "blocknote" && draftAvailable, UpdatedAt: documentUpdatedAt,
+				CanEditNativeContent: format == "blocknote" && draftAvailable, SizeBytes: sizeBytes, UpdatedAt: documentUpdatedAt,
 			}
 		}
 		items = append(items, item)
@@ -267,7 +271,7 @@ func placementSummaryFromDocument(value Document) *PlacementDocumentSummary {
 		ID: value.ID, Title: value.Title, Format: value.Format,
 		RepresentationFormat: value.RepresentationFormat, Status: value.Status,
 		Owner: value.Owner, Capabilities: value.Capabilities,
-		CanEditNativeContent: value.CanEditNativeContent, UpdatedAt: value.UpdatedAt,
+		CanEditNativeContent: value.CanEditNativeContent, SizeBytes: value.SizeBytes, UpdatedAt: value.UpdatedAt,
 	}
 }
 
@@ -327,42 +331,8 @@ func placementSubtreeCheck(ctx context.Context, tx pgx.Tx, tenantID, rootID, can
 }
 
 func (s *Service) DeleteFolder(ctx context.Context, input DeleteFolderInput) error {
-	if input.AccountID == "" || input.PlacementID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.PlacementID) {
-		return ErrInvalidInput
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	tenantID, actorID, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
-	if err != nil {
-		return err
-	}
-	if err := lockPersonalTree(ctx, tx, tenantID, actorID); err != nil {
-		return treeWriteError(err)
-	}
-	item, err := getPersonalPlacement(ctx, tx, input.AccountID, input.PlacementID, true, tenantID)
-	if err != nil {
-		return err
-	}
-	var hasChildren bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1 AND tenant_id=$2 AND deleted_at IS NULL)
-	`, item.ID, tenantID).Scan(&hasChildren); err != nil {
-		return err
-	}
-	if hasChildren {
-		return ErrFolderNotEmpty
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, item.ID, tenantID); err != nil {
-		return treeWriteError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return treeWriteError(err)
-	}
-	return nil
+	_, err := s.DeleteFolderWithResult(ctx, input)
+	return err
 }
 
 func getPersonalPlacement(ctx context.Context, tx pgx.Tx, accountID, placementID string, requireFolder bool, tenantIDs ...string) (Placement, error) {

@@ -23,8 +23,13 @@ type UpdateSharedFolderInput struct {
 	MoveToRoot                          bool
 }
 
-// DeleteSharedFolderInput names an empty shared-view Folder to delete.
-type DeleteSharedFolderInput struct{ AccountID, TenantID, FolderID string }
+// DeleteSharedFolderInput names a shared-view Folder to delete (empty by default,
+// or recursively when Recursive is true).
+type DeleteSharedFolderInput struct {
+	AccountID, TenantID, FolderID string
+	Recursive                     bool
+	Mode                          SharedFolderDeleteMode
+}
 
 type MoveSharedDocumentInput struct {
 	AccountID, TenantID, DocumentID string
@@ -48,6 +53,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       access.can_read,access.can_write,access.can_manage,access.can_read AS can_comment,
 			       access.access_sources,
 			       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id) draft_available,
+			       `+documentSizeBytesExprSQL+` size_bytes,
 			       greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) document_updated_at
 			FROM principal JOIN documents document ON document.tenant_id=principal.tenant_id
 			JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON true
@@ -64,7 +70,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       ''::text owner_id,''::text owner_kind,''::text owner_name,
 			       false can_read,false can_write,false can_manage,false can_comment,
 			       '[]'::jsonb access_sources,
-			       false draft_available,folder.updated_at document_updated_at
+			       false draft_available,0::bigint size_bytes,folder.updated_at document_updated_at
 			FROM document_placements folder JOIN principal ON principal.id=folder.owner_human_actor_id AND principal.tenant_id=folder.tenant_id
 			WHERE folder.scope_kind='shared' AND folder.node_kind='folder' AND folder.deleted_at IS NULL
 			UNION ALL
@@ -75,7 +81,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       accessible.owner_id,accessible.owner_kind,accessible.owner_name,
 			       accessible.can_read,accessible.can_write,accessible.can_manage,accessible.can_comment,
 			       accessible.access_sources,
-			       accessible.draft_available,accessible.document_updated_at
+			       accessible.draft_available,accessible.size_bytes,accessible.document_updated_at
 			FROM accessible JOIN documents document ON document.id=accessible.id AND document.tenant_id=accessible.tenant_id
 			LEFT JOIN document_placements mapping ON mapping.scope_kind='shared' AND mapping.node_kind='document'
 			 AND mapping.tenant_id=accessible.tenant_id AND mapping.deleted_at IS NULL
@@ -83,7 +89,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 		)
 		SELECT id,node_kind,name,document_id,parent_id,sort_key,created_at,updated_at,
 		       title,format,representation_format,status,owner_id,owner_kind,owner_name,
-		       can_read,can_write,can_manage,can_comment,access_sources,draft_available,document_updated_at FROM nodes
+		       can_read,can_write,can_manage,can_comment,access_sources,draft_available,size_bytes,document_updated_at FROM nodes
 		ORDER BY coalesce(parent_id,''),sort_key,id`, accountID, tenantID)
 	if err != nil {
 		return nil, err
@@ -95,10 +101,11 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 		var title, format, representation, status, ownerID, ownerKind, ownerName string
 		var canRead, canWrite, canManage, canComment, draftAvailable bool
 		var accessSourcesJSON []byte
+		var sizeBytes int64
 		var documentUpdatedAt time.Time
 		if err := rows.Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt,
 			&title, &format, &representation, &status, &ownerID, &ownerKind, &ownerName,
-			&canRead, &canWrite, &canManage, &canComment, &accessSourcesJSON, &draftAvailable, &documentUpdatedAt); err != nil {
+			&canRead, &canWrite, &canManage, &canComment, &accessSourcesJSON, &draftAvailable, &sizeBytes, &documentUpdatedAt); err != nil {
 			return nil, err
 		}
 		if item.NodeKind == "document" {
@@ -113,7 +120,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 				Capabilities: Capabilities{Read: canRead, Write: canWrite, Manage: canManage, Delete: active && canManage,
 					Duplicate: active && canRead, Export: active && canRead, Comment: canComment, UseAsContext: active && canRead},
 				CanEditNativeContent: format == "blocknote" && draftAvailable,
-				AccessSources:        accessSources, UpdatedAt: documentUpdatedAt,
+				AccessSources:        accessSources, SizeBytes: sizeBytes, UpdatedAt: documentUpdatedAt,
 			}
 		}
 		items = append(items, item)
@@ -225,36 +232,8 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 }
 
 func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFolderInput) error {
-	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) {
-		return ErrInvalidInput
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, input.AccountID+"|"+input.TenantID+"|shared-tree"); err != nil {
-		return err
-	}
-	item, err := getSharedFolder(ctx, tx, input.AccountID, input.TenantID, input.FolderID)
-	if err != nil {
-		return err
-	}
-	var children bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1 AND tenant_id=$2 AND deleted_at IS NULL)`, item.ID, input.TenantID).Scan(&children); err != nil {
-		return err
-	}
-	if children {
-		return ErrFolderNotEmpty
-	}
-	if _, err = tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, item.ID, input.TenantID); err != nil {
-		return treeWriteError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return treeWriteError(err)
-	}
-	return nil
+	_, err := s.DeleteSharedFolderWithResult(ctx, input)
+	return err
 }
 
 func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocumentInput) (Placement, error) {

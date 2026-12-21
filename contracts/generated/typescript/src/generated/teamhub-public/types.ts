@@ -4740,10 +4740,30 @@ export interface paths {
     put?: never;
     post?: never;
     /**
-     * Delete an empty Folder from the Tenant-scoped personal tree.
-     * @description A repeated submission finds no Folder and gets 404.
+     * Delete an empty Folder, or recursively delete a Folder and move its active Documents to trash.
+     * @description When recursive is omitted or false, deletes an empty Folder (ignoring trashed ghost children) and returns 204. When recursive=true, removes descendant folders and trashes active deletable Documents in the subtree, returning 200 with counts.
      */
     delete: operations["deleteTenantMyDocumentFolder"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        placementId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Summarize active descendant folders, Documents, and total size under a personal Folder. */
+    get: operations["getTenantMyDocumentFolderSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
     options?: never;
     head?: never;
     patch?: never;
@@ -4827,8 +4847,8 @@ export interface paths {
     put?: never;
     post?: never;
     /**
-     * Delete an empty Actor-private shared-view Folder.
-     * @description A repeated submission finds no Folder and gets 404.
+     * Delete an empty or non-empty Actor-private shared-view Folder.
+     * @description When recursive is omitted or false, deletes an empty shared-view Folder and returns 204. When recursive=true, removes descendant folders and either trashes deletable Documents (mode=include_deletable_documents) or moves all Documents to root (mode=folder_only).
      */
     delete: operations["deleteMySharedDocumentFolder"];
     options?: never;
@@ -4838,6 +4858,64 @@ export interface paths {
      * @description A repeated submission applies the same name and parent again and returns the same Folder.
      */
     patch: operations["updateMySharedDocumentFolder"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        folderId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Summarize active descendant folders, Documents, deletable count, and total size under a shared-view Folder. */
+    get: operations["getMySharedDocumentFolderSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/trash": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List trashed Documents that the current Human can restore or purge in one Tenant. */
+    get: operations["listLibraryTrashDocuments"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/library/trash/purge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Permanently clear payloads and reclaim unreferenced artifact objects for trashed Documents while retaining root tombstones. */
+    post: operations["purgeLibraryTrashDocuments"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/v0/tenants/{tenantId}/me/shared-documents/{documentId}": {
@@ -5371,6 +5449,23 @@ export interface paths {
      */
     put: operations["bindDocumentToPersonalWiki"];
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/documents/batch-trash": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Move up to 200 Documents to trash in one request with per-Document outcomes. */
+    post: operations["batchTrashDocuments"];
     delete?: never;
     options?: never;
     head?: never;
@@ -11616,6 +11711,11 @@ export interface components {
       access_v2?: components["schemas"]["DocumentAccessEnvelopeV2"];
       /** @description Present only in Document search responses; says how the body text took part in the match. */
       search_match?: components["schemas"]["DocumentSearchMatch"];
+      /**
+       * Format: int64
+       * @description Approximate current payload size in bytes (current version or native body plus active assets).
+       */
+      size_bytes?: number;
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -20964,6 +21064,11 @@ export interface components {
       updated_at: components["schemas"]["Timestamp"];
       /** @description Current actor's ordinary access provenance for Shared with me navigation; never an access source itself. */
       access_sources?: components["schemas"]["DocumentAccessSourceV2"][];
+      /**
+       * Format: int64
+       * @description Approximate current payload size in bytes (current version or native body plus active assets).
+       */
+      size_bytes?: number;
     };
     DocumentPlacementDocument: {
       id: components["schemas"]["Id"];
@@ -20989,6 +21094,18 @@ export interface components {
       parent_id?: components["schemas"]["Id"];
       name: string;
     };
+    DocumentFolderDeleteResult: {
+      deleted_folders: number;
+      trashed_documents: number;
+      kept_documents: number;
+    };
+    DocumentFolderSummary: {
+      folder_count: number;
+      document_count: number;
+      deletable_document_count: number;
+      /** Format: int64 */
+      total_size_bytes: number;
+    };
     DocumentPlacementUpdateRequest: {
       name?: string;
       parent_id?: components["schemas"]["Id"];
@@ -20997,6 +21114,33 @@ export interface components {
     };
     SharedDocumentTree: {
       items: components["schemas"]["DocumentPlacementNode"][];
+    };
+    LibraryTrashDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      owner: components["schemas"]["UnifiedDocumentActor"];
+      /** Format: int64 */
+      size_bytes: number;
+      trashed_at: components["schemas"]["Timestamp"];
+    };
+    LibraryTrashPage: {
+      items: components["schemas"]["LibraryTrashDocument"][];
+      total_count: number;
+      /** Format: int64 */
+      total_size_bytes: number;
+      page: components["schemas"]["PageMeta"];
+    };
+    LibraryTrashPurgeRequest: {
+      document_ids?: components["schemas"]["Id"][];
+      purge_all?: boolean;
+    };
+    LibraryTrashPurgeResult: {
+      purged_documents: number;
+      /** Format: int64 */
+      freed_bytes: number;
+      skipped_documents: number;
     };
     SharedDocumentMoveRequest: {
       parent_id?: components["schemas"]["Id"];
@@ -21518,6 +21662,18 @@ export interface components {
     };
     WebhookDeliveryList: {
       items: components["schemas"]["WebhookDelivery"][];
+    };
+    DocumentBatchTrashRequest: {
+      document_ids: components["schemas"]["Id"][];
+    };
+    DocumentBatchTrashFailure: {
+      document_id: components["schemas"]["Id"];
+      code: string;
+      message: string;
+    };
+    DocumentBatchTrashResult: {
+      succeeded: components["schemas"]["Id"][];
+      failed: components["schemas"]["DocumentBatchTrashFailure"][];
     };
     DocumentMetadataUpdateRequest: {
       title: string;
@@ -36589,7 +36745,9 @@ export interface operations {
   };
   deleteTenantMyDocumentFolder: {
     parameters: {
-      query?: never;
+      query?: {
+        recursive?: boolean;
+      };
       header?: never;
       path: {
         tenantId: components["schemas"]["Id"];
@@ -36599,6 +36757,15 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
+      /** @description Subtree deleted recursively with counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DocumentFolderDeleteResult"];
+        };
+      };
       /** @description Empty Folder deleted or exact command replayed. */
       204: {
         headers: {
@@ -36610,6 +36777,32 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  getTenantMyDocumentFolderSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        placementId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active subtree summary counts and size. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DocumentFolderSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   updateTenantMyDocumentPlacement: {
@@ -36698,7 +36891,10 @@ export interface operations {
   };
   deleteMySharedDocumentFolder: {
     parameters: {
-      query?: never;
+      query?: {
+        recursive?: boolean;
+        mode?: "include_deletable_documents" | "folder_only";
+      };
       header?: never;
       path: {
         tenantId: components["schemas"]["Id"];
@@ -36708,6 +36904,15 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
+      /** @description Shared folder subtree deleted recursively with counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DocumentFolderDeleteResult"];
+        };
+      };
       /** @description Empty Folder deleted or exact command replayed. */
       204: {
         headers: {
@@ -36750,6 +36955,89 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  getMySharedDocumentFolderSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        folderId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active subtree summary counts and size. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DocumentFolderSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listLibraryTrashDocuments: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Paginated trashed Documents with total trash count and reclaimable size. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryTrashPage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  purgeLibraryTrashDocuments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LibraryTrashPurgeRequest"];
+      };
+    };
+    responses: {
+      /** @description Purge summary including physically freed artifact bytes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LibraryTrashPurgeResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   moveMySharedDocument: {
@@ -37739,6 +38027,32 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  batchTrashDocuments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DocumentBatchTrashRequest"];
+      };
+    };
+    responses: {
+      /** @description Per-Document batch trash results. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DocumentBatchTrashResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
     };
   };
   getDocument: {

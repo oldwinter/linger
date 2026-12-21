@@ -2193,6 +2193,87 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
+      ({ params }) => {
+        const items = myDocumentTree(seed).items;
+        const folderIds = new Set<string>([params.placementId!]);
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const item of items) {
+            if (
+              item.node_kind === "folder" &&
+              item.parent_id &&
+              folderIds.has(item.parent_id) &&
+              !folderIds.has(item.id)
+            ) {
+              folderIds.add(item.id);
+              changed = true;
+            }
+          }
+        }
+        const docs = items.filter(
+          (item) =>
+            item.node_kind === "document" &&
+            item.parent_id &&
+            folderIds.has(item.parent_id) &&
+            item.document?.status === "active",
+        );
+        return {
+          deletable_document_count: docs.filter(
+            (item) =>
+              item.node_kind === "document" &&
+              item.document.capabilities.delete,
+          ).length,
+          document_count: docs.length,
+          folder_count: Math.max(folderIds.size - 1, 0),
+          total_size_bytes: docs.reduce(
+            (sum, item) =>
+              sum +
+              (item.node_kind === "document"
+                ? (item.document.size_bytes ?? 0)
+                : 0),
+            0,
+          ),
+        };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      () => ({
+        deletable_document_count: 0,
+        document_count: 0,
+        folder_count: 0,
+        total_size_bytes: 0,
+      }),
+    )
+    .on("GET", "/v0/tenants/{tenantId}/library/trash", ({ params }) => {
+      const trashed = [...seed.documents.values()].filter(
+        (document) =>
+          document.tenant_id === params.tenantId &&
+          document.status === "trashed",
+      );
+      return {
+        items: trashed.map((document) => ({
+          format: document.format,
+          id: document.id,
+          owner: document.owner,
+          representation_format: document.representation_format,
+          size_bytes: document.size_bytes ?? 0,
+          title: document.title,
+          trashed_at: document.updated_at,
+        })),
+        page: { has_more: false },
+        total_count: trashed.length,
+        total_size_bytes: trashed.reduce(
+          (sum, document) => sum + (document.size_bytes ?? 0),
+          0,
+        ),
+      };
+    })
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/me/shared-document-tree",
       ({ params }) => {
         const actor = seed.identity.actors.find(
@@ -2934,6 +3015,9 @@ function documentTreeSummary(document: TeamHubDocument) {
     id: document.id,
     owner: document.owner,
     representation_format: document.representation_format,
+    ...(document.size_bytes !== undefined
+      ? { size_bytes: document.size_bytes }
+      : {}),
     status: document.status,
     title: document.title,
     updated_at: document.updated_at,
