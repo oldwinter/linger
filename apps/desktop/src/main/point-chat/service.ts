@@ -122,25 +122,57 @@ function isSoftDegradableUploadHttpStatus(status: number): boolean {
   );
 }
 
+function isSecurityErrorCode(code: unknown): boolean {
+  if (typeof code !== "string") return false;
+  const upper = code.trim().toUpperCase();
+  if (!upper) return false;
+  return (
+    upper === AIRGAP_ERROR_CODE ||
+    upper.startsWith("AIRGAP_") ||
+    upper.startsWith("PRIVACY_") ||
+    upper.startsWith("AUTH_") ||
+    upper.startsWith("SESSION_") ||
+    upper.startsWith("POLICY_") ||
+    upper === "FORBIDDEN" ||
+    upper === "UNAUTHORIZED"
+  );
+}
+
 function isAirgapOrSecurityError(error: unknown): boolean {
-  if (error instanceof AirgapBlockedError) return true;
-  if (error instanceof Error && error.name === "AirgapBlockedError") {
-    return true;
-  }
-  const code =
-    typeof error === "object" && error !== null && "code" in error
-      ? (error as { code?: unknown }).code
-      : undefined;
-  if (typeof code === "string") {
-    const upper = code.toUpperCase();
-    if (
-      upper === AIRGAP_ERROR_CODE ||
-      upper.startsWith("AIRGAP_") ||
-      upper.startsWith("PRIVACY_") ||
-      upper.startsWith("AUTH_") ||
-      upper.startsWith("SESSION_")
-    ) {
+  const visited = new Set<unknown>();
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
+    { value: error, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const val = current.value;
+    if (val === null || val === undefined || current.depth > 8) continue;
+    if (typeof val === "object") {
+      if (visited.has(val)) continue;
+      visited.add(val);
+    }
+    if (val instanceof AirgapBlockedError) return true;
+    if (val instanceof Error && val.name === "AirgapBlockedError") {
       return true;
+    }
+    if (typeof val === "object") {
+      const rec = val as Record<string, unknown>;
+      if (isSecurityErrorCode(rec.code)) return true;
+      if (
+        typeof rec.error === "object" &&
+        rec.error !== null &&
+        isSecurityErrorCode((rec.error as Record<string, unknown>).code)
+      ) {
+        return true;
+      }
+      if ("cause" in rec && rec.cause !== undefined) {
+        stack.push({ value: rec.cause, depth: current.depth + 1 });
+      }
+      if (Array.isArray(rec.errors)) {
+        for (const child of rec.errors) {
+          stack.push({ value: child, depth: current.depth + 1 });
+        }
+      }
     }
   }
   return false;
@@ -152,7 +184,8 @@ function isSoftDegradableUploadTransportError(error: unknown): boolean {
     const code = (error as { code?: unknown }).code;
     if (typeof code === "string" && code.length > 0) return false;
   }
-  // Whitelist ONLY standard Fetch API network TypeErrors and timeout/abort errors.
+  // Whitelist ONLY standard Fetch API network TypeErrors and timeout/abort errors
+  // with zero nested security/Air-Gap cause.
   if (error instanceof TypeError) return true;
   if (
     error instanceof Error &&
@@ -161,6 +194,90 @@ function isSoftDegradableUploadTransportError(error: unknown): boolean {
     return true;
   }
   return false;
+}
+
+async function inspectNonOkUploadResponse(res: Response): Promise<{
+  readonly abortTurn: boolean;
+  readonly code: string;
+  readonly error: string;
+}> {
+  if (res.status === 401) {
+    return {
+      abortTurn: true,
+      code: "SESSION_EXPIRED",
+      error: "Your LingerX session expired. Sign in again.",
+    };
+  }
+  if (res.status === 403) {
+    return {
+      abortTurn: true,
+      code: "ATTACHMENT_UPLOAD_FORBIDDEN",
+      error: "Screenshot upload was denied (403).",
+    };
+  }
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch (readErr) {
+    const airgapBlocked = isAirgapOrSecurityError(readErr);
+    return {
+      abortTurn: true,
+      code: airgapBlocked
+        ? "AIRGAP_CLOUD_BLOCKED"
+        : "ATTACHMENT_UPLOAD_ABORTED",
+      error: airgapBlocked
+        ? "Blocked by Air-Gapped Mode."
+        : "Could not read upload error response.",
+    };
+  }
+  if (rawText.trim()) {
+    try {
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const topCode = parsed?.code;
+      const nestedError =
+        typeof parsed?.error === "object" && parsed.error !== null
+          ? (parsed.error as Record<string, unknown>)
+          : undefined;
+      const nestedCode = nestedError?.code;
+      const matchedCode = isSecurityErrorCode(topCode)
+        ? String(topCode)
+        : isSecurityErrorCode(nestedCode)
+          ? String(nestedCode)
+          : undefined;
+      if (matchedCode) {
+        const upper = matchedCode.trim().toUpperCase();
+        const message =
+          typeof nestedError?.message === "string" && nestedError.message.trim()
+            ? nestedError.message.trim()
+            : typeof parsed?.message === "string" && parsed.message.trim()
+              ? parsed.message.trim()
+              : `Screenshot upload blocked (${matchedCode}).`;
+        return {
+          abortTurn: true,
+          code:
+            upper === AIRGAP_ERROR_CODE || upper.startsWith("AIRGAP_")
+              ? "AIRGAP_CLOUD_BLOCKED"
+              : upper,
+          error: message,
+        };
+      }
+    } catch {
+      // Non-JSON error body on a whitelisted upload failure status (e.g. proxy
+      // 502 HTML or plain text 413) falls through to the HTTP status whitelist.
+    }
+  }
+  if (!isSoftDegradableUploadHttpStatus(res.status)) {
+    return {
+      abortTurn: true,
+      code: "ATTACHMENT_UPLOAD_FAILED",
+      error: `Screenshot upload failed (${res.status}).`,
+    };
+  }
+  return {
+    abortTurn: false,
+    code: "ATTACHMENT_UPLOAD_FAILED",
+    error: `Screenshot upload failed (${res.status}).`,
+  };
 }
 
 export interface PointChatAttachmentPayload {
@@ -204,6 +321,7 @@ type AuthOutcome =
 
 interface CachedAgentsEntry {
   readonly key: string;
+  readonly version: number;
   readonly expiresAt: number;
   readonly context: PointChatAgentsContext;
 }
@@ -215,6 +333,7 @@ export class PointChatService {
   readonly #uuid: () => string;
   readonly #pollIntervalMs: number;
   readonly #agentCacheTtlMs: number;
+  #agentsCacheVersion = 0;
   #agentsCache: CachedAgentsEntry | undefined;
   readonly #directRoomCache = new Map<string, string>();
 
@@ -228,6 +347,7 @@ export class PointChatService {
   }
 
   invalidateCache(): void {
+    this.#agentsCacheVersion += 1;
     this.#agentsCache = undefined;
     this.#directRoomCache.clear();
   }
@@ -346,6 +466,7 @@ export class PointChatService {
   async resolveAgents(
     options: { readonly forceRefresh?: boolean } = {},
   ): Promise<PointChatAgentsContext> {
+    const requestVersion = this.#agentsCacheVersion;
     const airgapEnabled = this.#isAirgapEnabled();
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
@@ -363,6 +484,7 @@ export class PointChatService {
       !options.forceRefresh &&
       this.#agentsCache &&
       this.#agentsCache.key === cacheKey &&
+      this.#agentsCache.version === requestVersion &&
       this.#agentsCache.expiresAt > this.#now()
     ) {
       return this.#agentsCache.context;
@@ -474,24 +596,39 @@ export class PointChatService {
         ...(anotherMe?.room_id ? { anotherMeRoomId: anotherMe.room_id } : {}),
         agents,
       };
-      this.#agentsCache = {
-        key: cacheKey,
-        expiresAt: this.#now() + this.#agentCacheTtlMs,
-        context,
-      };
+      let configStillMatches = false;
+      try {
+        const latestCfg = this.#options.resolveConfig();
+        const latestKey = `${latestCfg.serverUrl ?? ""}|${latestCfg.tenantId ?? ""}|${this.#isAirgapEnabled() ? "1" : "0"}`;
+        configStillMatches = latestKey === cacheKey;
+      } catch {
+        configStillMatches = false;
+      }
+      if (this.#agentsCacheVersion === requestVersion && configStillMatches) {
+        this.#agentsCache = {
+          key: cacheKey,
+          version: requestVersion,
+          expiresAt: this.#now() + this.#agentCacheTtlMs,
+          context,
+        };
+      }
       return context;
     } catch (error) {
       this.#options.log?.warn("point_chat.resolve_agents_failed", {
         error: String(error),
       });
+      const canFallbackToCache =
+        !options.forceRefresh &&
+        !airgapEnabled &&
+        this.#agentsCache !== undefined &&
+        this.#agentsCache.key === cacheKey &&
+        this.#agentsCache.version === requestVersion &&
+        this.#agentsCache.expiresAt > this.#now();
       return {
         connected: true,
         signedIn: true,
         airgapEnabled,
-        agents:
-          options.forceRefresh || airgapEnabled
-            ? []
-            : (this.#agentsCache?.context.agents ?? []),
+        agents: canFallbackToCache ? this.#agentsCache!.context.agents : [],
         error: {
           code: "AGENTS_LOAD_FAILED",
           message: "Could not load available agents.",
@@ -806,50 +943,40 @@ export class PointChatService {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: formData,
       });
-      if (res.status === 401) {
-        return {
-          ok: false,
-          code: "SESSION_EXPIRED",
-          error: "Your LingerX session expired. Sign in again.",
-          abortTurn: true,
-        };
-      }
-      if (res.status === 403) {
-        return {
-          ok: false,
-          code: "ATTACHMENT_UPLOAD_FORBIDDEN",
-          error: "Screenshot upload was denied (403).",
-          abortTurn: true,
-        };
-      }
       if (!res.ok) {
+        const inspected = await inspectNonOkUploadResponse(res);
         return {
           ok: false,
-          code: "ATTACHMENT_UPLOAD_FAILED",
-          error: `Screenshot upload failed (${res.status}).`,
-          abortTurn: !isSoftDegradableUploadHttpStatus(res.status),
+          code: inspected.code,
+          error: inspected.error,
+          abortTurn: inspected.abortTurn,
         };
       }
       let uploaded: Partial<MessageAttachmentUpload>;
       try {
         uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
-      } catch {
+      } catch (readErr) {
+        const airgapBlocked = isAirgapOrSecurityError(readErr);
         return {
           ok: false,
-          code: "ATTACHMENT_UPLOAD_INVALID",
-          error: "Screenshot upload returned invalid JSON.",
-          abortTurn: false,
+          code: airgapBlocked
+            ? "AIRGAP_CLOUD_BLOCKED"
+            : "ATTACHMENT_UPLOAD_INVALID",
+          error: airgapBlocked
+            ? "Blocked by Air-Gapped Mode."
+            : "Screenshot upload returned an unreadable response.",
+          abortTurn: true,
         };
       }
-      if (!uploaded.id) {
+      if (typeof uploaded?.id !== "string" || !uploaded.id.trim()) {
         return {
           ok: false,
           code: "ATTACHMENT_UPLOAD_INVALID",
           error: "Screenshot upload response lacked an upload ID.",
-          abortTurn: false,
+          abortTurn: true,
         };
       }
-      return { ok: true, uploadId: uploaded.id };
+      return { ok: true, uploadId: uploaded.id.trim() };
     } catch (error) {
       this.#options.log?.warn("point_chat.attachment_upload_threw", {
         sideChatId,

@@ -1860,4 +1860,253 @@ describe("PointChatService", () => {
     expect(networkSoftRes).toMatchObject({ ok: true, sideChatId: "sc_r6" });
     expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(true);
   });
+
+  it("Round 7 closure: upload walks cause chain, inspects non-2xx error envelope, hard-aborts unreadable/id-less 201, and agentsCacheVersion prevents cross-server cache poisoning/fallback", async () => {
+    let clock = 700_000;
+    let serverUrl = "http://127.0.0.1:4101";
+    let failServerB = false;
+    let uploadScenario:
+      | "http_503_airgap_body"
+      | "http_201_stream_airgap"
+      | "http_201_missing_id"
+      | "type_error_airgap_cause"
+      | "plain_http_500" = "http_503_airgap_body";
+    const postUrls: string[] = [];
+    const serverAGate: { resolve?: () => void } = {};
+    let holdServerAOnce = false;
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if ((init?.method ?? "GET") === "POST") postUrls.push(url);
+
+        if (url.startsWith("http://127.0.0.1:4101") && holdServerAOnce) {
+          if (url.endsWith("/agents")) {
+            holdServerAOnce = false;
+            await new Promise<void>((resolve) => {
+              serverAGate.resolve = resolve;
+            });
+          }
+        }
+        if (url.startsWith("http://127.0.0.1:4102") && failServerB) {
+          throw new TypeError("server B offline");
+        }
+
+        if (url.endsWith("/another-me")) {
+          const isB = url.startsWith("http://127.0.0.1:4102");
+          return jsonResponse({
+            agent_actor_id: isB ? "actor_b" : "actor_a",
+            room_id: isB ? "room_b" : "room_a",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          const isB = url.startsWith("http://127.0.0.1:4102");
+          return jsonResponse({
+            items: [
+              {
+                actor: {
+                  id: isB ? "actor_b" : "actor_a",
+                  display_name: isB ? "Server B Agent" : "Server A Agent",
+                },
+                runtime: {
+                  model: "qwen3-8b",
+                  placement: { runtime_type: "pi", computer_id: "comp_1" },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [{ computer_id: "comp_1", status: "online", runtimes: [] }],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [
+                  { agent_id: "actor_a", name: "Server A Agent" },
+                  { agent_id: "actor_b", name: "Server B Agent" },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_r7" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          if (uploadScenario === "http_503_airgap_body") {
+            return jsonResponse(
+              {
+                error: {
+                  code: "AIRGAP_BLOCKED",
+                  message: "Blocked by Air-Gap proxy",
+                },
+              },
+              503,
+            );
+          }
+          if (uploadScenario === "http_201_stream_airgap") {
+            return {
+              ok: true,
+              status: 201,
+              json: async () => {
+                throw new AirgapBlockedError();
+              },
+              text: async () => {
+                throw new AirgapBlockedError();
+              },
+            } as unknown as Response;
+          }
+          if (uploadScenario === "http_201_missing_id") {
+            return jsonResponse({ status: "accepted" }, 201);
+          }
+          if (uploadScenario === "type_error_airgap_cause") {
+            throw new TypeError("fetch failed", {
+              cause: new AirgapBlockedError(),
+            });
+          }
+          return jsonResponse({ error: "transient upload error" }, 500);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_r7" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({ serverUrl, tenantId: "t_r7" }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => false,
+      fetcher,
+      now: () => clock,
+    });
+
+    const sampleAttachment = {
+      bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      filename: "cap.png",
+      mediaType: "image/png" as const,
+    };
+
+    // 1. P1-7: HTTP 503 with {"error":{"code":"AIRGAP_BLOCKED"}} MUST hard-abort (0 /messages POSTs)
+    uploadScenario = "http_503_airgap_body";
+    postUrls.length = 0;
+    const res503Airgap = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "503 AIRGAP_BLOCKED body",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(res503Airgap).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 2. P1-7: HTTP 201 whose JSON body read throws AirgapBlockedError MUST hard-abort (0 /messages POSTs)
+    uploadScenario = "http_201_stream_airgap";
+    postUrls.length = 0;
+    const res201Stream = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "201 body read throws AirgapBlockedError",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(res201Stream).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 3. P1-7: HTTP 201 missing upload id MUST hard-abort (0 /messages POSTs) on both start & follow-up
+    uploadScenario = "http_201_missing_id";
+    postUrls.length = 0;
+    const res201NoId = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "201 missing id",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(res201NoId).toMatchObject({
+      ok: false,
+      code: "ATTACHMENT_UPLOAD_INVALID",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const follow201NoId = await service.sendFollowUpTurn({
+      sideChatId: "sc_r7",
+      actorId: "actor_a",
+      prompt: "Follow-up 201 missing id",
+      attachment: sampleAttachment,
+    });
+    expect(follow201NoId).toMatchObject({
+      ok: false,
+      code: "ATTACHMENT_UPLOAD_INVALID",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 4. P1-7: TypeError with nested AirgapBlockedError cause MUST hard-abort (0 /messages POSTs)
+    uploadScenario = "type_error_airgap_cause";
+    postUrls.length = 0;
+    const resCauseAirgap = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "TypeError cause AirgapBlockedError",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(resCauseAirgap).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 5. Contrast: Plain HTTP 500 with non-security error body still degrades softly to /messages
+    uploadScenario = "plain_http_500";
+    postUrls.length = 0;
+    const resPlain500 = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Plain 500 soft degrade",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(resPlain500).toMatchObject({ ok: true, sideChatId: "sc_r7" });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(true);
+
+    // 6. New P2: Switch Server A -> Server B while A is in-flight; B finishes first, A finishes late ->
+    // MUST NOT poison cache, and later Server B network outage MUST NOT fall back to Server A's agents!
+    service.invalidateCache();
+    serverUrl = "http://127.0.0.1:4101";
+    holdServerAOnce = true;
+    const reqA = service.resolveAgents({ forceRefresh: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Switch to Server B and invalidate cache
+    serverUrl = "http://127.0.0.1:4102";
+    service.invalidateCache();
+    const resB = await service.resolveAgents({ forceRefresh: true });
+    expect(resB.agents[0]?.actorId).toBe("actor_b");
+
+    // Now late Server A resolves AFTER Server B -> MUST NOT overwrite cache!
+    serverAGate.resolve?.();
+    await reqA;
+
+    // Advance past Server B cache TTL and simulate Server B network outage on card reopen
+    clock += 20_000;
+    failServerB = true;
+    const resBOutage = await service.resolveAgents();
+    expect(resBOutage.error?.code).toBe("AGENTS_LOAD_FAILED");
+    expect(resBOutage.agents).toEqual([]);
+  });
 });
