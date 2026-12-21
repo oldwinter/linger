@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
@@ -23,7 +25,13 @@ func newDaemonStorageManager(
 ) *storagemanager.Service {
 	protected := []string{computer.StateDirectory}
 	if configPath != "" {
-		protected = append(protected, filepath.Dir(configPath))
+		cleanConfig := filepath.Clean(configPath)
+		configDir := filepath.Dir(cleanConfig)
+		if shouldProtectConfigDir(configDir, homeDir) {
+			protected = append(protected, configDir)
+		} else {
+			protected = append(protected, cleanConfig)
+		}
 	}
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory:                       computer.StateDirectory,
@@ -106,4 +114,45 @@ func newDaemonStorageManager(
 			return toolManager.TryClaimTransientDirForCleanup(dir)
 		},
 	})
+}
+
+// shouldProtectConfigDir returns true when configDir is a dedicated app/daemon
+// directory rather than HOME itself or an ancestor of HOME (as occurs in OS
+// sandbox tests or `--config $HOME/computer.json` layouts, where blocking
+// configDir would block every subdirectory of HOME including ~/LingerX/Assistants).
+func shouldProtectConfigDir(configDir, homeDir string) bool {
+	cleanDir := filepath.Clean(strings.TrimSpace(configDir))
+	if cleanDir == "" || cleanDir == string(filepath.Separator) {
+		return false
+	}
+	cleanHome := filepath.Clean(strings.TrimSpace(homeDir))
+	if cleanHome == "" {
+		return true
+	}
+	if isAncestorOrEqual(cleanDir, cleanHome) {
+		return false
+	}
+	realDir, errDir := filepath.EvalSymlinks(cleanDir)
+	realHome, errHome := filepath.EvalSymlinks(cleanHome)
+	if errDir == nil && errHome == nil && isAncestorOrEqual(filepath.Clean(realDir), filepath.Clean(realHome)) {
+		return false
+	}
+	return true
+}
+
+func isAncestorOrEqual(parent, target string) bool {
+	sep := string(filepath.Separator)
+	p := filepath.Clean(parent)
+	t := filepath.Clean(target)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		p = strings.ToLower(p)
+		t = strings.ToLower(t)
+	}
+	if p == t {
+		return true
+	}
+	if strings.HasSuffix(p, sep) {
+		return strings.HasPrefix(t, p)
+	}
+	return strings.HasPrefix(t, p+sep)
 }

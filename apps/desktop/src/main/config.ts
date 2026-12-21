@@ -113,8 +113,13 @@ const assistantWorkspacesScopedEntry = z.object({
   overrides: z
     .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
     .optional(),
+  baseRevision: z.number().int().min(0).optional(),
   pendingSync: z.boolean().optional(),
   pendingOps: z.array(assistantWorkspacePendingOp).max(256).optional(),
+  pendingRetainedGrantIds: z
+    .array(z.string().min(1).max(128))
+    .max(256)
+    .optional(),
   autoGrantRefs: z
     .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
     .optional(),

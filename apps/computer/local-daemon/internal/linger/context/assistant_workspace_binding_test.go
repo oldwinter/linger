@@ -552,3 +552,111 @@ func TestAssistantVisibleWorkspaceSameDigestReuseRepairsDeletedDirAndSingleAlter
 		t.Fatalf("CurrentView after same-digest repair failed: %v", err)
 	}
 }
+
+func TestAssistantVisibleWorkspaceRebuildsWhenInternalAndVisibleDirsBothDeleted(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer store.Close()
+
+	storage := LocalSharedTaskStorage(filepath.Join(root, "task-workspaces"))
+	if err := store.UseSharedTaskStorage(storage); err != nil {
+		t.Fatalf("UseSharedTaskStorage: %v", err)
+	}
+
+	boundVisibleDir := filepath.Join(root, "visible", "BothDeletedAgent")
+	newerRootDir := filepath.Join(root, "visible", "NewerShouldNotRebind")
+	activeTarget := boundVisibleDir
+	store.SetAssistantWorkspaceResolver(func(agentID string) (string, error) {
+		if err := os.MkdirAll(activeTarget, 0o750); err != nil {
+			return "", err
+		}
+		return activeTarget, nil
+	})
+	validatorCalls := 0
+	store.SetAssistantWorkspaceValidator(func(dir string) error {
+		validatorCalls++
+		return os.MkdirAll(dir, 0o750)
+	})
+
+	alterKeyBytes, _ := json.Marshal([]string{"alter_ego", "agent-both-del", "task-both-1"})
+	alterKey := string(alterKeyBytes)
+	manifestDoc := map[string]any{
+		"version":               1,
+		"execution_context_key": alterKey,
+		"runtime_instance_id":   "inst-1",
+		"shared_task_scope": map[string]any{
+			"version":        1,
+			"tenant_id":      "ten-1",
+			"agent_id":       "agent-both-del",
+			"origin_room_id": "room-both",
+			"role":           "alter_ego",
+			"task_id":        "task-both-1",
+		},
+		"mappings": []map[string]any{
+			{"kind": "playground", "target_path": "playground", "access": "read_write", "files": []any{}},
+		},
+		"skills": []any{},
+	}
+	raw, _ := json.Marshal(manifestDoc)
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/views/"+digest {
+			_, _ = w.Write(raw)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	req := ViewRequest{
+		TenantID:            "ten-1",
+		RunnerID:            "runner-1",
+		AgentID:             "agent-both-del",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: alterKey,
+		RuntimeInstanceID:   "inst-1",
+		ViewDigest:          digest,
+	}
+
+	first, err := store.Ensure(context.Background(), req, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("initial Ensure failed: %v", err)
+	}
+	if first.VisibleWorkspacePath != boundVisibleDir {
+		t.Fatalf("VisibleWorkspacePath=%q want %q", first.VisibleWorkspacePath, boundVisibleDir)
+	}
+
+	// Switch resolver so we also prove rebuild preserves the original bound path.
+	activeTarget = newerRootDir
+
+	// Delete BOTH the internal hidden workspace AND the bound visible directory simultaneously (P2-1)!
+	if err := os.RemoveAll(first.WorkspacePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(boundVisibleDir); err != nil {
+		t.Fatal(err)
+	}
+
+	rebuilt, err := store.Ensure(context.Background(), req, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure rebuild after simultaneous internal+visible deletion failed: %v", err)
+	}
+	if rebuilt.VisibleWorkspacePath != boundVisibleDir {
+		t.Fatalf("rebuilt VisibleWorkspacePath=%q want original %q", rebuilt.VisibleWorkspacePath, boundVisibleDir)
+	}
+	if validatorCalls < 1 {
+		t.Fatalf("expected validator to restore missing bound visible dir during rebuild, got %d calls", validatorCalls)
+	}
+	if info, err := os.Lstat(filepath.Join(boundVisibleDir, "playground")); err != nil || !realDirectory(info) {
+		t.Fatalf("expected playground dir recreated under boundVisibleDir: info=%v err=%v", info, err)
+	}
+	ownLink := filepath.Join(boundVisibleDir, "playground", "task-both-1")
+	if _, err := os.Readlink(ownLink); err != nil {
+		t.Fatalf("expected alter_ego task link restored after rebuild at %s: %v", ownLink, err)
+	}
+}

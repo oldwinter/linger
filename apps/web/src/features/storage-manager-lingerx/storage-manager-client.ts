@@ -252,6 +252,7 @@ export interface DesktopAssistantWorkspaceMigrateResult {
     | "UNSAFE_PATH"
     | "MIGRATION_LIMIT_EXCEEDED"
     | "ATOMIC_PUBLISH_UNSUPPORTED"
+    | "METADATA_SAVE_FAILED"
     | "CANCELLED"
     | "PERMISSION_DENIED"
     | "READ_ERROR"
@@ -321,6 +322,8 @@ export function resolveAssistantWorkspaceErrorMessage(
       return t(m.assistantErrMigrationLimit);
     case "ATOMIC_PUBLISH_UNSUPPORTED":
       return t(m.assistantErrAtomicPublishUnsupported);
+    case "METADATA_SAVE_FAILED":
+      return t(m.assistantErrMetadataSaveFailed);
     case "PERMISSION_DENIED":
       return t(m.assistantErrPermissionDenied);
     case "READ_ERROR":

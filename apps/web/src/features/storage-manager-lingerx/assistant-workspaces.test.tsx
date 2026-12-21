@@ -1209,4 +1209,140 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       }),
     );
   });
+
+  it("applies returned pending_sync summary and displays pending state when OUTCOME_UNKNOWN returns ok:false (Round 3 P2-4)", async () => {
+    const unknownSummary = makeAssistantWorkspacesSummary({
+      daemonStatus: "online",
+      hasPendingSync: true,
+      effectiveDefaultRoot: "/Users/alice/Documents/UnknownPendingRoot",
+      isCustomDefaultRoot: true,
+      assistants: [
+        {
+          agentId: "mgmt-unknown-1",
+          displayName: "Uncertain Bot",
+          folderName: "Uncertain Bot",
+          effectivePath: "/Users/alice/Documents/UncertainOverride",
+          isCustomOverride: true,
+          customPath: "/Users/alice/Documents/UncertainOverride",
+          exists: false,
+          bytes: 0,
+          entryCount: 0,
+          incomplete: true,
+          activeTask: false,
+          legacy: {
+            hasLegacyOutputs: false,
+            bytes: 0,
+            fileCount: 0,
+            incomplete: true,
+          },
+        },
+      ],
+    });
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        assistants: [
+          {
+            agentId: "mgmt-unknown-1",
+            displayName: "Uncertain Bot",
+            folderName: "Uncertain Bot",
+            effectivePath: "/Users/alice/LingerX/Assistants/Uncertain Bot",
+            isCustomOverride: false,
+            exists: true,
+            bytes: 0,
+            entryCount: 0,
+            incomplete: false,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: false,
+              bytes: 0,
+              fileCount: 0,
+              incomplete: false,
+            },
+          },
+        ],
+      }),
+    );
+    (
+      awClient.pickAndSetDefaultRoot as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: false,
+      code: "OUTCOME_UNKNOWN",
+      syncState: "pending_sync",
+      message: "Timed out verifying helper service update",
+      summary: unknownSummary,
+    });
+    (
+      awClient.pickAndSetAssistantOverride as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: false,
+      code: "OUTCOME_UNKNOWN",
+      syncState: "pending_sync",
+      message: "Timed out verifying helper service update",
+      summary: unknownSummary,
+    });
+
+    // 1. StorageManagerTab: OUTCOME_UNKNOWN shows danger toast AND applies pending_sync summary!
+    const { unmount } = renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    await screen.findByTestId("assistant-folders-panel");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Change default location" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("assistant-default-root-path"),
+      ).toHaveTextContent("~/Documents/UnknownPendingRoot"),
+    );
+    expect(
+      screen.getByTestId("assistant-folders-pending-sync-badge"),
+    ).toBeVisible();
+    expect(getToastsSnapshot()[0]?.tone).toBe("danger");
+
+    unmount();
+    clearToasts();
+
+    // 2. AssistantFileLocationRow: OUTCOME_UNKNOWN shows danger toast AND lights up pending badge!
+    const prevDesktop = (window as { lingerDesktop?: unknown }).lingerDesktop;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      assistantWorkspaces: awClient,
+    };
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AssistantFileLocationRow
+            agentId="mgmt-unknown-1"
+            displayName="Uncertain Bot"
+            tenantId={TENANT_ID}
+          />
+        </QueryClientProvider>,
+      );
+      const toggle = await screen.findByTestId(
+        "assistant-dialog-file-location-toggle",
+      );
+      fireEvent.click(toggle);
+      const changeBtn = await screen.findByRole("button", {
+        name: "Change location",
+      });
+      fireEvent.click(changeBtn);
+
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("assistant-dialog-pending-sync-badge"),
+        ).toBeVisible(),
+      );
+      expect(getToastsSnapshot()[0]?.tone).toBe("danger");
+    } finally {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
+    }
+  });
 });

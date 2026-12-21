@@ -138,6 +138,7 @@ export interface DesktopAssistantWorkspaceMigrateResult {
     | "UNSAFE_PATH"
     | "MIGRATION_LIMIT_EXCEEDED"
     | "ATOMIC_PUBLISH_UNSUPPORTED"
+    | "METADATA_SAVE_FAILED"
     | "CANCELLED"
     | "PERMISSION_DENIED"
     | "READ_ERROR"

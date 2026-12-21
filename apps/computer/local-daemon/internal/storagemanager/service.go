@@ -76,11 +76,13 @@ type Service struct {
 	onBeforePublishMigrationFile func(dstRoot *os.Root, cand string) error
 	onMigrationChunkCopied       func(chunkBytes int64) error
 	disableHardlinkPublish       bool
+	injectConfigReadError        func() error
 	injectConfigSyncError        func() error
 	injectConfigRollbackError    func() error
 	injectStateRenameError       func() error
 	injectCrashAfterConfigMirror bool
 	injectPostCommitSummaryError func() error
+	injectMigrationMetaSaveError func() error
 }
 
 // NewService creates a Local Daemon Storage Manager service.

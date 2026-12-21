@@ -841,6 +841,12 @@ export function StorageManagerTab({
       }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(reqTenantId),
+            res.summary,
+          );
+        }
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -906,6 +912,12 @@ export function StorageManagerTab({
         return;
       }
       if (!res.ok) {
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(reqTenantId),
+            res.summary,
+          );
+        }
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -977,6 +989,12 @@ export function StorageManagerTab({
         }
         if (res.canceled || res.code === "CANCELLED") return;
         if (!res.ok) {
+          if (res.summary) {
+            queryClient.setQueryData(
+              assistantWorkspacesQueryKey(reqTenantId),
+              res.summary,
+            );
+          }
           showToast({
             message: t(m.assistantActionErrorToast, {
               reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -1048,6 +1066,12 @@ export function StorageManagerTab({
           return;
         }
         if (!res.ok) {
+          if (res.summary) {
+            queryClient.setQueryData(
+              assistantWorkspacesQueryKey(reqTenantId),
+              res.summary,
+            );
+          }
           showToast({
             message: t(m.assistantActionErrorToast, {
               reason: resolveAssistantWorkspaceErrorMessage(res.code, t),

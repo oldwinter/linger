@@ -717,6 +717,7 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		visiblePending = current.VisibleWorkspacePending
 	}
 	visibleResolver := s.assistantWorkspaceResolver
+	visibleValidator := s.assistantWorkspaceValidator
 	needsVisibleBinding := (isNewContext || visiblePending) && retainedVisibleWorkspace == "" && visibleResolver != nil
 	workspacePath := contextWorkspace(s.root, view.ExecutionContextKey)
 	projectionPrevious := current
@@ -751,6 +752,14 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 		stagedPath = materializedPath
 		cleanupPending = true
 	}
+	// If an already-bound visible workspace was externally deleted alongside the
+	// internal workspace, restore and verify it WITHOUT holding s.mu (no lock
+	// re-entry or blocking disk I/O under s.mu) before apply re-acquires s.mu
+	// and creates playground/ and shared task links.
+	var visibleRestoreErr error
+	if err == nil && retainedVisibleWorkspace != "" {
+		visibleRestoreErr = restoreBoundVisibleDir(retainedVisibleWorkspace, visibleValidator)
+	}
 	relockStartedAt := time.Now()
 	s.mu.Lock()
 	timing.lockWait += time.Since(relockStartedAt)
@@ -759,6 +768,9 @@ func (s *ViewStore) apply(ctx context.Context, view View, contentURL string, tim
 	}
 	if err != nil {
 		return ViewRecord{}, err
+	}
+	if visibleRestoreErr != nil {
+		return ViewRecord{}, visibleRestoreErr
 	}
 	admitStartedAt = time.Now()
 	var sharedTasks []string
@@ -1094,26 +1106,39 @@ func (s *ViewStore) repairBoundVisibleWorkspace(record ViewRecord) error {
 	s.mu.Lock()
 	validator := s.assistantWorkspaceValidator
 	s.mu.Unlock()
-	if validator != nil {
-		if err := validator(vis); err != nil {
-			return fmt.Errorf("repair assistant visible workspace: %w", err)
-		}
-	} else {
-		if err := os.MkdirAll(vis, 0o750); err != nil {
-			return err
-		}
-		info, err := os.Lstat(vis)
-		if err != nil {
-			return err
-		}
-		if !realDirectory(info) {
-			return errors.New("Context visible workspace is unsafe")
-		}
+	if err := restoreBoundVisibleDir(vis, validator); err != nil {
+		return err
 	}
 	if record.View.SharedTaskScope != nil || viewHasPlaygroundMapping(record.View.Mappings) {
 		if err := ensureRealPlaygroundDirectory(vis); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// restoreBoundVisibleDir validates and recreates an already-bound visible
+// workspace directory without holding s.mu.
+func restoreBoundVisibleDir(vis string, validator func(dir string) error) error {
+	trimmed := strings.TrimSpace(vis)
+	if trimmed == "" {
+		return nil
+	}
+	if validator != nil {
+		if err := validator(trimmed); err != nil {
+			return fmt.Errorf("repair assistant visible workspace: %w", err)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(trimmed, 0o750); err != nil {
+		return err
+	}
+	info, err := os.Lstat(trimmed)
+	if err != nil {
+		return err
+	}
+	if !realDirectory(info) {
+		return errors.New("Context visible workspace is unsafe")
 	}
 	return nil
 }

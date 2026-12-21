@@ -128,12 +128,20 @@ interface TrackedMigrationDestination {
 
 interface ScopeRuntimeState {
   generation: number;
-  confirmedRevision: number;
+  confirmedRevision: number | undefined;
+  mutationInFlight: number;
   summary?: DesktopAssistantWorkspacesSummary;
   pendingSync: boolean;
   mutationChain: Promise<unknown>;
   readonly lastMigrationDestByAgent: Map<string, string>;
   readonly migrationDestById: Map<string, TrackedMigrationDestination>;
+}
+
+function updateConfirmedRevision(scope: ScopeRuntimeState, rev: number): void {
+  scope.confirmedRevision =
+    scope.confirmedRevision === undefined
+      ? rev
+      : Math.max(scope.confirmedRevision, rev);
 }
 
 export interface AssistantWorkspacesGrantAuthorizer {
@@ -192,8 +200,19 @@ export function resolveScopedAssistantWorkspacesConfig(
         ...(scopedEntry.pendingOps && scopedEntry.pendingOps.length > 0
           ? { pendingOps: [...scopedEntry.pendingOps] }
           : {}),
+        ...(typeof scopedEntry.baseRevision === "number"
+          ? { baseRevision: scopedEntry.baseRevision }
+          : {}),
         ...(scopedEntry.autoGrantRefs
           ? { autoGrantRefs: cloneAutoGrantRefs(scopedEntry.autoGrantRefs) }
+          : {}),
+        ...(scopedEntry.pendingRetainedGrantIds &&
+        scopedEntry.pendingRetainedGrantIds.length > 0
+          ? {
+              pendingRetainedGrantIds: Array.from(
+                new Set(scopedEntry.pendingRetainedGrantIds.filter(Boolean)),
+              ),
+            }
           : {}),
       };
     }
@@ -546,6 +565,9 @@ function mapMigrationFailureCode(
   if (errorCodes.includes("ATOMIC_PUBLISH_UNSUPPORTED")) {
     return "ATOMIC_PUBLISH_UNSUPPORTED";
   }
+  if (errorCodes.includes("METADATA_SAVE_FAILED")) {
+    return "METADATA_SAVE_FAILED";
+  }
   if (errorCodes.includes("PERMISSION_DENIED")) {
     return "PERMISSION_DENIED";
   }
@@ -599,28 +621,68 @@ function coalescePendingOps(
   ];
 }
 
-function synthesizeFallbackPendingOps(
+/**
+ * Synthesizes exact pending operations for a legacy `pendingSync: true` entry
+ * that lacks `pendingOps`, by diffing the saved desired state against the live
+ * Daemon summary so offline `reset_default_root` and `clear_custom_path` are
+ * never silently dropped or misclassified as `ensure_agent`.
+ */
+function synthesizeDiffPendingOps(
   saved: AssistantWorkspacesScopedConfig,
+  liveSummary: DesktopAssistantWorkspacesSummary,
+  platform: NodeJS.Platform,
 ): AssistantWorkspacePendingOp[] {
   const ops: AssistantWorkspacePendingOp[] = [];
   if (saved.defaultRoot) {
-    ops.push({ kind: "set_default_root", path: saved.defaultRoot });
+    const savedNorm = normalizeWorkspacePath(saved.defaultRoot, platform);
+    const liveNorm = normalizeWorkspacePath(
+      liveSummary.effectiveDefaultRoot,
+      platform,
+    );
+    if (!liveSummary.isCustomDefaultRoot || savedNorm !== liveNorm) {
+      ops.push({ kind: "set_default_root", path: saved.defaultRoot });
+    }
+  } else if (liveSummary.isCustomDefaultRoot) {
+    ops.push({ kind: "reset_default_root" });
   }
-  for (const [agentId, entry] of Object.entries(saved.overrides ?? {})) {
+
+  const liveByAgent = new Map<string, DesktopAssistantWorkspaceItem>();
+  for (const item of liveSummary.assistants) {
+    liveByAgent.set(item.agentId, item);
+  }
+  const savedOverrides = saved.overrides ?? {};
+  for (const [agentId, entry] of Object.entries(savedOverrides)) {
     if (!isValidOpaqueAgentId(agentId)) continue;
+    const liveItem = liveByAgent.get(agentId);
     if (entry.customPath) {
-      ops.push({
-        kind: "set_custom_path",
-        agentId,
-        ...(entry.folderName ? { displayName: entry.folderName } : {}),
-        path: entry.customPath,
-      });
-    } else if (entry.folderName) {
+      const savedCustomNorm = normalizeWorkspacePath(
+        entry.customPath,
+        platform,
+      );
+      const liveCustomNorm = liveItem?.customPath
+        ? normalizeWorkspacePath(liveItem.customPath, platform)
+        : "";
+      if (!liveItem?.isCustomOverride || liveCustomNorm !== savedCustomNorm) {
+        ops.push({
+          kind: "set_custom_path",
+          agentId,
+          ...(entry.folderName ? { displayName: entry.folderName } : {}),
+          path: entry.customPath,
+        });
+      }
+    } else if (liveItem?.isCustomOverride) {
+      ops.push({ kind: "clear_custom_path", agentId });
+    } else if (!liveItem && entry.folderName) {
       ops.push({
         kind: "ensure_agent",
         agentId,
         displayName: entry.folderName,
       });
+    }
+  }
+  for (const liveItem of liveSummary.assistants) {
+    if (liveItem.isCustomOverride && !(liveItem.agentId in savedOverrides)) {
+      ops.push({ kind: "clear_custom_path", agentId: liveItem.agentId });
     }
   }
   return ops;
@@ -804,7 +866,8 @@ export class AssistantWorkspacesBridge {
     if (!scope) {
       scope = {
         generation: 0,
-        confirmedRevision: 0,
+        confirmedRevision: undefined,
+        mutationInFlight: 0,
         pendingSync: false,
         mutationChain: Promise.resolve(),
         lastMigrationDestByAgent: new Map(),
@@ -820,7 +883,17 @@ export class AssistantWorkspacesBridge {
     fn: () => Promise<T>,
   ): Promise<T> {
     const scope = this.#getScope(instanceId);
-    const run = scope.mutationChain.then(fn, fn);
+    const wrapped = async (): Promise<T> => {
+      scope.mutationInFlight += 1;
+      scope.generation += 1;
+      try {
+        return await fn();
+      } finally {
+        scope.mutationInFlight = Math.max(0, scope.mutationInFlight - 1);
+        scope.generation += 1;
+      }
+    };
+    const run = scope.mutationChain.then(wrapped, wrapped);
     scope.mutationChain = run.catch(() => undefined);
     return run;
   }
@@ -935,6 +1008,10 @@ export class AssistantWorkspacesBridge {
       entry.pendingOps && entry.pendingOps.length > 0
         ? [...entry.pendingOps]
         : undefined;
+    const cleanRetainedGrants =
+      entry.pendingRetainedGrantIds && entry.pendingRetainedGrantIds.length > 0
+        ? Array.from(new Set(entry.pendingRetainedGrantIds.filter(Boolean)))
+        : undefined;
     const cleanEntry: AssistantWorkspacesScopedConfig = {
       ...(entry.defaultRoot ? { defaultRoot: entry.defaultRoot } : {}),
       ...(cleanOverrides && Object.keys(cleanOverrides).length > 0
@@ -942,8 +1019,14 @@ export class AssistantWorkspacesBridge {
         : {}),
       ...(entry.pendingSync ? { pendingSync: true } : {}),
       ...(cleanPendingOps ? { pendingOps: cleanPendingOps } : {}),
+      ...(typeof entry.baseRevision === "number"
+        ? { baseRevision: entry.baseRevision }
+        : {}),
       ...(cleanRefs && Object.keys(cleanRefs).length > 0
         ? { autoGrantRefs: cleanRefs }
+        : {}),
+      ...(cleanRetainedGrants
+        ? { pendingRetainedGrantIds: cleanRetainedGrants }
         : {}),
     };
     const nextScoped: Record<string, AssistantWorkspacesScopedConfig> = {
@@ -1086,7 +1169,7 @@ export class AssistantWorkspacesBridge {
     return {
       scannedAtMs: this.#now(),
       instanceId,
-      configRevision: scope.confirmedRevision,
+      configRevision: scope.confirmedRevision ?? saved.baseRevision ?? 0,
       hasPendingSync: Boolean(
         saved.pendingSync ||
         scope.pendingSync ||
@@ -1143,9 +1226,12 @@ export class AssistantWorkspacesBridge {
       readonly updateGrantRef?: boolean;
       readonly pendingSync?: boolean;
       readonly pendingOps?: readonly AssistantWorkspacePendingOp[];
+      readonly baseRevision?: number | null;
+      readonly pendingRetainedGrantIds?: readonly string[] | null;
     },
   ): {
     readonly previous: AssistantWorkspacesScopedConfig;
+    readonly staged: AssistantWorkspacesScopedConfig;
     readonly orphanedGrantIds: readonly string[];
   } {
     const previous = this.#readScopedConfig(instanceId);
@@ -1185,7 +1271,15 @@ export class AssistantWorkspacesBridge {
 
     const nextPendingOps =
       patch.pendingOps !== undefined ? patch.pendingOps : previous.pendingOps;
-    this.#writeScopedConfig(instanceId, {
+    const nextBaseRevision =
+      patch.baseRevision !== undefined
+        ? (patch.baseRevision ?? undefined)
+        : previous.baseRevision;
+    const nextRetainedGrants =
+      patch.pendingRetainedGrantIds !== undefined
+        ? (patch.pendingRetainedGrantIds ?? undefined)
+        : previous.pendingRetainedGrantIds;
+    const staged: AssistantWorkspacesScopedConfig = {
       ...(defaultRoot ? { defaultRoot } : {}),
       ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
       ...(patch.pendingSync !== undefined
@@ -1196,9 +1290,20 @@ export class AssistantWorkspacesBridge {
       ...(nextPendingOps && nextPendingOps.length > 0
         ? { pendingOps: [...nextPendingOps] }
         : {}),
+      ...(typeof nextBaseRevision === "number"
+        ? { baseRevision: nextBaseRevision }
+        : {}),
       ...(Object.keys(autoGrantRefs).length > 0 ? { autoGrantRefs } : {}),
-    });
-    return { previous, orphanedGrantIds };
+      ...(nextRetainedGrants && nextRetainedGrants.length > 0
+        ? {
+            pendingRetainedGrantIds: Array.from(
+              new Set(nextRetainedGrants.filter(Boolean)),
+            ),
+          }
+        : {}),
+    };
+    this.#writeScopedConfig(instanceId, staged);
+    return { previous, staged, orphanedGrantIds };
   }
 
   #isGrantStillReferencedGlobally(grantId: string): boolean {
@@ -1224,7 +1329,10 @@ export class AssistantWorkspacesBridge {
             },
           ];
     for (const entry of entries) {
-      if ((entry.autoGrantRefs?.[grantId]?.length ?? 0) > 0) {
+      if (
+        (entry.autoGrantRefs?.[grantId]?.length ?? 0) > 0 ||
+        (entry.pendingRetainedGrantIds?.includes(grantId) ?? false)
+      ) {
         return true;
       }
     }
@@ -1315,10 +1423,256 @@ export class AssistantWorkspacesBridge {
     }
   }
 
+  async #executeOpQueueLocked(
+    instanceId: string,
+    reqGen: number,
+    ops: readonly AssistantWorkspacePendingOp[],
+    initialExpectedRevision: number | undefined,
+    onPrefixConfirmed: (
+      remainingOps: readonly AssistantWorkspacePendingOp[],
+      parsedSummary: DesktopAssistantWorkspacesSummary,
+    ) => void,
+  ): Promise<
+    | {
+        readonly kind: "synced";
+        readonly summary: DesktopAssistantWorkspacesSummary;
+      }
+    | {
+        readonly kind: "rejected_4xx";
+        readonly code: NonNullable<
+          DesktopAssistantWorkspaceActionResult["code"]
+        >;
+        readonly message: string;
+        readonly completedPrefixCount: number;
+        readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+        readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+      }
+    | {
+        readonly kind: "confirmed_not_applied";
+        readonly message: string;
+        readonly completedPrefixCount: number;
+        readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+        readonly verifiedSummary: DesktopAssistantWorkspacesSummary;
+        readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+      }
+    | {
+        readonly kind: "offline";
+        readonly message: string;
+        readonly completedPrefixCount: number;
+        readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+        readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+      }
+    | {
+        readonly kind: "outcome_unknown";
+        readonly message: string;
+        readonly completedPrefixCount: number;
+        readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+        readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+      }
+    | {
+        readonly kind: "instance_changed";
+      }
+  > {
+    const scope = this.#getScope(instanceId);
+    let expectedRev = initialExpectedRevision;
+    let lastParsed: DesktopAssistantWorkspacesSummary | undefined;
+    let completedPrefixCount = 0;
+
+    for (let i = 0; i < ops.length; i += 1) {
+      const currentOp = ops[i]!;
+      const payload = pendingOpToDaemonPayload(currentOp);
+      if (expectedRev !== undefined) {
+        payload.expected_revision = expectedRev;
+      }
+
+      const verifyCurrentOp = async (
+        errMessage: string,
+      ): Promise<
+        | {
+            readonly landed: true;
+            readonly verified: DesktopAssistantWorkspacesSummary;
+          }
+        | {
+            readonly landed: false;
+            readonly terminal:
+              | { readonly kind: "instance_changed" }
+              | {
+                  readonly kind: "confirmed_not_applied";
+                  readonly message: string;
+                  readonly completedPrefixCount: number;
+                  readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+                  readonly verifiedSummary: DesktopAssistantWorkspacesSummary;
+                  readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+                }
+              | {
+                  readonly kind: "outcome_unknown";
+                  readonly message: string;
+                  readonly completedPrefixCount: number;
+                  readonly remainingOps: readonly AssistantWorkspacePendingOp[];
+                  readonly lastSummary?: DesktopAssistantWorkspacesSummary;
+                };
+          }
+      > => {
+        try {
+          const readBack = await this.#options.requestDaemon!(
+            "GET",
+            "/v1/storage/assistant-workspaces",
+          );
+          if (
+            !(await this.#isStillActiveInstance(instanceId)) ||
+            scope.generation !== reqGen
+          ) {
+            return { landed: false, terminal: { kind: "instance_changed" } };
+          }
+          if (
+            readBack.status >= 200 &&
+            readBack.status < 300 &&
+            readBack.body &&
+            typeof readBack.body === "object"
+          ) {
+            const verified = this.#parseDaemonSummary(
+              readBack.body,
+              instanceId,
+            );
+            // Verify THIS exact currentOp (never a later/tail op!).
+            if (await this.#opMatchesSummary(currentOp, verified)) {
+              return { landed: true, verified };
+            }
+            return {
+              landed: false,
+              terminal: {
+                kind: "confirmed_not_applied",
+                message: errMessage,
+                completedPrefixCount,
+                remainingOps: ops.slice(i),
+                verifiedSummary: verified,
+                ...(lastParsed ? { lastSummary: lastParsed } : {}),
+              },
+            };
+          }
+        } catch {
+          // Read-back also failed; outcome remains uncertain.
+        }
+        if (
+          !(await this.#isStillActiveInstance(instanceId)) ||
+          scope.generation !== reqGen
+        ) {
+          return { landed: false, terminal: { kind: "instance_changed" } };
+        }
+        return {
+          landed: false,
+          terminal: {
+            kind: "outcome_unknown",
+            message: errMessage,
+            completedPrefixCount,
+            remainingOps: ops.slice(i),
+            ...(lastParsed ? { lastSummary: lastParsed } : {}),
+          },
+        };
+      };
+
+      try {
+        const res = await this.#options.requestDaemon!(
+          "PUT",
+          "/v1/storage/assistant-workspaces/config",
+          payload,
+        );
+        if (
+          !(await this.#isStillActiveInstance(instanceId)) ||
+          scope.generation !== reqGen
+        ) {
+          return { kind: "instance_changed" };
+        }
+        if (
+          res.status >= 200 &&
+          res.status < 300 &&
+          res.body &&
+          typeof res.body === "object"
+        ) {
+          lastParsed = this.#parseDaemonSummary(res.body, instanceId);
+          updateConfirmedRevision(scope, lastParsed.configRevision);
+          expectedRev = lastParsed.configRevision;
+          completedPrefixCount = i + 1;
+          onPrefixConfirmed(ops.slice(i + 1), lastParsed);
+          continue;
+        }
+        const errInfo = extractDaemonError(res.body, res.status);
+        if (res.status >= 500) {
+          const check = await verifyCurrentOp(errInfo.message);
+          if (!check.landed) return check.terminal;
+          lastParsed = check.verified;
+          updateConfirmedRevision(scope, lastParsed.configRevision);
+          expectedRev = lastParsed.configRevision;
+          completedPrefixCount = i + 1;
+          onPrefixConfirmed(ops.slice(i + 1), lastParsed);
+          continue;
+        }
+        const mappedCode =
+          errInfo.code === "invalid_agent_id"
+            ? "INVALID_AGENT_ID"
+            : errInfo.code === "unsafe_workspace_path"
+              ? "UNSAFE_PATH"
+              : errInfo.code === "CONFIG_CONFLICT" || res.status === 409
+                ? "CONFIG_CONFLICT"
+                : "FAILED";
+        return {
+          kind: "rejected_4xx",
+          code: mappedCode,
+          message: errInfo.message,
+          completedPrefixCount,
+          remainingOps: ops.slice(i),
+          ...(lastParsed ? { lastSummary: lastParsed } : {}),
+        };
+      } catch (err) {
+        if (
+          !(await this.#isStillActiveInstance(instanceId)) ||
+          scope.generation !== reqGen
+        ) {
+          return { kind: "instance_changed" };
+        }
+        if (classifyDaemonError(err) === "offline") {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : "Local helper service is offline; saved for next launch";
+          return {
+            kind: "offline",
+            message: msg,
+            completedPrefixCount,
+            remainingOps: ops.slice(i),
+            ...(lastParsed ? { lastSummary: lastParsed } : {}),
+          };
+        }
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : "Failed to update assistant workspace configuration";
+        const check = await verifyCurrentOp(errMsg);
+        if (!check.landed) return check.terminal;
+        lastParsed = check.verified;
+        updateConfirmedRevision(scope, lastParsed.configRevision);
+        expectedRev = lastParsed.configRevision;
+        completedPrefixCount = i + 1;
+        onPrefixConfirmed(ops.slice(i + 1), lastParsed);
+      }
+    }
+
+    if (!lastParsed) {
+      return {
+        kind: "outcome_unknown",
+        message: "Empty response from local helper service",
+        completedPrefixCount,
+        remainingOps: [],
+      };
+    }
+    return { kind: "synced", summary: lastParsed };
+  }
+
   async #replayPendingSyncLocked(
     reqInstanceId: string,
   ): Promise<DesktopAssistantWorkspacesSummary> {
     const scope = this.#getScope(reqInstanceId);
+    const reqGen = ++scope.generation;
     if (!(await this.#isStillActiveInstance(reqInstanceId))) {
       const activeId = await this.#computeInstanceId();
       const activeScope = this.#getScope(activeId);
@@ -1331,7 +1685,9 @@ export class AssistantWorkspacesBridge {
       (saved.pendingOps?.length ?? 0) > 0,
     );
     if (!hasPending) {
-      return this.#fetchLiveSummary(reqInstanceId);
+      return this.#fetchLiveSummary(reqInstanceId, {
+        allowInsideMutation: true,
+      });
     }
     if (!this.#options.requestDaemon) {
       return this.#buildOfflineSummary(
@@ -1339,27 +1695,21 @@ export class AssistantWorkspacesBridge {
         "Local helper service is unavailable",
       );
     }
-    const ops =
-      saved.pendingOps && saved.pendingOps.length > 0
-        ? [...saved.pendingOps]
-        : synthesizeFallbackPendingOps(saved);
-    if (ops.length === 0) {
-      scope.pendingSync = false;
-      this.#writeScopedConfig(reqInstanceId, {
-        ...saved,
-        pendingSync: false,
-      });
-      return this.#fetchLiveSummary(reqInstanceId);
-    }
 
-    let lastParsed: DesktopAssistantWorkspacesSummary | undefined;
-    for (let i = 0; i < ops.length; i += 1) {
-      const op = ops[i]!;
+    let ops: AssistantWorkspacePendingOp[];
+    let expectedRevision: number | undefined =
+      scope.confirmedRevision ?? saved.baseRevision;
+
+    if (saved.pendingOps && saved.pendingOps.length > 0) {
+      ops = [...saved.pendingOps];
+    } else {
+      // Legacy `pendingSync: true` without `pendingOps`: fetch the live Daemon
+      // summary first and diff explicitly so offline `reset_default_root` and
+      // `clear_custom_path` are never dropped. If GET fails, preserve pendingSync!
       try {
-        const res = await this.#options.requestDaemon(
-          "PUT",
-          "/v1/storage/assistant-workspaces/config",
-          pendingOpToDaemonPayload(op),
+        const liveRes = await this.#options.requestDaemon(
+          "GET",
+          "/v1/storage/assistant-workspaces",
         );
         if (!(await this.#isStillActiveInstance(reqInstanceId))) {
           const activeId = await this.#computeInstanceId();
@@ -1367,42 +1717,49 @@ export class AssistantWorkspacesBridge {
           return activeScope.summary ?? this.#buildOfflineSummary(activeId);
         }
         if (
-          res.status >= 200 &&
-          res.status < 300 &&
-          res.body &&
-          typeof res.body === "object"
+          liveRes.status < 200 ||
+          liveRes.status >= 300 ||
+          !liveRes.body ||
+          typeof liveRes.body !== "object"
         ) {
-          lastParsed = this.#parseDaemonSummary(res.body, reqInstanceId);
-          continue;
+          const errInfo = extractDaemonError(liveRes.body, liveRes.status);
+          scope.pendingSync = true;
+          const preserved = this.#buildOfflineSummary(
+            reqInstanceId,
+            errInfo.message,
+            "online",
+          );
+          scope.summary = preserved;
+          return preserved;
         }
-        const errInfo = extractDaemonError(res.body, res.status);
-        const remaining = ops.slice(i);
-        scope.pendingSync = true;
+        const liveSummary = this.#parseDaemonSummary(
+          liveRes.body,
+          reqInstanceId,
+        );
+        updateConfirmedRevision(scope, liveSummary.configRevision);
+        expectedRevision = liveSummary.configRevision;
+        ops = synthesizeDiffPendingOps(saved, liveSummary, this.#platform);
+        if (ops.length === 0) {
+          const retainedToRevoke = saved.pendingRetainedGrantIds ?? [];
+          scope.pendingSync = false;
+          scope.summary = liveSummary;
+          this.#syncConfigFromSummary(liveSummary, reqInstanceId);
+          await this.#revokeOrphanedAutoGrants(retainedToRevoke);
+          return liveSummary;
+        }
         this.#writeScopedConfig(reqInstanceId, {
           ...saved,
           pendingSync: true,
-          pendingOps: remaining,
+          pendingOps: ops,
+          baseRevision: liveSummary.configRevision,
         });
-        const preserved = this.#buildOfflineSummary(
-          reqInstanceId,
-          errInfo.message,
-          "online",
-        );
-        scope.summary = preserved;
-        return preserved;
       } catch (err) {
         if (!(await this.#isStillActiveInstance(reqInstanceId))) {
           const activeId = await this.#computeInstanceId();
           const activeScope = this.#getScope(activeId);
           return activeScope.summary ?? this.#buildOfflineSummary(activeId);
         }
-        const remaining = ops.slice(i);
         scope.pendingSync = true;
-        this.#writeScopedConfig(reqInstanceId, {
-          ...saved,
-          pendingSync: true,
-          pendingOps: remaining,
-        });
         const msg =
           err instanceof Error
             ? err.message
@@ -1417,26 +1774,73 @@ export class AssistantWorkspacesBridge {
       }
     }
 
-    if (lastParsed) {
-      scope.generation += 1;
-      scope.confirmedRevision = Math.max(
-        scope.confirmedRevision,
-        lastParsed.configRevision,
-      );
-      scope.pendingSync = false;
-      scope.summary = lastParsed;
-      this.#syncConfigFromSummary(lastParsed, reqInstanceId);
-      return lastParsed;
+    const latestBase = this.#readScopedConfig(reqInstanceId);
+    const outcome = await this.#executeOpQueueLocked(
+      reqInstanceId,
+      reqGen,
+      ops,
+      expectedRevision,
+      (remainingOps, parsed) => {
+        if (remainingOps.length > 0) {
+          this.#writeScopedConfig(reqInstanceId, {
+            ...latestBase,
+            pendingSync: true,
+            pendingOps: [...remainingOps],
+            baseRevision: parsed.configRevision,
+          });
+        }
+      },
+    );
+
+    if (outcome.kind === "instance_changed") {
+      const activeId = await this.#computeInstanceId();
+      const activeScope = this.#getScope(activeId);
+      return activeScope.summary ?? this.#buildOfflineSummary(activeId);
     }
-    return this.#fetchLiveSummary(reqInstanceId);
+
+    if (outcome.kind === "synced") {
+      const retainedToRevoke = latestBase.pendingRetainedGrantIds ?? [];
+      scope.pendingSync = false;
+      updateConfirmedRevision(scope, outcome.summary.configRevision);
+      scope.summary = outcome.summary;
+      this.#syncConfigFromSummary(outcome.summary, reqInstanceId);
+      await this.#revokeOrphanedAutoGrants(retainedToRevoke);
+      return outcome.summary;
+    }
+
+    const nextBaseRev =
+      outcome.lastSummary?.configRevision ??
+      latestBase.baseRevision ??
+      scope.confirmedRevision;
+    scope.pendingSync = true;
+    this.#writeScopedConfig(reqInstanceId, {
+      ...latestBase,
+      pendingSync: true,
+      pendingOps: [...outcome.remainingOps],
+      ...(typeof nextBaseRev === "number" ? { baseRevision: nextBaseRev } : {}),
+    });
+    const preserved = this.#buildOfflineSummary(
+      reqInstanceId,
+      outcome.message,
+      outcome.kind === "offline" ? "offline" : "online",
+    );
+    scope.summary = preserved;
+    return preserved;
   }
 
   async #fetchLiveSummary(
     reqInstanceId: string,
+    options?: { readonly allowInsideMutation?: boolean },
   ): Promise<DesktopAssistantWorkspacesSummary> {
     const scope = this.#getScope(reqInstanceId);
     const reqGeneration = scope.generation;
+    const allowInsideMutation = options?.allowInsideMutation === true;
     if (!this.#options.requestDaemon) {
+      if (!(await this.#isStillActiveInstance(reqInstanceId))) {
+        const activeId = await this.#computeInstanceId();
+        const activeScope = this.#getScope(activeId);
+        return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+      }
       return this.#buildOfflineSummary(
         reqInstanceId,
         "Local helper service is unavailable",
@@ -1471,18 +1875,18 @@ export class AssistantWorkspacesBridge {
             this.#buildOfflineSummary(reqInstanceId, undefined, "online")
           );
         }
-        // Reject stale GET responses that arrived after a newer mutation or
+        // Reject GET responses that ran concurrently with a staged mutation or
         // carry a lower configRevision than already confirmed for this scope.
         if (
-          scope.generation !== reqGeneration ||
-          parsed.configRevision < scope.confirmedRevision
+          (!allowInsideMutation &&
+            (scope.mutationInFlight > 0 ||
+              scope.generation !== reqGeneration)) ||
+          (scope.confirmedRevision !== undefined &&
+            parsed.configRevision < scope.confirmedRevision)
         ) {
           return scope.summary ?? parsed;
         }
-        scope.confirmedRevision = Math.max(
-          scope.confirmedRevision,
-          parsed.configRevision,
-        );
+        updateConfirmedRevision(scope, parsed.configRevision);
         scope.pendingSync = false;
         scope.summary = parsed;
         this.#syncConfigFromSummary(parsed, reqInstanceId);
@@ -1491,6 +1895,11 @@ export class AssistantWorkspacesBridge {
       const errInfo = extractDaemonError(res.body, res.status);
       return this.#buildOfflineSummary(reqInstanceId, errInfo.message);
     } catch (err) {
+      if (!(await this.#isStillActiveInstance(reqInstanceId))) {
+        const activeId = await this.#computeInstanceId();
+        const activeScope = this.#getScope(activeId);
+        return activeScope.summary ?? this.#buildOfflineSummary(activeId);
+      }
       const msg =
         err instanceof Error ? err.message : "Local helper service is offline";
       return this.#buildOfflineSummary(reqInstanceId, msg);
@@ -1516,9 +1925,18 @@ export class AssistantWorkspacesBridge {
   }
 
   async pickAndSetDefaultRoot(): Promise<DesktopAssistantWorkspaceActionResult> {
+    const capturedInstanceId = await this.#computeInstanceId();
     const picked = await this.#options.pickDirectory();
     if (!picked) {
       return { ok: false, canceled: true, code: "CANCELLED" };
+    }
+    if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+      return {
+        ok: false,
+        canceled: true,
+        code: "CANCELLED",
+        message: "Active home changed while selecting folder",
+      };
     }
     let validatedPath: string;
     try {
@@ -1534,12 +1952,12 @@ export class AssistantWorkspacesBridge {
       };
     }
 
-    const instanceId = await this.#computeInstanceId();
-    return this.#enqueueInstanceMutation(instanceId, async () => {
-      if (!(await this.#isStillActiveInstance(instanceId))) {
+    return this.#enqueueInstanceMutation(capturedInstanceId, async () => {
+      if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
         return {
           ok: false,
-          code: "FAILED",
+          canceled: true,
+          code: "CANCELLED",
           message: "Active home changed before applying folder setting",
         };
       }
@@ -1576,8 +1994,8 @@ export class AssistantWorkspacesBridge {
           grantResult.grant.managedBy === "assistant_workspaces")
           ? grantResult.grant.grantId
           : undefined;
-      const { previous, orphanedGrantIds } = this.#persistScopedPatch(
-        instanceId,
+      const { previous, staged, orphanedGrantIds } = this.#persistScopedPatch(
+        capturedInstanceId,
         {
           setDefaultRoot: validatedPath,
           ownerKey: OWNER_DEFAULT_ROOT,
@@ -1586,9 +2004,10 @@ export class AssistantWorkspacesBridge {
         },
       );
       return this.#pushConfigUpdateLocked(
-        instanceId,
+        capturedInstanceId,
         { kind: "set_default_root", path: validatedPath },
         previous,
+        staged,
         orphanedGrantIds,
         grantResult?.created ? grantResult.grant.grantId : undefined,
       );
@@ -1633,7 +2052,7 @@ export class AssistantWorkspacesBridge {
           grantResult.grant.managedBy === "assistant_workspaces")
           ? grantResult.grant.grantId
           : undefined;
-      const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      const { previous, staged, orphanedGrantIds } = this.#persistScopedPatch(
         instanceId,
         {
           setDefaultRoot: null,
@@ -1646,6 +2065,7 @@ export class AssistantWorkspacesBridge {
         instanceId,
         { kind: "reset_default_root" },
         previous,
+        staged,
         orphanedGrantIds,
         grantResult?.created ? grantResult.grant.grantId : undefined,
       );
@@ -1662,9 +2082,18 @@ export class AssistantWorkspacesBridge {
         message: "Invalid assistant identifier",
       };
     }
+    const capturedInstanceId = await this.#computeInstanceId();
     const picked = await this.#options.pickDirectory();
     if (!picked) {
       return { ok: false, canceled: true, code: "CANCELLED" };
+    }
+    if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+      return {
+        ok: false,
+        canceled: true,
+        code: "CANCELLED",
+        message: "Active home changed while selecting folder",
+      };
     }
     let validatedPath: string;
     try {
@@ -1680,12 +2109,12 @@ export class AssistantWorkspacesBridge {
       };
     }
 
-    const instanceId = await this.#computeInstanceId();
-    return this.#enqueueInstanceMutation(instanceId, async () => {
-      if (!(await this.#isStillActiveInstance(instanceId))) {
+    return this.#enqueueInstanceMutation(capturedInstanceId, async () => {
+      if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
         return {
           ok: false,
-          code: "FAILED",
+          canceled: true,
+          code: "CANCELLED",
           message: "Active home changed before applying folder override",
         };
       }
@@ -1722,8 +2151,8 @@ export class AssistantWorkspacesBridge {
           grantResult.grant.managedBy === "assistant_workspaces")
           ? grantResult.grant.grantId
           : undefined;
-      const { previous, orphanedGrantIds } = this.#persistScopedPatch(
-        instanceId,
+      const { previous, staged, orphanedGrantIds } = this.#persistScopedPatch(
+        capturedInstanceId,
         {
           agentId: request.agentId,
           ...(request.displayName ? { displayName: request.displayName } : {}),
@@ -1734,7 +2163,7 @@ export class AssistantWorkspacesBridge {
         },
       );
       return this.#pushConfigUpdateLocked(
-        instanceId,
+        capturedInstanceId,
         {
           kind: "set_custom_path",
           agentId: request.agentId,
@@ -1742,6 +2171,7 @@ export class AssistantWorkspacesBridge {
           path: validatedPath,
         },
         previous,
+        staged,
         orphanedGrantIds,
         grantResult?.created ? grantResult.grant.grantId : undefined,
       );
@@ -1767,7 +2197,7 @@ export class AssistantWorkspacesBridge {
           message: "Active home changed before clearing folder override",
         };
       }
-      const { previous, orphanedGrantIds } = this.#persistScopedPatch(
+      const { previous, staged, orphanedGrantIds } = this.#persistScopedPatch(
         instanceId,
         {
           agentId: request.agentId,
@@ -1783,6 +2213,7 @@ export class AssistantWorkspacesBridge {
           agentId: request.agentId,
         },
         previous,
+        staged,
         orphanedGrantIds,
         undefined,
       );
@@ -1793,37 +2224,66 @@ export class AssistantWorkspacesBridge {
     instanceId: string,
     op: AssistantWorkspacePendingOp,
     previousScoped: AssistantWorkspacesScopedConfig,
+    stagedScoped: AssistantWorkspacesScopedConfig,
     orphanedGrantIds: readonly string[],
     newlyCreatedGrantId: string | undefined,
   ): Promise<DesktopAssistantWorkspaceActionResult> {
     const scope = this.#getScope(instanceId);
     const reqGen = ++scope.generation;
 
-    const rollbackFailure = async () => {
-      this.#writeScopedConfig(instanceId, previousScoped);
-      if (newlyCreatedGrantId) {
-        await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
-      }
-    };
+    // Grants that must remain authorized until Daemon confirms the final state
+    // (covers both newly replaced old auto-grants and any earlier retained ones).
+    const allRetainedOnPending = Array.from(
+      new Set([
+        ...(previousScoped.pendingRetainedGrantIds ?? []),
+        ...orphanedGrantIds,
+      ]),
+    );
+    const initialBaseRevision =
+      previousScoped.baseRevision ?? scope.confirmedRevision;
+    const isLegacyPending = Boolean(
+      previousScoped.pendingSync &&
+      (!previousScoped.pendingOps || previousScoped.pendingOps.length === 0),
+    );
 
-    const persistPending = async (msg: string) => {
+    const persistPending = (
+      msg: string,
+      remainingOps: readonly AssistantWorkspacePendingOp[] | undefined,
+      baseRev: number | undefined,
+      daemonStatus: "online" | "offline",
+    ): DesktopAssistantWorkspacesSummary => {
       scope.pendingSync = true;
-      const current = this.#readScopedConfig(instanceId);
-      const nextPendingOps = coalescePendingOps(current.pendingOps, op);
       this.#writeScopedConfig(instanceId, {
-        ...current,
+        ...stagedScoped,
         pendingSync: true,
-        pendingOps: nextPendingOps,
+        ...(remainingOps && remainingOps.length > 0
+          ? { pendingOps: [...remainingOps] }
+          : {}),
+        ...(typeof baseRev === "number" ? { baseRevision: baseRev } : {}),
+        ...(allRetainedOnPending.length > 0
+          ? { pendingRetainedGrantIds: allRetainedOnPending }
+          : {}),
       });
-      await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
-      const offlineSummary = this.#buildOfflineSummary(instanceId, msg);
+      // Do NOT revoke old `orphanedGrantIds` while outcome is uncertain or
+      // pending_sync — Daemon may still actively run with the previous path!
+      const offlineSummary = this.#buildOfflineSummary(
+        instanceId,
+        msg,
+        daemonStatus,
+      );
       scope.summary = offlineSummary;
       return offlineSummary;
     };
 
     if (!this.#options.requestDaemon) {
-      const offlineSummary = await persistPending(
+      const nextOps = isLegacyPending
+        ? undefined
+        : coalescePendingOps(previousScoped.pendingOps, op);
+      const offlineSummary = persistPending(
         "Local helper service is offline; saved for next launch",
+        nextOps,
+        initialBaseRevision,
+        "offline",
       );
       return {
         ok: true,
@@ -1832,25 +2292,14 @@ export class AssistantWorkspacesBridge {
       };
     }
 
-    const hadEarlierPending = Boolean(
-      previousScoped.pendingSync ||
-      scope.pendingSync ||
-      (previousScoped.pendingOps?.length ?? 0) > 0,
-    );
-    const opsToSend = hadEarlierPending
-      ? coalescePendingOps(
-          previousScoped.pendingOps && previousScoped.pendingOps.length > 0
-            ? previousScoped.pendingOps
-            : synthesizeFallbackPendingOps(previousScoped),
-          op,
-        )
-      : [op];
+    let opsToSend: AssistantWorkspacePendingOp[];
+    let expectedRevision: number | undefined = initialBaseRevision;
 
-    const verifyUncertainCommit = async (
-      errMessage: string,
-    ): Promise<DesktopAssistantWorkspaceActionResult> => {
+    if (isLegacyPending) {
+      // Legacy pendingSync without pendingOps: resolve prior intent by diffing
+      // previousScoped against live Daemon before coalescing the new `op`.
       try {
-        const readBack = await this.#options.requestDaemon!(
+        const liveRes = await this.#options.requestDaemon(
           "GET",
           "/v1/storage/assistant-workspaces",
         );
@@ -1861,164 +2310,257 @@ export class AssistantWorkspacesBridge {
           return {
             ok: false,
             code: "FAILED",
-            message: "Active home changed while verifying update",
+            message: "Active home changed during update",
           };
         }
         if (
-          readBack.status >= 200 &&
-          readBack.status < 300 &&
-          readBack.body &&
-          typeof readBack.body === "object"
+          liveRes.status >= 200 &&
+          liveRes.status < 300 &&
+          liveRes.body &&
+          typeof liveRes.body === "object"
         ) {
-          const verified = this.#parseDaemonSummary(readBack.body, instanceId);
-          if (await this.#opMatchesSummary(op, verified)) {
-            scope.confirmedRevision = Math.max(
-              scope.confirmedRevision,
-              verified.configRevision,
-            );
-            scope.pendingSync = false;
-            scope.summary = verified;
-            this.#syncConfigFromSummary(verified, instanceId);
-            await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
-            return { ok: true, syncState: "synced", summary: verified };
-          }
-          await rollbackFailure();
-          if (!previousScoped.pendingSync) {
-            scope.confirmedRevision = Math.max(
-              scope.confirmedRevision,
-              verified.configRevision,
-            );
-            scope.summary = verified;
-            this.#syncConfigFromSummary(verified, instanceId);
-          }
+          const liveSummary = this.#parseDaemonSummary(
+            liveRes.body,
+            instanceId,
+          );
+          updateConfirmedRevision(scope, liveSummary.configRevision);
+          expectedRevision = liveSummary.configRevision;
+          const priorOps = synthesizeDiffPendingOps(
+            previousScoped,
+            liveSummary,
+            this.#platform,
+          );
+          opsToSend = coalescePendingOps(priorOps, op);
+        } else {
+          const errInfo = extractDaemonError(liveRes.body, liveRes.status);
+          const preserved = persistPending(
+            errInfo.message,
+            undefined,
+            initialBaseRevision,
+            "online",
+          );
           return {
             ok: false,
-            code: "FAILED",
-            message: errMessage,
-            summary: verified,
+            code: "OUTCOME_UNKNOWN",
+            syncState: "pending_sync",
+            message: errInfo.message,
+            summary: preserved,
           };
         }
-      } catch {
-        // Read-back also failed; outcome remains uncertain.
-      }
-      if (
-        !(await this.#isStillActiveInstance(instanceId)) ||
-        scope.generation !== reqGen
-      ) {
-        return {
-          ok: false,
-          code: "FAILED",
-          message: "Active home changed while verifying update",
-        };
-      }
-      // Do NOT blindly revoke newlyCreatedGrantId when Daemon outcome is unknown.
-      const preservedSummary = await persistPending(errMessage);
-      return {
-        ok: false,
-        code: "OUTCOME_UNKNOWN",
-        syncState: "pending_sync",
-        message: errMessage,
-        summary: preservedSummary,
-      };
-    };
-
-    try {
-      let lastParsed: DesktopAssistantWorkspacesSummary | undefined;
-      for (let i = 0; i < opsToSend.length; i += 1) {
-        const currentOp = opsToSend[i]!;
-        const payload = pendingOpToDaemonPayload(currentOp);
-        if (!hadEarlierPending && i === 0 && scope.confirmedRevision > 0) {
-          payload.expected_revision = scope.confirmedRevision;
-        }
-        const res = await this.#options.requestDaemon(
-          "PUT",
-          "/v1/storage/assistant-workspaces/config",
-          payload,
-        );
+      } catch (err) {
         if (
           !(await this.#isStillActiveInstance(instanceId)) ||
           scope.generation !== reqGen
         ) {
-          // Active home switched while PUT was in flight; discard without
-          // mutating the newly active instance.
           return {
             ok: false,
             code: "FAILED",
             message: "Active home changed during update",
           };
         }
-        if (
-          res.status >= 200 &&
-          res.status < 300 &&
-          res.body &&
-          typeof res.body === "object"
-        ) {
-          lastParsed = this.#parseDaemonSummary(res.body, instanceId);
-          scope.confirmedRevision = Math.max(
-            scope.confirmedRevision,
-            lastParsed.configRevision,
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Local helper service is offline; saved for next launch";
+        if (classifyDaemonError(err) === "offline") {
+          // Leave pendingOps unset so the next online diff covers BOTH legacy
+          // previousScoped changes and the new `op` already merged in stagedScoped.
+          const offlineSummary = persistPending(
+            msg,
+            undefined,
+            initialBaseRevision,
+            "offline",
           );
-          continue;
+          return {
+            ok: true,
+            syncState: "pending_sync",
+            summary: offlineSummary,
+          };
         }
-        const errInfo = extractDaemonError(res.body, res.status);
-        if (res.status >= 500) {
-          return verifyUncertainCommit(errInfo.message);
-        }
-        await rollbackFailure();
-        const mappedCode =
-          errInfo.code === "invalid_agent_id"
-            ? "INVALID_AGENT_ID"
-            : errInfo.code === "unsafe_workspace_path"
-              ? "UNSAFE_PATH"
-              : errInfo.code === "CONFIG_CONFLICT" || res.status === 409
-                ? "CONFIG_CONFLICT"
-                : "FAILED";
+        const preserved = persistPending(
+          msg,
+          undefined,
+          initialBaseRevision,
+          "online",
+        );
         return {
           ok: false,
-          code: mappedCode,
-          message: errInfo.message,
+          code: "OUTCOME_UNKNOWN",
+          syncState: "pending_sync",
+          message: msg,
+          summary: preserved,
         };
       }
-      if (lastParsed) {
-        scope.pendingSync = false;
-        scope.summary = lastParsed;
-        this.#syncConfigFromSummary(lastParsed, instanceId);
-        await this.#revokeOrphanedAutoGrants(orphanedGrantIds);
-        return { ok: true, syncState: "synced", summary: lastParsed };
+    } else if (
+      previousScoped.pendingOps &&
+      previousScoped.pendingOps.length > 0
+    ) {
+      opsToSend = coalescePendingOps(previousScoped.pendingOps, op);
+    } else {
+      opsToSend = [op];
+    }
+
+    const rollbackCurrentOp = async (
+      completedPrefixCount: number,
+      lastSummary?: DesktopAssistantWorkspacesSummary,
+      verifiedSummary?: DesktopAssistantWorkspacesSummary,
+    ): Promise<void> => {
+      if (completedPrefixCount === 0) {
+        this.#writeScopedConfig(instanceId, previousScoped);
+        if (newlyCreatedGrantId) {
+          await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
+        }
+        if (verifiedSummary && !previousScoped.pendingSync) {
+          updateConfirmedRevision(scope, verifiedSummary.configRevision);
+          scope.pendingSync = false;
+          scope.summary = verifiedSummary;
+          this.#syncConfigFromSummary(verifiedSummary, instanceId);
+        }
+        return;
       }
-      return {
-        ok: false,
-        code: "FAILED",
-        message: "Empty response from local helper service",
-      };
-    } catch (err) {
-      if (
-        !(await this.#isStillActiveInstance(instanceId)) ||
-        scope.generation !== reqGen
-      ) {
+      // Some prefix ops already committed on Daemon! Never re-queue them.
+      const remainingPriorOps = opsToSend.slice(
+        completedPrefixCount,
+        opsToSend.length - 1,
+      );
+      const baseSummary = lastSummary ?? verifiedSummary;
+      if (remainingPriorOps.length === 0 && baseSummary) {
+        // Every prior pending op committed; only the new `op` failed.
+        const priorRetained = previousScoped.pendingRetainedGrantIds ?? [];
+        this.#writeScopedConfig(instanceId, {
+          ...previousScoped,
+          pendingSync: false,
+        });
+        updateConfirmedRevision(scope, baseSummary.configRevision);
+        scope.pendingSync = false;
+        scope.summary = baseSummary;
+        this.#syncConfigFromSummary(baseSummary, instanceId);
+        const toRevoke = [
+          ...(newlyCreatedGrantId ? [newlyCreatedGrantId] : []),
+          ...priorRetained,
+        ];
+        if (toRevoke.length > 0) {
+          await this.#revokeOrphanedAutoGrants(toRevoke);
+        }
+        return;
+      }
+      this.#writeScopedConfig(instanceId, {
+        ...previousScoped,
+        pendingSync: true,
+        pendingOps: remainingPriorOps,
+        ...(baseSummary ? { baseRevision: baseSummary.configRevision } : {}),
+      });
+      scope.pendingSync = true;
+      if (newlyCreatedGrantId) {
+        await this.#revokeOrphanedAutoGrants([newlyCreatedGrantId]);
+      }
+    };
+
+    const outcome = await this.#executeOpQueueLocked(
+      instanceId,
+      reqGen,
+      opsToSend,
+      expectedRevision,
+      (remainingOps, parsed) => {
+        if (remainingOps.length > 0) {
+          this.#writeScopedConfig(instanceId, {
+            ...stagedScoped,
+            pendingSync: true,
+            pendingOps: [...remainingOps],
+            baseRevision: parsed.configRevision,
+            ...(allRetainedOnPending.length > 0
+              ? { pendingRetainedGrantIds: allRetainedOnPending }
+              : {}),
+          });
+        }
+      },
+    );
+
+    switch (outcome.kind) {
+      case "instance_changed":
         return {
           ok: false,
           code: "FAILED",
           message: "Active home changed during update",
         };
-      }
-      if (classifyDaemonError(err) === "offline") {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : "Local helper service is offline; saved for next launch";
-        const offlineSummary = await persistPending(msg);
+      case "synced":
+        scope.pendingSync = false;
+        updateConfirmedRevision(scope, outcome.summary.configRevision);
+        scope.summary = outcome.summary;
+        this.#syncConfigFromSummary(outcome.summary, instanceId);
+        await this.#revokeOrphanedAutoGrants(allRetainedOnPending);
+        return { ok: true, syncState: "synced", summary: outcome.summary };
+      case "offline": {
+        const offlineSummary = persistPending(
+          outcome.message,
+          outcome.remainingOps,
+          outcome.lastSummary?.configRevision ?? expectedRevision,
+          "offline",
+        );
         return {
           ok: true,
           syncState: "pending_sync",
           summary: offlineSummary,
         };
       }
-      const errMsg =
-        err instanceof Error
-          ? err.message
-          : "Failed to update assistant workspace configuration";
-      return verifyUncertainCommit(errMsg);
+      case "outcome_unknown": {
+        const preservedSummary = persistPending(
+          outcome.message,
+          outcome.remainingOps,
+          outcome.lastSummary?.configRevision ?? expectedRevision,
+          "online",
+        );
+        return {
+          ok: false,
+          code: "OUTCOME_UNKNOWN",
+          syncState: "pending_sync",
+          message: outcome.message,
+          summary: preservedSummary,
+        };
+      }
+      case "confirmed_not_applied": {
+        await rollbackCurrentOp(
+          outcome.completedPrefixCount,
+          outcome.lastSummary,
+          outcome.verifiedSummary,
+        );
+        const curSaved = this.#readScopedConfig(instanceId);
+        const stillPending = Boolean(
+          curSaved.pendingSync || (curSaved.pendingOps?.length ?? 0) > 0,
+        );
+        if (stillPending) {
+          scope.pendingSync = true;
+          const preserved = this.#buildOfflineSummary(
+            instanceId,
+            outcome.message,
+            "online",
+          );
+          scope.summary = preserved;
+          return {
+            ok: false,
+            code: "FAILED",
+            syncState: "pending_sync",
+            message: outcome.message,
+            summary: preserved,
+          };
+        }
+        return {
+          ok: false,
+          code: "FAILED",
+          message: outcome.message,
+          summary: outcome.verifiedSummary,
+        };
+      }
+      case "rejected_4xx":
+        await rollbackCurrentOp(
+          outcome.completedPrefixCount,
+          outcome.lastSummary,
+        );
+        return {
+          ok: false,
+          code: outcome.code,
+          message: outcome.message,
+        };
     }
   }
 
@@ -2034,8 +2576,17 @@ export class AssistantWorkspacesBridge {
       };
     }
 
+    const capturedInstanceId = await this.#computeInstanceId();
+
     if (target === "default_root") {
       const summary = await this.getSummary();
+      if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+        return {
+          ok: false,
+          code: "OPEN_FAILED",
+          message: "Active home changed while opening folder",
+        };
+      }
       return this.#openVerifiedVisibleDirectory(
         summary.effectiveDefaultRoot,
         true,
@@ -2051,8 +2602,7 @@ export class AssistantWorkspacesBridge {
     }
 
     if (target === "assistant_migrated") {
-      const instanceId = await this.#computeInstanceId();
-      const scope = this.#getScope(instanceId);
+      const scope = this.#getScope(capturedInstanceId);
       let migratedPath: string | undefined;
       if (request.migrationId) {
         const tracked = scope.migrationDestById.get(request.migrationId);
@@ -2068,6 +2618,13 @@ export class AssistantWorkspacesBridge {
         migratedPath = scope.lastMigrationDestByAgent.get(request.agentId);
         if (!migratedPath) {
           const summary = await this.getSummary();
+          if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+            return {
+              ok: false,
+              code: "OPEN_FAILED",
+              message: "Active home changed while opening folder",
+            };
+          }
           const found = summary.assistants.find(
             (item) => item.agentId === request.agentId,
           );
@@ -2093,73 +2650,145 @@ export class AssistantWorkspacesBridge {
     }
 
     if (target === "assistant_current") {
-      const instanceId = await this.#computeInstanceId();
       const targetPath = await this.#enqueueInstanceMutation(
-        instanceId,
+        capturedInstanceId,
         async (): Promise<string | null> => {
-          if (!(await this.#isStillActiveInstance(instanceId))) {
+          if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
             return null;
           }
-          const scope = this.#getScope(instanceId);
+          const scope = this.#getScope(capturedInstanceId);
           const agentId = request.agentId!;
-          if (this.#options.requestDaemon) {
-            try {
-              const reqGen = ++scope.generation;
-              const ensured = await this.#options.requestDaemon(
-                "PUT",
-                "/v1/storage/assistant-workspaces/config",
-                {
+          const savedBefore = this.#readScopedConfig(capturedInstanceId);
+          const hasPendingBefore = Boolean(
+            savedBefore.pendingSync ||
+            scope.pendingSync ||
+            (savedBefore.pendingOps?.length ?? 0) > 0,
+          );
+
+          // If there are pending offline changes (e.g. deduplicated folder
+          // allocations for same-name assistants), replay them FIRST in order
+          // before ever sending a standalone `ensure_agent` request.
+          let canCallEnsureOnline = Boolean(this.#options.requestDaemon);
+          if (hasPendingBefore && this.#options.requestDaemon) {
+            const replayed =
+              await this.#replayPendingSyncLocked(capturedInstanceId);
+            if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+              return null;
+            }
+            if (replayed.hasPendingSync || replayed.daemonStatus !== "online") {
+              canCallEnsureOnline = false;
+            } else {
+              const foundAfterReplay = replayed.assistants.find(
+                (item) => item.agentId === agentId,
+              );
+              if (foundAfterReplay?.effectivePath) {
+                return foundAfterReplay.effectivePath;
+              }
+            }
+          }
+
+          if (canCallEnsureOnline && this.#options.requestDaemon) {
+            const tryEnsure = async (
+              expectedRev: number | undefined,
+            ): Promise<
+              | { readonly status: "ok"; readonly path: string }
+              | { readonly status: "conflict" }
+              | { readonly status: "instance_changed" }
+              | { readonly status: "fallback" }
+            > => {
+              try {
+                const reqGen = ++scope.generation;
+                const payload: Record<string, unknown> = {
                   agent_id: agentId,
                   ...(request.displayName
                     ? { display_name: request.displayName }
                     : {}),
                   ensure_agent: true,
-                },
+                  ...(expectedRev !== undefined
+                    ? { expected_revision: expectedRev }
+                    : {}),
+                };
+                const ensured = await this.#options.requestDaemon!(
+                  "PUT",
+                  "/v1/storage/assistant-workspaces/config",
+                  payload,
+                );
+                if (
+                  !(await this.#isStillActiveInstance(capturedInstanceId)) ||
+                  scope.generation !== reqGen
+                ) {
+                  return { status: "instance_changed" };
+                }
+                if (
+                  ensured.status >= 200 &&
+                  ensured.status < 300 &&
+                  ensured.body &&
+                  typeof ensured.body === "object"
+                ) {
+                  const parsed = this.#parseDaemonSummary(
+                    ensured.body,
+                    capturedInstanceId,
+                  );
+                  updateConfirmedRevision(scope, parsed.configRevision);
+                  const latestSaved =
+                    this.#readScopedConfig(capturedInstanceId);
+                  if (!latestSaved.pendingSync && !scope.pendingSync) {
+                    scope.summary = parsed;
+                    this.#syncConfigFromSummary(parsed, capturedInstanceId);
+                  }
+                  const found = parsed.assistants.find(
+                    (item) => item.agentId === agentId,
+                  );
+                  if (found?.effectivePath) {
+                    return { status: "ok", path: found.effectivePath };
+                  }
+                  return { status: "fallback" };
+                }
+                if (ensured.status === 409) {
+                  return { status: "conflict" };
+                }
+                return { status: "fallback" };
+              } catch {
+                if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+                  return { status: "instance_changed" };
+                }
+                return { status: "fallback" };
+              }
+            };
+
+            const savedNow = this.#readScopedConfig(capturedInstanceId);
+            const firstAttempt = await tryEnsure(
+              scope.confirmedRevision ?? savedNow.baseRevision,
+            );
+            if (firstAttempt.status === "instance_changed") return null;
+            if (firstAttempt.status === "ok") return firstAttempt.path;
+            if (firstAttempt.status === "conflict") {
+              const refreshed = await this.#fetchLiveSummary(
+                capturedInstanceId,
+                { allowInsideMutation: true },
               );
-              if (
-                !(await this.#isStillActiveInstance(instanceId)) ||
-                scope.generation !== reqGen
-              ) {
+              if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
                 return null;
               }
-              if (
-                ensured.status >= 200 &&
-                ensured.status < 300 &&
-                ensured.body &&
-                typeof ensured.body === "object"
-              ) {
-                const parsed = this.#parseDaemonSummary(
-                  ensured.body,
-                  instanceId,
-                );
-                scope.confirmedRevision = Math.max(
-                  scope.confirmedRevision,
-                  parsed.configRevision,
-                );
-                const latestSaved = this.#readScopedConfig(instanceId);
-                if (!latestSaved.pendingSync && !scope.pendingSync) {
-                  scope.summary = parsed;
-                  this.#syncConfigFromSummary(parsed, instanceId);
-                }
-                const found = parsed.assistants.find(
+              if (refreshed.daemonStatus === "online") {
+                const found = refreshed.assistants.find(
                   (item) => item.agentId === agentId,
                 );
                 if (found?.effectivePath) {
                   return found.effectivePath;
                 }
+                const retry = await tryEnsure(refreshed.configRevision);
+                if (retry.status === "instance_changed") return null;
+                if (retry.status === "ok") return retry.path;
               }
-            } catch {
-              if (!(await this.#isStillActiveInstance(instanceId))) {
-                return null;
-              }
-              // Fall back to offline deduplicated persisted allocation below.
             }
           }
 
-          // Daemon offline or did not return an item: deterministically allocate
-          // a collision-free folder name and PERSIST it into scoped[instanceId]
-          // so two unregistered same-name assistants never collide offline.
-          const saved = this.#readScopedConfig(instanceId);
+          // Daemon offline, replay still pending, or ensure failed:
+          // deterministically allocate a collision-free folder name and
+          // PERSIST it into scoped[capturedInstanceId] so two unregistered
+          // same-name assistants never collide offline.
+          const saved = this.#readScopedConfig(capturedInstanceId);
           const overrides = reconcileOfflineFolderCollisions(
             saved.overrides ?? {},
           );
@@ -2180,26 +2809,39 @@ export class AssistantWorkspacesBridge {
               ...(existing ?? {}),
               folderName,
             };
-            const nextPendingOps = coalescePendingOps(saved.pendingOps, {
-              kind: "ensure_agent",
-              agentId,
-              ...(request.displayName
-                ? { displayName: request.displayName }
-                : {}),
-            });
+            const isLegacy = Boolean(
+              saved.pendingSync &&
+              (!saved.pendingOps || saved.pendingOps.length === 0),
+            );
+            const nextPendingOps = isLegacy
+              ? undefined
+              : coalescePendingOps(saved.pendingOps, {
+                  kind: "ensure_agent",
+                  agentId,
+                  ...(request.displayName
+                    ? { displayName: request.displayName }
+                    : {}),
+                });
+            const nextBaseRev = saved.baseRevision ?? scope.confirmedRevision;
             scope.pendingSync = true;
-            this.#writeScopedConfig(instanceId, {
+            this.#writeScopedConfig(capturedInstanceId, {
               ...saved,
               overrides,
               pendingSync: true,
-              pendingOps: nextPendingOps,
+              ...(nextPendingOps ? { pendingOps: nextPendingOps } : {}),
+              ...(typeof nextBaseRev === "number"
+                ? { baseRevision: nextBaseRev }
+                : {}),
             });
-            scope.summary = this.#buildOfflineSummary(instanceId);
+            scope.summary = this.#buildOfflineSummary(capturedInstanceId);
           }
           return pathImpl.join(effectiveDefaultRoot, folderName);
         },
       );
-      if (!targetPath) {
+      if (
+        !targetPath ||
+        !(await this.#isStillActiveInstance(capturedInstanceId))
+      ) {
         return {
           ok: false,
           code: "OPEN_FAILED",
@@ -2211,6 +2853,13 @@ export class AssistantWorkspacesBridge {
 
     // target === "assistant_legacy": strictly allowlisted under <daemonStateDir>/context-views!
     const summary = await this.getSummary();
+    if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+      return {
+        ok: false,
+        code: "OPEN_FAILED",
+        message: "Active home changed while opening folder",
+      };
+    }
     const found = summary.assistants.find(
       (item) => item.agentId === request.agentId,
     );
@@ -2403,26 +3052,9 @@ export class AssistantWorkspacesBridge {
         errors: [],
       };
     }
-    const instanceId = await this.#computeInstanceId();
-    const scope = this.#getScope(instanceId);
-    scope.generation += 1;
-    try {
-      const res = await this.#options.requestDaemon(
-        "POST",
-        "/v1/storage/assistant-workspaces/migrate",
-        {
-          agent_id: request.agentId,
-          ...(request.displayName ? { display_name: request.displayName } : {}),
-          ...(request.expectedConfigRevision !== undefined
-            ? { expected_config_revision: request.expectedConfigRevision }
-            : {}),
-          ...(request.expectedTargetPath
-            ? { expected_target_path: request.expectedTargetPath }
-            : {}),
-        },
-        { timeoutMs: 60_000 },
-      );
-      if (!(await this.#isStillActiveInstance(instanceId))) {
+    const capturedInstanceId = await this.#computeInstanceId();
+    return this.#enqueueInstanceMutation(capturedInstanceId, async () => {
+      if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
         return {
           ok: false,
           status: "failed",
@@ -2435,45 +3067,90 @@ export class AssistantWorkspacesBridge {
           errors: [],
         };
       }
-      if (
-        res.status >= 200 &&
-        res.status < 300 &&
-        res.body &&
-        typeof res.body === "object"
-      ) {
-        const raw = res.body as RawDaemonMigrateResult;
-        const errors = Array.isArray(raw.errors)
-          ? raw.errors.filter((e): e is string => typeof e === "string")
-          : [];
-        const errorCodes = Array.isArray(raw.error_codes)
-          ? raw.error_codes.filter((e): e is string => typeof e === "string")
-          : errors;
-        const copiedFiles = asNonNegInt(raw.copied_files);
-        const copiedBytes = asNonNegInt(raw.copied_bytes);
-        const skippedItems = asNonNegInt(raw.skipped_items);
-        const destinationPath = asString(raw.destination_path);
-        const status = parseMigrationStatus(
-          raw.status,
-          copiedFiles,
-          Math.max(errors.length, errorCodes.length),
+      const scope = this.#getScope(capturedInstanceId);
+      try {
+        const res = await this.#options.requestDaemon!(
+          "POST",
+          "/v1/storage/assistant-workspaces/migrate",
+          {
+            agent_id: request.agentId,
+            ...(request.displayName
+              ? { display_name: request.displayName }
+              : {}),
+            ...(request.expectedConfigRevision !== undefined
+              ? { expected_config_revision: request.expectedConfigRevision }
+              : {}),
+            ...(request.expectedTargetPath
+              ? { expected_target_path: request.expectedTargetPath }
+              : {}),
+          },
+          { timeoutMs: 60_000 },
         );
-        let migrationId: string | undefined;
-        if (copiedFiles > 0 && destinationPath) {
-          migrationId = this.#recordTrackedMigration(
-            scope,
-            request.agentId,
-            destinationPath,
-          );
-        }
-        const summary = await this.getSummary({ forceRefresh: true }).catch(
-          () => undefined,
-        );
-        if (status === "failed") {
-          const failureCode = mapMigrationFailureCode(errorCodes);
+        if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
           return {
             ok: false,
             status: "failed",
-            code: failureCode,
+            code: "FAILED",
+            message: "Active home changed during migration",
+            copiedFiles: 0,
+            copiedBytes: 0,
+            skippedItems: 0,
+            errorCodes: ["FAILED"],
+            errors: [],
+          };
+        }
+        if (
+          res.status >= 200 &&
+          res.status < 300 &&
+          res.body &&
+          typeof res.body === "object"
+        ) {
+          const raw = res.body as RawDaemonMigrateResult;
+          const errors = Array.isArray(raw.errors)
+            ? raw.errors.filter((e): e is string => typeof e === "string")
+            : [];
+          const errorCodes = Array.isArray(raw.error_codes)
+            ? raw.error_codes.filter((e): e is string => typeof e === "string")
+            : errors;
+          const copiedFiles = asNonNegInt(raw.copied_files);
+          const copiedBytes = asNonNegInt(raw.copied_bytes);
+          const skippedItems = asNonNegInt(raw.skipped_items);
+          const destinationPath = asString(raw.destination_path);
+          const status = parseMigrationStatus(
+            raw.status,
+            copiedFiles,
+            Math.max(errors.length, errorCodes.length),
+          );
+          let migrationId: string | undefined;
+          if (copiedFiles > 0 && destinationPath) {
+            migrationId = this.#recordTrackedMigration(
+              scope,
+              request.agentId,
+              destinationPath,
+            );
+          }
+          const summary = await this.#fetchLiveSummary(capturedInstanceId, {
+            allowInsideMutation: true,
+          }).catch(() => undefined);
+          if (status === "failed") {
+            const failureCode = mapMigrationFailureCode(errorCodes);
+            return {
+              ok: false,
+              status: "failed",
+              code: failureCode,
+              copiedFiles,
+              copiedBytes,
+              skippedItems,
+              errorCodes,
+              errors,
+              ...(summary ? { summary } : {}),
+            };
+          }
+          return {
+            ok: true,
+            status,
+            ...(migrationId ? { migrationId } : {}),
+            ...(destinationPath ? { destinationPath } : {}),
             copiedFiles,
             copiedBytes,
             skippedItems,
@@ -2482,92 +3159,93 @@ export class AssistantWorkspacesBridge {
             ...(summary ? { summary } : {}),
           };
         }
-        return {
-          ok: true,
-          status,
-          ...(migrationId ? { migrationId } : {}),
-          ...(destinationPath ? { destinationPath } : {}),
-          copiedFiles,
-          copiedBytes,
-          skippedItems,
-          errorCodes,
-          errors,
-          ...(summary ? { summary } : {}),
-        };
-      }
-      const errInfo = extractDaemonError(res.body, res.status);
-      if (errInfo.code === "CONFIG_CONFLICT") {
+        const errInfo = extractDaemonError(res.body, res.status);
+        if (errInfo.code === "CONFIG_CONFLICT") {
+          return {
+            ok: false,
+            status: "failed",
+            code: "CONFIG_CONFLICT",
+            message: errInfo.message,
+            copiedFiles: 0,
+            copiedBytes: 0,
+            skippedItems: 0,
+            errorCodes: ["CONFIG_CONFLICT"],
+            errors: ["CONFIG_CONFLICT"],
+          };
+        }
+        if (res.status === 409 || errInfo.code === "ASSISTANT_ACTIVE") {
+          return {
+            ok: false,
+            status: "failed",
+            code: "ASSISTANT_ACTIVE",
+            message: errInfo.message,
+            copiedFiles: 0,
+            copiedBytes: 0,
+            skippedItems: 0,
+            errorCodes: ["ASSISTANT_ACTIVE"],
+            errors: ["ASSISTANT_ACTIVE"],
+          };
+        }
+        if (res.status >= 500) {
+          return {
+            ok: false,
+            status: "failed",
+            code: "OUTCOME_UNKNOWN",
+            message: errInfo.message,
+            copiedFiles: 0,
+            copiedBytes: 0,
+            skippedItems: 0,
+            errorCodes: ["OUTCOME_UNKNOWN"],
+            errors: ["OUTCOME_UNKNOWN"],
+          };
+        }
+        const mappedCode =
+          errInfo.code === "invalid_agent_id"
+            ? "INVALID_AGENT_ID"
+            : errInfo.code === "unsafe_workspace_path"
+              ? "UNSAFE_PATH"
+              : "FAILED";
         return {
           ok: false,
           status: "failed",
-          code: "CONFIG_CONFLICT",
+          code: mappedCode,
           message: errInfo.message,
           copiedFiles: 0,
           copiedBytes: 0,
           skippedItems: 0,
-          errorCodes: ["CONFIG_CONFLICT"],
-          errors: ["CONFIG_CONFLICT"],
+          errorCodes: [mappedCode],
+          errors: [mappedCode],
         };
-      }
-      if (res.status === 409 || errInfo.code === "ASSISTANT_ACTIVE") {
+      } catch (err) {
+        if (!(await this.#isStillActiveInstance(capturedInstanceId))) {
+          return {
+            ok: false,
+            status: "failed",
+            code: "FAILED",
+            message: "Active home changed during migration",
+            copiedFiles: 0,
+            copiedBytes: 0,
+            skippedItems: 0,
+            errorCodes: ["FAILED"],
+            errors: [],
+          };
+        }
+        const kind = classifyDaemonError(err);
+        const code = kind === "offline" ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN";
+        const message =
+          err instanceof Error ? err.message : "Migration request failed";
         return {
           ok: false,
           status: "failed",
-          code: "ASSISTANT_ACTIVE",
-          message: errInfo.message,
+          code,
+          message,
           copiedFiles: 0,
           copiedBytes: 0,
           skippedItems: 0,
-          errorCodes: ["ASSISTANT_ACTIVE"],
-          errors: ["ASSISTANT_ACTIVE"],
+          errorCodes: [code],
+          errors: [code],
         };
       }
-      if (res.status >= 500) {
-        return {
-          ok: false,
-          status: "failed",
-          code: "OUTCOME_UNKNOWN",
-          message: errInfo.message,
-          copiedFiles: 0,
-          copiedBytes: 0,
-          skippedItems: 0,
-          errorCodes: ["OUTCOME_UNKNOWN"],
-          errors: ["OUTCOME_UNKNOWN"],
-        };
-      }
-      const mappedCode =
-        errInfo.code === "invalid_agent_id"
-          ? "INVALID_AGENT_ID"
-          : errInfo.code === "unsafe_workspace_path"
-            ? "UNSAFE_PATH"
-            : "FAILED";
-      return {
-        ok: false,
-        status: "failed",
-        code: mappedCode,
-        message: errInfo.message,
-        copiedFiles: 0,
-        copiedBytes: 0,
-        skippedItems: 0,
-        errorCodes: [mappedCode],
-        errors: [mappedCode],
-      };
-    } catch (err) {
-      const kind = classifyDaemonError(err);
-      const code = kind === "offline" ? "DAEMON_OFFLINE" : "OUTCOME_UNKNOWN";
-      const message =
-        err instanceof Error ? err.message : "Migration request failed";
-      return {
-        ok: false,
-        status: "failed",
-        code,
-        message,
-        copiedFiles: 0,
-        copiedBytes: 0,
-        skippedItems: 0,
-        errorCodes: [code],
-        errors: [code],
-      };
-    }
+    });
   }
 }

@@ -373,6 +373,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Reached the single-migration size limit. Remaining files stayed safely in the previous folder.",
   assistantErrAtomicPublishUnsupported:
     "This drive does not support safe non-overwriting file transfer. Original files remain untouched in the previous folder.",
+  assistantErrMetadataSaveFailed:
+    "Your files were copied safely, but recording the migration history did not finish. Refresh to check the latest state.",
   assistantErrPermissionDenied:
     "Permission was denied while reading or writing some files.",
   assistantErrReadError: "Some files in the previous folder could not be read.",

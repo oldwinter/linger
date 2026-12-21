@@ -173,6 +173,19 @@ export function AssistantFileLocationRow({
       }
       if (res.canceled || res.code === "CANCELLED") return;
       if (!res.ok) {
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(reqTenant),
+            res.summary,
+          );
+        }
+        if (
+          res.syncState === "pending_sync" ||
+          res.summary?.hasPendingSync === true
+        ) {
+          pendingMarkedSummaryRef.current = res.summary ?? summaryQuery.data;
+          setLocalPendingSync(true);
+        }
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),
@@ -242,6 +255,19 @@ export function AssistantFileLocationRow({
         return;
       }
       if (!res.ok) {
+        if (res.summary) {
+          queryClient.setQueryData(
+            assistantWorkspacesQueryKey(reqTenant),
+            res.summary,
+          );
+        }
+        if (
+          res.syncState === "pending_sync" ||
+          res.summary?.hasPendingSync === true
+        ) {
+          pendingMarkedSummaryRef.current = res.summary ?? summaryQuery.data;
+          setLocalPendingSync(true);
+        }
         showToast({
           message: t(m.assistantActionErrorToast, {
             reason: resolveAssistantWorkspaceErrorMessage(res.code, t),

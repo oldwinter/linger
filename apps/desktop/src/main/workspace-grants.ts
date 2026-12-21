@@ -416,6 +416,9 @@ export function isAssistantAutoGrantReferencedAcrossConfig(
     if ((entry.autoGrantRefs?.[grant.grantId]?.length ?? 0) > 0) {
       return true;
     }
+    if (entry.pendingRetainedGrantIds?.includes(grant.grantId)) {
+      return true;
+    }
     if (entry.defaultRoot) {
       const normDefault = normalizeWorkspacePath(entry.defaultRoot, platform);
       if (
@@ -694,6 +697,32 @@ export class WorkspaceGrantsModule implements Module {
         existing.access !== "read_write"
       ) {
         throw new WorkspaceGrantReadOnlyConflictError(resolved);
+      }
+      // When a user manually adds/picks a folder (`managedBy === undefined`)
+      // that currently exists only as an auto-managed assistant grant, promote
+      // it to user-owned so assistant workspace resets or startup
+      // reconciliation can never revoke the user's explicit grant (P1-10).
+      if (
+        !options?.managedBy &&
+        existing.managedBy === "assistant_workspaces"
+      ) {
+        const promoted: WorkspaceGrant = {
+          grantId: existing.grantId,
+          path: existing.path,
+          label: existing.label,
+          access: existing.access,
+          createdAt: existing.createdAt,
+        };
+        const updated = this.list().map((g) =>
+          g.grantId === existing.grantId ? promoted : g,
+        );
+        ctx.config.update({ workspaceGrants: updated });
+        this.#defaultFailure = undefined;
+        ctx.bus.emit("grants.changed");
+        ctx.log.info("workspace_grant.promoted_to_user_owned", {
+          grant_id: existing.grantId,
+        });
+        return promoted;
       }
       this.#defaultFailure = undefined;
       return existing;
