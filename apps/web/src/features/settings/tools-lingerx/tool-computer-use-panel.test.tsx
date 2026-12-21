@@ -210,6 +210,26 @@ describe("ToolComputerUsePanel & ToolConnectorsPanel regressions (P2-11, P2-12)"
     );
   });
 
+  it("never mounts interactive PointChatSettingsCard on Desktop when computer inventory fails or is unresolved for ?computer=comp-remote (P2-12)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+      teamHubErrorResponse(500, "INTERNAL_ERROR", "Inventory down"),
+    );
+
+    renderComputerUse(runtime, {
+      desktopComputerId: "comp-local",
+      initialEntry:
+        "/t/tenant-northstar/settings/tools/computer-use?computer=comp-remote",
+      isDesktop: true,
+    });
+
+    expect(
+      await screen.findByTestId("tool-computer-use-point-chat-error-note"),
+    ).toBeVisible();
+    expect(screen.queryByText(/Point & Chat shortcut/i)).toBeNull();
+    expect(screen.queryByRole("switch", { name: /Point & Chat/i })).toBeNull();
+  });
+
   it("renders a single Inbound Webhooks heading in ToolConnectorsPanel (P2-12)", async () => {
     const runtime = createTestTeamHubRuntime();
     const queryClient = new QueryClient({

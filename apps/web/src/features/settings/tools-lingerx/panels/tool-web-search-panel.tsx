@@ -26,6 +26,7 @@ import type { TeamHubWebSearchBackendList } from "@/features/teamhub/teamhub-typ
 import {
   shownWebSearchBackends,
   webSearchBackendsQueryKey,
+  webSearchBackendsQueryKeyPrefix,
   webSearchBackendsQueryOptions,
 } from "@/features/web-search/web-search-backends";
 import { commonMessages } from "@/i18n/common.messages";
@@ -76,9 +77,10 @@ interface LocalSearchOverrides {
   readonly limit?: number;
 }
 
-function sameList<T>(left: readonly T[], right: readonly T[]): boolean {
+function sameMembers<T>(left: readonly T[], right: readonly T[]): boolean {
   if (left.length !== right.length) return false;
-  return left.every((item, index) => item === right[index]);
+  const rightSet = new Set(right);
+  return left.every((item) => rightSet.has(item));
 }
 
 function normalizeLocalSearchDraft(
@@ -118,6 +120,13 @@ export function ToolWebSearchPanel() {
     retry: false,
   });
 
+  const permissionsSettled =
+    Boolean(tenantId) &&
+    enterpriseStatusQuery.isSuccess &&
+    enterprisePolicyQuery.isSuccess;
+  const permissionsError =
+    Boolean(tenantId) &&
+    (enterpriseStatusQuery.isError || enterprisePolicyQuery.isError);
   const enterpriseModeActive = Boolean(
     enterpriseStatusQuery.data?.enterprise_mode,
   );
@@ -128,10 +137,16 @@ export function ToolWebSearchPanel() {
       (enterprisePolicy as { readonly allow_web_search?: boolean })
         .allow_web_search === false),
   );
-  const canEditDeploymentReadingSetting = !enterpriseModeActive
-    ? true
-    : canMutateEnterpriseConsole(enterpriseStatusQuery.data) &&
-      !enterpriseWebSearchBlocked;
+  // Fail-closed: keep mutations disabled until Enterprise status and policy
+  // settle cleanly. In Enterprise mode, non-admin members/auditors cannot
+  // mutate any /v0/web-search/* endpoint (feature_enterprise.go).
+  const canEditLocalSearch =
+    permissionsSettled &&
+    (!enterpriseModeActive ||
+      canMutateEnterpriseConsole(enterpriseStatusQuery.data));
+  const canEditDeploymentReadingSetting =
+    canEditLocalSearch &&
+    (!enterpriseModeActive || !enterpriseWebSearchBlocked);
 
   const rawBackends = webSearch.data?.backends;
   const shownBackends = useMemo(() => {
@@ -161,10 +176,10 @@ export function ToolWebSearchPanel() {
 
   const saveLocalSearch = useMutation({
     mutationFn: ({
-      next,
+      patch,
       targetTenantId,
     }: {
-      readonly next: LocalSearchDraft;
+      readonly patch: components["schemas"]["UpdateWebLocalSearchConfigRequest"];
       readonly targetTenantId: string | undefined;
     }) =>
       teamHubData(
@@ -172,12 +187,7 @@ export function ToolWebSearchPanel() {
           params: targetTenantId
             ? { query: { tenant_id: targetTenantId } }
             : undefined,
-          body: {
-            enabled: next.enabled,
-            sources: [...next.sources],
-            free_sources: [...next.freeSources],
-            limit: next.limit,
-          },
+          body: patch,
         }),
       ),
     onSuccess: async (updated, variables) => {
@@ -211,14 +221,24 @@ export function ToolWebSearchPanel() {
       ),
     onSuccess: async (updated, variables) => {
       const nextAllow = Boolean(updated.allow_provider_open);
-      const targetKey = webSearchBackendsQueryKey(variables.targetTenantId);
-      queryClient.setQueryData<TeamHubWebSearchBackendList>(
-        targetKey,
+      // allow_provider_open is deployment-wide: sync every cached tenant entry
+      // immediately so switching workspaces within staleTime never displays stale state.
+      queryClient.setQueriesData<TeamHubWebSearchBackendList>(
+        { queryKey: webSearchBackendsQueryKeyPrefix },
         (prev) => (prev ? { ...prev, allow_provider_open: nextAllow } : prev),
       );
       if (variables.targetTenantId === tenantIdRef.current) {
         setPendingConfirmProviderOpen(false);
         setReadingRefreshFailed(false);
+        const activeKeySegment =
+          variables.targetTenantId && variables.targetTenantId.trim().length > 0
+            ? variables.targetTenantId.trim()
+            : "__default__";
+        await queryClient.invalidateQueries({
+          queryKey: webSearchBackendsQueryKeyPrefix,
+          predicate: (query) => query.queryKey[3] !== activeKeySegment,
+          refetchType: "none",
+        });
         const refreshed = await webSearch.refetch();
         if (
           refreshed.isError &&
@@ -227,7 +247,9 @@ export function ToolWebSearchPanel() {
           setReadingRefreshFailed(true);
         }
       } else {
-        await queryClient.invalidateQueries({ queryKey: targetKey });
+        await queryClient.invalidateQueries({
+          queryKey: webSearchBackendsQueryKeyPrefix,
+        });
       }
     },
     onSettled: () => {
@@ -258,16 +280,69 @@ export function ToolWebSearchPanel() {
     };
   }, [overrides, serverDraft]);
 
-  const isDirty = Boolean(
-    activeDraft &&
-    serverDraft &&
-    (activeDraft.enabled !== serverDraft.enabled ||
-      activeDraft.limit !== serverDraft.limit ||
-      !sameList(activeDraft.sources, serverDraft.sources) ||
-      !sameList(activeDraft.freeSources, serverDraft.freeSources)),
-  );
+  const localSearchPatch = useMemo<
+    components["schemas"]["UpdateWebLocalSearchConfigRequest"]
+  >(() => {
+    if (!serverDraft) return {};
+    const patch: components["schemas"]["UpdateWebLocalSearchConfigRequest"] =
+      {};
+    if (
+      overrides.enabled !== undefined &&
+      overrides.enabled !== serverDraft.enabled
+    ) {
+      patch.enabled = overrides.enabled;
+    }
+    if (
+      overrides.sources !== undefined &&
+      !sameMembers(overrides.sources, serverDraft.sources)
+    ) {
+      patch.sources = [...overrides.sources];
+    }
+    if (
+      overrides.freeSources !== undefined &&
+      !sameMembers(overrides.freeSources, serverDraft.freeSources)
+    ) {
+      patch.free_sources = [...overrides.freeSources];
+    }
+    if (
+      overrides.limit !== undefined &&
+      overrides.limit !== serverDraft.limit
+    ) {
+      patch.limit = overrides.limit;
+    }
+    return patch;
+  }, [overrides, serverDraft]);
 
-  const localControlsDisabled = saveLocalSearch.isPending;
+  const isDirty = Object.keys(localSearchPatch).length > 0;
+  const localControlsDisabled =
+    !canEditLocalSearch || saveLocalSearch.isPending;
+
+  function updateSourcesOverride(nextSources: readonly WebLocalSearchEngine[]) {
+    setOverrides((prev) => {
+      if (serverDraft && sameMembers(nextSources, serverDraft.sources)) {
+        const { sources: _cleared, ...rest } = prev;
+        void _cleared;
+        return rest;
+      }
+      return { ...prev, sources: nextSources };
+    });
+  }
+
+  function updateFreeSourcesOverride(
+    nextFreeSources: readonly WebFreeSearchSource[],
+  ) {
+    setOverrides((prev) => {
+      if (
+        serverDraft &&
+        sameMembers(nextFreeSources, serverDraft.freeSources)
+      ) {
+        const { freeSources: _cleared, ...rest } = prev;
+        void _cleared;
+        return rest;
+      }
+      return { ...prev, freeSources: nextFreeSources };
+    });
+  }
 
   function toggleEngine(engine: WebLocalSearchEngine) {
     if (!activeDraft || !serverLocalSearch || localControlsDisabled) return;
@@ -276,33 +351,32 @@ export function ToolWebSearchPanel() {
     if (exists) {
       // Backend enforces minItems: 1 for local browser engines.
       if (activeDraft.sources.length <= 1) return;
-      setOverrides((prev) => ({
-        ...prev,
-        sources: activeDraft.sources.filter((item) => item !== engine),
-      }));
+      updateSourcesOverride(
+        activeDraft.sources.filter((item) => item !== engine),
+      );
       return;
     }
     if (activeDraft.sources.length >= serverLocalSearch.max_engines) return;
-    setOverrides((prev) => ({
-      ...prev,
-      sources: [...activeDraft.sources, engine],
-    }));
+    updateSourcesOverride([...activeDraft.sources, engine]);
   }
 
   function toggleFreeSource(source: WebFreeSearchSource) {
     if (!activeDraft || localControlsDisabled) return;
     setLocalSaved(false);
     const exists = activeDraft.freeSources.includes(source);
-    setOverrides((prev) => ({
-      ...prev,
-      freeSources: exists
+    updateFreeSourcesOverride(
+      exists
         ? activeDraft.freeSources.filter((item) => item !== source)
         : [...activeDraft.freeSources, source],
-    }));
+    );
   }
 
   function submitAllowProviderOpen(nextAllow: boolean) {
-    if (readingSaveInFlightRef.current || updateReadingSettings.isPending) {
+    if (
+      !canEditDeploymentReadingSetting ||
+      readingSaveInFlightRef.current ||
+      updateReadingSettings.isPending
+    ) {
       return;
     }
     readingSaveInFlightRef.current = true;
@@ -319,6 +393,28 @@ export function ToolWebSearchPanel() {
       testId="tool-panel-web-search"
       title={t(tm.toolWebSearch)}
     >
+      {permissionsError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-4 py-3 text-xs leading-5 text-(--app-status-warning-text)"
+          data-testid="web-search-permissions-error-notice"
+          role="alert"
+        >
+          <span>{t(tm.webSearchPermissionsErrorNotice)}</span>
+          <Button
+            onClick={() => {
+              void enterpriseStatusQuery.refetch();
+              void enterprisePolicyQuery.refetch();
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
+      ) : null}
+
       <SettingsSection
         description={t(tm.webSearchProvidersDescription)}
         title={t(tm.webSearchProvidersTitle)}
@@ -344,13 +440,18 @@ export function ToolWebSearchPanel() {
               }
               loading={saveLocalSearch.isPending}
               onClick={() => {
-                if (localSaveInFlightRef.current || saveLocalSearch.isPending) {
+                if (
+                  !canEditLocalSearch ||
+                  !isDirty ||
+                  localSaveInFlightRef.current ||
+                  saveLocalSearch.isPending
+                ) {
                   return;
                 }
                 localSaveInFlightRef.current = true;
                 setLocalSaved(false);
                 saveLocalSearch.mutate({
-                  next: activeDraft,
+                  patch: localSearchPatch,
                   targetTenantId: tenantId,
                 });
               }}
@@ -378,11 +479,16 @@ export function ToolWebSearchPanel() {
                 data-testid="web-search-local-enabled-toggle"
                 disabled={localControlsDisabled}
                 onChange={(event) => {
+                  const nextEnabled = event.target.checked;
                   setLocalSaved(false);
-                  setOverrides((prev) => ({
-                    ...prev,
-                    enabled: event.target.checked,
-                  }));
+                  setOverrides((prev) => {
+                    if (serverDraft && nextEnabled === serverDraft.enabled) {
+                      const { enabled: _cleared, ...rest } = prev;
+                      void _cleared;
+                      return rest;
+                    }
+                    return { ...prev, enabled: nextEnabled };
+                  });
                 }}
                 role="switch"
                 type="checkbox"
@@ -487,7 +593,14 @@ export function ToolWebSearchPanel() {
                   const parsed = Number.parseInt(raw, 10);
                   if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 20) {
                     setLocalSaved(false);
-                    setOverrides((prev) => ({ ...prev, limit: parsed }));
+                    setOverrides((prev) => {
+                      if (serverDraft && parsed === serverDraft.limit) {
+                        const { limit: _cleared, ...rest } = prev;
+                        void _cleared;
+                        return rest;
+                      }
+                      return { ...prev, limit: parsed };
+                    });
                   }
                 }}
                 value={String(activeDraft.limit)}
@@ -502,6 +615,15 @@ export function ToolWebSearchPanel() {
             </SettingRow>
           </SettingsCard>
 
+          {permissionsSettled && !canEditLocalSearch ? (
+            <p
+              className="text-xs text-muted-foreground"
+              data-testid="web-search-local-readonly-hint"
+              role="status"
+            >
+              {t(tm.webSearchLocalReadOnlyHint)}
+            </p>
+          ) : null}
           {localSaved ? (
             <p
               className="flex items-center gap-1.5 text-xs text-app-success"
@@ -529,7 +651,7 @@ export function ToolWebSearchPanel() {
               description={t(tm.webSearchAllowProviderOpenDescription)}
               footer={
                 <>
-                  {!canEditDeploymentReadingSetting ? (
+                  {permissionsSettled && !canEditDeploymentReadingSetting ? (
                     <p
                       className="mt-2 text-xs text-muted-foreground"
                       data-testid="web-search-reading-readonly-hint"
@@ -583,6 +705,7 @@ export function ToolWebSearchPanel() {
                   updateReadingSettings.isPending
                 }
                 onChange={(event) => {
+                  if (!canEditDeploymentReadingSetting) return;
                   const wantEnable = event.target.checked;
                   if (wantEnable) {
                     updateReadingSettings.reset();
@@ -601,15 +724,20 @@ export function ToolWebSearchPanel() {
 
       {pendingConfirmProviderOpen ? (
         <ConfirmDialog
+          confirmDisabled={!canEditDeploymentReadingSetting}
           confirmLabel={t(tm.webSearchAllowProviderOpenConfirmAction)}
           confirmTone="primary"
           description={t(tm.webSearchAllowProviderOpenConfirmDescription)}
           error={
-            updateReadingSettings.isError
-              ? updateReadingSettings.error instanceof Error
-                ? updateReadingSettings.error.message
-                : t(tm.webSearchReadingSaveFailed)
-              : null
+            !canEditDeploymentReadingSetting
+              ? permissionsError
+                ? t(tm.webSearchPermissionsErrorNotice)
+                : t(tm.webSearchAllowProviderOpenReadOnlyHint)
+              : updateReadingSettings.isError
+                ? updateReadingSettings.error instanceof Error
+                  ? updateReadingSettings.error.message
+                  : t(tm.webSearchReadingSaveFailed)
+                : null
           }
           onCancel={() => {
             if (!updateReadingSettings.isPending) {

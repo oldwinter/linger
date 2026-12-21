@@ -120,7 +120,36 @@ export function ToolBrowserPanel() {
         description={t(tm.browserConnectionSectionDescription)}
         title={t(tm.browserConnectionSectionTitle)}
       >
-        {computer ? (
+        {activeComputer.isLoading ? (
+          <SettingsCard divided={false}>
+            <p
+              className="px-4 py-5 text-sm text-muted-foreground"
+              role="status"
+            >
+              {t(tm.computerUseComputersLoading)}
+            </p>
+          </SettingsCard>
+        ) : activeComputer.isError ? (
+          <SettingsCard divided={false}>
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-4"
+              role="alert"
+            >
+              <p className="text-sm text-app-danger">
+                {t(tm.computerUseComputersLoadFailed)}
+              </p>
+              <Button
+                onClick={() => activeComputer.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                <Icon icon={RefreshIcon} size={14} />
+                {t(commonMessages.retry)}
+              </Button>
+            </div>
+          </SettingsCard>
+        ) : computer ? (
           <SettingsCard divided={false}>
             <ComputerBrowserConnection
               computerId={computer.computer_id}

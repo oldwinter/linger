@@ -1,4 +1,5 @@
 import {
+  Cancel01Icon,
   Delete02Icon,
   PlugSocketIcon,
   PlusSignIcon,
@@ -29,8 +30,12 @@ import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
 import {
   extractUrlOrigin,
   formatSafeMcpEndpoint,
+  hasSuspiciousSecretArgs,
   isMcpServerNameAllowedByPolicy,
+  MCP_MAX_ARGS_COUNT,
   type EffectiveMcpPolicy,
+  urlHasQueryParams,
+  validateMcpServerName,
   validateMcpServerUrl,
 } from "@/features/settings/tools-lingerx/mcp-safety";
 import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
@@ -74,7 +79,8 @@ export function AgentMcpServersSection({
   const creatingRef = useRef(false);
   const togglingRef = useRef(false);
   const deletingRef = useRef(false);
-  const lastUrlOriginRef = useRef("");
+  const credentialOriginRef = useRef("");
+  const draftGenerationRef = useRef(0);
   const [showAdd, setShowAdd] = useState(false);
   const [pendingDeleteServer, setPendingDeleteServer] =
     useState<AgentMcpServer | null>(null);
@@ -86,7 +92,7 @@ export function AgentMcpServersSection({
   const [headerName, setHeaderName] = useState("");
   const [headerValue, setHeaderValue] = useState("");
   const [command, setCommand] = useState<string>("uvx");
-  const [argsText, setArgsText] = useState("");
+  const [argsList, setArgsList] = useState<readonly string[]>([]);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const queryKey = agentMcpServersQueryKey(tenantId, agentId);
@@ -126,65 +132,99 @@ export function AgentMcpServersSection({
   const externalMcpDisabled = effectivePolicy.mode === "disabled";
 
   const createServer = useMutation({
-    mutationFn: (body: components["schemas"]["AgentMcpServerCreateRequest"]) =>
+    mutationFn: ({
+      body,
+    }: {
+      readonly body: components["schemas"]["AgentMcpServerCreateRequest"];
+      readonly generation: number;
+    }) =>
       teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers", {
           params: { path: { tenantId, agentId } },
           body,
         }),
       ),
-    onSuccess: async () => {
+    onSuccess: async (_created, variables) => {
       await invalidate();
-      resetAddForm();
+      if (variables.generation === draftGenerationRef.current) {
+        resetAddForm();
+      }
     },
     onSettled: () => {
       creatingRef.current = false;
     },
   });
 
-  function resetAddForm() {
-    setName("");
-    setTransport("streamable_http");
-    setUrl("");
+  function clearHttpCredentials() {
     setBearerToken("");
     setHeaderName("");
     setHeaderValue("");
-    setCommand("uvx");
-    setArgsText("");
+    credentialOriginRef.current = "";
+  }
+
+  function openAddForm() {
+    draftGenerationRef.current += 1;
     setValidationError(null);
-    lastUrlOriginRef.current = "";
+    createServer.reset();
+    setShowAdd(true);
+  }
+
+  function resetAddForm() {
+    draftGenerationRef.current += 1;
+    setName("");
+    setTransport("streamable_http");
+    setUrl("");
+    clearHttpCredentials();
+    setCommand("uvx");
+    setArgsList([]);
+    setValidationError(null);
     createServer.reset();
     setShowAdd(false);
   }
 
   function handleTransportChange(next: AgentMcpTransport) {
     if (next !== transport) {
-      setBearerToken("");
-      setHeaderName("");
-      setHeaderValue("");
-      lastUrlOriginRef.current = "";
+      clearHttpCredentials();
+      if (transport === "stdio" || next === "stdio") {
+        setArgsList([]);
+      }
       setValidationError(null);
     }
     setTransport(next);
   }
 
+  function syncCredentialOrigin(
+    nextBearer: string,
+    nextHeaderName: string,
+    nextHeaderValue: string,
+  ) {
+    credentialOriginRef.current =
+      nextBearer || nextHeaderName || nextHeaderValue
+        ? extractUrlOrigin(url)
+        : "";
+  }
+
   function handleUrlChange(nextUrl: string) {
+    const prevOrigin = extractUrlOrigin(url);
+    const boundOrigin = credentialOriginRef.current || prevOrigin;
     const nextOrigin = extractUrlOrigin(nextUrl);
     if (
-      lastUrlOriginRef.current &&
-      nextOrigin !== lastUrlOriginRef.current &&
-      (bearerToken || headerValue)
+      (bearerToken || headerName || headerValue) &&
+      boundOrigin &&
+      nextOrigin !== boundOrigin
     ) {
-      setBearerToken("");
-      setHeaderName("");
-      setHeaderValue("");
-    }
-    if (nextOrigin) {
-      lastUrlOriginRef.current = nextOrigin;
-    } else if (!nextUrl.trim()) {
-      lastUrlOriginRef.current = "";
+      clearHttpCredentials();
     }
     setUrl(nextUrl);
+  }
+
+  function handleCommandChange(nextCommand: string) {
+    if (nextCommand !== command) {
+      setArgsList([]);
+      clearHttpCredentials();
+      setValidationError(null);
+    }
+    setCommand(nextCommand);
   }
 
   const toggleServer = useMutation({
@@ -234,12 +274,18 @@ export function AgentMcpServersSection({
     if (creatingRef.current || createServer.isPending || externalMcpDisabled) {
       return;
     }
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setValidationError(t(m.nameRequired));
+    const nameResult = validateMcpServerName(name);
+    if (!nameResult.ok) {
+      if (nameResult.reason === "required") {
+        setValidationError(t(m.nameRequired));
+      } else if (nameResult.reason === "reserved") {
+        setValidationError(t(settingsToolsMessages.mcpNameReserved));
+      } else {
+        setValidationError(t(settingsToolsMessages.mcpNameInvalidFormat));
+      }
       return;
     }
-    if (!isMcpServerNameAllowedByPolicy(effectivePolicy, trimmedName)) {
+    if (!isMcpServerNameAllowedByPolicy(effectivePolicy, nameResult.value)) {
       setValidationError(
         effectivePolicy.mode === "allowlist_only"
           ? t(settingsToolsMessages.mcpNameNotAllowlisted, {
@@ -256,17 +302,17 @@ export function AgentMcpServersSection({
         return;
       }
       setValidationError(null);
-      const args = argsText
-        .trim()
-        .split(/\s+/u)
-        .filter((part) => part.length > 0);
+      const args = argsList.filter((part) => part.length > 0);
       creatingRef.current = true;
       createServer.mutate({
-        name: trimmedName,
-        transport: "stdio",
-        command: trimmedCommand,
-        args,
-        enabled: true,
+        body: {
+          name: nameResult.value,
+          transport: "stdio",
+          command: trimmedCommand,
+          args,
+          enabled: true,
+        },
+        generation: draftGenerationRef.current,
       });
       return;
     }
@@ -303,11 +349,14 @@ export function AgentMcpServersSection({
     }
     creatingRef.current = true;
     createServer.mutate({
-      name: trimmedName,
-      transport,
-      url: urlResult.value,
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      enabled: true,
+      body: {
+        name: nameResult.value,
+        transport,
+        url: urlResult.value,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        enabled: true,
+      },
+      generation: draftGenerationRef.current,
     });
   }
 
@@ -401,14 +450,14 @@ export function AgentMcpServersSection({
           ) : null}
           {!externalMcpDisabled ? (
             <Button
+              disabled={showAdd && createServer.isPending}
               size="compact"
               tone={showAdd ? "ghost" : "secondary"}
               onClick={() => {
                 if (showAdd) {
-                  resetAddForm();
+                  if (!createServer.isPending) resetAddForm();
                 } else {
-                  setValidationError(null);
-                  setShowAdd(true);
+                  openAddForm();
                 }
               }}
             >
@@ -492,7 +541,7 @@ export function AgentMcpServersSection({
                     aria-label={t(m.commandLabel)}
                     className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                     id={`${formId}-command`}
-                    onValueChange={setCommand}
+                    onValueChange={handleCommandChange}
                     value={command}
                     variant="field"
                   >
@@ -503,21 +552,80 @@ export function AgentMcpServersSection({
                     ))}
                   </Select>
                 </div>
-                <div className="flex flex-col gap-1">
-                  <label
-                    htmlFor={`${formId}-args`}
-                    className="font-medium text-foreground"
-                  >
-                    {t(m.argsLabel)}
-                  </label>
-                  <input
-                    id={`${formId}-args`}
-                    type="text"
-                    value={argsText}
-                    onChange={(event) => setArgsText(event.target.value)}
-                    placeholder={t(m.argsPlaceholder)}
-                    className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                  />
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">
+                      {t(settingsToolsMessages.mcpArgsLabel)}
+                    </span>
+                    <Button
+                      data-testid="agent-mcp-args-add-btn"
+                      disabled={argsList.length >= MCP_MAX_ARGS_COUNT}
+                      onClick={() => setArgsList((prev) => [...prev, ""])}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={PlusSignIcon} size={12} />
+                      {t(settingsToolsMessages.mcpArgsAddButton)}
+                    </Button>
+                  </div>
+                  {argsList.length === 0 ? (
+                    <p className="text-[11px] text-muted-foreground">
+                      {t(settingsToolsMessages.mcpArgsEmptyHint)}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-1.5">
+                      {argsList.map((arg, index) => (
+                        <div className="flex items-center gap-1.5" key={index}>
+                          <input
+                            aria-label={`${t(settingsToolsMessages.mcpArgsLabel)} ${index + 1}`}
+                            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2.5 font-mono text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                            data-testid={`agent-mcp-arg-input-${index}`}
+                            onChange={(event) => {
+                              const nextVal = event.target.value;
+                              setArgsList((prev) =>
+                                prev.map((item, i) =>
+                                  i === index ? nextVal : item,
+                                ),
+                              );
+                            }}
+                            placeholder={t(
+                              settingsToolsMessages.mcpArgsPlaceholder,
+                            )}
+                            type="text"
+                            value={arg}
+                          />
+                          <Button
+                            aria-label={t(
+                              settingsToolsMessages.mcpArgsRemoveButton,
+                              { index: index + 1 },
+                            )}
+                            data-testid={`agent-mcp-arg-remove-${index}`}
+                            data-voice-risk="never"
+                            onClick={() =>
+                              setArgsList((prev) =>
+                                prev.filter((_, i) => i !== index),
+                              )
+                            }
+                            size="compact"
+                            tone="ghost"
+                            type="button"
+                          >
+                            <Icon icon={Cancel01Icon} size={13} />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {hasSuspiciousSecretArgs(argsList) ? (
+                    <p
+                      className="text-[11px] text-(--app-status-warning-text)"
+                      data-testid="agent-mcp-args-secret-warning"
+                      role="status"
+                    >
+                      {t(settingsToolsMessages.mcpArgsSecretWarning)}
+                    </p>
+                  ) : null}
                 </div>
               </>
             ) : (
@@ -537,6 +645,15 @@ export function AgentMcpServersSection({
                     placeholder={t(m.urlPlaceholder)}
                     className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                   />
+                  {urlHasQueryParams(url) ? (
+                    <p
+                      className="text-[11px] text-(--app-status-warning-text)"
+                      data-testid="agent-mcp-url-query-notice"
+                      role="status"
+                    >
+                      {t(settingsToolsMessages.mcpUrlQueryNotice)}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="flex flex-col gap-1">
                   <label
@@ -550,7 +667,11 @@ export function AgentMcpServersSection({
                     type="password"
                     autoComplete="new-password"
                     value={bearerToken}
-                    onChange={(event) => setBearerToken(event.target.value)}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setBearerToken(next);
+                      syncCredentialOrigin(next, headerName, headerValue);
+                    }}
                     placeholder={t(m.bearerTokenPlaceholder)}
                     className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                   />
@@ -567,7 +688,11 @@ export function AgentMcpServersSection({
                       id={`${formId}-header-name`}
                       type="text"
                       value={headerName}
-                      onChange={(event) => setHeaderName(event.target.value)}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        setHeaderName(next);
+                        syncCredentialOrigin(bearerToken, next, headerValue);
+                      }}
                       placeholder={t(m.headerNamePlaceholder)}
                       className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                     />
@@ -584,7 +709,11 @@ export function AgentMcpServersSection({
                       type="password"
                       autoComplete="new-password"
                       value={headerValue}
-                      onChange={(event) => setHeaderValue(event.target.value)}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        setHeaderValue(next);
+                        syncCredentialOrigin(bearerToken, headerName, next);
+                      }}
                       className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                     />
                   </div>
@@ -598,6 +727,7 @@ export function AgentMcpServersSection({
 
             <div className="flex justify-end gap-2">
               <Button
+                disabled={createServer.isPending}
                 size="compact"
                 tone="ghost"
                 type="button"
@@ -649,32 +779,43 @@ export function AgentMcpServersSection({
           </SettingsRow>
         ) : (
           <>
-            {agentServers.map((server) => (
-              <McpServerRow
-                key={server.mcp_server_id}
-                server={server}
-                busy={toggleServer.isPending || deleteServer.isPending}
-                onToggle={(enabled) => {
-                  if (
-                    togglingRef.current ||
-                    deletingRef.current ||
-                    toggleServer.isPending ||
-                    deleteServer.isPending
-                  ) {
-                    return;
-                  }
-                  togglingRef.current = true;
-                  toggleServer.mutate({
-                    serverId: server.mcp_server_id,
-                    enabled,
-                  });
-                }}
-                onDelete={() => {
-                  deleteServer.reset();
-                  setPendingDeleteServer(server);
-                }}
-              />
-            ))}
+            {agentServers.map((server) => {
+              const allowedByPolicy = isMcpServerNameAllowedByPolicy(
+                effectivePolicy,
+                server.name,
+              );
+              const enableBlockedByPolicy = !server.enabled && !allowedByPolicy;
+              return (
+                <McpServerRow
+                  key={server.mcp_server_id}
+                  server={server}
+                  busy={toggleServer.isPending || deleteServer.isPending}
+                  enableBlockedByPolicy={enableBlockedByPolicy}
+                  onToggle={(enabled) => {
+                    if (enabled && !allowedByPolicy) {
+                      return;
+                    }
+                    if (
+                      togglingRef.current ||
+                      deletingRef.current ||
+                      toggleServer.isPending ||
+                      deleteServer.isPending
+                    ) {
+                      return;
+                    }
+                    togglingRef.current = true;
+                    toggleServer.mutate({
+                      serverId: server.mcp_server_id,
+                      enabled,
+                    });
+                  }}
+                  onDelete={() => {
+                    deleteServer.reset();
+                    setPendingDeleteServer(server);
+                  }}
+                />
+              );
+            })}
             {inheritedServers.map((server) => (
               <McpServerRow
                 key={`shared-${server.mcp_server_id}`}
@@ -748,12 +889,14 @@ function McpServerRow({
   server,
   shared = false,
   busy,
+  enableBlockedByPolicy = false,
   onToggle,
   onDelete,
 }: {
   server: AgentMcpServer;
   shared?: boolean;
   busy: boolean;
+  enableBlockedByPolicy?: boolean;
   onToggle?: (enabled: boolean) => void;
   onDelete?: () => void;
 }) {
@@ -797,6 +940,14 @@ function McpServerRow({
               {t(m.authConfigured)}
             </span>
           ) : null}
+          {enableBlockedByPolicy ? (
+            <span
+              className="rounded bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium text-(--app-status-warning-text)"
+              data-testid={`agent-mcp-policy-blocked-${server.mcp_server_id}`}
+            >
+              {t(settingsToolsMessages.mcpRowBlockedByPolicy)}
+            </span>
+          ) : null}
         </div>
         {target ? (
           <p className="truncate font-mono text-[11px] text-muted-foreground">
@@ -822,7 +973,13 @@ function McpServerRow({
           <Button
             size="compact"
             tone="ghost"
-            disabled={busy}
+            data-voice-risk="confirm"
+            disabled={busy || enableBlockedByPolicy}
+            title={
+              enableBlockedByPolicy
+                ? t(settingsToolsMessages.mcpRowBlockedByPolicy)
+                : undefined
+            }
             aria-label={t(server.enabled ? m.disableServer : m.enableServer, {
               name: server.name,
             })}

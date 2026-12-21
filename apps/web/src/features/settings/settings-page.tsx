@@ -302,12 +302,11 @@ export function SettingsLayout() {
   const activeNonEssentialItem = onNonEssentialSegment
     ? items.find((item) => item.to === sectionSegment)
     : undefined;
+  // In collapsed Simple Mode, keep search strictly restricted to curated Simple
+  // essentials so expert destinations (MCP, Skills, Tools) never leak into search
+  // even when collapsed from a deep-linked expert page.
   const searchableItems = showCompactSimpleNav
-    ? items.filter(
-        (item) =>
-          SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to) ||
-          item.to === activeNonEssentialItem?.to,
-      )
+    ? items.filter((item) => SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to))
     : items;
   const results = searchSettings(searchableItems, term, t, {
     isToolVisible: (tool) =>

@@ -20,6 +20,8 @@ const RESERVED_MCP_NAMES: ReadonlySet<string> = new Set([
 const SENSITIVE_QUERY_KEYS: ReadonlySet<string> = new Set([
   "token",
   "access_token",
+  "access_key",
+  "api_token",
   "auth",
   "auth_token",
   "authorization",
@@ -27,8 +29,11 @@ const SENSITIVE_QUERY_KEYS: ReadonlySet<string> = new Set([
   "key",
   "api_key",
   "apikey",
+  "x_api_key",
   "secret",
   "client_secret",
+  "private_key",
+  "session_token",
   "password",
   "passwd",
   "pwd",
@@ -117,7 +122,8 @@ export function validateMcpServerUrl(raw: string):
     return { ok: false, reason: "invalid_syntax" };
   }
   for (const key of parsed.searchParams.keys()) {
-    if (SENSITIVE_QUERY_KEYS.has(key.trim().toLowerCase())) {
+    const normalizedKey = key.trim().toLowerCase().replace(/-/gu, "_");
+    if (SENSITIVE_QUERY_KEYS.has(normalizedKey)) {
       return { ok: false, reason: "secret_in_query" };
     }
   }

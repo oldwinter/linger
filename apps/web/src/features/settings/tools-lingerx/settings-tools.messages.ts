@@ -119,6 +119,9 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   mcpUrlQueryRedactedBadge: "Query hidden",
   mcpReadOnlyAdminNotice:
     "Only organization administrators can add or remove workspace-shared MCP servers.",
+  mcpPermissionsErrorNotice:
+    "Could not verify workspace permissions or security policy. Shared MCP changes are temporarily read-only.",
+  mcpRowBlockedByPolicy: "Blocked by organization policy",
   mcpAgentsLoading: "Loading workspace Agents\u2026",
   mcpAgentsLoadFailed: "Could not load workspace Agents.",
   mcpServerCount: "{count} shared",
@@ -156,6 +159,9 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
     "Point & Chat global screen selection is available in the LingerX Desktop app.",
   computerUsePointChatRemoteNote:
     "Point & Chat controls apply only to this local computer. Switch back to this computer to change Point & Chat settings.",
+  computerUsePointChatLoading: "Checking which computer is selected\u2026",
+  computerUsePointChatUnavailableError:
+    "Point & Chat controls are unavailable until connected computers finish loading.",
   computerUseSwitchToThisComputer: "Switch to this computer",
 
   // Tool -> Browser
@@ -203,12 +209,16 @@ export const settingsToolsMessages = defineMessages("settingsToolsMenu", {
   webSearchLocalSaving: "Saving\u2026",
   webSearchLocalSaved: "Local search preferences saved.",
   webSearchLocalSaveFailed: "Could not save local search preferences.",
+  webSearchLocalReadOnlyHint:
+    "Only organization administrators can modify local fallback search settings in Enterprise mode.",
+  webSearchPermissionsErrorNotice:
+    "Could not verify workspace permissions or security policy. Web search settings are temporarily read-only.",
   webSearchReadingTitle: "Public webpage reading",
   webSearchReadingDescription:
     "Control how Agents read public webpages that cannot be fetched directly from your computer.",
   webSearchAllowProviderOpenLabel: "Allow connected provider fallback",
   webSearchAllowProviderOpenDescription:
-    "Deployment-wide setting. Applies only to public URLs that fail local direct fetch (Firecrawl, Tavily, or Exa). Private and intranet addresses are never sent.",
+    "Deployment-wide setting (deployment owner in self-hosted mode; organization admins in Enterprise mode). Applies only to public URLs that fail local direct fetch (Firecrawl, Tavily, or Exa). Private and intranet addresses are never sent.",
   webSearchAllowProviderOpenReadOnlyHint:
     "This deployment-wide setting can only be changed by an organization administrator when web search is permitted by policy.",
   webSearchAllowProviderOpenConfirmTitle:

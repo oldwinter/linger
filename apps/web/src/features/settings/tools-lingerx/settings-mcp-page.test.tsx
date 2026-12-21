@@ -553,9 +553,16 @@ describe("SettingsMcpPage", () => {
     fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent("https://");
 
-    // Secret in query param rejected.
+    // Secret in query param rejected (both ?token= and hyphenated ?api-key=).
     fireEvent.change(screen.getByLabelText("Server URL"), {
       target: { value: "https://mcp.example.com/v1?token=secret123" },
+    });
+    fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Bearer token field",
+    );
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://mcp.example.com/v1?api-key=MOCK_QUERY" },
     });
     fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -619,5 +626,209 @@ describe("SettingsMcpPage", () => {
     expect(
       await screen.findByText("Inherit shared workspace MCP servers"),
     ).toBeVisible();
+  });
+
+  it("clears Bearer token after transport switch + URL paste and clears Stdio args on uvx -> npx command switch (P1-1)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    interface PostedSharedMcp {
+      readonly name?: string;
+      readonly transport?: string;
+      readonly url?: string;
+      readonly command?: string;
+      readonly args?: string[];
+      readonly headers?: Record<string, string>;
+    }
+    const posted: PostedSharedMcp[] = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/mcp-servers", () => ({
+      servers: [],
+    }));
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/mcp-servers", (({
+      body,
+    }: {
+      body: PostedSharedMcp;
+    }) => {
+      posted.push(body);
+      return {
+        mcp_server_id: `mcp_shared_${posted.length}`,
+        scope: "tenant_shared" as const,
+        name: body.name ?? "srv",
+        transport: body.transport ?? "sse",
+        url: body.url,
+        command: body.command,
+        args: body.args ?? [],
+        allowed_tools: [],
+        auth_configured: false,
+        secret_previews: [],
+        enabled: true,
+        created_at: "2026-12-21T00:00:00Z",
+        updated_at: "2026-12-21T00:00:00Z",
+      };
+    }) as never);
+
+    renderMcpPage(runtime);
+    fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
+
+    // 1. Fill URL A -> switch HTTP -> SSE -> fill Bearer for still-shown URL A -> paste URL B -> submit.
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "server-b" },
+    });
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://server-a.example/mcp" },
+    });
+    fireEvent.click(screen.getByLabelText("Transport"));
+    fireEvent.click(await screen.findByRole("option", { name: "SSE" }));
+    fireEvent.change(screen.getByLabelText("Bearer token (optional)"), {
+      target: { value: "secret_token_a_after_sse" },
+    });
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://server-b.example/mcp" },
+    });
+    expect(screen.getByLabelText("Bearer token (optional)")).toHaveValue("");
+    fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
+
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]?.url).toBe("https://server-b.example/mcp");
+    expect(posted[0]?.headers).toBeUndefined();
+
+    // 2. Stdio uvx with --api-key arg -> switch command to npx -> args cleared before submit.
+    fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "npx-clean" },
+    });
+    fireEvent.click(screen.getByLabelText("Transport"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Stdio (local)" }),
+    );
+    fireEvent.click(screen.getByTestId("mcp-args-add-btn"));
+    fireEvent.change(screen.getByTestId("mcp-arg-input-0"), {
+      target: { value: "--api-key=OLD_UVX_SECRET" },
+    });
+    fireEvent.click(screen.getByLabelText("Executable command"));
+    fireEvent.click(await screen.findByRole("option", { name: "npx" }));
+    expect(screen.queryByTestId("mcp-arg-input-0")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
+    await waitFor(() => expect(posted).toHaveLength(2));
+    expect(posted[1]).toEqual(
+      expect.objectContaining({
+        name: "npx-clean",
+        transport: "stdio",
+        command: "npx",
+        args: [],
+      }),
+    );
+  });
+
+  it("stays fail-closed read-only while enterprise permission status is pending or errors with 503 (P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveStatus!: (value: unknown) => void;
+    let statusAttempt = 0;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/mcp-servers", () => ({
+      servers: [
+        {
+          mcp_server_id: "mcp_shared_1",
+          scope: "tenant_shared" as const,
+          name: "github-mcp",
+          transport: "streamable_http" as const,
+          url: "https://api.githubcopilot.com/mcp/",
+          args: [],
+          allowed_tools: [],
+          auth_configured: false,
+          secret_previews: [],
+          enabled: true,
+          created_at: "2026-12-21T00:00:00Z",
+          updated_at: "2026-12-21T00:00:00Z",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/enterprise/status", () => {
+      statusAttempt += 1;
+      if (statusAttempt === 1) {
+        return new Promise((resolve) => {
+          resolveStatus = resolve;
+        });
+      }
+      return teamHubErrorResponse(503, "UNAVAILABLE", "Enterprise status down");
+    });
+
+    renderMcpPage(runtime);
+    expect(await screen.findByText("github-mcp")).toBeVisible();
+
+    // While pending: fail-closed (no Add button, Delete disabled).
+    expect(screen.queryByTestId("mcp-add-shared-btn")).toBeNull();
+    expect(screen.getByTestId("mcp-shared-delete-mcp_shared_1")).toBeDisabled();
+
+    // Resolve first attempt with 503 error response: stays fail-closed with alert + Retry.
+    resolveStatus(
+      teamHubErrorResponse(503, "UNAVAILABLE", "Enterprise status down"),
+    );
+    expect(
+      await screen.findByTestId("mcp-permissions-error-notice"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("mcp-add-shared-btn")).toBeNull();
+    expect(screen.getByTestId("mcp-shared-delete-mcp_shared_1")).toBeDisabled();
+  });
+
+  it("disables Cancel buttons during submit and guards newer drafts against late POST completions (New P2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let releaseCreate!: () => void;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/mcp-servers", () => ({
+      servers: [],
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/mcp-servers",
+      () =>
+        new Promise((resolve) => {
+          releaseCreate = () =>
+            resolve({
+              mcp_server_id: "mcp_late_a",
+              scope: "tenant_shared" as const,
+              name: "server-a",
+              transport: "streamable_http" as const,
+              url: "https://server-a.example/mcp",
+              args: [],
+              allowed_tools: [],
+              auth_configured: false,
+              secret_previews: [],
+              enabled: true,
+              created_at: "2026-12-21T00:00:00Z",
+              updated_at: "2026-12-21T00:00:00Z",
+            });
+        }),
+    );
+
+    renderMcpPage(runtime);
+    fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "server-a" },
+    });
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://server-a.example/mcp" },
+    });
+    fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
+
+    // Both header Cancel and footer Cancel are disabled while POST A is pending.
+    await waitFor(() =>
+      expect(screen.getByTestId("mcp-add-shared-btn")).toBeDisabled(),
+    );
+    expect(screen.getByTestId("mcp-shared-cancel-btn")).toBeDisabled();
+
+    // Switch away to By Agent and back to Shared (bumps draftGeneration), open a new draft B.
+    fireEvent.click(screen.getByRole("tab", { name: "By Agent" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Workspace shared" }));
+    fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "draft-server-b" },
+    });
+
+    // Late resolution of POST A must NOT clear or close draft B.
+    releaseCreate();
+    await waitFor(() =>
+      expect(screen.getByLabelText("Server name")).toHaveValue(
+        "draft-server-b",
+      ),
+    );
+    expect(screen.getByTestId("mcp-shared-create-form")).toBeVisible();
   });
 });

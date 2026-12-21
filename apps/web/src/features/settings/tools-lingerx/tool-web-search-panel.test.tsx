@@ -123,13 +123,16 @@ describe("ToolWebSearchPanel", () => {
     const localPutSpy = vi.fn(({ body }: { body: Record<string, unknown> }) => {
       localState = {
         ...localState,
-        enabled: Boolean(body.enabled),
+        enabled:
+          body.enabled === undefined
+            ? localState.enabled
+            : Boolean(body.enabled),
         sources:
           (body.sources as typeof localState.sources) ?? localState.sources,
         free_sources:
           (body.free_sources as typeof localState.free_sources) ??
           localState.free_sources,
-        limit: Number(body.limit ?? localState.limit),
+        limit: body.limit === undefined ? localState.limit : Number(body.limit),
       };
       return localState;
     });
@@ -172,7 +175,6 @@ describe("ToolWebSearchPanel", () => {
     expect(localPutSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         body: {
-          enabled: true,
           sources: ["google", "bing", "baidu"],
           free_sources: ["duckduckgo", "you"],
           limit: 7,
@@ -427,5 +429,215 @@ describe("ToolWebSearchPanel", () => {
     expect(
       screen.getByTestId("web-search-reading-readonly-hint"),
     ).toBeVisible();
+  });
+
+  it("clears reverted overrides so remote refreshes propagate and submits only changed partial fields (P2-4)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let serverLimit = 6;
+    const putBodies: Array<Record<string, unknown>> = [];
+
+    runtime.server.on("GET", "/v0/web-search/backends", () =>
+      makeBackendPayload({ limit: serverLimit, sources: ["google", "bing"] }),
+    );
+    runtime.server.on("PUT", "/v0/web-search/local-search", ({ body }) => {
+      const payload = body as Record<string, unknown>;
+      putBodies.push(payload);
+      return makeBackendPayload({
+        limit: typeof payload.limit === "number" ? payload.limit : serverLimit,
+        sources: (payload.sources as readonly (
+          | "google"
+          | "bing"
+          | "baidu"
+        )[]) ?? ["google", "bing"],
+      }).local_search;
+    });
+
+    const { queryClient } = renderWebSearchTool(runtime);
+    expect(await screen.findByText("Tavily")).toBeVisible();
+    await waitFor(() =>
+      expect(screen.getByLabelText("Merged result limit")).toBeEnabled(),
+    );
+    expect(screen.getByLabelText("Merged result limit")).toHaveTextContent("6");
+
+    // Edit limit 6 -> 7 -> 6: reverting must clear the limit override completely.
+    fireEvent.click(screen.getByLabelText("Merged result limit"));
+    fireEvent.click(await screen.findByRole("option", { name: /^7$/ }));
+    expect(screen.getByTestId("web-search-local-save-btn")).toBeEnabled();
+
+    fireEvent.click(screen.getByLabelText("Merged result limit"));
+    fireEvent.click(await screen.findByRole("option", { name: /^6$/ }));
+    expect(screen.getByTestId("web-search-local-save-btn")).toBeDisabled();
+
+    // Remote refresh moves server limit to 12: UI must reflect 12 immediately.
+    serverLimit = 12;
+    await queryClient.invalidateQueries();
+    await waitFor(() =>
+      expect(screen.getByLabelText("Merged result limit")).toHaveTextContent(
+        "12",
+      ),
+    );
+
+    // Edit only an engine and save: PUT must send only `sources`, never overwriting limit with 6.
+    fireEvent.click(screen.getByTestId("web-search-engine-baidu"));
+    fireEvent.click(screen.getByTestId("web-search-local-save-btn"));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toEqual({
+      sources: ["google", "bing", "baidu"],
+    });
+    expect(putBodies[0]?.limit).toBeUndefined();
+  });
+
+  it("syncs deployment-wide allow_provider_open across cached tenants immediately (P2-5)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let allowProviderOpen = false;
+    const seenTenants: Array<string | null> = [];
+    runtime.server.on("GET", "/v0/web-search/backends", ({ query }) => {
+      seenTenants.push(query.get("tenant_id"));
+      return makeBackendPayload({ allowProviderOpen });
+    });
+    runtime.server.on("PUT", "/v0/web-search/settings", ({ body }) => {
+      allowProviderOpen = Boolean(
+        (body as { allow_provider_open?: boolean } | undefined)
+          ?.allow_provider_open,
+      );
+      return { allow_provider_open: allowProviderOpen };
+    });
+
+    const { router } = renderWebSearchTool(
+      runtime,
+      "/t/tenant-beta/settings/tools/web-search",
+    );
+    await waitFor(() => expect(seenTenants).toContain("tenant-beta"));
+    const betaToggle = await screen.findByTestId(
+      "web-search-allow-provider-open-toggle",
+    );
+    await waitFor(() => expect(betaToggle).toBeEnabled());
+    expect(betaToggle).not.toBeChecked();
+
+    // Switch to tenant-alpha and enable allow_provider_open while tenant-beta stays cached (<30s).
+    await router.navigate("/t/tenant-alpha/settings/tools/web-search");
+    await waitFor(() => expect(seenTenants).toContain("tenant-alpha"));
+    const alphaToggle = await screen.findByTestId(
+      "web-search-allow-provider-open-toggle",
+    );
+    await waitFor(() => expect(alphaToggle).toBeEnabled());
+    fireEvent.click(alphaToggle);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Allow third-party webpage reading fallback?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Enable fallback" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("web-search-allow-provider-open-toggle"),
+      ).toBeChecked(),
+    );
+
+    // Switch straight back to tenant-beta: cached entry already reflects true immediately.
+    await router.navigate("/t/tenant-beta/settings/tools/web-search");
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("web-search-allow-provider-open-toggle"),
+      ).toBeChecked(),
+    );
+  });
+
+  it("fails closed while permissions are pending or return 503, and disables an open confirm dialog if downgraded to member (P2-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const settingsPutSpy = vi.fn();
+    let statusResponseMode: "pending" | "error" | "non-enterprise" | "member" =
+      "pending";
+    let resolvePendingStatus!: (value: unknown) => void;
+
+    runtime.server.on("GET", "/v0/web-search/backends", () =>
+      makeBackendPayload({ allowProviderOpen: false }),
+    );
+    runtime.server.on("PUT", "/v0/web-search/settings", settingsPutSpy);
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/enterprise/status", () => {
+      if (statusResponseMode === "pending") {
+        return new Promise((resolve) => {
+          resolvePendingStatus = resolve;
+        });
+      }
+      if (statusResponseMode === "error") {
+        return teamHubErrorResponse(503, "UNAVAILABLE", "Status 503");
+      }
+      if (statusResponseMode === "member") {
+        return {
+          enterprise_mode: true,
+          caller_role: "member" as const,
+          edition: "enterprise" as const,
+          organization: {
+            org_id: "org_northstar",
+            slug: "northstar",
+            name: "Northstar Org",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+          },
+          license: {
+            edition: "enterprise" as const,
+            state: "active" as const,
+            allow_admin_write: false,
+            allow_license_install: false,
+            modules: {
+              enterprise_rbac: true,
+              enterprise_sso: true,
+              enterprise_policy: true,
+              enterprise_audit: true,
+              enterprise_inference: true,
+            },
+          },
+        };
+      }
+      return teamHubErrorResponse(404, "ENTERPRISE_MODE_DISABLED", "Off");
+    });
+
+    const { queryClient } = renderWebSearchTool(runtime);
+    const toggle = await screen.findByTestId(
+      "web-search-allow-provider-open-toggle",
+    );
+
+    // 1. Pending permissions: switch and local controls remain disabled fail-closed.
+    expect(toggle).toBeDisabled();
+    expect(
+      screen.getByTestId("web-search-local-enabled-toggle"),
+    ).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 2. 503 error: stays fail-closed and shows permission error banner with Retry.
+    statusResponseMode = "error";
+    resolvePendingStatus(
+      teamHubErrorResponse(503, "UNAVAILABLE", "Status 503"),
+    );
+    expect(
+      await screen.findByTestId("web-search-permissions-error-notice"),
+    ).toBeVisible();
+    expect(toggle).toBeDisabled();
+
+    // 3. Recover to non-enterprise, open confirm dialog, then downgrade permission to member while dialog is open.
+    statusResponseMode = "non-enterprise";
+    fireEvent.click(
+      within(
+        screen.getByTestId("web-search-permissions-error-notice"),
+      ).getByRole("button", { name: "Retry" }),
+    );
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    fireEvent.click(toggle);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Allow third-party webpage reading fallback?",
+    });
+    const confirmBtn = within(dialog).getByRole("button", {
+      name: "Enable fallback",
+    });
+    expect(confirmBtn).toBeEnabled();
+
+    statusResponseMode = "member";
+    await queryClient.invalidateQueries({ queryKey: ["enterprise"] });
+    await waitFor(() => expect(confirmBtn).toBeDisabled());
+    fireEvent.click(confirmBtn);
+    expect(settingsPutSpy).not.toHaveBeenCalled();
   });
 });

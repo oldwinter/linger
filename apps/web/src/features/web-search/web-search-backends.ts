@@ -11,11 +11,16 @@ import type {
 /** Every web search query; a saved key or default refreshes all of them. */
 export const webSearchQueryKey = ["teamhub", "web-search"] as const;
 
+/** Prefix covering every tenant-scoped web search backends cache entry. */
+export const webSearchBackendsQueryKeyPrefix = [
+  ...webSearchQueryKey,
+  "backends",
+  "quota",
+] as const;
+
 export function webSearchBackendsQueryKey(tenantId?: string) {
   return [
-    ...webSearchQueryKey,
-    "backends",
-    "quota",
+    ...webSearchBackendsQueryKeyPrefix,
     tenantId && tenantId.trim().length > 0 ? tenantId : "__default__",
   ] as const;
 }

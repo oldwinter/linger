@@ -122,7 +122,8 @@ export function SettingsMcpPage() {
   );
   const creatingRef = useRef(false);
   const deletingRef = useRef(false);
-  const lastUrlOriginRef = useRef("");
+  const credentialOriginRef = useRef("");
+  const draftGenerationRef = useRef(0);
 
   const sharedQueryKey = tenantSharedMcpServersQueryKey(tenantId);
   const sharedQuery = useQuery({
@@ -185,8 +186,14 @@ export function SettingsMcpPage() {
     () => resolveEffectiveEnterpriseMcpPolicy(enterprisePolicyQuery.data),
     [enterprisePolicyQuery.data],
   );
-  const externalMcpDisabledByOrg = effectiveMcpPolicy.mode === "disabled";
+  const permissionsSettled =
+    enterpriseStatusQuery.isSuccess && enterprisePolicyQuery.isSuccess;
+  const permissionsError =
+    enterpriseStatusQuery.isError || enterprisePolicyQuery.isError;
+  const externalMcpDisabledByOrg =
+    enterprisePolicyQuery.isSuccess && effectiveMcpPolicy.mode === "disabled";
   const orgAllowedMcpPatterns =
+    enterprisePolicyQuery.isSuccess &&
     effectiveMcpPolicy.mode === "allowlist_only"
       ? effectiveMcpPolicy.allowedServers
       : [];
@@ -194,10 +201,16 @@ export function SettingsMcpPage() {
   const enterpriseModeActive = Boolean(
     enterpriseStatusQuery.data?.enterprise_mode,
   );
+  // Fail-closed: keep shared MCP writes disabled until both Enterprise status
+  // and security policy settle cleanly (and remain disabled on errors like 503).
   const canManageSharedMcp =
-    !enterpriseModeActive ||
-    canMutateEnterpriseConsole(enterpriseStatusQuery.data);
+    permissionsSettled &&
+    (!enterpriseModeActive ||
+      canMutateEnterpriseConsole(enterpriseStatusQuery.data));
   const canAddSharedServer = !externalMcpDisabledByOrg && canManageSharedMcp;
+  const agentEffectiveMcpPolicy = enterprisePolicyQuery.isSuccess
+    ? effectiveMcpPolicy
+    : ({ mode: "disabled", allowedServers: [] } as const);
 
   const invalidateShared = async () => {
     await Promise.all([
@@ -209,16 +222,23 @@ export function SettingsMcpPage() {
   };
 
   const createSharedMutation = useMutation({
-    mutationFn: (body: components["schemas"]["AgentMcpServerCreateRequest"]) =>
+    mutationFn: ({
+      body,
+    }: {
+      readonly body: components["schemas"]["AgentMcpServerCreateRequest"];
+      readonly generation: number;
+    }) =>
       teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/mcp-servers", {
           params: { path: { tenantId } },
           body,
         }),
       ),
-    onSuccess: async () => {
+    onSuccess: async (_created, variables) => {
       await invalidateShared();
-      resetAddForm();
+      if (variables.generation === draftGenerationRef.current) {
+        resetAddForm();
+      }
     },
     onSettled: () => {
       creatingRef.current = false;
@@ -241,15 +261,27 @@ export function SettingsMcpPage() {
     },
   });
 
+  function clearHttpCredentials() {
+    setBearerToken("");
+    credentialOriginRef.current = "";
+  }
+
+  function openAddForm() {
+    draftGenerationRef.current += 1;
+    setValidationError(null);
+    createSharedMutation.reset();
+    setShowAddForm(true);
+  }
+
   function resetAddForm() {
+    draftGenerationRef.current += 1;
     setName("");
     setTransport("streamable_http");
     setUrl("");
-    setBearerToken("");
+    clearHttpCredentials();
     setCommand("uvx");
     setArgsList([]);
     setValidationError(null);
-    lastUrlOriginRef.current = "";
     createSharedMutation.reset();
     setShowAddForm(false);
   }
@@ -274,35 +306,36 @@ export function SettingsMcpPage() {
 
   function handleTransportChange(nextTransport: AgentMcpTransport) {
     if (nextTransport !== transport) {
-      // Clear entered credentials when switching transport so tokens never leak
-      // across server configurations.
-      setBearerToken("");
-      lastUrlOriginRef.current = "";
+      // Clear entered credentials (and Stdio args when switching to/from Stdio)
+      // so secrets never leak across server configurations.
+      clearHttpCredentials();
+      if (transport === "stdio" || nextTransport === "stdio") {
+        setArgsList([]);
+      }
       setValidationError(null);
     }
     setTransport(nextTransport);
   }
 
+  function handleBearerTokenChange(nextToken: string) {
+    setBearerToken(nextToken);
+    credentialOriginRef.current = nextToken ? extractUrlOrigin(url) : "";
+  }
+
   function handleUrlChange(nextUrl: string) {
+    const prevOrigin = extractUrlOrigin(url);
+    const boundOrigin = credentialOriginRef.current || prevOrigin;
     const nextOrigin = extractUrlOrigin(nextUrl);
-    if (
-      lastUrlOriginRef.current &&
-      nextOrigin !== lastUrlOriginRef.current &&
-      bearerToken
-    ) {
-      setBearerToken("");
-    }
-    if (nextOrigin) {
-      lastUrlOriginRef.current = nextOrigin;
-    } else if (!nextUrl.trim()) {
-      lastUrlOriginRef.current = "";
+    if (bearerToken && boundOrigin && nextOrigin !== boundOrigin) {
+      clearHttpCredentials();
     }
     setUrl(nextUrl);
   }
 
   function handleCommandChange(nextCommand: string) {
     if (nextCommand !== command) {
-      setBearerToken("");
+      setArgsList([]);
+      clearHttpCredentials();
       setValidationError(null);
     }
     setCommand(nextCommand);
@@ -346,11 +379,14 @@ export function SettingsMcpPage() {
       setValidationError(null);
       creatingRef.current = true;
       createSharedMutation.mutate({
-        name: nameResult.value,
-        transport: "stdio",
-        command: trimmedCmd,
-        args,
-        enabled: true,
+        body: {
+          name: nameResult.value,
+          transport: "stdio",
+          command: trimmedCmd,
+          args,
+          enabled: true,
+        },
+        generation: draftGenerationRef.current,
       });
       return;
     }
@@ -385,11 +421,14 @@ export function SettingsMcpPage() {
     setValidationError(null);
     creatingRef.current = true;
     createSharedMutation.mutate({
-      name: nameResult.value,
-      transport,
-      url: urlResult.value,
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      enabled: true,
+      body: {
+        name: nameResult.value,
+        transport,
+        url: urlResult.value,
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        enabled: true,
+      },
+      generation: draftGenerationRef.current,
     });
   }
 
@@ -418,12 +457,12 @@ export function SettingsMcpPage() {
         activeTab === "shared" && canAddSharedServer ? (
           <Button
             data-testid="mcp-add-shared-btn"
+            disabled={showAddForm && createSharedMutation.isPending}
             onClick={() => {
               if (showAddForm) {
-                resetAddForm();
+                if (!createSharedMutation.isPending) resetAddForm();
               } else {
-                setValidationError(null);
-                setShowAddForm(true);
+                openAddForm();
               }
             }}
             size="compact"
@@ -486,7 +525,36 @@ export function SettingsMcpPage() {
         </div>
       ) : null}
 
-      {activeTab === "shared" && !canManageSharedMcp ? (
+      {permissionsError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-4 py-3 text-xs leading-5 text-(--app-status-warning-text)"
+          data-testid="mcp-permissions-error-notice"
+          role="alert"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon
+              className="mt-0.5 shrink-0"
+              icon={ShieldAlertIcon}
+              size={15}
+            />
+            <span>{t(tm.mcpPermissionsErrorNotice)}</span>
+          </div>
+          <Button
+            onClick={() => {
+              void enterpriseStatusQuery.refetch();
+              void enterprisePolicyQuery.refetch();
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={RefreshIcon} size={13} />
+            {t(commonMessages.retry)}
+          </Button>
+        </div>
+      ) : activeTab === "shared" &&
+        permissionsSettled &&
+        !canManageSharedMcp ? (
         <div
           className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/45 px-4 py-3 text-xs leading-5 text-muted-foreground"
           data-testid="mcp-shared-readonly-notice"
@@ -709,7 +777,7 @@ export function SettingsMcpPage() {
                           className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           id={`${formId}-token`}
                           onChange={(event) =>
-                            setBearerToken(event.target.value)
+                            handleBearerTokenChange(event.target.value)
                           }
                           placeholder={t(tm.mcpBearerTokenPlaceholder)}
                           type="password"
@@ -943,7 +1011,7 @@ export function SettingsMcpPage() {
                 <div className="rounded-2xl bg-card p-4 shadow-outline">
                   <AgentMcpServersSection
                     agentId={selectedAgentId}
-                    enterpriseMcpPolicy={effectiveMcpPolicy}
+                    enterpriseMcpPolicy={agentEffectiveMcpPolicy}
                     key={selectedAgentId}
                     tenantId={tenantId}
                   />
@@ -956,6 +1024,7 @@ export function SettingsMcpPage() {
 
       {pendingDelete ? (
         <ConfirmDialog
+          confirmDisabled={!canManageSharedMcp}
           confirmLabel={
             deleteSharedMutation.isPending
               ? t(tm.mcpDeletingAction)
@@ -966,9 +1035,13 @@ export function SettingsMcpPage() {
             name: pendingDelete.name,
           })}
           error={
-            deleteSharedMutation.error instanceof Error
-              ? deleteSharedMutation.error.message
-              : null
+            !canManageSharedMcp
+              ? permissionsError
+                ? t(tm.mcpPermissionsErrorNotice)
+                : t(tm.mcpReadOnlyAdminNotice)
+              : deleteSharedMutation.error instanceof Error
+                ? deleteSharedMutation.error.message
+                : null
           }
           onCancel={() => {
             if (!deleteSharedMutation.isPending) {
@@ -977,7 +1050,13 @@ export function SettingsMcpPage() {
             }
           }}
           onConfirm={() => {
-            if (deletingRef.current || deleteSharedMutation.isPending) return;
+            if (
+              !canManageSharedMcp ||
+              deletingRef.current ||
+              deleteSharedMutation.isPending
+            ) {
+              return;
+            }
             deletingRef.current = true;
             deleteSharedMutation.mutate(pendingDelete.mcp_server_id);
           }}

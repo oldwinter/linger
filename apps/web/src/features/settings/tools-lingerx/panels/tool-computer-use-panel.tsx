@@ -71,19 +71,24 @@ export function ToolComputerUsePanel() {
   const isMac = computer?.platform === "darwin";
 
   const thisComputerId = desktop?.status?.computerId;
+  const desktopSettled = Boolean(desktop?.settled);
   const hasThisComputerInInventory = Boolean(
     thisComputerId &&
     activeComputer.computers.some(
       (entry) => entry.computer_id === thisComputerId,
     ),
   );
-  // Point & Chat controls operate exclusively on the local desktop host. Never
-  // mount the interactive card when inspecting a remote computer.
-  const isThisDesktopComputer = Boolean(
+  // Point & Chat controls operate exclusively on the local desktop host.
+  // Mount the interactive card ONLY when inventory and desktop status have both
+  // settled cleanly and the selected computer explicitly matches this host.
+  const isResolvedLocalDesktopComputer = Boolean(
     inDesktop &&
-    (!computer ||
-      (thisComputerId !== undefined &&
-        computer.computer_id === thisComputerId)),
+    desktopSettled &&
+    !activeComputer.isLoading &&
+    !activeComputer.isError &&
+    thisComputerId !== undefined &&
+    computer !== undefined &&
+    computer.computer_id === thisComputerId,
   );
 
   const macPermissions = useQuery({
@@ -360,43 +365,71 @@ export function ToolComputerUsePanel() {
         </>
       )}
 
-      {isThisDesktopComputer ? (
+      {isResolvedLocalDesktopComputer ? (
         <PointChatSettingsCard />
       ) : (
         <SettingsSection title={t(tm.computerUsePointChatTitle)}>
           <SettingsCard divided={false}>
-            <div
-              className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs leading-5 text-muted-foreground"
-              data-testid={
-                inDesktop
-                  ? "tool-computer-use-point-chat-remote-note"
-                  : "tool-computer-use-point-chat-web-note"
-              }
-            >
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            {!inDesktop ? (
+              <div
+                className="flex items-start gap-2.5 px-4 py-4 text-xs leading-5 text-muted-foreground"
+                data-testid="tool-computer-use-point-chat-web-note"
+              >
                 <Icon
                   className="mt-0.5 shrink-0"
                   icon={InformationCircleIcon}
                   size={15}
                 />
-                <span>
-                  {inDesktop
-                    ? t(tm.computerUsePointChatRemoteNote)
-                    : t(tm.computerUsePointChatWebNote)}
-                </span>
+                <span>{t(tm.computerUsePointChatWebNote)}</span>
               </div>
-              {inDesktop && thisComputerId && hasThisComputerInInventory ? (
-                <Button
-                  data-testid="tool-computer-use-switch-local-btn"
-                  onClick={() => activeComputer.selectComputer(thisComputerId)}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {t(tm.computerUseSwitchToThisComputer)}
-                </Button>
-              ) : null}
-            </div>
+            ) : activeComputer.isLoading || !desktopSettled ? (
+              <p
+                className="px-4 py-4 text-xs text-muted-foreground"
+                data-testid="tool-computer-use-point-chat-loading"
+                role="status"
+              >
+                {t(tm.computerUsePointChatLoading)}
+              </p>
+            ) : activeComputer.isError ? (
+              <div
+                className="flex items-start gap-2.5 px-4 py-4 text-xs leading-5 text-muted-foreground"
+                data-testid="tool-computer-use-point-chat-error-note"
+              >
+                <Icon
+                  className="mt-0.5 shrink-0"
+                  icon={InformationCircleIcon}
+                  size={15}
+                />
+                <span>{t(tm.computerUsePointChatUnavailableError)}</span>
+              </div>
+            ) : (
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs leading-5 text-muted-foreground"
+                data-testid="tool-computer-use-point-chat-remote-note"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  <Icon
+                    className="mt-0.5 shrink-0"
+                    icon={InformationCircleIcon}
+                    size={15}
+                  />
+                  <span>{t(tm.computerUsePointChatRemoteNote)}</span>
+                </div>
+                {thisComputerId && hasThisComputerInInventory ? (
+                  <Button
+                    data-testid="tool-computer-use-switch-local-btn"
+                    onClick={() =>
+                      activeComputer.selectComputer(thisComputerId)
+                    }
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(tm.computerUseSwitchToThisComputer)}
+                  </Button>
+                ) : null}
+              </div>
+            )}
           </SettingsCard>
         </SettingsSection>
       )}

@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { ToolBrowserPanel } from "./panels/tool-browser-panel";
 
@@ -111,6 +112,32 @@ describe("ToolBrowserPanel", () => {
 
     expect(
       await screen.findByText("No active website authorizations."),
+    ).toBeVisible();
+  });
+
+  it("shows explicit error and retry when connected computers fail to load instead of fake empty state (P2-11)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let shouldFail = true;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => {
+      if (shouldFail) {
+        return teamHubErrorResponse(500, "INTERNAL_ERROR", "Computers down");
+      }
+      return { items: [] };
+    });
+    runtime.server.on("GET", "/v0/web-search/site-authorizations", () => ({
+      items: [],
+    }));
+
+    renderBrowserTool(runtime);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load connected computers.",
+    );
+    expect(screen.queryByText(/No Local Computers connected/u)).toBeNull();
+
+    shouldFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText(/No Local Computers connected/u),
     ).toBeVisible();
   });
 });

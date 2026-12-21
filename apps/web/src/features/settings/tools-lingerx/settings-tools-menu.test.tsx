@@ -335,6 +335,27 @@ describe("Settings Extensions & Tools two-level navigation", () => {
     expect(isSearchPlaceVisibleInSimpleMode("tools")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("tools-web-search")).toBe(false);
     expect(isSearchPlaceVisibleInSimpleMode("models")).toBe(true);
+
+    // Even when collapsing from a deep-linked expert page (/settings/mcp or /settings/tools/web-search),
+    // search in collapsed Simple Mode never leaks MCP, Skills, Tools, or sub-tools.
+    cleanup();
+    renderToolsSettings("/t/tenant-northstar/settings/tools/web-search", {
+      simple: true,
+    });
+    const collapsedToggle = await screen.findByTestId(
+      "simple-settings-toggle-expert",
+    );
+    fireEvent.click(collapsedToggle);
+    const collapsedSearchBox = screen.getByRole("searchbox", {
+      name: "Find settings",
+    });
+    const collapsedNav = screen.getByRole("navigation", {
+      name: "Settings sections",
+    });
+    for (const leakedQuery of ["mcp", "skill", "tools", "Tavily"]) {
+      fireEvent.change(collapsedSearchBox, { target: { value: leakedQuery } });
+      expect(within(collapsedNav).queryByRole("link")).toBeNull();
+    }
   });
 
   it("supports Pinyin queries and ArrowDown/ArrowUp/Enter keyboard selection in Settings search while guarding IME (P2-9)", async () => {
