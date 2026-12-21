@@ -1291,4 +1291,191 @@ describe("trace-builder", () => {
     expect(dupSpans[1]?.endedAtMs).toBeUndefined();
     expect(repeated.totals.toolCount).toBe(2);
   });
+
+  it("expands dual Antigravity PLANNER_RESPONSE tool calls with per-block call_activity_ids into exactly 2 tool spans (P1-2)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const act1 = "activity-agy-hash-0001";
+    const act2 = "activity-agy-hash-0002";
+
+    const trace = buildRunTraceView({
+      traceId: "run-planner-dual",
+      roomId: "room-1",
+      agentName: "Antigravity",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg-1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: act1,
+            kind: "read",
+            title: "view_file",
+          },
+        },
+        {
+          event_ordinal: "2",
+          segment_id: "seg-1",
+          created_at: new Date(start + 150).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: act1,
+            outcome: "succeeded",
+          },
+        },
+        {
+          event_ordinal: "3",
+          segment_id: "seg-1",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: act2,
+            kind: "command",
+            title: "run_command",
+          },
+        },
+        {
+          event_ordinal: "4",
+          segment_id: "seg-1",
+          created_at: new Date(start + 350).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: act2,
+            outcome: "succeeded",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "antigravity",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "PLANNER_RESPONSE",
+            tool_call_id: "agy_call_1",
+            call_activity_ids: [
+              { call_id: "agy_call_1", activity_id: act1 },
+              { call_id: "agy_call_2", activity_id: act2 },
+            ],
+            native_record: {
+              type: "PLANNER_RESPONSE",
+              tool_calls: [
+                {
+                  id: "agy_call_1",
+                  name: "view_file",
+                  args: { path: '"README.md"' },
+                },
+                {
+                  id: "agy_call_2",
+                  name: "run_command",
+                  args: { cmd: '"pnpm test"' },
+                },
+              ],
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 150).toISOString(),
+            category: "tool_result",
+            native_type: "TOOL_RESULT",
+            tool_call_id: "agy_call_1",
+            activity_id: act1,
+            tool_name: "view_file",
+            native_record: { payload: { output: "readme" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 3,
+            timestamp: new Date(start + 350).toISOString(),
+            category: "tool_result",
+            native_type: "TOOL_RESULT",
+            tool_call_id: "agy_call_2",
+            activity_id: act2,
+            tool_name: "run_command",
+            native_record: { payload: { output: "ok" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(2);
+    expect(toolSpans.map((s) => s.id)).toEqual([
+      "native-tool:agy_call_1#1",
+      "native-tool:agy_call_2#1",
+    ]);
+    expect(toolSpans[0]?.metadata?.activityId).toBe(act1);
+    expect(toolSpans[1]?.metadata?.activityId).toBe(act2);
+    expect(trace.totals.toolCount).toBe(2);
+  });
+
+  it("scans 64 KiB deeply nested arrays linearly without O(n^2) copying or leaks (P1-4)", () => {
+    const deepEmpty = "log: " + "[".repeat(32_768) + "]".repeat(32_768);
+    const deepWithJson =
+      "log: " +
+      "[".repeat(16_384) +
+      '{"room_id":"deep-room-1","cookie":"deep-cookie-1","safe":"ok"}' +
+      "]".repeat(16_384);
+    const brokenOuter =
+      'log: {"outer": unquoted_broken, "nested": {"room_id":"nested-room-9","cookie":"nested-cookie-9","th_svc_inner9":"val9"}}';
+
+    const startedAt = performance.now();
+    const trace = buildRunTraceView({
+      traceId: "run-deep-arrays",
+      roomId: "room-deep",
+      agentName: "Builder",
+      runStatus: "completed",
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "call-deep-1",
+            tool_name: "shell",
+            native_record: { payload: { arguments: deepEmpty } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "call-deep-1",
+            tool_name: "shell",
+            native_record: {
+              payload: { output: deepWithJson, extra: brokenOuter },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+    const exported = buildExportableTraceJson(trace, {
+      includeIdentifiers: false,
+    });
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(exported.safety.credentials_redacted).toBe(true);
+    const serialized = JSON.stringify(exported);
+    expect(serialized).not.toContain("deep-room-1");
+    expect(serialized).not.toContain("deep-cookie-1");
+    expect(serialized).not.toContain("nested-room-9");
+    expect(serialized).not.toContain("nested-cookie-9");
+    expect(serialized).not.toContain("th_svc_inner9");
+    expect(serialized).not.toContain("val9");
+  });
 });

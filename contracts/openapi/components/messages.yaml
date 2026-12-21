@@ -545,6 +545,14 @@ components:
           maxLength: 256
           description: >-
             Canonical published runtime presentation activity_id correlated with this native tool record when available.
+        call_activity_ids:
+          type: array
+          maxItems: 256
+          description: >-
+            Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs
+            for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages).
+          items:
+            $ref: "#/components/schemas/MessageActivityCallActivityId"
         tool_name:
           type: string
           minLength: 1
@@ -565,6 +573,22 @@ components:
           maxItems: 1024
           items:
             $ref: "#/components/schemas/MessageActivityRedactedField"
+    MessageActivityCallActivityId:
+      type: object
+      additionalProperties: false
+      required: [call_id, activity_id]
+      description: >-
+        Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime
+        presentation activity ID.
+      properties:
+        call_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        activity_id:
+          type: string
+          minLength: 1
+          maxLength: 256
     MessageActivityRedactedField:
       type: object
       additionalProperties: false

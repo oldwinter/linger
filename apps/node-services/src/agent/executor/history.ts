@@ -196,8 +196,12 @@ const redactHistoryRecord = (
     0,
     added,
   );
+  const sanitizedExisting = record.redactedFields.map((field) => ({
+    ...field,
+    path: sanitizeRedactedFieldPath(field.path),
+  }));
   const redactedFields = deduplicateRedactions([
-    ...record.redactedFields,
+    ...sanitizedExisting,
     ...added,
   ]);
   const byteCount = Buffer.byteLength(JSON.stringify(value));
@@ -351,21 +355,23 @@ const MAX_EMBEDDED_JSON_BUDGET_CHARS = 1024 * 1024;
 interface EmbeddedJsonCandidate {
   readonly start: number;
   readonly end: number;
-  readonly children: EmbeddedJsonCandidate[];
+  readonly childStart: number;
 }
 
 interface EmbeddedJsonScanFrame {
   readonly kind: "{" | "[";
   readonly pos: number;
+  readonly candidateStart: number;
   firstNonWs: string;
   hasColon: boolean;
   valid: boolean;
-  children: EmbeddedJsonCandidate[];
 }
 
+// Strictly O(n) append-only post-order flat-index stack scanner with zero
+// per-frame child copying and inner-candidate fallback (P1-4).
 const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
   const stack: EmbeddedJsonScanFrame[] = [];
-  const top: EmbeddedJsonCandidate[] = [];
+  const candidates: EmbeddedJsonCandidate[] = [];
   let inString = false;
   let escape = false;
 
@@ -398,10 +404,10 @@ const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
       stack.push({
         kind: ch,
         pos: i,
+        candidateStart: candidates.length,
         firstNonWs: "",
         hasColon: false,
         valid: true,
-        children: [],
       });
       continue;
     }
@@ -409,12 +415,12 @@ const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
       const frame = stack[stack.length - 1];
       if (frame && frame.kind === "{") {
         stack.pop();
-        const target =
-          stack.length > 0 ? stack[stack.length - 1]!.children : top;
         if (frame.valid && frame.firstNonWs === '"' && frame.hasColon) {
-          target.push({ start: frame.pos, end: i, children: frame.children });
-        } else if (frame.children.length > 0) {
-          target.push(...frame.children);
+          candidates.push({
+            start: frame.pos,
+            end: i,
+            childStart: frame.candidateStart,
+          });
         }
       }
       continue;
@@ -423,11 +429,6 @@ const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
       const frame = stack[stack.length - 1];
       if (frame && frame.kind === "[") {
         stack.pop();
-        if (frame.children.length > 0) {
-          const target =
-            stack.length > 0 ? stack[stack.length - 1]!.children : top;
-          target.push(...frame.children);
-        }
       }
       continue;
     }
@@ -441,13 +442,7 @@ const findEmbeddedJsonCandidates = (text: string): EmbeddedJsonCandidate[] => {
       if (frame && frame.firstNonWs === "") frame.firstNonWs = ch;
     }
   }
-  for (const frame of stack) {
-    if (frame.children.length > 0) top.push(...frame.children);
-  }
-  if (top.length > 1) {
-    top.sort((a, b) => a.start - b.start);
-  }
-  return top;
+  return candidates;
 };
 
 const redactEmbeddedJsonValue = (value: unknown, depth: number): unknown => {
@@ -586,44 +581,59 @@ const redactString = (value: string, jsonDepth = 0): string => {
   let parsedChars = 0;
   let budgetExceeded = false;
 
-  const process = (list: readonly EmbeddedJsonCandidate[]): void => {
-    for (const cand of list) {
-      if (budgetExceeded) return;
-      if (cand.start < cursor) continue;
-      const sliceLen = cand.end + 1 - cand.start;
-      if (
-        fragments >= MAX_EMBEDDED_JSON_FRAGMENTS ||
-        attempts >= MAX_EMBEDDED_JSON_ATTEMPTS ||
-        parsedChars + sliceLen > MAX_EMBEDDED_JSON_BUDGET_CHARS
-      ) {
-        out += work.slice(cursor, cand.start);
-        out += "\n...[TRUNCATED]";
-        cursor = work.length;
-        budgetExceeded = true;
-        return;
-      }
-      attempts += 1;
-      parsedChars += sliceLen;
-      try {
-        const parsed: unknown = JSON.parse(
-          work.slice(cand.start, cand.end + 1),
-        );
-        if (parsed && typeof parsed === "object") {
-          out += work.slice(cursor, cand.start);
-          out += JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
-          cursor = cand.end + 1;
-          fragments += 1;
-          continue;
-        }
-      } catch {
-        // Fall back to balanced child objects.
-      }
-      if (cand.children.length > 0) {
-        process(cand.children);
-      }
+  const workStack: number[] = [];
+  const pushDirectRange = (lo: number, hi: number): void => {
+    for (let k = hi; k >= lo; ) {
+      workStack.push(k);
+      k = candidates[k]!.childStart - 1;
     }
   };
-  process(candidates);
+  pushDirectRange(0, candidates.length - 1);
+
+  while (workStack.length > 0) {
+    const idx = workStack.pop()!;
+    const cand = candidates[idx]!;
+    if (cand.start < cursor) continue;
+    const sliceLen = cand.end + 1 - cand.start;
+    if (
+      fragments >= MAX_EMBEDDED_JSON_FRAGMENTS ||
+      attempts >= MAX_EMBEDDED_JSON_ATTEMPTS ||
+      parsedChars + sliceLen > MAX_EMBEDDED_JSON_BUDGET_CHARS
+    ) {
+      if (
+        fragments < MAX_EMBEDDED_JSON_FRAGMENTS &&
+        attempts < MAX_EMBEDDED_JSON_ATTEMPTS &&
+        sliceLen > MAX_EMBEDDED_JSON_BUDGET_CHARS &&
+        cand.childStart < idx
+      ) {
+        attempts += 1;
+        pushDirectRange(cand.childStart, idx - 1);
+        continue;
+      }
+      out += work.slice(cursor, cand.start);
+      out += "\n...[TRUNCATED]";
+      cursor = work.length;
+      budgetExceeded = true;
+      break;
+    }
+    attempts += 1;
+    parsedChars += sliceLen;
+    try {
+      const parsed: unknown = JSON.parse(work.slice(cand.start, cand.end + 1));
+      if (parsed && typeof parsed === "object") {
+        out += work.slice(cursor, cand.start);
+        out += JSON.stringify(redactEmbeddedJsonValue(parsed, jsonDepth + 1));
+        cursor = cand.end + 1;
+        fragments += 1;
+        continue;
+      }
+    } catch {
+      // Malformed outer brace slice; descend into direct children if any.
+    }
+    if (cand.childStart < idx) {
+      pushDirectRange(cand.childStart, idx - 1);
+    }
+  }
   const combined =
     cursor === 0 && !budgetExceeded
       ? work
@@ -631,6 +641,46 @@ const redactString = (value: string, jsonDepth = 0): string => {
         ? out
         : out + work.slice(cursor);
   return redactPlainString(combined);
+};
+
+const DYNAMIC_SECRET_SEGMENT_RE =
+  /(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{1,}|(?:sk-[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16})|\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b|\b(?:Bearer|Basic)\s+\S+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/iu;
+
+// Scrubs incoming JSON Pointer paths segment by segment so legacy Daemons
+// cannot leak dynamic secret keys through redacted_fields[].path (P0-1).
+const sanitizeRedactedFieldPath = (rawPath: string): string => {
+  if (!rawPath) return "";
+  if (!rawPath.startsWith("/")) {
+    const sanitized = redactPlainString(rawPath);
+    if (
+      DYNAMIC_SECRET_SEGMENT_RE.test(rawPath) ||
+      (sanitized !== rawPath &&
+        (sanitized.includes("[REDACTED]") ||
+          sanitized.includes("[REDACTED_PRIVATE_KEY]")))
+    ) {
+      return "[REDACTED]";
+    }
+    return manifestPath(sanitized);
+  }
+  const segments = rawPath.slice(1).split("/");
+  const rebuilt = segments
+    .map((segment) => {
+      const unescaped = segment.replaceAll("~1", "/").replaceAll("~0", "~");
+      if (DYNAMIC_SECRET_SEGMENT_RE.test(unescaped)) {
+        return "[REDACTED]";
+      }
+      const sanitized = redactPlainString(unescaped);
+      if (
+        sanitized !== unescaped &&
+        (sanitized.includes("[REDACTED]") ||
+          sanitized.includes("[REDACTED_PRIVATE_KEY]"))
+      ) {
+        return "[REDACTED]";
+      }
+      return escapeJsonPointer(sanitized);
+    })
+    .join("/");
+  return manifestPath(`/${rebuilt}`);
 };
 
 const deduplicateRedactions = (

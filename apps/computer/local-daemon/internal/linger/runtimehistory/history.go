@@ -600,23 +600,26 @@ func sanitizeString(value, home, pointer string, redactions *[]RedactedField) st
 }
 
 type embeddedJSONCandidate struct {
-	start    int
-	end      int
-	children []embeddedJSONCandidate
+	start      int
+	end        int
+	childStart int
 }
 
 type embeddedJSONScanFrame struct {
-	kind       byte
-	pos        int
-	firstNonWs byte
-	hasColon   bool
-	valid      bool
-	children   []embeddedJSONCandidate
+	kind           byte
+	pos            int
+	candidateStart int
+	firstNonWs     byte
+	hasColon       bool
+	valid          bool
 }
 
+// findEmbeddedJSONCandidates performs a strictly O(n) append-only post-order
+// flat-index stack scan with zero per-frame child copying and inner-candidate
+// fallback (P1-4).
 func findEmbeddedJSONCandidates(text string) []embeddedJSONCandidate {
 	var stack []embeddedJSONScanFrame
-	var top []embeddedJSONCandidate
+	var candidates []embeddedJSONCandidate
 	inString := false
 	escape := false
 	for i := 0; i < len(text); i++ {
@@ -649,37 +652,27 @@ func findEmbeddedJSONCandidates(text string) []embeddedJSONCandidate {
 			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
 				stack[len(stack)-1].firstNonWs = ch
 			}
-			stack = append(stack, embeddedJSONScanFrame{kind: ch, pos: i, valid: true})
+			stack = append(stack, embeddedJSONScanFrame{
+				kind:           ch,
+				pos:            i,
+				candidateStart: len(candidates),
+				valid:          true,
+			})
 		case '}':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
 				frame := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				if frame.valid && frame.firstNonWs == '"' && frame.hasColon {
-					cand := embeddedJSONCandidate{start: frame.pos, end: i, children: frame.children}
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, cand)
-					} else {
-						top = append(top, cand)
-					}
-				} else if len(frame.children) > 0 {
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
-					} else {
-						top = append(top, frame.children...)
-					}
+					candidates = append(candidates, embeddedJSONCandidate{
+						start:      frame.pos,
+						end:        i,
+						childStart: frame.candidateStart,
+					})
 				}
 			}
 		case ']':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
-				frame := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if len(frame.children) > 0 {
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
-					} else {
-						top = append(top, frame.children...)
-					}
-				}
 			}
 		case ':':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
@@ -692,15 +685,7 @@ func findEmbeddedJSONCandidates(text string) []embeddedJSONCandidate {
 			}
 		}
 	}
-	for _, frame := range stack {
-		if len(frame.children) > 0 {
-			top = append(top, frame.children...)
-		}
-	}
-	if len(top) > 1 {
-		sort.Slice(top, func(i, j int) bool { return top[i].start < top[j].start })
-	}
-	return top
+	return candidates
 }
 
 func sanitizeEmbeddedJSONFragments(value string, roots []string, depth int) (string, bool) {
@@ -743,44 +728,57 @@ func sanitizeEmbeddedJSONFragments(value string, roots []string, depth int) (str
 	parsedBytes := 0
 	budgetExceeded := false
 
-	var process func(list []embeddedJSONCandidate)
-	process = func(list []embeddedJSONCandidate) {
-		for _, cand := range list {
-			if budgetExceeded {
-				return
-			}
-			if cand.start < cursor {
-				continue
-			}
-			sliceLen := cand.end + 1 - cand.start
-			if fragments >= maxEmbeddedJSONFragments ||
-				attempts >= maxEmbeddedJSONAttempts ||
-				parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
-				out.WriteString(work[cursor:cand.start])
-				out.WriteString("\n...[TRUNCATED]")
-				cursor = len(work)
-				budgetExceeded = true
-				return
-			}
-			attempts++
-			parsedBytes += sliceLen
-			var parsed any
-			if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
-				redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
-				if encoded, err := json.Marshal(redacted); err == nil {
-					out.WriteString(work[cursor:cand.start])
-					out.Write(encoded)
-					cursor = cand.end + 1
-					fragments++
-					continue
-				}
-			}
-			if len(cand.children) > 0 {
-				process(cand.children)
-			}
+	workStack := make([]int, 0, 16)
+	pushDirectRange := func(lo, hi int) {
+		for k := hi; k >= lo; {
+			workStack = append(workStack, k)
+			k = candidates[k].childStart - 1
 		}
 	}
-	process(candidates)
+	pushDirectRange(0, len(candidates)-1)
+
+	for len(workStack) > 0 {
+		idx := workStack[len(workStack)-1]
+		workStack = workStack[:len(workStack)-1]
+		cand := candidates[idx]
+		if cand.start < cursor {
+			continue
+		}
+		sliceLen := cand.end + 1 - cand.start
+		if fragments >= maxEmbeddedJSONFragments ||
+			attempts >= maxEmbeddedJSONAttempts ||
+			parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
+			if fragments < maxEmbeddedJSONFragments &&
+				attempts < maxEmbeddedJSONAttempts &&
+				sliceLen > maxEmbeddedJSONBudgetBytes &&
+				cand.childStart < idx {
+				attempts++
+				pushDirectRange(cand.childStart, idx-1)
+				continue
+			}
+			out.WriteString(work[cursor:cand.start])
+			out.WriteString("\n...[TRUNCATED]")
+			cursor = len(work)
+			budgetExceeded = true
+			break
+		}
+		attempts++
+		parsedBytes += sliceLen
+		var parsed any
+		if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
+			redacted := sanitizeEmbeddedJSONValue(parsed, roots, depth+1)
+			if encoded, err := json.Marshal(redacted); err == nil {
+				out.WriteString(work[cursor:cand.start])
+				out.Write(encoded)
+				cursor = cand.end + 1
+				fragments++
+				continue
+			}
+		}
+		if cand.childStart < idx {
+			pushDirectRange(cand.childStart, idx-1)
+		}
+	}
 	if cursor == 0 && !budgetExceeded {
 		return work, false
 	}

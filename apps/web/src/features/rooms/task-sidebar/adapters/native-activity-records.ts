@@ -116,6 +116,47 @@ function contentBlockCategory(type: unknown): HistoryCategory | undefined {
   }
 }
 
+function buildCallActivityQueues(
+  record: TeamHubMessageActivityRecord,
+): Map<string, string[]> {
+  const queues = new Map<string, string[]>();
+  const correlations = record.call_activity_ids;
+  if (!Array.isArray(correlations) || correlations.length === 0) {
+    return queues;
+  }
+  for (const item of correlations) {
+    if (!item?.call_id || !item?.activity_id) continue;
+    const list = queues.get(item.call_id);
+    if (list) {
+      list.push(item.activity_id);
+    } else {
+      queues.set(item.call_id, [item.activity_id]);
+    }
+  }
+  return queues;
+}
+
+function takeCorrelatedActivityId(
+  record: TeamHubMessageActivityRecord,
+  callId: string | undefined,
+  queues: Map<string, string[]>,
+): string | undefined {
+  if (callId) {
+    const queue = queues.get(callId);
+    if (queue && queue.length > 0) {
+      return queue.shift();
+    }
+  }
+  if (
+    (!record.call_activity_ids || record.call_activity_ids.length === 0) &&
+    callId &&
+    callId === record.tool_call_id
+  ) {
+    return record.activity_id;
+  }
+  return undefined;
+}
+
 function contentBlockRecords(
   record: TeamHubMessageActivityRecord,
 ): TeamHubMessageActivityRecord[] {
@@ -128,17 +169,28 @@ function contentBlockRecords(
   const blocks = messageContentBlocks(record);
   if (!blocks) return [record];
   const message = asObject(native!.message)!;
+  const activityQueues = buildCallActivityQueues(record);
   return blocks.flatMap((block) => {
     const category = contentBlockCategory(block.type);
     if (!category) return [];
-    const callId = stringValue(
-      category === "tool_result" ? (block.tool_use_id ?? block.id) : block.id,
-    );
+    const isToolBlock = category === "tool_call" || category === "tool_result";
+    const callId = isToolBlock
+      ? stringValue(
+          category === "tool_result"
+            ? (block.tool_use_id ?? block.id)
+            : block.id,
+        )
+      : undefined;
+    const blockActivityId = isToolBlock
+      ? takeCorrelatedActivityId(record, callId, activityQueues)
+      : undefined;
     return [
       {
         ...record,
         category,
         tool_call_id: callId,
+        activity_id: blockActivityId,
+        call_activity_ids: undefined,
         tool_name:
           stringValue(block.name) ??
           (callId && callId === record.tool_call_id
@@ -165,25 +217,35 @@ function antigravityPlannerRecords(
       category: "message",
       role: "assistant",
       tool_call_id: undefined,
+      activity_id: undefined,
+      call_activity_ids: undefined,
       tool_name: undefined,
       native_record: base,
     });
   }
   if (Array.isArray(rawToolCalls)) {
     const { content: _content, ...toolBase } = base;
+    const activityQueues = buildCallActivityQueues(record);
     for (let toolIndex = 0; toolIndex < rawToolCalls.length; toolIndex += 1) {
       const call = asObject(rawToolCalls[toolIndex]);
       if (!call) continue;
       const name = stringValue(call.name);
       const rawArgs = asObject(call.args);
       const args = rawArgs ? decodeAntigravityArgs(rawArgs) : undefined;
+      const rawCallId = stringValue(call.id);
+      const blockActivityId = takeCorrelatedActivityId(
+        record,
+        rawCallId,
+        activityQueues,
+      );
       result.push({
         ...record,
         category: "tool_call",
         role: "assistant",
         tool_call_id:
-          stringValue(call.id) ??
-          `antigravity-tool-${record.ordinal}-${toolIndex}`,
+          rawCallId ?? `antigravity-tool-${record.ordinal}-${toolIndex}`,
+        activity_id: blockActivityId,
+        call_activity_ids: undefined,
         tool_name: name,
         native_record: {
           ...toolBase,

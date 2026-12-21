@@ -479,10 +479,36 @@ export function DebugPanelDrawer() {
   const refetchTargetRunStatus = targetRunStatusQuery.refetch;
   const hadActiveTargetKeyRef = useRef<string | null>(null);
   const terminalRefetchedKeyRef = useRef<string | null>(null);
+  const pendingFinalActivityRefetchKeyRef = useRef<string | null>(null);
   const targetPollingKey =
     effectiveTarget?.roomId && confirmedRunId
       ? `${effectiveTarget.roomId}:${confirmedRunId}`
       : null;
+  const finalActivityScopeKey =
+    effectiveTarget?.roomId && confirmedRunId
+      ? `${effectiveTarget.roomId}:${effectiveTarget.messageId ?? ""}:${confirmedRunId}`
+      : null;
+  const activityLogFetchStatus = activityLogQuery.fetchStatus;
+
+  // Clear pending terminal refetch marker and active polling history when
+  // drawer closes, Developer Mode turns off, or the selected trace target changes (P1-1).
+  useEffect(() => {
+    if (!isDrawerVisible) {
+      pendingFinalActivityRefetchKeyRef.current = null;
+      hadActiveTargetKeyRef.current = null;
+      return;
+    }
+    if (activeTab !== "traces") {
+      pendingFinalActivityRefetchKeyRef.current = null;
+      return;
+    }
+    if (
+      pendingFinalActivityRefetchKeyRef.current &&
+      pendingFinalActivityRefetchKeyRef.current !== finalActivityScopeKey
+    ) {
+      pendingFinalActivityRefetchKeyRef.current = null;
+    }
+  }, [activeTab, finalActivityScopeKey, isDrawerVisible]);
 
   // P1-4 & P1-6: Serial polling loop with cancelRefetch: false so slow (>1.5s)
   // in-flight refreshes are NEVER canceled by the next tick. Waits for the
@@ -523,24 +549,39 @@ export function DebugPanelDrawer() {
     targetPollingKey,
   ]);
 
+  // P1-1: When a previously active target transitions to terminal, queue a
+  // post-terminal activity refetch and ONLY dispatch it once activityLogQuery
+  // is completely idle so TanStack Query never coalesces it onto an older
+  // pre-terminal in-flight fetch.
   useEffect(() => {
     if (
       !isDrawerVisible ||
       activeTab !== "traces" ||
       !targetPollingKey ||
+      !finalActivityScopeKey ||
       !isTargetTerminal
     ) {
       return;
     }
     if (
       hadActiveTargetKeyRef.current === targetPollingKey &&
-      terminalRefetchedKeyRef.current !== targetPollingKey
+      terminalRefetchedKeyRef.current !== finalActivityScopeKey &&
+      pendingFinalActivityRefetchKeyRef.current !== finalActivityScopeKey
     ) {
-      terminalRefetchedKeyRef.current = targetPollingKey;
+      pendingFinalActivityRefetchKeyRef.current = finalActivityScopeKey;
+    }
+    if (
+      pendingFinalActivityRefetchKeyRef.current === finalActivityScopeKey &&
+      activityLogFetchStatus === "idle"
+    ) {
+      pendingFinalActivityRefetchKeyRef.current = null;
+      terminalRefetchedKeyRef.current = finalActivityScopeKey;
       void refetchActivityLog({ cancelRefetch: false });
     }
   }, [
     activeTab,
+    activityLogFetchStatus,
+    finalActivityScopeKey,
     isDrawerVisible,
     isTargetTerminal,
     refetchActivityLog,

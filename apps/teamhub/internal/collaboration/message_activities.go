@@ -87,8 +87,8 @@ type runActivitySource struct {
 	eventOrdinal int64
 }
 
-func (s *Service) loadMessageActivityIDs(ctx context.Context, localRunID string, through int64) (map[string]struct{}, bool, error) {
-	activityIDs := make(map[string]struct{})
+func (s *Service) loadMessageActivityIDs(ctx context.Context, localRunID string, through int64) (map[string]int64, bool, error) {
+	activityOrdinals := make(map[string]int64)
 	after := int64(0)
 	for after < through {
 		rows, err := s.queries.ListPublishedRuntimeActivityIDs(ctx, store.ListPublishedRuntimeActivityIDsParams{
@@ -101,9 +101,14 @@ func (s *Service) loadMessageActivityIDs(ctx context.Context, localRunID string,
 			break
 		}
 		for _, row := range rows {
-			activityIDs[row.ActivityID] = struct{}{}
-			if len(activityIDs) > messageActivityRecordLimit {
-				return activityIDs, true, nil
+			// Preserve the earliest (MIN) event_ordinal per activity_id so
+			// cross-operation call ID reuse consumes activities in exact
+			// publication order rather than lexicographical operation_id order (P1-3).
+			if prev, exists := activityOrdinals[row.ActivityID]; !exists || row.EventOrdinal < prev {
+				activityOrdinals[row.ActivityID] = row.EventOrdinal
+			}
+			if len(activityOrdinals) > messageActivityRecordLimit {
+				return activityOrdinals, true, nil
 			}
 		}
 		next := rows[len(rows)-1].EventOrdinal
@@ -112,7 +117,7 @@ func (s *Service) loadMessageActivityIDs(ctx context.Context, localRunID string,
 		}
 		after = next
 	}
-	return activityIDs, false, nil
+	return activityOrdinals, false, nil
 }
 
 // findMessageActivityIdentity finds the native records of a Run: the tool
@@ -124,6 +129,21 @@ func findMessageActivityIdentity(
 	historyReader messageActivityHistoryReader,
 	target roomagent.RuntimeContextTarget,
 	activityIDs map[string]struct{},
+	runTurnIDs []string,
+	operationIDs []string,
+) (messageActivityIdentity, error) {
+	activityOrdinals := make(map[string]int64, len(activityIDs))
+	for id := range activityIDs {
+		activityOrdinals[id] = 0
+	}
+	return findMessageActivityIdentityWithOrdinals(ctx, historyReader, target, activityOrdinals, runTurnIDs, operationIDs)
+}
+
+func findMessageActivityIdentityWithOrdinals(
+	ctx context.Context,
+	historyReader messageActivityHistoryReader,
+	target roomagent.RuntimeContextTarget,
+	activityOrdinals map[string]int64,
 	runTurnIDs []string,
 	operationIDs []string,
 ) (messageActivityIdentity, error) {
@@ -176,7 +196,7 @@ func findMessageActivityIdentity(
 				continue
 			}
 			for _, callID := range recordToolCallIDs(record) {
-				matchedActivities := matchingActivityIDsForCallID(callID, activityIDs, operationIDs)
+				matchedActivities := matchingActivityIDsForCallID(callID, activityOrdinals, operationIDs)
 				if len(matchedActivities) > 0 {
 					identity.callIDs[callID] = struct{}{}
 					if _, exists := identity.callActivityIDs[callID]; !exists {
@@ -332,10 +352,18 @@ func recordToolCallIDs(record roomagent.RuntimeHistoryRecord) []string {
 				case "tool_use", "server_tool_use", "toolCall":
 					add(block["id"])
 				case "tool_result":
-					add(block["tool_use_id"])
+					if id, ok := block["tool_use_id"].(string); ok && id != "" {
+						add(id)
+					} else {
+						add(block["id"])
+					}
 				default:
 					if len(blockType) > len("_tool_result") && blockType[len(blockType)-len("_tool_result"):] == "_tool_result" {
-						add(block["tool_use_id"])
+						if id, ok := block["tool_use_id"].(string); ok && id != "" {
+							add(id)
+						} else {
+							add(block["id"])
+						}
 					}
 				}
 			}
@@ -346,15 +374,16 @@ func recordToolCallIDs(record roomagent.RuntimeHistoryRecord) []string {
 
 // matchingActivityIDsForCallID returns every published activity ID that
 // correlates with callID across direct IDs, legacy native hashes, and Local
-// Computer operation hashes (including Pi and Antigravity adapter-hashed IDs).
-func matchingActivityIDsForCallID(callID string, activityIDs map[string]struct{}, operationIDs []string) []string {
-	if callID == "" || len(activityIDs) == 0 {
+// Computer operation hashes (including Pi and Antigravity adapter-hashed IDs),
+// ordered strictly by earliest published event_ordinal ascending (P1-3).
+func matchingActivityIDsForCallID(callID string, activityOrdinals map[string]int64, operationIDs []string) []string {
+	if callID == "" || len(activityOrdinals) == 0 {
 		return nil
 	}
 	var matched []string
 	seen := map[string]struct{}{}
 	add := func(id string) {
-		if _, found := activityIDs[id]; !found {
+		if _, found := activityOrdinals[id]; !found {
 			return
 		}
 		if _, dup := seen[id]; dup {
@@ -378,6 +407,16 @@ func matchingActivityIDsForCallID(callID string, activityIDs map[string]struct{}
 			add("activity-" + hex.EncodeToString(localDigest[:16]))
 		}
 	}
+	if len(matched) > 1 {
+		sort.SliceStable(matched, func(i, j int) bool {
+			ordI := activityOrdinals[matched[i]]
+			ordJ := activityOrdinals[matched[j]]
+			if ordI != ordJ {
+				return ordI < ordJ
+			}
+			return matched[i] < matched[j]
+		})
+	}
 	return matched
 }
 
@@ -391,43 +430,129 @@ func distinctRecordTurnCount(records []roomagent.RuntimeHistoryRecord) int {
 	return len(turns)
 }
 
-func correlatedActivityIDForRecord(
+type recordToolCallEntry struct {
+	callID   string
+	isResult bool
+}
+
+// recordToolCallEntries extracts ordered per-block tool call / tool result
+// entries from a native record so compound records (Antigravity
+// PLANNER_RESPONSE, Claude/Pi multi-block messages) correlate every block
+// individually with its own canonical activity_id (P1-2).
+func recordToolCallEntries(record roomagent.RuntimeHistoryRecord) ([]recordToolCallEntry, bool) {
+	native := record.NativeRecord
+	if native != nil {
+		if nativeType, _ := native["type"].(string); nativeType == "PLANNER_RESPONSE" {
+			if toolCalls, ok := native["tool_calls"].([]any); ok && len(toolCalls) > 0 {
+				entries := make([]recordToolCallEntry, 0, len(toolCalls))
+				for _, item := range toolCalls {
+					call, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if id, ok := call["id"].(string); ok && id != "" {
+						entries = append(entries, recordToolCallEntry{callID: id, isResult: false})
+					}
+				}
+				return entries, true
+			}
+		}
+		if message, ok := native["message"].(map[string]any); ok {
+			if content, ok := message["content"].([]any); ok && len(content) > 0 {
+				var entries []recordToolCallEntry
+				for _, item := range content {
+					block, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					blockType, _ := block["type"].(string)
+					switch blockType {
+					case "tool_use", "server_tool_use", "toolCall":
+						if id, ok := block["id"].(string); ok && id != "" {
+							entries = append(entries, recordToolCallEntry{callID: id, isResult: false})
+						}
+					case "tool_result":
+						id, _ := block["tool_use_id"].(string)
+						if id == "" {
+							id, _ = block["id"].(string)
+						}
+						if id != "" {
+							entries = append(entries, recordToolCallEntry{callID: id, isResult: true})
+						}
+					default:
+						if len(blockType) > len("_tool_result") && blockType[len(blockType)-len("_tool_result"):] == "_tool_result" {
+							id, _ := block["tool_use_id"].(string)
+							if id == "" {
+								id, _ = block["id"].(string)
+							}
+							if id != "" {
+								entries = append(entries, recordToolCallEntry{callID: id, isResult: true})
+							}
+						}
+					}
+				}
+				if len(entries) > 0 {
+					return entries, true
+				}
+			}
+		}
+	}
+
+	callID := record.ToolCallID
+	if callID == "" && native != nil {
+		callID, _ = native["tool_call_id"].(string)
+	}
+	if callID == "" {
+		return nil, false
+	}
+	return []recordToolCallEntry{{callID: callID, isResult: record.Category == "tool_result"}}, false
+}
+
+func correlatedActivityIDsForRecord(
 	record roomagent.RuntimeHistoryRecord,
 	callActivityIDs map[string][]string,
 	callOccurrence map[string]int,
 	resultOccurrence map[string]int,
-) string {
+) (string, []httpapi.MessageActivityCallActivityId) {
 	if len(callActivityIDs) == 0 {
-		return ""
+		return "", nil
 	}
-	callID := record.ToolCallID
-	if callID == "" && (record.Category == "tool_call" || record.Category == "tool_result") {
-		if ids := recordToolCallIDs(record); len(ids) > 0 {
-			callID = ids[0]
+	entries, compound := recordToolCallEntries(record)
+	if len(entries) == 0 {
+		return "", nil
+	}
+	correlations := make([]httpapi.MessageActivityCallActivityId, 0, len(entries))
+	for _, entry := range entries {
+		matches := callActivityIDs[entry.callID]
+		if len(matches) == 0 {
+			continue
 		}
+		var index int
+		if entry.isResult {
+			index = resultOccurrence[entry.callID]
+			resultOccurrence[entry.callID] = index + 1
+		} else {
+			index = callOccurrence[entry.callID]
+			callOccurrence[entry.callID] = index + 1
+		}
+		if index >= len(matches) {
+			index = len(matches) - 1
+		}
+		correlations = append(correlations, httpapi.MessageActivityCallActivityId{
+			CallId:     entry.callID,
+			ActivityId: matches[index],
+		})
 	}
-	if callID == "" {
-		return ""
+	if len(correlations) == 0 {
+		return "", nil
 	}
-	matches := callActivityIDs[callID]
-	if len(matches) == 0 {
-		return ""
+	if compound {
+		if len(correlations) == 1 && record.ToolCallID == correlations[0].CallId {
+			return correlations[0].ActivityId, correlations
+		}
+		return "", correlations
 	}
-	var index int
-	switch record.Category {
-	case "tool_call":
-		index = callOccurrence[callID]
-		callOccurrence[callID] = index + 1
-	case "tool_result":
-		index = resultOccurrence[callID]
-		resultOccurrence[callID] = index + 1
-	default:
-		index = 0
-	}
-	if index >= len(matches) {
-		index = len(matches) - 1
-	}
-	return matches[index]
+	return correlations[0].ActivityId, nil
 }
 
 func messageActivityLogFromIdentity(
@@ -463,8 +588,8 @@ func messageActivityLogFromIdentity(
 	callOccurrence := map[string]int{}
 	resultOccurrence := map[string]int{}
 	for _, record := range records {
-		activityID := correlatedActivityIDForRecord(record, identity.callActivityIDs, callOccurrence, resultOccurrence)
-		model.Records = append(model.Records, messageActivityRecordModel(record, activityID))
+		activityID, callCorrelations := correlatedActivityIDsForRecord(record, identity.callActivityIDs, callOccurrence, resultOccurrence)
+		model.Records = append(model.Records, messageActivityRecordModel(record, activityID, callCorrelations))
 	}
 	return model
 }
@@ -557,23 +682,26 @@ func isInstructionSecretKeyValue(key string, value any) bool {
 }
 
 type instructionJSONCandidate struct {
-	start    int
-	end      int
-	children []instructionJSONCandidate
+	start      int
+	end        int
+	childStart int
 }
 
 type instructionJSONScanFrame struct {
-	kind       byte
-	pos        int
-	firstNonWs byte
-	hasColon   bool
-	valid      bool
-	children   []instructionJSONCandidate
+	kind           byte
+	pos            int
+	candidateStart int
+	firstNonWs     byte
+	hasColon       bool
+	valid          bool
 }
 
+// findInstructionJSONCandidates performs a strictly O(n) append-only post-order
+// flat-index stack scan with zero per-frame child copying and inner-candidate
+// fallback (P1-4).
 func findInstructionJSONCandidates(text string) []instructionJSONCandidate {
 	var stack []instructionJSONScanFrame
-	var top []instructionJSONCandidate
+	var candidates []instructionJSONCandidate
 	inString := false
 	escape := false
 	for i := 0; i < len(text); i++ {
@@ -606,37 +734,27 @@ func findInstructionJSONCandidates(text string) []instructionJSONCandidate {
 			if len(stack) > 0 && stack[len(stack)-1].firstNonWs == 0 {
 				stack[len(stack)-1].firstNonWs = ch
 			}
-			stack = append(stack, instructionJSONScanFrame{kind: ch, pos: i, valid: true})
+			stack = append(stack, instructionJSONScanFrame{
+				kind:           ch,
+				pos:            i,
+				candidateStart: len(candidates),
+				valid:          true,
+			})
 		case '}':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
 				frame := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				if frame.valid && frame.firstNonWs == '"' && frame.hasColon {
-					cand := instructionJSONCandidate{start: frame.pos, end: i, children: frame.children}
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, cand)
-					} else {
-						top = append(top, cand)
-					}
-				} else if len(frame.children) > 0 {
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
-					} else {
-						top = append(top, frame.children...)
-					}
+					candidates = append(candidates, instructionJSONCandidate{
+						start:      frame.pos,
+						end:        i,
+						childStart: frame.candidateStart,
+					})
 				}
 			}
 		case ']':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '[' {
-				frame := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if len(frame.children) > 0 {
-					if len(stack) > 0 {
-						stack[len(stack)-1].children = append(stack[len(stack)-1].children, frame.children...)
-					} else {
-						top = append(top, frame.children...)
-					}
-				}
 			}
 		case ':':
 			if len(stack) > 0 && stack[len(stack)-1].kind == '{' {
@@ -649,15 +767,7 @@ func findInstructionJSONCandidates(text string) []instructionJSONCandidate {
 			}
 		}
 	}
-	for _, frame := range stack {
-		if len(frame.children) > 0 {
-			top = append(top, frame.children...)
-		}
-	}
-	if len(top) > 1 {
-		sort.Slice(top, func(i, j int) bool { return top[i].start < top[j].start })
-	}
-	return top
+	return candidates
 }
 
 func redactEmbeddedInstructionJSONFragments(text string, depth int) (string, bool) {
@@ -697,43 +807,56 @@ func redactEmbeddedInstructionJSONFragments(text string, depth int) (string, boo
 	parsedBytes := 0
 	budgetExceeded := false
 
-	var process func(list []instructionJSONCandidate)
-	process = func(list []instructionJSONCandidate) {
-		for _, cand := range list {
-			if budgetExceeded {
-				return
-			}
-			if cand.start < cursor {
-				continue
-			}
-			sliceLen := cand.end + 1 - cand.start
-			if fragments >= maxEmbeddedJSONFragments ||
-				attempts >= maxEmbeddedJSONAttempts ||
-				parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
-				out.WriteString(work[cursor:cand.start])
-				out.WriteString("\n...[TRUNCATED]")
-				cursor = len(work)
-				budgetExceeded = true
-				return
-			}
-			attempts++
-			parsedBytes += sliceLen
-			var parsed any
-			if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
-				if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
-					out.WriteString(work[cursor:cand.start])
-					out.Write(encoded)
-					cursor = cand.end + 1
-					fragments++
-					continue
-				}
-			}
-			if len(cand.children) > 0 {
-				process(cand.children)
-			}
+	workStack := make([]int, 0, 16)
+	pushDirectRange := func(lo, hi int) {
+		for k := hi; k >= lo; {
+			workStack = append(workStack, k)
+			k = candidates[k].childStart - 1
 		}
 	}
-	process(candidates)
+	pushDirectRange(0, len(candidates)-1)
+
+	for len(workStack) > 0 {
+		idx := workStack[len(workStack)-1]
+		workStack = workStack[:len(workStack)-1]
+		cand := candidates[idx]
+		if cand.start < cursor {
+			continue
+		}
+		sliceLen := cand.end + 1 - cand.start
+		if fragments >= maxEmbeddedJSONFragments ||
+			attempts >= maxEmbeddedJSONAttempts ||
+			parsedBytes+sliceLen > maxEmbeddedJSONBudgetBytes {
+			if fragments < maxEmbeddedJSONFragments &&
+				attempts < maxEmbeddedJSONAttempts &&
+				sliceLen > maxEmbeddedJSONBudgetBytes &&
+				cand.childStart < idx {
+				attempts++
+				pushDirectRange(cand.childStart, idx-1)
+				continue
+			}
+			out.WriteString(work[cursor:cand.start])
+			out.WriteString("\n...[TRUNCATED]")
+			cursor = len(work)
+			budgetExceeded = true
+			break
+		}
+		attempts++
+		parsedBytes += sliceLen
+		var parsed any
+		if err := json.Unmarshal([]byte(work[cand.start:cand.end+1]), &parsed); err == nil {
+			if encoded, err := json.Marshal(redactInstructionJSONValue(parsed, depth+1)); err == nil {
+				out.WriteString(work[cursor:cand.start])
+				out.Write(encoded)
+				cursor = cand.end + 1
+				fragments++
+				continue
+			}
+		}
+		if cand.childStart < idx {
+			pushDirectRange(cand.childStart, idx-1)
+		}
+	}
 	if cursor == 0 && !budgetExceeded {
 		return work, truncatedPrefix
 	}
@@ -947,7 +1070,53 @@ func messageActivityInstructionsModel(
 	return out
 }
 
-func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord, activityID string) httpapi.MessageActivityRecord {
+// sanitizeRedactedFieldPath scrubs incoming JSON Pointer paths segment by
+// segment so mixed-version legacy Daemons cannot leak dynamic secret keys
+var dynamicSecretSegmentPattern = regexp.MustCompile(`(?i)(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{1,}|(?:sk-[A-Za-z0-9_-]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16})|\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b|\b(?:Bearer|Basic)\s+\S+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+
+// through redacted_fields[].path (P0-1).
+func sanitizeRedactedFieldPath(rawPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	if !strings.HasPrefix(rawPath, "/") {
+		sanitized := redactPlainInstructionText(rawPath)
+		if dynamicSecretSegmentPattern.MatchString(rawPath) ||
+			(sanitized != rawPath && (strings.Contains(sanitized, "[REDACTED]") || strings.Contains(sanitized, "[REDACTED_PRIVATE_KEY]"))) {
+			return "[REDACTED]"
+		}
+		truncated, _ := truncateUTF8Bytes(sanitized, 4096)
+		return truncated
+	}
+	segments := strings.Split(rawPath[1:], "/")
+	var out strings.Builder
+	for _, seg := range segments {
+		unescaped := strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+		sanitized := unescaped
+		if dynamicSecretSegmentPattern.MatchString(unescaped) {
+			sanitized = "[REDACTED]"
+		} else {
+			redacted := redactPlainInstructionText(unescaped)
+			if redacted != unescaped && (strings.Contains(redacted, "[REDACTED]") || strings.Contains(redacted, "[REDACTED_PRIVATE_KEY]")) {
+				sanitized = "[REDACTED]"
+			} else {
+				sanitized = redacted
+			}
+		}
+		reEscaped := strings.ReplaceAll(strings.ReplaceAll(sanitized, "~", "~0"), "/", "~1")
+		out.WriteByte('/')
+		out.WriteString(reEscaped)
+	}
+	result := out.String()
+	truncated, _ := truncateUTF8Bytes(result, 4096)
+	return truncated
+}
+
+func messageActivityRecordModel(
+	record roomagent.RuntimeHistoryRecord,
+	activityID string,
+	callActivityIDs []httpapi.MessageActivityCallActivityId,
+) httpapi.MessageActivityRecord {
 	item := httpapi.MessageActivityRecord{
 		Ordinal: record.Ordinal, Timestamp: record.Timestamp,
 		Category: httpapi.MessageActivityRecordCategory(record.Category), NativeType: record.NativeType,
@@ -963,6 +1132,10 @@ func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord, activityI
 	if activityID != "" {
 		item.ActivityId = stringPointer(activityID)
 	}
+	if len(callActivityIDs) > 0 {
+		copied := append([]httpapi.MessageActivityCallActivityId(nil), callActivityIDs...)
+		item.CallActivityIds = &copied
+	}
 	if record.ToolName != "" {
 		item.ToolName = stringPointer(record.ToolName)
 	}
@@ -974,7 +1147,9 @@ func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord, activityI
 	}
 	for _, redacted := range record.RedactedFields {
 		item.RedactedFields = append(item.RedactedFields, httpapi.MessageActivityRedactedField{
-			Path: redacted.Path, Reason: httpapi.MessageActivityRedactedFieldReason(redacted.Reason), ByteCount: redacted.ByteCount,
+			Path:      sanitizeRedactedFieldPath(redacted.Path),
+			Reason:    httpapi.MessageActivityRedactedFieldReason(redacted.Reason),
+			ByteCount: redacted.ByteCount,
 		})
 	}
 	return item
@@ -1110,7 +1285,7 @@ func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource,
 	if historyReader == nil {
 		return unavailableMessageActivityLog("Agent Runtime history is unavailable"), nil
 	}
-	activityIDs, activityTruncated, err := s.loadMessageActivityIDs(ctx, run.runID, run.eventOrdinal)
+	activityOrdinals, activityTruncated, err := s.loadMessageActivityIDs(ctx, run.runID, run.eventOrdinal)
 	if err != nil {
 		return httpapi.MessageActivityLog{}, internal("load Message activity identities", err)
 	}
@@ -1118,14 +1293,14 @@ func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource,
 	if err != nil {
 		return httpapi.MessageActivityLog{}, internal("load Message activity native turns", err)
 	}
-	if len(activityIDs) == 0 && len(turnIDs) == 0 {
+	if len(activityOrdinals) == 0 && len(turnIDs) == 0 {
 		return unavailableMessageActivityLog("This Runtime run has no Activity identity for native History"), nil
 	}
 	operationIDs, err := s.queries.ListAgentRuntimeNativeOperationIDs(ctx, run.runID)
 	if err != nil {
 		return httpapi.MessageActivityLog{}, internal("load Message activity native operations", err)
 	}
-	identity, err := findMessageActivityIdentity(ctx, historyReader, target, activityIDs, turnIDs, operationIDs)
+	identity, err := findMessageActivityIdentityWithOrdinals(ctx, historyReader, target, activityOrdinals, turnIDs, operationIDs)
 	if err != nil {
 		return httpapi.MessageActivityLog{}, ErrMessageActivitiesUnavailable
 	}

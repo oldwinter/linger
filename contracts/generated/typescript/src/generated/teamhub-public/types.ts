@@ -18945,6 +18945,11 @@ export interface components {
       truncated?: boolean;
       blocks: components["schemas"]["MessageActivityInstructionBlock"][];
     };
+    /** @description Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime presentation activity ID. */
+    MessageActivityCallActivityId: {
+      call_id: string;
+      activity_id: string;
+    };
     MessageActivityRedactedField: {
       path: string;
       /** @enum {string} */
@@ -18975,6 +18980,8 @@ export interface components {
       tool_call_id?: string;
       /** @description Canonical published runtime presentation activity_id correlated with this native tool record when available. */
       activity_id?: string;
+      /** @description Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages). */
+      call_activity_ids?: components["schemas"]["MessageActivityCallActivityId"][];
       tool_name?: string;
       role?: string;
       phase?: string;

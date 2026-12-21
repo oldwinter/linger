@@ -408,4 +408,32 @@ func TestSanitizeStringRedactsFullHeadersLegacyFragmentsAndJSONCredentials(t *te
 	if strings.Contains(string(encodedObj), "th_svc_nativeDynKey") || strings.Contains(string(encodedObj), "nativeDynVal") {
 		t.Fatalf("leaked dynamic key in native record or redaction manifest: %s", string(encodedObj))
 	}
+
+	// P1-4: 64 KiB deeply nested arrays scan strictly linearly with zero leakage,
+	// and malformed outer wrappers still fall back to nested valid JSON objects.
+	deepEmpty := strings.Repeat("[", 32768) + strings.Repeat("]", 32768)
+	deepWithJSON := "log: " + strings.Repeat("[", 16384) + `{"cookie":"deepDaemonCookie","safe":"ok"}` + strings.Repeat("]", 16384)
+	brokenOuter := `log: {"outer": broken_unquoted, "nested": {"cookie":"nestedDaemonCookie","th_svc_innerD":"innerValD","safe":"kept"}}`
+	started := time.Now()
+	_ = sanitizeStringWithRoots(deepEmpty, nil, "/payload/deep1", &redactions)
+	gotDeep := sanitizeStringWithRoots(deepWithJSON, nil, "/payload/deep2", &redactions)
+	gotBroken := sanitizeStringWithRoots(brokenOuter, nil, "/payload/deep3", &redactions)
+	elapsed := time.Since(started)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("deep nested array scan took %v, expected linear <200ms", elapsed)
+	}
+	if strings.Contains(gotDeep, "deepDaemonCookie") {
+		t.Fatalf("leaked secret inside deeply nested array")
+	}
+	if !strings.Contains(gotDeep, `"safe":"ok"`) {
+		t.Fatalf("expected non-secret JSON field preserved inside deeply nested array")
+	}
+	for _, forbidden := range []string{"nestedDaemonCookie", "th_svc_innerD", "innerValD"} {
+		if strings.Contains(gotBroken, forbidden) {
+			t.Fatalf("leaked %q inside nested JSON under broken outer wrapper: %s", forbidden, gotBroken)
+		}
+	}
+	if !strings.Contains(gotBroken, `"safe":"kept"`) {
+		t.Fatalf("expected non-secret nested JSON field preserved: %s", gotBroken)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 )
@@ -639,6 +640,188 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 					t.Fatalf("truncated payload leaked %q: %s", secret, got)
 				}
 			}
+		}
+	})
+
+	t.Run("sanitizes legacy Daemon redacted_fields.path as RFC 6901 JSON Pointer (P0-1)", func(t *testing.T) {
+		identity := messageActivityIdentity{
+			status:       "available",
+			providerKind: "codex",
+			turnIDs:      map[string]struct{}{"turn-1": {}},
+		}
+		records := []roomagent.RuntimeHistoryRecord{
+			{
+				Ordinal:    1,
+				TurnID:     "turn-1",
+				Category:   "tool_call",
+				NativeType: "function_call",
+				RedactedFields: []roomagent.RuntimeHistoryRedactedField{
+					{Path: "/arguments/th_svc_legacyTeamHubKey", Reason: "secret"},
+					{Path: "/headers/x~1th_svc_escapedTH~01", Reason: "secret"},
+					{Path: "/headers/th_svc_a~1b", Reason: "secret"},
+					{Path: "/files/~1Users~1alice~1private~1key.pem", Reason: "physical_path"},
+					{Path: "/payload/a~1b/api_key", Reason: "secret"},
+				},
+			},
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-legacy-path")
+		if len(out.Records) != 1 || len(out.Records[0].RedactedFields) != 5 {
+			t.Fatalf("unexpected redacted fields: %+v", out.Records)
+		}
+		got := make([]string, 0, 5)
+		for _, rf := range out.Records[0].RedactedFields {
+			got = append(got, rf.Path)
+			for _, forbidden := range []string{"th_svc_legacyTeamHubKey", "th_svc_escapedTH", "th_svc_a", "alice"} {
+				if strings.Contains(rf.Path, forbidden) {
+					t.Fatalf("redacted_fields.path leaked %q: %q", forbidden, rf.Path)
+				}
+			}
+		}
+		want := []string{
+			"/arguments/[REDACTED]",
+			"/headers/[REDACTED]",
+			"/headers/[REDACTED]",
+			"/files/[REDACTED_PATH]",
+			"/payload/a~1b/api_key",
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("sanitized paths = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("attaches ordered per-block call_activity_ids for Antigravity PLANNER_RESPONSE dual calls (P1-2)", func(t *testing.T) {
+		act1 := hashActivity("op-agy-1", "antigravity-call-", "agy_call_1")
+		act2 := hashActivity("op-agy-1", "antigravity-call-", "agy_call_2")
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "antigravity",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal:    1,
+						TurnID:     "step-1",
+						Category:   "tool_call",
+						ToolCallID: "agy_call_1",
+						NativeRecord: map[string]any{
+							"type": "PLANNER_RESPONSE",
+							"tool_calls": []any{
+								map[string]any{"id": "agy_call_1", "name": "view_file"},
+								map[string]any{"id": "agy_call_2", "name": "run_command"},
+							},
+						},
+					},
+				},
+			},
+		}}
+		ordinals := map[string]int64{act1: 10, act2: 12}
+		identity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"step-1"},
+			[]string{"op-agy-1"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-agy")
+		if len(out.Records) != 1 || out.Records[0].CallActivityIds == nil {
+			t.Fatalf("expected CallActivityIds on PLANNER_RESPONSE record, got %+v", out.Records)
+		}
+		got := *out.Records[0].CallActivityIds
+		if len(got) != 2 || got[0].CallId != "agy_call_1" || got[0].ActivityId != act1 || got[1].CallId != "agy_call_2" || got[1].ActivityId != act2 {
+			t.Fatalf("CallActivityIds = %+v, want [(agy_call_1,%s), (agy_call_2,%s)]", got, act1, act2)
+		}
+	})
+
+	t.Run("orders reused call_id across operations by earliest event_ordinal ascending instead of lexicographical operation_id (P1-3)", func(t *testing.T) {
+		// op-z published FIRST (event_ordinal=10), op-a published SECOND (event_ordinal=20),
+		// deliberately opposite to lexicographical operation_id order ["op-a", "op-z"].
+		hashOp := func(opID, rawCallID string) string {
+			localDigest := sha256.Sum256([]byte(opID + "\x00" + rawCallID))
+			return "activity-" + hex.EncodeToString(localDigest[:16])
+		}
+		actOpZ := hashOp("op-z", "call-shared")
+		actOpA := hashOp("op-a", "call-shared")
+
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-shared"},
+					{Ordinal: 2, TurnID: "turn-1", Category: "tool_result", ToolCallID: "call-shared"},
+					{Ordinal: 3, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-shared"},
+				},
+			},
+		}}
+		ordinals := map[string]int64{
+			actOpZ: 10,
+			actOpA: 20,
+		}
+		// Pass operationIDs in lexicographical order ["op-a", "op-z"] matching SQL output.
+		identity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-a", "op-z"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-cross-op")
+		if len(out.Records) != 3 {
+			t.Fatalf("expected 3 records, got %d", len(out.Records))
+		}
+		if out.Records[0].ActivityId == nil || *out.Records[0].ActivityId != actOpZ {
+			t.Fatalf("first tool_call bound %v, want earliest event_ordinal op-z (%s)", out.Records[0].ActivityId, actOpZ)
+		}
+		if out.Records[1].ActivityId == nil || *out.Records[1].ActivityId != actOpZ {
+			t.Fatalf("first tool_result bound %v, want earliest event_ordinal op-z (%s)", out.Records[1].ActivityId, actOpZ)
+		}
+		if out.Records[2].ActivityId == nil || *out.Records[2].ActivityId != actOpA {
+			t.Fatalf("second tool_call bound %v, want later event_ordinal op-a (%s)", out.Records[2].ActivityId, actOpA)
+		}
+	})
+
+	t.Run("scans 64 KiB deeply nested arrays linearly without O(n^2) copying or leakage (P1-4)", func(t *testing.T) {
+		deepEmpty := strings.Repeat("[", 32768) + strings.Repeat("]", 32768)
+		deepWithJSON := "log: " + strings.Repeat("[", 16384) + `{"cookie":"deepTeamHubCookie","safe":"ok"}` + strings.Repeat("]", 16384)
+		brokenOuter := `log: {"outer": broken_unquoted, "nested": {"cookie":"nestedTeamHubCookie","th_svc_innerT":"innerValT","safe":"kept"}}`
+
+		started := time.Now()
+		_ = redactMessageActivityInstructionText(deepEmpty)
+		got := redactMessageActivityInstructionText(deepWithJSON)
+		gotBroken := redactMessageActivityInstructionText(brokenOuter)
+		elapsed := time.Since(started)
+
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("deep nested array scan took %v, expected linear <200ms", elapsed)
+		}
+		if strings.Contains(got, "deepTeamHubCookie") {
+			t.Fatalf("leaked secret inside deeply nested array: %s", got[:min(len(got), 200)])
+		}
+		if !strings.Contains(got, `"safe":"ok"`) {
+			t.Fatalf("expected non-secret field preserved inside deeply nested array")
+		}
+		for _, forbidden := range []string{"nestedTeamHubCookie", "th_svc_innerT", "innerValT"} {
+			if strings.Contains(gotBroken, forbidden) {
+				t.Fatalf("leaked %q inside nested JSON under broken outer wrapper: %s", forbidden, gotBroken)
+			}
+		}
+		if !strings.Contains(gotBroken, `"safe":"kept"`) {
+			t.Fatalf("expected non-secret nested JSON field preserved: %s", gotBroken)
 		}
 	})
 }

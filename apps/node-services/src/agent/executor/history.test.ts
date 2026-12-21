@@ -139,4 +139,122 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
     expect(instructionText).toMatch(/Set-Cookie[:=]\s*\[REDACTED\]/);
     expect(jsonInstructionText).toContain('"safe":"keep-me"');
   });
+
+  it("sanitizes legacy Daemon redacted_fields[].path segment by segment as JSON Pointer (P0-1)", () => {
+    const page: RuntimeHistoryPage = {
+      status: "available",
+      providerKind: "codex",
+      source: "codex_rollout",
+      snapshot: {
+        id: "snap-legacy",
+        threadId: "thread-legacy",
+        capturedAt: "2026-12-21T09:00:00Z",
+        recordCount: 1,
+        tailState: "clean",
+      },
+      instructions: {
+        status: "unavailable",
+        source: "codex_rollout",
+        reason: "none",
+        blocks: [],
+      },
+      records: [
+        {
+          ordinal: 1,
+          category: "tool_call",
+          nativeType: "function_call",
+          nativeRecord: { payload: { ok: true } },
+          redactedFields: [
+            { path: "/arguments/th_svc_legacyDynKey99", reason: "secret" },
+            {
+              path: "/headers/x~1th_svc_escapedDyn88~01",
+              reason: "secret",
+            },
+            {
+              path: "/headers/th_svc_a~1b",
+              reason: "secret",
+            },
+            {
+              path: "/files/~1Users~1alice~1private~1key.pem",
+              reason: "physical_path",
+            },
+            { path: "/payload/a~1b/api_key", reason: "secret" },
+          ],
+        },
+      ],
+    };
+
+    const redacted = redactRuntimeHistoryPage(page);
+    const paths = redacted.records[0]!.redactedFields.map((f) => f.path);
+    const serialized = JSON.stringify(paths);
+    for (const forbidden of [
+      "th_svc_legacyDynKey99",
+      "th_svc_escapedDyn88",
+      "th_svc_a",
+      "alice",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+    expect(paths).toContain("/arguments/[REDACTED]");
+    expect(paths).toContain("/headers/[REDACTED]");
+    expect(paths).toContain("/files/[REDACTED_PATH]");
+    expect(paths).toContain("/payload/a~1b/api_key");
+  });
+
+  it("scans 64 KiB deeply nested arrays linearly without O(n^2) copying or leakage (P1-4)", () => {
+    const bareDeepEmpty = "[".repeat(32_768) + "]".repeat(32_768);
+    const prefixedDeepEmpty = "log: " + "[".repeat(32_768) + "]".repeat(32_768);
+    const prefixedDeepWithJson =
+      "log: " +
+      "[".repeat(16_384) +
+      '{"cookie":"deepNodeCookie99","safe":"ok"}' +
+      "]".repeat(16_384);
+    const brokenOuterWrapper =
+      'log: {"outer": unquoted_broken, "nested": {"cookie":"nestedNodeCookie77","th_svc_innerDyn77":"secret77","safe":"kept"}}';
+
+    const startedAt = performance.now();
+    const page: RuntimeHistoryPage = {
+      status: "available",
+      providerKind: "codex",
+      source: "codex_rollout",
+      snapshot: {
+        id: "snap-deep",
+        threadId: "thread-deep",
+        capturedAt: "2026-12-21T09:00:00Z",
+        recordCount: 1,
+        tailState: "clean",
+      },
+      instructions: {
+        status: "unavailable",
+        source: "codex_rollout",
+        reason: "none",
+        blocks: [],
+      },
+      records: [
+        {
+          ordinal: 1,
+          category: "tool_result",
+          nativeType: "tool_result",
+          nativeRecord: {
+            bareDeepEmpty,
+            prefixedDeepEmpty,
+            prefixedDeepWithJson,
+            brokenOuterWrapper,
+          },
+          redactedFields: [],
+        },
+      ],
+    };
+    const redacted = redactRuntimeHistoryPage(page);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(200);
+    const serialized = JSON.stringify(redacted);
+    expect(serialized).not.toContain("deepNodeCookie99");
+    expect(serialized).not.toContain("nestedNodeCookie77");
+    expect(serialized).not.toContain("th_svc_innerDyn77");
+    expect(serialized).not.toContain("secret77");
+    expect(serialized).toContain('\\"safe\\":\\"ok\\"');
+    expect(serialized).toContain('\\"safe\\":\\"kept\\"');
+  });
 });

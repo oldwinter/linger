@@ -28010,6 +28010,12 @@ type Message struct {
 // MessageCardKind Present only with card_title. profile marks the Agent's delivery of the Human's Personal Profile; Web shows the Wiki Profile entry only for it.
 type MessageCardKind string
 
+// MessageActivityCallActivityId Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime presentation activity ID.
+type MessageActivityCallActivityId struct {
+	ActivityId string `json:"activity_id"`
+	CallId     string `json:"call_id"`
+}
+
 // MessageActivityInstructionBlock defines model for MessageActivityInstructionBlock.
 type MessageActivityInstructionBlock struct {
 	ContentOrdinal *int   `json:"content_ordinal,omitempty"`
@@ -28063,14 +28069,17 @@ type MessageActivityLogStatus string
 // MessageActivityRecord defines model for MessageActivityRecord.
 type MessageActivityRecord struct {
 	// ActivityId Canonical published runtime presentation activity_id correlated with this native tool record when available.
-	ActivityId     *string                        `json:"activity_id,omitempty"`
-	Category       MessageActivityRecordCategory  `json:"category"`
-	NativeRecord   map[string]interface{}         `json:"native_record"`
-	NativeType     string                         `json:"native_type"`
-	Ordinal        int                            `json:"ordinal"`
-	Phase          *string                        `json:"phase,omitempty"`
-	RedactedFields []MessageActivityRedactedField `json:"redacted_fields"`
-	Role           *string                        `json:"role,omitempty"`
+	ActivityId *string `json:"activity_id,omitempty"`
+
+	// CallActivityIds Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages).
+	CallActivityIds *[]MessageActivityCallActivityId `json:"call_activity_ids,omitempty"`
+	Category        MessageActivityRecordCategory    `json:"category"`
+	NativeRecord    map[string]interface{}           `json:"native_record"`
+	NativeType      string                           `json:"native_type"`
+	Ordinal         int                              `json:"ordinal"`
+	Phase           *string                          `json:"phase,omitempty"`
+	RedactedFields  []MessageActivityRedactedField   `json:"redacted_fields"`
+	Role            *string                          `json:"role,omitempty"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 	Timestamp  *Timestamp `json:"timestamp,omitempty"`

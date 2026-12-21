@@ -1039,4 +1039,182 @@ describe("DebugPanelDrawer", () => {
       vi.useRealTimers();
     }
   });
+
+  it("waits for an in-flight pre-terminal activityLog fetch to become idle before firing an independent post-terminal refetch (P1-1)", async () => {
+    vi.useFakeTimers();
+    try {
+      window.localStorage.setItem(
+        "linger.developerMode.v1",
+        JSON.stringify({ version: 1, enabled: true }),
+      );
+
+      let activityCalls = 0;
+      let resolveThirdActivity: ((value: unknown) => void) | undefined;
+      let statusCalls = 0;
+
+      const getApi = vi.fn((path: string) => {
+        if (path.includes("activities")) {
+          activityCalls += 1;
+          const callNum = activityCalls;
+          if (callNum === 3) {
+            // 3rd activityLog call stays in flight while terminal stopped arrives!
+            return new Promise((resolve) => {
+              resolveThirdActivity = resolve;
+            });
+          }
+          return Promise.resolve({
+            data: {
+              status: "available",
+              provider_kind: "codex",
+              run_id: "run-term-race",
+              has_native_turn: true,
+              truncated: false,
+              records:
+                callNum === 4
+                  ? [
+                      {
+                        ordinal: 1,
+                        category: "tool_call",
+                        native_type: "function_call",
+                        tool_call_id: "call-final-record",
+                        tool_name: "final_persisted_step",
+                        native_record: { payload: { command: "done" } },
+                        redacted_fields: [],
+                      },
+                    ]
+                  : [],
+            },
+          });
+        }
+        if (path.includes("runtime-presentation-events")) {
+          return Promise.resolve({
+            data: {
+              has_more: false,
+              published_through_ordinal: "1",
+              items: [
+                {
+                  event_ordinal: "1",
+                  segment_id: "seg-1",
+                  created_at: "2026-12-21T09:00:00Z",
+                  event: { type: "status.changed", status: "working" },
+                },
+              ],
+            },
+          });
+        }
+        return Promise.resolve({ data: { items: [] } });
+      });
+
+      const listRoomRunStatuses = vi.fn(async () => ({
+        items: [
+          {
+            id: "run-term-race",
+            run_id: "run-term-race",
+            room_id: "room-1",
+            status: "active",
+          },
+        ],
+      }));
+      const listRoomRuntimePresentationRuns = vi.fn(async () => {
+        statusCalls += 1;
+        // 1st (initial) & 2nd (poll #1): active. 3rd (poll #2, alongside 3rd activity call): completed!
+        return {
+          items: [
+            {
+              id: "run-term-race",
+              run_id: "run-term-race",
+              room_id: "room-1",
+              status: statusCalls >= 3 ? "completed" : "active",
+            },
+          ],
+        };
+      });
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      const view = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider
+            runtime={
+              {
+                client: {
+                  api: { GET: getApi },
+                  listRoomRunStatuses,
+                  listRoomRuntimePresentationRuns,
+                },
+              } as unknown as never
+            }
+          >
+            <MemoryRouter initialEntries={["/t/tenant-1/rooms/room-1/chat"]}>
+              <Routes>
+                <Route
+                  element={
+                    <DeveloperModeProvider>
+                      <TriggerOpener messageId="msg-term-race" runId={null} />
+                      <DebugPanelDrawer />
+                    </DeveloperModeProvider>
+                  }
+                  path="/t/:tenantId/rooms/:roomId/chat"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+
+      // Initial load settles (activity call #1, status call #1).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(activityCalls).toBe(1);
+
+      // Poll #1 settles (activity call #2, status call #2 -> still active).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_550);
+      });
+      expect(activityCalls).toBe(2);
+
+      // Poll #2 starts: status call #3 returns "completed" IMMEDIATELY while
+      // activity call #3 is STILL in flight (blocked on resolveThirdActivity).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_550);
+      });
+      expect(activityCalls).toBe(3);
+      expect(resolveThirdActivity).toBeDefined();
+
+      // Now settle the pre-terminal 3rd activityLog fetch -> once idle,
+      // the pending terminal refetch MUST dispatch an independent 4th fetch!
+      await act(async () => {
+        resolveThirdActivity?.({
+          data: {
+            status: "available",
+            provider_kind: "codex",
+            run_id: "run-term-race",
+            has_native_turn: true,
+            truncated: false,
+            records: [],
+          },
+        });
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(activityCalls).toBe(4);
+      expect(
+        screen.getAllByText(/final_persisted_step/i).length,
+      ).toBeGreaterThanOrEqual(1);
+
+      // Advance another 5,000ms: NO 5th poll should ever fire after terminal refetch!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(activityCalls).toBe(4);
+
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -318,25 +318,27 @@ function isSafeSecretExemption(collapsedKey: string, item: unknown): boolean {
 interface EmbeddedJsonCandidate {
   readonly start: number;
   readonly end: number;
-  readonly children: EmbeddedJsonCandidate[];
+  readonly childStart: number;
 }
 
 interface EmbeddedJsonScanFrame {
   readonly kind: "{" | "[";
   readonly pos: number;
+  readonly candidateStart: number;
   firstNonWs: string;
   hasColon: boolean;
   valid: boolean;
-  children: EmbeddedJsonCandidate[];
 }
 
 /**
- * Single-pass O(n) linear stack scanner for balanced JSON objects inside
- * arbitrary text (P1-3). Never rescans unmatched `{` characters.
+ * Single-pass O(n) append-only post-order flat-index stack scanner for balanced
+ * JSON objects inside arbitrary text (P1-3, P1-4). Zero per-frame child
+ * copying, zero sorting, and preserves inner candidate fallback when an outer
+ * brace slice fails JSON.parse.
  */
 function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
   const stack: EmbeddedJsonScanFrame[] = [];
-  const top: EmbeddedJsonCandidate[] = [];
+  const candidates: EmbeddedJsonCandidate[] = [];
   let inString = false;
   let escape = false;
 
@@ -369,10 +371,10 @@ function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
       stack.push({
         kind: ch,
         pos: i,
+        candidateStart: candidates.length,
         firstNonWs: "",
         hasColon: false,
         valid: true,
-        children: [],
       });
       continue;
     }
@@ -380,12 +382,12 @@ function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
       const frame = stack[stack.length - 1];
       if (frame && frame.kind === "{") {
         stack.pop();
-        const target =
-          stack.length > 0 ? stack[stack.length - 1]!.children : top;
         if (frame.valid && frame.firstNonWs === '"' && frame.hasColon) {
-          target.push({ start: frame.pos, end: i, children: frame.children });
-        } else if (frame.children.length > 0) {
-          target.push(...frame.children);
+          candidates.push({
+            start: frame.pos,
+            end: i,
+            childStart: frame.candidateStart,
+          });
         }
       }
       continue;
@@ -394,11 +396,6 @@ function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
       const frame = stack[stack.length - 1];
       if (frame && frame.kind === "[") {
         stack.pop();
-        if (frame.children.length > 0) {
-          const target =
-            stack.length > 0 ? stack[stack.length - 1]!.children : top;
-          target.push(...frame.children);
-        }
       }
       continue;
     }
@@ -412,13 +409,7 @@ function findEmbeddedJsonCandidates(text: string): EmbeddedJsonCandidate[] {
       if (frame && frame.firstNonWs === "") frame.firstNonWs = ch;
     }
   }
-  for (const frame of stack) {
-    if (frame.children.length > 0) top.push(...frame.children);
-  }
-  if (top.length > 1) {
-    top.sort((a, b) => a.start - b.start);
-  }
-  return top;
+  return candidates;
 }
 
 interface EmbeddedJsonTransformOptions {
@@ -493,6 +484,11 @@ function transformEmbeddedJsonStrings(
     };
   }
 
+  const maxFragments = options.maxFragments ?? MAX_EMBEDDED_JSON_FRAGMENTS;
+  const maxAttempts = options.maxAttempts ?? MAX_EMBEDDED_JSON_ATTEMPTS;
+  const maxBudgetChars =
+    options.maxBudgetChars ?? MAX_EMBEDDED_JSON_BUDGET_CHARS;
+
   const candidates = findEmbeddedJsonCandidates(work);
   if (candidates.length === 0) {
     return {
@@ -502,11 +498,6 @@ function transformEmbeddedJsonStrings(
     };
   }
 
-  const maxFragments = options.maxFragments ?? MAX_EMBEDDED_JSON_FRAGMENTS;
-  const maxAttempts = options.maxAttempts ?? MAX_EMBEDDED_JSON_ATTEMPTS;
-  const maxBudgetChars =
-    options.maxBudgetChars ?? MAX_EMBEDDED_JSON_BUDGET_CHARS;
-
   let out = "";
   let cursor = 0;
   let fragments = 0;
@@ -514,48 +505,63 @@ function transformEmbeddedJsonStrings(
   let parsedChars = 0;
   let budgetExceeded = false;
 
-  const process = (list: readonly EmbeddedJsonCandidate[]): void => {
-    for (const cand of list) {
-      if (budgetExceeded) return;
-      if (cand.start < cursor) continue;
-      const sliceLen = cand.end + 1 - cand.start;
-      if (
-        fragments >= maxFragments ||
-        attempts >= maxAttempts ||
-        parsedChars + sliceLen > maxBudgetChars
-      ) {
-        if (failClosed) {
-          // P1-1 & P1-3: NEVER splice unprocessed over-budget tail raw.
-          out += work.slice(cursor, cand.start);
-          out += "\n...[TRUNCATED]";
-          cursor = work.length;
-        }
-        budgetExceeded = true;
-        return;
-      }
-      attempts += 1;
-      parsedChars += sliceLen;
-      try {
-        const parsed: unknown = JSON.parse(
-          work.slice(cand.start, cand.end + 1),
-        );
-        if (parsed && typeof parsed === "object") {
-          out += work.slice(cursor, cand.start);
-          out += JSON.stringify(transform(parsed, jsonDepth + 1));
-          cursor = cand.end + 1;
-          fragments += 1;
-          continue;
-        }
-      } catch {
-        // Fall back to nested balanced JSON object children.
-      }
-      if (cand.children.length > 0) {
-        process(cand.children);
-      }
+  const workStack: number[] = [];
+  const pushDirectRange = (lo: number, hi: number): void => {
+    for (let k = hi; k >= lo; ) {
+      workStack.push(k);
+      k = candidates[k]!.childStart - 1;
     }
   };
+  pushDirectRange(0, candidates.length - 1);
 
-  process(candidates);
+  while (workStack.length > 0) {
+    const idx = workStack.pop()!;
+    const cand = candidates[idx]!;
+    if (cand.start < cursor) continue;
+    const sliceLen = cand.end + 1 - cand.start;
+    if (
+      fragments >= maxFragments ||
+      attempts >= maxAttempts ||
+      parsedChars + sliceLen > maxBudgetChars
+    ) {
+      if (
+        fragments < maxFragments &&
+        attempts < maxAttempts &&
+        sliceLen > maxBudgetChars &&
+        cand.childStart < idx
+      ) {
+        attempts += 1;
+        pushDirectRange(cand.childStart, idx - 1);
+        continue;
+      }
+      if (failClosed) {
+        // P1-1 & P1-3: NEVER splice unprocessed over-budget tail raw.
+        out += work.slice(cursor, cand.start);
+        out += "\n...[TRUNCATED]";
+        cursor = work.length;
+      }
+      budgetExceeded = true;
+      break;
+    }
+    attempts += 1;
+    parsedChars += sliceLen;
+    try {
+      const parsed: unknown = JSON.parse(work.slice(cand.start, cand.end + 1));
+      if (parsed && typeof parsed === "object") {
+        out += work.slice(cursor, cand.start);
+        out += JSON.stringify(transform(parsed, jsonDepth + 1));
+        cursor = cand.end + 1;
+        fragments += 1;
+        continue;
+      }
+    } catch {
+      // Malformed outer brace slice; descend into direct children if any.
+    }
+    if (cand.childStart < idx) {
+      pushDirectRange(cand.childStart, idx - 1);
+    }
+  }
+
   if (cursor === 0 && !budgetExceeded) {
     return {
       transformedWholeJson: false,
@@ -563,7 +569,7 @@ function transformEmbeddedJsonStrings(
       truncated: clippedBySize,
     };
   }
-  if (!budgetExceeded) {
+  if (!budgetExceeded || !failClosed) {
     out += work.slice(cursor);
   }
   return {
