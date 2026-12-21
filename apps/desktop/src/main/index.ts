@@ -1224,15 +1224,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       credentials: "include",
       signal,
     });
-  const { airgapController, coreModulesController } =
-    createDesktopAirgapControllers({
-      homeDir: home,
-      env: process.env,
-      resolveSessionCookie: webSessionCookie,
-      dialogApi: dialog,
-      getTranslator: () => translator(config.get().language ?? "en"),
-      onStopHostDriver: () => void daemon.stopHostDriver(),
-    });
   const localVaultsHost = localVaultsWiring.createDesktopLocalVaultsHost({
     electron: { app, dialog, shell },
     daemonDirectory,
@@ -1245,6 +1236,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     deps: { daemon, localServer, tray, bundleStore, optionalPacks, enrollment },
     log,
   });
+  const { airgapController, coreModulesController } =
+    createDesktopAirgapControllers({
+      homeDir: home,
+      env: process.env,
+      resolveSessionCookie: webSessionCookie,
+      dialogApi: dialog,
+      getTranslator: () => translator(config.get().language ?? "en"),
+      onStopHostDriver: () => void daemon.stopHostDriver(),
+      resolveUnifiedGateway: () => localVaultsHost.unifiedGateway,
+    });
   const modules: Module[] = [
     {
       name: "Config",
@@ -1483,6 +1484,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // `--stop` or warm `/update` does not race local service teardown; explicit
     // `--quit` returns stopReason `"quit"` and tears down local models/services.
     stopHost: async (reason, budgetMs) => {
+      localVaultsHost.unifiedGateway?.dispose();
       await host.stop(
         reason,
         budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,

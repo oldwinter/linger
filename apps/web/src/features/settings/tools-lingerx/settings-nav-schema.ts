@@ -2,6 +2,7 @@ import {
   Activity01Icon,
   AiBrain01Icon,
   AiChipIcon,
+  ApiGatewayIcon,
   BeakerIcon,
   BubbleChatIcon,
   Building03Icon,
@@ -24,6 +25,7 @@ import {
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 
 import type { IconSvgElement } from "@/components/ui/icon";
+import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
 import type { Message } from "@/i18n/messages";
 
 import { settingsMessages } from "../settings.messages";
@@ -118,6 +120,30 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
           "\u6717\u8bfb",
           "\u542c\u5199",
           "\u9ea6\u514b\u98ce",
+        ],
+      },
+      {
+        icon: ApiGatewayIcon,
+        label: unifiedGatewayMessages.navLabel,
+        to: "gateway",
+        keywords: [
+          "unified gateway",
+          "gateway",
+          "api",
+          "openai",
+          "anthropic",
+          "responses",
+          "claude code",
+          "codex",
+          "cursor",
+          "cherry studio",
+          "lan",
+          "wangguan",
+          "tongyiwangguan",
+          "\u7edf\u4e00\u7f51\u5173",
+          "\u7f51\u5173",
+          "\u63a5\u53e3",
+          "\u5c40\u57df\u7f51",
         ],
       },
     ],

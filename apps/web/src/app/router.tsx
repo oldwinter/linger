@@ -1153,6 +1153,7 @@ function createSettingsRoute(): RouteObject {
         loader: openServicesForKeysTab,
         path: "models",
       },
+      { lazy: lazySettingsRoute("gateway"), path: "gateway" },
       { lazy: lazySettingsRoute("system-models"), path: "system-models" },
       { lazy: lazySettingsRoute("phones"), path: "phones" },
       { lazy: lazySettingsRoute("voice"), path: "voice" },

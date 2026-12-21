@@ -37,6 +37,7 @@ import {
   ResourceManagerBridge,
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
+import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export interface DeepLinkAppLike {
   readonly isPackaged: boolean;
@@ -372,12 +373,17 @@ export function createDesktopLocalVaultsHost(options: {
   });
   resourceDeps.tray?.setResourceManager?.(resourceManager);
 
+  const unifiedGateway = new UnifiedGatewayBridge({
+    requestDaemon,
+  });
+
   return {
     fileOrganizer,
     localVaults,
     deepLinkRouter,
     openKitchen,
     resourceManager,
+    unifiedGateway,
     recheckRuntimeHealth:
       async (): Promise<DesktopRuntimeHealthRecheckResult> => {
         const response = await requestDaemon("POST", "/runtime-health");

@@ -84,6 +84,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "phones",
   "channels",
   "models",
+  "gateway",
   "voice",
   "services",
   "recovery",
@@ -286,7 +287,6 @@ export function SettingsLayout() {
     items: group.items.map(materializeItem),
     label: group.label ? t(group.label) : undefined,
   }));
-
   const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav
     ? [materializeItem(SETTINGS_ENTERPRISE_ITEM_SCHEMA)]
     : [];

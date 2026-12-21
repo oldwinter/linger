@@ -86,6 +86,7 @@ const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/models",
   "/t/tenant-northstar/settings/system-models",
   "/t/tenant-northstar/settings/voice",
+  "/t/tenant-northstar/settings/gateway",
   "/t/tenant-northstar/settings/mcp",
   "/t/tenant-northstar/settings/skills",
   "/t/tenant-northstar/settings/tools",
@@ -1370,6 +1371,49 @@ describe("Account API keys", () => {
     });
     expect(viewport.scrollTop).toBe(0);
   });
+
+  it("places Unified Gateway at the end of the core group above Extensions and resolves bilingual Settings search", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const coreGroup = nav.querySelector<HTMLElement>(
+      '[data-settings-group="core"]',
+    );
+    expect(coreGroup).not.toBeNull();
+    expect(
+      within(coreGroup!)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([
+      "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system-models",
+      "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/gateway",
+    ]);
+
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(box, { target: { value: "anthropic" } });
+    expect(
+      within(nav).getByRole("link", { name: "Unified Gateway" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/gateway");
+
+    fireEvent.change(box, { target: { value: "\u7edf\u4e00\u7f51\u5173" } });
+    const zhMatch = within(nav).getByRole("link", { name: "Unified Gateway" });
+    expect(zhMatch).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/gateway",
+    );
+    fireEvent.click(zhMatch);
+    await waitFor(() => {
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        "/t/tenant-northstar/settings/gateway",
+      );
+    });
+  });
 });
 
 async function testRuntime() {
@@ -1396,6 +1440,7 @@ function renderSettings(
                 children: [
                   { element: <AccountSettingsPage />, path: "general" },
                   { element: <p>Models page</p>, path: "models" },
+                  { element: <main>Gateway page</main>, path: "gateway" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
                   { element: <p>System page</p>, path: "system" },
