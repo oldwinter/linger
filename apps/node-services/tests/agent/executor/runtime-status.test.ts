@@ -1142,6 +1142,107 @@ describe("TeamHub Runtime status publisher", () => {
     });
     expect(retried && "last_usage_source" in retried).toBe(false);
   });
+
+  it("serializes reply telemetry fields and degrades cleanly on older strictJSON TeamHub", async () => {
+    const modernTeamHub = createClientFixture();
+    const modernSession = await createRuntimeStatusPublisher({
+      client: modernTeamHub.client,
+    }).open(validOpenInput());
+    const richUpdate = {
+      type: "usage.updated" as const,
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      granularity: "delta" as const,
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_400,
+      respondedAtUnixMs: 4_200,
+      lastUsage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 284 },
+      lastUsageSource: "native_step" as const,
+      cumulativeUsage: {
+        input: 180,
+        cacheRead: 820,
+        cacheWrite: 0,
+        output: 284,
+      },
+      requestCount: 1,
+      toolCount: 0,
+      toolErrorCount: 0,
+      toolTotalMs: 0,
+      kvHitRatio: 0.82,
+      cumulativeKvHitRatio: 0.82,
+      engine: "llama.cpp",
+      isLocal: true,
+      promptMs: 380,
+      decodeMs: 3287,
+      tokensPerSecond: 86.4,
+      final: true,
+      steps: [
+        {
+          sequence: 1,
+          model: "localmodels-lib-qwen/Qwen3-14B",
+          granularity: "delta" as const,
+          startedAtUnixMs: 1_000,
+          firstItemAtUnixMs: 1_400,
+          respondedAtUnixMs: 4_200,
+          usage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 284 },
+          kvHitRatio: 0.82,
+          cumulativeKvHitRatio: 0.82,
+          engine: "llama.cpp",
+          promptMs: 380,
+          decodeMs: 3287,
+          tokensPerSecond: 86.4,
+        },
+      ],
+    };
+    await modernSession.publish([richUpdate]);
+    expect(modernTeamHub.offers.at(-1)?.event).toMatchObject({
+      type: "usage.updated",
+      engine: "llama.cpp",
+      is_local: true,
+      prompt_ms: 380,
+      decode_ms: 3287,
+      tokens_per_second: 86.4,
+      steps: [
+        {
+          sequence: 1,
+          engine: "llama.cpp",
+          prompt_ms: 380,
+          decode_ms: 3287,
+          tokens_per_second: 86.4,
+        },
+      ],
+    });
+
+    // Older TeamHub rejecting unknown reply-telemetry fields receives stripped
+    // usage.updated while keeping last_usage_source and core counters intact.
+    const olderTeamHub = createClientFixture((offered) => {
+      if (
+        offered.event.type === "usage.updated" &&
+        ("engine" in offered.event ||
+          "is_local" in offered.event ||
+          "decode_ms" in offered.event ||
+          "tokens_per_second" in offered.event ||
+          "prompt_ms" in offered.event)
+      ) {
+        throw Object.assign(new Error("unknown field decode_ms"), {
+          status: 400,
+        });
+      }
+    });
+    const olderSession = await createRuntimeStatusPublisher({
+      client: olderTeamHub.client,
+    }).open(validOpenInput());
+    await expect(olderSession.publish([richUpdate])).resolves.toBeUndefined();
+    const retried = olderTeamHub.offers.at(-1)?.event;
+    expect(retried).toMatchObject({
+      type: "usage.updated",
+      last_usage_source: "native_step",
+      request_count: 1,
+    });
+    expect(retried && "engine" in retried).toBe(false);
+    expect(retried && "decode_ms" in retried).toBe(false);
+    expect(retried && "tokens_per_second" in retried).toBe(false);
+    expect(retried && "is_local" in retried).toBe(false);
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

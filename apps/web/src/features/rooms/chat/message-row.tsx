@@ -118,6 +118,7 @@ import { OwnMessageReceipts } from "./own-message-receipts";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { AgentMessageReceiptsSlot } from "./action-receipt/action-receipt-slot";
+import { MessageReplyTelemetrySlot } from "./reply-telemetry-lingerx/reply-telemetry-slot";
 import { AdaptiveMessageBody } from "./adaptive-message-body";
 import { MessageMarkdown } from "./message-markdown";
 import { PointChatContextChip } from "./point-chat-context-chip";
@@ -1108,11 +1109,14 @@ function ConversationMessageRow({
           />
         ) : null}
         {isAgent && message.message_kind === "conversation" ? (
-          <AgentMessageReceiptsSlot
-            hasCard={Boolean(card)}
-            messageId={message.id}
-            tenantId={tenantId}
-          />
+          <>
+            <AgentMessageReceiptsSlot
+              hasCard={Boolean(card)}
+              messageId={message.id}
+              tenantId={tenantId}
+            />
+            <MessageReplyTelemetrySlot message={message} />
+          </>
         ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview

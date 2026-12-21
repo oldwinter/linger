@@ -86,6 +86,10 @@ import {
   clearHandoffBriefPreferences,
   hasHandoffBriefPreferences,
 } from "@/features/rooms/action-center/handoff-brief-storage";
+import {
+  clearReplyTelemetryVisibility,
+  hasReplyTelemetryVisibility,
+} from "@/features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference";
 
 export type BrowserActors = readonly TeamHubActor[] | undefined;
 
@@ -248,5 +252,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRehearsalCases,
     label: "Skill test cases for this account",
     module: "features/skills/rehearsal/cases.ts",
+  },
+  {
+    clear: clearReplyTelemetryVisibility,
+    hasAnything: hasReplyTelemetryVisibility,
+    label: "Reply inference stats display",
+    module:
+      "features/rooms/chat/reply-telemetry-lingerx/reply-telemetry-preference.ts",
   },
 ];

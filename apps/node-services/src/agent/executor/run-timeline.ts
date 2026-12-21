@@ -22,6 +22,47 @@ const ACP_RUNTIME_TYPES = new Set([
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
 const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
+const MIN_CLIENT_DECODE_MS = 50;
+const MIN_CLIENT_DECODE_OUTPUT_TOKENS = 2;
+const LOCAL_INFERENCE_ENGINES = new Set([
+  "llama.cpp",
+  "polystrata",
+  "omlx",
+  "mlx",
+]);
+
+function roundTokensPerSecond(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function isLocalModelIdentifier(model: string | undefined): boolean {
+  if (!model) return false;
+  const lower = model.trim().toLowerCase();
+  return (
+    lower === "pi-default" ||
+    lower === "localmodels/localmodels-agent" ||
+    lower.startsWith("localmodels-lib-") ||
+    lower.startsWith("localmodels-library/") ||
+    lower.startsWith("omlx/") ||
+    lower.startsWith("mlx/")
+  );
+}
+
+function resolveIsLocalInference(
+  engine: string | undefined,
+  model: string | undefined,
+): boolean | undefined {
+  if (engine !== undefined) {
+    return (
+      LOCAL_INFERENCE_ENGINES.has(engine.trim().toLowerCase()) ||
+      isLocalModelIdentifier(model)
+    );
+  }
+  if (isLocalModelIdentifier(model)) {
+    return true;
+  }
+  return undefined;
+}
 
 export function normalizeLocalRuntimeType(
   runtimeName: string | undefined,
@@ -137,6 +178,7 @@ export class RunTimeline {
   #lastRespondedAtUnixMs: number | undefined;
   #lastGranularity: RuntimeTurnMetricsGranularity | undefined;
   #lastModel: string | undefined;
+  #lastEngine: string | undefined;
   #lastUsage: RuntimeUsageTokenCounts | undefined;
   #cumulativeInput = 0;
   #cumulativeCacheRead = 0;
@@ -148,6 +190,12 @@ export class RunTimeline {
   #toolCount = 0;
   #toolErrorCount = 0;
   #toolTotalMs = 0;
+  #totalPromptMs = 0;
+  #hasPromptMs = false;
+  #weightedDecodeMs = 0;
+  #weightedOutputTokens = 0;
+  #weightedDecodeSteps = 0;
+  #singleStepExplicitTps: number | undefined;
   #kvHitRatio: number | undefined;
   #cumulativeKvHitRatio: number | undefined;
   #kvDegradedReason: string | undefined;
@@ -240,6 +288,68 @@ export class RunTimeline {
                 Math.max(startedAt, nonNegativeInt(event.firstItemAtUnixMs)),
               );
         const trimmedModel = event.model?.trim().slice(0, 200) || undefined;
+        const trimmedEngine =
+          typeof event.engine === "string" && event.engine.trim().length > 0
+            ? event.engine.trim().slice(0, 64)
+            : undefined;
+        const rawPromptMs =
+          typeof event.promptMs === "number" &&
+          Number.isFinite(event.promptMs) &&
+          event.promptMs >= 0
+            ? event.promptMs
+            : undefined;
+        const stepPromptMs =
+          rawPromptMs === undefined ? undefined : Math.round(rawPromptMs);
+        if (rawPromptMs !== undefined) {
+          this.#hasPromptMs = true;
+          this.#totalPromptMs += rawPromptMs;
+        }
+        const rawEngineDecodeMs =
+          typeof event.decodeMs === "number" &&
+          Number.isFinite(event.decodeMs) &&
+          event.decodeMs > 0
+            ? event.decodeMs
+            : undefined;
+        const explicitEngineTps =
+          typeof event.tokensPerSecond === "number" &&
+          Number.isFinite(event.tokensPerSecond) &&
+          event.tokensPerSecond > 0
+            ? event.tokensPerSecond
+            : undefined;
+        let stepDecodeMs: number | undefined;
+        let stepTokensPerSecond: number | undefined;
+        if (rawEngineDecodeMs !== undefined) {
+          stepDecodeMs = Math.max(1, Math.round(rawEngineDecodeMs));
+          if (explicitEngineTps !== undefined) {
+            stepTokensPerSecond = roundTokensPerSecond(explicitEngineTps);
+          } else if (output > 0) {
+            stepTokensPerSecond = roundTokensPerSecond(
+              output / (rawEngineDecodeMs / 1000),
+            );
+          }
+          if (output > 0) {
+            this.#weightedDecodeMs += rawEngineDecodeMs;
+            this.#weightedOutputTokens += output;
+            this.#weightedDecodeSteps += 1;
+            this.#singleStepExplicitTps =
+              this.#weightedDecodeSteps === 1 ? explicitEngineTps : undefined;
+          }
+        } else if (
+          event.granularity === "delta" &&
+          firstItemAt !== undefined &&
+          respondedAt - firstItemAt >= MIN_CLIENT_DECODE_MS &&
+          output >= MIN_CLIENT_DECODE_OUTPUT_TOKENS
+        ) {
+          const observedDecodeMs = respondedAt - firstItemAt;
+          stepDecodeMs = observedDecodeMs;
+          stepTokensPerSecond = roundTokensPerSecond(
+            output / (observedDecodeMs / 1000),
+          );
+          this.#weightedDecodeMs += observedDecodeMs;
+          this.#weightedOutputTokens += output;
+          this.#weightedDecodeSteps += 1;
+          this.#singleStepExplicitTps = undefined;
+        }
 
         if (agent === MAIN_AGENT || this.#lastUsage === undefined) {
           if (agent === MAIN_AGENT) {
@@ -259,6 +369,7 @@ export class RunTimeline {
           this.#lastUsage = usageRecord;
           this.#lastGranularity = event.granularity;
           if (trimmedModel) this.#lastModel = trimmedModel;
+          if (trimmedEngine) this.#lastEngine = trimmedEngine;
           if (
             this.#firstStartedAtUnixMs === undefined ||
             startedAt < this.#firstStartedAtUnixMs
@@ -308,6 +419,12 @@ export class RunTimeline {
           ...(degradedReason === undefined
             ? {}
             : { kvDegradedReason: degradedReason }),
+          ...(trimmedEngine === undefined ? {} : { engine: trimmedEngine }),
+          ...(stepPromptMs === undefined ? {} : { promptMs: stepPromptMs }),
+          ...(stepDecodeMs === undefined ? {} : { decodeMs: stepDecodeMs }),
+          ...(stepTokensPerSecond === undefined
+            ? {}
+            : { tokensPerSecond: stepTokensPerSecond }),
         };
         if (this.#steps.length >= MAX_TURN_METRICS_STEPS) {
           this.#steps.shift();
@@ -549,6 +666,21 @@ export class RunTimeline {
       output: this.#cumulativeOutput,
       ...(this.#hasReasoning ? { reasoning: this.#cumulativeReasoning } : {}),
     };
+    const isLocal = resolveIsLocalInference(this.#lastEngine, this.#lastModel);
+    const aggregatePromptMs = this.#hasPromptMs
+      ? Math.round(this.#totalPromptMs)
+      : undefined;
+    const aggregateDecodeMs =
+      this.#weightedDecodeMs > 0
+        ? Math.max(1, Math.round(this.#weightedDecodeMs))
+        : undefined;
+    const aggregateTokensPerSecond =
+      this.#weightedDecodeMs > 0 && this.#weightedOutputTokens > 0
+        ? roundTokensPerSecond(
+            this.#singleStepExplicitTps ??
+              this.#weightedOutputTokens / (this.#weightedDecodeMs / 1000),
+          )
+        : undefined;
     return {
       type: "usage.updated",
       ...(this.#lastModel === undefined ? {} : { model: this.#lastModel }),
@@ -581,6 +713,17 @@ export class RunTimeline {
       ...(this.#kvDegradedReason === undefined
         ? {}
         : { kvDegradedReason: this.#kvDegradedReason }),
+      ...(this.#lastEngine === undefined ? {} : { engine: this.#lastEngine }),
+      ...(isLocal === undefined ? {} : { isLocal }),
+      ...(aggregatePromptMs === undefined
+        ? {}
+        : { promptMs: aggregatePromptMs }),
+      ...(aggregateDecodeMs === undefined
+        ? {}
+        : { decodeMs: aggregateDecodeMs }),
+      ...(aggregateTokensPerSecond === undefined
+        ? {}
+        : { tokensPerSecond: aggregateTokensPerSecond }),
       ...(final ? { final: true } : {}),
       ...(this.#steps.length > 0
         ? {

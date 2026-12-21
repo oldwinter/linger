@@ -38,6 +38,10 @@ export interface RuntimeTurnMetricsStep {
   readonly kvHitRatio?: number;
   readonly cumulativeKvHitRatio?: number;
   readonly kvDegradedReason?: string;
+  readonly engine?: string;
+  readonly promptMs?: number;
+  readonly decodeMs?: number;
+  readonly tokensPerSecond?: number;
 }
 
 export interface RuntimeUsageUpdatedEvent {
@@ -57,6 +61,11 @@ export interface RuntimeUsageUpdatedEvent {
   readonly kvHitRatio?: number;
   readonly cumulativeKvHitRatio?: number;
   readonly kvDegradedReason?: string;
+  readonly engine?: string;
+  readonly isLocal?: boolean;
+  readonly promptMs?: number;
+  readonly decodeMs?: number;
+  readonly tokensPerSecond?: number;
   readonly final?: boolean;
   readonly steps?: readonly RuntimeTurnMetricsStep[];
 }
@@ -266,6 +275,23 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
       );
+      const hasReplyTelemetryFields = events.some(
+        ({ event }) =>
+          event.type === "usage.updated" &&
+          ("engine" in event ||
+            "is_local" in event ||
+            "prompt_ms" in event ||
+            "decode_ms" in event ||
+            "tokens_per_second" in event ||
+            (Array.isArray(event.steps) &&
+              event.steps.some(
+                (step) =>
+                  "engine" in step ||
+                  "prompt_ms" in step ||
+                  "decode_ms" in step ||
+                  "tokens_per_second" in step,
+              ))),
+      );
       const hasLastUsageSource = events.some(
         ({ event }) =>
           event.type === "usage.updated" && "last_usage_source" in event,
@@ -276,6 +302,41 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
             return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
+        if (hasReplyTelemetryFields) {
+          if (event.type === "usage.updated") {
+            const {
+              engine: _engine,
+              is_local: _isLocal,
+              prompt_ms: _promptMs,
+              decode_ms: _decodeMs,
+              tokens_per_second: _tps,
+              steps,
+              ...rest
+            } = event;
+            const strippedSteps = steps?.map((step) => {
+              const {
+                engine: _stepEngine,
+                prompt_ms: _stepPromptMs,
+                decode_ms: _stepDecodeMs,
+                tokens_per_second: _stepTps,
+                ...stepRest
+              } = step;
+              return stepRest;
+            });
+            return [
+              {
+                ...offered,
+                event: {
+                  ...rest,
+                  ...(strippedSteps === undefined
+                    ? {}
+                    : { steps: strippedSteps }),
+                },
+              },
+            ];
           }
           return [offered];
         }
@@ -545,6 +606,13 @@ const toContractUsageTokenCounts = (counts: RuntimeUsageTokenCounts) => {
   };
 };
 
+const assertNonNegativeFloat = (value: number, field: string): number => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new TypeError(`Runtime usage ${field} must be a non-negative number`);
+  }
+  return value;
+};
+
 const toContractUsageUpdatedEvent = (
   update: RuntimeUsageUpdatedEvent,
 ): Extract<OfferedEvent["event"], { type: "usage.updated" }> => {
@@ -561,6 +629,12 @@ const toContractUsageUpdatedEvent = (
     (update.model.trim().length === 0 || [...update.model].length > 200)
   ) {
     throw new TypeError("Runtime usage model is invalid");
+  }
+  if (
+    update.engine !== undefined &&
+    (update.engine.trim().length === 0 || [...update.engine].length > 64)
+  ) {
+    throw new TypeError("Runtime usage engine is invalid");
   }
   if (
     update.lastUsageSource !== undefined &&
@@ -593,6 +667,12 @@ const toContractUsageUpdatedEvent = (
       (step.model.trim().length === 0 || [...step.model].length > 200)
     ) {
       throw new TypeError("Runtime usage step model is invalid");
+    }
+    if (
+      step.engine !== undefined &&
+      (step.engine.trim().length === 0 || [...step.engine].length > 64)
+    ) {
+      throw new TypeError("Runtime usage step engine is invalid");
     }
     if (
       step.kvDegradedReason !== undefined &&
@@ -643,6 +723,25 @@ const toContractUsageUpdatedEvent = (
       ...(step.kvDegradedReason === undefined
         ? {}
         : { kv_degraded_reason: step.kvDegradedReason.trim() }),
+      ...(step.engine === undefined ? {} : { engine: step.engine.trim() }),
+      ...(step.promptMs === undefined
+        ? {}
+        : {
+            prompt_ms: assertNonNegativeInt(step.promptMs, "step.prompt_ms"),
+          }),
+      ...(step.decodeMs === undefined
+        ? {}
+        : {
+            decode_ms: assertNonNegativeInt(step.decodeMs, "step.decode_ms"),
+          }),
+      ...(step.tokensPerSecond === undefined
+        ? {}
+        : {
+            tokens_per_second: assertNonNegativeFloat(
+              step.tokensPerSecond,
+              "step.tokens_per_second",
+            ),
+          }),
     };
   });
   return {
@@ -701,6 +800,22 @@ const toContractUsageUpdatedEvent = (
     ...(update.kvDegradedReason === undefined
       ? {}
       : { kv_degraded_reason: update.kvDegradedReason.trim() }),
+    ...(update.engine === undefined ? {} : { engine: update.engine.trim() }),
+    ...(update.isLocal === undefined ? {} : { is_local: update.isLocal }),
+    ...(update.promptMs === undefined
+      ? {}
+      : { prompt_ms: assertNonNegativeInt(update.promptMs, "prompt_ms") }),
+    ...(update.decodeMs === undefined
+      ? {}
+      : { decode_ms: assertNonNegativeInt(update.decodeMs, "decode_ms") }),
+    ...(update.tokensPerSecond === undefined
+      ? {}
+      : {
+          tokens_per_second: assertNonNegativeFloat(
+            update.tokensPerSecond,
+            "tokens_per_second",
+          ),
+        }),
     ...(update.final === undefined ? {} : { final: update.final }),
     ...(steps === undefined || steps.length === 0 ? {} : { steps }),
   };

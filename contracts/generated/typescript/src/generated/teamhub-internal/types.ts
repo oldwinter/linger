@@ -3218,6 +3218,13 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
     };
     AgentRuntimeUsageUpdatedEvent: {
       /**
@@ -3249,6 +3256,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];

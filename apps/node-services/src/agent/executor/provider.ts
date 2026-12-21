@@ -255,6 +255,11 @@ export interface ModelRespondedEvent {
   kvHitRatio?: number;
   cumulativeKvHitRatio?: number;
   kvDegradedReason?: string;
+  /** Optional serving engine identifier and native timing telemetry. */
+  engine?: string;
+  promptMs?: number;
+  decodeMs?: number;
+  tokensPerSecond?: number;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";

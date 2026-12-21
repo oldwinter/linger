@@ -4208,6 +4208,242 @@ it("emits non-mutating per-turn KV prefix telemetry across Turn 0, Turn 1 deferr
   ]);
 });
 
+it("preserves llama.cpp timings telemetry and injects stream_options.include_usage only on loopback OpenAI-compatible streams", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const {
+    KV_CACHE_STATUS_KEY,
+    extractStreamTimingsSummary,
+    registerKvCacheTelemetry,
+    summarizeTurnKvUsage,
+  } = (await import(entry)) as {
+    KV_CACHE_STATUS_KEY: string;
+    extractStreamTimingsSummary: (timings: unknown) =>
+      | {
+          promptMs?: number;
+          decodeMs?: number;
+          tokensPerSecond?: number;
+          predictedTokens?: number;
+        }
+      | undefined;
+    registerKvCacheTelemetry: (pi: {
+      on: (
+        event: string,
+        handler: (event: unknown, ctx: unknown) => unknown,
+      ) => void;
+    }) => boolean;
+    summarizeTurnKvUsage: (
+      usage: unknown,
+      streamTimings?: unknown,
+      rawStreamUsage?: unknown,
+    ) =>
+      | {
+          inputTokens: number;
+          cacheReadTokens: number;
+          cacheWriteTokens: number;
+          promptTokens: number;
+          outputTokens: number;
+          kvHitRatio: number;
+          promptMs?: number;
+          decodeMs?: number;
+          tokensPerSecond?: number;
+        }
+      | undefined;
+  };
+
+  // Explicit predicted_per_second from llama.cpp timings.
+  expect(
+    extractStreamTimingsSummary({
+      cache_n: 800,
+      prompt_n: 200,
+      prompt_ms: 412.5,
+      prompt_per_second: 484.85,
+      predicted_n: 256,
+      predicted_ms: 2962.96,
+      predicted_per_second: 86.4,
+    }),
+  ).toEqual({
+    promptMs: 412.5,
+    decodeMs: 2962.96,
+    tokensPerSecond: 86.4,
+    predictedTokens: 256,
+  });
+
+  // Fallback tok/s derived from predicted_n / (predicted_ms / 1000).
+  expect(
+    summarizeTurnKvUsage(
+      { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0 },
+      {
+        cache_n: 750,
+        prompt_n: 250,
+        prompt_ms: 125,
+        predicted_n: 100,
+        predicted_ms: 2000,
+      },
+    ),
+  ).toEqual({
+    inputTokens: 250,
+    cacheReadTokens: 750,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 100,
+    kvHitRatio: 0.75,
+    promptMs: 125,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
+  // No timings -> omits promptMs/decodeMs/tokensPerSecond cleanly.
+  expect(
+    summarizeTurnKvUsage(
+      { input: 500, cacheRead: 0, cacheWrite: 0, output: 40 },
+      undefined,
+    ),
+  ).toEqual({
+    inputTokens: 500,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    promptTokens: 500,
+    outputTokens: 40,
+    kvHitRatio: 0,
+  });
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const fakePi = {
+    on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+      handlers.set(event, handler);
+    },
+  };
+  expect(registerKvCacheTelemetry(fakePi)).toBe(true);
+
+  const statuses: Array<{ key: string; text: string }> = [];
+  const localCtx = {
+    model: {
+      provider: "localmodels-lib-qwen",
+      id: "Qwen3-14B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:18100/v1",
+    },
+    ui: {
+      setStatus: (key: string, text: string) => {
+        statuses.push({ key, text });
+      },
+    },
+  };
+  const remoteCtx = {
+    model: {
+      provider: "openai-custom",
+      id: "gpt-4o-mini",
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+    },
+    ui: { setStatus: () => undefined },
+  };
+
+  // Loopback streaming request without stream_options -> injects include_usage.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0 }, localCtx);
+  const localStreamResult = handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true, messages: [] },
+    },
+    localCtx,
+  );
+  expect(localStreamResult).toEqual({
+    model: "Qwen3-14B",
+    stream: true,
+    messages: [],
+    stream_options: { include_usage: true },
+  });
+
+  // Explicit stream_options is preserved untouched.
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "Qwen3-14B",
+          stream: true,
+          stream_options: { include_usage: false },
+        },
+      },
+      localCtx,
+    ),
+  ).toBeUndefined();
+
+  // Non-loopback remote streaming request is never modified.
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "gpt-4o-mini", stream: true, messages: [] },
+      },
+      remoteCtx,
+    ),
+  ).toBeUndefined();
+
+  // Streaming timings flow into KV_CACHE_STATUS_KEY status JSON on message_end.
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 1 }, localCtx);
+  handlers.get("before_provider_request")!(
+    {
+      type: "before_provider_request",
+      payload: { model: "Qwen3-14B", stream: true },
+    },
+    localCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    localCtx,
+  );
+  handlers.get("provider_stream_event")!(
+    {
+      type: "provider_stream_event",
+      provider: "localmodels-lib-qwen",
+      model: "Qwen3-14B",
+      data: {
+        timings: {
+          cache_n: 820,
+          prompt_n: 180,
+          prompt_ms: 380,
+          predicted_n: 284,
+          predicted_ms: 3287.04,
+          predicted_per_second: 86.4,
+        },
+      },
+    },
+    localCtx,
+  );
+  handlers.get("message_end")!(
+    {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "localmodels-lib-qwen",
+        model: "Qwen3-14B",
+        usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 284 },
+      },
+    },
+    localCtx,
+  );
+  expect(statuses).toHaveLength(1);
+  expect(statuses[0]!.key).toBe(KV_CACHE_STATUS_KEY);
+  expect(JSON.parse(statuses[0]!.text)).toEqual({
+    turnIndex: 1,
+    provider: "localmodels-lib-qwen",
+    model: "Qwen3-14B",
+    strataPinActive: false,
+    inputTokens: 180,
+    cacheReadTokens: 820,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 284,
+    kvHitRatio: 0.82,
+    deferredToolsLoaded: false,
+    promptMs: 380,
+    decodeMs: 3287.04,
+    tokensPerSecond: 86.4,
+  });
+});
+
 it("detects oMLX aliases/loopback port 8000 and extracts raw SSE cache usage cleanly", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const {

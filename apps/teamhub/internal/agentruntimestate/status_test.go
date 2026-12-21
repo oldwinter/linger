@@ -2,8 +2,10 @@ package agentruntimestate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -101,5 +103,81 @@ func TestOpenRuntimeStatusInitialSourcesMatchRollingDeployCompat(t *testing.T) {
 	}
 	if openRuntimeStatusInitialSourcesMatch([]string{"room:A", "room:OTHER"}, rows, initialProv, 2) {
 		t.Fatal("attempt 2 must reject unrelated inbox IDs")
+	}
+}
+
+func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
+	valid := json.RawMessage(`{
+		"type":"usage.updated",
+		"model":"localmodels-lib-qwen/Qwen3-14B",
+		"granularity":"delta",
+		"started_at_unix_ms":1000,
+		"first_item_at_unix_ms":1400,
+		"responded_at_unix_ms":4200,
+		"last_usage":{"input":180,"cache_read":820,"cache_write":0,"output":284},
+		"cumulative_usage":{"input":180,"cache_read":820,"cache_write":0,"output":284},
+		"request_count":1,
+		"tool_count":0,
+		"tool_error_count":0,
+		"tool_total_ms":0,
+		"kv_hit_ratio":0.82,
+		"cumulative_kv_hit_ratio":0.82,
+		"engine":"llama.cpp",
+		"is_local":true,
+		"prompt_ms":380,
+		"decode_ms":3287,
+		"tokens_per_second":86.4,
+		"final":true,
+		"steps":[{
+			"sequence":1,
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"first_item_at_unix_ms":1400,
+			"responded_at_unix_ms":4200,
+			"usage":{"input":180,"cache_read":820,"cache_write":0,"output":284},
+			"engine":"llama.cpp",
+			"prompt_ms":380,
+			"decode_ms":3287,
+			"tokens_per_second":86.4
+		}]
+	}`)
+	if _, err := normalizeOfferedPresentationEvent(valid); err != nil {
+		t.Fatalf("expected valid usage.updated with telemetry fields, got %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "negative decode_ms",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"decode_ms":-1}`,
+		},
+		{
+			name: "negative prompt_ms",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"prompt_ms":-5}`,
+		},
+		{
+			name: "negative tokens_per_second",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"tokens_per_second":-0.1}`,
+		},
+		{
+			name: "blank engine",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"engine":"   "}`,
+		},
+		{
+			name: "engine over 64 runes",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"engine":"` + strings.Repeat("e", 65) + `"}`,
+		},
+		{
+			name: "step negative decode_ms",
+			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1,"responded_at_unix_ms":2,"usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"decode_ms":-2}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := normalizeOfferedPresentationEvent(json.RawMessage(tc.raw)); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("got err=%v, want ErrInvalid", err)
+			}
+		})
 	}
 }

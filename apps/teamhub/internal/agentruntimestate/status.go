@@ -570,6 +570,10 @@ type usageUpdatedStep struct {
 	KVHitRatio           *float64                `json:"kv_hit_ratio,omitempty"`
 	CumulativeKVHitRatio *float64                `json:"cumulative_kv_hit_ratio,omitempty"`
 	KVDegradedReason     *string                 `json:"kv_degraded_reason,omitempty"`
+	Engine               *string                 `json:"engine,omitempty"`
+	PromptMs             *int64                  `json:"prompt_ms,omitempty"`
+	DecodeMs             *int64                  `json:"decode_ms,omitempty"`
+	TokensPerSecond      *float64                `json:"tokens_per_second,omitempty"`
 }
 
 type usageUpdatedEvent struct {
@@ -589,6 +593,11 @@ type usageUpdatedEvent struct {
 	KVHitRatio                *float64                   `json:"kv_hit_ratio,omitempty"`
 	CumulativeKVHitRatio      *float64                   `json:"cumulative_kv_hit_ratio,omitempty"`
 	KVDegradedReason          *string                    `json:"kv_degraded_reason,omitempty"`
+	Engine                    *string                    `json:"engine,omitempty"`
+	IsLocal                   *bool                      `json:"is_local,omitempty"`
+	PromptMs                  *int64                     `json:"prompt_ms,omitempty"`
+	DecodeMs                  *int64                     `json:"decode_ms,omitempty"`
+	TokensPerSecond           *float64                   `json:"tokens_per_second,omitempty"`
 	Final                     *bool                      `json:"final,omitempty"`
 	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
 	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
@@ -690,6 +699,20 @@ func validUsageUpdatedRatio(ratio *float64) bool {
 	return !math.IsNaN(*ratio) && !math.IsInf(*ratio, 0) && *ratio >= 0 && *ratio <= 1
 }
 
+func validUsageUpdatedNonNegativeFloat(value *float64) bool {
+	if value == nil {
+		return true
+	}
+	return !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 0
+}
+
+func validUsageUpdatedBoundedLabel(value *string, maxRunes int) bool {
+	if value == nil {
+		return true
+	}
+	return strings.TrimSpace(*value) != "" && len([]rune(*value)) <= maxRunes
+}
+
 func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	if event.Type != "usage.updated" ||
 		!validUsageUpdatedCounts(event.LastUsage) ||
@@ -697,6 +720,10 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		event.RequestCount < 0 || event.ToolCount < 0 || event.ToolErrorCount < 0 || event.ToolTotalMs < 0 ||
 		!validUsageUpdatedRatio(event.KVHitRatio) ||
 		!validUsageUpdatedRatio(event.CumulativeKVHitRatio) ||
+		!validUsageUpdatedBoundedLabel(event.Engine, 64) ||
+		(event.PromptMs != nil && *event.PromptMs < 0) ||
+		(event.DecodeMs != nil && *event.DecodeMs < 0) ||
+		!validUsageUpdatedNonNegativeFloat(event.TokensPerSecond) ||
 		len(event.Steps) > 32 {
 		return false
 	}
@@ -727,7 +754,11 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 			(step.FirstItemAtUnixMs != nil && *step.FirstItemAtUnixMs < 0) ||
 			!validUsageUpdatedCounts(step.Usage) ||
 			!validUsageUpdatedRatio(step.KVHitRatio) ||
-			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) {
+			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) ||
+			!validUsageUpdatedBoundedLabel(step.Engine, 64) ||
+			(step.PromptMs != nil && *step.PromptMs < 0) ||
+			(step.DecodeMs != nil && *step.DecodeMs < 0) ||
+			!validUsageUpdatedNonNegativeFloat(step.TokensPerSecond) {
 			return false
 		}
 		if step.Model != nil && (strings.TrimSpace(*step.Model) == "" || len([]rune(*step.Model)) > 200) {

@@ -1565,6 +1565,21 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
                   : { parentCallId: event.agent.parent_call_id }),
               },
             }),
+        ...(event.engine === undefined ? {} : { engine: event.engine }),
+        ...(event.prompt_ms === undefined ? {} : { promptMs: event.prompt_ms }),
+        ...(event.decode_ms === undefined ? {} : { decodeMs: event.decode_ms }),
+        ...(event.tokens_per_second === undefined
+          ? {}
+          : { tokensPerSecond: event.tokens_per_second }),
+        ...(event.kv_hit_ratio === undefined
+          ? {}
+          : { kvHitRatio: event.kv_hit_ratio }),
+        ...(event.cumulative_kv_hit_ratio === undefined
+          ? {}
+          : { cumulativeKvHitRatio: event.cumulative_kv_hit_ratio }),
+        ...(event.kv_degraded_reason === undefined
+          ? {}
+          : { kvDegradedReason: event.kv_degraded_reason }),
       };
     case "file.created":
     case "file.updated":

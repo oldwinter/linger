@@ -1887,6 +1887,10 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		contextWindow = int64(LookupBYORContextWindow(t.spec.Kind, activeModel))
 	}
 
+	byorEngine := strings.ToLower(strings.TrimSpace(t.spec.Kind))
+	if byorEngine == "" {
+		byorEngine = "acp"
+	}
 	var usageMap, lastUsageMap map[string]TokenCount
 	if promptRes.Usage != nil && promptRes.Usage.nonzero() {
 		count := promptRes.Usage.count()
@@ -1900,7 +1904,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 				if observedUsed > 0 {
 					msgID = "usage-verified-step-1"
 				}
-				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count, Engine: byorEngine}, now)
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):
@@ -1908,7 +1912,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: usedCount}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount, Engine: byorEngine}, now)
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		}
@@ -1919,7 +1923,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count, Engine: byorEngine}, now)
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		}

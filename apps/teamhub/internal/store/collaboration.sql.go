@@ -919,6 +919,113 @@ func (q *Queries) HumanRoomNameTaken(ctx context.Context, arg HumanRoomNameTaken
 	return column_1, err
 }
 
+const listMessageReplyTelemetry = `-- name: ListMessageReplyTelemetry :many
+WITH requested AS (
+    SELECT message.id AS message_id,
+           message.local_run_id AS run_id
+    FROM messages message
+    WHERE message.room_id = $1::text
+      AND message.id = ANY($2::text[])
+      AND message.message_kind = 'conversation'
+      AND message.continues = false
+      AND message.local_run_id IS NOT NULL
+),
+latest_reply_per_run AS (
+    SELECT DISTINCT ON (candidate.local_run_id)
+           candidate.local_run_id AS run_id,
+           candidate.id AS final_message_id
+    FROM messages candidate
+    WHERE candidate.room_id = $1::text
+      AND candidate.local_run_id IN (SELECT DISTINCT run_id FROM requested)
+      AND candidate.message_kind = 'conversation'
+      AND candidate.continues = false
+    ORDER BY candidate.local_run_id,
+             candidate.room_seq DESC NULLS LAST,
+             candidate.created_at DESC,
+             candidate.id DESC
+)
+SELECT req.message_id::text AS message_id,
+       req.run_id::text AS run_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status::text AS run_status,
+       run.created_at AS run_created_at,
+       run.started_at AS run_started_at,
+       run.finished_at AS run_finished_at,
+       run.usage AS run_usage,
+       latest_usage.payload AS usage_event_payload
+FROM requested req
+JOIN latest_reply_per_run winner
+  ON winner.run_id = req.run_id
+ AND winner.final_message_id = req.message_id
+JOIN agent_local_runs run
+  ON run.run_id = req.run_id
+LEFT JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+LEFT JOIN LATERAL (
+    SELECT event.payload
+    FROM agent_runtime_status_events event
+    WHERE event.local_run_id = req.run_id
+      AND event.event_type = 'usage.updated'
+    ORDER BY event.event_ordinal DESC
+    LIMIT 1
+) latest_usage ON true
+`
+
+type ListMessageReplyTelemetryParams struct {
+	RoomID     string   `json:"room_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+type ListMessageReplyTelemetryRow struct {
+	MessageID         string             `json:"message_id"`
+	RunID             string             `json:"run_id"`
+	RuntimeType       string             `json:"runtime_type"`
+	RuntimeModel      string             `json:"runtime_model"`
+	RunStatus         string             `json:"run_status"`
+	RunCreatedAt      pgtype.Timestamptz `json:"run_created_at"`
+	RunStartedAt      pgtype.Timestamptz `json:"run_started_at"`
+	RunFinishedAt     pgtype.Timestamptz `json:"run_finished_at"`
+	RunUsage          []byte             `json:"run_usage"`
+	UsageEventPayload []byte             `json:"usage_event_payload"`
+}
+
+// Human-only inference telemetry projected onto the final non-continuing
+// conversation reply of each Agent Run, with fallback to agent_local_runs
+// metadata when no usage.updated presentation event exists.
+func (q *Queries) ListMessageReplyTelemetry(ctx context.Context, arg ListMessageReplyTelemetryParams) ([]ListMessageReplyTelemetryRow, error) {
+	rows, err := q.db.Query(ctx, listMessageReplyTelemetry, arg.RoomID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMessageReplyTelemetryRow{}
+	for rows.Next() {
+		var i ListMessageReplyTelemetryRow
+		if err := rows.Scan(
+			&i.MessageID,
+			&i.RunID,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.RunStatus,
+			&i.RunCreatedAt,
+			&i.RunStartedAt,
+			&i.RunFinishedAt,
+			&i.RunUsage,
+			&i.UsageEventPayload,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMessagesForRoomAccount = `-- name: ListMessagesForRoomAccount :many
 WITH message_page AS (
   SELECT m.id

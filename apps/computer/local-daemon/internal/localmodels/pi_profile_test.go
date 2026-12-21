@@ -31,6 +31,29 @@ func readRawPiModelJSON(t *testing.T, piDir, providerID string) map[string]any {
 	return provider.Models[0]
 }
 
+func assertRawCompatLoopbackStreaming(t *testing.T, model map[string]any, wantSupportsDeveloperRole bool, wantSupportsUsageInStreaming bool) {
+	t.Helper()
+	rawCompat, hasCompat := model["compat"]
+	if !hasCompat {
+		t.Fatalf("model compat omitted, want supportsDeveloperRole=%v supportsUsageInStreaming=%v", wantSupportsDeveloperRole, wantSupportsUsageInStreaming)
+	}
+	compatMap, ok := rawCompat.(map[string]any)
+	if !ok {
+		t.Fatalf("model compat = %T (%#v), want JSON object", rawCompat, rawCompat)
+	}
+	gotDev, ok := compatMap["supportsDeveloperRole"].(bool)
+	if !ok || gotDev != wantSupportsDeveloperRole {
+		t.Fatalf("model compat.supportsDeveloperRole = %#v, want %v", compatMap["supportsDeveloperRole"], wantSupportsDeveloperRole)
+	}
+	gotUsage, ok := compatMap["supportsUsageInStreaming"].(bool)
+	if !ok || gotUsage != wantSupportsUsageInStreaming {
+		t.Fatalf("model compat.supportsUsageInStreaming = %#v, want %v", compatMap["supportsUsageInStreaming"], wantSupportsUsageInStreaming)
+	}
+	if len(compatMap) != 2 {
+		t.Fatalf("model compat = %#v, want only supportsDeveloperRole and supportsUsageInStreaming", compatMap)
+	}
+}
+
 func assertRawCompatSupportsDeveloperRole(t *testing.T, model map[string]any, wantCompat bool, wantSupportsDeveloperRole bool) {
 	t.Helper()
 	rawCompat, hasCompat := model["compat"]
@@ -58,15 +81,16 @@ func assertRawCompatSupportsDeveloperRole(t *testing.T, model map[string]any, wa
 
 func TestWriteByokPiProfileCompat(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		protocol   string
-		baseURL    string
-		path       string
-		endpoint   string
-		piBaseURL  string
-		piAPI      string
-		modelID    string
-		wantCompat bool
+		name                 string
+		protocol             string
+		baseURL              string
+		path                 string
+		endpoint             string
+		piBaseURL            string
+		piAPI                string
+		modelID              string
+		wantCompat           bool
+		wantUsageInStreaming bool
 	}{
 		{
 			name:       "alibaba bailian openai-completions disables developer role",
@@ -91,15 +115,16 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 			wantCompat: true,
 		},
 		{
-			name:       "loopback self-hosted or path-proxied openai-completions disables developer role",
-			protocol:   "openai-chat",
-			baseURL:    "http://127.0.0.1:8000",
-			path:       "/v1",
-			endpoint:   "/chat/completions",
-			piBaseURL:  "http://127.0.0.1:8000/v1",
-			piAPI:      "openai-completions",
-			modelID:    "local-qwen",
-			wantCompat: true,
+			name:                 "loopback self-hosted or path-proxied openai-completions disables developer role",
+			protocol:             "openai-chat",
+			baseURL:              "http://127.0.0.1:8000",
+			path:                 "/v1",
+			endpoint:             "/chat/completions",
+			piBaseURL:            "http://127.0.0.1:8000/v1",
+			piAPI:                "openai-completions",
+			modelID:              "local-qwen",
+			wantCompat:           true,
+			wantUsageInStreaming: true,
 		},
 		{
 			name:       "host spoof containing api.openai.com as prefix disables developer role",
@@ -194,7 +219,11 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 				t.Fatalf("WriteByokPiProfile: %v", err)
 			}
 			model := readRawPiModelJSON(t, piDir, byokPiProviderID)
-			assertRawCompatSupportsDeveloperRole(t, model, tc.wantCompat, false)
+			if tc.wantUsageInStreaming {
+				assertRawCompatLoopbackStreaming(t, model, false, true)
+			} else {
+				assertRawCompatSupportsDeveloperRole(t, model, tc.wantCompat, false)
+			}
 		})
 	}
 }
@@ -250,8 +279,8 @@ func TestSyncLocalPiProfileCompatAndByokPreservation(t *testing.T) {
 		t.Fatalf("SyncLocalPiProfile: %v", err)
 	}
 
-	assertRawCompatSupportsDeveloperRole(t, readRawPiModelJSON(t, piDir, "localmodels-lib-qwen"), true, false)
-	assertRawCompatSupportsDeveloperRole(t, readRawPiModelJSON(t, piDir, "localmodels-lib-default-api"), true, false)
+	assertRawCompatLoopbackStreaming(t, readRawPiModelJSON(t, piDir, "localmodels-lib-qwen"), false, true)
+	assertRawCompatLoopbackStreaming(t, readRawPiModelJSON(t, piDir, "localmodels-lib-default-api"), false, true)
 	assertRawCompatSupportsDeveloperRole(t, readRawPiModelJSON(t, piDir, "localmodels-lib-responses"), false, false)
 	// Existing BYOK compat must survive SyncLocalPiProfile round-trip.
 	assertRawCompatSupportsDeveloperRole(t, readRawPiModelJSON(t, piDir, byokPiProviderID), true, false)
@@ -342,7 +371,10 @@ func TestManagedPiMatchesLocalSpecDetectsMissingCompat(t *testing.T) {
 	if _, _, err := SyncLocalPiProfile(stateDir, []DirectPiModelSpec{spec}, ""); err != nil {
 		t.Fatalf("SyncLocalPiProfile: %v", err)
 	}
-	assertRawCompatSupportsDeveloperRole(t, readRawPiModelJSON(t, piDir, spec.Provider), true, false)
+	assertRawCompatLoopbackStreaming(t, readRawPiModelJSON(t, piDir, spec.Provider), false, true)
+	if managedPiMatchesLocalSpec(t.TempDir(), spec) {
+		t.Fatal("managedPiMatchesLocalSpec = true for unrelated empty stateDir, want false")
+	}
 	if !managedPiMatchesLocalSpec(stateDir, spec) {
 		t.Fatal("managedPiMatchesLocalSpec = false after SyncLocalPiProfile, want true")
 	}
@@ -438,7 +470,7 @@ func TestManagedPiProfileUpgradesLegacyMaxTokensAndPreservesOverridesAndByok(t *
         "input": ["text"],
         "contextWindow": 24576,
         "maxTokens": 5120,
-        "compat": {"supportsDeveloperRole": false}
+        "compat": {"supportsDeveloperRole": false, "supportsUsageInStreaming": true}
       }]
     },
     "localmodels-byok": {

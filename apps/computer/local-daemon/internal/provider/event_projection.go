@@ -3,6 +3,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -31,34 +32,35 @@ type eventProjection struct {
 	receipts map[string]bool
 	// pendingWebQuery holds web search tool calls that started before the
 	// Runtime reported their query so completion can publish the final query.
-	pendingWebQuery               map[string]bool
-	thinking                      bool
-	thinkingTitle                 string
-	parts                         map[reasoningKey]*reasoningPart
-	compositions                  []composition
-	phaseSerial                   int
-	phases                        map[string]string
-	respondingDeadline            time.Time
-	respondingDelay               time.Duration
-	pendingCompaction             bool
-	prestartCompactionOutcome     string
-	supportsPrestartRuntimeStages bool
-	supportsActivityProgress      bool
-	prefillCanceled               bool
-	prefill                       prefillEpisode
-	prestartStage                 string
-	pendingRetryCount             int
-	requireRunStarted             bool
-	runStarted                    bool
-	pendingRetry                  *native.Event
-	retryActive                   bool
-	retryEpisode                  int
-	retryActivityID               string
-	retryCount                    int
-	retryLastReason               string
-	retryLastEmitAt               time.Time
-	supportsModelResponseKV       bool
-	kvDegradedEpisode             int
+	pendingWebQuery                map[string]bool
+	thinking                       bool
+	thinkingTitle                  string
+	parts                          map[reasoningKey]*reasoningPart
+	compositions                   []composition
+	phaseSerial                    int
+	phases                         map[string]string
+	respondingDeadline             time.Time
+	respondingDelay                time.Duration
+	pendingCompaction              bool
+	prestartCompactionOutcome      string
+	supportsPrestartRuntimeStages  bool
+	supportsActivityProgress       bool
+	prefillCanceled                bool
+	prefill                        prefillEpisode
+	prestartStage                  string
+	pendingRetryCount              int
+	requireRunStarted              bool
+	runStarted                     bool
+	pendingRetry                   *native.Event
+	retryActive                    bool
+	retryEpisode                   int
+	retryActivityID                string
+	retryCount                     int
+	retryLastReason                string
+	retryLastEmitAt                time.Time
+	supportsModelResponseKV        bool
+	supportsModelResponseTelemetry bool
+	kvDegradedEpisode              int
 }
 
 // project maps a provider Message to wire events. Thinking follows the Cloud
@@ -416,7 +418,7 @@ func (projection *eventProjection) projectNonRetry(message native.Event) []any {
 		if message.Response == nil {
 			return nil
 		}
-		events := []any{modelRespondedWithKV(*message.Response, message.ObservedAt, projection.supportsModelResponseKV)}
+		events := []any{modelRespondedEvent(*message.Response, message.ObservedAt, projection.supportsModelResponseKV, projection.supportsModelResponseTelemetry)}
 		if reason := strings.TrimSpace(message.Response.KVDegradedReason); reason != "" {
 			events = append(events, projection.projectKVDegraded(*message.Response)...)
 		}
@@ -640,9 +642,10 @@ var taskID = regexp.MustCompile(`\bworkitem_[0-9a-f]{32}\b`)
 // is left out of a model record rather than failing the event.
 var gatewayID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
-// modelRespondedWithKV is the wire record of one model request, optionally
-// including Pi KV cache hit and degradation diagnostics.
-func modelRespondedWithKV(response native.ModelResponse, respondedAt time.Time, includeKV bool) map[string]any {
+// modelRespondedEvent is the wire record of one model request, optionally
+// including Pi KV cache diagnostics and native engine timing telemetry when
+// negotiated with the Agent Service.
+func modelRespondedEvent(response native.ModelResponse, respondedAt time.Time, includeKV bool, includeTelemetry bool) map[string]any {
 	usage := map[string]any{
 		"input": max(response.Usage.Input, 0), "cache_read": max(response.Usage.CacheRead, 0),
 		"cache_write": max(response.Usage.CacheWrite, 0), "output": max(response.Usage.Output, 0),
@@ -670,7 +673,7 @@ func modelRespondedWithKV(response native.ModelResponse, respondedAt time.Time, 
 		}
 		event["agent"] = agent
 	}
-	if includeKV {
+	if includeKV || includeTelemetry {
 		if response.KVHitRatio != nil {
 			event["kv_hit_ratio"] = *response.KVHitRatio
 		}
@@ -679,6 +682,20 @@ func modelRespondedWithKV(response native.ModelResponse, respondedAt time.Time, 
 		}
 		if reason := strings.TrimSpace(response.KVDegradedReason); reason != "" && len(reason) <= 64 {
 			event["kv_degraded_reason"] = reason
+		}
+	}
+	if includeTelemetry {
+		if engine := strings.TrimSpace(response.Engine); engine != "" && utf8.RuneCountInString(engine) <= 64 {
+			event["engine"] = engine
+		}
+		if response.PromptMs != nil && !math.IsNaN(*response.PromptMs) && !math.IsInf(*response.PromptMs, 0) && *response.PromptMs >= 0 {
+			event["prompt_ms"] = *response.PromptMs
+		}
+		if response.DecodeMs != nil && !math.IsNaN(*response.DecodeMs) && !math.IsInf(*response.DecodeMs, 0) && *response.DecodeMs >= 0 {
+			event["decode_ms"] = *response.DecodeMs
+		}
+		if response.TokensPerSecond != nil && !math.IsNaN(*response.TokensPerSecond) && !math.IsInf(*response.TokensPerSecond, 0) && *response.TokensPerSecond >= 0 {
+			event["tokens_per_second"] = *response.TokensPerSecond
 		}
 	}
 	return event

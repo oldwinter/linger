@@ -286,6 +286,11 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 	if err != nil {
 		return httpapi.MessagePage{}, internal("hydrate Routine Message names", err)
 	}
+	replyTelemetryByMessage, err := s.hydrateReplyTelemetry(ctx, roomID, agentMessageIDs)
+	stages.Stage("reply_telemetry")
+	if err != nil {
+		return httpapi.MessagePage{}, internal("hydrate reply telemetry", err)
+	}
 	models := make([]httpapi.Message, 0, len(items))
 	for _, item := range items {
 		author := store.Actor{
@@ -302,6 +307,10 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 		}
 		if name, found := routineNames[item.ID]; found && item.AuthorKind == "agent" {
 			model.RoutineName = &name
+		}
+		if telemetry, found := replyTelemetryByMessage[item.ID]; found && item.AuthorKind == "agent" {
+			telemetryCopy := telemetry
+			model.ReplyTelemetry = &telemetryCopy
 		}
 		if summary, found := threadSummaries[item.ID]; found {
 			model.Thread = &summary
@@ -354,6 +363,14 @@ func (s *Service) GetMessage(ctx context.Context, accountID, roomID, messageID s
 		}
 		if name, found := routineNames[message.ID]; found {
 			model.RoutineName = &name
+		}
+		replyTelemetryByMessage, err := s.hydrateReplyTelemetry(ctx, message.RoomID, []string{message.ID})
+		if err != nil {
+			return httpapi.Message{}, internal("hydrate reply telemetry", err)
+		}
+		if telemetry, found := replyTelemetryByMessage[message.ID]; found {
+			telemetryCopy := telemetry
+			model.ReplyTelemetry = &telemetryCopy
 		}
 	}
 	threadSummaries, err := s.hydrateMessageThreadSummaries(ctx, message.RoomID, []string{message.ID})

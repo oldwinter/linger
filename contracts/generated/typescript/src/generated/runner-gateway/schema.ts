@@ -427,6 +427,7 @@ export const runnerGatewayEnvelopeSchema = {
         "host_memory_pressure_policy",
         "compaction_token_details",
         "dsh_runtime",
+        "model_response_telemetry",
       ],
     },
     ReasoningEffort: {
@@ -11636,6 +11637,38 @@ export const runnerGatewayEnvelopeSchema = {
                   $ref: "#/$defs/Id",
                 },
               },
+            },
+            engine: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
+            },
+            prompt_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            decode_ms: {
+              type: "number",
+              minimum: 0,
+            },
+            tokens_per_second: {
+              type: "number",
+              minimum: 0,
+            },
+            kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            cumulative_kv_hit_ratio: {
+              type: "number",
+              minimum: 0,
+              maximum: 1,
+            },
+            kv_degraded_reason: {
+              type: "string",
+              minLength: 1,
+              maxLength: 64,
             },
           },
         },

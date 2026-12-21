@@ -18126,6 +18126,42 @@ export interface components {
       /** @description Human and Agent Actors with this Reaction, in reaction order; the count is the array length. */
       actor_ids: components["schemas"]["Id"][];
     };
+    MessageReplyTelemetry: {
+      model?: string;
+      engine?: string;
+      runtime_type?: string;
+      is_local?: boolean;
+      /** @enum {string} */
+      granularity?: "delta" | "block" | "item";
+      /** Format: int64 */
+      input_tokens?: number;
+      /** Format: int64 */
+      output_tokens?: number;
+      /** Format: int64 */
+      cache_read_tokens?: number;
+      /** Format: int64 */
+      cache_write_tokens?: number;
+      /** Format: int64 */
+      reasoning_tokens?: number;
+      /** Format: int64 */
+      total_tokens?: number;
+      /** Format: double */
+      cache_hit_ratio?: number;
+      /** Format: int64 */
+      duration_ms?: number;
+      /** Format: int64 */
+      ttft_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
+      /** Format: int32 */
+      step_count?: number;
+      /** Format: int32 */
+      tool_count?: number;
+      final?: boolean;
+      run_id?: string;
+    };
     Message: {
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
@@ -18170,6 +18206,8 @@ export interface components {
       thread?: components["schemas"]["MessageThreadSummary"];
       /** @description Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions. */
       reactions?: components["schemas"]["MessageReaction"][];
+      /** @description Human-only inference telemetry summary projected onto the final non-continuing conversation reply of an Agent Run. Omitted on historical messages without telemetry and never exposed to Agent message reads. */
+      reply_telemetry?: components["schemas"]["MessageReplyTelemetry"];
       created_at: components["schemas"]["Timestamp"];
     };
     MessageSearchRoom: {
@@ -19930,6 +19968,13 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
     };
     AgentRuntimeEstimatedContextBreakdown: {
       /** Format: int64 */
@@ -19975,6 +20020,14 @@ export interface components {
       /** Format: double */
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
+      engine?: string;
+      is_local?: boolean;
+      /** Format: int64 */
+      prompt_ms?: number;
+      /** Format: int64 */
+      decode_ms?: number;
+      /** Format: double */
+      tokens_per_second?: number;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];

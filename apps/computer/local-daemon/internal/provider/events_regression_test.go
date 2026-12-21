@@ -761,4 +761,38 @@ func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
 	if wireKV["kv_hit_ratio"] != 0.18 || wireKV["cumulative_kv_hit_ratio"] != 0.61 || wireKV["kv_degraded_reason"] != "prefix_eviction" {
 		t.Fatalf("model.responded missing KV fields when enabled: %v", wireKV)
 	}
+
+	// With supportsModelResponseTelemetry enabled, engine and native timing
+	// fields are also included, and omitted when the feature gate is off.
+	promptMs := 320.5
+	decodeMs := 2400.0
+	tps := 86.4
+	telemetryResponse := response
+	telemetryResponse.Engine = "llama.cpp"
+	telemetryResponse.PromptMs = &promptMs
+	telemetryResponse.DecodeMs = &decodeMs
+	telemetryResponse.TokensPerSecond = &tps
+
+	legacyTelemetryEvents := (&eventProjection{operationID: "op-tel-off"}).project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &telemetryResponse,
+	})
+	legacyWire := legacyTelemetryEvents[0].(map[string]any)
+	for _, key := range []string{"engine", "prompt_ms", "decode_ms", "tokens_per_second"} {
+		if _, exists := legacyWire[key]; exists {
+			t.Fatalf("legacy model.responded must omit %s when supportsModelResponseTelemetry is off: %v", key, legacyWire)
+		}
+	}
+
+	telProj := eventProjection{operationID: "op-tel-on", supportsModelResponseTelemetry: true}
+	telEvents := telProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &telemetryResponse,
+	})
+	wireTel := telEvents[0].(map[string]any)
+	if wireTel["engine"] != "llama.cpp" || wireTel["prompt_ms"] != 320.5 || wireTel["decode_ms"] != 2400.0 || wireTel["tokens_per_second"] != 86.4 || wireTel["kv_hit_ratio"] != 0.18 {
+		t.Fatalf("model.responded missing telemetry fields when enabled: %v", wireTel)
+	}
 }

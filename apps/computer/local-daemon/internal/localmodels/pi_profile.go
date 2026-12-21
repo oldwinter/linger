@@ -142,9 +142,10 @@ type piModelEntry struct {
 }
 
 type piModelCompat struct {
-	SupportsDeveloperRole   *bool  `json:"supportsDeveloperRole,omitempty"`
-	SupportsReasoningEffort *bool  `json:"supportsReasoningEffort,omitempty"`
-	ThinkingFormat          string `json:"thinkingFormat,omitempty"`
+	SupportsDeveloperRole    *bool  `json:"supportsDeveloperRole,omitempty"`
+	SupportsReasoningEffort  *bool  `json:"supportsReasoningEffort,omitempty"`
+	SupportsUsageInStreaming *bool  `json:"supportsUsageInStreaming,omitempty"`
+	ThinkingFormat           string `json:"thinkingFormat,omitempty"`
 }
 
 // piModelCompatForEndpointWithThinking returns Pi's model-level compat override
@@ -153,8 +154,10 @@ type piModelCompat struct {
 // OpenAI-compatible providers and local inference servers to reject reasoning
 // models with HTTP 400 when Pi sends role "developer". Official OpenAI and
 // OpenRouter keep Pi's built-in detection; non-openai-completions APIs omit
-// compat. When thinkingControl indicates a llama.cpp enable_thinking template,
-// compat also enables Pi's qwen-chat-template thinkingFormat so --thinking off
+// compat. Loopback OpenAI-compatible endpoints also set
+// supportsUsageInStreaming=true so local engines emit trailing usage chunks.
+// When thinkingControl indicates a llama.cpp enable_thinking template, compat
+// also enables Pi's qwen-chat-template thinkingFormat so --thinking off
 // disables thinking via chat_template_kwargs.
 func piModelCompatForEndpointWithThinking(piAPI, baseURL, thinkingControl string) *piModelCompat {
 	if piAPI != "openai-completions" {
@@ -167,6 +170,11 @@ func piModelCompatForEndpointWithThinking(piAPI, baseURL, thinkingControl string
 		compat.SupportsDeveloperRole = &supportsDeveloperRole
 		hasOverride = true
 	}
+	if piBaseURLIsLoopback(baseURL) {
+		supportsUsageInStreaming := true
+		compat.SupportsUsageInStreaming = &supportsUsageInStreaming
+		hasOverride = true
+	}
 	if normalizePiThinkingControl(thinkingControl) == piThinkingControlQwenChatTemplate {
 		supportsReasoningEffort := false
 		compat.SupportsReasoningEffort = &supportsReasoningEffort
@@ -177,6 +185,42 @@ func piModelCompatForEndpointWithThinking(piAPI, baseURL, thinkingControl string
 		return nil
 	}
 	return &compat
+}
+
+func piBaseURLIsLoopback(rawBaseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawBaseURL))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(parsed.Hostname(), "[]"))
+	if host == "localhost" || host == "::1" {
+		return true
+	}
+	return strings.HasPrefix(host, "127.") && isValidIPv4LoopbackHost(host)
+}
+
+func isValidIPv4LoopbackHost(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) != 4 || parts[0] != "127" {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) == 0 || len(part) > 3 {
+			return false
+		}
+		val := 0
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if c < '0' || c > '9' {
+				return false
+			}
+			val = val*10 + int(c-'0')
+		}
+		if val > 255 {
+			return false
+		}
+	}
+	return true
 }
 
 func piHostUsesBuiltinDeveloperRoleCompat(rawBaseURL string) bool {
@@ -201,6 +245,7 @@ func samePiModelCompat(a, b *piModelCompat) bool {
 	}
 	return sameOptionalBool(a.SupportsDeveloperRole, b.SupportsDeveloperRole) &&
 		sameOptionalBool(a.SupportsReasoningEffort, b.SupportsReasoningEffort) &&
+		sameOptionalBool(a.SupportsUsageInStreaming, b.SupportsUsageInStreaming) &&
 		a.ThinkingFormat == b.ThinkingFormat
 }
 
@@ -755,6 +800,7 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 							maps.Copy(mergedCompat, prevCompat)
 							delete(mergedCompat, "supportsDeveloperRole")
 							delete(mergedCompat, "supportsReasoningEffort")
+							delete(mergedCompat, "supportsUsageInStreaming")
 							delete(mergedCompat, "thinkingFormat")
 						}
 						maps.Copy(mergedCompat, compatMap)

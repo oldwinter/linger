@@ -646,6 +646,63 @@ FROM routine_sources
 GROUP BY message_id
 HAVING count(DISTINCT routine_id)=1 AND count(routine_name)>0;
 
+-- name: ListMessageReplyTelemetry :many
+-- Human-only inference telemetry projected onto the final non-continuing
+-- conversation reply of each Agent Run, with fallback to agent_local_runs
+-- metadata when no usage.updated presentation event exists.
+WITH requested AS (
+    SELECT message.id AS message_id,
+           message.local_run_id AS run_id
+    FROM messages message
+    WHERE message.room_id = sqlc.arg(room_id)::text
+      AND message.id = ANY(sqlc.arg(message_ids)::text[])
+      AND message.message_kind = 'conversation'
+      AND message.continues = false
+      AND message.local_run_id IS NOT NULL
+),
+latest_reply_per_run AS (
+    SELECT DISTINCT ON (candidate.local_run_id)
+           candidate.local_run_id AS run_id,
+           candidate.id AS final_message_id
+    FROM messages candidate
+    WHERE candidate.room_id = sqlc.arg(room_id)::text
+      AND candidate.local_run_id IN (SELECT DISTINCT run_id FROM requested)
+      AND candidate.message_kind = 'conversation'
+      AND candidate.continues = false
+    ORDER BY candidate.local_run_id,
+             candidate.room_seq DESC NULLS LAST,
+             candidate.created_at DESC,
+             candidate.id DESC
+)
+SELECT req.message_id::text AS message_id,
+       req.run_id::text AS run_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status::text AS run_status,
+       run.created_at AS run_created_at,
+       run.started_at AS run_started_at,
+       run.finished_at AS run_finished_at,
+       run.usage AS run_usage,
+       latest_usage.payload AS usage_event_payload
+FROM requested req
+JOIN latest_reply_per_run winner
+  ON winner.run_id = req.run_id
+ AND winner.final_message_id = req.message_id
+JOIN agent_local_runs run
+  ON run.run_id = req.run_id
+LEFT JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+LEFT JOIN LATERAL (
+    SELECT event.payload
+    FROM agent_runtime_status_events event
+    WHERE event.local_run_id = req.run_id
+      AND event.event_type = 'usage.updated'
+    ORDER BY event.event_ordinal DESC
+    LIMIT 1
+) latest_usage ON true;
+
 -- name: HasMessageByID :one
 SELECT EXISTS(
     SELECT 1

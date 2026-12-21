@@ -487,4 +487,150 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       );
     }
   });
+
+  it("aggregates honest decodeMs, tokensPerSecond, engine, isLocal, and cache hit ratio across local llama.cpp, multi-step delta, and whole-item runners", () => {
+    const { logger } = createTestLogger();
+
+    // 1. Single-step local llama.cpp with native engine timings and KV hit ratio.
+    const localTimeline = new RunTimeline(logger, "run-llama-single", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    localTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_400,
+      respondedAtUnixMs: 4_200,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      promptMs: 380,
+      decodeMs: 3287.04,
+      tokensPerSecond: 86.4,
+      kvHitRatio: 0.82,
+      cumulativeKvHitRatio: 0.82,
+      usage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 284 },
+    });
+    expect(localTimeline.takeFinalUsageUpdate()).toMatchObject({
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      isLocal: true,
+      granularity: "delta",
+      promptMs: 380,
+      decodeMs: 3287,
+      tokensPerSecond: 86.4,
+      kvHitRatio: 0.82,
+      cumulativeKvHitRatio: 0.82,
+      requestCount: 1,
+      toolCount: 0,
+      steps: [
+        {
+          sequence: 1,
+          engine: "llama.cpp",
+          promptMs: 380,
+          decodeMs: 3287,
+          tokensPerSecond: 86.4,
+        },
+      ],
+    });
+
+    // 2. Multi-step cloud delta run with tools: computes token-weighted tok/s
+    //    and derives cache hit ratio from cache_read / (input + cache_read + cache_write).
+    const multiTimeline = new RunTimeline(logger, "run-cloud-multi", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    multiTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 10_000,
+      firstItemAtUnixMs: 10_500,
+      respondedAtUnixMs: 12_500, // 2000ms decode, 100 output -> 50 tok/s
+      granularity: "delta",
+      model: "claude-sonnet-4",
+      engine: "claude",
+      usage: { input: 200, cacheRead: 600, cacheWrite: 200, output: 100 },
+    });
+    multiTimeline.observe({
+      type: "tool.called",
+      callId: "t1",
+      toolName: "read_file",
+      input: {},
+      observedAtUnixMs: 12_600,
+    });
+    multiTimeline.observe({
+      type: "tool.returned",
+      callId: "t1",
+      toolName: "read_file",
+      output: "ok",
+      isError: false,
+      observedAtUnixMs: 13_000,
+    });
+    multiTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 13_100,
+      firstItemAtUnixMs: 13_400,
+      respondedAtUnixMs: 16_400, // 3000ms decode, 200 output -> 66.67 tok/s
+      granularity: "delta",
+      model: "claude-sonnet-4",
+      engine: "claude",
+      usage: { input: 200, cacheRead: 800, cacheWrite: 0, output: 200 },
+    });
+    // Weighted aggregate: (100 + 200) / ((2000 + 3000) / 1000) = 60 tok/s;
+    // cache hit ratio: (600 + 800) / (200+600+200 + 200+800) = 1400 / 2000 = 0.7
+    expect(multiTimeline.takeFinalUsageUpdate()).toMatchObject({
+      engine: "claude",
+      isLocal: false,
+      decodeMs: 5_000,
+      tokensPerSecond: 60,
+      cumulativeKvHitRatio: 0.7,
+      requestCount: 2,
+      toolCount: 1,
+    });
+
+    // 3. Whole-item external runner (granularity: "item") without engine decodeMs
+    //    must omit decodeMs and tokensPerSecond rather than fabricating speed.
+    const itemTimeline = new RunTimeline(logger, "run-codex-item", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "codex",
+    });
+    itemTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 20_000,
+      firstItemAtUnixMs: 24_000,
+      respondedAtUnixMs: 24_500,
+      granularity: "item",
+      model: "gpt-5.3-codex",
+      engine: "codex",
+      usage: { input: 500, cacheRead: 1500, cacheWrite: 0, output: 300 },
+    });
+    const itemFinal = itemTimeline.takeFinalUsageUpdate();
+    expect(itemFinal).toMatchObject({
+      engine: "codex",
+      isLocal: false,
+      granularity: "item",
+      cumulativeKvHitRatio: 0.75,
+    });
+    expect(itemFinal?.decodeMs).toBeUndefined();
+    expect(itemFinal?.tokensPerSecond).toBeUndefined();
+
+    // 4. Delta turn below minimum decode duration (< 50ms) or output (< 2) omits tok/s.
+    const tinyDelta = new RunTimeline(logger, "run-tiny-delta", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    tinyDelta.observe({
+      type: "model.responded",
+      startedAtUnixMs: 30_000,
+      firstItemAtUnixMs: 30_100,
+      respondedAtUnixMs: 30_130, // 30ms < 50ms
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-8B",
+      engine: "omlx",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 10 },
+    });
+    const tinyFinal = tinyDelta.takeFinalUsageUpdate();
+    expect(tinyFinal?.isLocal).toBe(true);
+    expect(tinyFinal?.decodeMs).toBeUndefined();
+    expect(tinyFinal?.tokensPerSecond).toBeUndefined();
+  });
 });

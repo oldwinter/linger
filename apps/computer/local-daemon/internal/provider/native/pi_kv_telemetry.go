@@ -30,15 +30,18 @@ const (
 )
 
 type piKVCacheMeta struct {
-	TurnIndex           *int   `json:"turnIndex"`
-	Provider            string `json:"provider"`
-	Model               string `json:"model"`
-	StrataPinActive     bool   `json:"strataPinActive"`
-	InputTokens         *int64 `json:"inputTokens"`
-	CacheReadTokens     *int64 `json:"cacheReadTokens"`
-	CacheWriteTokens    *int64 `json:"cacheWriteTokens"`
-	OutputTokens        *int64 `json:"outputTokens"`
-	DeferredToolsLoaded *bool  `json:"deferredToolsLoaded"`
+	TurnIndex           *int     `json:"turnIndex"`
+	Provider            string   `json:"provider"`
+	Model               string   `json:"model"`
+	StrataPinActive     bool     `json:"strataPinActive"`
+	InputTokens         *int64   `json:"inputTokens"`
+	CacheReadTokens     *int64   `json:"cacheReadTokens"`
+	CacheWriteTokens    *int64   `json:"cacheWriteTokens"`
+	OutputTokens        *int64   `json:"outputTokens"`
+	DeferredToolsLoaded *bool    `json:"deferredToolsLoaded"`
+	PromptMs            *float64 `json:"promptMs,omitempty"`
+	DecodeMs            *float64 `json:"decodeMs,omitempty"`
+	TokensPerSecond     *float64 `json:"tokensPerSecond,omitempty"`
 }
 
 type piProviderEndpointMeta struct {
@@ -73,6 +76,9 @@ type piTurnKVCacheObservation struct {
 	cumulativeCacheWriteTokens int64
 	cumulativeKVHitRatio       float64
 	deferredToolsLoaded        bool
+	promptMs                   *float64
+	decodeMs                   *float64
+	tokensPerSecond            *float64
 	degraded                   *piTurnKVCacheDegradation
 }
 
@@ -529,6 +535,22 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	hist.prevCacheReadTokens = count.CacheRead
 	hist.prevDeferredLoaded = deferredLoaded
 
+	var promptMs, decodeMs, tokensPerSecond *float64
+	if kvMeta != nil {
+		if kvMeta.PromptMs != nil && !math.IsNaN(*kvMeta.PromptMs) && !math.IsInf(*kvMeta.PromptMs, 0) && *kvMeta.PromptMs >= 0 {
+			v := *kvMeta.PromptMs
+			promptMs = &v
+		}
+		if kvMeta.DecodeMs != nil && !math.IsNaN(*kvMeta.DecodeMs) && !math.IsInf(*kvMeta.DecodeMs, 0) && *kvMeta.DecodeMs > 0 {
+			v := *kvMeta.DecodeMs
+			decodeMs = &v
+		}
+		if kvMeta.TokensPerSecond != nil && !math.IsNaN(*kvMeta.TokensPerSecond) && !math.IsInf(*kvMeta.TokensPerSecond, 0) && *kvMeta.TokensPerSecond > 0 {
+			v := *kvMeta.TokensPerSecond
+			tokensPerSecond = &v
+		}
+	}
+
 	return piTurnKVCacheObservation{
 		operationID:                t.operationID,
 		turnIndex:                  turnIndex,
@@ -547,6 +569,9 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 		cumulativeCacheWriteTokens: hist.cumulativeCacheWrite,
 		cumulativeKVHitRatio:       cumulativeHitRatio,
 		deferredToolsLoaded:        deferredLoaded,
+		promptMs:                   promptMs,
+		decodeMs:                   decodeMs,
+		tokensPerSecond:            tokensPerSecond,
 		degraded:                   degraded,
 	}, true
 }
@@ -598,9 +623,10 @@ func (t *piTurn) logTurnKVCache(obs piTurnKVCacheObservation) {
 	}
 }
 
-// attachToModelResponse propagates structured KV prefix cache diagnostics onto
-// the turn's ModelResponse so downstream telemetry and UI surfaces can report
-// hit ratios and eviction warnings without scraping logs.
+// attachToModelResponse propagates structured KV prefix cache diagnostics and
+// native engine timing metrics onto the turn's ModelResponse so downstream
+// telemetry and UI surfaces can report hit ratios, speeds, and eviction
+// warnings without scraping logs.
 func (obs piTurnKVCacheObservation) attachToModelResponse(response *ModelResponse) {
 	if response == nil || obs.promptTokens <= 0 {
 		return
@@ -611,5 +637,20 @@ func (obs piTurnKVCacheObservation) attachToModelResponse(response *ModelRespons
 	response.CumulativeKVHitRatio = &cumHitRatio
 	if obs.degraded != nil {
 		response.KVDegradedReason = obs.degraded.reason
+	}
+	if engine := strings.TrimSpace(obs.engine); engine != "" {
+		response.Engine = engine
+	}
+	if obs.promptMs != nil {
+		v := *obs.promptMs
+		response.PromptMs = &v
+	}
+	if obs.decodeMs != nil {
+		v := *obs.decodeMs
+		response.DecodeMs = &v
+	}
+	if obs.tokensPerSecond != nil {
+		v := *obs.tokensPerSecond
+		response.TokensPerSecond = &v
 	}
 }

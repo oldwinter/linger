@@ -76,6 +76,11 @@ const RoomActionReceiptCollector = lazy(async () => ({
     .RoomActionReceiptCollector,
 }));
 
+const ReplyTelemetryCollector = lazy(async () => ({
+  default: (await import("./reply-telemetry-lingerx/reply-telemetry-collector"))
+    .ReplyTelemetryCollector,
+}));
+
 const LazySkillReferenceModal = lazy(
   () => import("@/features/skills/skill-reference-modal"),
 );
@@ -647,6 +652,14 @@ export function RoomChatTimelineSection({
               agentStreaming.runtimePresentationEventsByRunStatusId
             }
             tenantId={tenantId}
+          />
+          <ReplyTelemetryCollector
+            messages={presentedMessages}
+            roomId={room.id}
+            runStatuses={agentStreaming.runStatuses}
+            runtimePresentationEventsByRunStatusId={
+              agentStreaming.runtimePresentationEventsByRunStatusId
+            }
           />
         </Suspense>
       ) : null}

@@ -682,10 +682,13 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.usage[model] = total
 	}
 	kvObs, hasKVObs := t.buildTurnKVCacheObservationLocked(message, fallbackModel, endpoints)
+	fallbackEngine := normalizePiLocalEngine(t.localEngine)
 	t.mu.Unlock()
 	if hasKVObs {
 		kvObs.attachToModelResponse(&response)
 		t.logTurnKVCache(kvObs)
+	} else if response.Engine == "" && fallbackEngine != "" {
+		response.Engine = fallbackEngine
 	}
 	if rest != "" && !failed {
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, Body: rest})
