@@ -151,7 +151,6 @@ export async function mattermostRequest<T>(
         options.allowPrivateNetwork,
         options.lookupImpl,
       );
-    started = true;
     const serialized =
       options.body === undefined ? undefined : JSON.stringify(options.body);
     sentBytes = serialized
@@ -172,10 +171,30 @@ export async function mattermostRequest<T>(
       options.allowPrivateNetwork,
       options.fetchImpl,
       options.lookupImpl,
+      () => {
+        started = true;
+      },
     );
-    const raw =
-      (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
-      new Uint8Array();
+    const responseConfirmedNotSent =
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 408;
+    if (responseConfirmedNotSent)
+      await disarmAfterConfirmedNotSent(
+        options.disarmPhysicalSend,
+        options.path,
+        guarded.signal,
+      );
+    let raw: Uint8Array;
+    try {
+      raw =
+        (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
+        new Uint8Array();
+    } catch (error) {
+      if (responseConfirmedNotSent)
+        throw apiError(options.path, response.status, undefined, false);
+      throw error;
+    }
     let payload: unknown;
     try {
       payload = raw.byteLength ? JSON.parse(decoder.decode(raw)) : undefined;
@@ -183,16 +202,6 @@ export async function mattermostRequest<T>(
       payload = undefined;
     }
     if (!response.ok) {
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        response.status !== 408
-      )
-        await disarmAfterConfirmedNotSent(
-          options.disarmPhysicalSend,
-          options.path,
-          guarded.signal,
-        );
       const error = apiError(
         options.path,
         response.status,
@@ -481,7 +490,6 @@ export async function mattermostUploadFile(
         options.allowPrivateNetwork,
         options.lookupImpl,
       );
-    started = true;
     const response = await fetchSelfHosted(
       url,
       {
@@ -494,10 +502,35 @@ export async function mattermostUploadFile(
       options.allowPrivateNetwork,
       options.fetchImpl,
       options.lookupImpl,
+      () => {
+        started = true;
+      },
     );
-    const raw =
-      (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
-      new Uint8Array();
+    const responseConfirmedNotSent =
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 408;
+    if (responseConfirmedNotSent)
+      await disarmAfterConfirmedNotSent(
+        options.disarmPhysicalSend,
+        `${MATTERMOST_API_PREFIX}/files`,
+        guarded.signal,
+      );
+    let raw: Uint8Array;
+    try {
+      raw =
+        (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
+        new Uint8Array();
+    } catch (error) {
+      if (responseConfirmedNotSent)
+        throw apiError(
+          `${MATTERMOST_API_PREFIX}/files`,
+          response.status,
+          undefined,
+          false,
+        );
+      throw error;
+    }
     let payload: unknown;
     try {
       payload = JSON.parse(decoder.decode(raw));
@@ -505,16 +538,6 @@ export async function mattermostUploadFile(
       payload = undefined;
     }
     if (!response.ok) {
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        response.status !== 408
-      )
-        await disarmAfterConfirmedNotSent(
-          options.disarmPhysicalSend,
-          `${MATTERMOST_API_PREFIX}/files`,
-          guarded.signal,
-        );
       const uploadError = apiError(
         `${MATTERMOST_API_PREFIX}/files`,
         response.status,

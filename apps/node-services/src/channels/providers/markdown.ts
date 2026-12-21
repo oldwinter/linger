@@ -1,6 +1,6 @@
 const FENCE_LINE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)(?:\n|$)/mu;
 
-function plainChunks(value: string, maxChars: number): string[] {
+function splitPrefix(value: string, maxChars: number): string[] {
   const chunks: string[] = [];
   let rest = value;
   while (rest.length > maxChars) {
@@ -8,16 +8,23 @@ function plainChunks(value: string, maxChars: number): string[] {
     const space = rest.lastIndexOf(" ", maxChars);
     const cut =
       newline > Math.floor(maxChars * 0.45)
-        ? newline
+        ? newline + 1
         : space > Math.floor(maxChars * 0.45)
-          ? space
+          ? space + 1
           : maxChars;
-    const safeCut = Math.max(1, cut);
-    chunks.push(rest.slice(0, safeCut).trimEnd());
-    rest = rest.slice(safeCut).trimStart();
+    const safeCut = Math.max(1, Math.min(cut, maxChars));
+    chunks.push(rest.slice(0, safeCut));
+    rest = rest.slice(safeCut);
   }
   if (rest) chunks.push(rest);
   return chunks;
+}
+
+function removeFenceMarker(line: string, marker: string): string {
+  const index = line.indexOf(marker);
+  return index < 0
+    ? line
+    : `${line.slice(0, index)}${line.slice(index + marker.length)}`;
 }
 
 /** Splits markdown monotonically and keeps each complete fenced block valid. */
@@ -31,17 +38,18 @@ export function splitCommonMarkMarkdown(
   let rest = text;
   while (rest) {
     const opening = FENCE_LINE.exec(rest);
-    if (!opening || opening.index > 0) {
-      const prefix = opening ? rest.slice(0, opening.index) : rest;
-      const taken = plainChunks(prefix, maxChars);
-      chunks.push(...taken);
-      rest = rest.slice(prefix.length);
-      if (!opening) break;
+    if (!opening) {
+      chunks.push(...splitPrefix(rest, maxChars));
+      break;
     }
-    const current = FENCE_LINE.exec(rest);
-    if (!current || current.index !== 0) continue;
-    const marker = current[2]!;
-    const opener = current[0];
+    if (opening.index > 0) {
+      const prefix = rest.slice(0, opening.index);
+      chunks.push(...splitPrefix(prefix, maxChars));
+      rest = rest.slice(prefix.length);
+      continue;
+    }
+    const marker = opening[2]!;
+    const opener = opening[0];
     const close = new RegExp(
       `^[ \\t]*${marker[0]}{${marker.length},}[ \\t]*$`,
       "mu",
@@ -50,19 +58,26 @@ export function splitCommonMarkMarkdown(
     const bodyEndMatch = close.exec(rest.slice(bodyStart));
     const bodyEnd = bodyEndMatch ? bodyStart + bodyEndMatch.index : rest.length;
     const body = rest.slice(bodyStart, bodyEnd);
-    const wrapper = opener.length + marker.length + 1;
-    if (wrapper >= maxChars) {
-      chunks.push(...plainChunks(body, maxChars));
+    const closing = marker[0]!.repeat(3);
+    const overhead = opener.length + closing.length;
+    if (overhead >= maxChars) {
+      const closingWithoutMarker = bodyEndMatch
+        ? removeFenceMarker(bodyEndMatch[0], marker[0]!.repeat(marker.length))
+        : "";
+      chunks.push(
+        ...splitPrefix(
+          `${removeFenceMarker(opener, marker)}${body}${closingWithoutMarker}`,
+          maxChars,
+        ),
+      );
     } else {
-      const bodyChunks = plainChunks(body, maxChars - wrapper);
-      for (const part of bodyChunks)
-        chunks.push(
-          `${opener}${part}\n${marker.slice(0, 3)}`.slice(0, maxChars),
-        );
+      const bodyChunks = splitPrefix(body, maxChars - overhead);
+      if (bodyChunks.length === 0) chunks.push(`${opener}${closing}`);
+      else
+        for (const part of bodyChunks)
+          chunks.push(`${opener}${part}${closing}`);
     }
-    rest = bodyEndMatch
-      ? rest.slice(bodyEnd + bodyEndMatch[0].length).replace(/^\n/u, "")
-      : "";
+    rest = bodyEndMatch ? rest.slice(bodyEnd + bodyEndMatch[0].length) : "";
   }
-  return chunks.filter(Boolean);
+  return chunks;
 }

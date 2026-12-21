@@ -74,13 +74,14 @@ export class MatrixAdapter implements ChannelAdapter {
   #accessToken: string;
   readonly #allowPrivateNetwork: boolean;
   readonly #logger: JsonLogger;
-  readonly #fetchImpl: typeof fetch;
+  readonly #fetchImpl: typeof fetch | undefined;
   readonly #lookupImpl: SelfHostedLookup | undefined;
   readonly #nowMs: () => number;
   #botUserId = "";
   #remoteUserId: string | undefined;
   #roomId: string | undefined;
   #syncSince: string | undefined;
+  readonly #directRoomIds = new Set<string>();
   #runSignal: AbortSignal | undefined;
   #offAirgap: (() => void) | undefined;
   readonly #inFlight = new Set<string>();
@@ -96,7 +97,7 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#accessToken = options.accessToken.trim();
     this.#allowPrivateNetwork = options.allowPrivateNetwork === true;
     this.#logger = options.logger;
-    this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#fetchImpl = options.fetchImpl;
     this.#lookupImpl = options.lookupImpl;
     this.#nowMs = options.nowMs ?? (() => Date.now());
     this.#remoteUserId =
@@ -165,11 +166,18 @@ export class MatrixAdapter implements ChannelAdapter {
           accessToken: this.#accessToken,
           allowPrivateNetwork: this.#allowPrivateNetwork,
           timeoutMs: 0,
+          filter: { room: { timeline: { limit: 0 } } },
           abortSignal: controller.signal,
           fetchImpl: this.#fetchImpl,
           ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         });
-        this.#syncSince = first.next_batch;
+        this.#updateAccountData(first);
+        const processed = await this.#processSync(
+          first,
+          ctx,
+          controller.signal,
+        );
+        if (processed) this.#syncSince = first.next_batch;
         if (this.#syncSince)
           await ctx.onStatus({
             runtimeStatus: "connected",
@@ -282,6 +290,7 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#remoteUserId = undefined;
     this.#roomId = undefined;
     this.#syncSince = undefined;
+    this.#directRoomIds.clear();
     this.#inFlight.clear();
     this.#completed.clear();
     this.#retryAttempts.clear();
@@ -303,17 +312,21 @@ export class MatrixAdapter implements ChannelAdapter {
     ctx: AdapterRunContext,
     signal: AbortSignal,
   ): Promise<boolean> {
+    this.#updateAccountData(response);
     let allAccepted = true;
     const joined = response.rooms?.join ?? {};
     for (const [roomId, room] of Object.entries(joined)) {
       if (signal.aborted) return false;
       const state = room.state?.events ?? [];
       if (
-        !isMatrixDirectRoom(
-          roomId,
-          state,
-          this.#botUserId,
-          response.account_data?.events,
+        !(
+          this.#directRoomIds.has(roomId) ||
+          isMatrixDirectRoom(
+            roomId,
+            state,
+            this.#botUserId,
+            response.account_data?.events,
+          )
         )
       )
         continue;
@@ -323,6 +336,18 @@ export class MatrixAdapter implements ChannelAdapter {
           allAccepted = false;
     }
     return allAccepted;
+  }
+
+  #updateAccountData(response: MatrixSyncResponse): void {
+    const direct = response.account_data?.events?.find(
+      (event) => event.type === "m.direct",
+    );
+    if (!direct?.content || typeof direct.content !== "object") return;
+    this.#directRoomIds.clear();
+    for (const rooms of Object.values(direct.content))
+      if (Array.isArray(rooms))
+        for (const roomId of rooms)
+          if (typeof roomId === "string") this.#directRoomIds.add(roomId);
   }
 
   async #processEvent(
@@ -344,6 +369,7 @@ export class MatrixAdapter implements ChannelAdapter {
     if (this.#remoteUserId && event.sender !== this.#remoteUserId) return true;
     this.#inFlight.add(externalId);
     try {
+      let transientFailure = false;
       const content = event.content ?? {};
       const body = typeof content.body === "string" ? content.body : "";
       const code = extractMatrixPairingCode(body);
@@ -371,6 +397,11 @@ export class MatrixAdapter implements ChannelAdapter {
               signal,
               beforeAttempt: ctx.verifyBindingActive,
               beforePhysicalSend: ctx.verifyBindingActive,
+              disarmPhysicalSend: async (hookSignal) =>
+                ctx.verifyBindingActive &&
+                (await ctx.verifyBindingActive(hookSignal))
+                  ? "disarmed"
+                  : "conflict",
             });
           }
         }
@@ -420,8 +451,10 @@ export class MatrixAdapter implements ChannelAdapter {
             !(error instanceof MatrixPermanentError) &&
             !(error instanceof SelfHostedUrlError) &&
             (!(error instanceof MatrixApiError) || error.retryable)
-          )
+          ) {
+            transientFailure = true;
             if (!this.#transientEventResult(externalId, false)) return false;
+          }
           // The bounded retry budget is exhausted. Deliver the text with its
           // media marker so a caption can never become an approval reply.
           attachments = undefined;
@@ -439,7 +472,11 @@ export class MatrixAdapter implements ChannelAdapter {
         ...(attachments ? { attachments } : {}),
       };
       const accepted = await ctx.onInbound(message);
-      if (!accepted) return this.#transientEventResult(externalId);
+      if (!accepted) {
+        this.#transientEventResult(externalId, false);
+        return false;
+      }
+      if (transientFailure) return false;
       this.#roomId = item.roomId;
       this.#retryAttempts.delete(externalId);
       this.#completed.add(externalId);
@@ -454,7 +491,8 @@ export class MatrixAdapter implements ChannelAdapter {
             ? `HTTP_${String(error.httpStatus)}`
             : "MATRIX_INBOUND_ERROR",
       });
-      return this.#transientEventResult(externalId);
+      this.#transientEventResult(externalId, false);
+      return false;
     } finally {
       this.#inFlight.delete(externalId);
     }
@@ -607,6 +645,7 @@ export class MatrixAdapter implements ChannelAdapter {
         retryable: error.retryable,
         confirmedNotSent: error.confirmedNotSent,
         ambiguousDelivery: error.ambiguousDelivery,
+        ...(error.intentCasConflict ? { intentCasConflict: true } : {}),
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
           : error.intentCasConflict

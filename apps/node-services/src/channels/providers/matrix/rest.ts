@@ -188,7 +188,6 @@ export async function matrixRequest<T>(
         options.allowPrivateNetwork,
         options.lookupImpl,
       );
-    physicalFetchStarted = true;
     let response: Response;
     try {
       response = await fetchSelfHosted(
@@ -206,6 +205,9 @@ export async function matrixRequest<T>(
         options.allowPrivateNetwork,
         options.fetchImpl,
         options.lookupImpl,
+        () => {
+          physicalFetchStarted = true;
+        },
       );
     } catch (error) {
       if (
@@ -252,12 +254,24 @@ export async function matrixRequest<T>(
         message: "redirects are not followed",
         confirmedNotSent: !physicalFetchStarted,
       });
+    const responseConfirmedNotSent =
+      response.status >= 400 &&
+      response.status < 500 &&
+      response.status !== 408;
+    if (responseConfirmedNotSent)
+      await disarmAfterConfirmedNotSent(
+        options.disarmPhysicalSend,
+        options.path,
+        guarded.signal,
+      );
     let raw: Uint8Array;
     try {
       raw =
         (await readBoundedBytes(response, MATRIX_MAX_API_RESPONSE_BYTES)) ??
         new Uint8Array();
     } catch (error) {
+      if (responseConfirmedNotSent)
+        throw makeError(options.path, response.status, undefined, false);
       if (
         options.nonIdempotentDelivery &&
         physicalFetchStarted &&
@@ -279,16 +293,6 @@ export async function matrixRequest<T>(
       }
     }
     if (!response.ok) {
-      if (
-        response.status >= 400 &&
-        response.status < 500 &&
-        response.status !== 408
-      )
-        await disarmAfterConfirmedNotSent(
-          options.disarmPhysicalSend,
-          options.path,
-          guarded.signal,
-        );
       const apiError = makeError(
         options.path,
         response.status,
@@ -370,12 +374,14 @@ export async function matrixSync(
   options: MatrixRestOptions & {
     readonly since?: string;
     readonly timeoutMs?: number;
+    readonly filter?: Record<string, unknown>;
   },
 ): Promise<MatrixSyncResponse> {
   const params = new URLSearchParams({
     timeout: String(options.timeoutMs ?? 0),
   });
   if (options.since) params.set("since", options.since);
+  if (options.filter) params.set("filter", JSON.stringify(options.filter));
   return matrixRequest<MatrixSyncResponse>({
     ...options,
     path: `${MATRIX_API_PREFIX}/sync?${params.toString()}`,
@@ -446,7 +452,6 @@ export async function matrixUploadMedia(
         options.allowPrivateNetwork,
         options.lookupImpl,
       );
-    started = true;
     const res = await fetchSelfHosted(
       url,
       {
@@ -462,21 +467,33 @@ export async function matrixUploadMedia(
       options.allowPrivateNetwork,
       options.fetchImpl,
       options.lookupImpl,
+      () => {
+        started = true;
+      },
     );
-    const raw = await readBoundedBytes(res, MATRIX_MAX_API_RESPONSE_BYTES);
+    const responseConfirmedNotSent =
+      res.status >= 400 && res.status < 500 && res.status !== 408;
+    if (responseConfirmedNotSent)
+      await disarmAfterConfirmedNotSent(
+        options.disarmPhysicalSend,
+        MATRIX_MEDIA_PREFIX,
+        guarded.signal,
+      );
+    let raw: Uint8Array | undefined;
+    try {
+      raw = await readBoundedBytes(res, MATRIX_MAX_API_RESPONSE_BYTES);
+    } catch (error) {
+      if (responseConfirmedNotSent)
+        throw makeError(MATRIX_MEDIA_PREFIX, res.status, undefined, false);
+      throw error;
+    }
     let payload: unknown;
     try {
-      payload = JSON.parse(textDecoder.decode(raw));
+      payload = JSON.parse(textDecoder.decode(raw ?? new Uint8Array()));
     } catch {
       payload = undefined;
     }
     if (!res.ok) {
-      if (res.status >= 400 && res.status < 500 && res.status !== 408)
-        await disarmAfterConfirmedNotSent(
-          options.disarmPhysicalSend,
-          MATRIX_MEDIA_PREFIX,
-          guarded.signal,
-        );
       const uploadError = makeError(
         MATRIX_MEDIA_PREFIX,
         res.status,

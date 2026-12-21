@@ -53,6 +53,7 @@ export class MattermostWebSocketClient {
   #cleanupConnection: (() => void) | undefined;
   #rejectConnection: (() => void) | undefined;
   #recordActiveClose: (() => void) | undefined;
+  #socketClosed = false;
   readonly #options: MattermostWebSocketClientOptions;
   constructor(options: MattermostWebSocketClientOptions) {
     this.#options = options;
@@ -75,6 +76,7 @@ export class MattermostWebSocketClient {
       this.#options.factory ?? ((value: string) => new WebSocket(value));
     const socket = factory(url);
     this.#socket = socket;
+    this.#socketClosed = false;
     this.#offAirgap = onNodeAirgapChange((enabled) => {
       if (enabled) {
         recordNodeAirgapBlocked("channel", "sync", url);
@@ -113,19 +115,28 @@ export class MattermostWebSocketClient {
         if (this.#cleanupConnection === cleanup)
           this.#cleanupConnection = undefined;
       };
+      const closeSocketOnce = () => {
+        if (this.#socketClosed) return;
+        this.#socketClosed = true;
+        if (this.#socket === socket) this.#socket = undefined;
+        this.#recordActiveClose?.();
+        this.#recordActiveClose = undefined;
+        cleanup();
+        this.#offAirgap?.();
+        this.#offAirgap = undefined;
+        try {
+          socket.close(1000, "LingerX stopped");
+        } catch {
+          /* best effort */
+        }
+      };
       const finish = (error?: Error) => {
         if (settled) return;
         settled = true;
         this.#rejectConnection = undefined;
-        this.#recordActiveClose = undefined;
         cleanup();
         if (error) {
-          recordClosed(this.#options.signal?.aborted ? "cancelled" : "failed");
-          try {
-            socket.close(1000, "LingerX stopped");
-          } catch {
-            /* best effort */
-          }
+          closeSocketOnce();
           reject(error);
         } else resolve();
       };
@@ -161,17 +172,17 @@ export class MattermostWebSocketClient {
       };
       const onClose = () => {
         if (settled) {
-          recordClosed("failed");
-          cleanup();
-          this.#socket = undefined;
-          this.#offAirgap?.();
-          this.#offAirgap = undefined;
+          closeSocketOnce();
           return;
         }
         finish(new Error("Mattermost WebSocket closed"));
       };
       const onError = () => {
         this.#options.onFatalError?.("MATTERMOST_WS_ERROR");
+        if (settled) {
+          closeSocketOnce();
+          return;
+        }
         finish(
           new Error(
             redactMattermostToken(
@@ -193,14 +204,21 @@ export class MattermostWebSocketClient {
   close(): void {
     this.#rejectConnection?.();
     this.#rejectConnection = undefined;
-    this.#recordActiveClose?.();
-    this.#recordActiveClose = undefined;
-    this.#cleanupConnection?.();
-    this.#cleanupConnection = undefined;
-    const socket = this.#socket;
-    this.#socket = undefined;
-    this.#offAirgap?.();
-    this.#offAirgap = undefined;
-    if (socket) socket.close(1000, "LingerX stopped");
+    if (this.#socket && !this.#socketClosed) {
+      this.#socketClosed = true;
+      const socket = this.#socket;
+      this.#socket = undefined;
+      this.#recordActiveClose?.();
+      this.#recordActiveClose = undefined;
+      this.#cleanupConnection?.();
+      this.#cleanupConnection = undefined;
+      this.#offAirgap?.();
+      this.#offAirgap = undefined;
+      try {
+        socket.close(1000, "LingerX stopped");
+      } catch {
+        /* best effort */
+      }
+    }
   }
 }

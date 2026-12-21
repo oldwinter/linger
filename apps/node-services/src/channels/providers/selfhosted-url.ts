@@ -258,18 +258,29 @@ export async function fetchSelfHosted(
   allowPrivateNetwork = false,
   fetchImpl: typeof fetch | undefined = undefined,
   lookupImpl: SelfHostedLookup | undefined = undefined,
+  onBeforePhysicalFetch?: () => void,
 ): Promise<Response> {
-  // Injected fetches are deterministic test transports. Production calls use
-  // the default fetch path and therefore always perform DNS validation.
-  const normalized = fetchImpl
-    ? assertSafeSelfHostedUrl(url, allowPrivateNetwork)
-    : await assertSafeSelfHostedTarget(url, allowPrivateNetwork, lookupImpl);
+  const requestUrl = new URL(url);
+  const validated = await assertSafeSelfHostedTarget(
+    url,
+    allowPrivateNetwork,
+    lookupImpl,
+  );
+  const normalizedUrl = new URL(validated);
+  normalizedUrl.pathname = requestUrl.pathname;
+  normalizedUrl.search = requestUrl.search;
+  const normalized = normalizedUrl.toString();
+  const signal = init.signal;
+  if (signal?.aborted)
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
   if (fetchImpl) {
+    onBeforePhysicalFetch?.();
     return fetchImpl(normalized, { ...init, redirect: "manual" });
   }
   const dispatcher = new Agent({
     connect: { lookup: guardedLookup(allowPrivateNetwork, lookupImpl) },
   });
+  onBeforePhysicalFetch?.();
   return fetch(normalized, {
     ...init,
     redirect: "manual",
