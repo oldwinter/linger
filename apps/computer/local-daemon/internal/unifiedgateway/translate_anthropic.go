@@ -993,6 +993,13 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if cw.writeErr != nil {
 			return cw.writeErr
 		}
+		deltaProgress, valErr := validateStreamChunkChoicesRaw(data)
+		if valErr != nil {
+			return valErr
+		}
+		if deltaProgress {
+			sawChoice = true
+		}
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
 			return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, err)
@@ -1004,17 +1011,7 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
-		for _, c := range chunk.Choices {
-			if c == nil {
-				return errUpstreamMalformedJSON
-			}
-		}
 		ch := chunk.Choices[0]
-		if hasMeaningfulStreamChoice(ch) {
-			sawChoice = true
-		} else {
-			return nil
-		}
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
 		}

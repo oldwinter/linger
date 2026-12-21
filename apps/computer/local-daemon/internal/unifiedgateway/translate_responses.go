@@ -286,12 +286,16 @@ func convertResponsesInputToMessages(instructions string, rawInput json.RawMessa
 		messages = append(messages, map[string]any{"role": "user", "content": textInput})
 		return messages, false, nil
 	}
-	var items []map[string]any
-	if err := json.Unmarshal(rawInput, &items); err != nil {
+	var rawItems []any
+	if err := json.Unmarshal(rawInput, &rawItems); err != nil {
 		return nil, false, errors.New("field 'input' must be a string or an array of input items")
 	}
 	hasImages := false
-	for _, item := range items {
+	for _, rawItem := range rawItems {
+		item, ok := rawItem.(map[string]any)
+		if !ok || item == nil {
+			return nil, hasImages, errors.New("each item in 'input' must be a non-null JSON object")
+		}
 		itemType, _ := item["type"].(string)
 		switch itemType {
 		case "reasoning":
@@ -988,6 +992,13 @@ func (s *Service) streamResponsesFromChatSSE(
 		if cw.writeErr != nil {
 			return cw.writeErr
 		}
+		deltaProgress, valErr := validateStreamChunkChoicesRaw(data)
+		if valErr != nil {
+			return valErr
+		}
+		if deltaProgress {
+			sawChoice = true
+		}
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal(data, &chunk); err != nil {
 			return fmt.Errorf("%w: %w", errUpstreamMalformedJSON, err)
@@ -1002,17 +1013,7 @@ func (s *Service) streamResponsesFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
-		for _, c := range chunk.Choices {
-			if c == nil {
-				return errUpstreamMalformedJSON
-			}
-		}
 		ch := chunk.Choices[0]
-		if hasMeaningfulStreamChoice(ch) {
-			sawChoice = true
-		} else {
-			return nil
-		}
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
 		}

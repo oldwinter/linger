@@ -469,33 +469,102 @@ type openAIStreamChunk struct {
 	Usage   *openAIUsage          `json:"usage,omitempty"`
 }
 
-func hasMeaningfulOpenAIDelta(d *openAIStreamDelta) bool {
-	if d == nil {
+func hasSubstantiveStreamDeltaMap(delta map[string]any) bool {
+	if delta == nil {
 		return false
 	}
-	if strings.TrimSpace(d.Role) != "" ||
-		d.Content != "" ||
-		d.ReasoningContent != "" ||
-		d.Reasoning != "" ||
-		d.Refusal != "" {
+	if role, ok := delta["role"].(string); ok && strings.TrimSpace(role) != "" {
 		return true
 	}
-	for _, tc := range d.ToolCalls {
-		if tc.ID != "" || tc.Type != "" || tc.Function.Name != "" || tc.Function.Arguments != "" {
-			return true
+	// Explicitly present string content (including legitimate empty string ""
+	// paired with finish_reason: "stop") counts as valid delta progress.
+	if _, ok := delta["content"].(string); ok {
+		return true
+	}
+	if hasNonEmptyString(delta["reasoning_content"]) ||
+		hasNonEmptyString(delta["reasoning"]) ||
+		hasNonEmptyString(delta["refusal"]) {
+		return true
+	}
+	if tcs, ok := delta["tool_calls"].([]any); ok {
+		for _, rawTC := range tcs {
+			tc, ok := rawTC.(map[string]any)
+			if !ok || tc == nil {
+				continue
+			}
+			if hasNonEmptyString(tc["id"]) || hasNonEmptyString(tc["type"]) {
+				return true
+			}
+			if fn, ok := tc["function"].(map[string]any); ok {
+				if hasNonEmptyString(fn["name"]) || hasNonEmptyString(fn["arguments"]) {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
-func hasMeaningfulStreamChoice(ch *openAIStreamChoice) bool {
-	if ch == nil {
-		return false
+// validateStreamChunkChoicesRaw validates every SSE chunk's choices array
+// per-frame across all three protocols:
+//   - Every choice element must be a non-null JSON object.
+//   - Streaming choices must NEVER carry a "message" field masquerading as delta.
+//   - Every streaming choice must include a valid "delta" object or a valid
+//     non-empty "finish_reason" string (hollow choices:[{}] fails immediately!).
+//   - Returns hasDeltaProgress=true only when a choice carries substantive delta
+//     fields (role, explicit string content, reasoning, refusal, or tool_calls),
+//     so a bare finish_reason frame alone without any prior/current delta still
+//     fails completion.
+func validateStreamChunkChoicesRaw(raw []byte) (hasDeltaProgress bool, err error) {
+	var doc map[string]any
+	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
+		return false, errUpstreamMalformedJSON
 	}
-	if ch.FinishReason != nil && strings.TrimSpace(*ch.FinishReason) != "" {
-		return true
+	rawChoices, hasChoices := doc["choices"]
+	if !hasChoices || rawChoices == nil {
+		return false, nil
 	}
-	return hasMeaningfulOpenAIDelta(ch.Delta)
+	choices, ok := rawChoices.([]any)
+	if !ok {
+		return false, errUpstreamMalformedJSON
+	}
+	if len(choices) == 0 {
+		return false, nil
+	}
+	for _, rc := range choices {
+		choice, ok := rc.(map[string]any)
+		if !ok || choice == nil {
+			return false, errUpstreamMalformedJSON
+		}
+		if _, hasMsg := choice["message"]; hasMsg {
+			return false, errUpstreamMalformedJSON
+		}
+		hasValidDeltaObj := false
+		if rawDelta, hasDelta := choice["delta"]; hasDelta && rawDelta != nil {
+			deltaMap, ok := rawDelta.(map[string]any)
+			if !ok {
+				return false, errUpstreamMalformedJSON
+			}
+			hasValidDeltaObj = true
+			if hasSubstantiveStreamDeltaMap(deltaMap) {
+				hasDeltaProgress = true
+			}
+		}
+		hasValidFinish := false
+		if rawFR, hasFR := choice["finish_reason"]; hasFR && rawFR != nil {
+			fr, ok := rawFR.(string)
+			if !ok {
+				return false, errUpstreamMalformedJSON
+			}
+			if strings.TrimSpace(fr) != "" {
+				hasValidFinish = true
+			}
+		}
+		if !hasValidDeltaObj && !hasValidFinish {
+			return false, errUpstreamMalformedJSON
+		}
+	}
+	return hasDeltaProgress, nil
 }
 
 func hasSubstantiveNonStreamMessage(msg map[string]any) bool {

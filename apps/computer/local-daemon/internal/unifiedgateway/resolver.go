@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -225,7 +226,7 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			MetricTarget: "unknown",
 		}
 	}
-	canonicalID := strings.TrimSpace(model.ID)
+	canonicalID := model.ID
 	expectedPiModel := strings.TrimSpace(model.PiModel)
 	expectedBaseURL := normalizeComparableBaseURL(model.BaseURL)
 	expectedServedModel := strings.TrimSpace(model.ServedModel)
@@ -240,6 +241,30 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		}
 	}
 
+	// Enforce endpoint completeness immediately for already-loaded catalog rows
+	// so a loaded row missing BaseURL or ServedModel can never be silently
+	// backfilled during queue wait or AcquireLease.
+	if model.State == "loaded" {
+		if _, urlErr := validateLoopbackBaseURL(model.BaseURL); urlErr != nil {
+			return nil, &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_endpoint_invalid",
+				Message:      fmt.Sprintf("Local model %q does not have a valid loopback endpoint.", canonicalID),
+				MetricTarget: canonicalID,
+			}
+		}
+		if expectedServedModel == "" {
+			return nil, &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_identity_unresolved",
+				Message:      fmt.Sprintf("Local model %q does not have a verified upstream model identity.", canonicalID),
+				MetricTarget: canonicalID,
+			}
+		}
+	}
+
 	releaseSlot, err := s.limiter.Acquire(ctx, canonicalID, model.EffectiveMaxConcurrency())
 	if err != nil {
 		return nil, err
@@ -247,7 +272,7 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 
 	// lookupCanonical re-fetches ONLY by locked case-sensitive canonicalID (zero
 	// alias fallback) and enforces exposure plus strict stability of PiModel,
-	// normalized BaseURL, and ServedModel once locked.
+	// path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
 		refreshed, ok, amb := FindCanonicalModel(s.listCatalogModels(ctx), canonicalID)
 		if amb {
@@ -307,6 +332,55 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		return refreshed, nil
 	}
 
+	// lockLoadedEndpoint validates and freezes BaseURL + ServedModel once a row
+	// is in the loaded state so AcquireLease can never backfill or drift them.
+	lockLoadedEndpoint := func(m ModelInfo) *resolutionError {
+		if _, urlErr := validateLoopbackBaseURL(m.BaseURL); urlErr != nil {
+			return &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_endpoint_invalid",
+				Message:      fmt.Sprintf("Local model %q does not have a valid loopback endpoint.", canonicalID),
+				MetricTarget: canonicalID,
+			}
+		}
+		served := strings.TrimSpace(m.ServedModel)
+		if served == "" {
+			return &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_identity_unresolved",
+				Message:      fmt.Sprintf("Local model %q does not have a verified upstream model identity.", canonicalID),
+				MetricTarget: canonicalID,
+			}
+		}
+		normURL := normalizeComparableBaseURL(m.BaseURL)
+		if expectedBaseURL != "" && normURL != expectedBaseURL {
+			return &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_endpoint_changed",
+				Message:      fmt.Sprintf("Local model %q runtime endpoint changed while waiting; retry request.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
+		if expectedServedModel != "" && served != expectedServedModel {
+			return &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_identity_changed",
+				Message:      fmt.Sprintf("Local model %q served model identity changed while waiting; retry request.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
+		if expectedPiModel == "" && strings.TrimSpace(m.PiModel) != "" {
+			expectedPiModel = strings.TrimSpace(m.PiModel)
+		}
+		expectedBaseURL = normURL
+		expectedServedModel = served
+		return nil
+	}
+
 	// Re-validate exposure and catalog state AFTER waking from the wait queue.
 	cfg := s.Config()
 	refreshed, lookupErr := lookupCanonical(cfg)
@@ -315,15 +389,14 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		return nil, lookupErr
 	}
 	model = refreshed
-	// If the model was already loaded or populated runtime fields while idle, lock them now.
 	if expectedPiModel == "" && strings.TrimSpace(model.PiModel) != "" {
 		expectedPiModel = strings.TrimSpace(model.PiModel)
 	}
-	if expectedBaseURL == "" && model.State == "loaded" {
-		expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
-	}
-	if expectedServedModel == "" && model.State == "loaded" {
-		expectedServedModel = strings.TrimSpace(model.ServedModel)
+	if model.State == "loaded" {
+		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
+			releaseSlot()
+			return nil, lockErr
+		}
 	}
 
 	if model.State != "loaded" {
@@ -367,25 +440,16 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			}
 		}
 		model = loadedModel
-		// Lock runtime fields populated by cold-load before acquiring the lease.
-		if expectedPiModel == "" {
-			expectedPiModel = strings.TrimSpace(model.PiModel)
-		}
-		if expectedBaseURL == "" {
-			expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
-		}
-		if expectedServedModel == "" {
-			expectedServedModel = strings.TrimSpace(model.ServedModel)
+		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
+			releaseSlot()
+			return nil, lockErr
 		}
 	}
 
-	// Lock runtime fields unconditionally before AcquireLease so any drift during
-	// lease acquisition is caught fail-closed.
-	if expectedBaseURL == "" {
-		expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
-	}
-	if expectedServedModel == "" {
-		expectedServedModel = strings.TrimSpace(model.ServedModel)
+	// Ensure endpoint identity is non-empty and locked BEFORE AcquireLease.
+	if lockErr := lockLoadedEndpoint(model); lockErr != nil {
+		releaseSlot()
+		return nil, lockErr
 	}
 
 	leaseKey := strings.TrimSpace(model.PiModel)
@@ -475,15 +539,23 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 	}, nil
 }
 
+// normalizeComparableBaseURL normalizes only scheme and host case while
+// preserving exact URL path case (trimming trailing slashes), so a path case
+// change such as /v1 -> /V1 is detected as endpoint drift.
 func normalizeComparableBaseURL(raw string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if trimmed == "" {
 		return ""
 	}
-	if clean, err := validateLoopbackBaseURL(trimmed); err == nil {
-		return strings.ToLower(clean)
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return trimmed
 	}
-	return strings.ToLower(trimmed)
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	return parsed.String()
 }
 
 func (s *Service) ensureModelLoadedWithKeepalive(ctx context.Context, modelID string, onKeepalive func()) error {

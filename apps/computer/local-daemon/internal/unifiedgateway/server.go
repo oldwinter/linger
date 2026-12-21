@@ -426,6 +426,32 @@ func (s *Service) preemptionErrorLocked() error {
 	}
 }
 
+func (s *Service) rollbackConfigPersist(prevCfg Config, cause error) error {
+	if rbErr := s.saveConfigFn(s.stateDir, prevCfg); rbErr != nil {
+		msg := fmt.Sprintf("Failed to roll back gateway configuration after preemption: %v", rbErr)
+		s.setLastError(ErrCodePersistFailed, msg)
+		return &GatewayError{
+			Code:    ErrCodePersistFailed,
+			Message: msg,
+			Status:  500,
+		}
+	}
+	return cause
+}
+
+func (s *Service) rollbackSecretPersist(prevSec Secret, cause error) error {
+	if rbErr := s.saveSecretFn(s.stateDir, prevSec); rbErr != nil {
+		msg := fmt.Sprintf("Failed to roll back gateway API key after preemption: %v", rbErr)
+		s.setLastError(ErrCodePersistFailed, msg)
+		return &GatewayError{
+			Code:    ErrCodePersistFailed,
+			Message: msg,
+			Status:  500,
+		}
+	}
+	return cause
+}
+
 // revokeLANOnSecretFailure atomically tears down every active and draining LAN
 // listener whenever on-disk secret verification fails, leaving loopback alive.
 func (s *Service) revokeLANOnSecretFailure(err error) {
@@ -559,18 +585,15 @@ func (s *Service) Start() (StatusSnapshot, error) {
 	}
 
 	// Final commit under short locks: if Close/Stop preempted during disk write,
-	// roll back disk state (if closed) and release all newly bound listeners.
+	// roll back disk state and surface any rollback persistence error cleanly.
 	var discardLAN []*boundServer
 	s.mu.Lock()
 	if s.closed || !s.desiredRunning || s.generation != gen {
-		wasClosed := s.closed
 		preemptErr := s.preemptionErrorLocked()
 		s.mu.Unlock()
-		if wasClosed {
-			_ = s.saveConfigFn(s.stateDir, prevCfg)
-		}
 		closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-		return s.Status(context.Background()), preemptErr
+		finalErr := s.rollbackConfigPersist(prevCfg, preemptErr)
+		return s.Status(context.Background()), finalErr
 	}
 	s.airgapMu.Lock()
 	airgapNow := s.effectiveAirgapUnderAirgapLock()
@@ -863,9 +886,11 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 		if err := s.saveConfigFn(s.stateDir, next); err != nil {
 			closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
 			s.rollbackRebind(prevCfg, gen)
+			msg := fmt.Sprintf("Failed to persist gateway configuration: %v", err)
+			s.setLastError(ErrCodePersistFailed, msg)
 			return s.Status(ctx), &GatewayError{
 				Code:    ErrCodePersistFailed,
-				Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
+				Message: msg,
 				Status:  500,
 			}
 		}
@@ -873,14 +898,11 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 		var discardLAN []*boundServer
 		s.mu.Lock()
 		if s.closed || !s.desiredRunning || s.generation != gen {
-			wasClosed := s.closed
 			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
-			if wasClosed {
-				_ = s.saveConfigFn(s.stateDir, prevCfg)
-			}
 			closeBoundServersImmediately(append([]*boundServer{loopback}, lanSrvs...))
-			return s.Status(ctx), preemptErr
+			finalErr := s.rollbackConfigPersist(prevCfg, preemptErr)
+			return s.Status(ctx), finalErr
 		}
 		s.airgapMu.Lock()
 		airgapCommit := s.effectiveAirgapUnderAirgapLock()
@@ -940,9 +962,11 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 
 			if err := s.saveConfigFn(s.stateDir, next); err != nil {
 				closeBoundServersImmediately(lanSrvs)
+				msg := fmt.Sprintf("Failed to persist gateway configuration: %v", err)
+				s.setLastError(ErrCodePersistFailed, msg)
 				return s.Status(ctx), &GatewayError{
 					Code:    ErrCodePersistFailed,
-					Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
+					Message: msg,
 					Status:  500,
 				}
 			}
@@ -951,14 +975,11 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 			var discardLAN []*boundServer
 			s.mu.Lock()
 			if s.closed || !s.desiredRunning || s.generation != gen || !s.running {
-				wasClosed := s.closed
 				preemptErr := s.preemptionErrorLocked()
 				s.mu.Unlock()
-				if wasClosed {
-					_ = s.saveConfigFn(s.stateDir, prevCfg)
-				}
 				closeBoundServersImmediately(lanSrvs)
-				return s.Status(ctx), preemptErr
+				finalErr := s.rollbackConfigPersist(prevCfg, preemptErr)
+				return s.Status(ctx), finalErr
 			}
 			s.airgapMu.Lock()
 			airgapCommit := s.effectiveAirgapUnderAirgapLock()
@@ -986,22 +1007,21 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 
 		// Disabling LAN or enabling while Airgap is active: persist outside locks, then close LAN sockets only.
 		if err := s.saveConfigFn(s.stateDir, next); err != nil {
+			msg := fmt.Sprintf("Failed to persist gateway configuration: %v", err)
+			s.setLastError(ErrCodePersistFailed, msg)
 			return s.Status(ctx), &GatewayError{
 				Code:    ErrCodePersistFailed,
-				Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
+				Message: msg,
 				Status:  500,
 			}
 		}
 		var oldLAN []*boundServer
 		s.mu.Lock()
 		if s.closed || s.generation != gen {
-			wasClosed := s.closed
 			preemptErr := s.preemptionErrorLocked()
 			s.mu.Unlock()
-			if wasClosed {
-				_ = s.saveConfigFn(s.stateDir, prevCfg)
-			}
-			return s.Status(ctx), preemptErr
+			finalErr := s.rollbackConfigPersist(prevCfg, preemptErr)
+			return s.Status(ctx), finalErr
 		}
 		s.airgapMu.Lock()
 		oldLAN = s.lanServers
@@ -1016,17 +1036,20 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (StatusSn
 
 	// Case 3: Stopped OR non-listener settings changed (exposure, auth, auto-load).
 	if err := s.saveConfigFn(s.stateDir, next); err != nil {
+		msg := fmt.Sprintf("Failed to persist gateway configuration: %v", err)
+		s.setLastError(ErrCodePersistFailed, msg)
 		return s.Status(ctx), &GatewayError{
 			Code:    ErrCodePersistFailed,
-			Message: fmt.Sprintf("Failed to persist gateway configuration: %v", err),
+			Message: msg,
 			Status:  500,
 		}
 	}
 	s.mu.Lock()
 	if s.closed {
+		preemptErr := s.preemptionErrorLocked()
 		s.mu.Unlock()
-		_ = s.saveConfigFn(s.stateDir, prevCfg)
-		return s.Status(ctx), &GatewayError{Code: "GATEWAY_CLOSED", Message: "Unified Gateway is shutting down.", Status: 503}
+		finalErr := s.rollbackConfigPersist(prevCfg, preemptErr)
+		return s.Status(ctx), finalErr
 	}
 	s.cfg = next
 	s.mu.Unlock()
@@ -1108,13 +1131,15 @@ func (s *Service) RotateAPIKeyWithVersion() (string, string, uint64, error) {
 	}
 	// Persist outside mu/airgapMu so slow disk fsync never stalls Airgap kills.
 	if err := s.saveSecretFn(s.stateDir, sec); err != nil {
+		msg := fmt.Sprintf("Failed to persist gateway API key: %v", err)
+		s.setLastError(ErrCodePersistFailed, msg)
 		return "", "", 0, err
 	}
 	s.mu.Lock()
 	if s.closed {
+		preemptErr := s.preemptionErrorLocked()
 		s.mu.Unlock()
-		_ = s.saveSecretFn(s.stateDir, prevSec)
-		return "", "", 0, &GatewayError{Code: "GATEWAY_CLOSED", Message: "Unified Gateway is shutting down.", Status: 503}
+		return "", "", 0, s.rollbackSecretPersist(prevSec, preemptErr)
 	}
 	s.secret = sec
 	s.keyVersion++
@@ -1264,14 +1289,11 @@ func (s *Service) reconcileLANListeners(blocking bool) {
 		s.airgapMu.RUnlock()
 		return
 	}
-	currentIPs := slices.Clone(s.lanBoundIPs)
 	s.airgapMu.RUnlock()
 
-	desiredIPs := normalizeLANIPList(s.discoverLANIPs())
-	if !blocking && sameSortedStrings(currentIPs, desiredIPs) {
-		return
-	}
-
+	// Serialize against key rotation and lifecycle transitions BEFORE verifying
+	// disk secret integrity so unchanged-IP periodic refreshes always catch
+	// deleted/tampered secret files without racing RotateAPIKeyWithVersion.
 	if blocking {
 		s.lifecycleMu.Lock()
 	} else if !s.lifecycleMu.TryLock() {
@@ -1297,6 +1319,8 @@ func (s *Service) reconcileLANListeners(blocking bool) {
 		s.airgapMu.RUnlock()
 		return
 	}
+	currentIPs := slices.Clone(s.lanBoundIPs)
+	lanEffNow := s.lanEffective
 	existingByIP := make(map[string]*boundServer, len(s.lanServers))
 	for _, ls := range s.lanServers {
 		if ls != nil && ls.ip != "" {
@@ -1305,16 +1329,24 @@ func (s *Service) reconcileLANListeners(blocking bool) {
 	}
 	s.airgapMu.RUnlock()
 
-	// Re-verify disk secret integrity BEFORE retaining or adding any LAN listener!
-	// If secret file is missing, 0644, symlinked, or mismatched, atomically revoke
-	// ALL existing LAN listeners fail-closed while keeping loopback alive.
+	// Unconditionally re-verify disk secret integrity BEFORE the unchanged-IP
+	// fast return so periodic refreshes immediately revoke LAN when the secret
+	// file is deleted, chmodded, symlinked, or tampered even if NIC IPs never changed.
 	if err := verifyDiskSecretMatches(s.stateDir, secretKey); err != nil {
 		slog.Warn("unified_gateway.lan_refresh_revoked_secret_check", "error", err)
 		s.revokeLANOnSecretFailure(err)
 		return
 	}
 
-	desiredIPs = normalizeLANIPList(s.discoverLANIPs())
+	desiredIPs := normalizeLANIPList(s.discoverLANIPs())
+	if !blocking && sameSortedStrings(currentIPs, desiredIPs) {
+		if lanEffNow && len(currentIPs) == len(desiredIPs) {
+			s.mu.Lock()
+			s.clearStaleLANErrorLocked()
+			s.mu.Unlock()
+		}
+		return
+	}
 	desiredSet := make(map[string]struct{}, len(desiredIPs))
 	for _, ip := range desiredIPs {
 		desiredSet[ip] = struct{}{}
@@ -1337,8 +1369,8 @@ func (s *Service) reconcileLANListeners(blocking bool) {
 	}
 
 	var added []*boundServer
+	var bindErr error
 	if len(toAdd) > 0 {
-		var bindErr error
 		added, bindErr = s.bindSpecificLANIPs(port, toAdd)
 		if bindErr != nil {
 			slog.Warn("unified_gateway.lan_refresh_bind_failed", "error", bindErr)
@@ -1365,7 +1397,9 @@ func (s *Service) reconcileLANListeners(blocking bool) {
 	s.setLANServersUnderAirgapLock(nextLAN, true, true, false)
 	lanEff := s.lanEffective
 	s.airgapMu.Unlock()
-	if lanEff {
+	// Clear stale LAN bind errors ONLY on complete success (every desired LAN IP
+	// bound with zero bind errors), never when a newly added NIC failed to bind!
+	if bindErr == nil && lanEff && len(nextLAN) == len(desiredIPs) {
 		s.clearStaleLANErrorLocked()
 	}
 	s.mu.Unlock()

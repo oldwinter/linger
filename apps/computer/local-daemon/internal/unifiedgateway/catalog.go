@@ -51,8 +51,10 @@ func isValidCatalogModel(m ModelInfo) bool {
 	if !m.Installed {
 		return false
 	}
-	id := strings.TrimSpace(m.ID)
-	return id != "" && len(id) <= maxModelIDBytes
+	if m.ID == "" || m.ID != strings.TrimSpace(m.ID) || len(m.ID) > maxModelIDBytes {
+		return false
+	}
+	return true
 }
 
 // MatchModelID reports whether candidate matches an exposed model by canonical
