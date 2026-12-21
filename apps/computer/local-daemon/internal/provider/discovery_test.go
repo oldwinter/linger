@@ -58,6 +58,23 @@ esac
 	}
 }
 
+func TestStripRuntimeHealthPreservesOtherDiagnosticFields(t *testing.T) {
+	input := []RuntimeDiagnostic{{
+		Type: "codex", Status: "ready", Version: "1.0",
+		Health: &RuntimeHealth{Overall: HealthStateHealthy, Trigger: HealthTriggerStartup},
+	}}
+	stripped, changed := StripRuntimeHealth(input)
+	if !changed || stripped[0].Health != nil {
+		t.Fatalf("runtime health was not stripped: changed=%v diagnostics=%+v", changed, stripped)
+	}
+	if stripped[0].Type != input[0].Type || stripped[0].Version != input[0].Version {
+		t.Fatalf("non-health diagnostic fields changed: got=%+v want=%+v", stripped[0], input[0])
+	}
+	if input[0].Health == nil {
+		t.Fatal("StripRuntimeHealth mutated its input")
+	}
+}
+
 func TestDiscoverFindsCLIsInsideMacApplicationBundles(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("application bundles are a macOS install location")

@@ -103,6 +103,25 @@ func TestAuthorizedExecutionReviewReadNeverReportsDefaultHealthy(t *testing.T) {
 	}
 }
 
+func TestAuthorizedExecutionRejectsContradictoryTerminalEvidence(t *testing.T) {
+	pid := 42
+	zero := 0
+	marker := true
+	got := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{
+		{OperationID: "same", Scope: "operation", Kind: "failed", Official: true, CompletionStatus: "failed"},
+		{OperationID: "same", Scope: "operation", Kind: "operation.completed", Official: true, CompletionStatus: "succeeded", ExitCode: &zero, PID: &pid, ExpectedMarkerHit: &marker},
+	})
+	if got.State != HealthStateUnknown || got.Evidence != "ambiguous_operation_evidence" || got.FailureReason != "unknown" {
+		t.Fatalf("contradictory terminal evidence was promoted: %#v", got)
+	}
+	ignored := EvaluateAuthorizedExecution(DefaultExecutionCapability, []SyntheticOperationEvent{{
+		OperationID: "same", Scope: " item ", Kind: "operation.completed", Official: true, CompletionStatus: "succeeded", ExitCode: &zero, PID: &pid, ExpectedMarkerHit: &marker,
+	}})
+	if ignored.State != HealthStateUnknown || ignored.FailureReason != "unknown" {
+		t.Fatalf("non-operation scope was accepted: %#v", ignored)
+	}
+}
+
 func TestRuntimeHealthPersistenceIsSanitized(t *testing.T) {
 	h := RuntimeHealth{
 		Overall: HealthStateFailed, Trigger: HealthTriggerManual,

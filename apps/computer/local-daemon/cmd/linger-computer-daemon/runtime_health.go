@@ -51,6 +51,11 @@ func (c *controlController) monitorHealth(ctx context.Context, selectionChanged 
 		case <-ctx.Done():
 			return
 		case <-c.healthRefresh:
+		case <-c.manualHealthRefresh:
+			trigger = provider.HealthTriggerManual
+			c.diagnosticsMu.Lock()
+			c.health = nil
+			c.diagnosticsMu.Unlock()
 		case <-selectionChanged:
 			trigger = provider.HealthTriggerRuntimeSwitch
 			c.diagnosticsMu.Lock()

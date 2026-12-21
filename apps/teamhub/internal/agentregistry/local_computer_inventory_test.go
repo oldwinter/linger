@@ -31,6 +31,24 @@ func storedLocalComputer(status string, lastSeen time.Time) store.RuntimeLocalCo
 	}
 }
 
+func TestProjectStoredRuntimeHealthOmitsInvalidEnums(t *testing.T) {
+	validObservation := storedRuntimeHealthObservation{
+		State: "healthy", Evidence: "catalog_available", FailureReason: "none", Next: "none",
+	}
+	value := &storedRuntimeHealth{
+		OverallState: "healthy", Trigger: "manual",
+		Model: validObservation, Communication: validObservation, Execution: validObservation,
+		Files: validObservation, Permissions: validObservation,
+	}
+	if projectStoredRuntimeHealth(value) == nil {
+		t.Fatal("valid runtime health was omitted")
+	}
+	value.Execution.Evidence = "made_up_evidence"
+	if projectStoredRuntimeHealth(value) != nil {
+		t.Fatal("invalid observation enum was projected")
+	}
+}
+
 func TestProjectStoredLocalComputerReadsTheRecordedInventory(t *testing.T) {
 	now := time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 	item, listed, err := projectStoredLocalComputer(storedLocalComputer("online", now.Add(-20*time.Second)), "tenant_1", now)

@@ -8675,6 +8675,7 @@ const (
 	InsufficientTerminalEvidence LocalRuntimeHealthObservationEvidence = "insufficient_terminal_evidence"
 	IsolatedChannelOnly          LocalRuntimeHealthObservationEvidence = "isolated_channel_only"
 	IsolationUnverified          LocalRuntimeHealthObservationEvidence = "isolation_unverified"
+	NoIsolationResult            LocalRuntimeHealthObservationEvidence = "no_isolation_result"
 	NoScratchResult              LocalRuntimeHealthObservationEvidence = "no_scratch_result"
 	NotInstalled                 LocalRuntimeHealthObservationEvidence = "not_installed"
 	ReadOnlyDenial               LocalRuntimeHealthObservationEvidence = "read_only_denial"
@@ -8685,6 +8686,7 @@ const (
 	ScratchUnavailable           LocalRuntimeHealthObservationEvidence = "scratch_unavailable"
 	ScratchWriteFailed           LocalRuntimeHealthObservationEvidence = "scratch_write_failed"
 	StatusUnreported             LocalRuntimeHealthObservationEvidence = "status_unreported"
+	TerminalEvidence             LocalRuntimeHealthObservationEvidence = "terminal_evidence"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeHealthObservationEvidence enum.
@@ -8710,6 +8712,8 @@ func (e LocalRuntimeHealthObservationEvidence) Valid() bool {
 		return true
 	case IsolationUnverified:
 		return true
+	case NoIsolationResult:
+		return true
 	case NoScratchResult:
 		return true
 	case NotInstalled:
@@ -8729,6 +8733,8 @@ func (e LocalRuntimeHealthObservationEvidence) Valid() bool {
 	case ScratchWriteFailed:
 		return true
 	case StatusUnreported:
+		return true
+	case TerminalEvidence:
 		return true
 	default:
 		return false

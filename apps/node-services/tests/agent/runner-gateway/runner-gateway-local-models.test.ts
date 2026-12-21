@@ -198,6 +198,7 @@ const versions = (registry: TestLocalComputerRegistry) =>
 
 describe("Runner Gateway local models", () => {
   const EXPECTED_UNGATED_SERVICE_FEATURES = [
+    "runtime_health",
     "local_model_unavailable",
     "model_gateway_unavailable",
     "byok_authentication_failed",

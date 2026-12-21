@@ -108,6 +108,7 @@ export type ServiceFeature =
   | "local_health_tuning"
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
+  | "runtime_health"
   | "host_memory_pressure_policy"
   | "compaction_token_details";
 export type JsonValue =
@@ -2844,7 +2845,9 @@ export interface RuntimeHealthObservation {
     | "runtime_error"
     | "authentication_required"
     | "not_installed"
-    | "incompatible";
+    | "incompatible"
+    | "no_isolation_result"
+    | "terminal_evidence";
   failure_reason:
     | "none"
     | "unknown"

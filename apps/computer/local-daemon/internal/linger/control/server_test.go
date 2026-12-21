@@ -18,6 +18,7 @@ type fakeController struct {
 	shutdownStopModels atomic.Bool
 	shutdownDone       chan ShutdownOptions
 	called             atomic.Bool
+	manualHealth       atomic.Bool
 	stopModelsMu       sync.Mutex
 	stopModelsOpts     LocalModelsStopOptions
 	stopModelsResult   any
@@ -52,7 +53,11 @@ func controlTestDirectory(t *testing.T) string {
 	return directory
 }
 func (c *fakeController) Runtimes(context.Context) (any, error) { return []any{}, nil }
-func (c *fakeController) Runners(context.Context) (any, error)  { return []any{}, nil }
+func (c *fakeController) RecheckRuntimeHealth(context.Context) (map[string]any, error) {
+	c.manualHealth.Store(true)
+	return map[string]any{"queued": true}, nil
+}
+func (c *fakeController) Runners(context.Context) (any, error) { return []any{}, nil }
 func (c *fakeController) Runner(context.Context, string) (any, bool, error) {
 	return map[string]any{"agent_id": "agent-1"}, true, nil
 }
@@ -548,5 +553,25 @@ func TestControlResourceManagerRoutes(t *testing.T) {
 	}
 	if resp.Status != http.StatusOK || !bytes.Contains(resp.Body, []byte(`"/v1/resources/health"`)) {
 		t.Fatalf("unexpected response: status=%d body=%s", resp.Status, string(resp.Body))
+	}
+}
+
+func TestControlRuntimeHealthRouteQueuesOwnerOnlyRecheck(t *testing.T) {
+	dir := controlTestDirectory(t)
+	controller := &fakeController{}
+	server, err := New(dir, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+	response, err := Call(context.Background(), dir, http.MethodPost, "/runtime-health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Status != http.StatusOK || !controller.manualHealth.Load() {
+		t.Fatalf("runtime health recheck route: status=%d body=%s", response.Status, response.Body)
 	}
 }

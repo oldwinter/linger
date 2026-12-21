@@ -72,7 +72,7 @@ type SyntheticOperationEvent struct {
 func EvaluateAuthorizedExecution(capability string, events []SyntheticOperationEvent) HealthObservation {
 	ids := make(map[string]struct{})
 	for _, event := range events {
-		if strings.TrimSpace(event.OperationID) != "" && event.Scope != "turn" && strings.TrimSpace(event.TurnID) == "" && event.Official && isTerminalSyntheticEvent(event) {
+		if strings.TrimSpace(event.OperationID) != "" && strings.EqualFold(strings.TrimSpace(event.Scope), "operation") && strings.TrimSpace(event.TurnID) == "" && event.Official && isTerminalSyntheticEvent(event) {
 			ids[event.OperationID] = struct{}{}
 		}
 	}
@@ -96,28 +96,19 @@ func EvaluateAuthorizedExecutionFor(capability, operationID string, events []Syn
 }
 
 func evaluateAuthorizedExecutionFor(capability, operationID string, events []SyntheticOperationEvent) HealthObservation {
-	if capability != DefaultExecutionCapability {
+	if !strings.EqualFold(strings.TrimSpace(capability), DefaultExecutionCapability) {
 		return HealthObservation{HealthStateUnknown, "capability_not_default", "unknown", "verify_default_execution_capability"}
 	}
 
-	type terminal struct {
-		event SyntheticOperationEvent
-	}
-	terminals := make(map[string]terminal)
+	terminals := make(map[string][]SyntheticOperationEvent)
 	for _, event := range events {
-		if strings.TrimSpace(event.OperationID) == "" || strings.TrimSpace(event.TurnID) != "" || event.Scope == "turn" || (operationID != "" && event.OperationID != operationID) {
+		if strings.TrimSpace(event.OperationID) == "" || !strings.EqualFold(strings.TrimSpace(event.Scope), "operation") || strings.TrimSpace(event.TurnID) != "" || (operationID != "" && event.OperationID != operationID) {
 			continue
 		}
 		if !event.Official || !isTerminalSyntheticEvent(event) {
 			continue
 		}
-		// Prefer an explicit completion record if an out-of-order failure
-		// notification for this same operation was observed first.
-		if previous, exists := terminals[event.OperationID]; !exists || event.Kind == "operation.completed" || event.Kind == "completed" {
-			terminals[event.OperationID] = terminal{event: event}
-		} else if previous.event.Kind != "operation.completed" && previous.event.Kind != "completed" {
-			terminals[event.OperationID] = terminal{event: event}
-		}
+		terminals[event.OperationID] = append(terminals[event.OperationID], event)
 	}
 	if len(terminals) == 0 {
 		return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
@@ -125,28 +116,62 @@ func evaluateAuthorizedExecutionFor(capability, operationID string, events []Syn
 	if len(terminals) > 1 {
 		return HealthObservation{HealthStateUnknown, "ambiguous_operation_evidence", "unknown", "retry_isolated_default_execution_probe"}
 	}
-	for _, item := range terminals {
-		return classifySyntheticTerminal(item.event)
+	for _, items := range terminals {
+		var outcome string
+		for _, event := range items {
+			current := syntheticTerminalOutcome(event)
+			if current == "unknown" {
+				continue
+			}
+			if outcome != "" && outcome != current {
+				return HealthObservation{HealthStateUnknown, "ambiguous_operation_evidence", "unknown", "retry_isolated_default_execution_probe"}
+			}
+			outcome = current
+		}
+		if outcome == "" {
+			return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
+		}
+		for _, event := range items {
+			if syntheticTerminalOutcome(event) == outcome {
+				return classifySyntheticTerminal(event, outcome)
+			}
+		}
 	}
 	return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
 }
 func isTerminalSyntheticEvent(event SyntheticOperationEvent) bool {
-	if event.Kind == "started" || event.Kind == "turn_error" || event.Kind == "turn.completed" {
+	switch strings.ToLower(strings.TrimSpace(event.Kind)) {
+	case "operation.completed", "operation.failed", "completed", "failed", "terminal":
+		return true
+	default:
 		return false
 	}
-	if event.Kind == "operation.completed" || event.Kind == "terminal" || event.Kind == "completed" || event.Kind == "failed" {
-		return true
-	}
-	return event.CompletionStatus == "succeeded" || event.CompletionStatus == "failed"
 }
 
-func classifySyntheticTerminal(event SyntheticOperationEvent) HealthObservation {
+func syntheticTerminalOutcome(event SyntheticOperationEvent) string {
+	switch strings.ToLower(strings.TrimSpace(event.Kind)) {
+	case "operation.failed", "failed":
+		return "failed"
+	case "operation.completed", "completed":
+		return "succeeded"
+	case "terminal":
+		switch strings.ToLower(strings.TrimSpace(event.CompletionStatus)) {
+		case "succeeded":
+			return "succeeded"
+		case "failed":
+			return "failed"
+		}
+	}
+	return "unknown"
+}
+
+func classifySyntheticTerminal(event SyntheticOperationEvent, outcome string) HealthObservation {
 	status := strings.ToLower(strings.TrimSpace(event.CompletionStatus))
 	markerKnown := event.ExpectedMarkerHit != nil
 	exitKnown := event.ExitCode != nil
 	pidKnown := event.PID != nil && *event.PID > 0
 
-	if status == "failed" || (exitKnown && *event.ExitCode != 0) || (markerKnown && !*event.ExpectedMarkerHit) {
+	if outcome == "failed" || status == "failed" || (exitKnown && *event.ExitCode != 0) || (markerKnown && !*event.ExpectedMarkerHit) {
 		reason := sanitizedHealthFailureReason(event.ErrorCategory)
 		if reason == "unknown" {
 			switch {
@@ -158,11 +183,8 @@ func classifySyntheticTerminal(event SyntheticOperationEvent) HealthObservation 
 		}
 		return HealthObservation{HealthStateFailed, "terminal_evidence", reason, "inspect_runtime_setup_and_retry"}
 	}
-	if status != "succeeded" || !exitKnown || !pidKnown || !markerKnown {
+	if outcome != "succeeded" || status != "succeeded" || !exitKnown || !pidKnown || !markerKnown {
 		return HealthObservation{HealthStateUnknown, "insufficient_terminal_evidence", "unknown", "retry_isolated_default_execution_probe"}
-	}
-	if *event.ExitCode != 0 || !*event.ExpectedMarkerHit {
-		return HealthObservation{HealthStateFailed, "terminal_evidence", "unknown", "inspect_runtime_setup_and_retry"}
 	}
 	return HealthObservation{HealthStateHealthy, "default_execution_marker", "none", "none"}
 }
@@ -176,7 +198,7 @@ func sanitizedHealthFailureReason(raw string) string {
 	case "model_unavailable", "model-unavailable":
 		return "model_unavailable"
 	case "runtime_not_installed", "runtime-not-installed":
-		return "runtime_not_installed"
+		return "runtime_unavailable"
 	case "runtime_authentication_required", "runtime-authentication-required":
 		return "runtime_authentication_required"
 	case "exit_nonzero", "exit-nonzero":

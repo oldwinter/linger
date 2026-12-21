@@ -13403,6 +13403,8 @@ export interface components {
         | "scratch_read_failed"
         | "scratch_round_trip"
         | "no_scratch_result"
+        | "no_isolation_result"
+        | "terminal_evidence"
         | "isolation_unverified"
         | "read_only_denial_missing"
         | "read_only_denial"

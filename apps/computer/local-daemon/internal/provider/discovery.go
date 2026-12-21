@@ -487,6 +487,26 @@ func StripRuntimeIdentityDiagnostics(observations []RuntimeDiagnostic) ([]Runtim
 	return filtered, true
 }
 
+// StripRuntimeHealth returns a copy of observations without health results for
+// Agent Services that have not advertised runtime_health.
+func StripRuntimeHealth(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, observation := range observations {
+		if observation.Health != nil {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	filtered := slices.Clone(observations)
+	for i := range filtered {
+		filtered[i].Health = nil
+	}
+	return filtered, true
+}
+
 // SanitizePublicAccountEmail validates and returns a strictly non-secret
 // account email string suitable for logs and wire diagnostics, or "" when
 // invalid or redacted.

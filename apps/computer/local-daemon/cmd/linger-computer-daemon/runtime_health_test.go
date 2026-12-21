@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -81,5 +82,28 @@ func TestRuntimeHealthTriggerFollowsInstallAndUpgrade(t *testing.T) {
 	upgraded := []provider.RuntimeDiagnostic{{Type: "codex", Status: "ready", Version: "2"}}
 	if got := runtimeHealthTrigger(previous, upgraded); got != provider.HealthTriggerUpgrade {
 		t.Fatalf("upgrade trigger=%q", got)
+	}
+}
+
+func TestRuntimeInventoryPublishHealthMergesOnlyMatchingHealth(t *testing.T) {
+	current := provider.RuntimeDiagnostic{Type: "codex", Status: "ready", Version: "1"}
+	inventory := &runtimeInventory{
+		runtimes: []string{"codex"},
+		diagnostics: []provider.RuntimeDiagnostic{current},
+		publishedDiagnostics: []provider.RuntimeDiagnostic{current},
+		hasPublished: true,
+	}
+	health := provider.RuntimeHealth{Overall: provider.HealthStateHealthy, Trigger: provider.HealthTriggerManual}
+	incoming := current
+	incoming.Health = &health
+	previous, published, err := inventory.publishHealth(context.Background(), []provider.RuntimeDiagnostic{incoming})
+	if err != nil || !published || previous == nil {
+		t.Fatalf("publishHealth result previous=%+v published=%v err=%v", previous, published, err)
+	}
+	if len(inventory.diagnostics) != 1 || inventory.diagnostics[0].Status != current.Status || inventory.diagnostics[0].Version != current.Version {
+		t.Fatalf("publishHealth replaced non-health fields: %+v", inventory.diagnostics)
+	}
+	if inventory.diagnostics[0].Health == nil || inventory.diagnostics[0].Health.Trigger != provider.HealthTriggerManual {
+		t.Fatalf("publishHealth did not merge matching health: %+v", inventory.diagnostics)
 	}
 }

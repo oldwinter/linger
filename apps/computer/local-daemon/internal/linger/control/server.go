@@ -99,6 +99,11 @@ type AirgapController interface {
 	SetAirgap(context.Context, AirgapRequest) (any, error)
 }
 
+// RuntimeHealthController exposes the owner-only isolated local health probe.
+type RuntimeHealthController interface {
+	RecheckRuntimeHealth(context.Context) (map[string]any, error)
+}
+
 type Controller interface {
 	Status(context.Context) (map[string]any, error)
 	Runtimes(context.Context) (any, error)
@@ -383,6 +388,21 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		default:
 			writeMethod(writer)
 		}
+	case "/runtime-health":
+		if request.Method != http.MethodPost {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		healthController, ok := s.controller.(RuntimeHealthController)
+		if !ok {
+			writeError(writer, http.StatusNotImplemented, "unsupported", "Runtime health re-check is not supported by this Daemon")
+			return
+		}
+		data, err := healthController.RecheckRuntimeHealth(ctx)
+		writeResult(writer, data, err)
 	case "/shutdown":
 		if request.Method != http.MethodPost {
 			writeMethod(writer)

@@ -1028,7 +1028,10 @@ function HarnessTile({
         </div>
       </Hint>
       {health ? (
-        <RuntimeHealthSummary health={health} onRefresh={onRefreshHealth} />
+        <RuntimeHealthSummary
+          health={health}
+          onRefresh={online ? onRefreshHealth : undefined}
+        />
       ) : null}
     </div>
   );
@@ -1043,11 +1046,11 @@ function RuntimeHealthSummary({
 }) {
   const t = useT();
   const probes = [
-    ["model", health.model],
-    ["communication", health.communication],
-    ["execution", health.execution],
-    ["files", health.files],
-    ["permissions", health.permissions],
+    [computersMessages.runtimeHealthProbeModel, health.model],
+    [computersMessages.runtimeHealthProbeCommunication, health.communication],
+    [computersMessages.runtimeHealthProbeExecution, health.execution],
+    [computersMessages.runtimeHealthProbeFiles, health.files],
+    [computersMessages.runtimeHealthProbePermissions, health.permissions],
   ] as const;
   const stateMessage = (state: string): Message<string> => {
     switch (state) {
@@ -1092,7 +1095,9 @@ function RuntimeHealthSummary({
   };
   const overall = t(stateMessage(health.overall_state));
   const next =
-    probes.find(([, probe]) => probe.state !== "healthy")?.[1]?.next ?? "none";
+    probes.find(([, probe]) => probe.state === "failed")?.[1]?.next ??
+    probes.find(([, probe]) => probe.state !== "healthy")?.[1]?.next ??
+    "none";
 
   return (
     <div
@@ -1131,7 +1136,7 @@ function RuntimeHealthSummary({
             key={name}
             title={t(stateMessage(probe.state))}
           >
-            {name}
+            {t(name)}
           </span>
         ))}
       </div>

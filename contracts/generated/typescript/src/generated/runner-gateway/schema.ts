@@ -423,6 +423,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_health_tuning",
         "host_memory_pressure",
         "runtime_identity_diagnostics",
+        "runtime_health",
         "host_memory_pressure_policy",
         "compaction_token_details",
       ],
@@ -622,6 +623,8 @@ export const runnerGatewayEnvelopeSchema = {
             "authentication_required",
             "not_installed",
             "incompatible",
+            "no_isolation_result",
+            "terminal_evidence",
           ],
         },
         failure_reason: {

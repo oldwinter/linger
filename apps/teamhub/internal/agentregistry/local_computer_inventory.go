@@ -252,23 +252,39 @@ func projectStoredRuntimeHealth(value *storedRuntimeHealth) *httpapi.LocalRuntim
 	if value == nil {
 		return nil
 	}
-	observation := func(value storedRuntimeHealthObservation) httpapi.LocalRuntimeHealthObservation {
-		return httpapi.LocalRuntimeHealthObservation{
+	observation := func(value storedRuntimeHealthObservation) (httpapi.LocalRuntimeHealthObservation, bool) {
+		observation := httpapi.LocalRuntimeHealthObservation{
 			State:         httpapi.LocalRuntimeHealthState(value.State),
 			Evidence:      httpapi.LocalRuntimeHealthObservationEvidence(value.Evidence),
 			FailureReason: httpapi.LocalRuntimeHealthObservationFailureReason(value.FailureReason),
 			Next:          httpapi.LocalRuntimeHealthObservationNext(value.Next),
 		}
+		return observation, observation.State.Valid() && observation.Evidence.Valid() && observation.FailureReason.Valid() && observation.Next.Valid()
 	}
-	return &httpapi.LocalRuntimeHealth{
-		OverallState:  httpapi.LocalRuntimeHealthState(value.OverallState),
-		Trigger:       httpapi.LocalRuntimeHealthTrigger(value.Trigger),
-		Model:         observation(value.Model),
-		Communication: observation(value.Communication),
-		Execution:     observation(value.Execution),
-		Files:         observation(value.Files),
-		Permissions:   observation(value.Permissions),
+	health := httpapi.LocalRuntimeHealth{
+		OverallState: httpapi.LocalRuntimeHealthState(value.OverallState),
+		Trigger:      httpapi.LocalRuntimeHealthTrigger(value.Trigger),
 	}
+	if !health.OverallState.Valid() || !health.Trigger.Valid() {
+		return nil
+	}
+	var ok bool
+	if health.Model, ok = observation(value.Model); !ok {
+		return nil
+	}
+	if health.Communication, ok = observation(value.Communication); !ok {
+		return nil
+	}
+	if health.Execution, ok = observation(value.Execution); !ok {
+		return nil
+	}
+	if health.Files, ok = observation(value.Files); !ok {
+		return nil
+	}
+	if health.Permissions, ok = observation(value.Permissions); !ok {
+		return nil
+	}
+	return &health
 }
 
 // storedPreferredRuntime is the Runtime the Computer reports as the one its

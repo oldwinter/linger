@@ -1119,8 +1119,10 @@ func run(args []string) (resultErr error) {
 		localDaemon.SetSelfUpdater(updates)
 	}
 	controller = &controlController{
-		healthRefresh: make(chan struct{}, 1),
-		daemon:        localDaemon, assignments: assignmentStore, diagnostics: discovered.Diagnostics,
+		healthRefresh:       make(chan struct{}, 1),
+		manualHealthRefresh: make(chan struct{}, 1),
+		daemon:              localDaemon, assignments: assignmentStore, diagnostics: discovered.Diagnostics,
+		health:   runtimeHealthByIdentity(discovered.Diagnostics),
 		services: managedServices, computerID: computer.ComputerID,
 		launchNonce: os.Getenv("LINGER_DAEMON_LAUNCH_NONCE"), cancel: cancel,
 		localModels: localModels, localSpeech: localSpeech, localTts: localTts,
@@ -1128,11 +1130,9 @@ func run(args []string) (resultErr error) {
 		kitUpdater:          kitUpdater,
 	}
 	controller.healthUpdated = func(diagnostics []provider.RuntimeDiagnostic) {
-		go func() {
-			if _, _, publishErr := inventory.publishHealth(ctx, diagnostics); publishErr != nil {
-				slog.Warn("runtime_health.publish_failed", "error", publishErr)
-			}
-		}()
+		if _, _, publishErr := inventory.publishHealth(ctx, diagnostics); publishErr != nil {
+			slog.Warn("runtime_health.publish_failed", "error", publishErr)
+		}
 	}
 	go controller.monitorHealth(ctx, selectionChanged)
 	controller.queueHealth()
@@ -1267,6 +1267,16 @@ func run(args []string) (resultErr error) {
 	return errors.Join(daemonErr, monitorErr, handoffErr)
 }
 
+func runtimeHealthByIdentity(diagnostics []provider.RuntimeDiagnostic) map[healthIdentity]provider.RuntimeHealth {
+	result := make(map[healthIdentity]provider.RuntimeHealth)
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Health != nil {
+			result[diagnosticIdentity(diagnostic)] = *diagnostic.Health
+		}
+	}
+	return result
+}
+
 func herdrCoreProcessEnv(terminalEnv map[string]string) []string {
 	var extra []string
 	for _, key := range []string{"HC_SOCKET", "HC_SESSION", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
@@ -1280,6 +1290,7 @@ func herdrCoreProcessEnv(terminalEnv map[string]string) []string {
 type controlController struct {
 	health              map[healthIdentity]provider.RuntimeHealth
 	healthRefresh       chan struct{}
+	manualHealthRefresh chan struct{}
 	healthUpdated       func([]provider.RuntimeDiagnostic)
 	daemon              *daemon.Daemon
 	assignments         assignment.Store
@@ -1342,13 +1353,26 @@ func (c *controlController) Runtimes(context.Context) (any, error) {
 	return c.diagnosticsSnapshot(), nil
 }
 
+func (c *controlController) RecheckRuntimeHealth(context.Context) (map[string]any, error) {
+	c.diagnosticsMu.Lock()
+	c.health = nil
+	c.diagnosticsMu.Unlock()
+	select {
+	case c.manualHealthRefresh <- struct{}{}:
+	default:
+	}
+	return map[string]any{"queued": true, "outbound_messages": false}, nil
+}
+
 func (c *controlController) UpdateDiagnostics(diagnostics []provider.RuntimeDiagnostic) {
 	c.diagnosticsMu.Lock()
 	c.diagnostics = append([]provider.RuntimeDiagnostic(nil), diagnostics...)
 	retained := make(map[healthIdentity]provider.RuntimeHealth)
 	for _, d := range diagnostics {
 		key := diagnosticIdentity(d)
-		if h, ok := c.health[key]; ok {
+		if d.Health != nil {
+			retained[key] = *d.Health
+		} else if h, ok := c.health[key]; ok {
 			retained[key] = h
 		}
 	}
@@ -1743,9 +1767,11 @@ func applyRuntimeDiscovery(
 	inventory *runtimeInventory,
 ) error {
 	next = inventory.preserveInconclusiveIdentities(next)
-	trigger := runtimeHealthTrigger(inventory.diagnostics, next.Diagnostics)
+	previousDiagnostics := inventory.diagnosticsSnapshot()
+	trigger := runtimeHealthTrigger(previousDiagnostics, next.Diagnostics)
 	if trigger == provider.HealthTriggerAutomatic {
-		next.Diagnostics = retainRuntimeHealth(inventory.diagnostics, next.Diagnostics)
+		next.Diagnostics = retainRuntimeHealth(previousDiagnostics, next.Diagnostics)
+		next.Diagnostics = enrichMissingRuntimeHealth(publishCtx, next.Diagnostics)
 	} else {
 		next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
 	}
@@ -1781,21 +1807,36 @@ func runtimeHealthTrigger(previous, next []provider.RuntimeDiagnostic) string {
 }
 
 func retainRuntimeHealth(previous, next []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
-	byType := make(map[string]*provider.RuntimeHealth, len(previous))
+	byIdentity := make(map[healthIdentity]*provider.RuntimeHealth, len(previous))
 	for _, diagnostic := range previous {
 		if diagnostic.Health == nil {
 			continue
 		}
 		health := *diagnostic.Health
-		byType[diagnostic.Type] = &health
+		key := diagnosticIdentity(diagnostic)
+		byIdentity[key] = &health
 	}
 	retained := slices.Clone(next)
 	for index := range retained {
-		if health, ok := byType[retained[index].Type]; ok {
+		if health, ok := byIdentity[diagnosticIdentity(retained[index])]; ok {
 			retained[index].Health = health
 		}
 	}
 	return retained
+}
+
+func enrichMissingRuntimeHealth(ctx context.Context, diagnostics []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
+	result := slices.Clone(diagnostics)
+	for index := range result {
+		if result[index].Health != nil {
+			continue
+		}
+		enriched := provider.EnrichRuntimeDiagnostics(ctx, []provider.RuntimeDiagnostic{result[index]}, provider.HealthTriggerAutomatic)
+		if len(enriched) == 1 {
+			result[index].Health = enriched[0].Health
+		}
+	}
+	return result
 }
 
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
@@ -1862,9 +1903,41 @@ func (i *runtimeInventory) start(ctx context.Context, localDaemon *daemon.Daemon
 
 func (i *runtimeInventory) publishHealth(ctx context.Context, diagnostics []provider.RuntimeDiagnostic) ([]provider.RuntimeDiagnostic, bool, error) {
 	i.mu.Lock()
-	runtimes := slices.Clone(i.runtimes)
-	i.mu.Unlock()
-	return i.publishIfChangedWithPrevious(ctx, runtimes, diagnostics)
+	defer i.mu.Unlock()
+	merged := slices.Clone(i.diagnostics)
+	changed := false
+	for _, incoming := range diagnostics {
+		if incoming.Health == nil {
+			continue
+		}
+		key := diagnosticIdentity(incoming)
+		for index := range merged {
+			if diagnosticIdentity(merged[index]) != key {
+				continue
+			}
+			health := *incoming.Health
+			if merged[index].Health == nil || *merged[index].Health != health {
+				merged[index].Health = &health
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return nil, false, nil
+	}
+	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
+	i.diagnostics = merged
+	if err := i.publishLocked(ctx, !antigravityObservationCached(merged)); err != nil {
+		return nil, false, err
+	}
+	return previousDiagnostics, true, nil
+}
+
+func (i *runtimeInventory) diagnosticsSnapshot() []provider.RuntimeDiagnostic {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return slices.Clone(i.diagnostics)
 }
 
 func (i *runtimeInventory) publishIfChanged(ctx context.Context, runtimes []string, diagnostics []provider.RuntimeDiagnostic) (bool, error) {
