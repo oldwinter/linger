@@ -172,6 +172,16 @@ func probeRuntimeProtocol(ctx context.Context, runtimeType, executable string, e
 		}
 		args = acpArgs
 		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
+	case "dsh":
+		patchPath, probeEnv, releaseProbe, err := native.PrepareDSHProbePatch(tempBase, environment)
+		if err != nil {
+			slog.Warn("runner.runtime_probe.prepare_failed", "runtime_type", runtimeType, "error", redact.Text(err.Error()))
+			return &probePreparationError{err: err}
+		}
+		defer releaseProbe()
+		args = []string{"--profile", "acp", "--patch", patchPath}
+		environment = probeEnv
+		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
 	case "claude":
 		args = []string{
 			"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
@@ -240,7 +250,7 @@ func protocolProbeResponseMatches(runtimeType string, response map[string]any) b
 	case "codex":
 		_, result := response["result"].(map[string]any)
 		return response["id"] == float64(1) && result
-	case "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		result, ok := response["result"].(map[string]any)
 		return ok && response["id"] == float64(1) && result["protocolVersion"] == float64(1)
 

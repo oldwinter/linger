@@ -527,12 +527,23 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			enabled := *event.WindowsGitBash
 			windowsGitBash = &enabled
 		}
-		value = wire.RunnerRuntimeDiagnostics{
+		frame := wire.RunnerRuntimeDiagnostics{
 			Type: wire.TypeRunnerRuntimeDiagnostics, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
 			WindowsGitBash: windowsGitBash,
 		}
+		if len(event.ActiveOperations) > 0 {
+			if err := json.Unmarshal(event.ActiveOperations, &frame.ActiveOperations); err != nil {
+				return fmt.Errorf("decode Runtime diagnostics active operations: %w", err)
+			}
+		}
+		if len(event.AgentRunners) > 0 {
+			if err := json.Unmarshal(event.AgentRunners, &frame.AgentRunners); err != nil {
+				return fmt.Errorf("decode Runtime diagnostics agent runners: %w", err)
+			}
+		}
+		value = frame
 	case event.Type == protocol.EventRunnerHeartbeat:
 		var payload struct {
 			ActiveOperationIDs       []string                       `json:"active_operation_ids"`

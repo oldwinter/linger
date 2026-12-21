@@ -979,7 +979,8 @@ export class AgentMemoryCoordinator {
           | "gemini"
           | "cursor"
           | "opencode"
-          | "hermes",
+          | "hermes"
+          | "dsh",
       ) => boolean;
       readonly memoryTurnGuard?: MemoryTurnGuard;
       readonly dream?: AgentMemoryDreamConfig;

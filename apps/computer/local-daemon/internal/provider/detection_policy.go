@@ -41,4 +41,5 @@ var runtimeDetectionPolicies = map[string]runtimeDetectionPolicy{
 	"cursor":      {authenticationProbe: probeBYORAuthentication("cursor"), authenticationRefresh: true},
 	"opencode":    {authenticationProbe: probeBYORAuthentication("opencode"), authenticationRefresh: true},
 	"hermes":      {authenticationProbe: probeBYORAuthentication("hermes"), authenticationRefresh: true},
+	"dsh":         {authenticationProbe: probeBYORAuthentication("dsh"), authenticationRefresh: true},
 }

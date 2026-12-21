@@ -53,6 +53,7 @@ const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 const DEFAULT_MODEL_VALUE = "__default__";

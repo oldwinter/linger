@@ -18,6 +18,7 @@ const ACP_RUNTIME_TYPES = new Set([
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
 const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
@@ -34,6 +35,7 @@ export function normalizeLocalRuntimeType(
     case "cursor":
     case "opencode":
     case "hermes":
+    case "dsh":
       return runtimeName;
     default:
       return undefined;

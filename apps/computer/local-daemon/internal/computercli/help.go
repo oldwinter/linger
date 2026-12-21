@@ -9,7 +9,8 @@ const runtimePathOptions = `  --codex-path <path>          Use this Codex execut
   --gemini-path <path>         Use this Gemini CLI executable
   --cursor-path <path>         Use this Cursor CLI executable
   --opencode-path <path>       Use this OpenCode executable
-  --hermes-path <path>         Use this Hermes executable`
+  --hermes-path <path>         Use this Hermes executable
+  --dsh-path <path>            Use this DeepSeek Harness executable`
 
 const configOption = `  --config <path>              Use another Computer config file`
 
@@ -110,15 +111,15 @@ Options:
   linger-computer daemon service stop <name>
 `,
 	"runtime": `Usage:
-  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes] [options]
-  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes> [options]
+  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes|dsh] [options]
+  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes|dsh> [options]
 
 Commands:
-  check                        Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, and Hermes on this computer
+  check                        Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, Hermes, and DeepSeek Harness on this computer
   login                        Open a subscription runtime here so you can sign in to it
 `,
 	"runtime login": `Usage:
-  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes> [options]
+  linger-computer runtime login <codex|claude|antigravity|gemini|cursor|opencode|hermes|dsh> [options]
 
 Open a subscription runtime on this terminal so you can sign in to it. The
 runtime starts the way the daemon starts it: its native entry point and, on
@@ -129,7 +130,7 @@ Linger for local models and BYOK (configure it in Settings > Models).
 Options:
 ` + runtimePathOptions + "\n" + configOption + "\n",
 	"runtime check": `Usage:
-  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes] [options]
+  linger-computer runtime check [codex|claude|pi|antigravity|gemini|cursor|opencode|hermes|dsh] [options]
 
 Check whether each runtime is installed, signed in, and compatible.
 Works without login and without a running daemon.
@@ -282,7 +283,7 @@ Commands:
   daemon status                Show the connection and runtime summary
   daemon logs [-f]             Show daemon logs
   service install|status       Manage the always-on OS service
-  runtime check [name]         Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, and Hermes
+  runtime check [name]         Check Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor CLI, OpenCode, Hermes, and DeepSeek Harness
   runtime login <name>         Open a runtime here to sign in to it
   bot-import preview|apply     Safely preview and import OpenClaw/Hermes/Orca bots
   google status|connect|scopes Manage local Direct Google OAuth (Gmail/Calendar/Drive)

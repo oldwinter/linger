@@ -672,7 +672,7 @@ func (p *antigravityWindowProber) sweepInitialSession(
 		res.windows[families.CurrentValue] = initialSize
 	}
 	dirty := false
-	for _, opt := range families.Options {
+	for _, opt := range families.flattenedChoices() {
 		if opt.Value == "" || seen[opt.Value] {
 			continue
 		}

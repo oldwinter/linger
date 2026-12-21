@@ -97,7 +97,7 @@ const (
 )
 
 var (
-	externalGatewayTier1Runtimes = []string{"claude", "codex", "pi", "gemini", "opencode"}
+	externalGatewayTier1Runtimes = []string{"claude", "codex", "pi", "gemini", "opencode", "dsh"}
 	// Hermes v0.23.6 with --ignore-user-config --ignore-rules skips isolated
 	// HERMES_HOME/config.yaml and requires per-home runtime bootstrap + gateway daemon,
 	// so it stays direct-only in MVP-1's dynamic capability matrix.
@@ -242,6 +242,7 @@ func ExternalGatewayRuntimeCapabilities(state *ExternalGatewayState, airlockActi
 		{"codex", ExternalGatewayTier1, "openai-responses"},
 		{"pi", ExternalGatewayTier1, "openai-chat"},
 		{"opencode", ExternalGatewayTier1, "openai-chat"},
+		{"dsh", ExternalGatewayTier1, "openai-chat"},
 		{"gemini", ExternalGatewayTier1, "gemini"},
 		{"hermes", ExternalGatewayTier2, "acp"},
 		{"antigravity", ExternalGatewayTier2, "acp"},
@@ -256,7 +257,7 @@ func ExternalGatewayRuntimeCapabilities(state *ExternalGatewayState, airlockActi
 		}
 		taken := ExternalGatewayTakesOverRuntime(state, item.runtime)
 		switch item.runtime {
-		case "claude", "codex", "pi", "opencode":
+		case "claude", "codex", "pi", "opencode", "dsh":
 			capability.TakeoverEligible = true
 			capability.TakenOver = taken
 			if taken {

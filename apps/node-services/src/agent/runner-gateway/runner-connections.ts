@@ -98,6 +98,8 @@ import {
   RunnerUpgradeRequiredError,
 } from "./runner-operation.js";
 
+const POST_WELCOME_DSH_SYNC_TIMEOUT_MS = 10_000;
+
 export class RunnerConnections {
   readonly #startedAtMs: number;
 
@@ -402,7 +404,48 @@ export class RunnerConnections {
       options,
     );
     try {
-      await this.send(connection, this.#welcome(connection, pending));
+      const welcome = this.#welcome(connection, pending);
+      const dshInHello = hello.runtime_diagnostics.some(
+        (diagnostic) => diagnostic.type === "dsh",
+      );
+      const needsPostWelcomeDshSync =
+        Boolean(welcome.service_features?.includes("dsh_runtime")) &&
+        !dshInHello &&
+        (pending.some(
+          (operation) =>
+            !operation.terminal && operation.start.runtime_type === "dsh",
+        ) ||
+          placements.some((placement) => placement.runtimeType === "dsh"));
+      if (needsPostWelcomeDshSync) {
+        connection.awaitingPostWelcomeDshSync = true;
+        const timer = setTimeout(() => {
+          if (
+            !connection.connected ||
+            this.#connections.get(connection.runnerId) !== connection ||
+            !connection.awaitingPostWelcomeDshSync
+          ) {
+            return;
+          }
+          connection.awaitingPostWelcomeDshSync = false;
+          delete connection.postWelcomeDshSyncTimer;
+          void this.owners
+            .operations()
+            .completeDeferredDshReconciliation(connection)
+            .catch((error) => {
+              logAgentEvent(
+                "warn",
+                "runner.connection.dsh_sync_timeout_reconcile_failed",
+                {
+                  computerId: connection.runnerId,
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              );
+            });
+        }, this.context.options.postWelcomeDshSyncTimeoutMs ?? POST_WELCOME_DSH_SYNC_TIMEOUT_MS);
+        timer.unref?.();
+        connection.postWelcomeDshSyncTimer = timer;
+      }
+      await this.send(connection, welcome);
       const commandId = `registration-snapshot-${this.context.createId()}`;
       (connection.pendingRegistrationSnapshots ??= new Set()).add(commandId);
       await this.send(connection, {
@@ -787,6 +830,39 @@ export class RunnerConnections {
           );
         }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
+        const addedActiveOperations: RunnerHello["active_operations"] = [];
+        if (envelope.active_operations !== undefined) {
+          this.owners
+            .operations()
+            .validateActiveOperations(envelope.active_operations);
+          const seen = new Set(
+            connection.reportedActiveOperations.map(
+              (operation) => operation.operation_id,
+            ),
+          );
+          const merged = [...connection.reportedActiveOperations];
+          for (const activeOp of envelope.active_operations) {
+            if (!seen.has(activeOp.operation_id)) {
+              seen.add(activeOp.operation_id);
+              merged.push(activeOp);
+              addedActiveOperations.push(activeOp);
+            }
+          }
+          connection.reportedActiveOperations = merged;
+        }
+        if (envelope.agent_runners !== undefined) {
+          const existingRunners = [...(connection.hello.agent_runners ?? [])];
+          const seenAgents = new Set(
+            existingRunners.map((runner) => runner.agent_id),
+          );
+          for (const runner of envelope.agent_runners) {
+            if (!seenAgents.has(runner.agent_id)) {
+              seenAgents.add(runner.agent_id);
+              existingRunners.push(runner);
+            }
+          }
+          connection.hello.agent_runners = existingRunners;
+        }
         const previousRuntimes = connection.hello.runtimes;
         connection.hello.runtimes = compatibleRuntimeTypes(
           envelope.runtime_diagnostics,
@@ -835,7 +911,27 @@ export class RunnerConnections {
         });
         await this.owners
           .lifecycle()
-          .refreshComputerPlacements(connection.runnerId);
+          .refreshComputerPlacements(
+            connection.runnerId,
+            envelope.agent_runners,
+          );
+        if (connection.awaitingPostWelcomeDshSync) {
+          connection.awaitingPostWelcomeDshSync = false;
+          if (connection.postWelcomeDshSyncTimer) {
+            clearTimeout(connection.postWelcomeDshSyncTimer);
+            delete connection.postWelcomeDshSyncTimer;
+          }
+          await this.owners
+            .operations()
+            .completeDeferredDshReconciliation(
+              connection,
+              addedActiveOperations,
+            );
+        } else if (addedActiveOperations.length > 0) {
+          await this.owners
+            .operations()
+            .cancelOrphanActiveOperations(connection, addedActiveOperations);
+        }
       } finally {
         connection.pendingDiagnosticsRefreshes = Math.max(
           0,
@@ -1130,7 +1226,8 @@ export class RunnerConnections {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     const connection = this.#connections.get(runnerId);
     return (
@@ -1254,7 +1351,8 @@ export class RunnerConnections {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes",
+      | "hermes"
+      | "dsh",
   ): boolean {
     if (
       runtimeType !== "codex" &&
@@ -1436,6 +1534,12 @@ export class RunnerConnections {
   }
 
   #cleanupConnectionWaiters(connection: ConnectedRunner): void {
+    if (connection.postWelcomeDshSyncTimer) {
+      clearTimeout(connection.postWelcomeDshSyncTimer);
+      delete connection.postWelcomeDshSyncTimer;
+    }
+    connection.awaitingPostWelcomeDshSync = false;
+    delete connection.deferredDshReconcileOperations;
     this.#finishAgentRunnerHandshake(connection);
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);

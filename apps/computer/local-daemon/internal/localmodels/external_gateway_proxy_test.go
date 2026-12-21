@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -529,5 +530,101 @@ func TestResolveExternalGatewayTargetEnforcesAirlockAndGeminiFailClosed(t *testi
 	defer target.Lease.Revoke()
 	if !target.AirlockActive || target.AttributionKey != "magpie-lingerx-bot-1" || strings.Contains(target.AnthropicBaseURL, ":3425") {
 		t.Fatalf("unexpected resolved target: %+v", target)
+	}
+}
+
+func TestExternalGatewayProxyTokenlessURLWithBearerCapabilityToken(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu             sync.Mutex
+		upstreamAuth   string
+		upstreamPath   string
+		upstreamCalled int
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamAuth = r.Header.Get("Authorization")
+		upstreamPath = r.URL.Path
+		upstreamCalled++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy, err := StartExternalGatewayProxy(ExternalGatewayProxyOptions{UpstreamPort: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	lease, err := proxy.RegisterOperation(ExternalGatewayOperationSpec{
+		ShortAgentID:          "dsh-agent",
+		ConversationSessionID: "conv-dsh-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenlessURL := lease.TokenlessOpenAIBaseURL()
+	capToken := lease.CapabilityToken()
+	if strings.Contains(tokenlessURL, capToken) || strings.Contains(tokenlessURL, "/p/") {
+		t.Fatalf("TokenlessOpenAIBaseURL leaked capability token: %q", tokenlessURL)
+	}
+
+	// 1. Valid Bearer capability token authenticates on tokenless /v1/chat/completions
+	// and is stripped before forwarding upstream (replaced with attributionKey).
+	req, err := http.NewRequest(http.MethodPost, tokenlessURL+"/chat/completions", strings.NewReader(`{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+capToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST tokenless chat/completions: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	if upstreamCalled != 1 || upstreamPath != "/v1/chat/completions" || upstreamAuth != "Bearer magpie-lingerx-dsh-agent" || strings.Contains(upstreamAuth, capToken) {
+		mu.Unlock()
+		t.Fatalf("unexpected upstream call: called=%d path=%q auth=%q", upstreamCalled, upstreamPath, upstreamAuth)
+	}
+	mu.Unlock()
+
+	// 2. Attribution key (non-capability token) is rejected.
+	badReq, _ := http.NewRequest(http.MethodPost, tokenlessURL+"/chat/completions", strings.NewReader(`{}`))
+	badReq.Header.Set("Authorization", "Bearer magpie-lingerx-dsh-agent")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for non-capability bearer token, got %d", badResp.StatusCode)
+	}
+
+	// 3. After Revoke(), the same Bearer capability token is rejected.
+	lease.Revoke()
+	revokedReq, _ := http.NewRequest(http.MethodPost, tokenlessURL+"/chat/completions", strings.NewReader(`{}`))
+	revokedReq.Header.Set("Authorization", "Bearer "+capToken)
+	revokedResp, err := http.DefaultClient.Do(revokedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = revokedResp.Body.Close()
+	if revokedResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after lease.Revoke(), got %d", revokedResp.StatusCode)
 	}
 }

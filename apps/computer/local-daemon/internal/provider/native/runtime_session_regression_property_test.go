@@ -589,7 +589,7 @@ func TestPropertyBYORACPTurnEmitCloseRace_0f837f74c(t *testing.T) {
 			runCtx: ctx,
 			cancel: cancel,
 			events: make(chan Event, bufSize),
-			tools:  map[string]BackgroundTool{},
+			tools:  map[byorToolCallKey]BackgroundTool{},
 		}
 
 		var drainWG sync.WaitGroup
@@ -679,7 +679,7 @@ func TestPropertyBYORACPFrameConnDataRace_0f837f74c(t *testing.T) {
 			cancel: cancel,
 			proc:   nil, // Explicitly nil to prove handleFrame/handlePermissionRequest never dereference t.proc.
 			events: make(chan Event, 64),
-			tools:  map[string]BackgroundTool{},
+			tools:  map[byorToolCallKey]BackgroundTool{},
 		}
 		defer turn.closeEvents()
 
@@ -947,7 +947,7 @@ func TestPropertyBYORACPProcessTreeStopConfirmationAndTempGuard_0f837f74c(t *tes
 			proc:    dProc,
 			events:  make(chan Event, 16),
 			outcome: make(chan Outcome, 1),
-			tools:   map[string]BackgroundTool{},
+			tools:   map[byorToolCallKey]BackgroundTool{},
 			releaseTemp: func() error {
 				releaseCalls.Add(1)
 				return nil

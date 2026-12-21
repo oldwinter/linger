@@ -519,7 +519,7 @@ func TestPropertyLibraryC6e754f81PublishLockOrderingAndThrottle(t *testing.T) {
 
 // Regression property test for commit 1b268196a (bug class: localmodels-source-overlay-byor-runtime-support).
 func TestPropertySource1b268196aOverlayBYORRuntimeSupport(t *testing.T) {
-	supportedRuntimes := []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+	supportedRuntimes := []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
 	supportedModes := []string{"local", "subscription", "byok"}
 
 	t.Run("AllowlistAndReadOverlay", func(t *testing.T) {

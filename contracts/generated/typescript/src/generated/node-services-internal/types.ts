@@ -2293,7 +2293,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
     };
     LocalSkillCandidate: {
@@ -2326,7 +2327,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -2341,7 +2343,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       expected_package_sha256?: string;
       expires_at: components["schemas"]["Timestamp"];
@@ -2357,7 +2360,8 @@ export interface components {
         | "gemini"
         | "cursor"
         | "opencode"
-        | "hermes";
+        | "hermes"
+        | "dsh";
       skill_name: string;
       description: string;
       package_sha256: string;
@@ -2768,7 +2772,8 @@ export interface components {
       | "gemini"
       | "cursor"
       | "opencode"
-      | "hermes";
+      | "hermes"
+      | "dsh";
     AgentReasoningEffort: string;
     /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
@@ -3953,6 +3958,8 @@ export interface components {
         | "local_ocr"
         | "hardware_accel_get"
         | "hardware_accel_set"
+        | "dsh_settings_get"
+        | "dsh_settings_set"
         | "local_benchmark_start"
         | "local_benchmark_status"
         | "local_benchmark_cancel"

@@ -1,5 +1,6 @@
 import type { ModelLease } from "../../model-tasks.js";
 import type {
+  ActiveOperation,
   DaemonToAgentEnvelope,
   OperationPrepare,
   OperationPrepared,
@@ -582,6 +583,20 @@ export class RunnerOperations {
         )
           continue;
         if (
+          connection.awaitingPostWelcomeDshSync &&
+          operation.start.runtime_type === "dsh" &&
+          !retainedByDaemon.has(operation.start.operation_id)
+        ) {
+          // A mixed-environment Daemon withholds DSH catalog/active_operations
+          // from runner.hello until runner.welcome confirms dsh_runtime. Defer
+          // host_restart/agent_moved classification and reconnectCommands until
+          // the immediate post-welcome diagnostics sync frame (or timeout).
+          (connection.deferredDshReconcileOperations ??= new Set()).add(
+            operation.start.operation_id,
+          );
+          continue;
+        }
+        if (
           this.owners
             .lifecycle()
             .hasAssignedPlacement(
@@ -616,6 +631,13 @@ export class RunnerOperations {
         this.#retireOperation(operation);
       }
       for (const operation of this.retainedOperations(connection.runnerId)) {
+        if (
+          connection.deferredDshReconcileOperations?.has(
+            operation.start.operation_id,
+          )
+        ) {
+          continue;
+        }
         for (const command of operation.reconnectCommands({
           retainedByDaemon: retainedByDaemon.has(operation.start.operation_id),
         })) {
@@ -664,6 +686,109 @@ export class RunnerOperations {
       connection_epoch: connection.connectionEpoch,
     });
     this.owners.connections().armHeartbeat(connection);
+  }
+
+  /**
+   * Reconciles DSH Operations deferred during initial `runner.hello` until the
+   * post-welcome `dsh_runtime` diagnostics sync frame (or its timeout).
+   */
+  async completeDeferredDshReconciliation(
+    connection: ConnectedRunner,
+    addedActiveOperations: readonly ActiveOperation[] = [],
+  ): Promise<void> {
+    if (!connection.connected) return;
+    this.owners.connections().assertCurrentConnection(connection);
+    const deferredIds = connection.deferredDshReconcileOperations;
+    delete connection.deferredDshReconcileOperations;
+    const abandoned = new Set<string>();
+    const retainedByDaemon = new Set(
+      connection.reportedActiveOperations.map(
+        (operation) => operation.operation_id,
+      ),
+    );
+    if (deferredIds && deferredIds.size > 0) {
+      for (const operation of this.retainedOperations(connection.runnerId)) {
+        if (!deferredIds.has(operation.start.operation_id)) continue;
+        if (
+          operation.terminal ||
+          this.owners
+            .lifecycle()
+            .places(
+              connection.runnerId,
+              operation.start.tenant_id,
+              operation.start.agent_id,
+            )
+        ) {
+          continue;
+        }
+        if (
+          this.owners
+            .lifecycle()
+            .hasAssignedPlacement(
+              connection.runnerId,
+              operation.start.tenant_id,
+              operation.start.agent_id,
+            )
+        ) {
+          if (retainedByDaemon.has(operation.start.operation_id)) {
+            continue;
+          }
+          await operation.abandon(
+            "host_restart",
+            "The Computer restarted before this Agent Runner finished re-initializing",
+            false,
+          );
+          abandoned.add(operation.start.operation_id);
+          this.#retireOperation(operation);
+          continue;
+        }
+        await operation.abandon(
+          "agent_moved",
+          "The Agent no longer runs on this Computer",
+        );
+        abandoned.add(operation.start.operation_id);
+        this.#retireOperation(operation);
+      }
+      for (const operation of this.retainedOperations(connection.runnerId)) {
+        if (!deferredIds.has(operation.start.operation_id)) continue;
+        for (const command of operation.reconnectCommands({
+          retainedByDaemon: retainedByDaemon.has(operation.start.operation_id),
+        })) {
+          await this.owners.connections().send(connection, command);
+        }
+        if (operation.terminal) {
+          this.#retireOperation(operation);
+        } else if (operation.phase === "running") {
+          void this.#resumeModelLease(operation);
+        }
+      }
+    }
+    await this.cancelOrphanActiveOperations(
+      connection,
+      addedActiveOperations,
+      abandoned,
+    );
+  }
+
+  /** Cancels active Operations reported post-welcome that this Gateway does not hold. */
+  async cancelOrphanActiveOperations(
+    connection: ConnectedRunner,
+    activeOperations: readonly ActiveOperation[],
+    alreadyAbandoned?: ReadonlySet<string>,
+  ): Promise<void> {
+    for (const orphan of activeOperations) {
+      if (
+        !this.#operations.has(orphan.operation_id) &&
+        !alreadyAbandoned?.has(orphan.operation_id)
+      ) {
+        await this.owners
+          .connections()
+          .send(
+            connection,
+            createOrphanCancel(orphan, this.context.createId()),
+          );
+      }
+    }
   }
 
   retainedOperations(runnerId: string): RunnerOperationState[] {
@@ -768,7 +893,12 @@ export class RunnerOperations {
 
   /** A hello must report this process's Operations with their own identity. */
   validateReconciliationInventory(hello: RunnerHello): void {
-    for (const active of hello.active_operations)
+    this.validateActiveOperations(hello.active_operations);
+  }
+
+  /** Active Operation snapshots reported by a Daemon must match known identities. */
+  validateActiveOperations(activeOperations: readonly ActiveOperation[]): void {
+    for (const active of activeOperations)
       this.#operations.get(active.operation_id)?.assertIdentity(active);
   }
 

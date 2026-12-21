@@ -1,4 +1,7 @@
-import type { RuntimeConfig } from "@linger/wire-contracts/runner-gateway/types";
+import type {
+  AgentRunnerSnapshot,
+  RuntimeConfig,
+} from "@linger/wire-contracts/runner-gateway/types";
 import {
   AgentRunnerDesiredState,
   AgentRunnerDesiredStateError,
@@ -241,34 +244,79 @@ export class AgentRunnerLifecycle {
   /**
    * Re-resolves tracked unresolved placements against a Computer's updated
    * runtime model catalog and reconciles any Runner whose effective config
-   * changed (for example restoring dynamic reasoning efforts once post-welcome
-   * diagnostics replace the legacy-filtered runner.hello catalog).
+   * changed (for example restoring dynamic reasoning efforts or adopting DSH
+   * Runners withheld from `runner.hello` once post-welcome diagnostics arrive).
    */
-  async refreshComputerPlacements(computerId: string): Promise<void> {
+  async refreshComputerPlacements(
+    computerId: string,
+    reportedSnapshots?: readonly AgentRunnerSnapshot[],
+  ): Promise<void> {
+    const reportedByKey = new Map<string, AgentRunnerSnapshot>(
+      (reportedSnapshots ?? []).map((snapshot) => [
+        agentRunnerKey({
+          computerId,
+          tenantId: snapshot.tenant_id,
+          agentId: snapshot.agent_id,
+        }),
+        snapshot,
+      ]),
+    );
     const tracked = this.#rawPlacements.get(computerId);
-    if (!tracked || tracked.size === 0) return;
-    for (const [agentId, placement] of [...tracked.entries()]) {
-      if (this.#rawPlacements.get(computerId)?.get(agentId) !== placement) {
-        continue;
+    if (tracked && tracked.size > 0) {
+      for (const [agentId, placement] of [...tracked.entries()]) {
+        if (this.#rawPlacements.get(computerId)?.get(agentId) !== placement) {
+          continue;
+        }
+        if (!this.owners.connections().getConnection(computerId)?.connected) {
+          return;
+        }
+        const resolved = this.#tryResolveRawPlacement(computerId, placement);
+        if (!resolved) continue;
+        const key = agentRunnerKey(resolved);
+        const reported = reportedByKey.get(key);
+        reportedByKey.delete(key);
+        const { changed, adopted, record } = this.#agentRunners.adoptOrEnsure(
+          resolved,
+          reported,
+        );
+        if (adopted) {
+          for (const waiter of this.#agentRunnerStateWaiters.get(key) ?? []) {
+            if (waiter.runnerRevision === record.runnerRevision) {
+              this.#finishAgentRunnerStateWaiter(key, waiter, undefined);
+            }
+          }
+          continue;
+        }
+        if (changed) {
+          for (const waiter of this.#agentRunnerStateWaiters.get(key) ?? []) {
+            this.#finishAgentRunnerStateWaiter(
+              key,
+              waiter,
+              new LocalAgentRunnerReadinessError(
+                "Local Agent Runner was superseded",
+              ),
+            );
+          }
+          await this.#apply(record);
+        }
       }
+    }
+    for (const snapshot of reportedByKey.values()) {
       if (!this.owners.connections().getConnection(computerId)?.connected) {
         return;
       }
-      const resolved = this.#tryResolveRawPlacement(computerId, placement);
-      if (!resolved) continue;
-      const { changed, record } = this.#agentRunners.ensure(resolved);
-      if (changed) {
-        const key = agentRunnerKey(record);
-        for (const waiter of this.#agentRunnerStateWaiters.get(key) ?? []) {
-          this.#finishAgentRunnerStateWaiter(
-            key,
-            waiter,
-            new LocalAgentRunnerReadinessError(
-              "Local Agent Runner was superseded",
-            ),
-          );
-        }
-        await this.#apply(record);
+      if (
+        this.hasAssignedPlacement(
+          computerId,
+          snapshot.tenant_id,
+          snapshot.agent_id,
+        )
+      ) {
+        continue;
+      }
+      const removal = this.#agentRunners.removeReported(computerId, snapshot);
+      if (removal) {
+        await this.#apply(removal);
       }
     }
   }

@@ -114,6 +114,7 @@ var supportedWireRuntimeTypes = map[string]struct{}{
 	"cursor":      {},
 	"opencode":    {},
 	"hermes":      {},
+	"dsh":         {},
 }
 
 func isSupportedWireRuntimeType(runtimeType string) bool {

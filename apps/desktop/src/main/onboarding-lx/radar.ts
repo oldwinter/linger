@@ -35,6 +35,7 @@ const HARNESS_LABELS: Readonly<Record<OnboardingLxHarnessId, string>> = {
   cursor: "Cursor",
   opencode: "OpenCode",
   hermes: "Hermes",
+  dsh: "DeepSeek Harness",
   antigravity: "Antigravity",
   pi: "Pi",
 };
@@ -50,6 +51,7 @@ const HARNESS_BINARIES: Readonly<
   cursor: ["cursor-agent", "cursor"],
   opencode: ["opencode"],
   hermes: ["hermes"],
+  dsh: ["dsh"],
 };
 
 const FALLBACK_MODELS: readonly OnboardingLxManagedModel[] = [
@@ -593,6 +595,74 @@ async function findExecutableOnPath(
   return undefined;
 }
 
+async function findDshBundledExecutable(
+  platform: "darwin" | "win32" | "linux",
+  homeDir: string,
+  env: Readonly<Record<string, string | undefined>>,
+  fileExists: (p: string) => Promise<boolean>,
+): Promise<string | undefined> {
+  const candidates: string[] = [];
+  if (platform === "darwin") {
+    candidates.push(
+      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+      path.join(
+        homeDir,
+        "Applications",
+        "DeepSeek Harness.app",
+        "Contents",
+        "Resources",
+        "runtime",
+        "cli",
+        "bin",
+        "dsh",
+      ),
+      path.join(homeDir, ".local", "bin", "dsh"),
+      "/usr/local/bin/dsh",
+    );
+  } else if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim();
+    const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim();
+    const bases: string[] = [];
+    if (localAppData) {
+      bases.push(
+        path.win32.join(
+          localAppData,
+          "Programs",
+          "DeepSeek Harness",
+          "resources",
+          "runtime",
+          "cli",
+          "bin",
+        ),
+      );
+    }
+    if (programFiles) {
+      bases.push(
+        path.win32.join(
+          programFiles,
+          "DeepSeek Harness",
+          "resources",
+          "runtime",
+          "cli",
+          "bin",
+        ),
+      );
+    }
+    for (const base of bases) {
+      candidates.push(
+        path.win32.join(base, "dsh.exe"),
+        path.win32.join(base, "dsh.cmd"),
+      );
+    }
+  } else if (platform === "linux") {
+    candidates.push(path.join(homeDir, ".local", "bin", "dsh"));
+  }
+  for (const candidate of candidates) {
+    if (await fileExists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 async function detectFallbackAuth(
   id: OnboardingLxHarnessId,
   homeDir: string,
@@ -608,6 +678,7 @@ async function detectFallbackAuth(
     cursor: [path.join(homeDir, ".cursor", "cli-config.json")],
     opencode: [path.join(homeDir, ".local", "share", "opencode", "auth.json")],
     hermes: [path.join(homeDir, ".hermes", "config.yaml")],
+    dsh: [path.join(homeDir, ".dsh", ".credentials.yaml")],
     antigravity: [path.join(homeDir, ".gemini", "antigravity", "auth.json")],
     pi: [],
   };
@@ -685,12 +756,18 @@ async function probeHarnesses(
     ONBOARDING_LX_HARNESS_IDS.map(
       async (id): Promise<OnboardingLxHarnessProbe> => {
         const row = localRowById.get(id);
-        const executable = await findExecutableOnPath(
-          HARNESS_BINARIES[id],
-          env,
-          platform,
-          fileExists,
-        );
+        const bundledExecutable =
+          id === "dsh"
+            ? await findDshBundledExecutable(platform, homeDir, env, fileExists)
+            : undefined;
+        const executable =
+          bundledExecutable ??
+          (await findExecutableOnPath(
+            HARNESS_BINARIES[id],
+            env,
+            platform,
+            fileExists,
+          ));
         const installed = Boolean(executable) || row?.installed === true;
         const authenticated =
           row?.signedIn === true ||

@@ -4042,6 +4042,7 @@ describe("ModelQueue BYOK scheduling", () => {
       cursor: [],
       opencode: [],
       hermes: [],
+      dsh: [],
       pi: [
         {
           id: modelA,
@@ -4515,5 +4516,235 @@ describe("ModelQueue per-place warm slots and shared lanes", () => {
     expect(resumed).toBe(true);
     expect(observed).toEqual([1, 0]);
     taskLease.release(done);
+  });
+
+  it("passes cloud/proxy dsh routes through without queueing while protecting local loopback dsh models", () => {
+    const passthrough = { initial: 0, max: 0, passthrough: true };
+    const localSnapshot: LocalModelsSnapshot = {
+      available: true,
+      observed_at: "2026-12-22T00:00:00.000Z",
+      models: [
+        baseModel({
+          id: "qwen3-8b",
+          name: "Qwen3 8B",
+          pi_model: "omlx/qwen3-8b",
+          state: "loaded",
+          concurrency: 2,
+          pool: "unified",
+        }),
+      ],
+      pools: [
+        {
+          id: "unified",
+          kind: "unified",
+          total_bytes: 16 * 1024 ** 3,
+          used_bytes: 0,
+          holders: [],
+        },
+      ],
+    };
+
+    // Cloud deepseek-official and Magpie proxy routes must pass through with zero queueing.
+    expect(
+      endpointConcurrency(
+        [{ id: "deepseek-official/deepseek-chat", isDefault: true }],
+        localSnapshot,
+        "deepseek-official/deepseek-chat",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency(
+        [{ id: "extgw-magpie/claude-sonnet-4", isDefault: true }],
+        localSnapshot,
+        "extgw-magpie/claude-sonnet-4",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency([], localSnapshot, "dsh-default", undefined, "dsh"),
+    ).toEqual(passthrough);
+
+    // Verified loopback local models (link="api") routed through dsh inherit VRAM concurrency protection.
+    expect(
+      endpointConcurrency(
+        [{ id: "omlx/qwen3-8b", link: "api", isDefault: true }],
+        localSnapshot,
+        "omlx/qwen3-8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual({ initial: 2, max: 2, pinned: true });
+    expect(
+      endpointConcurrency(
+        [
+          {
+            id: "ollama/qwen3:8b",
+            link: "api",
+            concurrency: 1,
+            isDefault: true,
+          },
+        ],
+        undefined,
+        "ollama/qwen3:8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual({ initial: 1, max: 1, pinned: true });
+
+    // Local dsh endpoints occupy isolated model lanes distinct from cloud dsh.
+    expect(
+      sameModelEndpoint(
+        { computerId: "runner-1", runtimeType: "dsh", model: "omlx/qwen3-8b" },
+        {
+          computerId: "runner-1",
+          runtimeType: "dsh",
+          model: "deepseek-official/deepseek-chat",
+        },
+      ),
+    ).toBe(false);
+
+    // P1-5: Locality MUST come ONLY from verified loopback catalog link="api",
+    // never guessed from provider names ("ollama"/"omlx") or matching local leaf names!
+    expect(
+      endpointConcurrency(
+        [{ id: "ollama/qwen3:8b", link: "subscription", isDefault: true }],
+        localSnapshot,
+        "ollama/qwen3:8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency(
+        [
+          {
+            id: "remote-cloud/qwen3-8b",
+            link: "subscription",
+            isDefault: true,
+          },
+        ],
+        localSnapshot,
+        "remote-cloud/qwen3-8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      endpointConcurrency(
+        [{ id: "omlx/qwen3-8b", link: "subscription", isDefault: true }],
+        localSnapshot,
+        "omlx/qwen3-8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    // Verified loopback route (link="api") uses localModelsSnapshot only to tune concurrency.
+    expect(
+      endpointConcurrency(
+        [
+          {
+            id: "custom-local/qwen3-8b",
+            link: "api",
+            isDefault: true,
+          },
+        ],
+        localSnapshot,
+        "custom-local/qwen3-8b",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual({ initial: 2, max: 2, pinned: true });
+    expect(
+      endpointConcurrency(
+        [{ id: "extgw-magpie/deepseek-chat", link: "api", isDefault: true }],
+        localSnapshot,
+        "extgw-magpie/deepseek-chat",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+
+    // P1-5: Custom local loopback dsh provider (link="api", no pre-probed concurrency,
+    // not in localModelsSnapshot) MUST enter local VRAM protection on its own lane
+    // rather than inheriting unlimited cloud passthrough.
+    const customLocalRange = endpointConcurrency(
+      [{ id: "my-vllm/qwen3-32b", link: "api" }],
+      undefined,
+      "my-vllm/qwen3-32b",
+      undefined,
+      "dsh",
+    );
+    expect(customLocalRange.passthrough).not.toBe(true);
+    expect(customLocalRange.initial).toBeGreaterThanOrEqual(1);
+    expect(
+      endpointConcurrency(
+        [{ id: "openrouter/claude-sonnet", link: "subscription" }],
+        undefined,
+        "openrouter/claude-sonnet",
+        undefined,
+        "dsh",
+      ),
+    ).toEqual(passthrough);
+    expect(
+      sameModelEndpoint(
+        {
+          computerId: "runner-1",
+          runtimeType: "dsh",
+          model: "my-vllm/qwen3-32b",
+        },
+        {
+          computerId: "runner-1",
+          runtimeType: "dsh",
+          model: "deepseek-official/deepseek-chat",
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("enforces local concurrency on custom local dsh lanes even alongside cloud dsh calls in ModelQueue", async () => {
+    const models = [
+      { id: "deepseek-official/deepseek-chat", link: "subscription" },
+      { id: "my-vllm/qwen3-32b", link: "api", concurrency: 1 },
+    ];
+    const queue = new ModelQueue((endpoint) =>
+      endpointConcurrency(
+        models,
+        undefined,
+        endpoint.model,
+        undefined,
+        endpoint.runtimeType,
+      ),
+    );
+    const cloudEndpoint = {
+      computerId: "runner-1",
+      runtimeType: "dsh" as const,
+      model: "deepseek-official/deepseek-chat",
+    };
+    const localEndpoint = {
+      computerId: "runner-1",
+      runtimeType: "dsh" as const,
+      model: "my-vllm/qwen3-32b",
+    };
+
+    // Cloud dsh runs first and stays passthrough (multiple concurrent leases allowed).
+    const cloud1 = await queue.acquire(cloudEndpoint, run("cloud-1"), signal);
+    const cloud2 = await queue.acquire(cloudEndpoint, run("cloud-2"), signal);
+
+    // Custom local dsh acquires its 1 local slot; a second custom local dsh waiter
+    // MUST queue instead of slipping through via cloud passthrough on #drain.
+    const local1 = await queue.acquire(localEndpoint, run("local-1"), signal);
+    const local2 = track(queue.acquire(localEndpoint, run("local-2"), signal));
+    await flush();
+    expect(local2.value).toBeUndefined();
+
+    local1.release(done);
+    await flush();
+    expect(local2.value).toBeDefined();
+    local2.value!.release(done);
+    cloud1.release(done);
+    cloud2.release(done);
   });
 });

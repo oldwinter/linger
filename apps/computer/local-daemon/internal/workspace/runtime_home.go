@@ -100,6 +100,7 @@ type RuntimeHome struct {
 	ModelProvider string
 	lock          *os.File
 	claimPath     string
+	onClose       []func()
 	once          sync.Once
 }
 
@@ -416,6 +417,12 @@ func (h *RuntimeHome) Close() error {
 		return nil
 	}
 	h.once.Do(func() {
+		for i := len(h.onClose) - 1; i >= 0; i-- {
+			if h.onClose[i] != nil {
+				h.onClose[i]()
+			}
+		}
+		h.onClose = nil
 		touchRuntimeHome(h.claimPath)
 		ReleaseRuntimeHomeLock(h.lock)
 		h.lock = nil
@@ -492,7 +499,7 @@ func validateRuntimeHomeIdentity(root string, identity RuntimeHomeIdentity) erro
 
 func isSupportedProviderType(providerType string) bool {
 	switch providerType {
-	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
 		return true
 	default:
 		return false
@@ -887,6 +894,9 @@ func pruneProviderRuntimeHomes(
 			stats.ActiveDirs++
 			active = append(active, candidate)
 		} else {
+			if provider == "dsh" && !opts.DryRun {
+				_ = os.Remove(filepath.Join(homePath, "dsh", DSHOverlayPatchFileName))
+			}
 			idle = append(idle, candidate)
 		}
 	}

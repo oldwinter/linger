@@ -1566,7 +1566,7 @@ func TestRuntimeWatchIgnoresCandidatesBehindTheSelectedOne(t *testing.T) {
 }
 
 func TestRuntimeMonitorBackfillsDeferredRuntimesImmediately(t *testing.T) {
-	if got, want := AllRuntimeTypes(), []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}; !reflect.DeepEqual(got, want) {
+	if got, want := AllRuntimeTypes(), []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("AllRuntimeTypes() = %v, want %v", got, want)
 	}
 	initialPi := RuntimeDiagnostic{

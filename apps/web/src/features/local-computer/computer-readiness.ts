@@ -10,6 +10,7 @@ import type { ComputerDisplayStatus } from "./computer-connection-status";
 import { isManagedSetupRuntime } from "./computer-runtime-setup-api";
 import { compareComputerVersion } from "./computer-version";
 import { computersMessages } from "./computers.messages";
+import { dshSettingsMessages } from "./dsh-settings.messages";
 import { appNames } from "./runtime-app-names";
 
 export { appNames };
@@ -27,6 +28,7 @@ export const appOrder: readonly TeamHubLocalRuntimeType[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 /**
@@ -42,6 +44,7 @@ export const subscriptionAppOrder: readonly TeamHubLocalRuntimeType[] = [
   "cursor",
   "opencode",
   "hermes",
+  "dsh",
 ];
 
 export const appDescriptions = {
@@ -53,6 +56,7 @@ export const appDescriptions = {
   cursor: computersMessages.descriptionCursor,
   opencode: computersMessages.descriptionOpencode,
   hermes: computersMessages.descriptionHermes,
+  dsh: dshSettingsMessages.descriptionDsh,
 } satisfies Record<TeamHubLocalRuntimeType, Message<string>>;
 
 export const runtimeStatusLabels = {
@@ -93,6 +97,7 @@ const firstComputerVersion: Partial<Record<TeamHubLocalRuntimeType, string>> = {
   cursor: "0.57.0",
   opencode: "0.57.0",
   hermes: "0.57.0",
+  dsh: "0.57.0",
 };
 
 /** Whether the Computer's Linger can run the app once it is installed. */

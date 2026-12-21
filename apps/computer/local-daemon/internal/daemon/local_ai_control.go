@@ -27,6 +27,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -1456,6 +1458,16 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid hardware_accel_set payload")
 		}
 		return c.hardwareAccelSet(*req.Enabled, req.Seq)
+	case "dsh_settings_get":
+		return c.dshSettingsGet()
+	case "dsh_settings_set":
+		var req struct {
+			AllowHostPlugins *bool `json:"allow_host_plugins"`
+		}
+		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.AllowHostPlugins == nil {
+			return nil, errors.New("invalid dsh_settings_set payload")
+		}
+		return c.dshSettingsSet(*req.AllowHostPlugins)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -1517,6 +1529,43 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 		onChange(status.Enabled)
 	}
 	return hardwareAccelStatusMap(status), nil
+}
+
+func (c *LocalAiController) dshSettingsGet() (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	settings, err := localworkspace.ReadDSHSettings(stateDir)
+	if err != nil {
+		slog.Warn("dsh_settings.read_failed", "error", redact.Text(err.Error()))
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": settings.AllowHostPlugins,
+	}
+	if settings.UpdatedAt != "" {
+		res["updated_at"] = settings.UpdatedAt
+	}
+	return res, nil
+}
+
+func (c *LocalAiController) dshSettingsSet(allowHostPlugins bool) (map[string]any, error) {
+	c.mu.RLock()
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	saved, err := localworkspace.WriteDSHSettings(stateDir, localworkspace.DSHSettings{
+		AllowHostPlugins: allowHostPlugins,
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := map[string]any{
+		"allow_host_plugins": saved.AllowHostPlugins,
+	}
+	if saved.UpdatedAt != "" {
+		res["updated_at"] = saved.UpdatedAt
+	}
+	return res, nil
 }
 
 func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]any {

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   findRuntimeModelMatch,
   managedPiModelSource,
+  normalizeDshModelId,
   normalizeLocalPiModel,
   resolveVerifiedLocalModelMatch,
   sameLocalPiModel,
@@ -292,5 +293,44 @@ describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
         localModels: localCatalog,
       }),
     ).toMatchObject({ isLocal: true, matchedLocal: { id: "qwen3-8b" } });
+  });
+});
+
+describe("findRuntimeModelMatch for dsh legacy aliases", () => {
+  const dshCatalog = [
+    { id: "deepseek-official/deepseek-chat", isDefault: true },
+    { id: "deepseek-official/deepseek-flash" },
+    { id: "deepseek-official/deepseek-reasoner" },
+  ];
+
+  it("normalizes legacy deepseek-v4-flash and ACP JSON pair selectors to discovered dsh models", () => {
+    expect(normalizeDshModelId("deepseek-official/deepseek-v4-flash")).toBe(
+      "deepseek-official/deepseek-flash",
+    );
+    expect(
+      normalizeDshModelId('["deepseek-official","deepseek-v4-flash"]'),
+    ).toBe("deepseek-official/deepseek-flash");
+
+    expect(
+      findRuntimeModelMatch(
+        dshCatalog,
+        "dsh",
+        "deepseek-official/deepseek-v4-flash",
+      ),
+    ).toEqual({ id: "deepseek-official/deepseek-flash" });
+    expect(
+      findRuntimeModelMatch(
+        dshCatalog,
+        "dsh",
+        '["deepseek-official","deepseek-v4-flash"]',
+      ),
+    ).toEqual({ id: "deepseek-official/deepseek-flash" });
+    expect(
+      findRuntimeModelMatch(dshCatalog, "dsh", "deepseek-v4-flash"),
+    ).toEqual({ id: "deepseek-official/deepseek-flash" });
+    expect(findRuntimeModelMatch(dshCatalog, "dsh", "dsh-default")).toEqual({
+      id: "deepseek-official/deepseek-chat",
+      isDefault: true,
+    });
   });
 });

@@ -881,6 +881,8 @@ func quotaCooldownBaseScopeKey(spec OperationSpec, credFingerprint string) strin
 		homeOverride = localworkspace.EnvLookup(spec.Environment, "OPENCODE_CONFIG_DIR")
 	case "hermes":
 		homeOverride = localworkspace.EnvLookup(spec.Environment, "HERMES_HOME")
+	case "dsh":
+		homeOverride = localworkspace.EnvLookup(spec.Environment, "DSH_HOME")
 	}
 	homeOverride = strings.TrimSpace(homeOverride)
 	base := runtime

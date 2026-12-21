@@ -138,6 +138,25 @@ export class AgentRunnerDesiredState {
     readonly changed: boolean;
     readonly record: AgentRunnerDesiredRecord;
   } {
+    const { changed, record } = this.adoptOrEnsure(placement);
+    return { changed, record };
+  }
+
+  /**
+   * Like `ensure`, but when a post-welcome sync frame reports an already-ready
+   * Runner snapshot that matches the placement (for example a DSH Runner
+   * withheld from `runner.hello` until `dsh_runtime` negotiation), adopts that
+   * snapshot's revision directly as ready instead of re-issuing a lower or
+   * redundant `agent_runner.ensure`.
+   */
+  adoptOrEnsure(
+    placement: AgentRunnerPlacement,
+    reported?: AgentRunnerSnapshot,
+  ): {
+    readonly changed: boolean;
+    readonly adopted: boolean;
+    readonly record: AgentRunnerDesiredRecord;
+  } {
     validatePlacement(placement);
     const key = agentRunnerKey(placement);
     const current = this.#records.get(key);
@@ -149,16 +168,59 @@ export class AgentRunnerDesiredState {
       current.assignmentRevision === placement.assignmentRevision &&
       isDeepStrictEqual(current.runtime, placement.runtime)
     ) {
-      return { changed: false, record: current };
+      return { changed: false, adopted: false, record: current };
     }
+    const known = Math.max(
+      reported?.runner_revision ?? 0,
+      current?.runnerRevision ?? 0,
+    );
+    const held =
+      reported?.state === "ready" &&
+      reported.runner_revision === known &&
+      holdsPlacement(reported, placement);
     const record: AgentRunnerDesiredRecord = {
       ...placementFields(placement),
-      runnerRevision: nextRevision(current?.runnerRevision ?? 0),
+      runnerRevision: held ? known : nextRevision(known),
       desiredMode: "ready",
+      observedMode: held ? "ready" : "unknown",
+    };
+    this.#records.set(key, record);
+    return { changed: !held, adopted: held, record };
+  }
+
+  /**
+   * Schedules removal of a Runner reported in a post-welcome sync frame that
+   * is no longer placed on this Computer, advancing past its reported revision.
+   */
+  removeReported(
+    computerId: string,
+    snapshot: AgentRunnerSnapshot,
+  ): AgentRunnerDesiredRecord | undefined {
+    const key = agentRunnerKey({
+      computerId,
+      tenantId: snapshot.tenant_id,
+      agentId: snapshot.agent_id,
+    });
+    const current = this.#records.get(key);
+    if (
+      current?.desiredMode === "removed" &&
+      current.observedMode !== "failed" &&
+      current.runnerRevision > snapshot.runner_revision
+    ) {
+      return undefined;
+    }
+    const record: AgentRunnerDesiredRecord = {
+      computerId,
+      tenantId: snapshot.tenant_id,
+      agentId: snapshot.agent_id,
+      runnerRevision: nextRevision(
+        Math.max(snapshot.runner_revision, current?.runnerRevision ?? 0),
+      ),
+      desiredMode: "removed",
       observedMode: "unknown",
     };
     this.#records.set(key, record);
-    return { changed: true, record };
+    return record;
   }
 
   /**

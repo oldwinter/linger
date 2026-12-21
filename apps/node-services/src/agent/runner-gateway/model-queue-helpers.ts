@@ -1,5 +1,6 @@
 import {
   managedPiModelSource,
+  normalizeDshModelId,
   normalizeLocalPiModel,
   sameLocalPiModel,
 } from "@linger/service-kit/local-pi-model";
@@ -14,6 +15,7 @@ import {
 import {
   endpointKey,
   isByokModelId,
+  isExplicitCloudOrProxyDshModelId,
   type ModelEndpointView,
 } from "./model-queue-health.js";
 import { resolveForegroundQuietMs } from "./standby-policy.js";
@@ -69,14 +71,73 @@ function isLocalPiModelId(modelId: string | undefined): boolean {
   );
 }
 
+function dshModelLeaf(modelId: string | undefined): string {
+  const normalized = normalizeDshModelId(modelId);
+  const slash = normalized.indexOf("/");
+  if (slash > 0 && slash < normalized.length - 1) {
+    return normalized.slice(slash + 1).trim();
+  }
+  return normalized;
+}
+
+function resolveEffectiveDshTargetModel(
+  models:
+    | readonly { readonly id?: string; readonly isDefault?: boolean }[]
+    | undefined,
+  targetModel: string | undefined,
+): string | undefined {
+  const normalizedTarget = normalizeDshModelId(targetModel);
+  if (normalizedTarget && normalizedTarget !== "dsh-default") {
+    return normalizedTarget;
+  }
+  const fallback =
+    models?.find((model) => model.isDefault)?.id ??
+    (models?.length === 1 ? models[0]?.id : undefined);
+  const normalizedFallback = normalizeDshModelId(fallback);
+  return normalizedFallback && normalizedFallback !== "dsh-default"
+    ? normalizedFallback
+    : undefined;
+}
+
+function matchesDshCatalogModel(
+  catalogId: string | undefined,
+  effectiveTarget: string,
+): boolean {
+  if (!catalogId) return false;
+  return (
+    normalizeDshModelId(catalogId).toLowerCase() ===
+      effectiveTarget.toLowerCase() ||
+    sameLocalPiModel(catalogId, effectiveTarget)
+  );
+}
+
+function matchesDshLocalModelRow(
+  row: LocalModelsSnapshot["models"][number],
+  target: string | undefined,
+): boolean {
+  if (!target || isExplicitCloudOrProxyDshModelId(target)) return false;
+  if (sameLocalPiModel(row.pi_model, target) || row.id === target) {
+    return true;
+  }
+  const leaf = dshModelLeaf(target).toLowerCase();
+  if (!leaf) return false;
+  if (row.id.trim().toLowerCase() === leaf) {
+    return true;
+  }
+  const piLeaf = dshModelLeaf(row.pi_model).toLowerCase();
+  return piLeaf !== "" && piLeaf === leaf;
+}
+
 /**
- * Classifies whether a model endpoint represents a protected local Pi model
+ * Classifies whether a model endpoint represents a protected local model
  * (VRAM/unified-memory bounded) versus a cloud or proxy endpoint that must
  * pass through with zero cross-conversation queueing.
  *
- * Non-Pi runtimes (`codex`, `claude`, `antigravity`, `gemini`, `cursor`,
- * `opencode`, `hermes`) — including custom proxy/Magpie `link: "api"` lanes —
- * are never classified as local protected endpoints.
+ * Cloud and proxy runtimes (`codex`, `claude`, `antigravity`, `gemini`,
+ * `cursor`, `opencode`, `hermes`, and cloud/Magpie/remote `dsh` routes) pass
+ * through without queueing. `dsh` enters local VRAM protection ONLY when the
+ * Daemon verified a loopback route in the catalog (`link === "api"`); never
+ * infer locality from provider name or model leaf name.
  */
 export function isLocalProtectedPiEndpoint(
   runtimeType: string | undefined,
@@ -84,6 +145,16 @@ export function isLocalProtectedPiEndpoint(
   localModels?: LocalModelsSnapshot,
   targetModel?: string,
 ): boolean {
+  if (runtimeType === "dsh") {
+    const effectiveTarget = resolveEffectiveDshTargetModel(models, targetModel);
+    if (!effectiveTarget || isExplicitCloudOrProxyDshModelId(effectiveTarget)) {
+      return false;
+    }
+    const matchedCatalog = models?.find((model) =>
+      matchesDshCatalogModel(model.id, effectiveTarget),
+    );
+    return matchedCatalog?.link === "api";
+  }
   if (runtimeType !== undefined && runtimeType !== "pi") {
     return false;
   }
@@ -173,6 +244,31 @@ export function endpointConcurrency(
   ) {
     return PASSTHROUGH_MODEL_QUEUE_CONCURRENCY;
   }
+  if (runtimeType === "dsh") {
+    const effectiveTarget = resolveEffectiveDshTargetModel(models, targetModel);
+    const matchedCatalog = effectiveTarget
+      ? models?.find((model) =>
+          matchesDshCatalogModel(model.id, effectiveTarget),
+        )
+      : undefined;
+    if (isValidConcurrency(matchedCatalog?.concurrency)) {
+      return pinnedLocalConcurrency(matchedCatalog.concurrency);
+    }
+    const matchedRow =
+      effectiveTarget && localModels?.available
+        ? localModels.models.find(
+            (row) =>
+              row.state === "loaded" &&
+              matchesDshLocalModelRow(row, effectiveTarget),
+          )
+        : undefined;
+    if (isValidConcurrency(matchedRow?.concurrency)) {
+      return pinnedLocalConcurrency(matchedRow.concurrency);
+    }
+    return apiInitialConcurrency === undefined
+      ? DEFAULT_API_MODEL_QUEUE_CONCURRENCY
+      : apiModelQueueConcurrency(apiInitialConcurrency);
+  }
   const targetIsLocal = isLocalPiModelId(targetModel);
   const localCatalog = models?.filter(
     (model) =>
@@ -260,27 +356,52 @@ export function endpointLocality(
   models: readonly LocalityModel[] | undefined,
   localModels?: LocalModelsSnapshot,
   targetModel?: string,
+  runtimeType?: string,
 ): EndpointLocality {
-  const model = targetModel
-    ? models?.find(
-        (entry) =>
-          entry.id === targetModel || sameLocalPiModel(entry.id, targetModel),
-      )
-    : (models?.find(({ isDefault }) => isDefault) ?? models?.[0]);
-  const modelId = model?.id ?? targetModel;
+  const effectiveDshTarget =
+    runtimeType === "dsh"
+      ? resolveEffectiveDshTargetModel(models, targetModel)
+      : undefined;
+  const model =
+    runtimeType === "dsh"
+      ? effectiveDshTarget
+        ? models?.find((entry) =>
+            matchesDshCatalogModel(entry.id, effectiveDshTarget),
+          )
+        : (models?.find(({ isDefault }) => isDefault) ?? models?.[0])
+      : targetModel
+        ? models?.find(
+            (entry) =>
+              entry.id === targetModel ||
+              sameLocalPiModel(entry.id, targetModel),
+          )
+        : (models?.find(({ isDefault }) => isDefault) ?? models?.[0]);
+  const modelId =
+    runtimeType === "dsh"
+      ? (effectiveDshTarget ?? model?.id ?? targetModel)
+      : (model?.id ?? targetModel);
+  const isLocalDsh =
+    runtimeType === "dsh" &&
+    !isExplicitCloudOrProxyDshModelId(modelId) &&
+    model?.link === "api";
   if (
     !localModels?.available ||
-    model?.link === "subscription" ||
-    isByokModelId(modelId)
+    (runtimeType === "dsh" && !isLocalDsh) ||
+    (!isLocalDsh && model?.link === "subscription") ||
+    isByokModelId(modelId) ||
+    (runtimeType === "dsh" && isExplicitCloudOrProxyDshModelId(modelId))
   ) {
     return { foregroundHoldMs: 0, modelIdentity: modelId };
   }
 
   const selected = localModels.models.find((row) =>
-    sameLocalPiModel(row.pi_model, modelId),
+    runtimeType === "dsh"
+      ? matchesDshLocalModelRow(row, modelId)
+      : sameLocalPiModel(row.pi_model, modelId),
   );
   if (
     !selected &&
+    !isLocalDsh &&
     managedPiModelSource(modelId) !== "local" &&
     !modelId?.startsWith("localmodels-library/")
   ) {

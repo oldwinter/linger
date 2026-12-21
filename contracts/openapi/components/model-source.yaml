@@ -31,7 +31,8 @@ components:
     ModelSourceRuntime:
       description: Agent runtime harness driving turns on the Computer.
       type: string
-      enum: [claude, codex, pi, antigravity, gemini, cursor, opencode, hermes]
+      enum:
+        [claude, codex, pi, antigravity, gemini, cursor, opencode, hermes, dsh]
       x-enum-varnames:
         [
           ModelSourceRuntimeClaude,
@@ -42,6 +43,7 @@ components:
           ModelSourceRuntimeCursor,
           ModelSourceRuntimeOpencode,
           ModelSourceRuntimeHermes,
+          ModelSourceRuntimeDsh,
         ]
     ByokUrlPath:
       description: >-

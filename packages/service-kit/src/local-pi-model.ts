@@ -254,11 +254,80 @@ function pickPreferred<T extends LocalPiRuntimeModelCandidate>(
   );
 }
 
+const DSH_LEGACY_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  "deepseek-v4-flash": "deepseek-flash",
+};
+
+const DSH_DEFAULT_PROVIDER_ID = "deepseek-official";
+
+function decodeDshModelPair(
+  modelId: string | null | undefined,
+): { readonly provider: string; readonly model: string } | undefined {
+  const trimmed = modelId?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "dsh-default") return undefined;
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === "string" &&
+        typeof parsed[1] === "string"
+      ) {
+        const provider = parsed[0].trim();
+        const model = parsed[1].trim();
+        if (provider && model) {
+          return { provider, model };
+        }
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash > 0 && slash < trimmed.length - 1) {
+    const provider = trimmed.slice(0, slash).trim();
+    const model = trimmed.slice(slash + 1).trim();
+    if (provider && model) {
+      return { provider, model };
+    }
+  }
+  return undefined;
+}
+
+function normalizeDshLegacyLeaf(model: string): string {
+  const trimmed = model.trim();
+  const mapped = DSH_LEGACY_MODEL_ALIASES[trimmed.toLowerCase()];
+  return mapped ?? trimmed;
+}
+
+/**
+ * Canonicalizes a DeepSeek Harness (`dsh`) model selector (`provider/model`,
+ * ACP JSON pair `["provider","model"]`, or bare model leaf) and maps legacy
+ * aliases such as `deepseek-v4-flash` to `deepseek-flash` so admission matches
+ * the Daemon's ACP resolver.
+ */
+export function normalizeDshModelId(
+  modelId: string | null | undefined,
+): string {
+  const trimmed = modelId?.trim() ?? "";
+  if (!trimmed) return "";
+  if (trimmed.toLowerCase() === "dsh-default") return "dsh-default";
+  const pair = decodeDshModelPair(trimmed);
+  if (pair) {
+    return `${pair.provider.toLowerCase()}/${normalizeDshLegacyLeaf(pair.model).toLowerCase()}`;
+  }
+  return normalizeDshLegacyLeaf(trimmed).toLowerCase();
+}
+
 /**
  * Resolves a configured model selector against a Runtime's discovered models,
- * handling `<runtimeType>-default` and pre-direct-Pi local/BYOK Pi selectors
- * (`localmodels-library/localmodels-lib-*`, `localmodels/localmodels-agent`,
- * `localmodels/localmodels-byok`, `localmodels-byok`).
+ * handling `<runtimeType>-default`, DeepSeek Harness (`dsh`) JSON-pair/legacy
+ * alias normalization (`deepseek-v4-flash` <-> `deepseek-flash`), and
+ * pre-direct-Pi local/BYOK Pi selectors (`localmodels-library/localmodels-lib-*`,
+ * `localmodels/localmodels-agent`, `localmodels/localmodels-byok`,
+ * `localmodels-byok`).
  */
 export function findRuntimeModelMatch<T extends LocalPiRuntimeModelCandidate>(
   models: readonly T[] | undefined,
@@ -270,6 +339,32 @@ export function findRuntimeModelMatch<T extends LocalPiRuntimeModelCandidate>(
   if (exact) return exact;
   if (modelId === `${runtimeType}-default`) {
     return pickPreferred(models);
+  }
+  if (runtimeType === "dsh") {
+    const reqPair = decodeDshModelPair(modelId);
+    const reqNormalized = normalizeDshModelId(modelId);
+    if (!reqNormalized) return undefined;
+    const byNormalized = models.find(
+      ({ id }) => normalizeDshModelId(id) === reqNormalized,
+    );
+    if (byNormalized) return byNormalized;
+    if (!reqPair) {
+      const leafMatches = models.filter(({ id }) => {
+        const candidatePair = decodeDshModelPair(id);
+        const leaf = candidatePair
+          ? normalizeDshLegacyLeaf(candidatePair.model).toLowerCase()
+          : normalizeDshLegacyLeaf(id).toLowerCase();
+        return leaf === reqNormalized;
+      });
+      const official = leafMatches.find(
+        ({ id }) =>
+          decodeDshModelPair(id)?.provider.toLowerCase() ===
+          DSH_DEFAULT_PROVIDER_ID,
+      );
+      if (official) return official;
+      if (leafMatches.length === 1) return leafMatches[0];
+    }
+    return undefined;
   }
   if (runtimeType !== "pi") {
     return undefined;
