@@ -2877,8 +2877,9 @@ export class RunLoop {
    * it. Because activity classification inspects shell text for display and can
    * miss compound scripts or decision cards, TeamHub confirms whether a visible
    * reply landed before failing the Run unless the Stop hook already confirmed
-   * delivery. An explicitly declined send needs positive confirmation even
-   * after a progress write. After the Stop hook blocked without a refusal, a
+   * delivery. An explicitly declined send or native write needs positive
+   * confirmation even after a progress write. After the Stop hook blocked
+   * without a refusal or native write, a
    * delivered write may still be only a --continuing acknowledgement, so
    * TeamHub is asked too; only its definite answer fails the Run then. Task
    * Runs report through their final response and keep it.
@@ -2902,7 +2903,9 @@ export class RunLoop {
       !stopHook.replyConfirmed &&
       !suspectedUndelivered &&
       (replyDelivery.replyNotSent ||
-        (replyDelivery.awaitingHuman && replyDelivery.messageWriteDeclined));
+        (replyDelivery.awaitingHuman &&
+          (replyDelivery.messageWriteDeclined ||
+            replyDelivery.requiresReplyConfirmation)));
     const blockedUnconfirmed =
       roomRun &&
       stopHook.blocked &&
@@ -2917,7 +2920,8 @@ export class RunLoop {
         confirmedReplied = await this.#state.hasLocalRunReplied(
           runId,
           this.#terminalRecoveryStop.signal,
-          ...(replyDelivery.messageWriteDeclined
+          ...(replyDelivery.messageWriteDeclined ||
+          replyDelivery.requiresReplyConfirmation
             ? [awaitedReplyInboxIds(execution.observedMessages)]
             : []),
         );
@@ -2934,6 +2938,7 @@ export class RunLoop {
       (stopHook.replyConfirmed ||
         confirmedReplied ||
         (!replyDelivery.messageWriteDeclined &&
+          !replyDelivery.requiresReplyConfirmation &&
           replyDelivery.counts().deliveredMessageWrites > 0)) &&
       !checkedNotReplied
     ) {

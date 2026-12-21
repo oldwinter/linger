@@ -224,6 +224,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 			return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, prepErr.Error(), "cli_run_context", preAdmissionFailureReason(prepErr, "prepare_failed")))
 		}
 	}
+	spec.Communication = preparedCLI.Communication
 	acceptedAppendStartedAt := time.Now()
 	accepted, err := d.ledger.Append(ctx, identity, operationAcceptedEvent(command))
 	acceptedAppendMs := time.Since(acceptedAppendStartedAt).Milliseconds()

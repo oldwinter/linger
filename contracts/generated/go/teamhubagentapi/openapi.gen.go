@@ -2249,6 +2249,69 @@ func (e AgentRoutineWeekday) Valid() bool {
 	}
 }
 
+// Defines values for AgentRunCommunicationRequestAction.
+const (
+	AgentRunCommunicationRequestActionDecision AgentRunCommunicationRequestAction = "decision"
+	AgentRunCommunicationRequestActionProgress AgentRunCommunicationRequestAction = "progress"
+	AgentRunCommunicationRequestActionReply    AgentRunCommunicationRequestAction = "reply"
+	AgentRunCommunicationRequestActionStatus   AgentRunCommunicationRequestAction = "status"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunCommunicationRequestAction enum.
+func (e AgentRunCommunicationRequestAction) Valid() bool {
+	switch e {
+	case AgentRunCommunicationRequestActionDecision:
+		return true
+	case AgentRunCommunicationRequestActionProgress:
+		return true
+	case AgentRunCommunicationRequestActionReply:
+		return true
+	case AgentRunCommunicationRequestActionStatus:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRunCommunicationRequestReceipt.
+const (
+	AgentRunCommunicationRequestReceiptDecision AgentRunCommunicationRequestReceipt = "decision"
+	AgentRunCommunicationRequestReceiptProgress AgentRunCommunicationRequestReceipt = "progress"
+	AgentRunCommunicationRequestReceiptReply    AgentRunCommunicationRequestReceipt = "reply"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunCommunicationRequestReceipt enum.
+func (e AgentRunCommunicationRequestReceipt) Valid() bool {
+	switch e {
+	case AgentRunCommunicationRequestReceiptDecision:
+		return true
+	case AgentRunCommunicationRequestReceiptProgress:
+		return true
+	case AgentRunCommunicationRequestReceiptReply:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRunCommunicationResponseState.
+const (
+	Confirmed AgentRunCommunicationResponseState = "confirmed"
+	Unknown   AgentRunCommunicationResponseState = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunCommunicationResponseState enum.
+func (e AgentRunCommunicationResponseState) Valid() bool {
+	switch e {
+	case Confirmed:
+		return true
+	case Unknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentSendDirectMessageRequestHandoffState.
 const (
 	AgentSendDirectMessageRequestHandoffStateCompleted      AgentSendDirectMessageRequestHandoffState = "completed"
@@ -10116,6 +10179,31 @@ type AgentRoutineWebhookSummary struct {
 // AgentRoutineWeekday defines model for AgentRoutineWeekday.
 type AgentRoutineWeekday string
 
+// AgentRunCommunicationRequest defines model for AgentRunCommunicationRequest.
+type AgentRunCommunicationRequest struct {
+	Action AgentRunCommunicationRequestAction `json:"action"`
+
+	// Digest SHA-256 of the canonical JSON request, for receipt confirmation only.
+	Digest  *string                              `json:"digest,omitempty"`
+	Options *[]string                            `json:"options,omitempty"`
+	Receipt *AgentRunCommunicationRequestReceipt `json:"receipt,omitempty"`
+	Text    *string                              `json:"text,omitempty"`
+}
+
+// AgentRunCommunicationRequestAction defines model for AgentRunCommunicationRequest.Action.
+type AgentRunCommunicationRequestAction string
+
+// AgentRunCommunicationRequestReceipt defines model for AgentRunCommunicationRequest.Receipt.
+type AgentRunCommunicationRequestReceipt string
+
+// AgentRunCommunicationResponse defines model for AgentRunCommunicationResponse.
+type AgentRunCommunicationResponse struct {
+	State AgentRunCommunicationResponseState `json:"state"`
+}
+
+// AgentRunCommunicationResponseState defines model for AgentRunCommunicationResponse.State.
+type AgentRunCommunicationResponseState string
+
 // AgentSearchAppToolsRequest defines model for AgentSearchAppToolsRequest.
 type AgentSearchAppToolsRequest struct {
 	AppKey       *string `json:"app_key,omitempty"`
@@ -14470,6 +14558,12 @@ type GetAgentMagpieStatusParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
+// CommunicateAgentRunParams defines parameters for CommunicateAgentRun.
+type CommunicateAgentRunParams struct {
+	// XTeamHubRunGrant Private capability obtained during the authenticated Daemon token exchange.
+	XTeamHubRunGrant *string `json:"X-TeamHub-Run-Grant,omitempty"`
+}
+
 // GetAgentStudioSnapshotParams defines parameters for GetAgentStudioSnapshot.
 type GetAgentStudioSnapshotParams struct {
 	Redact *bool `form:"redact,omitempty" json:"redact,omitempty"`
@@ -14898,6 +14992,9 @@ type UpsertAgentWatchPrRoutineJSONRequestBody = AgentWatchPrRoutineRequest
 
 // StopAgentWatchPrRoutineJSONRequestBody defines body for StopAgentWatchPrRoutine for application/json ContentType.
 type StopAgentWatchPrRoutineJSONRequestBody = AgentStopWatchPrRoutineRequest
+
+// CommunicateAgentRunJSONRequestBody defines body for CommunicateAgentRun for application/json ContentType.
+type CommunicateAgentRunJSONRequestBody = AgentRunCommunicationRequest
 
 // CompareAgentSideChatJSONRequestBody defines body for CompareAgentSideChat for application/json ContentType.
 type CompareAgentSideChatJSONRequestBody = AgentSideChatCompareRequest

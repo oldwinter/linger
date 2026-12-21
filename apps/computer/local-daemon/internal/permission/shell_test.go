@@ -70,6 +70,74 @@ func TestShellAllowsTeamHubCommandsWithLocalStepsInTheWorkspace(t *testing.T) {
 	}
 }
 
+func TestIsTeamHubMessageWriteCommandScopesDeclinedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{command: "teamhub message send --content done", want: true},
+		{command: "teamhub message ask-user --title Pick", want: true},
+		{command: "teamhub message card --title Pick", want: true},
+		{command: "teamhub message sequence --file steps.json", want: true},
+		{command: "teamhub message emoji --emoji wave", want: true},
+		{command: "teamhub message pin --id msg_1", want: true},
+		{command: "teamhub message unpin --id msg_1", want: true},
+		{command: "teamhub --json --profile work message send --content done", want: true},
+		{command: "/path/to/teamhub.cmd --json message card --title Pick", want: true},
+		{command: `/bin/zsh -lc 'teamhub message card --content "! $ x ` + "`id`" + `"'`, want: true},
+		{command: `powershell -NoProfile -Command "teamhub.exe --json message sequence --file steps.json"`, want: true},
+		{command: "powershell -NoProfile -Command \"$body = @'\nmessage body\n'@; teamhub message send --content $body\"", want: true},
+		{command: "$res = teamhub message send --content done", want: true},
+		{command: "cd repo; $res = teamhub message send --content done", want: true},
+		{command: `powershell -NoProfile -Command "cd repo; $res = teamhub message send --content done"`, want: true},
+		{command: "$res=teamhub message send --content done", want: true},
+		{command: `/bin/zsh -lc "cd $WORKDIR && teamhub message send --content done"`, want: true},
+		{command: "env -i teamhub message send --content done", want: true},
+		{command: "env -- teamhub message send --content done", want: true},
+		{command: "env --chdir=/tmp teamhub message send --content done", want: true},
+		{command: "env -u HOME teamhub message send --content done", want: true},
+		{command: "env -C /tmp teamhub message send --content done", want: true},
+		{command: "echo pwd && teamhub message direct --content done", want: true},
+		{command: "cat > README.md <<'EOF'\nteamhub message send --content done\nEOF", want: false},
+		{command: `echo "usage: \"; teamhub message send --content hi"`, want: false},
+		{command: "$CAT > README.md <<'EOF'\nk=v\nteamhub message send --content done\nEOF", want: false},
+		{command: `$ECHO --mode=raw "usage: \"; teamhub message send --content hi"`, want: false},
+		{command: "teamhub message read", want: false},
+		{command: "teamhub message pins", want: false},
+		{command: "teamhub message react --id msg_1", want: false},
+		{command: "teamhub message unreact --id msg_1", want: false},
+		{command: "git push origin main", want: false},
+		{command: "rm -rf build && curl https://example.com", want: false},
+		{command: `echo 'teamhub message send'`, want: false},
+	} {
+		if got := IsTeamHubMessageWriteCommand(tc.command); got != tc.want {
+			t.Errorf("IsTeamHubMessageWriteCommand(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestIsTeamHubMessageWriteArgvPreservesElementBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want bool
+	}{
+		{name: "windows path with spaces", argv: []string{`C:\Program Files\Linger\teamhub.cmd`, "message", "send", "--content", "rejected"}, want: true},
+		{name: "direct argv", argv: []string{"teamhub", "--json", "message", "card", "--title", "Pick"}, want: true},
+		{name: "posix wrapper script text", argv: []string{"/bin/zsh", "-lc", "echo 'hint; teamhub message send --content done'"}, want: false},
+		{name: "posix wrapper escaped quote", argv: []string{"/bin/zsh", "-lc", `echo "usage: \"; teamhub message send --content hi"`}, want: false},
+		{name: "posix wrapper write", argv: []string{"/bin/zsh", "-lc", "teamhub message send --content done"}, want: true},
+		{name: "powershell wrapper assignment", argv: []string{"powershell", "-NoProfile", "-Command", "$res = teamhub message send --content done"}, want: true},
+		{name: "unrelated argv", argv: []string{"git", "push", "origin", "main"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsTeamHubMessageWriteArgv(tc.argv); got != tc.want {
+				t.Fatalf("IsTeamHubMessageWriteArgv(%q) = %v, want %v", tc.argv, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestShellRunsAConfirmedCommandAloneBeforeAnyReview(t *testing.T) {
 	workspace, _ := shellWorkspace(t)
 	for command, confirm := range map[string]string{

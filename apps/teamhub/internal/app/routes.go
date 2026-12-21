@@ -140,6 +140,12 @@ func bindParams(c *gin.Context, params reflect.Value) error {
 			}
 			continue
 		}
+		// Optional headers may be validated by the handler from the raw header
+		// values. This keeps authentication ahead of action-specific validation
+		// when a caller omits or repeats a capability header.
+		if len(values) != 1 && !required {
+			continue
+		}
 		if len(values) != 1 {
 			return fmt.Errorf("Expected one value for %s, got %d", name, len(values))
 		}

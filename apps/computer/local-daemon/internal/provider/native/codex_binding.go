@@ -288,6 +288,13 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 		params["model"] = spec.Model
 	}
 	if method == "thread/start" {
+		if op.supportsRunTools() {
+			params["dynamicTools"] = runToolSpecs()
+			// The common Room prompt describes delivery through the CLI.
+			// Advertise this exception only alongside the negotiated tools.
+			guide, _ := params["developerInstructions"].(string)
+			params["developerInstructions"] = codexJoinSections(guide, runToolInstructions)
+		}
 		params["experimentalRawEvents"] = false
 		params["persistExtendedHistory"] = true
 		if spec.PrepareOnly {

@@ -21,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runcommunication"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -35,7 +36,8 @@ const reasoningFlushDelay = 1500 * time.Millisecond
 
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
-	OnAntigravityCredentialPinned func(string) `json:"-"`
+	Communication                 *runcommunication.Client `json:"-"`
+	OnAntigravityCredentialPinned func(string)             `json:"-"`
 
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
@@ -1085,6 +1087,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			runtimeHomePath = runtimeHome.Path
 		}
 		runSpec := native.RunSpec{
+			Communication:         spec.Communication,
+			CodexVersion:          spec.CodexVersion,
 			HumanInteraction:      questions,
 			WaitingForHuman:       spec.WaitingForHuman,
 			PermissionReviewer:    reviewer,

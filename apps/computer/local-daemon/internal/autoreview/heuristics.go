@@ -150,6 +150,9 @@ func canonicalHost(host string) string {
 // ExtractTargetDomain inspects EvalRequest fields and tool JSON/command arguments
 // to find the primary external domain or connector service being targeted.
 func ExtractTargetDomain(req EvalRequest) string {
+	if toolpermission.IsTeamHubRunCommunicationTool(req.Tool) {
+		return ""
+	}
 	if d := NormalizeDomain(req.TargetDomain); d != "" {
 		return d
 	}
@@ -202,6 +205,11 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 	toolLower := strings.ToLower(strings.TrimSpace(req.Tool))
 	domain := ExtractTargetDomain(req)
 	combinedInput := strings.TrimSpace(req.Command + "\n" + req.Input + "\n" + req.TargetName)
+
+	if surface == "connected_app" && strings.TrimSpace(req.Command) == "" &&
+		toolpermission.IsTeamHubRunCommunicationTool(toolLower) {
+		return classifyNativeTeamHubRunCommunication(toolLower)
+	}
 
 	switch surface {
 	case "connected_app":
@@ -447,6 +455,26 @@ func collectConnectedAppInnerSlugs(node any, out *[]string) {
 				collectConnectedAppInnerSlugs(elem, out)
 			}
 		}
+	}
+}
+
+func classifyNativeTeamHubRunCommunication(toolLower string) ActionClassification {
+	category := "connected_app.teamhub_run"
+	reason := "teamhub_run_communication"
+	rationale := "Native TeamHub Run communication is scoped to the current Room and signed Run capability."
+	if toolLower == "teamhub_run_status" {
+		category = "connected_app.read"
+		reason = "connected_app_read"
+		rationale = "Native TeamHub Run receipt lookup is read-only."
+	}
+	return ActionClassification{
+		Surface:         "connected_app",
+		ActionCategory:  category,
+		RiskTier:        RiskLow,
+		TargetDomain:    "",
+		ReasonCode:      reason,
+		Rationale:       rationale,
+		DefaultDecision: DecisionAllow,
 	}
 }
 

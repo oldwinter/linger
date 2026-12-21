@@ -164,6 +164,13 @@ func (a *App) exchangeAgentRunToken(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
+	if versions := c.Request.Header.Values("X-TeamHub-Run-Communication"); len(versions) == 1 && versions[0] == "v1" &&
+		issued.ContextKind == "room" && issued.PolicyMode == agentcredential.PolicyModeDefault && !issued.ExternalNonOwner {
+		if grant := agentcredential.IssueCommunicationGrant(ctx, issued.AccessToken, a.permissionReviewEnabled()); grant != "" {
+			c.Header("X-TeamHub-Run-Communication", "v1")
+			c.Header("X-TeamHub-Run-Grant", grant)
+		}
+	}
 	c.JSON(http.StatusCreated, issued)
 }
 

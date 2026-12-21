@@ -100,7 +100,11 @@ export interface EmptyTurnRecoveryCandidate {
   readonly aborted: boolean;
   readonly replyDelivery: Pick<
     ReplyDelivery,
-    "awaitingHuman" | "replyUndelivered" | "messageWriteDeclined" | "counts"
+    | "awaitingHuman"
+    | "replyUndelivered"
+    | "messageWriteDeclined"
+    | "requiresReplyConfirmation"
+    | "counts"
   >;
   readonly observedMessages: readonly Message[];
   readonly stopHook: {
@@ -132,6 +136,7 @@ export function isEmptyTurnRecoveryCandidate(
   if (input.contextKind === "meta") {
     if (input.stopHook.replyConfirmed || input.stopHook.blocked) return false;
     if (input.replyDelivery.messageWriteDeclined) return false;
+    if (input.replyDelivery.requiresReplyConfirmation) return false;
     if (input.replyDelivery.replyUndelivered) return false;
     if (input.replyDelivery.counts().deliveredMessageWrites > 0) return false;
   }
@@ -201,7 +206,11 @@ export interface EmptyTurnRecoveryAttempt {
   readonly signal: AbortSignal;
   readonly replyDelivery: Pick<
     ReplyDelivery,
-    "awaitingHuman" | "replyUndelivered" | "messageWriteDeclined" | "counts"
+    | "awaitingHuman"
+    | "replyUndelivered"
+    | "messageWriteDeclined"
+    | "requiresReplyConfirmation"
+    | "counts"
   >;
   readonly observedMessages: readonly Message[];
   readonly stopHook: { replyConfirmed: boolean; readonly blocked: boolean };
@@ -291,7 +300,11 @@ export async function attemptEmptyTurnRecovery(
   const completedAt = performance.now();
   await attempt.settleStatusEvents();
   attempt.signal.throwIfAborted();
-  if (contextKind === "meta" && attempt.replyDelivery.messageWriteDeclined) {
+  if (
+    contextKind === "meta" &&
+    (attempt.replyDelivery.messageWriteDeclined ||
+      attempt.replyDelivery.requiresReplyConfirmation)
+  ) {
     return {
       finalResponse: isStructuredNoReply(recoveredResponse)
         ? ""

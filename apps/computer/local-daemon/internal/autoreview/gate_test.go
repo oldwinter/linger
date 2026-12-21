@@ -563,6 +563,57 @@ func TestGateHardeningHighRiskSnakeCaseAskOverrideRequireLocalModelAndProxyNil(t
 	})
 }
 
+func TestClassifyNativeTeamHubRunCommunicationWithoutOutboundBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		tool     string
+		category string
+	}{
+		{tool: "teamhub_run_status", category: "connected_app.read"},
+		{tool: "teamhub_run_reply", category: "connected_app.teamhub_run"},
+		{tool: "teamhub_run_progress", category: "connected_app.teamhub_run"},
+		{tool: "teamhub_run_decision", category: "connected_app.teamhub_run"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tc.tool, Input: `{"text":"Room update"}`})
+			if class.ActionCategory != tc.category || class.RiskTier != RiskLow || class.DefaultDecision != DecisionAllow || class.TargetDomain != "" {
+				t.Fatalf("ClassifyAction(%s) = %+v, want %s/low/allow with no target", tc.tool, class, tc.category)
+			}
+			if class.IrreversibleBoundary != BoundaryNone {
+				t.Fatalf("ClassifyAction(%s) crossed irreversible boundary %q", tc.tool, class.IrreversibleBoundary)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name     string
+		command  string
+		boundary IrreversibleBoundary
+	}{
+		{name: "outbound CLI action", command: "teamhub mail send --action teamhub_run_reply", boundary: BoundaryOutboundSend},
+		{name: "security CLI action", command: "teamhub connectors revoke --action teamhub_run_status", boundary: BoundarySecurityPolicyMutation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "shell", Tool: "bash", Command: tc.command})
+			if class.IrreversibleBoundary != tc.boundary || class.DefaultDecision != DecisionAsk {
+				t.Fatalf("ClassifyAction(%q) = %+v, want boundary %q and ask", tc.command, class, tc.boundary)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		tool string
+		text string
+	}{
+		{tool: "teamhub_run_reply", text: "Please complete checkout billing through Stripe before delete review"},
+		{tool: "teamhub_run_progress", text: "Delete the old billing record after Stripe checkout"},
+	} {
+		t.Run(tc.tool+" body", func(t *testing.T) {
+			class := ClassifyAction(EvalRequest{Surface: "connected_app", Tool: tc.tool, Input: `{"text":"` + tc.text + `"}`})
+			if class.ActionCategory != "connected_app.teamhub_run" || class.RiskTier != RiskLow || class.DefaultDecision != DecisionAllow {
+				t.Fatalf("ClassifyAction(%s body) = %+v, want native low-risk allow", tc.tool, class)
+			}
+		})
+	}
+}
+
 func TestOutboundCircuitBreakerOverflowCapAndHardBucketLimit1511(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	breaker := NewOutboundCircuitBreaker(CircuitBreakerConfig{

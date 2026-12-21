@@ -68,6 +68,28 @@ const writeEvents = (id: string, outcome?: RunActivityOutcome): RunEvent[] => [
 ];
 
 describe("ReplyDelivery", () => {
+  it.each([
+    ["teamhub_run_status", "status", false],
+    ["teamhub_run_reply", "progress", false],
+    ["exec_command", "reply", false],
+    ["teamhub_run_decision", "decision", true],
+    ["teamhub_run_progress", "progress", true],
+    ["teamhub_run_reply", "reply", true],
+  ] as const)(
+    "requires a terminal check only for matching native writes (%s, %s)",
+    (toolName, action, expected) => {
+      const delivery = new ReplyDelivery();
+      delivery.observe({
+        type: "tool.called",
+        callId: "call",
+        toolName,
+        input: { run_communication_action: action },
+      });
+      expect(delivery.requiresReplyConfirmation).toBe(expected);
+      expect(delivery.counts().deliveredMessageWrites).toBe(0);
+    },
+  );
+
   it("only offers a draft on an active fresh Pi chat without steers, writes or delegations", () => {
     const messages = [humanMention()];
     const event = {

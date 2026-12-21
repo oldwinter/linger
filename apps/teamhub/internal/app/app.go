@@ -76,6 +76,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/restartresume"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomdocument"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/runcommunication"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskdelegation"
@@ -225,6 +226,7 @@ type App struct {
 	agentDocumentComments          *agentdocument.CommentTool
 	agentDocumentSemanticMutations agentDocumentSemanticService
 	agentSendMessages              agentSendMessageService
+	runCommunication               *runcommunication.Service
 	agentCreationApprovals         agentCreationApprovalService
 	taskDelegation                 *taskdelegation.Service
 	agentConnectedApps             *agentconnectedapps.Service
@@ -953,6 +955,7 @@ func (a *App) registerAgentTools(cfg config.Config, deps Deps, agentAuthorizatio
 	a.agentRoomHandoffs = agentroomhandoff.New(a.pool, agentAuthorization)
 	messageSender := agentsendmessage.New(a.pool, agentAuthorization, a.documents, a.artifacts)
 	a.agentSendMessages = messageSender
+	a.runCommunication = &runcommunication.Service{Pool: a.pool, Auth: agentAuthorization, Messages: messageSender, Cards: a.typedCards}
 	a.registerPermissionReview(cfg.PermissionReview, models, deps.PermissionJudge)
 	a.agentCreationApprovals = agentcreationapproval.New(a.pool, agentAuthorization, a.typedCards)
 	a.taskDelegation = taskdelegation.New(a.pool, agentAuthorization)

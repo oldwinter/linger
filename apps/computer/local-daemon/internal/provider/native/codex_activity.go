@@ -3,6 +3,8 @@ package native
 import (
 	"bytes"
 	"encoding/json"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 // codexCommandActivity classifies a started commandExecution from Codex's
@@ -68,11 +70,37 @@ func codexAddInput(input map[string]any, key string, value any) {
 	}
 }
 
-// codexJSONString is raw as a string, or empty when it is not one.
+// codexJSONString accepts a JSON string and returns empty for other shapes.
 func codexJSONString(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
 	var text string
-	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &text) != nil {
+	if json.Unmarshal(raw, &text) != nil {
 		return ""
 	}
 	return text
+}
+
+func codexCommandIsTeamHubMessageWrite(raw json.RawMessage) bool {
+	var value any
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	switch typed := value.(type) {
+	case string:
+		return permission.IsTeamHubMessageWriteCommand(typed)
+	case []any:
+		argv := make([]string, len(typed))
+		for index, item := range typed {
+			word, ok := item.(string)
+			if !ok {
+				return false
+			}
+			argv[index] = word
+		}
+		return permission.IsTeamHubMessageWriteArgv(argv)
+	default:
+		return false
+	}
 }

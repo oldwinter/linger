@@ -148,6 +148,7 @@ function createSilentLogger(): {
 
 describe("RunLoop + room-reply-guard stop hook", () => {
   const declined = {
+    action: "reply",
     hook: true,
     progress: false,
     delivered: false,
@@ -162,9 +163,16 @@ describe("RunLoop + room-reply-guard stop hook", () => {
     { ...declined, progress: true, delivered: true },
     { ...declined, progress: true, delivered: null },
     { ...declined, delivered: true },
+    { ...declined, action: "reply", outcome: "failed" },
+    { ...declined, action: "reply", outcome: "failed", delivered: true },
+    { ...declined, action: "reply", outcome: "failed", delivered: null },
+    { ...declined, action: "decision", outcome: "failed", hook: false },
+    { ...declined, action: "progress", outcome: "succeeded", hook: false },
+    { ...declined, action: "progress", outcome: "succeeded", silent: true },
+    { ...declined, action: "reply", outcome: "succeeded", delivered: true },
   ] as const)(
-    "requests no retry after an explicit message-write refusal (hook=$hook, progress=$progress, delivered=$delivered, silent=$silent)",
-    async ({ hook, progress, delivered, outcome, silent }) => {
+    "checks delivery without replaying native writes (tool=$action, write=$outcome, hook=$hook, progress=$progress, delivered=$delivered, silent=$silent)",
+    async ({ action, hook, progress, delivered, outcome, silent }) => {
       const composed = composeContextFeatures({
         context: makeMetaContext(),
         features: [
@@ -186,19 +194,29 @@ describe("RunLoop + room-reply-guard stop hook", () => {
       const decisions: unknown[] = [];
       const provider = new StopHookFakeProvider(async (spec, emit) => {
         if (spec.toolFreeContinuation) return { finalResponse: "NO_REPLY" };
+        const toolName = `teamhub_run_${action}`;
         emit({
           type: "tool.called",
           callId: "send",
-          toolName: "exec_command",
-          input: {},
+          toolName,
+          input: { run_communication_action: action },
         });
         for (const activityId of progress ? ["progress", "send"] : ["send"]) {
           emit({
             type: "activity.started",
             activityId,
             kind: "message",
-            title: "exec_command",
+            title: toolName,
           });
+          if (outcome === "failed") {
+            emit({
+              type: "tool.returned",
+              callId: activityId,
+              toolName,
+              isError: true,
+              output: "unknown",
+            });
+          }
           emit({
             type: "activity.finished",
             activityId,
@@ -248,7 +266,13 @@ describe("RunLoop + room-reply-guard stop hook", () => {
       expect(state.getLocalRun(runId)?.terminal).toMatchObject(
         delivered
           ? { type: "succeeded" }
-          : { type: "failed", failure: { code: "reply_not_sent" } },
+          : {
+              type: "failed",
+              failure: {
+                code:
+                  outcome === "failed" ? "reply_undelivered" : "reply_not_sent",
+              },
+            },
       );
     },
   );

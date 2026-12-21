@@ -83,19 +83,22 @@ var (
 // codexOperation is one attempt of one Run attached to a process. Every
 // per-Operation fact lives here, so attaching resets it.
 type codexOperation struct {
-	proc      *codexProcess
-	spec      RunSpec
-	prompt    string
-	logger    *slog.Logger
-	taskID    string
-	attempt   int
-	startedAt time.Time
-	fresh     bool
-	reused    bool
-	reviewed  bool
-	bridge    *HumanInteractionBridge
-	mcpConfig json.RawMessage
-	mcpHash   string
+	runToolMu         sync.Mutex
+	runToolDenied     atomic.Bool
+	runWriteUncertain bool // guarded by runToolMu
+	proc              *codexProcess
+	spec              RunSpec
+	prompt            string
+	logger            *slog.Logger
+	taskID            string
+	attempt           int
+	startedAt         time.Time
+	fresh             bool
+	reused            bool
+	reviewed          bool
+	bridge            *HumanInteractionBridge
+	mcpConfig         json.RawMessage
+	mcpHash           string
 	// configDigest is the Daemon's projection of the Codex home this
 	// Operation runs with.
 	configDigest     string

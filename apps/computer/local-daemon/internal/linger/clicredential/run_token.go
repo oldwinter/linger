@@ -47,14 +47,16 @@ type RunTokenRequest struct {
 // TeamHub CLI profile metadata. It never exposes the Daemon's bootstrap
 // th_agent_* credential or private storage path.
 type IssuedRunToken struct {
-	AccessToken      string
-	RunID            string
-	ContextKind      string
-	ContextID        string
-	PolicyMode       string
-	ExternalNonOwner bool
-	ExpiresAt        time.Time
-	Profile          Profile
+	CommunicationStandard bool   `json:"-"`
+	CommunicationGrant    string `json:"-"`
+	AccessToken           string
+	RunID                 string
+	ContextKind           string
+	ContextID             string
+	PolicyMode            string
+	ExternalNonOwner      bool
+	ExpiresAt             time.Time
+	Profile               Profile
 }
 
 // RunTokenExchanger exchanges a Daemon-private bootstrap th_agent_* credential
@@ -151,6 +153,9 @@ func exchangeRunTokenHTTP(
 	httpReq.Header.Set("Authorization", "Bearer "+bootstrapToken)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
+	if req.ContextKind == "room" && req.PolicyMode == "default" {
+		httpReq.Header.Set("X-TeamHub-Run-Communication", "v1")
+	}
 	httpReq.Header.Set("X-TeamHub-Expected-Tenant-Id", profile.TenantID)
 	httpReq.Header.Set("X-TeamHub-Expected-Agent-Id", profile.AgentID)
 
@@ -208,7 +213,16 @@ func exchangeRunTokenHTTP(
 	if policyMode == "" {
 		policyMode = req.PolicyMode
 	}
+	var grant string
+	versions, grants := resp.Header.Values("X-TeamHub-Run-Communication"), resp.Header.Values("X-TeamHub-Run-Grant")
+	if len(versions) == 1 && versions[0] == "v1" && len(grants) == 1 && len(grants[0]) <= 2048 &&
+		(strings.HasPrefix(grants[0], "standard.") || strings.HasPrefix(grants[0], "review.")) &&
+		decoded.RunID == req.RunID && decoded.ContextKind == req.ContextKind && decoded.ContextID == req.ContextID &&
+		decoded.PolicyMode == req.PolicyMode && decoded.TenantID == req.TenantID && decoded.AgentID == req.AgentID {
+		grant = grants[0]
+	}
 	return IssuedRunToken{
+		CommunicationGrant: grant, CommunicationStandard: strings.HasPrefix(grant, "standard."),
 		AccessToken:      decoded.AccessToken,
 		RunID:            runID,
 		ContextKind:      contextKind,

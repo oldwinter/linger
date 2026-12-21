@@ -14,6 +14,7 @@ export class ReplyDelivery {
   #awaitingHuman = false;
   #draftBlocked = false;
   #messageWriteDeclined = false;
+  #nativeWrite = false;
   #failedWrites = 0;
   #deliveredWrites = 0;
   #failedReads = 0;
@@ -26,6 +27,20 @@ export class ReplyDelivery {
   observe(event: RunEvent): void {
     if (event.type === "tool.called") {
       this.#draftBlocked = true;
+      // The Daemon publishes only a typed action. A native write owns its
+      // receipt even if the HTTP response is lost. A command exit code and
+      // a receipt lookup are never evidence that a write was attempted.
+      if (isRecord(event.input)) {
+        const action = event.input.run_communication_action;
+        if (
+          (action === "reply" ||
+            action === "progress" ||
+            action === "decision") &&
+          event.toolName === `teamhub_run_${action}`
+        ) {
+          this.#nativeWrite = true;
+        }
+      }
       return;
     }
     if (event.type === "activity.started") {
@@ -58,6 +73,11 @@ export class ReplyDelivery {
   /** A refused write must not prompt another send or count as a failed command. */
   get messageWriteDeclined(): boolean {
     return this.#messageWriteDeclined;
+  }
+
+  /** Only TeamHub can confirm delivery. Do not request another send. */
+  get requiresReplyConfirmation(): boolean {
+    return this.#nativeWrite;
   }
 
   /**
@@ -259,12 +279,18 @@ export function stopHookInput(
   const messageWriteDeclined =
     active?.runId === execution.runId &&
     active.replyDelivery.messageWriteDeclined;
+  const requiresReplyConfirmation =
+    active?.runId === execution.runId &&
+    active.replyDelivery.requiresReplyConfirmation;
   return {
     runId: execution.runId,
     attempt: event.attempt,
     stopHookActive: event.stopHookActive,
     inputs: execution.observedMessages,
     ...(messageWriteDeclined ? { messageWriteDeclined: true as const } : {}),
+    ...(requiresReplyConfirmation
+      ? { requiresReplyConfirmation: true as const }
+      : {}),
     ...(canDraftRoomReply ? { canDraftRoomReply: true as const } : {}),
   };
 }

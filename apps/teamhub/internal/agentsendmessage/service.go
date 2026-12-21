@@ -47,6 +47,9 @@ var (
 )
 
 type Input struct {
+	// RunInbox is set only by the signed Run communication endpoint.
+	RunInbox        *agentauth.RunInbox
+	RunDigest       [sha256.Size]byte
 	Atomic          *AtomicInput
 	SourceInboxIDs  []string
 	InvocationID    string
@@ -195,7 +198,7 @@ func (s *Service) Send(
 			return Result{}, err
 		}
 		// Cancellation and steers lock the Run before its status Room.
-		if input.IfUnanswered {
+		if input.IfUnanswered || input.RunInbox != nil {
 			if err := queries.LockAgentLocalRunForVisibility(ctx, runClaim); err != nil {
 				return Result{}, err
 			}
@@ -212,15 +215,32 @@ func (s *Service) Send(
 		return Result{}, err
 	}
 
-	idempotencyKey := agentauth.IdempotencyKey(idempotencyOperation, normalized.invocationID)
-	if err := idempotency.Lock(ctx, tx, idempotency.AgentKey(authorization.AgentActorID, idempotencyOperation, idempotencyKey)); err != nil {
+	operation := idempotencyOperation
+	if input.RunInbox != nil {
+		current, err := agentauth.ResolveRunInbox(ctx, queries, authorization.Principal)
+		if err != nil {
+			return Result{}, err
+		}
+		action := "reply"
+		if input.Continues {
+			action = "progress"
+		}
+		if current != *input.RunInbox || current.InboxID != input.InboxID || current.SourceID != input.SourceMessageID ||
+			current.Invocation(action) != normalized.invocationID || authorization.ExternalAttribution.ExternalNonOwner {
+			return Result{}, ErrForbidden
+		}
+		operation = agentauth.RunMessageOperation
+		normalized.canonicalRequestHash = input.RunDigest
+	}
+	idempotencyKey := agentauth.IdempotencyKey(operation, normalized.invocationID)
+	if err := idempotency.Lock(ctx, tx, idempotency.AgentKey(authorization.AgentActorID, operation, idempotencyKey)); err != nil {
 		return Result{}, err
 	}
 	replayRecord, replayFound, err := lookupReplayRecord(
 		ctx,
 		tx,
 		authorization.AgentActorID,
-		idempotencyOperation,
+		operation,
 		idempotencyKey,
 		normalized.canonicalRequestHash[:],
 	)
@@ -268,6 +288,14 @@ func (s *Service) Send(
 	localRunID, err := messagecreation.ResolveRunClaim(ctx, queries, resolved.tenantID, resolved.author.ID, resolved.roomID)
 	if err != nil {
 		return Result{}, err
+	}
+	if bound := input.RunInbox; bound != nil {
+		if !localRunID.Valid || localRunID.String != bound.RunID || resolved.roomID != bound.RoomID {
+			return Result{}, ErrForbidden
+		}
+		if err := bound.RequireUnanswered(ctx, queries); err != nil {
+			return Result{}, err
+		}
 	}
 	if input.IfUnanswered {
 		if !localRunID.Valid {
@@ -348,7 +376,7 @@ func (s *Service) Send(
 	if err != nil {
 		return Result{}, err
 	}
-	if err := idempotency.Save(ctx, tx, idempotency.AgentKey(resolved.author.ID, idempotencyOperation, idempotencyKey),
+	if err := idempotency.Save(ctx, tx, idempotency.AgentKey(resolved.author.ID, operation, idempotencyKey),
 		normalized.canonicalRequestHash[:], idempotency.Record{
 			ResourceID: created.Message.ID, Status: http.StatusOK, Body: responseBody,
 			InvocationID: normalized.invocationID,
