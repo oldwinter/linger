@@ -2,6 +2,7 @@ package imchannel
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -35,4 +36,18 @@ func ValidateLingerXSelfHostedURL(raw string, allowPrivate, _ bool) error {
 		}
 	}
 	return nil
+}
+
+// NewLingerXSelfHostedHTTPClient binds DNS validation to the actual dial. The
+// transport resolves every address, dials only an address that passed policy,
+// and never follows a redirect to an unvalidated target.
+func NewLingerXSelfHostedHTTPClient(raw string, allowPrivate bool) (*http.Client, error) {
+	if err := ValidateLingerXSelfHostedURL(raw, allowPrivate, false); err != nil {
+		return nil, err
+	}
+	policy := netaddr.PolicyPublicOnly
+	if allowPrivate {
+		policy = netaddr.PolicyAllowPrivate
+	}
+	return netaddr.NewHTTPClient(netaddr.ClientOptions{Policy: policy}), nil
 }

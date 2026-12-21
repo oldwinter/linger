@@ -29,6 +29,7 @@ export function MattermostChannelCard({
   const t = useT();
   const [serverUrl, setServerUrl] = useState("");
   const [allowPrivate, setAllowPrivate] = useState(false);
+  const [allowPrivateTouched, setAllowPrivateTouched] = useState(false);
   const steps: readonly ChannelSetupStep[] = [
     { title: t(mm.guideStep1Title), description: t(mm.guideStep1Description) },
     { title: t(mm.guideStep2Title), description: t(mm.guideStep2Description) },
@@ -88,7 +89,11 @@ export function MattermostChannelCard({
       bindingErrorHint={(current, airgap) =>
         mattermostBindingErrorHint(current, t, airgap)
       }
-      config={{ allow_private_network: allowPrivate }}
+      config={
+        binding && !allowPrivateTouched
+          ? {}
+          : { allow_private_network: allowPrivate }
+      }
       configFields={
         <div className="flex flex-col gap-3">
           <label
@@ -108,7 +113,10 @@ export function MattermostChannelCard({
           <label className="flex items-start gap-2 text-xs text-muted-foreground">
             <input
               checked={allowPrivate}
-              onChange={(event) => setAllowPrivate(event.target.checked)}
+              onChange={(event) => {
+                setAllowPrivateTouched(true);
+                setAllowPrivate(event.target.checked);
+              }}
               type="checkbox"
             />{" "}
             <span>

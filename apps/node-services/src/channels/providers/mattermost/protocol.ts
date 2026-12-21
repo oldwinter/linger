@@ -1,4 +1,5 @@
 import type { ChannelCapabilities } from "../../adapter.js";
+import { splitCommonMarkMarkdown } from "../markdown.js";
 
 export const MATTERMOST_API_PREFIX = "/api/v4";
 export const MATTERMOST_MAX_TEXT_CHARS = 16_000;
@@ -51,6 +52,7 @@ export class MattermostApiError extends Error {
   readonly retryable: boolean;
   readonly confirmedNotSent: boolean;
   readonly ambiguousDelivery: boolean;
+  readonly intentCasConflict: boolean;
   constructor(params: {
     readonly path: string;
     readonly httpStatus: number;
@@ -58,9 +60,11 @@ export class MattermostApiError extends Error {
     readonly retryable?: boolean;
     readonly confirmedNotSent?: boolean;
     readonly ambiguousDelivery?: boolean;
+    readonly intentCasConflict?: boolean;
   }) {
+    const safePath = params.path.split(/[?#]/u, 1)[0] || "/";
     super(
-      `Mattermost ${params.path} failed (HTTP ${String(params.httpStatus)}): ${params.message}`,
+      `Mattermost ${safePath} failed (HTTP ${String(params.httpStatus)}): ${params.message}`,
     );
     this.name = "MattermostApiError";
     this.httpStatus = params.httpStatus;
@@ -73,6 +77,7 @@ export class MattermostApiError extends Error {
         params.httpStatus < 500 &&
         params.httpStatus !== 408);
     this.ambiguousDelivery = params.ambiguousDelivery ?? false;
+    this.intentCasConflict = params.intentCasConflict ?? false;
   }
 }
 
@@ -82,7 +87,7 @@ export class MattermostAmbiguousDeliveryError extends MattermostApiError {
       path,
       httpStatus: 0,
       message,
-      retryable: true,
+      retryable: false,
       confirmedNotSent: false,
       ambiguousDelivery: true,
     });
@@ -98,6 +103,28 @@ export class MattermostPreSendBlockedError extends Error {
   }
 }
 
+export class MattermostPermanentError extends Error {
+  readonly errorCode: string;
+  constructor(errorCode: string, message: string) {
+    super(message);
+    this.name = "MattermostPermanentError";
+    this.errorCode = errorCode;
+  }
+}
+
+export class MattermostIntentCasConflictError extends MattermostApiError {
+  constructor(path: string) {
+    super({
+      path,
+      httpStatus: 409,
+      message: "Mattermost retry authorization could not be released.",
+      confirmedNotSent: false,
+      intentCasConflict: true,
+    });
+    this.name = "MattermostIntentCasConflictError";
+  }
+}
+
 export function redactMattermostToken(value: string, token: string): string {
   return value
     .split(token)
@@ -108,33 +135,7 @@ export function splitMattermostMarkdown(
   text: string,
   maxChars = MATTERMOST_MAX_TEXT_CHARS,
 ): readonly string[] {
-  if (text.length <= maxChars) return [text];
-  const out: string[] = [];
-  let rest = text;
-  let fence: string | undefined;
-  while (rest.length > maxChars) {
-    const cut = Math.max(
-      1,
-      rest.lastIndexOf("\n", maxChars) > maxChars / 2
-        ? rest.lastIndexOf("\n", maxChars)
-        : rest.lastIndexOf(" ", maxChars) > maxChars / 2
-          ? rest.lastIndexOf(" ", maxChars)
-          : maxChars,
-    );
-    let chunk = rest.slice(0, cut).trimEnd();
-    rest = rest.slice(cut).trimStart();
-    for (const line of chunk.split("\n")) {
-      const match = /^\s*(`{3,}|~{3,})/u.exec(line);
-      if (!match) continue;
-      if (fence && match[1]!.startsWith(fence[0]!)) fence = undefined;
-      else if (!fence) fence = match[1]!;
-    }
-    if (fence) chunk += `\n${fence}`;
-    out.push(chunk);
-    if (fence) rest = `${fence}\n${rest}`;
-  }
-  if (rest) out.push(rest);
-  return out;
+  return splitCommonMarkMarkdown(text, maxChars);
 }
 
 export function extractMattermostPairingCode(text: string): string | undefined {

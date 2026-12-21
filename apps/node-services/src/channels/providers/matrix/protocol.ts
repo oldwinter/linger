@@ -1,4 +1,5 @@
 import type { ChannelCapabilities } from "../../adapter.js";
+import { splitCommonMarkMarkdown } from "../markdown.js";
 
 export const MATRIX_API_PREFIX = "/_matrix/client/v3";
 export const MATRIX_MEDIA_PREFIX = "/_matrix/media/v3";
@@ -32,6 +33,7 @@ export interface MatrixRoomEvent {
 
 export interface MatrixSyncResponse {
   readonly next_batch?: string;
+  readonly account_data?: { readonly events?: readonly MatrixRoomEvent[] };
   readonly rooms?: {
     readonly join?: Record<
       string,
@@ -57,6 +59,7 @@ export class MatrixApiError extends Error {
   readonly retryable: boolean;
   readonly confirmedNotSent: boolean;
   readonly ambiguousDelivery: boolean;
+  readonly intentCasConflict: boolean;
 
   constructor(params: {
     readonly path: string;
@@ -66,9 +69,11 @@ export class MatrixApiError extends Error {
     readonly retryable?: boolean;
     readonly confirmedNotSent?: boolean;
     readonly ambiguousDelivery?: boolean;
+    readonly intentCasConflict?: boolean;
   }) {
+    const safePath = params.path.split(/[?#]/u, 1)[0] || "/";
     super(
-      `Matrix ${params.path} failed (HTTP ${String(params.httpStatus)}): ${params.message}`,
+      `Matrix ${safePath} failed (HTTP ${String(params.httpStatus)}): ${params.message}`,
     );
     this.name = "MatrixApiError";
     this.httpStatus = params.httpStatus;
@@ -82,6 +87,7 @@ export class MatrixApiError extends Error {
         params.httpStatus < 500 &&
         params.httpStatus !== 408);
     this.ambiguousDelivery = params.ambiguousDelivery ?? false;
+    this.intentCasConflict = params.intentCasConflict ?? false;
   }
 }
 
@@ -91,7 +97,7 @@ export class MatrixAmbiguousDeliveryError extends MatrixApiError {
       path,
       httpStatus: 0,
       message,
-      retryable: true,
+      retryable: false,
       confirmedNotSent: false,
       ambiguousDelivery: true,
     });
@@ -104,6 +110,28 @@ export class MatrixPreSendBlockedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "MatrixPreSendBlockedError";
+  }
+}
+
+export class MatrixPermanentError extends Error {
+  readonly errorCode: string;
+  constructor(errorCode: string, message: string) {
+    super(message);
+    this.name = "MatrixPermanentError";
+    this.errorCode = errorCode;
+  }
+}
+
+export class MatrixIntentCasConflictError extends MatrixApiError {
+  constructor(path: string) {
+    super({
+      path,
+      httpStatus: 409,
+      message: "Matrix retry authorization could not be released.",
+      confirmedNotSent: false,
+      intentCasConflict: true,
+    });
+    this.name = "MatrixIntentCasConflictError";
   }
 }
 
@@ -122,8 +150,11 @@ export function isMatrixDirectRoom(
   roomId: string,
   stateEvents: readonly MatrixRoomEvent[],
   botUserId: string,
+  accountDataEvents: readonly MatrixRoomEvent[] = [],
 ): boolean {
-  const direct = stateEvents.find((event) => event.type === "m.direct");
+  const direct = [...accountDataEvents, ...stateEvents].find(
+    (event) => event.type === "m.direct",
+  );
   if (direct?.content && typeof direct.content === "object") {
     for (const rooms of Object.values(direct.content)) {
       if (Array.isArray(rooms) && rooms.some((id) => id === roomId))
@@ -157,41 +188,12 @@ export function safeMatrixFormattedBody(markdown: string): string {
     .replace(/\n/gu, "<br>");
 }
 
-function findSafeCut(text: string, maxChars: number): number {
-  const limit = Math.min(maxChars, text.length);
-  const newline = text.lastIndexOf("\n", limit);
-  if (newline > Math.floor(limit * 0.45)) return newline;
-  const space = text.lastIndexOf(" ", limit);
-  return space > Math.floor(limit * 0.45) ? space : limit;
-}
-
 /** Splits CommonMark text while carrying fenced-code state across chunks. */
 export function splitMatrixMarkdown(
   text: string,
   maxChars = MATRIX_MAX_TEXT_CHARS,
 ): readonly string[] {
-  if (text.length <= maxChars) return [text];
-  const chunks: string[] = [];
-  let rest = text;
-  let fence: string | undefined;
-  while (rest.length > maxChars) {
-    const cut = findSafeCut(rest, maxChars - (fence ? fence.length + 2 : 0));
-    let chunk = rest.slice(0, Math.max(1, cut)).trimEnd();
-    rest = rest.slice(Math.max(1, cut)).trimStart();
-    const lines = chunk.split("\n");
-    for (const line of lines) {
-      const match = /^\s*(`{3,}|~{3,})/u.exec(line);
-      if (!match) continue;
-      if (fence && match[1]!.startsWith(fence[0]!)) fence = undefined;
-      else if (!fence) fence = match[1]!;
-    }
-    if (fence && !chunk.endsWith("\n")) chunk += "\n";
-    if (fence) chunk += fence;
-    chunks.push(chunk);
-    if (fence) rest = `${fence}\n${rest}`;
-  }
-  if (rest) chunks.push(rest);
-  return chunks.filter((chunk) => chunk.length > 0);
+  return splitCommonMarkMarkdown(text, maxChars);
 }
 
 export function extractMatrixPairingCode(text: string): string | undefined {

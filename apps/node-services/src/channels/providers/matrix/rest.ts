@@ -11,15 +11,22 @@ import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
 import {
   assertSafeSelfHostedUrl,
+  assertSafeSelfHostedTarget,
+  fetchSelfHosted,
   redactSelfHostedSecret,
   selfHostedPath,
+  SelfHostedUrlError,
+  type SelfHostedLookup,
 } from "../selfhosted-url.js";
 import {
   MATRIX_API_PREFIX,
   MATRIX_MAX_API_RESPONSE_BYTES,
   MATRIX_MEDIA_PREFIX,
+  MATRIX_MAX_INBOUND_MEDIA_BYTES,
   MatrixAmbiguousDeliveryError,
   MatrixApiError,
+  MatrixIntentCasConflictError,
+  MatrixPermanentError,
   MatrixPreSendBlockedError,
   redactMatrixToken,
   type MatrixRoomEvent,
@@ -34,6 +41,7 @@ export interface MatrixRestOptions {
   readonly accessToken: string;
   readonly allowPrivateNetwork?: boolean;
   readonly fetchImpl?: typeof fetch;
+  readonly lookupImpl?: SelfHostedLookup;
   readonly abortSignal?: AbortSignal;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
@@ -126,6 +134,22 @@ function makeError(
   });
 }
 
+async function disarmAfterConfirmedNotSent(
+  hook: OutboundDisarmPhysicalSendHook | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!hook) return;
+  let result: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
+  try {
+    result = await hook(signal);
+  } catch {
+    throw new MatrixIntentCasConflictError(path);
+  }
+  if (result !== true && result !== "disarmed")
+    throw new MatrixIntentCasConflictError(path);
+}
+
 export async function matrixRequest<T>(
   options: MatrixRequestOptions,
 ): Promise<T> {
@@ -135,7 +159,6 @@ export async function matrixRequest<T>(
   );
   const url = selfHostedPath(base, options.path);
   const host = new URL(base).hostname;
-  const fetchImpl = options.fetchImpl ?? fetch;
   const method = options.method ?? "GET";
   const serialized =
     options.body === undefined ? undefined : JSON.stringify(options.body);
@@ -159,28 +182,61 @@ export async function matrixRequest<T>(
       throw new MatrixPreSendBlockedError(
         "Matrix request was aborted before sending.",
       );
+    if (!options.fetchImpl || options.lookupImpl)
+      await assertSafeSelfHostedTarget(
+        url,
+        options.allowPrivateNetwork,
+        options.lookupImpl,
+      );
     physicalFetchStarted = true;
     let response: Response;
     try {
-      response = await fetchImpl(url, {
-        method,
-        headers: {
-          authorization: `Bearer ${options.accessToken}`,
-          ...(serialized ? { "content-type": "application/json" } : {}),
+      response = await fetchSelfHosted(
+        url,
+        {
+          method,
+          headers: {
+            authorization: `Bearer ${options.accessToken}`,
+            ...(serialized ? { "content-type": "application/json" } : {}),
+          },
+          ...(serialized ? { body: serialized } : {}),
+          redirect: "manual",
+          signal: guarded.signal,
         },
-        ...(serialized ? { body: serialized } : {}),
-        redirect: "manual",
-        signal: guarded.signal,
-      });
+        options.allowPrivateNetwork,
+        options.fetchImpl,
+        options.lookupImpl,
+      );
     } catch (error) {
+      if (
+        (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+        options.nonIdempotentDelivery &&
+        physicalFetchStarted
+      )
+        throw new MatrixAmbiguousDeliveryError(
+          options.path,
+          "Matrix request was interrupted after sending began.",
+        );
       if (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound())
         throw new AirgapBlockedError("Air-Gapped Mode blocked Matrix traffic.");
-      if (options.nonIdempotentDelivery && physicalFetchStarted) {
+      if (error instanceof SelfHostedUrlError)
+        throw new MatrixPermanentError(error.errorCode, error.message);
+      const knownOutcome =
+        error instanceof MatrixApiError ||
+        error instanceof MatrixPermanentError ||
+        error instanceof MatrixPreSendBlockedError ||
+        error instanceof AirgapBlockedError;
+      if (
+        options.nonIdempotentDelivery &&
+        physicalFetchStarted &&
+        !knownOutcome
+      ) {
         throw new MatrixAmbiguousDeliveryError(
           options.path,
           redactMatrixToken(String(error), options.accessToken),
         );
       }
+      if (knownOutcome) throw error;
       throw new Error(
         redactSelfHostedSecret(
           redactMatrixToken(String(error), options.accessToken),
@@ -222,13 +278,37 @@ export async function matrixRequest<T>(
         payload = undefined;
       }
     }
-    if (!response.ok)
-      throw makeError(
+    if (!response.ok) {
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408
+      )
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          options.path,
+          guarded.signal,
+        );
+      const apiError = makeError(
         options.path,
         response.status,
         payload,
         Boolean(options.nonIdempotentDelivery && response.status >= 500),
       );
+      if (
+        response.status === 401 ||
+        response.status === 403 ||
+        apiError.matrixCode === "M_UNKNOWN_TOKEN" ||
+        apiError.matrixCode === "M_FORBIDDEN"
+      )
+        throw new MatrixPermanentError(
+          response.status === 401 || apiError.matrixCode === "M_UNKNOWN_TOKEN"
+            ? "MATRIX_AUTH_EXPIRED"
+            : "MATRIX_FORBIDDEN",
+          "Matrix rejected the configured access token.",
+        );
+      throw apiError;
+    }
     if (options.nonIdempotentDelivery && (payload === undefined || !payload))
       throw new MatrixAmbiguousDeliveryError(
         options.path,
@@ -245,10 +325,23 @@ export async function matrixRequest<T>(
     });
     return payload as T;
   } catch (error) {
+    let normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MatrixPermanentError(error.errorCode, error.message)
+        : error;
+    if (
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      options.nonIdempotentDelivery &&
+      physicalFetchStarted
+    )
+      normalizedError = new MatrixAmbiguousDeliveryError(
+        options.path,
+        "Matrix request was interrupted after sending began.",
+      );
     recordNodeNetworkActivity({
       source: "channel",
       kind: options.activityKind,
-      targetUrlOrHost: `${host}${options.path}`,
+      targetUrlOrHost: `${host}${new URL(url).pathname}`,
       boundary: "internet",
       sent: physicalFetchStarted ? sentBytes : 0,
       received: 0,
@@ -257,7 +350,7 @@ export async function matrixRequest<T>(
           ? "cancelled"
           : "failed",
     });
-    throw error;
+    throw normalizedError;
   } finally {
     guarded.off();
   }
@@ -329,7 +422,6 @@ export async function matrixUploadMedia(
     (options.filename
       ? `?filename=${encodeURIComponent(options.filename)}`
       : "");
-  const fetchImpl = options.fetchImpl ?? fetch;
   const guarded = guardedSignal(
     options.abortSignal,
     "media",
@@ -348,17 +440,29 @@ export async function matrixUploadMedia(
       throw new MatrixPreSendBlockedError(
         "Matrix media send was disarmed before the request.",
       );
+    if (!options.fetchImpl || options.lookupImpl)
+      await assertSafeSelfHostedTarget(
+        url,
+        options.allowPrivateNetwork,
+        options.lookupImpl,
+      );
     started = true;
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${options.accessToken}`,
-        "content-type": options.mediaType || "application/octet-stream",
+    const res = await fetchSelfHosted(
+      url,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${options.accessToken}`,
+          "content-type": options.mediaType || "application/octet-stream",
+        },
+        body: options.bytes as unknown as BodyInit,
+        redirect: "manual",
+        signal: guarded.signal,
       },
-      body: options.bytes as unknown as BodyInit,
-      redirect: "manual",
-      signal: guarded.signal,
-    });
+      options.allowPrivateNetwork,
+      options.fetchImpl,
+      options.lookupImpl,
+    );
     const raw = await readBoundedBytes(res, MATRIX_MAX_API_RESPONSE_BYTES);
     let payload: unknown;
     try {
@@ -366,31 +470,203 @@ export async function matrixUploadMedia(
     } catch {
       payload = undefined;
     }
-    if (!res.ok)
-      throw makeError(
+    if (!res.ok) {
+      if (res.status >= 400 && res.status < 500 && res.status !== 408)
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          MATRIX_MEDIA_PREFIX,
+          guarded.signal,
+        );
+      const uploadError = makeError(
         MATRIX_MEDIA_PREFIX,
         res.status,
         payload,
         started && res.status >= 500,
       );
+      if (
+        res.status === 401 ||
+        res.status === 403 ||
+        uploadError.matrixCode === "M_UNKNOWN_TOKEN" ||
+        uploadError.matrixCode === "M_FORBIDDEN"
+      )
+        throw new MatrixPermanentError(
+          res.status === 401 || uploadError.matrixCode === "M_UNKNOWN_TOKEN"
+            ? "MATRIX_AUTH_EXPIRED"
+            : "MATRIX_FORBIDDEN",
+          "Matrix rejected the configured access token.",
+        );
+      throw uploadError;
+    }
     if (!payload)
       throw new MatrixAmbiguousDeliveryError(
         MATRIX_MEDIA_PREFIX,
         "successful media response did not contain a content URI",
       );
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${new URL(base).hostname}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: options.bytes.byteLength,
+      received: raw?.byteLength ?? 0,
+      state: "complete",
+    });
     return payload;
   } catch (error) {
+    let normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MatrixPermanentError(error.errorCode, error.message)
+        : error;
+    if (
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      !started
+    ) {
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: "media",
+        targetUrlOrHost: `${new URL(base).hostname}${new URL(url).pathname}`,
+        boundary: "internet",
+        sent: 0,
+        received: 0,
+        state: "cancelled",
+      });
+    }
+    if (
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      started
+    )
+      normalizedError = new MatrixAmbiguousDeliveryError(
+        MATRIX_MEDIA_PREFIX,
+        "Matrix media upload was interrupted after sending began.",
+      );
     if (
       started &&
-      !(error instanceof MatrixApiError) &&
-      !(error instanceof MatrixPreSendBlockedError) &&
-      !(error instanceof AirgapBlockedError)
+      !(normalizedError instanceof MatrixApiError) &&
+      !(normalizedError instanceof MatrixPermanentError) &&
+      !(normalizedError instanceof MatrixPreSendBlockedError) &&
+      !(normalizedError instanceof AirgapBlockedError)
     )
-      throw new MatrixAmbiguousDeliveryError(
+      normalizedError = new MatrixAmbiguousDeliveryError(
         MATRIX_MEDIA_PREFIX,
         redactMatrixToken(String(error), options.accessToken),
       );
-    throw error;
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${new URL(base).hostname}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: started ? options.bytes.byteLength : 0,
+      received: 0,
+      state:
+        guarded.airgap.signal.aborted || options.abortSignal?.aborted
+          ? "cancelled"
+          : "failed",
+    });
+    throw normalizedError;
+  } finally {
+    guarded.off();
+  }
+}
+
+export async function matrixDownloadMedia(
+  options: MatrixRestOptions & {
+    readonly contentUri: string;
+    readonly maxBytes?: number;
+  },
+): Promise<Uint8Array> {
+  const match = /^mxc:\/\/([^/]+)\/([^/]+)$/u.exec(options.contentUri.trim());
+  if (!match)
+    throw new MatrixPermanentError(
+      "INVALID_MEDIA_URL",
+      "Matrix media URI is invalid.",
+    );
+  const server = match[1]!;
+  const mediaId = match[2]!;
+  if (
+    !/^[A-Za-z0-9._:-]+$/u.test(server) ||
+    !/^[A-Za-z0-9._~-]+$/u.test(mediaId) ||
+    server.includes("..") ||
+    mediaId.includes("..")
+  )
+    throw new MatrixPermanentError(
+      "INVALID_MEDIA_URL",
+      "Matrix media URI contains an unsafe path segment.",
+    );
+  const base = assertSafeSelfHostedUrl(
+    options.homeserverUrl,
+    options.allowPrivateNetwork,
+  );
+  const guarded = guardedSignal(
+    options.abortSignal,
+    "media",
+    new URL(base).hostname,
+  );
+  const maxBytes = options.maxBytes ?? MATRIX_MAX_INBOUND_MEDIA_BYTES;
+  const paths = [
+    `${MATRIX_API_PREFIX.replace("/v3", "/v1")}/media/download/${encodeURIComponent(server)}/${encodeURIComponent(mediaId)}`,
+    `${MATRIX_MEDIA_PREFIX}/download/${encodeURIComponent(server)}/${encodeURIComponent(mediaId)}`,
+  ];
+  try {
+    for (const path of paths) {
+      if (guarded.signal.aborted || isNodeAirgapBlockingOutbound())
+        throw new AirgapBlockedError("Air-Gapped Mode blocked Matrix media.");
+      const url = selfHostedPath(base, path);
+      const response = await fetchSelfHosted(
+        url,
+        {
+          method: "GET",
+          headers: { authorization: `Bearer ${options.accessToken}` },
+          redirect: "manual",
+          signal: guarded.signal,
+        },
+        options.allowPrivateNetwork,
+        options.fetchImpl,
+        options.lookupImpl,
+      );
+      if (response.status === 404 && path !== paths[paths.length - 1]) continue;
+      if (!response.ok)
+        throw new MatrixApiError({
+          path,
+          httpStatus: response.status,
+          message: "Matrix media download failed.",
+          confirmedNotSent: true,
+        });
+      const bytes = await readBoundedBytes(response, maxBytes);
+      if (!bytes)
+        throw new MatrixPermanentError(
+          "MEDIA_TOO_LARGE",
+          "Matrix media exceeds the configured download limit.",
+        );
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: "media",
+        targetUrlOrHost: `${new URL(base).hostname}${new URL(url).pathname}`,
+        boundary: "internet",
+        sent: 0,
+        received: bytes.byteLength,
+        state: "complete",
+      });
+      return bytes;
+    }
+    throw new MatrixPermanentError(
+      "MEDIA_NOT_FOUND",
+      "Matrix media was not found.",
+    );
+  } catch (error) {
+    const normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MatrixPermanentError(error.errorCode, error.message)
+        : error;
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${new URL(base).hostname}${paths[0]}`,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state: guarded.airgap.signal.aborted ? "cancelled" : "failed",
+    });
+    throw normalizedError;
   } finally {
     guarded.off();
   }
@@ -434,6 +710,18 @@ export async function testMatrixConnection(
         ok: false,
         errorCode: "MATRIX_AUTH_EXPIRED",
         message: "Matrix rejected this access token.",
+      };
+    if (error instanceof MatrixPermanentError)
+      return {
+        ok: false,
+        errorCode: error.errorCode,
+        message: error.message,
+      };
+    if (error instanceof SelfHostedUrlError)
+      return {
+        ok: false,
+        errorCode: error.errorCode,
+        message: error.message,
       };
     if (
       error instanceof MatrixPreSendBlockedError ||

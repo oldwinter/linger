@@ -1,6 +1,9 @@
 package imchannel
 
-import "testing"
+import (
+	"net/http"
+	"testing"
+)
 
 func TestMatrixMattermostProvidersRegistered(t *testing.T) {
 	for _, provider := range []string{"matrix", "mattermost"} {
@@ -8,6 +11,20 @@ func TestMatrixMattermostProvidersRegistered(t *testing.T) {
 		if !ok || desc.AuthMode != AuthModeCredentialsPairingCode || !desc.RequiresOwnerPairingCode {
 			t.Fatalf("provider %s is not registered with pairing", provider)
 		}
+	}
+}
+
+func TestLingerXSelfHostedClientDisablesRedirects(t *testing.T) {
+	client, err := NewLingerXSelfHostedHTTPClient("https://matrix.example.test", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.CheckRedirect(&http.Request{}, nil)
+	if err != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect error = %v, want ErrUseLastResponse", err)
+	}
+	if _, err := NewLingerXSelfHostedHTTPClient("https://169.254.169.254", true); err == nil {
+		t.Fatal("metadata target was accepted")
 	}
 }
 

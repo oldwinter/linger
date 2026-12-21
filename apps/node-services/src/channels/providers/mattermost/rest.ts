@@ -9,12 +9,21 @@ import {
 } from "../../../airgap-runtime.js";
 import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../types.js";
-import { assertSafeSelfHostedUrl, selfHostedPath } from "../selfhosted-url.js";
+import {
+  assertSafeSelfHostedUrl,
+  assertSafeSelfHostedTarget,
+  fetchSelfHosted,
+  selfHostedPath,
+  SelfHostedUrlError,
+  type SelfHostedLookup,
+} from "../selfhosted-url.js";
 import {
   MATTERMOST_API_PREFIX,
   MATTERMOST_MAX_API_RESPONSE_BYTES,
   MattermostAmbiguousDeliveryError,
   MattermostApiError,
+  MattermostIntentCasConflictError,
+  MattermostPermanentError,
   MattermostPreSendBlockedError,
   redactMattermostToken,
   type MattermostChannel,
@@ -28,6 +37,7 @@ export interface MattermostRestOptions {
   readonly accessToken: string;
   readonly allowPrivateNetwork?: boolean;
   readonly fetchImpl?: typeof fetch;
+  readonly lookupImpl?: SelfHostedLookup;
   readonly abortSignal?: AbortSignal;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
@@ -94,6 +104,22 @@ function apiError(
   });
 }
 
+async function disarmAfterConfirmedNotSent(
+  hook: OutboundDisarmPhysicalSendHook | undefined,
+  path: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!hook) return;
+  let result: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
+  try {
+    result = await hook(signal);
+  } catch {
+    throw new MattermostIntentCasConflictError(path);
+  }
+  if (result !== true && result !== "disarmed")
+    throw new MattermostIntentCasConflictError(path);
+}
+
 export async function mattermostRequest<T>(
   options: MattermostRequestOptions,
 ): Promise<T> {
@@ -103,8 +129,8 @@ export async function mattermostRequest<T>(
   );
   const url = selfHostedPath(base, options.path);
   const guarded = makeSignal({ ...options, serverUrl: base });
-  const fetchImpl = options.fetchImpl ?? fetch;
   let started = false;
+  let sentBytes = 0;
   try {
     if (guarded.signal.aborted || isNodeAirgapBlockingOutbound())
       throw new MattermostPreSendBlockedError("Air-Gapped Mode is active.");
@@ -119,19 +145,34 @@ export async function mattermostRequest<T>(
       throw new MattermostPreSendBlockedError(
         "Mattermost send was disarmed before the request.",
       );
+    if (!options.fetchImpl || options.lookupImpl)
+      await assertSafeSelfHostedTarget(
+        url,
+        options.allowPrivateNetwork,
+        options.lookupImpl,
+      );
     started = true;
     const serialized =
       options.body === undefined ? undefined : JSON.stringify(options.body);
-    const response = await fetchImpl(url, {
-      method: options.method ?? "GET",
-      headers: {
-        authorization: `Bearer ${options.accessToken}`,
-        ...(serialized ? { "content-type": "application/json" } : {}),
+    sentBytes = serialized
+      ? new TextEncoder().encode(serialized).byteLength
+      : 0;
+    const response = await fetchSelfHosted(
+      url,
+      {
+        method: options.method ?? "GET",
+        headers: {
+          authorization: `Bearer ${options.accessToken}`,
+          ...(serialized ? { "content-type": "application/json" } : {}),
+        },
+        ...(serialized ? { body: serialized } : {}),
+        redirect: "manual",
+        signal: guarded.signal,
       },
-      ...(serialized ? { body: serialized } : {}),
-      redirect: "manual",
-      signal: guarded.signal,
-    });
+      options.allowPrivateNetwork,
+      options.fetchImpl,
+      options.lookupImpl,
+    );
     const raw =
       (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
       new Uint8Array();
@@ -141,13 +182,32 @@ export async function mattermostRequest<T>(
     } catch {
       payload = undefined;
     }
-    if (!response.ok)
-      throw apiError(
+    if (!response.ok) {
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408
+      )
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          options.path,
+          guarded.signal,
+        );
+      const error = apiError(
         options.path,
         response.status,
         payload,
         Boolean(options.nonIdempotentDelivery && response.status >= 500),
       );
+      if (response.status === 401 || response.status === 403)
+        throw new MattermostPermanentError(
+          response.status === 401
+            ? "MATTERMOST_AUTH_EXPIRED"
+            : "MATTERMOST_FORBIDDEN",
+          "Mattermost rejected the configured access token.",
+        );
+      throw error;
+    }
     if (options.nonIdempotentDelivery && !payload)
       throw new MattermostAmbiguousDeliveryError(
         options.path,
@@ -164,30 +224,61 @@ export async function mattermostRequest<T>(
     });
     return payload as T;
   } catch (error) {
+    let normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MattermostPermanentError(error.errorCode, error.message)
+        : error;
+    const interruptedAfterSend =
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      started &&
+      options.nonIdempotentDelivery;
+    if (interruptedAfterSend)
+      normalizedError = new MattermostAmbiguousDeliveryError(
+        options.path,
+        "Mattermost request was interrupted after sending began.",
+      );
+    if (
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      !interruptedAfterSend
+    ) {
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: options.activityKind,
+        targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+        boundary: "internet",
+        sent: 0,
+        received: 0,
+        state: "cancelled",
+      });
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode blocked Mattermost traffic.",
+      );
+    }
     if (
       started &&
       options.nonIdempotentDelivery &&
-      !(error instanceof MattermostApiError) &&
-      !(error instanceof MattermostPreSendBlockedError) &&
-      !(error instanceof AirgapBlockedError)
+      !(normalizedError instanceof MattermostApiError) &&
+      !(normalizedError instanceof MattermostPermanentError) &&
+      !(normalizedError instanceof MattermostPreSendBlockedError) &&
+      !(normalizedError instanceof AirgapBlockedError)
     )
-      throw new MattermostAmbiguousDeliveryError(
+      normalizedError = new MattermostAmbiguousDeliveryError(
         options.path,
         redactMattermostToken(String(error), options.accessToken),
       );
     recordNodeNetworkActivity({
       source: "channel",
       kind: options.activityKind,
-      targetUrlOrHost: `${guarded.host}${options.path}`,
+      targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
       boundary: "internet",
-      sent: 0,
+      sent: started ? sentBytes : 0,
       received: 0,
       state:
         guarded.airgap.signal.aborted || options.abortSignal?.aborted
           ? "cancelled"
           : "failed",
     });
-    throw error;
+    throw normalizedError;
   } finally {
     guarded.off();
   }
@@ -237,6 +328,105 @@ export async function mattermostCreatePost(
     nonIdempotentDelivery: true,
   });
 }
+
+export async function mattermostGetChannel(
+  options: MattermostRestOptions & { readonly channelId: string },
+): Promise<MattermostChannel> {
+  if (!/^[A-Za-z0-9_-]+$/u.test(options.channelId))
+    throw new MattermostPermanentError(
+      "INVALID_CHANNEL_ID",
+      "Mattermost channel ID is invalid.",
+    );
+  const channel = await mattermostRequest<MattermostChannel>({
+    ...options,
+    path: `${MATTERMOST_API_PREFIX}/channels/${encodeURIComponent(options.channelId)}`,
+    activityKind: "auth",
+  });
+  if (channel.type !== "D")
+    throw new MattermostPermanentError(
+      "MATTERMOST_NOT_DIRECT_CHANNEL",
+      "Mattermost channel is not a direct message.",
+    );
+  return channel;
+}
+
+export async function mattermostDownloadFile(
+  options: MattermostRestOptions & {
+    readonly fileId: string;
+    readonly maxBytes?: number;
+  },
+): Promise<{ readonly bytes: Uint8Array; readonly info?: MattermostFileInfo }> {
+  if (!/^[A-Za-z0-9_-]+$/u.test(options.fileId))
+    throw new MattermostPermanentError(
+      "INVALID_FILE_ID",
+      "Mattermost file ID is invalid.",
+    );
+  const base = assertSafeSelfHostedUrl(
+    options.serverUrl,
+    options.allowPrivateNetwork,
+  );
+  const path = `${MATTERMOST_API_PREFIX}/files/${encodeURIComponent(options.fileId)}`;
+  const url = selfHostedPath(base, path);
+  const guarded = makeSignal({
+    ...options,
+    serverUrl: base,
+    activityKind: "media",
+  });
+  try {
+    if (guarded.signal.aborted || isNodeAirgapBlockingOutbound())
+      throw new AirgapBlockedError("Air-Gapped Mode blocked Mattermost media.");
+    const response = await fetchSelfHosted(
+      url,
+      {
+        method: "GET",
+        headers: { authorization: `Bearer ${options.accessToken}` },
+        redirect: "manual",
+        signal: guarded.signal,
+      },
+      options.allowPrivateNetwork,
+      options.fetchImpl,
+      options.lookupImpl,
+    );
+    if (!response.ok)
+      throw apiError(path, response.status, undefined, response.status >= 500);
+    const bytes = await readBoundedBytes(
+      response,
+      options.maxBytes ?? 20 * 1024 * 1024,
+    );
+    if (!bytes)
+      throw new MattermostPermanentError(
+        "MEDIA_TOO_LARGE",
+        "Mattermost media exceeds the configured download limit.",
+      );
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: 0,
+      received: bytes.byteLength,
+      state: "complete",
+    });
+    return { bytes };
+  } catch (error) {
+    const normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MattermostPermanentError(error.errorCode, error.message)
+        : error;
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state: guarded.airgap.signal.aborted ? "cancelled" : "failed",
+    });
+    throw normalizedError;
+  } finally {
+    guarded.off();
+  }
+}
 export async function mattermostUploadFile(
   options: MattermostRestOptions & {
     readonly channelId: string;
@@ -268,7 +458,12 @@ export async function mattermostUploadFile(
     }),
     options.filename,
   );
+  let started = false;
   try {
+    if (guarded.signal.aborted || isNodeAirgapBlockingOutbound())
+      throw new MattermostPreSendBlockedError(
+        "Air-Gapped Mode blocked Mattermost media.",
+      );
     if (options.beforeAttempt && !(await options.beforeAttempt(guarded.signal)))
       throw new MattermostPreSendBlockedError(
         "Mattermost media send was disarmed.",
@@ -280,13 +475,26 @@ export async function mattermostUploadFile(
       throw new MattermostPreSendBlockedError(
         "Mattermost media send was disarmed before the request.",
       );
-    const response = await (options.fetchImpl ?? fetch)(url, {
-      method: "POST",
-      headers: { authorization: `Bearer ${options.accessToken}` },
-      body: form,
-      redirect: "manual",
-      signal: guarded.signal,
-    });
+    if (!options.fetchImpl || options.lookupImpl)
+      await assertSafeSelfHostedTarget(
+        url,
+        options.allowPrivateNetwork,
+        options.lookupImpl,
+      );
+    started = true;
+    const response = await fetchSelfHosted(
+      url,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${options.accessToken}` },
+        body: form,
+        redirect: "manual",
+        signal: guarded.signal,
+      },
+      options.allowPrivateNetwork,
+      options.fetchImpl,
+      options.lookupImpl,
+    );
     const raw =
       (await readBoundedBytes(response, MATTERMOST_MAX_API_RESPONSE_BYTES)) ??
       new Uint8Array();
@@ -296,30 +504,99 @@ export async function mattermostUploadFile(
     } catch {
       payload = undefined;
     }
-    if (!response.ok)
-      throw apiError(
+    if (!response.ok) {
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408
+      )
+        await disarmAfterConfirmedNotSent(
+          options.disarmPhysicalSend,
+          `${MATTERMOST_API_PREFIX}/files`,
+          guarded.signal,
+        );
+      const uploadError = apiError(
         `${MATTERMOST_API_PREFIX}/files`,
         response.status,
         payload,
         response.status >= 500,
       );
+      if (response.status === 401 || response.status === 403)
+        throw new MattermostPermanentError(
+          response.status === 401
+            ? "MATTERMOST_AUTH_EXPIRED"
+            : "MATTERMOST_FORBIDDEN",
+          "Mattermost rejected the configured access token.",
+        );
+      throw uploadError;
+    }
     if (!payload)
       throw new MattermostAmbiguousDeliveryError(
         `${MATTERMOST_API_PREFIX}/files`,
         "successful upload response did not contain file information",
       );
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: options.bytes.byteLength,
+      received: raw?.byteLength ?? 0,
+      state: "complete",
+    });
     return payload;
   } catch (error) {
+    let normalizedError =
+      error instanceof SelfHostedUrlError
+        ? new MattermostPermanentError(error.errorCode, error.message)
+        : error;
+    const interruptedAfterSend =
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      started;
+    if (interruptedAfterSend)
+      normalizedError = new MattermostAmbiguousDeliveryError(
+        `${MATTERMOST_API_PREFIX}/files`,
+        "Mattermost media upload was interrupted after sending began.",
+      );
     if (
-      !(error instanceof MattermostApiError) &&
-      !(error instanceof MattermostPreSendBlockedError) &&
-      !(error instanceof AirgapBlockedError)
+      (guarded.airgap.signal.aborted || isNodeAirgapBlockingOutbound()) &&
+      !interruptedAfterSend
+    ) {
+      recordNodeNetworkActivity({
+        source: "channel",
+        kind: "media",
+        targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+        boundary: "internet",
+        sent: 0,
+        received: 0,
+        state: "cancelled",
+      });
+      throw new AirgapBlockedError("Air-Gapped Mode blocked Mattermost media.");
+    }
+    if (
+      started &&
+      !(normalizedError instanceof MattermostApiError) &&
+      !(normalizedError instanceof MattermostPermanentError) &&
+      !(normalizedError instanceof MattermostPreSendBlockedError) &&
+      !(normalizedError instanceof AirgapBlockedError)
     )
-      throw new MattermostAmbiguousDeliveryError(
+      normalizedError = new MattermostAmbiguousDeliveryError(
         `${MATTERMOST_API_PREFIX}/files`,
         redactMattermostToken(String(error), options.accessToken),
       );
-    throw error;
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "media",
+      targetUrlOrHost: `${guarded.host}${new URL(url).pathname}`,
+      boundary: "internet",
+      sent: started ? options.bytes.byteLength : 0,
+      received: 0,
+      state:
+        guarded.airgap.signal.aborted || options.abortSignal?.aborted
+          ? "cancelled"
+          : "failed",
+    });
+    throw normalizedError;
   } finally {
     guarded.off();
   }
@@ -367,6 +644,18 @@ export async function testMattermostConnection(
         ok: false,
         errorCode: "MATTERMOST_AUTH_EXPIRED",
         message: "Mattermost rejected this access token.",
+      };
+    if (error instanceof MattermostPermanentError)
+      return {
+        ok: false,
+        errorCode: error.errorCode,
+        message: error.message,
+      };
+    if (error instanceof SelfHostedUrlError)
+      return {
+        ok: false,
+        errorCode: error.errorCode,
+        message: error.message,
       };
     if (
       error instanceof MattermostPreSendBlockedError ||

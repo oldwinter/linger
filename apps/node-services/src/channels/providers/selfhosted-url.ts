@@ -7,8 +7,20 @@ import {
   validateHostSyntax,
   validatePublicHostSyntax,
 } from "@linger/service-kit/netaddr";
+import { lookup as dnsLookup } from "node:dns";
+import { lookup as dnsLookupPromise } from "node:dns/promises";
+import { Agent } from "undici";
 
 const MAX_SELF_HOSTED_URL_BYTES = 2048;
+
+export interface ResolvedSelfHostedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export type SelfHostedLookup = (
+  hostname: string,
+) => Promise<readonly ResolvedSelfHostedAddress[]>;
 
 export class SelfHostedUrlError extends Error {
   readonly errorCode: string;
@@ -100,6 +112,169 @@ export function assertSafeSelfHostedWsUrl(
   const parsed = new URL(normalized);
   parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
   return parsed.toString();
+}
+
+function assertResolvedAddress(
+  address: string,
+  allowPrivateNetwork: boolean,
+): void {
+  const normalized = normalizeHost(address);
+  if (isNeverAllowedHost(normalized)) {
+    throw new SelfHostedUrlError(
+      "SSRF_BLOCKED",
+      "Resolved address is a cloud metadata endpoint.",
+    );
+  }
+  const syntaxError = validateHostSyntax(normalized);
+  if (syntaxError) {
+    throw new SelfHostedUrlError(
+      "SSRF_BLOCKED",
+      "Resolved address is not allowed.",
+    );
+  }
+  if (!allowPrivateNetwork && validatePublicHostSyntax(normalized)) {
+    throw new SelfHostedUrlError(
+      "SSRF_BLOCKED",
+      "Resolved address is private or local.",
+    );
+  }
+}
+
+const defaultSelfHostedLookup: SelfHostedLookup = async (hostname) => {
+  const records = await dnsLookupPromise(hostname, {
+    all: true,
+    verbatim: true,
+  });
+  return records.map((record) => ({
+    address: record.address,
+    family: record.family as 4 | 6,
+  }));
+};
+
+/**
+ * Revalidates every DNS answer immediately before a connection. Keeping this
+ * separate from the syntax-only validator makes it usable by REST and WS
+ * callers, while the undici dispatcher below repeats the same check at socket
+ * creation time to close the rebinding window.
+ */
+export async function assertSafeSelfHostedTarget(
+  raw: string,
+  allowPrivateNetwork = false,
+  lookupImpl: SelfHostedLookup = defaultSelfHostedLookup,
+): Promise<string> {
+  const normalized = assertSafeSelfHostedUrl(raw, allowPrivateNetwork);
+  const hostname = new URL(normalized).hostname;
+  if (isCanonicalIpLiteral(hostname)) {
+    assertResolvedAddress(hostname, allowPrivateNetwork);
+    return normalized;
+  }
+  let records: readonly ResolvedSelfHostedAddress[];
+  try {
+    records = await lookupImpl(hostname);
+  } catch (error) {
+    throw new SelfHostedUrlError(
+      "INVALID_URL",
+      `Server DNS lookup failed: ${error instanceof Error ? error.message : "lookup failed"}`,
+    );
+  }
+  if (records.length === 0)
+    throw new SelfHostedUrlError(
+      "INVALID_URL",
+      "Server DNS lookup returned no addresses.",
+    );
+  for (const record of records)
+    assertResolvedAddress(record.address, allowPrivateNetwork);
+  return normalized;
+}
+
+function guardedLookup(
+  allowPrivateNetwork: boolean,
+  lookupImpl?: SelfHostedLookup,
+): (
+  hostname: string,
+  options: { all?: boolean },
+  callback: (
+    error: NodeJS.ErrnoException | null,
+    address: string | { address: string; family: number }[],
+    family?: number,
+  ) => void,
+) => void {
+  return (hostname, options, callback) => {
+    const validateRecords = (
+      error: NodeJS.ErrnoException | null,
+      records: { address: string; family: number }[],
+    ) => {
+      if (error) {
+        callback(error, "", 0);
+        return;
+      }
+      try {
+        for (const record of records)
+          assertResolvedAddress(record.address, allowPrivateNetwork);
+      } catch (validationError) {
+        callback(
+          Object.assign(
+            new Error(
+              validationError instanceof Error
+                ? validationError.message
+                : "SSRF blocked",
+            ),
+            { code: "SSRF_BLOCKED" },
+          ),
+          "",
+          0,
+        );
+        return;
+      }
+      if (options.all) {
+        callback(null, records, undefined);
+      } else {
+        const first = records[0];
+        callback(null, first?.address ?? "", first?.family ?? 0);
+      }
+    };
+    if (lookupImpl) {
+      void lookupImpl(hostname).then(
+        (records) => validateRecords(null, [...records]),
+        (error: unknown) =>
+          validateRecords(
+            Object.assign(new Error("DNS lookup failed"), {
+              code: "ENOTFOUND",
+              cause: error,
+            }),
+            [],
+          ),
+      );
+      return;
+    }
+    dnsLookup(hostname, { all: true, verbatim: true }, validateRecords);
+  };
+}
+
+/** Fetch with DNS validation bound to undici's connect-time lookup hook. */
+export async function fetchSelfHosted(
+  url: string,
+  init: RequestInit,
+  allowPrivateNetwork = false,
+  fetchImpl: typeof fetch | undefined = undefined,
+  lookupImpl: SelfHostedLookup | undefined = undefined,
+): Promise<Response> {
+  // Injected fetches are deterministic test transports. Production calls use
+  // the default fetch path and therefore always perform DNS validation.
+  const normalized = fetchImpl
+    ? assertSafeSelfHostedUrl(url, allowPrivateNetwork)
+    : await assertSafeSelfHostedTarget(url, allowPrivateNetwork, lookupImpl);
+  if (fetchImpl) {
+    return fetchImpl(normalized, { ...init, redirect: "manual" });
+  }
+  const dispatcher = new Agent({
+    connect: { lookup: guardedLookup(allowPrivateNetwork, lookupImpl) },
+  });
+  return fetch(normalized, {
+    ...init,
+    redirect: "manual",
+    dispatcher,
+  } as RequestInit & { dispatcher: Agent });
 }
 
 export function redactSelfHostedSecret(value: string, secret: string): string {

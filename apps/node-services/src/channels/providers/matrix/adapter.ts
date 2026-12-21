@@ -12,6 +12,7 @@ import {
 import type {
   AdapterRunContext,
   ChannelAdapter,
+  InboundChannelAttachment,
   InboundChannelMessage,
   OutboundChannelCard,
   OutboundChannelMedia,
@@ -19,13 +20,18 @@ import type {
   SendOutcome,
   SendPreflight,
 } from "../../adapter.js";
-import { assertSafeSelfHostedUrl } from "../selfhosted-url.js";
+import {
+  assertSafeSelfHostedUrl,
+  SelfHostedUrlError,
+  type SelfHostedLookup,
+} from "../selfhosted-url.js";
 import {
   extractMatrixPairingCode,
   isMatrixDirectRoom,
   MATRIX_CAPABILITIES,
   MATRIX_MAX_TEXT_CHARS,
   MatrixApiError,
+  MatrixPermanentError,
   MatrixPreSendBlockedError,
   safeMatrixFormattedBody,
   splitMatrixMarkdown,
@@ -33,6 +39,7 @@ import {
   type MatrixSyncResponse,
 } from "./protocol.js";
 import {
+  matrixDownloadMedia,
   matrixSendEvent,
   matrixSync,
   matrixUploadMedia,
@@ -49,6 +56,7 @@ export interface MatrixAdapterOptions {
   readonly initialPendingCard?: PendingCardState;
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
+  readonly lookupImpl?: SelfHostedLookup;
   readonly nowMs?: () => number;
 }
 
@@ -63,10 +71,11 @@ export class MatrixAdapter implements ChannelAdapter {
   readonly capabilities = MATRIX_CAPABILITIES;
   readonly #bindingId: string;
   readonly #homeserverUrl: string;
-  readonly #accessToken: string;
+  #accessToken: string;
   readonly #allowPrivateNetwork: boolean;
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
+  readonly #lookupImpl: SelfHostedLookup | undefined;
   readonly #nowMs: () => number;
   #botUserId = "";
   #remoteUserId: string | undefined;
@@ -76,6 +85,7 @@ export class MatrixAdapter implements ChannelAdapter {
   #offAirgap: (() => void) | undefined;
   readonly #inFlight = new Set<string>();
   readonly #completed = new Set<string>();
+  readonly #retryAttempts = new Map<string, number>();
 
   constructor(options: MatrixAdapterOptions) {
     this.#bindingId = options.bindingId;
@@ -87,6 +97,7 @@ export class MatrixAdapter implements ChannelAdapter {
     this.#allowPrivateNetwork = options.allowPrivateNetwork === true;
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#lookupImpl = options.lookupImpl;
     this.#nowMs = options.nowMs ?? (() => Date.now());
     this.#remoteUserId =
       typeof options.remoteUserId === "string" && options.remoteUserId.trim()
@@ -145,6 +156,7 @@ export class MatrixAdapter implements ChannelAdapter {
         allowPrivateNetwork: this.#allowPrivateNetwork,
         abortSignal: controller.signal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
       });
       this.#botUserId = me.user_id;
       if (!this.#syncSince) {
@@ -155,6 +167,7 @@ export class MatrixAdapter implements ChannelAdapter {
           timeoutMs: 0,
           abortSignal: controller.signal,
           fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         });
         this.#syncSince = first.next_batch;
         if (this.#syncSince)
@@ -183,9 +196,14 @@ export class MatrixAdapter implements ChannelAdapter {
           timeoutMs: 30_000,
           abortSignal: controller.signal,
           fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         });
-        await this.#processSync(response, ctx, controller.signal);
-        if (response.next_batch) {
+        const processed = await this.#processSync(
+          response,
+          ctx,
+          controller.signal,
+        );
+        if (processed && response.next_batch) {
           this.#syncSince = response.next_batch;
           await ctx.onStatus({
             runtimeStatus: "connected",
@@ -203,6 +221,32 @@ export class MatrixAdapter implements ChannelAdapter {
         error instanceof AirgapBlockedError
       )
         return;
+      if (error instanceof SelfHostedUrlError) {
+        this.#clearRuntimeState();
+        await ctx.onStatus({
+          runtimeStatus: "error",
+          errorCode: error.errorCode,
+          cooldownUntil: null,
+        });
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return;
+      }
+      if (error instanceof MatrixPermanentError) {
+        this.#clearRuntimeState();
+        await ctx.onStatus({
+          runtimeStatus: "error",
+          errorCode: error.errorCode,
+          cooldownUntil: null,
+        });
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return;
+      }
       const status =
         error instanceof MatrixApiError &&
         (error.httpStatus === 401 || error.httpStatus === 403)
@@ -227,30 +271,65 @@ export class MatrixAdapter implements ChannelAdapter {
       this.#offAirgap?.();
       this.#offAirgap = undefined;
       this.#runSignal = undefined;
+      if (ctx.signal.aborted || isNodeAirgapBlockingOutbound())
+        this.#clearRuntimeState();
     }
+  }
+
+  #clearRuntimeState(): void {
+    this.#accessToken = "";
+    this.#botUserId = "";
+    this.#remoteUserId = undefined;
+    this.#roomId = undefined;
+    this.#syncSince = undefined;
+    this.#inFlight.clear();
+    this.#completed.clear();
+    this.#retryAttempts.clear();
+  }
+
+  #transientEventResult(externalId: string, markCompleted = true): boolean {
+    const attempts = (this.#retryAttempts.get(externalId) ?? 0) + 1;
+    if (attempts >= 3) {
+      this.#retryAttempts.delete(externalId);
+      if (markCompleted) this.#completed.add(externalId);
+      return true;
+    }
+    this.#retryAttempts.set(externalId, attempts);
+    return false;
   }
 
   async #processSync(
     response: MatrixSyncResponse,
     ctx: AdapterRunContext,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    let allAccepted = true;
     const joined = response.rooms?.join ?? {};
     for (const [roomId, room] of Object.entries(joined)) {
-      if (signal.aborted) return;
+      if (signal.aborted) return false;
       const state = room.state?.events ?? [];
-      if (!isMatrixDirectRoom(roomId, state, this.#botUserId)) continue;
+      if (
+        !isMatrixDirectRoom(
+          roomId,
+          state,
+          this.#botUserId,
+          response.account_data?.events,
+        )
+      )
+        continue;
       const events = room.timeline?.events ?? [];
       for (const event of events)
-        await this.#processEvent({ roomId, event, state }, ctx, signal);
+        if (!(await this.#processEvent({ roomId, event, state }, ctx, signal)))
+          allAccepted = false;
     }
+    return allAccepted;
   }
 
   async #processEvent(
     item: QueuedEvent,
     ctx: AdapterRunContext,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const event = item.event;
     const externalId = event.event_id?.trim() || "";
     if (
@@ -261,14 +340,18 @@ export class MatrixAdapter implements ChannelAdapter {
       this.#completed.has(externalId) ||
       this.#inFlight.has(externalId)
     )
-      return;
-    if (this.#remoteUserId && event.sender !== this.#remoteUserId) return;
+      return true;
+    if (this.#remoteUserId && event.sender !== this.#remoteUserId) return true;
     this.#inFlight.add(externalId);
     try {
       const content = event.content ?? {};
       const body = typeof content.body === "string" ? content.body : "";
       const code = extractMatrixPairingCode(body);
-      if (!this.#remoteUserId && code && ctx.onClaimPairing) {
+      if (!this.#remoteUserId) {
+        if (!code || !ctx.onClaimPairing) {
+          this.#completed.add(externalId);
+          return true;
+        }
         const claimed = await ctx.onClaimPairing({
           senderExternalId: event.sender,
           code,
@@ -286,17 +369,64 @@ export class MatrixAdapter implements ChannelAdapter {
               text: formatChannelPairedGreeting("Matrix"),
               roomSeq: 0,
               signal,
+              beforeAttempt: ctx.verifyBindingActive,
+              beforePhysicalSend: ctx.verifyBindingActive,
             });
           }
         }
+        this.#completed.add(externalId);
+        return true;
       }
-      if (!body && !content.url) return;
+      if (!body && !content.url) {
+        this.#completed.add(externalId);
+        return true;
+      }
       const reply = content["m.relates_to"];
       const hasQuoteReference = Boolean(
         reply &&
         typeof reply === "object" &&
         (reply as Record<string, unknown>)["m.in_reply_to"],
       );
+      let attachments: InboundChannelAttachment[] | undefined;
+      const mediaUrl =
+        typeof content.url === "string" ? content.url : undefined;
+      if (mediaUrl) {
+        try {
+          attachments = [
+            {
+              filename: body || "matrix-media",
+              ...(typeof content.info === "object" &&
+              content.info &&
+              typeof (content.info as Record<string, unknown>).mimetype ===
+                "string"
+                ? {
+                    mediaType: (content.info as Record<string, unknown>)
+                      .mimetype as string,
+                  }
+                : {}),
+              bytes: await matrixDownloadMedia({
+                homeserverUrl: this.#homeserverUrl,
+                accessToken: this.#accessToken,
+                allowPrivateNetwork: this.#allowPrivateNetwork,
+                contentUri: mediaUrl,
+                abortSignal: signal,
+                fetchImpl: this.#fetchImpl,
+                ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+              }),
+            },
+          ];
+        } catch (error) {
+          if (
+            !(error instanceof MatrixPermanentError) &&
+            !(error instanceof SelfHostedUrlError) &&
+            (!(error instanceof MatrixApiError) || error.retryable)
+          )
+            if (!this.#transientEventResult(externalId, false)) return false;
+          // The bounded retry budget is exhausted. Deliver the text with its
+          // media marker so a caption can never become an approval reply.
+          attachments = undefined;
+        }
+      }
       const message: InboundChannelMessage = {
         externalId,
         senderExternalId: event.sender,
@@ -306,12 +436,16 @@ export class MatrixAdapter implements ChannelAdapter {
         ...(content.msgtype !== "m.text"
           ? { hasMedia: true, allowTextDecisionReply: false }
           : {}),
+        ...(attachments ? { attachments } : {}),
       };
-      await ctx.onInbound(message);
+      const accepted = await ctx.onInbound(message);
+      if (!accepted) return this.#transientEventResult(externalId);
       this.#roomId = item.roomId;
+      this.#retryAttempts.delete(externalId);
       this.#completed.add(externalId);
       while (this.#completed.size > 2_000)
         this.#completed.delete(this.#completed.values().next().value!);
+      return true;
     } catch (error) {
       this.#logger.log("warn", "channels.matrix_inbound_failed", {
         binding_id: this.#bindingId,
@@ -320,6 +454,7 @@ export class MatrixAdapter implements ChannelAdapter {
             ? `HTTP_${String(error.httpStatus)}`
             : "MATRIX_INBOUND_ERROR",
       });
+      return this.#transientEventResult(externalId);
     } finally {
       this.#inFlight.delete(externalId);
     }
@@ -356,11 +491,15 @@ export class MatrixAdapter implements ChannelAdapter {
           },
           abortSignal: signal,
           fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
           ...(message.beforeAttempt
             ? { beforeAttempt: message.beforeAttempt }
             : {}),
           ...(message.beforePhysicalSend
             ? { beforePhysicalSend: message.beforePhysicalSend }
+            : {}),
+          ...(message.disarmPhysicalSend
+            ? { disarmPhysicalSend: message.disarmPhysicalSend }
             : {}),
         });
         sentMessageId = result.event_id;
@@ -390,9 +529,13 @@ export class MatrixAdapter implements ChannelAdapter {
         filename: media.filename,
         abortSignal: signal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         ...(media.beforeAttempt ? { beforeAttempt: media.beforeAttempt } : {}),
         ...(media.beforePhysicalSend
           ? { beforePhysicalSend: media.beforePhysicalSend }
+          : {}),
+        ...(media.disarmPhysicalSend
+          ? { disarmPhysicalSend: media.disarmPhysicalSend }
           : {}),
       });
       if (!upload.content_uri)
@@ -416,9 +559,13 @@ export class MatrixAdapter implements ChannelAdapter {
         },
         abortSignal: signal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         ...(media.beforeAttempt ? { beforeAttempt: media.beforeAttempt } : {}),
         ...(media.beforePhysicalSend
           ? { beforePhysicalSend: media.beforePhysicalSend }
+          : {}),
+        ...(media.disarmPhysicalSend
+          ? { disarmPhysicalSend: media.disarmPhysicalSend }
           : {}),
       });
       return {
@@ -447,6 +594,13 @@ export class MatrixAdapter implements ChannelAdapter {
         confirmedNotSent: true,
         errorCode: "AIRGAP_BLOCKED",
       };
+    if (error instanceof SelfHostedUrlError)
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: error.errorCode,
+      };
     if (error instanceof MatrixApiError)
       return {
         ok: false,
@@ -455,7 +609,16 @@ export class MatrixAdapter implements ChannelAdapter {
         ambiguousDelivery: error.ambiguousDelivery,
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
-          : `MATRIX_HTTP_${String(error.httpStatus)}`,
+          : error.intentCasConflict
+            ? "CHANNEL_INTENT_CAS_CONFLICT"
+            : `MATRIX_HTTP_${String(error.httpStatus)}`,
+      };
+    if (error instanceof MatrixPermanentError)
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: error.errorCode,
       };
     return {
       ok: false,

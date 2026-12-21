@@ -9,6 +9,7 @@ import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
+  InboundChannelAttachment,
   InboundChannelMessage,
   OutboundChannelCard,
   OutboundChannelMedia,
@@ -16,12 +17,17 @@ import type {
   SendOutcome,
   SendPreflight,
 } from "../../adapter.js";
-import { assertSafeSelfHostedUrl } from "../selfhosted-url.js";
+import {
+  assertSafeSelfHostedUrl,
+  SelfHostedUrlError,
+  type SelfHostedLookup,
+} from "../selfhosted-url.js";
 import {
   extractMattermostPairingCode,
   MATTERMOST_CAPABILITIES,
   MATTERMOST_MAX_TEXT_CHARS,
   MattermostApiError,
+  MattermostPermanentError,
   MattermostPreSendBlockedError,
   splitMattermostMarkdown,
   type MattermostPost,
@@ -29,7 +35,9 @@ import {
 } from "./protocol.js";
 import {
   mattermostCreatePost,
+  mattermostDownloadFile,
   mattermostGetDirectChannel,
+  mattermostGetChannel,
   mattermostUploadFile,
   mattermostWhoAmI,
 } from "./rest.js";
@@ -49,6 +57,7 @@ export interface MattermostAdapterOptions {
   readonly initialPendingCard?: PendingCardState;
   readonly logger: JsonLogger;
   readonly fetchImpl?: typeof fetch;
+  readonly lookupImpl?: SelfHostedLookup;
   readonly webSocketFactory?: MattermostWebSocketFactory;
 }
 
@@ -57,10 +66,11 @@ export class MattermostAdapter implements ChannelAdapter {
   readonly capabilities = MATTERMOST_CAPABILITIES;
   readonly #bindingId: string;
   readonly #serverUrl: string;
-  readonly #accessToken: string;
+  #accessToken: string;
   readonly #allowPrivateNetwork: boolean;
   readonly #logger: JsonLogger;
   readonly #fetchImpl: typeof fetch;
+  readonly #lookupImpl: SelfHostedLookup | undefined;
   readonly #webSocketFactory: MattermostWebSocketFactory | undefined;
   #botId: string | undefined;
   #remoteUserId: string | undefined;
@@ -69,6 +79,8 @@ export class MattermostAdapter implements ChannelAdapter {
   #ws: MattermostWebSocketClient | undefined;
   readonly #inFlight = new Set<string>();
   readonly #completed = new Set<string>();
+  readonly #retryAttempts = new Map<string, number>();
+  readonly #verifiedDirectChannels = new Set<string>();
 
   constructor(options: MattermostAdapterOptions) {
     this.#bindingId = options.bindingId;
@@ -86,6 +98,7 @@ export class MattermostAdapter implements ChannelAdapter {
         : undefined;
     this.#logger = options.logger;
     this.#fetchImpl = options.fetchImpl ?? fetch;
+    this.#lookupImpl = options.lookupImpl;
     this.#webSocketFactory = options.webSocketFactory;
   }
   canSend(): SendPreflight {
@@ -117,6 +130,7 @@ export class MattermostAdapter implements ChannelAdapter {
         allowPrivateNetwork: this.#allowPrivateNetwork,
         abortSignal: ctx.signal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
       });
       this.#botId = me.id;
       if (this.#remoteUserId) {
@@ -128,8 +142,15 @@ export class MattermostAdapter implements ChannelAdapter {
           ownerId: this.#remoteUserId,
           abortSignal: ctx.signal,
           fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         });
         this.#channelId = channel.id;
+        if (channel.type !== "D")
+          throw new MattermostPermanentError(
+            "MATTERMOST_NOT_DIRECT_CHANNEL",
+            "Mattermost channel is not direct.",
+          );
+        this.#verifiedDirectChannels.add(channel.id);
       }
       await ctx.onStatus({
         runtimeStatus: "connected",
@@ -141,6 +162,7 @@ export class MattermostAdapter implements ChannelAdapter {
         accessToken: this.#accessToken,
         allowPrivateNetwork: this.#allowPrivateNetwork,
         signal: ctx.signal,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         ...(this.#webSocketFactory ? { factory: this.#webSocketFactory } : {}),
         onEvent: (event) => {
           void this.#handleEvent(event, ctx);
@@ -161,6 +183,32 @@ export class MattermostAdapter implements ChannelAdapter {
         error instanceof AirgapBlockedError
       )
         return;
+      if (error instanceof SelfHostedUrlError) {
+        this.#clearRuntimeState();
+        await ctx.onStatus({
+          runtimeStatus: "error",
+          errorCode: error.errorCode,
+          cooldownUntil: null,
+        });
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return;
+      }
+      if (error instanceof MattermostPermanentError) {
+        this.#clearRuntimeState();
+        await ctx.onStatus({
+          runtimeStatus: "error",
+          errorCode: error.errorCode,
+          cooldownUntil: null,
+        });
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return;
+      }
       const auth =
         error instanceof MattermostApiError &&
         (error.httpStatus === 401 || error.httpStatus === 403);
@@ -180,7 +228,31 @@ export class MattermostAdapter implements ChannelAdapter {
     } finally {
       this.#ws?.close();
       this.#ws = undefined;
+      if (ctx.signal.aborted || isNodeAirgapBlockingOutbound())
+        this.#clearRuntimeState();
     }
+  }
+
+  #clearRuntimeState(): void {
+    this.#accessToken = "";
+    this.#botId = undefined;
+    this.#remoteUserId = undefined;
+    this.#channelId = undefined;
+    this.#verifiedDirectChannels.clear();
+    this.#inFlight.clear();
+    this.#completed.clear();
+    this.#retryAttempts.clear();
+  }
+
+  #transientEventResult(externalId: string, markCompleted = true): boolean {
+    const attempts = (this.#retryAttempts.get(externalId) ?? 0) + 1;
+    if (attempts >= 3) {
+      this.#retryAttempts.delete(externalId);
+      if (markCompleted) this.#completed.add(externalId);
+      return true;
+    }
+    this.#retryAttempts.set(externalId, attempts);
+    return false;
   }
 
   async #handleEvent(
@@ -197,21 +269,50 @@ export class MattermostAdapter implements ChannelAdapter {
         return;
       }
     } else if (raw && typeof raw === "object") post = raw as MattermostPost;
+    const channelType = frame.data.channel_type;
     if (
       !post ||
       post.user_id === this.#botId ||
-      post.channel_id !== this.#channelId ||
       !post.id ||
-      this.#completed.has(post.id) ||
-      this.#inFlight.has(post.id)
+      this.#completed.has(`${post.id}:${frame.seq ?? 0}`) ||
+      this.#inFlight.has(`${post.id}:${frame.seq ?? 0}`)
     )
       return;
+    const externalId = `${post.id}:${frame.seq ?? 0}`;
+    if (
+      channelType !== undefined &&
+      channelType !== "D" &&
+      !this.#verifiedDirectChannels.has(post.channel_id)
+    )
+      return;
+    if (!this.#verifiedDirectChannels.has(post.channel_id)) {
+      try {
+        const channel = await mattermostGetChannel({
+          serverUrl: this.#serverUrl,
+          accessToken: this.#accessToken,
+          allowPrivateNetwork: this.#allowPrivateNetwork,
+          channelId: post.channel_id,
+          abortSignal: ctx.signal,
+          fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+        });
+        if (channel.type !== "D") return;
+        this.#verifiedDirectChannels.add(post.channel_id);
+      } catch {
+        return;
+      }
+    }
+    if (this.#channelId && post.channel_id !== this.#channelId) return;
     if (this.#remoteUserId && post.user_id !== this.#remoteUserId) return;
-    this.#inFlight.add(post.id);
+    this.#inFlight.add(externalId);
     try {
       const text = post.message || "";
       const code = extractMattermostPairingCode(text);
-      if (!this.#remoteUserId && code && ctx.onClaimPairing) {
+      if (!this.#remoteUserId) {
+        if (!code || !ctx.onClaimPairing) {
+          this.#completed.add(externalId);
+          return;
+        }
         const claimed = await ctx.onClaimPairing({
           senderExternalId: post.user_id,
           code,
@@ -221,16 +322,53 @@ export class MattermostAdapter implements ChannelAdapter {
         if (claimed.claimed) {
           this.#remoteUserId = claimed.remoteUserId || post.user_id;
           this.#channelId = post.channel_id;
-          await this.sendText({
-            text: formatChannelPairedGreeting("Mattermost"),
-            roomSeq: 0,
-            signal: ctx.signal,
-          });
+          if (
+            ctx.verifyBindingActive &&
+            (await ctx.verifyBindingActive(ctx.signal))
+          )
+            await this.sendText({
+              text: formatChannelPairedGreeting("Mattermost"),
+              roomSeq: 0,
+              signal: ctx.signal,
+              beforeAttempt: ctx.verifyBindingActive,
+              beforePhysicalSend: ctx.verifyBindingActive,
+            });
+        }
+        this.#completed.add(externalId);
+        return;
+      }
+      if (!text && !post.file_ids?.length) {
+        this.#completed.add(externalId);
+        return;
+      }
+      let attachments: InboundChannelAttachment[] | undefined;
+      if (post.file_ids?.length) {
+        attachments = [];
+        for (const fileId of post.file_ids) {
+          try {
+            const downloaded = await mattermostDownloadFile({
+              serverUrl: this.#serverUrl,
+              accessToken: this.#accessToken,
+              allowPrivateNetwork: this.#allowPrivateNetwork,
+              fileId,
+              abortSignal: ctx.signal,
+              fetchImpl: this.#fetchImpl,
+              ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
+            });
+            attachments.push({ filename: fileId, bytes: downloaded.bytes });
+          } catch (error) {
+            if (
+              !(error instanceof MattermostPermanentError) &&
+              (!(error instanceof MattermostApiError) || error.retryable)
+            )
+              if (!this.#transientEventResult(externalId, false)) return;
+            // Preserve the media marker and body without allowing a caption to
+            // become an approval response when the download is unavailable.
+          }
         }
       }
-      if (!text && !post.file_ids?.length) return;
       const message: InboundChannelMessage = {
-        externalId: `${post.id}:${frame.seq ?? 0}`,
+        externalId,
         senderExternalId: post.user_id,
         text,
         receivedAtMs: post.create_at || Date.now(),
@@ -240,18 +378,24 @@ export class MattermostAdapter implements ChannelAdapter {
         ...(post.root_id
           ? { hasQuoteReference: true, replyToExternalId: post.root_id }
           : {}),
+        ...(attachments?.length ? { attachments } : {}),
       };
-      await ctx.onInbound(message);
-      this.#completed.add(post.id);
+      if (!(await ctx.onInbound(message))) {
+        this.#transientEventResult(externalId);
+        return;
+      }
+      this.#retryAttempts.delete(externalId);
+      this.#completed.add(externalId);
       while (this.#completed.size > 2_000)
         this.#completed.delete(this.#completed.values().next().value!);
     } catch {
+      this.#transientEventResult(externalId);
       this.#logger.log("warn", "channels.mattermost_inbound_failed", {
         binding_id: this.#bindingId,
         error_code: "MATTERMOST_INBOUND_ERROR",
       });
     } finally {
-      this.#inFlight.delete(post.id);
+      this.#inFlight.delete(externalId);
     }
   }
 
@@ -281,11 +425,15 @@ export class MattermostAdapter implements ChannelAdapter {
           message: chunk,
           abortSignal: message.signal ?? this.#runSignal,
           fetchImpl: this.#fetchImpl,
+          ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
           ...(message.beforeAttempt
             ? { beforeAttempt: message.beforeAttempt }
             : {}),
           ...(message.beforePhysicalSend
             ? { beforePhysicalSend: message.beforePhysicalSend }
+            : {}),
+          ...(message.disarmPhysicalSend
+            ? { disarmPhysicalSend: message.disarmPhysicalSend }
             : {}),
         });
       return {
@@ -312,9 +460,13 @@ export class MattermostAdapter implements ChannelAdapter {
         mediaType: media.mediaType,
         abortSignal: media.signal ?? this.#runSignal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         ...(media.beforeAttempt ? { beforeAttempt: media.beforeAttempt } : {}),
         ...(media.beforePhysicalSend
           ? { beforePhysicalSend: media.beforePhysicalSend }
+          : {}),
+        ...(media.disarmPhysicalSend
+          ? { disarmPhysicalSend: media.disarmPhysicalSend }
           : {}),
       });
       const ids =
@@ -329,9 +481,13 @@ export class MattermostAdapter implements ChannelAdapter {
         message: media.filename,
         abortSignal: media.signal ?? this.#runSignal,
         fetchImpl: this.#fetchImpl,
+        ...(this.#lookupImpl ? { lookupImpl: this.#lookupImpl } : {}),
         ...(media.beforeAttempt ? { beforeAttempt: media.beforeAttempt } : {}),
         ...(media.beforePhysicalSend
           ? { beforePhysicalSend: media.beforePhysicalSend }
+          : {}),
+        ...(media.disarmPhysicalSend
+          ? { disarmPhysicalSend: media.disarmPhysicalSend }
           : {}),
       });
       return {
@@ -358,6 +514,13 @@ export class MattermostAdapter implements ChannelAdapter {
         confirmedNotSent: true,
         errorCode: "AIRGAP_BLOCKED",
       };
+    if (error instanceof SelfHostedUrlError)
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: error.errorCode,
+      };
     if (error instanceof MattermostApiError)
       return {
         ok: false,
@@ -366,7 +529,16 @@ export class MattermostAdapter implements ChannelAdapter {
         ambiguousDelivery: error.ambiguousDelivery,
         errorCode: error.ambiguousDelivery
           ? "CHANNEL_AMBIGUOUS_DELIVERY"
-          : `MATTERMOST_HTTP_${String(error.httpStatus)}`,
+          : error.intentCasConflict
+            ? "CHANNEL_INTENT_CAS_CONFLICT"
+            : `MATTERMOST_HTTP_${String(error.httpStatus)}`,
+      };
+    if (error instanceof MattermostPermanentError)
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: true,
+        errorCode: error.errorCode,
       };
     return {
       ok: false,

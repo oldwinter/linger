@@ -6,7 +6,11 @@ import {
   recordNodeAirgapBlocked,
   recordNodeNetworkActivity,
 } from "../../../airgap-runtime.js";
-import { assertSafeSelfHostedWsUrl } from "../selfhosted-url.js";
+import {
+  assertSafeSelfHostedTarget,
+  assertSafeSelfHostedWsUrl,
+  type SelfHostedLookup,
+} from "../selfhosted-url.js";
 import {
   redactMattermostToken,
   type MattermostWebSocketEvent,
@@ -34,6 +38,7 @@ export interface MattermostWebSocketClientOptions {
   readonly serverUrl: string;
   readonly accessToken: string;
   readonly allowPrivateNetwork?: boolean;
+  readonly lookupImpl?: SelfHostedLookup;
   readonly factory?: MattermostWebSocketFactory;
   readonly signal?: AbortSignal;
   readonly onEvent: (event: MattermostWebSocketEvent) => void;
@@ -45,13 +50,21 @@ export interface MattermostWebSocketClientOptions {
 export class MattermostWebSocketClient {
   #socket: MattermostWebSocketLike | undefined;
   #offAirgap: (() => void) | undefined;
+  #cleanupConnection: (() => void) | undefined;
+  #rejectConnection: (() => void) | undefined;
+  #recordActiveClose: (() => void) | undefined;
   readonly #options: MattermostWebSocketClientOptions;
   constructor(options: MattermostWebSocketClientOptions) {
     this.#options = options;
   }
   async connect(): Promise<void> {
-    const url = assertSafeSelfHostedWsUrl(
+    const checkedServerUrl = await assertSafeSelfHostedTarget(
       this.#options.serverUrl,
+      this.#options.allowPrivateNetwork,
+      this.#options.lookupImpl,
+    );
+    const url = assertSafeSelfHostedWsUrl(
+      checkedServerUrl,
       this.#options.allowPrivateNetwork,
     );
     if (isNodeAirgapBlockingOutbound()) {
@@ -73,6 +86,51 @@ export class MattermostWebSocketClient {
         once: true,
       });
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let closedRecorded = false;
+      const timer = setTimeout(() => {
+        finish(new Error("Mattermost WebSocket handshake timed out"));
+      }, 15_000);
+      const recordClosed = (state: "failed" | "cancelled") => {
+        if (closedRecorded) return;
+        closedRecorded = true;
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: `${new URL(url).hostname}${new URL(url).pathname}`,
+          boundary: "internet",
+          sent: 0,
+          received: 0,
+          state,
+        });
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.removeEventListener?.("open", onOpen);
+        socket.removeEventListener?.("message", onMessage);
+        socket.removeEventListener?.("close", onClose);
+        socket.removeEventListener?.("error", onError);
+        if (this.#cleanupConnection === cleanup)
+          this.#cleanupConnection = undefined;
+      };
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        this.#rejectConnection = undefined;
+        this.#recordActiveClose = undefined;
+        cleanup();
+        if (error) {
+          recordClosed(this.#options.signal?.aborted ? "cancelled" : "failed");
+          try {
+            socket.close(1000, "LingerX stopped");
+          } catch {
+            /* best effort */
+          }
+          reject(error);
+        } else resolve();
+      };
+      this.#recordActiveClose = () =>
+        recordClosed(this.#options.signal?.aborted ? "cancelled" : "cancelled");
       const onOpen = () => {
         socket.send(
           JSON.stringify({
@@ -87,6 +145,10 @@ export class MattermostWebSocketClient {
           boundary: "internet",
           state: "active",
         });
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#rejectConnection = undefined;
         resolve();
       };
       const onMessage = (event: MattermostWebSocketEventLike) => {
@@ -98,13 +160,19 @@ export class MattermostWebSocketClient {
         }
       };
       const onClose = () => {
-        this.#offAirgap?.();
-        this.#offAirgap = undefined;
-        reject(new Error("Mattermost WebSocket closed"));
+        if (settled) {
+          recordClosed("failed");
+          cleanup();
+          this.#socket = undefined;
+          this.#offAirgap?.();
+          this.#offAirgap = undefined;
+          return;
+        }
+        finish(new Error("Mattermost WebSocket closed"));
       };
       const onError = () => {
         this.#options.onFatalError?.("MATTERMOST_WS_ERROR");
-        reject(
+        finish(
           new Error(
             redactMattermostToken(
               "Mattermost WebSocket connection failed",
@@ -113,6 +181,9 @@ export class MattermostWebSocketClient {
           ),
         );
       };
+      this.#cleanupConnection = cleanup;
+      this.#rejectConnection = () =>
+        finish(new Error("Mattermost WebSocket closed"));
       socket.addEventListener("open", onOpen);
       socket.addEventListener("message", onMessage);
       socket.addEventListener("close", onClose);
@@ -120,6 +191,12 @@ export class MattermostWebSocketClient {
     });
   }
   close(): void {
+    this.#rejectConnection?.();
+    this.#rejectConnection = undefined;
+    this.#recordActiveClose?.();
+    this.#recordActiveClose = undefined;
+    this.#cleanupConnection?.();
+    this.#cleanupConnection = undefined;
     const socket = this.#socket;
     this.#socket = undefined;
     this.#offAirgap?.();
