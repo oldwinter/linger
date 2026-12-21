@@ -12,7 +12,10 @@ import type { ReactElement, ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubLocalRuntimeHealthObservation,
+} from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { ComputerDetail } from "./computer-detail";
@@ -814,7 +817,9 @@ it("opens the organizer only on the enrolled Desktop and waits for a folder choi
 
 it("renders runtime health probes and offers a manual re-check", () => {
   const onRefreshStatus = vi.fn();
-  const observation = (state: "healthy" | "failed" | "unknown") => ({
+  const observation = (
+    state: "healthy" | "failed" | "unknown",
+  ): TeamHubLocalRuntimeHealthObservation => ({
     state,
     evidence:
       state === "healthy"

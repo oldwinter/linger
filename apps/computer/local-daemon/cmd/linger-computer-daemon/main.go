@@ -1744,7 +1744,11 @@ func applyRuntimeDiscovery(
 ) error {
 	next = inventory.preserveInconclusiveIdentities(next)
 	trigger := runtimeHealthTrigger(inventory.diagnostics, next.Diagnostics)
-	next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
+	if trigger == provider.HealthTriggerAutomatic {
+		next.Diagnostics = retainRuntimeHealth(inventory.diagnostics, next.Diagnostics)
+	} else {
+		next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
+	}
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
 	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)
@@ -1776,6 +1780,24 @@ func runtimeHealthTrigger(previous, next []provider.RuntimeDiagnostic) string {
 	return provider.HealthTriggerAutomatic
 }
 
+func retainRuntimeHealth(previous, next []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {
+	byType := make(map[string]*provider.RuntimeHealth, len(previous))
+	for _, diagnostic := range previous {
+		if diagnostic.Health == nil {
+			continue
+		}
+		health := *diagnostic.Health
+		byType[diagnostic.Type] = &health
+	}
+	retained := slices.Clone(next)
+	for index := range retained {
+		if health, ok := byType[retained[index].Type]; ok {
+			retained[index].Health = health
+		}
+	}
+	return retained
+}
+
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
 // the models their current login refused.
 type runtimeInventory struct {
@@ -1797,7 +1819,6 @@ type runtimeInventory struct {
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
-	diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), diagnostics, provider.HealthTriggerStartup)
 	inventory := &runtimeInventory{
 		computer:    computer,
 		rejected:    rejected,

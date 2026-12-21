@@ -10,6 +10,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
+// HealthStateHealthy, HealthStateFailed, and HealthStateUnknown are the
+// sanitized aggregate states used by runtime health probes.
 const (
 	HealthStateHealthy = "healthy"
 	HealthStateFailed  = "failed"
@@ -39,6 +41,7 @@ type RuntimeHealth struct {
 	Permissions   HealthObservation `json:"permissions"`
 }
 
+// HealthObservation is the sanitized result of one runtime health probe.
 type HealthObservation struct {
 	State         string `json:"state"`
 	Evidence      string `json:"evidence"`
