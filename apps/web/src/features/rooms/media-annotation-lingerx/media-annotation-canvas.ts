@@ -4,9 +4,10 @@ import {
   ANNOTATION_MARKER_RING,
   ANNOTATION_MARKER_SHADOW,
   computeMarkerMetrics,
+  formatTimestampFont,
   resolveBoxPlacement,
+  resolveCanonicalTimestampPlacement,
   resolvePinPlacements,
-  resolveTimestampBadgePlacement,
   type ResolvedBoxPlacement,
   type ResolvedPinPlacement,
   type TimestampPillGeometry,
@@ -211,7 +212,7 @@ function drawTimestampBadge(
   ctx.strokeStyle = TIMESTAMP_BORDER;
   ctx.stroke();
 
-  ctx.font = `600 ${pill.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+  ctx.font = formatTimestampFont(pill.fontSize);
 
   if (pill.orientation === "vertical") {
     const centerX = pill.x + pill.width / 2;
@@ -317,25 +318,18 @@ export async function renderAnnotatedImageFile({
       (item): item is PinAnnotation => item.kind === "pin",
     );
 
-    // Draw timestamp badge first in the cleanest unobstructed corner so markers
-    // stay visually prominent even when all four corners are busy.
+    // Draw timestamp badge first using the single canonical export-space
+    // placement shared with live stage preview.
     if (timestampLabel) {
-      const prelim = resolveTimestampBadgePlacement({
+      const { pill } = resolveCanonicalTimestampPlacement({
         annotations,
-        height,
         label: timestampLabel,
-        width,
+        maxEdge,
+        measureContext: ctx,
+        naturalHeight,
+        naturalWidth,
       });
-      ctx.font = `600 ${prelim.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
-      const measuredTextWidth = ctx.measureText(timestampLabel).width;
-      const finalPill = resolveTimestampBadgePlacement({
-        annotations,
-        height,
-        label: timestampLabel,
-        measuredTextWidth,
-        width,
-      });
-      drawTimestampBadge(ctx, finalPill, timestampLabel);
+      drawTimestampBadge(ctx, pill, timestampLabel);
     }
 
     for (const box of boxes) {

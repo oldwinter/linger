@@ -1,3 +1,7 @@
+import {
+  MAX_EXPORT_EDGE_PX,
+  computeScaledDimensions,
+} from "./media-annotation-model";
 import type {
   BoxAnnotation,
   MediaAnnotationItem,
@@ -68,6 +72,71 @@ export interface TimestampPillGeometry {
   readonly width: number;
   readonly x: number;
   readonly y: number;
+}
+
+export interface CanonicalTimestampPlacement {
+  readonly exportHeight: number;
+  readonly exportWidth: number;
+  readonly pill: TimestampPillGeometry;
+}
+
+export function formatTimestampFont(fontSize: number): string {
+  return `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+}
+
+let sharedMeasureCanvas: HTMLCanvasElement | null = null;
+let lastMeasuredContext: CanvasRenderingContext2D | null = null;
+const measuredWidthCache = new Map<string, number>();
+
+function getSharedMeasureContext(): CanvasRenderingContext2D | null {
+  if (typeof document === "undefined") return null;
+  try {
+    if (!sharedMeasureCanvas) {
+      sharedMeasureCanvas = document.createElement("canvas");
+    }
+    return sharedMeasureCanvas.getContext("2d");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Measures video timestamp text width with the exact Canvas 2D font used on
+ * export, caching measurements per active context instance and falling back
+ * to `undefined` only in environments without Canvas 2D support.
+ */
+export function measureTimestampTextWidth(
+  label: string,
+  fontSize: number,
+  ctx?: CanvasRenderingContext2D | null,
+): number | undefined {
+  const activeCtx = ctx ?? getSharedMeasureContext();
+  if (!activeCtx || typeof activeCtx.measureText !== "function") {
+    return undefined;
+  }
+  const font = formatTimestampFont(fontSize);
+  const cacheKey = `${font}\0${label}`;
+  if (!ctx) {
+    if (lastMeasuredContext !== activeCtx) {
+      measuredWidthCache.clear();
+      lastMeasuredContext = activeCtx;
+    } else {
+      const cached = measuredWidthCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
+  }
+  try {
+    activeCtx.font = font;
+    const width = activeCtx.measureText(label).width;
+    if (!Number.isFinite(width) || width <= 0) return undefined;
+    if (!ctx) {
+      if (measuredWidthCache.size > 256) measuredWidthCache.clear();
+      measuredWidthCache.set(cacheKey, width);
+    }
+    return width;
+  } catch {
+    return undefined;
+  }
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -833,5 +902,52 @@ export function resolveTimestampBadgePlacement(input: {
     width: pillWidth,
     x: best.x,
     y: best.y,
+  };
+}
+
+/**
+ * Single canonical video timestamp placement shared identically by live stage
+ * preview and offscreen PNG export. Always computes geometry in the `<= 2048px`
+ * export coordinate space using the exact same Canvas 2D `measureText` path so
+ * preview and export can never diverge onto different edges at boundary points.
+ */
+export function resolveCanonicalTimestampPlacement(input: {
+  readonly annotations: readonly MediaAnnotationItem[];
+  readonly label: string;
+  readonly maxEdge?: number;
+  readonly measureContext?: CanvasRenderingContext2D | null;
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+}): CanonicalTimestampPlacement {
+  const { height: exportHeight, width: exportWidth } = computeScaledDimensions(
+    input.naturalWidth,
+    input.naturalHeight,
+    input.maxEdge ?? MAX_EXPORT_EDGE_PX,
+  );
+  const prelim = resolveTimestampBadgePlacement({
+    annotations: input.annotations,
+    height: exportHeight,
+    label: input.label,
+    width: exportWidth,
+  });
+  const measuredTextWidth = measureTimestampTextWidth(
+    input.label,
+    prelim.fontSize,
+    input.measureContext,
+  );
+  const pill =
+    measuredTextWidth !== undefined
+      ? resolveTimestampBadgePlacement({
+          annotations: input.annotations,
+          height: exportHeight,
+          label: input.label,
+          measuredTextWidth,
+          width: exportWidth,
+        })
+      : prelim;
+  return {
+    exportHeight,
+    exportWidth,
+    pill,
   };
 }

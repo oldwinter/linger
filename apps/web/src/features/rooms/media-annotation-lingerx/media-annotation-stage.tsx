@@ -17,8 +17,8 @@ import {
   ANNOTATION_MARKER_FILL_SOFT,
   ANNOTATION_MARKER_RING,
   resolveBoxPlacement,
+  resolveCanonicalTimestampPlacement,
   resolvePinPlacements,
-  resolveTimestampBadgePlacement,
   type ResolvedBoxPlacement,
   type ResolvedPinPlacement,
 } from "./media-annotation-geometry";
@@ -497,14 +497,37 @@ export function MediaAnnotationStage({
   );
   const calloutPins = pinPlacements.filter((placement) => placement.hasCallout);
 
-  const timestampPlacement = timestampLabel
-    ? resolveTimestampBadgePlacement({
+  const canonicalTimestamp = timestampLabel
+    ? resolveCanonicalTimestampPlacement({
         annotations,
-        height: renderStageSize.height,
         label: timestampLabel,
-        width: renderStageSize.width,
+        naturalHeight:
+          naturalHeight > 0 ? naturalHeight : renderStageSize.height,
+        naturalWidth: naturalWidth > 0 ? naturalWidth : renderStageSize.width,
       })
     : null;
+  const previewTimestampScale = canonicalTimestamp
+    ? Math.min(
+        renderStageSize.width / Math.max(1, canonicalTimestamp.exportWidth),
+        renderStageSize.height / Math.max(1, canonicalTimestamp.exportHeight),
+      )
+    : 1;
+  const previewTimestampShortEdgePx = canonicalTimestamp
+    ? Math.min(
+        (canonicalTimestamp.pill.width /
+          Math.max(1, canonicalTimestamp.exportWidth)) *
+          renderStageSize.width,
+        (canonicalTimestamp.pill.height /
+          Math.max(1, canonicalTimestamp.exportHeight)) *
+          renderStageSize.height,
+      )
+    : 0;
+  // Hide the duplicate stage pill when extreme aspect ratios shrink its short
+  // edge below 12px on screen (the top toolbar still shows the timestamp while
+  // the exported PNG renders the full-resolution timestamp badge).
+  const showStageTimestamp = Boolean(
+    timestampLabel && canonicalTimestamp && previewTimestampShortEdgePx >= 12,
+  );
 
   const editingItem = editingId
     ? (annotations.find((item) => item.id === editingId) ?? null)
@@ -578,20 +601,20 @@ export function MediaAnnotationStage({
           src={imageSrc}
         />
 
-        {timestampLabel && timestampPlacement ? (
+        {showStageTimestamp && canonicalTimestamp ? (
           <div
             className="pointer-events-none absolute z-10 flex items-center justify-center overflow-hidden rounded-full border border-white/20 bg-black/85 font-mono font-semibold leading-none whitespace-nowrap tabular-nums text-white shadow-md backdrop-blur-xs"
-            data-corner={timestampPlacement.corner}
-            data-orientation={timestampPlacement.orientation}
+            data-corner={canonicalTimestamp.pill.corner}
+            data-orientation={canonicalTimestamp.pill.orientation}
             data-testid="media-annotation-stage-timestamp"
             style={{
-              fontSize: `${timestampPlacement.fontSize}px`,
-              gap: `${timestampPlacement.dotGap}px`,
-              height: `${(timestampPlacement.height / Math.max(1, renderStageSize.height)) * 100}%`,
-              left: `${(timestampPlacement.x / Math.max(1, renderStageSize.width)) * 100}%`,
-              top: `${(timestampPlacement.y / Math.max(1, renderStageSize.height)) * 100}%`,
-              width: `${(timestampPlacement.width / Math.max(1, renderStageSize.width)) * 100}%`,
-              ...(timestampPlacement.orientation === "vertical"
+              fontSize: `${Math.max(6, canonicalTimestamp.pill.fontSize * previewTimestampScale)}px`,
+              gap: `${Math.max(2, canonicalTimestamp.pill.dotGap * previewTimestampScale)}px`,
+              height: `${(canonicalTimestamp.pill.height / Math.max(1, canonicalTimestamp.exportHeight)) * 100}%`,
+              left: `${(canonicalTimestamp.pill.x / Math.max(1, canonicalTimestamp.exportWidth)) * 100}%`,
+              top: `${(canonicalTimestamp.pill.y / Math.max(1, canonicalTimestamp.exportHeight)) * 100}%`,
+              width: `${(canonicalTimestamp.pill.width / Math.max(1, canonicalTimestamp.exportWidth)) * 100}%`,
+              ...(canonicalTimestamp.pill.orientation === "vertical"
                 ? { writingMode: "vertical-rl" as const }
                 : {}),
             }}
@@ -600,8 +623,8 @@ export function MediaAnnotationStage({
               className="shrink-0 rounded-full"
               style={{
                 backgroundColor: ANNOTATION_MARKER_FILL,
-                height: `${timestampPlacement.dotRadius * 2}px`,
-                width: `${timestampPlacement.dotRadius * 2}px`,
+                height: `${Math.max(3, canonicalTimestamp.pill.dotRadius * 2 * previewTimestampScale)}px`,
+                width: `${Math.max(3, canonicalTimestamp.pill.dotRadius * 2 * previewTimestampScale)}px`,
               }}
             />
             <span>{timestampLabel}</span>

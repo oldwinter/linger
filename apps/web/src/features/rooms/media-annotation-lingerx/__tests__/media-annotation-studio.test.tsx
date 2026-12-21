@@ -28,7 +28,7 @@ import {
   useOptionalMediaAnnotationHost,
 } from "../media-annotation-context";
 import { mediaAnnotationEntryMessages } from "../media-annotation-entry.messages";
-import { resolveTimestampBadgePlacement } from "../media-annotation-geometry";
+import { resolveCanonicalTimestampPlacement } from "../media-annotation-geometry";
 import { mediaAnnotationMessages } from "../media-annotation.messages";
 import { MediaAnnotationStudio } from "../media-annotation-studio";
 import * as videoCaptureModule from "../media-annotation-video-capture";
@@ -608,80 +608,279 @@ describe("MediaAnnotationStudio interactions", () => {
     expect(onClose).toHaveBeenCalledWith(1);
   });
 
-  it("positions the live preview video timestamp using the exact collision-free geometry shared with export", async () => {
-    stubStageBounds({ height: 540, width: 960 }, { height: 640, width: 1080 });
+  it("matches live preview video timestamp placement 1:1 with real Canvas export across critical boundary points", async () => {
+    // Realistic Canvas 2D measureText (0.60em monospace advance, different from
+    // the 0.66em fallback) shared by both preview and real PNG export.
+    const fakeCtx = {
+      arc: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      drawImage: vi.fn(),
+      fill: vi.fn(),
+      fillStyle: "",
+      fillText: vi.fn(),
+      font: "",
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high" as ImageSmoothingQuality,
+      lineCap: "butt" as CanvasLineCap,
+      lineTo: vi.fn(),
+      lineWidth: 1,
+      measureText: vi.fn(function (
+        this: CanvasRenderingContext2D,
+        text: string,
+      ) {
+        const match = /(\d+(?:\.\d+)?)px/u.exec(this.font);
+        const px = match ? Number(match[1]) : 16;
+        return { width: text.length * px * 0.6 } as TextMetrics;
+      }),
+      moveTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      restore: vi.fn(),
+      rotate: vi.fn(),
+      save: vi.fn(),
+      shadowBlur: 0,
+      shadowColor: "",
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      stroke: vi.fn(),
+      strokeStyle: "",
+      textAlign: "left" as CanvasTextAlign,
+      textBaseline: "alphabetic" as CanvasTextBaseline,
+      translate: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(((
+      id: string,
+    ) => (id === "2d" ? fakeCtx : null)) as HTMLCanvasElement["getContext"]);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob(["png-data"], { type: "image/png" }));
+    });
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 1080,
+      naturalWidth: 1920,
+    } as HTMLImageElement);
+
+    // Viewport 1080x623 yields exact 1044x587 stage for 1920x1080 video.
+    stubStageBounds({ height: 587, width: 1044 }, { height: 623, width: 1080 });
+
+    const fourCorners = [
+      { x: 0.075, y: 0.064 },
+      { x: 0.94, y: 0.064 },
+      { x: 0.075, y: 0.936 },
+      { x: 0.94, y: 0.936 },
+    ];
+
+    const boundaryScenarios: readonly {
+      readonly name: string;
+      readonly points: readonly { readonly x: number; readonly y: number }[];
+      readonly secondFrameSec?: number;
+      readonly timestampLabel: string;
+      readonly timestampSec: number;
+    }[] = [
+      {
+        name: "single pin at (153/1044, 38/587) with 00:14",
+        points: [{ x: 153 / 1044, y: 38 / 587 }],
+        timestampLabel: "00:14",
+        timestampSec: 14,
+      },
+      {
+        name: "4 corners + 5th pin at (442/1044, 38/587) with 00:14",
+        points: [...fourCorners, { x: 442 / 1044, y: 38 / 587 }],
+        timestampLabel: "00:14",
+        timestampSec: 14,
+      },
+      {
+        name: "4 corners + 5th pin at (430/1044, 38/587) with 00:14.9",
+        points: [...fourCorners, { x: 430 / 1044, y: 38 / 587 }],
+        secondFrameSec: 14.1,
+        timestampLabel: "00:14.9",
+        timestampSec: 14.9,
+      },
+    ];
+
+    for (const scenario of boundaryScenarios) {
+      vi.mocked(fakeCtx.fillText).mockClear();
+      const onSubmit = vi.fn(() => ({ ok: true as const }));
+      if (scenario.secondFrameSec !== undefined) {
+        vi.spyOn(
+          videoCaptureModule,
+          "captureVideoElementFrame",
+        ).mockReturnValue({
+          frame: {
+            dataUrl: "data:image/png;base64,FRAME_ALT",
+            naturalHeight: 1080,
+            naturalWidth: 1920,
+            timestampSec: scenario.secondFrameSec,
+          },
+          ok: true,
+        });
+      }
+
+      const { unmount } = render(
+        <MediaAnnotationStudio
+          onClose={vi.fn()}
+          onSubmit={onSubmit}
+          request={{
+            durationSec: 45,
+            filename: "boundary-parity.mp4",
+            initialFrame: {
+              dataUrl: "data:image/png;base64,FRAME_MAIN",
+              naturalHeight: 1080,
+              naturalWidth: 1920,
+              timestampSec: scenario.timestampSec,
+            },
+            initialTimestampSec: scenario.timestampSec,
+            kind: "video",
+            videoUrl: "blob:boundary-parity",
+          }}
+          sessionId={1}
+        />,
+      );
+
+      if (scenario.secondFrameSec !== undefined) {
+        // Add same-second sibling frame (14.1s) with an annotation so both
+        // 00:14.1 and 00:14.9 are exported with tenths precision.
+        fireEvent.click(screen.getByTestId("media-annotation-add-moment"));
+        const picker = await screen.findByTestId(
+          "media-annotation-video-picker",
+        );
+        const pickerVideo = picker.querySelector("video")!;
+        vi.spyOn(pickerVideo, "pause").mockImplementation(() => {});
+        act(() => {
+          fireEvent.loadedData(pickerVideo);
+        });
+        fireEvent.click(screen.getByTestId("media-annotation-capture-moment"));
+        const siblingStage = screen.getByTestId("media-annotation-stage");
+        fireEvent.pointerDown(siblingStage, {
+          button: 0,
+          clientX: 522,
+          clientY: 293,
+          pointerId: 99,
+        });
+        const siblingInput = await screen.findByTestId(
+          "media-annotation-note-input",
+        );
+        fireEvent.keyDown(siblingInput, { key: "Enter" });
+        fireEvent.click(await screen.findByTestId("filmstrip-frame-00:14.9"));
+      }
+
+      const stage = screen.getByTestId("media-annotation-stage");
+      for (let i = 0; i < scenario.points.length; i += 1) {
+        const pt = scenario.points[i]!;
+        fireEvent.pointerDown(stage, {
+          button: 0,
+          clientX: pt.x * 1044,
+          clientY: pt.y * 587,
+          pointerId: i + 1,
+        });
+        const input = await screen.findByTestId("media-annotation-note-input");
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+
+      const pillEl = screen.getByTestId("media-annotation-stage-timestamp");
+      expect(pillEl, scenario.name).toHaveTextContent(scenario.timestampLabel);
+      const previewLeftPct = Number.parseFloat(pillEl.style.left);
+      const previewTopPct = Number.parseFloat(pillEl.style.top);
+      const previewWidthPct = Number.parseFloat(pillEl.style.width);
+      const previewHeightPct = Number.parseFloat(pillEl.style.height);
+      const previewOrientation = pillEl.getAttribute("data-orientation");
+
+      // Submit through the real Canvas PNG export path and assert exact parity.
+      fireEvent.click(screen.getByTestId("media-annotation-submit"));
+      await waitFor(() => {
+        expect(onSubmit).toHaveBeenCalledOnce();
+      });
+
+      const exportedCanonical = resolveCanonicalTimestampPlacement({
+        annotations: scenario.points.map((pt, idx) => ({
+          id: `p-${idx + 1}`,
+          kind: "pin" as const,
+          note: "",
+          number: idx + 1,
+          x: pt.x,
+          y: pt.y,
+        })),
+        label: scenario.timestampLabel,
+        measureContext: fakeCtx,
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+      });
+
+      expect(previewOrientation, scenario.name).toBe(
+        exportedCanonical.pill.orientation,
+      );
+      expect(previewLeftPct, scenario.name).toBeCloseTo(
+        (exportedCanonical.pill.x / 1920) * 100,
+        2,
+      );
+      expect(previewTopPct, scenario.name).toBeCloseTo(
+        (exportedCanonical.pill.y / 1080) * 100,
+        2,
+      );
+      expect(previewWidthPct, scenario.name).toBeCloseTo(
+        (exportedCanonical.pill.width / 1920) * 100,
+        2,
+      );
+      expect(previewHeightPct, scenario.name).toBeCloseTo(
+        (exportedCanonical.pill.height / 1080) * 100,
+        2,
+      );
+
+      // Verify the actual Canvas fillText call drew on the exact same edge & text origin.
+      const tsExportCall = vi
+        .mocked(fakeCtx.fillText)
+        .mock.calls.find(([text]) => text === scenario.timestampLabel);
+      expect(tsExportCall, scenario.name).toBeDefined();
+      const exportTextX = Number(tsExportCall![1]);
+      const exportTextY = Number(tsExportCall![2]);
+      expect(exportTextX / 1920, scenario.name).toBeGreaterThanOrEqual(
+        previewLeftPct / 100,
+      );
+      expect(exportTextX / 1920, scenario.name).toBeLessThanOrEqual(
+        (previewLeftPct + previewWidthPct) / 100,
+      );
+      expect(exportTextY / 1080, scenario.name).toBeGreaterThanOrEqual(
+        previewTopPct / 100,
+      );
+      expect(exportTextY / 1080, scenario.name).toBeLessThanOrEqual(
+        (previewTopPct + previewHeightPct) / 100,
+      );
+
+      unmount();
+    }
+  });
+
+  it("hides the duplicate stage timestamp when extreme aspect ratios shrink its preview short edge below 12px while keeping the header timestamp", () => {
+    // 364px narrow viewport displaying a 2048x32 ultra-flat strip -> stage 348x5px
+    stubStageBounds({ height: 5, width: 348 }, { height: 480, width: 364 });
 
     render(
       <MediaAnnotationStudio
         onClose={vi.fn()}
         onSubmit={vi.fn(() => ({ ok: true as const }))}
         request={{
-          durationSec: 45,
-          filename: "corners-preview.mp4",
+          durationSec: 30,
+          filename: "ultra-flat-strip.mp4",
           initialFrame: {
-            dataUrl: "data:image/png;base64,CORNERS",
-            naturalHeight: 1080,
-            naturalWidth: 1920,
+            dataUrl: "data:image/png;base64,FLAT_STRIP",
+            naturalHeight: 32,
+            naturalWidth: 2048,
             timestampSec: 14,
           },
           initialTimestampSec: 14,
           kind: "video",
-          videoUrl: "blob:corners-preview",
+          videoUrl: "blob:ultra-flat-strip",
         }}
         sessionId={1}
       />,
     );
 
-    const stage = screen.getByTestId("media-annotation-stage");
-    const cornerPoints = [
-      { x: 0.075, y: 0.064 },
-      { x: 0.94, y: 0.064 },
-      { x: 0.075, y: 0.936 },
-      { x: 0.94, y: 0.936 },
-    ];
-    for (let i = 0; i < cornerPoints.length; i += 1) {
-      const pt = cornerPoints[i]!;
-      fireEvent.pointerDown(stage, {
-        button: 0,
-        clientX: pt.x * 960,
-        clientY: pt.y * 540,
-        pointerId: i + 1,
-      });
-      const input = await screen.findByTestId("media-annotation-note-input");
-      fireEvent.keyDown(input, { key: "Enter" });
-    }
-
-    // Wait for layout measurement on the 1080x640 viewport -> fitted stage size (1080-36=1044, 640-36=604 -> 960x540 scale = min(1044/1920, 604/1080) = 0.54375 -> 1044x587).
-    const stageWidth = Number.parseFloat(stage.style.width) || 960;
-    const stageHeight = Number.parseFloat(stage.style.height) || 540;
-    const expected = resolveTimestampBadgePlacement({
-      annotations: cornerPoints.map((pt, idx) => ({
-        id: `p-${idx + 1}`,
-        kind: "pin" as const,
-        note: "",
-        number: idx + 1,
-        x: pt.x,
-        y: pt.y,
-      })),
-      height: stageHeight,
-      label: "00:14",
-      width: stageWidth,
-    });
-
-    const pillEl = screen.getByTestId("media-annotation-stage-timestamp");
-    const leftPct = Number.parseFloat(pillEl.style.left);
-    const topPct = Number.parseFloat(pillEl.style.top);
-    const widthPct = Number.parseFloat(pillEl.style.width);
-    const heightPct = Number.parseFloat(pillEl.style.height);
-
-    // Live preview moves off the occupied corners to the exact top-center coordinate from resolveTimestampBadgePlacement.
-    expect(leftPct).toBeCloseTo((expected.x / stageWidth) * 100, 2);
-    expect(topPct).toBeCloseTo((expected.y / stageHeight) * 100, 2);
-    expect(widthPct).toBeCloseTo((expected.width / stageWidth) * 100, 2);
-    expect(heightPct).toBeCloseTo((expected.height / stageHeight) * 100, 2);
-    // Confirm the pill moved well away from both left and right corners toward center.
-    expect(leftPct).toBeGreaterThan(30);
-    expect(leftPct + widthPct).toBeLessThan(70);
+    expect(
+      screen.getByTestId("media-annotation-header-timestamp"),
+    ).toHaveTextContent("00:14");
+    expect(
+      screen.queryByTestId("media-annotation-stage-timestamp"),
+    ).not.toBeInTheDocument();
   });
 });
 

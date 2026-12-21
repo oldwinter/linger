@@ -6,6 +6,7 @@ import {
   ANNOTATION_MARKER_FILL,
   computeMarkerMetrics,
   resolveBoxPlacement,
+  resolveCanonicalTimestampPlacement,
   resolvePinPlacements,
   resolveTimestampBadgePlacement,
 } from "../media-annotation-geometry";
@@ -663,6 +664,138 @@ describe("shared marker geometry, edge callouts, ultra-flat bounds, and timestam
         width: 2048,
       });
       expect(flat.pill.orientation).toBe("horizontal");
+    }
+  });
+
+  it("produces identical canonical export-space timestamp placement across boundary points when preview and export share Canvas 2D measureText", async () => {
+    const fakeCtx = createFake2dContext({
+      measureText: vi.fn(function (
+        this: CanvasRenderingContext2D,
+        text: string,
+      ) {
+        const sizeMatch = /(\d+(?:\.\d+)?)px/u.exec(this.font);
+        const px = sizeMatch ? Number(sizeMatch[1]) : 16;
+        // Realistic monospace advance (0.60em, distinct from 0.66em fallback)
+        return { width: text.length * px * 0.6 } as TextMetrics;
+      }),
+    });
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob(["png-data"], { type: "image/png" }));
+    });
+
+    const fourCorners = [
+      {
+        id: "c1",
+        kind: "pin" as const,
+        note: "TL",
+        number: 1,
+        x: 0.075,
+        y: 0.064,
+      },
+      {
+        id: "c2",
+        kind: "pin" as const,
+        note: "TR",
+        number: 2,
+        x: 0.94,
+        y: 0.064,
+      },
+      {
+        id: "c3",
+        kind: "pin" as const,
+        note: "BL",
+        number: 3,
+        x: 0.075,
+        y: 0.936,
+      },
+      {
+        id: "c4",
+        kind: "pin" as const,
+        note: "BR",
+        number: 4,
+        x: 0.94,
+        y: 0.936,
+      },
+    ];
+
+    const boundaryCases = [
+      {
+        annotations: [
+          {
+            id: "p1",
+            kind: "pin" as const,
+            note: "Boundary 1",
+            number: 1,
+            x: 153 / 1044,
+            y: 38 / 587,
+          },
+        ],
+        label: "00:14",
+        name: "1920x1080 single pin at (153/1044, 38/587)",
+      },
+      {
+        annotations: [
+          ...fourCorners,
+          {
+            id: "p5",
+            kind: "pin" as const,
+            note: "Boundary 5",
+            number: 5,
+            x: 442 / 1044,
+            y: 38 / 587,
+          },
+        ],
+        label: "00:14",
+        name: "1920x1080 4 corners + 5th pin at (442/1044, 38/587)",
+      },
+      {
+        annotations: [
+          ...fourCorners,
+          {
+            id: "p5",
+            kind: "pin" as const,
+            note: "Boundary 5 tenths",
+            number: 5,
+            x: 430 / 1044,
+            y: 38 / 587,
+          },
+        ],
+        label: "00:14.9",
+        name: "1920x1080 4 corners + 5th pin at (430/1044, 38/587) with 00:14.9",
+      },
+    ];
+
+    for (const tc of boundaryCases) {
+      vi.mocked(fakeCtx.fillText).mockClear();
+      const previewCanonical = resolveCanonicalTimestampPlacement({
+        annotations: tc.annotations,
+        label: tc.label,
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+      });
+      const exported = await renderAnnotatedImageFile({
+        annotations: tc.annotations,
+        filename: "parity.png",
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+        source: document.createElement("img"),
+        timestampLabel: tc.label,
+      });
+      expect(exported.ok, tc.name).toBe(true);
+      const tsCall = vi
+        .mocked(fakeCtx.fillText)
+        .mock.calls.find(([text]) => text === tc.label);
+      expect(tsCall, tc.name).toBeDefined();
+      const expectedTextX =
+        previewCanonical.pill.x +
+        previewCanonical.pill.padX +
+        previewCanonical.pill.dotRadius * 2 +
+        previewCanonical.pill.dotGap;
+      const expectedTextY =
+        previewCanonical.pill.y + previewCanonical.pill.height / 2 + 0.5;
+      expect(Number(tsCall![1]), tc.name).toBeCloseTo(expectedTextX, 4);
+      expect(Number(tsCall![2]), tc.name).toBeCloseTo(expectedTextY, 4);
     }
   });
 });
