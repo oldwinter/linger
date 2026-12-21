@@ -7,6 +7,11 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import {
+  isPhase3VoiceModelSupportedOnHost,
+  type VoiceHostPlatform,
+  VoiceModelEngineMetadataStrip,
+} from "@/features/local-models/multi-angle/voice-models-enhanced";
 import type {
   TeamHubLocalTtsModel,
   TeamHubLocalTtsView,
@@ -209,6 +214,7 @@ export function VoiceTtsModelRow({
       return (
         <TtsModelListItem
           canAct={canAct && !computerOffline}
+          host={view?.computer?.host}
           isOwner={view?.viewer_is_owner !== false}
           isSelected={localEngineActive && selectedModel?.id === model.id}
           key={rowKey}
@@ -264,6 +270,7 @@ export function VoiceTtsModelRow({
 
 function TtsModelListItem({
   canAct,
+  host,
   isOwner,
   isSelected,
   label,
@@ -278,6 +285,7 @@ function TtsModelListItem({
   savingSettings,
 }: {
   canAct: boolean;
+  host?: VoiceHostPlatform | null;
   isOwner: boolean;
   isSelected: boolean;
   label: string;
@@ -338,13 +346,17 @@ function TtsModelListItem({
       ? t(m.statusFailed)
       : undefined;
 
+  const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
+
   return (
     <ModelChoiceRow
       action={
         isAbsent ? (
           <Button
             aria-label={`${t(m.ttsModelActionDownload)} ${label}`}
-            disabled={!canAct || pendingAction !== undefined}
+            disabled={
+              !canAct || !supportedOnHost || pendingAction !== undefined
+            }
             onClick={onDownload}
             size="compact"
             tone="subtle"
@@ -366,7 +378,9 @@ function TtsModelListItem({
         ) : isFailed ? (
           <Button
             aria-label={`${t(m.ttsModelActionRetry)} ${label}`}
-            disabled={!canAct || pendingAction !== undefined}
+            disabled={
+              !canAct || !supportedOnHost || pendingAction !== undefined
+            }
             onClick={onDownload}
             size="compact"
             tone="secondary"
@@ -417,9 +431,17 @@ function TtsModelListItem({
         ) : undefined
       }
       selectable={
-        isDownloaded && !savingSettings && pendingAction === undefined
+        supportedOnHost &&
+        isDownloaded &&
+        !savingSettings &&
+        pendingAction === undefined
       }
-      specs={<TtsModelSpecStrip model={model} />}
+      specs={
+        <>
+          <VoiceModelEngineMetadataStrip host={host} modelId={model.id} />
+          <TtsModelSpecStrip model={model} />
+        </>
+      }
     />
   );
 }

@@ -42,6 +42,8 @@ class EngineSpec:
     supports_service_control: bool = False
     description: str = ""
     supported_platforms: Tuple[str, ...] = APPLE_SILICON_PLATFORMS
+    extra_packages: Tuple[str, ...] = ()
+    min_python: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,7 @@ class ModelSpec:
         )
 
 
-ENGINES: Tuple[EngineSpec, ...] = (
+_BASE_ENGINES: Tuple[EngineSpec, ...] = (
     EngineSpec(
         id="omlx",
         name="oMLX",
@@ -132,7 +134,7 @@ ENGINES: Tuple[EngineSpec, ...] = (
     ),
 )
 
-MODELS: Tuple[ModelSpec, ...] = (
+_BASE_MODELS: Tuple[ModelSpec, ...] = (
     ModelSpec(
         id="qwen3-embedding-0.6b",
         name="Qwen3-Embedding-0.6B",
@@ -243,6 +245,18 @@ MODELS: Tuple[ModelSpec, ...] = (
         supported_platforms=APPLE_SILICON_PLATFORMS,
     ),
 )
+
+from .catalog_audio import build_audio_catalog
+
+AUDIO_ENGINES, AUDIO_MODELS = build_audio_catalog(
+    EngineSpec,
+    ModelSpec,
+    ArtifactSpec,
+    APPLE_SILICON_PLATFORMS,
+)
+
+ENGINES: Tuple[EngineSpec, ...] = _BASE_ENGINES + AUDIO_ENGINES
+MODELS: Tuple[ModelSpec, ...] = _BASE_MODELS + AUDIO_MODELS
 
 ENGINES_BY_ID: Dict[str, EngineSpec] = {spec.id: spec for spec in ENGINES}
 MODELS_BY_ID: Dict[str, ModelSpec] = {spec.id: spec for spec in MODELS}

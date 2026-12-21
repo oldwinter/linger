@@ -167,6 +167,7 @@ type LocalAiController struct {
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
 	omlxDescriptorPath    string
 	onAirlockPolicyChange func()
+	onHardwareAccelChange func(bool)
 	displayName           string
 	systemTelemetry       SystemTelemetryProvider
 	p2                    *localAiControlP2
@@ -286,6 +287,17 @@ func (c *LocalAiController) SetOnAirlockPolicyChange(fn func()) {
 	}
 	c.mu.Lock()
 	c.onAirlockPolicyChange = fn
+	c.mu.Unlock()
+}
+
+// SetOnHardwareAccelChange registers a callback invoked after hardware_accel_set
+// persists a new preference so voice workers can reload their accelerator.
+func (c *LocalAiController) SetOnHardwareAccelChange(fn func(bool)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onHardwareAccelChange = fn
 	c.mu.Unlock()
 }
 
@@ -1419,6 +1431,7 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 	c.mu.RLock()
 	svc := c.localMedia
 	stateDir := c.stateDir
+	onChange := c.onHardwareAccelChange
 	c.mu.RUnlock()
 	var (
 		status multimodal.HardwareAccelStatus
@@ -1431,6 +1444,9 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 	}
 	if err != nil {
 		return nil, err
+	}
+	if onChange != nil {
+		onChange(status.Enabled)
 	}
 	return hardwareAccelStatusMap(status), nil
 }

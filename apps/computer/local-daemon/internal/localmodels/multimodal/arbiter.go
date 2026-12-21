@@ -308,6 +308,20 @@ type arbiterWaiter struct {
 	ch chan struct{}
 }
 
+// ResidentProvider exposes non-LLM resident multimodal memory (for example MLX
+// Audio weights kept warm between requests) so MemoryArbiter accounts for it in
+// budget checks and evicts it before granting an ExclusiveLease or SoftYield.
+type ResidentProvider struct {
+	Modality    Modality
+	MemoryBytes func() (modelID string, bytes uint64)
+	Evict       func(ctx context.Context) error
+}
+
+type registeredResidentProvider struct {
+	name     string
+	provider ResidentProvider
+}
+
 // MemoryArbiter serializes on-demand multimodal bursts on unified memory hosts
 // and enforces Coexist, SoftYield, and ExclusiveLease policies against the host's
 // safe memory ceiling.
@@ -336,6 +350,46 @@ type MemoryArbiter struct {
 	lastLoadedLLMBytes    uint64
 	lastPinnedBytes       uint64
 	onEvent               func(ArbiterEvent)
+	residents             []registeredResidentProvider
+}
+
+// RegisterResidentProvider registers a resident multimodal provider whose
+// memory is accounted for and evicted before conflicting ExclusiveLease or
+// SoftYield grants. Returns an idempotent unregister function.
+func (a *MemoryArbiter) RegisterResidentProvider(name string, provider ResidentProvider) func() {
+	if a == nil || strings.TrimSpace(name) == "" {
+		return func() {}
+	}
+	trimmed := strings.TrimSpace(name)
+	a.mu.Lock()
+	replaced := false
+	for i := range a.residents {
+		if a.residents[i].name == trimmed {
+			a.residents[i].provider = provider
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		a.residents = append(a.residents, registeredResidentProvider{
+			name:     trimmed,
+			provider: provider,
+		})
+	}
+	a.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			for i := range a.residents {
+				if a.residents[i].name == trimmed {
+					a.residents = append(a.residents[:i], a.residents[i+1:]...)
+					break
+				}
+			}
+			a.mu.Unlock()
+		})
+	}
 }
 
 // SetOnEvent attaches an optional callback invoked off-lock when MemoryArbiter
@@ -604,6 +658,56 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 	exclusive := req.RequireExclusive || req.Modality == ModalityVideo
 	yieldReason := YieldedReasonPrefix + string(req.Modality)
 
+	type residentSnapshot struct {
+		name        string
+		modelID     string
+		memoryBytes uint64
+		provider    ResidentProvider
+	}
+	a.mu.Lock()
+	registeredResidents := slices.Clone(a.residents)
+	a.mu.Unlock()
+	var otherResidents []residentSnapshot
+	var otherResidentBytes uint64
+	for _, rp := range registeredResidents {
+		if !exclusive && rp.provider.Modality == req.Modality {
+			continue
+		}
+		if rp.provider.MemoryBytes == nil {
+			continue
+		}
+		resModel, resBytes := rp.provider.MemoryBytes()
+		if resBytes == 0 {
+			continue
+		}
+		otherResidents = append(otherResidents, residentSnapshot{
+			name:        rp.name,
+			modelID:     strings.TrimSpace(resModel),
+			memoryBytes: resBytes,
+			provider:    rp.provider,
+		})
+		otherResidentBytes += resBytes
+	}
+
+	evictResidents := func(targets []residentSnapshot) ([]string, error) {
+		var evicted []string
+		for _, r := range targets {
+			if r.provider.Evict == nil {
+				continue
+			}
+			evictCtx, cancel := context.WithTimeout(ctx, a.unloadTimeout)
+			evErr := r.provider.Evict(evictCtx)
+			cancel()
+			if evErr != nil {
+				return evicted, fmt.Errorf("evict resident %s: %w", r.name, evErr)
+			}
+			if r.modelID != "" {
+				evicted = append(evicted, r.modelID)
+			}
+		}
+		return evicted, nil
+	}
+
 	var (
 		strategy       Strategy
 		yieldedModels  []string
@@ -617,6 +721,16 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			return nil, fmt.Errorf("%w: pinned=%d + requested=%d exceeds safe_budget=%d",
 				ErrExceedsMemoryBudget, pinnedBytes, req.EstimatedPeakBytes, a.safeBudgetBytes)
 		}
+		if len(otherResidents) > 0 {
+			if req.DisallowSoftYield {
+				return nil, ErrSoftYieldDisallowed
+			}
+			evictedRes, evErr := evictResidents(otherResidents)
+			if evErr != nil {
+				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
+			}
+			yieldedModels = append(yieldedModels, evictedRes...)
+		}
 		if len(unpinned) > 0 {
 			if req.DisallowSoftYield {
 				return nil, ErrSoftYieldDisallowed
@@ -625,18 +739,32 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			if unloadErr != nil {
 				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, unloadErr)
 			}
-			yieldedModels = yielded
+			yieldedModels = append(yieldedModels, yielded...)
 			remainingLLMBs = 0
 		}
 		strategy = StrategyExclusiveLease
 		appliedYield = yieldReason
 
-	case pinnedBytes+loadedLLMBytes+req.EstimatedPeakBytes <= a.safeBudgetBytes:
+	case pinnedBytes+loadedLLMBytes+otherResidentBytes+req.EstimatedPeakBytes <= a.safeBudgetBytes:
 		strategy = StrategyCoexist
 
 	case pinnedBytes+req.EstimatedPeakBytes <= a.safeBudgetBytes:
 		if req.DisallowSoftYield {
 			return nil, ErrSoftYieldDisallowed
+		}
+		projected := pinnedBytes + loadedLLMBytes + otherResidentBytes + req.EstimatedPeakBytes
+		// First evict conflicting non-LLM resident weights (e.g. MLX audio) if needed.
+		if len(otherResidents) > 0 && projected > a.safeBudgetBytes {
+			evictedRes, evErr := evictResidents(otherResidents)
+			if evErr != nil {
+				return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, evErr)
+			}
+			yieldedModels = append(yieldedModels, evictedRes...)
+			if otherResidentBytes >= projected {
+				projected = 0
+			} else {
+				projected -= otherResidentBytes
+			}
 		}
 		// Unload largest unpinned LLMs first until the remaining footprint plus
 		// requested multimodal peak fits safely within safeBudgetBytes.
@@ -647,7 +775,6 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			return unpinned[i].ID < unpinned[j].ID
 		})
 		var toUnload []LoadedModelInfo
-		projected := pinnedBytes + loadedLLMBytes + req.EstimatedPeakBytes
 		for _, m := range unpinned {
 			if projected <= a.safeBudgetBytes {
 				break
@@ -669,7 +796,7 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 			return nil, fmt.Errorf("%w: %w", ErrSoftYieldFailed, unloadErr)
 		}
 		strategy = StrategySoftYield
-		yieldedModels = yielded
+		yieldedModels = append(yieldedModels, yielded...)
 		appliedYield = yieldReason
 
 	default:
