@@ -23,6 +23,7 @@ import {
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
 } from "../room-queries";
+import { ThinkingEffortPopover } from "./chat-ux-lingerx/thinking-effort-popover";
 import "./direct-agent-model-switch.css";
 
 const loadEditAgentRuntimeDialog = () =>
@@ -167,7 +168,7 @@ function RuntimeSettingsEntry({
   });
 
   return (
-    <div className="agent-model-switch">
+    <div className="agent-model-switch gap-1">
       <button
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -203,6 +204,30 @@ function RuntimeSettingsEntry({
           size={13}
         />
       </button>
+      <ThinkingEffortPopover
+        busy={busy}
+        client={client}
+        isPending={update.isPending}
+        onOpenFullSettings={() => {
+          update.reset();
+          preloadDialog();
+          setOpen(true);
+        }}
+        onSelectRuntime={(input, callbacks) => {
+          if (updateInFlightRef.current) return;
+          updateInFlightRef.current = true;
+          update.mutate(input, {
+            onError: (err) => {
+              callbacks.onError(err instanceof Error ? err.message : "");
+            },
+            onSuccess: () => {
+              callbacks.onSuccess();
+            },
+          });
+        }}
+        registration={registration}
+        tenantId={tenantId}
+      />
       {registration.runtime?.placement?.type === "local" ? (
         <Suspense fallback={null}>
           <ModelSwitchCheckupDot

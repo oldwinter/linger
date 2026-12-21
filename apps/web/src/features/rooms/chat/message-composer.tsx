@@ -139,6 +139,9 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
+import { restoreComposerFocusIfSafe } from "./chat-ux-lingerx/composer-focus-guard";
+import { ComposerResizeHandle } from "./chat-ux-lingerx/composer-resize-handle";
+import { useComposerResize } from "./chat-ux-lingerx/use-composer-resize";
 
 export interface MessageComposition {
   deliveryMode?: TeamHubMessageDeliveryMode;
@@ -528,6 +531,8 @@ function useMessageComposer(
       ? "queue"
       : manualDeliveryMode
     : undefined;
+  const chatComposer = ariaLabel === undefined;
+  const restoreFocusAfterSendRef = useRef(false);
   const sending = useComposerSend({
     attachments,
     deliveryMode: activeDeliveryMode,
@@ -538,6 +543,7 @@ function useMessageComposer(
       if (sentMode === "queue") {
         setManualDeliveryMode("steer");
       }
+      restoreFocusAfterSendRef.current = true;
     },
     onSend,
     onStageAttachment,
@@ -546,6 +552,44 @@ function useMessageComposer(
     voice,
     voiceModeTarget,
   });
+  useEffect(() => {
+    if (draft.submitting || !restoreFocusAfterSendRef.current) return;
+    restoreFocusAfterSendRef.current = false;
+    if (chatComposer && !disabled && !voice.voiceMode.entered && !submitLabel) {
+      restoreComposerFocusIfSafe(draft.textareaRef.current);
+    }
+  }, [
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
+  const prevAgentWorkingRef = useRef(agentWorking);
+  useEffect(() => {
+    const wasWorking = prevAgentWorkingRef.current;
+    prevAgentWorkingRef.current = agentWorking;
+    if (
+      wasWorking &&
+      !agentWorking &&
+      chatComposer &&
+      !disabled &&
+      !draft.submitting &&
+      !voice.voiceMode.entered &&
+      !submitLabel
+    ) {
+      restoreComposerFocusIfSafe(draft.textareaRef.current);
+    }
+  }, [
+    agentWorking,
+    chatComposer,
+    disabled,
+    draft.submitting,
+    draft.textareaRef,
+    submitLabel,
+    voice.voiceMode.entered,
+  ]);
   const quoteReply = useComposerQuoteReply({ draft });
   const clearReplyContext =
     selectedContextMessages.length > 0 && onRemoveContextMessage
@@ -580,8 +624,24 @@ function useMessageComposer(
     quoteReply,
     sending,
   });
+  const resizeEnabled =
+    chatComposer && !submitLabel && !disabled && !voice.voiceMode.entered;
+  const syncHighlightScroll = useCallback(
+    () =>
+      syncComposerHighlightScroll(
+        draft.textareaRef.current,
+        draft.highlightContentRef.current,
+      ),
+    [draft.highlightContentRef, draft.textareaRef],
+  );
+  const resize = useComposerResize({
+    enabled: resizeEnabled,
+    onSyncHighlightScroll: syncHighlightScroll,
+    textareaRef: draft.textareaRef,
+  });
   useComposerTextarea({
     attachments,
+    customHeight: resize.customHeight,
     draft,
     insertion,
     picker,
@@ -611,7 +671,9 @@ function useMessageComposer(
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
-    chatComposer: ariaLabel === undefined,
+    chatComposer,
+    resize,
+    resizeEnabled,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
     directAgent,
@@ -784,12 +846,15 @@ function MessageComposerView({
       {!voiceMode.entered ? composerHeaderAddon : null}
 
       <div
-        className="message-composer-box"
+        className="message-composer-box relative"
         data-voice-mode={voiceMode.entered || undefined}
         data-voice-prefix={(voiceMode.entered && visibleBody) || undefined}
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
+        {controller.resizeEnabled ? (
+          <ComposerResizeHandle resize={controller.resize} />
+        ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}

@@ -507,7 +507,7 @@ function ThreadPanelContent({
 
   function sendReply(value: MessageComposition) {
     if (!threadRoomId || !participating) return;
-    timeline.pinToLatest();
+    timeline.scrollAfterSend();
     void conversation.delivery.sendMessage(
       withDirectRoomWireBody(value, directPeer),
     );

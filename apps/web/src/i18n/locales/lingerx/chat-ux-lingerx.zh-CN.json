@@ -1,0 +1,20 @@
+{
+  "chatUxLingerx": {
+    "thinkingQuickTriggerAria": "思考强度：{effort}。切换思考强度",
+    "thinkingQuickTriggerTooltip": "思考强度：{effort}",
+    "thinkingPopoverHeading": "思考强度",
+    "thinkingDefaultBadge": "默认",
+    "thinkingSaving": "正在切换思考强度…",
+    "thinkingSaveFailed": "无法更新思考强度。",
+    "thinkingBusyHint": "等待当前 Agent 完成后再切换思考强度。",
+    "thinkingOpenFullSettings": "完整运行设置…",
+    "streamingScrollSettingLabel": "流式回复滚动",
+    "streamingScrollSettingDescription": "选择流式回复到达时自动跟随底部，或停留在你的提问开头方便从头阅读。",
+    "streamingScrollFollowBottom": "跟随底部",
+    "streamingScrollStayAtPrompt": "停在问题开头",
+    "resizeComposerAria": "调整输入框高度",
+    "resizeComposerHint": "拖拽调整输入框高度",
+    "resizeComposerResetHint": "拖拽调整输入框高度 · 双击恢复自动高度",
+    "browserPreferenceLabel": "对话流式滚动与输入框高度"
+  }
+}

@@ -65,6 +65,7 @@ import { codeDownloadMessages } from "./code-block-download-lingerx.messages";
 import type { CodeToken } from "./code-block-highlight";
 import { normalizeAgentReplyMarkdown } from "../markdown/normalize-agent-reply-markdown";
 import { remarkAutolinkCjkBoundary } from "../markdown/remark-autolink-cjk-boundary";
+import { LazyMathMarkdown } from "./chat-ux-lingerx/math-markdown-lazy";
 
 const LazyLocalVaultCitationsCard = lazy(
   () => import("@/features/local-vaults/local-vault-citations-card"),
@@ -301,50 +302,63 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
       : markdownBody;
   const vaultCites = cites.join("\n");
 
+  const allowedElements =
+    authorKind === "agent" ? agentElements : humanElements;
+  const remarkPlugins: NonNullable<
+    ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
+  > = [
+    remarkBreaks,
+    // CommonMark ignores ** next to CJK punctuation, such as a fullwidth colon
+    // (U+FF1A) right before the closing ** that CJK text follows directly.
+    remarkCjkFriendly,
+    ...(authorKind === "agent"
+      ? [remarkGfmPlugin, remarkAutolinkCjkBoundary]
+      : []),
+    ...(authorKind === "agent"
+      ? [unavailableCitationPlugin(t(chatMessages.sourceLinkUnavailable))]
+      : []),
+    structuredReferencePlugin(
+      inlineLinks,
+      Boolean(mentionEveryone && authorKind === "human"),
+    ),
+  ];
+  const urlTransform: ComponentProps<typeof ReactMarkdown>["urlTransform"] = (
+    url,
+  ) =>
+    url === everyoneUrl ||
+    mentionsByUrl.has(url) ||
+    documentsByUrl.has(url) ||
+    skillsByUrl.has(url)
+      ? url
+      : defaultUrlTransform(url);
+
+  const plainMarkdown = (
+    <ReactMarkdown
+      allowedElements={allowedElements}
+      components={markdownComponents}
+      remarkPlugins={remarkPlugins}
+      skipHtml
+      unwrapDisallowed
+      urlTransform={urlTransform}
+    >
+      {renderedMarkdown}
+    </ReactMarkdown>
+  );
+
   return (
     <div
       className="message-markdown min-w-0 max-w-full [overflow-wrap:anywhere]"
       data-variant={variant}
     >
       <MarkdownLinksContext.Provider value={links}>
-        <ReactMarkdown
-          allowedElements={
-            authorKind === "agent" ? agentElements : humanElements
-          }
+        <LazyMathMarkdown
+          allowedElements={allowedElements}
           components={markdownComponents}
-          remarkPlugins={[
-            remarkBreaks,
-            // CommonMark ignores ** next to CJK punctuation, such as a fullwidth colon
-            // (U+FF1A) right before the closing ** that CJK text follows directly.
-            remarkCjkFriendly,
-            ...(authorKind === "agent"
-              ? [remarkGfmPlugin, remarkAutolinkCjkBoundary]
-              : []),
-            ...(authorKind === "agent"
-              ? [
-                  unavailableCitationPlugin(
-                    t(chatMessages.sourceLinkUnavailable),
-                  ),
-                ]
-              : []),
-            structuredReferencePlugin(
-              inlineLinks,
-              Boolean(mentionEveryone && authorKind === "human"),
-            ),
-          ]}
-          skipHtml
-          unwrapDisallowed
-          urlTransform={(url) =>
-            url === everyoneUrl ||
-            mentionsByUrl.has(url) ||
-            documentsByUrl.has(url) ||
-            skillsByUrl.has(url)
-              ? url
-              : defaultUrlTransform(url)
-          }
-        >
-          {renderedMarkdown}
-        </ReactMarkdown>
+          fallback={plainMarkdown}
+          markdown={renderedMarkdown}
+          remarkPlugins={remarkPlugins}
+          urlTransform={urlTransform}
+        />
       </MarkdownLinksContext.Provider>
       {vaultCites ? (
         <div data-lv-cites={vaultCites}>

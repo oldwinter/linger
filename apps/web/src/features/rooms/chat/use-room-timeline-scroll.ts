@@ -6,6 +6,10 @@ import {
   useState,
 } from "react";
 import type { RoomDraftScope } from "../room-drafts";
+import {
+  type StreamingScrollMode,
+  useStreamingScrollMode,
+} from "./chat-ux-lingerx/chat-ux-preferences";
 
 // Presentation-only, bounded to recently visited Rooms in this browser tab.
 // No message content or durable event cursor lives here.
@@ -39,6 +43,9 @@ const JUMP_SETTLE_MS = 800;
  */
 export const QUIET_ROOM_MS = 15 * 60 * 1000;
 
+/** Top breathing room when anchoring a sent prompt in `stay_at_prompt` mode. */
+const PROMPT_ANCHOR_TOP_MARGIN_PX = 16;
+
 /** The first Message row in view, and where it sat when the lane was this wide. */
 interface ReadingAnchor {
   element: Element;
@@ -66,6 +73,8 @@ interface RoomTimelineScrollOptions {
   scope?: RoomDraftScope;
   /** Glide smoothly on auto-follow updates (enabled during active Voice Mode). */
   smoothAutoFollow?: boolean;
+  /** Overrides the stored streaming scroll preference (defaults to browser preference). */
+  streamingScrollMode?: StreamingScrollMode;
 }
 
 export function useRoomTimelineScroll({
@@ -79,7 +88,11 @@ export function useRoomTimelineScroll({
   progressVersion = "",
   scope,
   smoothAutoFollow = false,
+  streamingScrollMode: streamingScrollModeOverride,
 }: RoomTimelineScrollOptions) {
+  const storedStreamingScrollMode = useStreamingScrollMode();
+  const streamingScrollMode =
+    streamingScrollModeOverride ?? storedStreamingScrollMode;
   const scopeKey = scope
     ? JSON.stringify([
         scope.accountId,
@@ -101,6 +114,10 @@ export function useRoomTimelineScroll({
   const hasConversation = messageCount > 0 || pendingMessageCount > 0;
   const hasConversationRef = useRef(hasConversation);
   const smoothAutoFollowRef = useRef(smoothAutoFollow);
+  const streamingScrollModeRef = useRef(streamingScrollMode);
+  const promptAnchorActiveRef = useRef(false);
+  const explicitBottomFollowRef = useRef(false);
+  const previousProgressVersionRef = useRef(progressVersion);
   const glidingRef = useRef(false);
   const lastGlideTargetRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
@@ -135,6 +152,14 @@ export function useRoomTimelineScroll({
   }, [smoothAutoFollow]);
 
   useLayoutEffect(() => {
+    streamingScrollModeRef.current = streamingScrollMode;
+    if (streamingScrollMode !== "stay_at_prompt") {
+      promptAnchorActiveRef.current = false;
+      explicitBottomFollowRef.current = false;
+    }
+  }, [streamingScrollMode]);
+
+  useLayoutEffect(() => {
     const timeline = timelineElement;
 
     if (!timeline) {
@@ -149,6 +174,8 @@ export function useRoomTimelineScroll({
       pendingPrependRef.current = null;
       programmaticScrollTopRef.current = null;
       pinnedJumpTargetRef.current = null;
+      promptAnchorActiveRef.current = false;
+      explicitBottomFollowRef.current = false;
       readingAnchorRef.current = null;
       linkedPositionRef.current = null;
       anchoredRef.current = false;
@@ -252,6 +279,57 @@ export function useRoomTimelineScroll({
       return;
     }
 
+    const progressChanged =
+      previousProgressVersionRef.current !== progressVersion;
+    previousProgressVersionRef.current = progressVersion;
+
+    if (
+      !pendingPrepend &&
+      streamingScrollMode === "stay_at_prompt" &&
+      !smoothAutoFollow &&
+      promptAnchorActiveRef.current
+    ) {
+      const promptEl = findLatestPromptElement(timeline);
+      if (promptEl) {
+        const desired = computePromptAnchorScrollTop(timeline, promptEl);
+        if (desired !== null && Math.abs(desired - timeline.scrollTop) > 0.5) {
+          timeline.scrollTop = desired;
+          lastScrollTopRef.current = timeline.scrollTop;
+          programmaticScrollTopRef.current = timeline.scrollTop;
+          correctedScrollTopRef.current = timeline.scrollTop;
+        }
+      }
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
+      shouldAutoFollowRef.current = false;
+      initialScrollReadyRef.current = true;
+      setInitialScrollReady(true);
+      setAwayFromLatest(!isNearTimelineBottom(timeline));
+      setUnreadDividerVisible(
+        unreadDividerIsInView(timeline, unreadDividerRef.current),
+      );
+      return;
+    }
+
+    if (
+      !pendingPrepend &&
+      streamingScrollMode === "stay_at_prompt" &&
+      !smoothAutoFollow &&
+      progressChanged &&
+      progressVersion !== "" &&
+      initialScrollReadyRef.current &&
+      !explicitBottomFollowRef.current
+    ) {
+      glidingRef.current = false;
+      lastGlideTargetRef.current = null;
+      shouldAutoFollowRef.current = false;
+      setAwayFromLatest(!isNearTimelineBottom(timeline));
+      setUnreadDividerVisible(
+        unreadDividerIsInView(timeline, unreadDividerRef.current),
+      );
+      return;
+    }
+
     if (!pendingPrepend && shouldAutoFollowRef.current) {
       const target = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
       if (
@@ -306,6 +384,7 @@ export function useRoomTimelineScroll({
     progressVersion,
     scopeKey,
     smoothAutoFollow,
+    streamingScrollMode,
   ]);
 
   useLayoutEffect(() => {
@@ -327,6 +406,7 @@ export function useRoomTimelineScroll({
     };
     const clearJumpPin = () => {
       pinnedJumpTargetRef.current = null;
+      promptAnchorActiveRef.current = false;
     };
     const correct = (scrollTop: number) => {
       const before = timeline.scrollTop;
@@ -343,6 +423,27 @@ export function useRoomTimelineScroll({
         return;
       }
       setAwayFromLatest(!isNearTimelineBottom(timeline));
+      if (
+        promptAnchorActiveRef.current &&
+        streamingScrollModeRef.current === "stay_at_prompt" &&
+        !smoothAutoFollowRef.current
+      ) {
+        const promptEl = findLatestPromptElement(timeline);
+        if (promptEl) {
+          const desired = computePromptAnchorScrollTop(timeline, promptEl);
+          if (
+            desired !== null &&
+            Math.abs(desired - timeline.scrollTop) > 0.5
+          ) {
+            correct(desired);
+            programmaticScrollTopRef.current = timeline.scrollTop;
+          }
+        }
+        setUnreadDividerVisible(
+          unreadDividerIsInView(timeline, unreadDividerRef.current),
+        );
+        return;
+      }
       if (!shouldAutoFollowRef.current) {
         // Immediately after a source jump, keep the target centered while
         // late-sizing content (images, cards, or panel width transitions)
@@ -518,6 +619,8 @@ export function useRoomTimelineScroll({
       setAwayFromLatest(!nearBottom && !glidingRef.current);
       if (!corrected && !programmatic) {
         pinnedJumpTargetRef.current = null;
+        promptAnchorActiveRef.current = false;
+        explicitBottomFollowRef.current = nearBottom;
       }
       if (!corrected && !programmatic && !glidingRef.current) {
         shouldAutoFollowRef.current = nearBottom;
@@ -546,9 +649,60 @@ export function useRoomTimelineScroll({
 
   const pinToLatest = useCallback(() => {
     pinnedJumpTargetRef.current = null;
+    promptAnchorActiveRef.current = false;
+    explicitBottomFollowRef.current = true;
     programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = true;
   }, []);
+
+  /**
+   * Positions the timeline after the user sends a message:
+   * - In `follow_bottom` mode, jumps immediately to the bottom and keeps following.
+   * - In `stay_at_prompt` mode, anchors the sent prompt near the top of the
+   *   viewport and avoids pulling down as streaming deltas expand below it.
+   */
+  const scrollAfterSend = useCallback(() => {
+    const timeline = timelineElement;
+    pinnedJumpTargetRef.current = null;
+    programmaticScrollTopRef.current = null;
+    glidingRef.current = false;
+    lastGlideTargetRef.current = null;
+
+    if (
+      streamingScrollModeRef.current === "stay_at_prompt" &&
+      !smoothAutoFollowRef.current
+    ) {
+      explicitBottomFollowRef.current = false;
+      promptAnchorActiveRef.current = true;
+      shouldAutoFollowRef.current = false;
+      if (timeline) {
+        const promptEl = findLatestPromptElement(timeline);
+        if (promptEl) {
+          const desired = computePromptAnchorScrollTop(timeline, promptEl);
+          if (
+            desired !== null &&
+            Math.abs(desired - timeline.scrollTop) > 0.5
+          ) {
+            timeline.scrollTop = desired;
+            lastScrollTopRef.current = timeline.scrollTop;
+            programmaticScrollTopRef.current = timeline.scrollTop;
+            correctedScrollTopRef.current = timeline.scrollTop;
+          }
+        }
+        setAwayFromLatest(!isNearTimelineBottom(timeline));
+      }
+      return;
+    }
+
+    promptAnchorActiveRef.current = false;
+    explicitBottomFollowRef.current = true;
+    shouldAutoFollowRef.current = true;
+    if (timeline) {
+      timeline.scrollTop = timeline.scrollHeight;
+      lastScrollTopRef.current = timeline.scrollTop;
+      setAwayFromLatest(false);
+    }
+  }, [timelineElement]);
 
   /** Returns to the "New messages" divider when it has scrolled out of view. */
   const jumpToUnreadDivider = useCallback(() => {
@@ -559,6 +713,8 @@ export function useRoomTimelineScroll({
     // Going back to the divider is the reader's own move, so Messages that
     // arrive afterwards must not pull the lane to the bottom again.
     pinnedJumpTargetRef.current = null;
+    promptAnchorActiveRef.current = false;
+    explicitBottomFollowRef.current = false;
     programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = false;
     glidingRef.current = false;
@@ -574,6 +730,8 @@ export function useRoomTimelineScroll({
     // An instant jump: a smooth scroll's intermediate scroll events would
     // switch following off and aim at a bottom that streaming has moved.
     pinnedJumpTargetRef.current = null;
+    promptAnchorActiveRef.current = false;
+    explicitBottomFollowRef.current = true;
     programmaticScrollTopRef.current = null;
     shouldAutoFollowRef.current = true;
     glidingRef.current = false;
@@ -601,12 +759,45 @@ export function useRoomTimelineScroll({
     pinToLatest,
     prepareForOlderMessages,
     recordTimelineScroll,
+    scrollAfterSend,
     scrollToLatest,
     timelineElement,
     timelineRef: setTimelineElement,
     unreadDividerRef,
     unreadDividerVisible,
   };
+}
+
+function findLatestPromptElement(timeline: HTMLElement): HTMLElement | null {
+  const ownRows = timeline.querySelectorAll('[data-current-actor="true"]');
+  const lastOwn = ownRows.item(ownRows.length - 1);
+  if (lastOwn instanceof HTMLElement) return lastOwn;
+  const rows = timeline.querySelectorAll("[data-message-id]");
+  const lastRow = rows.item(rows.length - 1);
+  return lastRow instanceof HTMLElement ? lastRow : null;
+}
+
+function computePromptAnchorScrollTop(
+  timeline: HTMLDivElement,
+  element: HTMLElement,
+): number | null {
+  const timelineRect = timeline.getBoundingClientRect();
+  const elementRect = element.getBoundingClientRect();
+  const maxScrollTop = Math.max(
+    0,
+    timeline.scrollHeight - timeline.clientHeight,
+  );
+  const hasGeometry =
+    timelineRect.height > 0 || elementRect.top !== 0 || elementRect.height > 0;
+  if (!hasGeometry) {
+    return Math.min(timeline.scrollTop, maxScrollTop);
+  }
+  const promptTopInScroll =
+    timeline.scrollTop + (elementRect.top - timelineRect.top);
+  return Math.max(
+    0,
+    Math.min(maxScrollTop, promptTopInScroll - PROMPT_ANCHOR_TOP_MARGIN_PX),
+  );
 }
 
 function findTimelineMessageElement(
