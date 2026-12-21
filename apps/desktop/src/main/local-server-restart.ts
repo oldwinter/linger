@@ -50,6 +50,7 @@ export interface RestartCoreServiceOptions {
 
 export interface RestartCoreServiceHost {
   readonly home: string;
+  activeHome?(): Promise<string>;
   hasLocalInstance(): Promise<boolean>;
   suspendRecovery(reason: string): Promise<() => void>;
   switchRelease(

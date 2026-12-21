@@ -208,9 +208,11 @@ export class QuickNoteModule implements Module {
     this.#ctx = ctx;
     this.#stopping = false;
     this.#invalidateAnotherMeCache();
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
+      );
     const pages = this.#session();
     pages.protocol.handle("app", (request) => this.#serve(request));
     const fromCapture = (event: IpcMainEvent | IpcMainInvokeEvent): boolean => {

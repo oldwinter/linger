@@ -99,6 +99,19 @@ type AirgapController interface {
 	SetAirgap(context.Context, AirgapRequest) (any, error)
 }
 
+// DaemonModeRequest configures one PUT /v1/daemon-mode call on the owner-only
+// control socket ("full" or "gateway_only").
+type DaemonModeRequest struct {
+	Mode string `json:"mode"`
+}
+
+// DaemonModeController is optionally implemented by a Controller that supports
+// reversible full <-> gateway_only Daemon runtime mode switching.
+type DaemonModeController interface {
+	DaemonModeStatus(context.Context) (any, error)
+	SetDaemonMode(context.Context, DaemonModeRequest) (any, error)
+}
+
 // RuntimeHealthController exposes the owner-only isolated local health probe.
 type RuntimeHealthController interface {
 	RecheckRuntimeHealth(context.Context) (map[string]any, error)
@@ -387,6 +400,29 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 		data, err := drainController.SetDraining(ctx, req)
 		writeResult(writer, data, err)
+	case "/v1/daemon-mode":
+		modeCtrl, ok := s.controller.(DaemonModeController)
+		if !ok {
+			writeError(writer, http.StatusNotImplemented, "unsupported", "Daemon mode switching is not supported by this Daemon")
+			return
+		}
+		switch request.Method {
+		case http.MethodGet:
+			if !requireEmptyBody(writer, request) {
+				return
+			}
+			data, err := modeCtrl.DaemonModeStatus(ctx)
+			writeResult(writer, data, err)
+		case http.MethodPut:
+			req, ok := readDaemonModeRequest(writer, request)
+			if !ok {
+				return
+			}
+			data, err := modeCtrl.SetDaemonMode(ctx, req)
+			writeResult(writer, data, err)
+		default:
+			writeMethod(writer)
+		}
 	case "/airgap":
 		airgapController, ok := s.controller.(AirgapController)
 		if !ok {
@@ -675,6 +711,36 @@ func readLocalModelsKitUpdateRequest(writer http.ResponseWriter, request *http.R
 			writeError(writer, http.StatusBadRequest, "bad_request", "Localmodels kit update feed URL must be HTTPS")
 			return LocalModelsKitUpdateRequest{}, false
 		}
+	}
+	return req, true
+}
+
+func readDaemonModeRequest(writer http.ResponseWriter, request *http.Request) (DaemonModeRequest, bool) {
+	body, err := io.ReadAll(io.LimitReader(request.Body, 4097))
+	if err != nil || len(strings.TrimSpace(string(body))) == 0 {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid daemon mode request")
+		return DaemonModeRequest{}, false
+	}
+	if len(body) > 4096 {
+		writeError(writer, http.StatusRequestEntityTooLarge, "payload_too_large", "Control request is too large")
+		return DaemonModeRequest{}, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	var req DaemonModeRequest
+	if err := decoder.Decode(&req); err != nil {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid daemon mode request")
+		return DaemonModeRequest{}, false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid daemon mode request")
+		return DaemonModeRequest{}, false
+	}
+	req.Mode = strings.ToLower(strings.TrimSpace(req.Mode))
+	if req.Mode != "full" && req.Mode != "gateway_only" {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Field 'mode' must be 'full' or 'gateway_only'")
+		return DaemonModeRequest{}, false
 	}
 	return req, true
 }

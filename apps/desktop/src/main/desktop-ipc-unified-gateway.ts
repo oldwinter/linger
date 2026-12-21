@@ -63,6 +63,12 @@ export function registerUnifiedGatewayIpcHandlers(
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayModels, () =>
     bridge.listModels(),
   );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayLoadModel, (modelId) =>
+    bridge.loadModel(safeModelIdSchema.parse(modelId)),
+  );
+  handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayUnloadModel, (modelId) =>
+    bridge.unloadModel(safeModelIdSchema.parse(modelId)),
+  );
   handleMainFrame(UNIFIED_GATEWAY_IPC.unifiedGatewayMetrics, () =>
     bridge.getMetrics(),
   );

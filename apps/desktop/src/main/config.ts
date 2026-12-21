@@ -51,6 +51,17 @@ export type UpdateCheckIntervalMinutes =
 export const THEME_PREFERENCES = ["system", "light", "dark"] as const;
 export type ThemePreference = (typeof THEME_PREFERENCES)[number];
 
+export const APP_MODES = ["full", "gateway"] as const;
+export type AppMode = (typeof APP_MODES)[number];
+
+export const GATEWAY_CONSOLE_THEMES = [
+  "system",
+  "light",
+  "dark",
+  "black",
+] as const;
+export type GatewayConsoleTheme = (typeof GATEWAY_CONSOLE_THEMES)[number];
+
 const workspaceGrant = z.object({
   grantId: z.string().min(1),
   path: z.string().min(1),
@@ -414,6 +425,20 @@ export const developerModeConfigSchema = z
 
 const desktopLanguageField = z.enum(LANGUAGES).optional();
 const desktopThemeField = z.enum(THEME_PREFERENCES).optional();
+const desktopAppModeField = z.enum(APP_MODES).default("full");
+const desktopGatewayConsoleStrictField = z
+  .object({
+    autoStartGateway: z.boolean().default(true),
+    theme: z.enum(GATEWAY_CONSOLE_THEMES).optional(),
+  })
+  .default({ autoStartGateway: true });
+const desktopGatewayConsoleTolerantField = z
+  .object({
+    autoStartGateway: z.boolean().default(true),
+    theme: z.enum(GATEWAY_CONSOLE_THEMES).optional().catch(undefined),
+  })
+  .default({ autoStartGateway: true })
+  .catch({ autoStartGateway: true });
 const desktopPreferredRuntimeField = z
   .enum(["codex", "claude", "pi", "antigravity"])
   .optional();
@@ -565,6 +590,8 @@ const desktopConfigSharedStrictFields = {
 export const strictDesktopConfig = z.object({
   ...desktopConfigSharedStrictFields,
   language: desktopLanguageField,
+  appMode: desktopAppModeField,
+  gatewayConsole: desktopGatewayConsoleStrictField,
   theme: desktopThemeField,
   imessage: imessageSettingsStrict.default({
     enabled: false,
@@ -605,6 +632,13 @@ export const desktopConfig = z.object({
   // follows; unset until the person chooses one (language.ts). A value
   // this version does not offer is dropped, not the whole file.
   language: desktopLanguageField.catch(undefined),
+  // Machine-level operating mode orthogonal to account-level Web interfaceMode.
+  // "gateway" runs LingerX as a lightweight local model manager + unified API
+  // gateway without starting PostgreSQL, TeamHub, Node Services, or Web SPA.
+  appMode: desktopAppModeField.catch("full"),
+  // Standalone Gateway Console preferences (theme variant including pure black
+  // and whether entering Gateway Mode auto-starts Unified Gateway).
+  gatewayConsole: desktopGatewayConsoleTolerantField,
   // The appearance preference synced from the Web client, driving Electron's
   // nativeTheme.themeSource across titlebars and auxiliary shell windows.
   theme: desktopThemeField.catch(undefined),

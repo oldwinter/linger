@@ -1,4 +1,4 @@
-import { RefreshIcon } from "@hugeicons/core-free-icons";
+import { Alert02Icon, RefreshIcon } from "@hugeicons/core-free-icons";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -19,40 +19,55 @@ import {
 import { storageManagerMessages as m } from "./storage-manager.messages";
 
 export interface StorageOverviewHeaderProps {
+  readonly desktopError?: boolean;
+  readonly desktopLoading?: boolean;
   readonly desktopSummary?: DesktopStorageSummary;
   readonly isDesktopAvailable: boolean;
   readonly isRefreshing: boolean;
   readonly mode: "simple" | "expert";
   readonly onChangeMode: (next: "simple" | "expert") => void;
   readonly onRefresh: () => void;
+  readonly onRetryDesktop?: () => void;
+  readonly onRetryTenant?: () => void;
   readonly onSelectSegment: (segment: StorageSegmentDescriptor) => void;
   readonly selectedSegmentId?: StorageSegmentId | null;
+  readonly tenantError?: boolean;
   readonly tenantId: string;
+  readonly tenantLoading?: boolean;
   readonly tenantSummary?: TeamHubTenantStorageSummary;
 }
 
 export function StorageOverviewHeader({
+  desktopError = false,
+  desktopLoading = false,
   desktopSummary,
   isDesktopAvailable,
   isRefreshing,
   mode,
   onChangeMode,
   onRefresh,
+  onRetryDesktop,
+  onRetryTenant,
   onSelectSegment,
   selectedSegmentId,
+  tenantError = false,
   tenantId,
+  tenantLoading = false,
   tenantSummary,
 }: StorageOverviewHeaderProps) {
   const translation = useTranslation();
   const { t } = translation;
 
-  const { totalFootprintBytes, segments } = computeStorageOverviewMetrics(
-    desktopSummary,
-    tenantSummary,
-  );
-  const nonZeroSegments = segments.filter((seg) => seg.bytes > 0);
+  const {
+    isPhysical,
+    totalFootprintBytes,
+    standaloneDatabaseBytes,
+    barSegments,
+    legendItems,
+  } = computeStorageOverviewMetrics(desktopSummary, tenantSummary);
+  const nonZeroBarSegments = barSegments.filter((seg) => seg.bytes > 0);
   const barDenominator = Math.max(
-    nonZeroSegments.reduce((acc, seg) => acc + seg.bytes, 0),
+    nonZeroBarSegments.reduce((acc, seg) => acc + seg.bytes, 0),
     1,
   );
 
@@ -86,15 +101,22 @@ export function StorageOverviewHeader({
     : null;
 
   const modelsHref = `/t/${encodeURIComponent(tenantId)}/settings/models`;
-  const daemonOffline =
-    isDesktopAvailable && desktopSummary?.daemonStatus === "offline";
+
+  const desktopStatusState: "scanning" | "error" | "offline" | "online" =
+    desktopLoading && !desktopSummary
+      ? "scanning"
+      : desktopError
+        ? "error"
+        : desktopSummary?.daemonStatus === "offline"
+          ? "offline"
+          : "online";
 
   return (
     <section
       className="border-b border-border/60 px-4 py-3.5"
       data-testid="storage-overview-header"
     >
-      {/* Top row: Title, status indicator, Simple/Expert toggle, Refresh */}
+      {/* Top row: Title, honest per-source status, Simple/Expert toggle, Refresh */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">
@@ -103,16 +125,27 @@ export function StorageOverviewHeader({
           {isDesktopAvailable ? (
             <span
               className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+              data-status={desktopStatusState}
               data-testid="storage-daemon-status"
             >
               <CalmStatusDot
                 size="xs"
-                tone={daemonOffline ? "attention" : "online"}
+                tone={
+                  desktopStatusState === "online"
+                    ? "online"
+                    : desktopStatusState === "scanning"
+                      ? "idle"
+                      : "attention"
+                }
               />
               <span className="hidden sm:inline">
-                {daemonOffline
-                  ? t(m.daemonOfflineLabel)
-                  : t(m.daemonOnlineLabel)}
+                {desktopStatusState === "scanning"
+                  ? t(m.daemonScanningLabel)
+                  : desktopStatusState === "error"
+                    ? t(m.daemonErrorLabel)
+                    : desktopStatusState === "offline"
+                      ? t(m.daemonOfflineLabel)
+                      : t(m.daemonOnlineLabel)}
               </span>
             </span>
           ) : (
@@ -184,13 +217,72 @@ export function StorageOverviewHeader({
         </div>
       </div>
 
+      {/* Independent single-source error notices (P2-2 & P2-3: shown even when stale cache exists) */}
+      {isDesktopAvailable && desktopError ? (
+        <div
+          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
+          data-testid="storage-desktop-error-banner"
+          role="alert"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Icon className="shrink-0" icon={Alert02Icon} size={14} />
+            {desktopSummary
+              ? t(m.desktopRefreshErrorTitle)
+              : t(m.desktopSourceErrorTitle)}
+          </span>
+          {onRetryDesktop ? (
+            <Button onClick={onRetryDesktop} size="compact" tone="secondary">
+              {t(m.sourceRetry)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {tenantError ? (
+        <div
+          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
+          data-testid="storage-tenant-error-banner"
+          role="alert"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Icon className="shrink-0" icon={Alert02Icon} size={14} />
+            {tenantSummary
+              ? t(m.tenantRefreshErrorTitle)
+              : t(m.tenantSourceErrorTitle)}
+          </span>
+          {onRetryTenant ? (
+            <Button onClick={onRetryTenant} size="compact" tone="secondary">
+              {t(m.sourceRetry)}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {desktopSummary?.truncated ? (
+        <div
+          className="mt-2.5 flex items-center gap-1.5 text-xs text-muted-foreground"
+          data-testid="storage-partial-scan-notice"
+          role="status"
+        >
+          <Icon className="shrink-0" icon={Alert02Icon} size={13} />
+          <span>{t(m.partialScanNotice)}</span>
+        </div>
+      ) : null}
+
       {/* Primary footprint + disk free readout */}
       <div className="mt-2.5 flex flex-wrap items-baseline justify-between gap-2">
-        <div
-          className="text-[20px] font-semibold tracking-[-0.02em] text-foreground tabular-nums"
-          data-testid="storage-total-footprint"
-        >
-          {formatStorageBytes(totalFootprintBytes)}
+        <div className="flex items-baseline gap-2">
+          <div
+            className="text-[20px] font-semibold tracking-[-0.02em] text-foreground tabular-nums"
+            data-testid="storage-total-footprint"
+          >
+            {formatStorageBytes(totalFootprintBytes)}
+          </div>
+          {isPhysical ? (
+            <span className="text-xs text-muted-foreground">
+              {t(m.physicalDiskLabel)}
+            </span>
+          ) : null}
         </div>
         <div
           className="text-xs text-muted-foreground tabular-nums"
@@ -201,23 +293,25 @@ export function StorageOverviewHeader({
                 free: formatStorageBytes(desktopSummary.disk.availableBytes),
                 total: formatStorageBytes(desktopSummary.disk.totalBytes),
               })
-            : t(m.libraryFootprintWeb, {
-                size: formatStorageBytes(
-                  tenantSummary?.active_unique_bytes ?? 0,
-                ),
-                count: tenantSummary?.active_documents_count ?? 0,
-              })}
+            : tenantSummary
+              ? t(m.libraryFootprintWeb, {
+                  size: formatStorageBytes(tenantSummary.active_unique_bytes),
+                  count: tenantSummary.active_documents_count,
+                })
+              : tenantLoading
+                ? t(m.refreshing)
+                : null}
         </div>
       </div>
 
-      {/* 5px segmented horizontal attribution bar */}
+      {/* 5px segmented horizontal attribution bar (strictly mutually exclusive segments) */}
       <div
         aria-label={t(m.breakdownBarAria)}
         className="mt-3 flex h-[5px] w-full overflow-hidden rounded-full bg-muted/65"
         data-testid="storage-segmented-bar"
         role="img"
       >
-        {nonZeroSegments.map((seg) => {
+        {nonZeroBarSegments.map((seg) => {
           const widthPct = Math.min(
             100,
             Math.max(1.2, (seg.bytes / barDenominator) * 100),
@@ -252,9 +346,9 @@ export function StorageOverviewHeader({
         })}
       </div>
 
-      {/* 6-category legend grid (2x3 on desktop for zero label truncation) */}
+      {/* 6-item legend grid (5 physical buckets + 1 non-additive reclaimable callout in Desktop mode) */}
       <div className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2.5 sm:grid-cols-3">
-        {segments.map((seg) => {
+        {legendItems.map((seg) => {
           const isSelected = selectedSegmentId === seg.id;
           return (
             <div className="min-w-0" key={seg.id}>
@@ -280,6 +374,11 @@ export function StorageOverviewHeader({
                 <div className="mt-0.5 text-[14px] font-medium tracking-[-0.01em] text-foreground tabular-nums">
                   {formatStorageBytes(seg.bytes)}
                 </div>
+                {isPhysical && !seg.inBar ? (
+                  <span className="text-[10px] text-muted-foreground">
+                    {t(m.bucketReclaimableHint)}
+                  </span>
+                ) : null}
               </button>
               {seg.id === "models" ? (
                 <Link
@@ -294,6 +393,61 @@ export function StorageOverviewHeader({
           );
         })}
       </div>
+
+      {/* Separate Logical Library & Trash summary strip (P1-5: honest physical vs logical split) */}
+      {isPhysical && tenantSummary ? (
+        <div
+          className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-border/50 pt-2.5 text-xs text-muted-foreground"
+          data-testid="storage-logical-summary-strip"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+            <span className="font-medium text-foreground">
+              {t(m.logicalStripTitle)}
+            </span>
+            <span>
+              {t(m.logicalActiveSummary, {
+                count: tenantSummary.active_documents_count,
+                size: formatStorageBytes(tenantSummary.active_unique_bytes),
+              })}
+            </span>
+            <span>
+              {t(m.logicalScopeSplit, {
+                owned: formatStorageBytes(tenantSummary.owned.unique_bytes),
+                shared: formatStorageBytes(tenantSummary.shared.unique_bytes),
+              })}
+            </span>
+            <span>
+              {tenantSummary.trash_documents_count > 0
+                ? t(m.logicalTrashSummary, {
+                    count: tenantSummary.trash_documents_count,
+                    size: formatStorageBytes(
+                      tenantSummary.trash_reclaimable_bytes,
+                    ),
+                  })
+                : t(m.logicalTrashEmpty)}
+            </span>
+          </div>
+          <span className="text-[11px] text-muted-foreground/85">
+            {t(m.logicalPhysicalNote)}
+          </span>
+        </div>
+      ) : null}
+
+      {/* P1-6: Pure Web standalone database reference note (never added to logical total/bar) */}
+      {!isPhysical && standaloneDatabaseBytes !== null ? (
+        <div
+          className="mt-3 border-t border-border/50 pt-2 text-xs text-muted-foreground tabular-nums"
+          data-testid="storage-web-standalone-database"
+        >
+          {mode === "simple"
+            ? t(m.standaloneDatabaseSimple, {
+                size: formatStorageBytes(standaloneDatabaseBytes),
+              })
+            : t(m.standaloneDatabaseExpert, {
+                size: formatStorageBytes(standaloneDatabaseBytes),
+              })}
+        </div>
+      ) : null}
     </section>
   );
 }

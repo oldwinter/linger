@@ -10,10 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
+	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -52,7 +57,7 @@ func newSkillLifecycleEnv(t *testing.T, localComputers roomagent.LocalComputerMa
 	t.Cleanup(application.Close)
 	server := httptest.NewServer(application.Handler())
 	registerIntegrationServerCleanup(t, server)
-	env := &testEnv{t: t, databaseURL: databaseURL, pool: pool, server: server}
+	env := &testEnv{t: t, databaseURL: databaseURL, pool: pool, server: server, artifactRoot: artifactRoot}
 	alice := env.login("alice", alicePassword)
 	bob := seedPeerHuman(t, env)
 	return env, alice, bob
@@ -359,5 +364,294 @@ func TestLocalSkillImportFlowConflictsScriptsAndSecurityGuards(t *testing.T) {
 	}, "import-secret")
 	if status != http.StatusConflict || !bytes.Contains(body, []byte("LOCAL_SKILL_SECRET_FILE_UNSUPPORTED")) {
 		t.Fatalf("secret file import: %d %s", status, body)
+	}
+}
+
+func seedTenantWorkspaceSkillForDeleteTest(t *testing.T, env *testEnv, skillID, name, description, creatorActorID string) {
+	t.Helper()
+	ctx := t.Context()
+	archive := makeIntegrationSkillZIP(t, name, description, false, nil)
+	pkg, err := skill.ParsePackage(bytes.NewReader(archive), int64(len(archive)), skill.DefaultPackageLimits())
+	if err != nil {
+		t.Fatalf("parse workspace skill archive: %v", err)
+	}
+	objects, err := artifactstore.NewLocalStore(env.artifactRoot, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestFiles := make([]skill.ManifestFile, 0, len(pkg.Files))
+	for _, file := range pkg.Files {
+		object, putErr := objects.Put(ctx, bytes.NewReader(file.Content))
+		if putErr != nil {
+			t.Fatal(putErr)
+		}
+		manifestFiles = append(manifestFiles, skill.NewManifestFile(file, object.Key))
+	}
+	encodedFiles, err := skill.EncodeManifestFiles(manifestFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := env.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := store.New(tx)
+	creator := pgtype.Text{String: creatorActorID, Valid: creatorActorID != ""}
+	if err := q.CreateTenantSkill(ctx, store.CreateTenantSkillParams{
+		SkillID:          skillID,
+		TenantID:         pgtype.Text{String: acmeTenant, Valid: true},
+		Name:             pkg.Name,
+		AccessScope:      "tenant",
+		CreatedByActorID: creator,
+	}); err != nil {
+		t.Fatalf("create tenant workspace skill: %v", err)
+	}
+	manifestID := ids.New("skill_manifest")
+	if err := q.CreateSkillManifest(ctx, store.CreateSkillManifestParams{
+		ManifestID:       manifestID,
+		SkillID:          skillID,
+		ManifestVersion:  "1.0.0",
+		Description:      pkg.Description,
+		ConfigSchema:     []byte(`{"type":"object","additionalProperties":false}`),
+		FrontmatterExtra: pkg.Frontmatter.FrontmatterExtra,
+		ContentHash:      pkg.SHA256[:],
+		FileCount:        int32(len(pkg.Files)),
+		SizeBytes:        pkg.SizeBytes,
+		CreatedByActorID: creator,
+		Files:            encodedFiles,
+	}); err != nil {
+		t.Fatalf("create workspace skill manifest: %v", err)
+	}
+	if err := q.SealSkillManifest(ctx, manifestID); err != nil {
+		t.Fatalf("seal workspace skill manifest: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceSkillDeleteFailClosedAndCrossSponsorBoundary(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice, bob := newSkillLifecycleEnv(t, &stubLocalSkillComputers{})
+	publishPath := "/v0/tenants/" + acmeTenant + "/skill-manifests"
+
+	aliceAgentID := seedCrossSponsorGeneralAgent(t, env, "actor_alice_ws_skill_agent", "actor_acme_alice")
+	bobAgentID := seedCrossSponsorGeneralAgent(t, env, "actor_bob_ws_skill_agent", "actor_acme_bob")
+
+	// 1. Tenant-scoped Skill with NULL created_by_actor_id must fail closed for non-admins.
+	nullCreatorSkillID := "skill_ws_null_creator"
+	seedTenantWorkspaceSkillForDeleteTest(t, env, nullCreatorSkillID, "ws-null-creator", "Legacy workspace skill with NULL creator.", "")
+
+	status, _, body := env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/agents/"+aliceAgentID+"/skill-bindings/"+nullCreatorSkillID, map[string]any{
+		"expected_binding_version": 1,
+		"manifest_version":         "1.0.0",
+		"enabled":                  true,
+		"config":                   map[string]any{},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("bind null-creator workspace skill: %d %s", status, body)
+	}
+
+	for name, client := range map[string]*http.Client{"alice": alice, "bob": bob} {
+		status, _, body = env.request(client, http.MethodDelete, publishPath+"/"+nullCreatorSkillID, nil, "")
+		if status != http.StatusForbidden || !bytes.Contains(body, []byte("SKILL_DELETE_FORBIDDEN")) {
+			t.Fatalf("non-admin %s delete NULL-creator workspace skill: want 403 SKILL_DELETE_FORBIDDEN, got %d %s", name, status, body)
+		}
+	}
+	// Verify manifest is still active and Alice's binding was NOT touched.
+	aliceBindings := readEditorBindings(t, env, alice, aliceAgentID)
+	if len(aliceBindings.Items) != 1 || aliceBindings.Items[0].Skill.SkillId != nullCreatorSkillID {
+		t.Fatalf("expected alice binding preserved after rejected delete, got %+v", aliceBindings.Items)
+	}
+
+	// Tenant admin CAN delete the NULL-creator workspace Skill and unbind bound Agents.
+	regSvc := agentregistry.New(env.pool, nil, nil, nil, nil)
+	if err := regSvc.DeleteSkillManifest(t.Context(), acmeTenant, "actor_acme_alice", true, nullCreatorSkillID); err != nil {
+		t.Fatalf("tenant admin delete NULL-creator workspace skill failed: %v", err)
+	}
+	aliceBindings = readEditorBindings(t, env, alice, aliceAgentID)
+	if len(aliceBindings.Items) != 0 {
+		t.Fatalf("expected 0 alice bindings after admin delete, got %+v", aliceBindings.Items)
+	}
+
+	// 2. Non-admin creator cannot delete a tenant-scoped Skill while another sponsor's Agent is bound.
+	sharedSkillID := "skill_ws_alice_created"
+	seedTenantWorkspaceSkillForDeleteTest(t, env, sharedSkillID, "ws-alice-shared", "Workspace skill created by Alice.", "actor_acme_alice")
+
+	// Refresh Alice's binding revision after previous admin delete.
+	aliceBindings = readEditorBindings(t, env, alice, aliceAgentID)
+	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/agents/"+aliceAgentID+"/skill-bindings/"+sharedSkillID, map[string]any{
+		"expected_binding_version": aliceBindings.BindingVersion,
+		"manifest_version":         "1.0.0",
+		"enabled":                  true,
+		"config":                   map[string]any{},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("bind shared skill to alice agent: %d %s", status, body)
+	}
+	status, _, body = env.request(bob, http.MethodPut, "/v0/tenants/"+acmeTenant+"/agents/"+bobAgentID+"/skill-bindings/"+sharedSkillID, map[string]any{
+		"expected_binding_version": 1,
+		"manifest_version":         "1.0.0",
+		"enabled":                  true,
+		"config":                   map[string]any{},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("bind shared skill to bob agent: %d %s", status, body)
+	}
+
+	// Non-creator Bob is rejected.
+	status, _, body = env.request(bob, http.MethodDelete, publishPath+"/"+sharedSkillID, nil, "")
+	if status != http.StatusForbidden || !bytes.Contains(body, []byte("SKILL_DELETE_FORBIDDEN")) {
+		t.Fatalf("non-creator bob delete workspace skill: want 403, got %d %s", status, body)
+	}
+
+	// Non-admin creator Alice is ALSO rejected while Bob's Agent is still bound.
+	status, _, body = env.request(alice, http.MethodDelete, publishPath+"/"+sharedSkillID, nil, "")
+	if status != http.StatusForbidden || !bytes.Contains(body, []byte("SKILL_DELETE_FORBIDDEN")) {
+		t.Fatalf("non-admin creator alice delete workspace skill bound to bob agent: want 403, got %d %s", status, body)
+	}
+	// Verify Bob's and Alice's bindings are both untouched.
+	bobBindings := readEditorBindings(t, env, bob, bobAgentID)
+	if len(bobBindings.Items) != 1 || bobBindings.Items[0].Skill.SkillId != sharedSkillID {
+		t.Fatalf("expected bob binding preserved after forbidden cross-sponsor delete, got %+v", bobBindings.Items)
+	}
+	aliceBindings = readEditorBindings(t, env, alice, aliceAgentID)
+	if len(aliceBindings.Items) != 1 || aliceBindings.Items[0].Skill.SkillId != sharedSkillID {
+		t.Fatalf("expected alice binding preserved after forbidden cross-sponsor delete, got %+v", aliceBindings.Items)
+	}
+
+	// Once Bob unbinds his own Agent, creator Alice CAN delete her workspace Skill (unbinding only her own Agent).
+	status, _, body = env.request(bob, http.MethodDelete, "/v0/tenants/"+acmeTenant+"/agents/"+bobAgentID+"/skill-bindings/"+sharedSkillID+"?expected_binding_version=2", nil, "")
+	if status != http.StatusNoContent {
+		t.Fatalf("bob unbind own agent: %d %s", status, body)
+	}
+	status, _, body = env.request(alice, http.MethodDelete, publishPath+"/"+sharedSkillID, nil, "")
+	if status != http.StatusNoContent {
+		t.Fatalf("creator alice delete workspace skill after bob unbound: want 204, got %d %s", status, body)
+	}
+	aliceBindings = readEditorBindings(t, env, alice, aliceAgentID)
+	if len(aliceBindings.Items) != 0 {
+		t.Fatalf("expected 0 alice bindings after creator delete, got %+v", aliceBindings.Items)
+	}
+
+	// 3. Tenant admin CAN delete a workspace Skill even when bound to multiple sponsors' Agents.
+	adminTargetSkillID := "skill_ws_admin_delete"
+	seedTenantWorkspaceSkillForDeleteTest(t, env, adminTargetSkillID, "ws-admin-target", "Workspace skill deleted by admin.", "actor_acme_alice")
+	aliceBindings = readEditorBindings(t, env, alice, aliceAgentID)
+	bobBindings = readEditorBindings(t, env, bob, bobAgentID)
+	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/agents/"+aliceAgentID+"/skill-bindings/"+adminTargetSkillID, map[string]any{
+		"expected_binding_version": aliceBindings.BindingVersion,
+		"manifest_version":         "1.0.0",
+		"enabled":                  true,
+		"config":                   map[string]any{},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("bind admin-target to alice: %d %s", status, body)
+	}
+	status, _, body = env.request(bob, http.MethodPut, "/v0/tenants/"+acmeTenant+"/agents/"+bobAgentID+"/skill-bindings/"+adminTargetSkillID, map[string]any{
+		"expected_binding_version": bobBindings.BindingVersion,
+		"manifest_version":         "1.0.0",
+		"enabled":                  true,
+		"config":                   map[string]any{},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("bind admin-target to bob: %d %s", status, body)
+	}
+	if err := regSvc.DeleteSkillManifest(t.Context(), acmeTenant, "actor_acme_bob", true, adminTargetSkillID); err != nil {
+		t.Fatalf("tenant admin delete multi-sponsor workspace skill failed: %v", err)
+	}
+	if got := readEditorBindings(t, env, alice, aliceAgentID).Items; len(got) != 0 {
+		t.Fatalf("expected 0 alice bindings after admin delete, got %+v", got)
+	}
+	if got := readEditorBindings(t, env, bob, bobAgentID).Items; len(got) != 0 {
+		t.Fatalf("expected 0 bob bindings after admin delete, got %+v", got)
+	}
+}
+
+func TestLocalSkillImportScriptConfirmationBypassGuards(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	type fixture struct {
+		zipBytes       []byte
+		pkg            skill.Package
+		sha            string
+		requiresScript bool
+	}
+	makeFixture := func(name, description string, files map[string]string, requiresScript bool) fixture {
+		z := makeIntegrationSkillZIP(t, name, description, false, files)
+		p, err := skill.ParsePackage(bytes.NewReader(z), int64(len(z)), skill.DefaultPackageLimits())
+		if err != nil {
+			t.Fatalf("parse fixture %s: %v", name, err)
+		}
+		return fixture{zipBytes: z, pkg: p, sha: hex.EncodeToString(p.SHA256[:]), requiresScript: requiresScript}
+	}
+
+	fixtures := map[string]fixture{
+		"unix-assets-sh": makeFixture("unix-assets-sh", "0644 shell script in assets.", map[string]string{
+			"assets/run.sh": "#!/bin/sh\necho hi\n",
+		}, true),
+		"unix-refs-py": makeFixture("unix-refs-py", "0644 python script in references.", map[string]string{
+			"references/setup.py": "print('hi')\n",
+		}, true),
+		"uppercase-scripts-dir": makeFixture("uppercase-scripts-dir", "Uppercase Scripts directory.", map[string]string{
+			"Scripts/helper.txt": "helper content\n",
+		}, true),
+		"shebang-no-ext": makeFixture("shebang-no-ext", "Extensionless shebang script.", map[string]string{
+			"assets/task": "#!/usr/bin/env bash\necho ok\n",
+		}, true),
+		"plain-resource-skill": makeFixture("plain-resource-skill", "Plain markdown and JSON only.", map[string]string{
+			"references/guide.md":   "# Guide\n\n```sh\n#!/bin/sh\necho doc\n```\n",
+			"references/scripts.md": "# About scripts\n",
+			"assets/config.json":    `{"ok":true}`,
+		}, false),
+	}
+
+	// Simulate an unflagged client sending empty RiskFlags so server-side parity is enforced independently.
+	stub := &stubLocalSkillComputers{
+		packageFn: func(_ context.Context, cmd roomagent.LocalSkillPackageCommand) (roomagent.LocalSkillPackageArchive, error) {
+			fx, ok := fixtures[cmd.SkillName]
+			if !ok {
+				return roomagent.LocalSkillPackageArchive{}, roomagent.ErrLocalSkillNotFound
+			}
+			return roomagent.LocalSkillPackageArchive{
+				ComputerID:       cmd.ComputerID,
+				RuntimeType:      cmd.RuntimeType,
+				SkillName:        cmd.SkillName,
+				Description:      fx.pkg.Description,
+				PackageSHA256:    fx.sha,
+				FileCount:        len(fx.pkg.Files),
+				SizeBytes:        fx.pkg.SizeBytes,
+				RiskFlags:        []string{},
+				ArchiveZIPBase64: base64.StdEncoding.EncodeToString(fx.zipBytes),
+			}, nil
+		},
+	}
+
+	env, alice, _ := newSkillLifecycleEnv(t, stub)
+	importPath := "/v0/tenants/" + acmeTenant + "/local-computers/computer_alice_mac/skill-imports"
+
+	for name, fx := range fixtures {
+		status, _, body := env.request(alice, http.MethodPost, importPath, map[string]any{
+			"runtime_type":    "codex",
+			"skill_name":      name,
+			"confirm_scripts": false,
+		}, "unconfirmed-"+name)
+		if fx.requiresScript {
+			if status != http.StatusConflict || !bytes.Contains(body, []byte("LOCAL_SKILL_SCRIPTS_CONFIRMATION_REQUIRED")) {
+				t.Fatalf("%s with confirm_scripts=false: want 409 LOCAL_SKILL_SCRIPTS_CONFIRMATION_REQUIRED, got %d %s", name, status, body)
+			}
+			// Explicit confirm_scripts=true imports cleanly.
+			status, _, body = env.request(alice, http.MethodPost, importPath, map[string]any{
+				"runtime_type":    "codex",
+				"skill_name":      name,
+				"confirm_scripts": true,
+			}, "confirmed-"+name)
+			if status != http.StatusCreated {
+				t.Fatalf("%s with confirm_scripts=true: want 201, got %d %s", name, status, body)
+			}
+		} else if status != http.StatusCreated {
+			t.Fatalf("plain %s with confirm_scripts=false: want 201, got %d %s", name, status, body)
+		}
 	}
 }

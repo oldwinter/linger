@@ -1,6 +1,6 @@
 import { Alert02Icon, RefreshIcon } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -22,14 +22,22 @@ import {
   StorageCleanupPanel,
   type CleanupExecutionReceipt,
   type CleanupOptionId,
+  type CleanupReceiptCategoryItem,
+  type FrozenCleanupConfirmation,
 } from "./storage-cleanup-panel";
 import { StorageLargeFilesPanel } from "./storage-large-files-panel";
 import { StorageLocalDetailsPanel } from "./storage-local-details-panel";
 import {
   computeStorageOverviewMetrics,
+  formatSafeStorageError,
   getDesktopStorageManagerApi,
+  isIndeterminatePurgeError,
   isTrashSnapshotConflict,
+  shouldAcceptDesktopSummaryForCache,
+  unwrapTrashPurgeCall,
   type AllowedStorageFolderTarget,
+  type DesktopCleanupGenerationFloor,
+  type DesktopStorageSummary,
   type StorageCleanupCategory,
   type StorageSegmentDescriptor,
   type StorageSegmentId,
@@ -50,6 +58,43 @@ export interface StorageManagerTabProps {
 
 export function tenantStorageSummaryQueryKey(tenantId: string) {
   return ["tenant-storage-summary", tenantId] as const;
+}
+
+export function desktopStorageSummaryQueryKey(tenantId: string) {
+  return ["desktop-storage-summary", tenantId] as const;
+}
+
+// P2-4: Shared per-QueryClient cleanup generation floor so unmount/remount on
+// the same QueryClient preserves monotonic scanGeneration protection without
+// leaking global state across test QueryClients.
+const cleanupFloorsByQueryClient = new WeakMap<
+  ReturnType<typeof useQueryClient>,
+  Map<string, DesktopCleanupGenerationFloor>
+>();
+
+function getCleanupFloor(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tenantId: string,
+): DesktopCleanupGenerationFloor | undefined {
+  return cleanupFloorsByQueryClient.get(queryClient)?.get(tenantId);
+}
+
+function setCleanupFloor(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tenantId: string,
+  floor: DesktopCleanupGenerationFloor | undefined,
+): void {
+  let byTenant = cleanupFloorsByQueryClient.get(queryClient);
+  if (!byTenant) {
+    if (!floor) return;
+    byTenant = new Map();
+    cleanupFloorsByQueryClient.set(queryClient, byTenant);
+  }
+  if (floor) {
+    byTenant.set(tenantId, floor);
+  } else {
+    byTenant.delete(tenantId);
+  }
 }
 
 export function StorageManagerTab({
@@ -86,7 +131,19 @@ export function StorageManagerTab({
   const [openingTarget, setOpeningTarget] =
     useState<AllowedStorageFolderTarget | null>(null);
   const [receipt, setReceipt] = useState<CleanupExecutionReceipt | null>(null);
-  const [forceRefreshSeq, setForceRefreshSeq] = useState(0);
+
+  // P2-1 & P2-5: Stable query key + monotonic request epoch, (instanceId,
+  // scanGeneration) watermark, and cleanup generation floor so late responses
+  // from before a cleanup (even if a higher-epoch manual refresh raced during
+  // cleanup) or from an old activeHome never overwrite fresher views.
+  const forceNextDesktopRefreshRef = useRef(false);
+  const desktopEpochRef = useRef(0);
+  const latestDesktopWatermarkRef = useRef<{
+    readonly epoch: number;
+    readonly tenantId: string;
+    readonly instanceId?: string;
+    readonly scanGeneration?: number;
+  }>({ epoch: 0, tenantId });
 
   if (trackedTenantId !== tenantId) {
     setTrackedTenantId(tenantId);
@@ -98,6 +155,120 @@ export function StorageManagerTab({
     setTrackedDefaultMode(defaultMode);
     setMode(defaultMode);
   }
+
+  useEffect(() => {
+    if (latestDesktopWatermarkRef.current.tenantId !== tenantId) {
+      desktopEpochRef.current += 1;
+      latestDesktopWatermarkRef.current = {
+        epoch: desktopEpochRef.current,
+        tenantId,
+      };
+    }
+  }, [tenantId]);
+
+  const acceptDesktopSummary = useCallback(
+    (
+      summary: DesktopStorageSummary,
+      reqEpoch: number,
+      reqTenantId: string,
+    ): boolean => {
+      const current = latestDesktopWatermarkRef.current;
+      const sharedExisting = queryClient.getQueryData<DesktopStorageSummary>(
+        desktopStorageSummaryQueryKey(reqTenantId),
+      );
+      const sharedFloor = getCleanupFloor(queryClient, reqTenantId);
+
+      // P2-4: Enforce strict per-instanceId scanGeneration monotonicity directly
+      // against the shared React Query cache (surviving unmount/remount) AND
+      // against any active cleanup generation floor.
+      if (
+        !shouldAcceptDesktopSummaryForCache(
+          sharedExisting,
+          summary,
+          sharedFloor,
+        )
+      ) {
+        return false;
+      }
+
+      if (current.tenantId === reqTenantId) {
+        const hasSameInstance =
+          summary.instanceId !== undefined &&
+          current.instanceId !== undefined &&
+          summary.instanceId === current.instanceId;
+        const hasGeneration = typeof summary.scanGeneration === "number";
+
+        if (
+          hasSameInstance &&
+          hasGeneration &&
+          typeof current.scanGeneration === "number"
+        ) {
+          if (summary.scanGeneration < current.scanGeneration) {
+            return false;
+          }
+          if (
+            summary.scanGeneration === current.scanGeneration &&
+            reqEpoch < current.epoch
+          ) {
+            return false;
+          }
+        } else if (reqEpoch < current.epoch) {
+          return false;
+        }
+      }
+
+      // Clear shared cleanup floor once a strictly newer generation (or new instance) lands.
+      if (
+        sharedFloor &&
+        (summary.instanceId !== sharedFloor.instanceId ||
+          (typeof summary.scanGeneration === "number" &&
+            summary.scanGeneration > sharedFloor.minGeneration))
+      ) {
+        setCleanupFloor(queryClient, reqTenantId, undefined);
+      }
+
+      latestDesktopWatermarkRef.current = {
+        epoch: Math.max(
+          reqEpoch,
+          current.tenantId === reqTenantId ? current.epoch : 0,
+        ),
+        tenantId: reqTenantId,
+        instanceId: summary.instanceId,
+        scanGeneration: summary.scanGeneration,
+      };
+      return true;
+    },
+    [queryClient],
+  );
+
+  const writeDesktopSummaryToCache = useCallback(
+    (
+      candidate: DesktopStorageSummary,
+      reqEpoch: number,
+      reqTenantId: string,
+    ): DesktopStorageSummary | undefined => {
+      if (!acceptDesktopSummary(candidate, reqEpoch, reqTenantId)) {
+        return queryClient.getQueryData<DesktopStorageSummary>(
+          desktopStorageSummaryQueryKey(reqTenantId),
+        );
+      }
+      const floor = getCleanupFloor(queryClient, reqTenantId);
+      let written: DesktopStorageSummary | undefined;
+      queryClient.setQueryData<DesktopStorageSummary>(
+        desktopStorageSummaryQueryKey(reqTenantId),
+        (existing) => {
+          if (!shouldAcceptDesktopSummaryForCache(existing, candidate, floor)) {
+            written = existing;
+            return existing;
+          }
+          written = candidate;
+          return candidate;
+        },
+      );
+      return written;
+    },
+    [acceptDesktopSummary, queryClient],
+  );
 
   const tenantQuery = useQuery({
     queryFn: () =>
@@ -112,16 +283,51 @@ export function StorageManagerTab({
 
   const desktopQuery = useQuery({
     enabled: isDesktopAvailable,
-    queryFn: () =>
-      resolvedDesktopApi!.getSummary({ forceRefresh: forceRefreshSeq > 0 }),
-    queryKey: ["desktop-storage-summary", tenantId, forceRefreshSeq] as const,
-    staleTime: 30_000,
+    queryFn: async () => {
+      const forceRefresh = forceNextDesktopRefreshRef.current;
+      forceNextDesktopRefreshRef.current = false;
+      const reqEpoch = desktopEpochRef.current;
+      const fetched = await resolvedDesktopApi!.getSummary({ forceRefresh });
+      if (!acceptDesktopSummary(fetched, reqEpoch, tenantId)) {
+        const existing = queryClient.getQueryData<DesktopStorageSummary>(
+          desktopStorageSummaryQueryKey(tenantId),
+        );
+        if (existing) {
+          return existing;
+        }
+      }
+      return fetched;
+    },
+    queryKey: desktopStorageSummaryQueryKey(tenantId),
+    // P2-4: Derive staleness directly from the cached query object so truncated
+    // or incomplete scans stay immediately stale even across unmount/remount.
+    staleTime: (query) =>
+      query.state.data?.truncated || query.state.data?.incomplete ? 0 : 30_000,
   });
 
-  const handleRefresh = useCallback(() => {
-    setForceRefreshSeq((n) => n + 1);
+  const handleRetryDesktop = useCallback(() => {
+    if (!isDesktopAvailable) return;
+    desktopEpochRef.current += 1;
+    forceNextDesktopRefreshRef.current = true;
+    void queryClient
+      .cancelQueries({ queryKey: desktopStorageSummaryQueryKey(tenantId) })
+      .then(() => desktopQuery.refetch());
+  }, [desktopQuery, isDesktopAvailable, queryClient, tenantId]);
+
+  const handleRetryTenant = useCallback(() => {
     void tenantQuery.refetch();
   }, [tenantQuery]);
+
+  const handleRefresh = useCallback(() => {
+    if (isDesktopAvailable) {
+      desktopEpochRef.current += 1;
+      forceNextDesktopRefreshRef.current = true;
+      void queryClient
+        .cancelQueries({ queryKey: desktopStorageSummaryQueryKey(tenantId) })
+        .then(() => desktopQuery.refetch());
+    }
+    void tenantQuery.refetch();
+  }, [desktopQuery, isDesktopAvailable, queryClient, tenantId, tenantQuery]);
 
   const handleSelectSegment = useCallback((seg: StorageSegmentDescriptor) => {
     setSelectedSegmentId((prev) => (prev === seg.id ? null : seg.id));
@@ -129,9 +335,46 @@ export function StorageManagerTab({
   }, []);
 
   const handleRunCleanup = useCallback(
-    async (selected: readonly CleanupOptionId[]) => {
-      if (selected.length === 0) return;
+    async (frozen: FrozenCleanupConfirmation) => {
+      if (frozen.items.length === 0) return;
       setCleanupBusy(true);
+      // P2-5: Advance request epoch, pin cleanup generation floor for the
+      // active instance, and cancel any in-flight desktop summary scans so
+      // earlier scans (even from a manual refresh during cleanup) can NEVER
+      // overwrite the post-cleanup view.
+      desktopEpochRef.current += 1;
+      const cleanupEpoch = desktopEpochRef.current;
+      const preCleanupSummary =
+        queryClient.getQueryData<DesktopStorageSummary>(
+          desktopStorageSummaryQueryKey(tenantId),
+        ) ?? desktopQuery.data;
+      if (
+        preCleanupSummary?.instanceId !== undefined &&
+        typeof preCleanupSummary.scanGeneration === "number"
+      ) {
+        const prevFloor = getCleanupFloor(queryClient, tenantId);
+        const floorGen =
+          prevFloor?.instanceId === preCleanupSummary.instanceId
+            ? Math.max(
+                prevFloor.minGeneration,
+                preCleanupSummary.scanGeneration,
+              )
+            : preCleanupSummary.scanGeneration;
+        setCleanupFloor(queryClient, tenantId, {
+          instanceId: preCleanupSummary.instanceId,
+          minGeneration: floorGen,
+        });
+        latestDesktopWatermarkRef.current = {
+          ...latestDesktopWatermarkRef.current,
+          epoch: cleanupEpoch,
+          tenantId,
+        };
+      }
+      if (resolvedDesktopApi) {
+        await queryClient.cancelQueries({
+          queryKey: desktopStorageSummaryQueryKey(tenantId),
+        });
+      }
       try {
         const beforeMetrics = computeStorageOverviewMetrics(
           desktopQuery.data,
@@ -139,18 +382,30 @@ export function StorageManagerTab({
         );
         const beforeBytes = beforeMetrics.totalFootprintBytes;
 
-        const includeTrash = selected.includes("empty_library_trash");
-        const localCategories = selected.filter(
-          (id): id is StorageCleanupCategory => id !== "empty_library_trash",
-        );
+        const includeTrash = frozen.includesTrash;
+        const localCategories: StorageCleanupCategory[] = frozen.items
+          .map((item) => item.id)
+          .filter(
+            (id): id is Exclude<CleanupOptionId, "empty_library_trash"> =>
+              id !== "empty_library_trash",
+          );
 
         let cleanedItems = 0;
+        let skippedItems = 0;
         let skippedActiveItems = 0;
         let daemonOfflineSkipped = false;
+        let daemonOutdated = false;
+        let daemonOutcomeUnknown = false;
+        let localOutcomeUnknown = false;
+        let trashOutcomeUnknown = false;
         let trashConflict = false;
+        let incomplete =
+          preCleanupSummary?.truncated === true ||
+          preCleanupSummary?.incomplete === true;
         let freedFromTrash = 0;
         let freedFromLocal = 0;
         const errors: string[] = [];
+        const receiptItems: CleanupReceiptCategoryItem[] = [];
 
         let updatedDesktopSummary = desktopQuery.data;
         if (localCategories.length > 0 && resolvedDesktopApi) {
@@ -159,75 +414,247 @@ export function StorageManagerTab({
               categories: localCategories,
             });
             cleanedItems += localRes.cleanedItems;
+            skippedItems += localRes.skippedItems;
             skippedActiveItems += localRes.skippedActiveItems;
+            // P1-3: Strictly accumulate confirmed freed bytes from Desktop/Daemon.
             freedFromLocal += localRes.freedBytes;
+            if (
+              localRes.incomplete ||
+              localRes.summary?.truncated ||
+              localRes.summary?.incomplete
+            ) {
+              incomplete = true;
+            }
             daemonOfflineSkipped =
               localRes.daemonOfflineSkippedCategories.length > 0;
+            daemonOutdated =
+              (localRes.daemonOutdatedCategories?.length ?? 0) > 0;
+            daemonOutcomeUnknown =
+              (localRes.daemonOutcomeUnknownCategories?.length ?? 0) > 0;
             errors.push(...localRes.errors);
-            updatedDesktopSummary = localRes.summary;
-            queryClient.setQueryData(
-              ["desktop-storage-summary", tenantId, forceRefreshSeq],
-              localRes.summary,
-            );
-          } catch (err) {
-            errors.push(err instanceof Error ? err.message : String(err));
-          }
-        }
+            if (localRes.summary) {
+              const applied = writeDesktopSummaryToCache(
+                localRes.summary,
+                cleanupEpoch,
+                tenantId,
+              );
+              if (applied) {
+                updatedDesktopSummary = applied;
+              }
+            }
 
-        if (includeTrash && tenantQuery.data?.trash_snapshot_token) {
-          try {
-            const purgeRes = await teamHubData(
-              client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
-                body: {
-                  purge_all: true,
-                  expected_snapshot_token:
-                    tenantQuery.data.trash_snapshot_token,
-                },
-                params: { path: { tenantId } },
-              }),
-            );
-            cleanedItems += purgeRes.purged_documents;
-            skippedActiveItems += purgeRes.skipped_documents;
-            freedFromTrash += purgeRes.freed_bytes;
-          } catch (err) {
-            if (isTrashSnapshotConflict(err)) {
-              trashConflict = true;
+            // P1-4: Preserve per-category breakdown rows.
+            if (localRes.items.length > 0) {
+              for (const item of localRes.items) {
+                const status =
+                  item.status ??
+                  (item.errors.length > 0
+                    ? item.cleanedItems > 0 || item.freedBytes > 0
+                      ? "partial"
+                      : "failed"
+                    : item.cleanedItems === 0 &&
+                        (item.skippedItems > 0 || item.skippedActiveItems > 0)
+                      ? "skipped"
+                      : "succeeded");
+                receiptItems.push({
+                  id: item.category,
+                  status,
+                  freedBytes: item.freedBytes,
+                  cleanedItems: item.cleanedItems,
+                  skippedItems: item.skippedItems,
+                  skippedActiveItems: item.skippedActiveItems,
+                  ...(item.errors.length > 0
+                    ? { error: item.errors.join("; ") }
+                    : {}),
+                });
+              }
             } else {
-              errors.push(err instanceof Error ? err.message : String(err));
+              for (const category of localCategories) {
+                const isOffline =
+                  localRes.daemonOfflineSkippedCategories.includes(category);
+                const isUnknown =
+                  localRes.daemonOutcomeUnknownCategories?.includes(category) ??
+                  false;
+                receiptItems.push({
+                  id: category,
+                  status: isUnknown
+                    ? "outcome_unknown"
+                    : isOffline
+                      ? "skipped"
+                      : "succeeded",
+                  freedBytes: 0,
+                  cleanedItems: 0,
+                  skippedItems: 0,
+                  skippedActiveItems: 0,
+                });
+              }
+            }
+          } catch (err) {
+            // P1-4: IPC disconnect/timeout after cleanup submission leaves disk
+            // side effects indeterminate -> classify as outcome_unknown.
+            const msg = formatSafeStorageError(err);
+            localOutcomeUnknown = true;
+            errors.push(msg);
+            for (const category of localCategories) {
+              receiptItems.push({
+                id: category,
+                status: "outcome_unknown",
+                freedBytes: 0,
+                cleanedItems: 0,
+                skippedItems: 0,
+                skippedActiveItems: 0,
+                error: msg,
+              });
             }
           }
         }
 
-        // Refresh authoritative post-cleanup snapshots from TeamHub and Desktop.
+        // P0-2 & P1-2: Submit strictly the FROZEN snapshot token & tenantId and
+        // wrap HTTP 2xx body read/JSON parse/incomplete receipt errors into
+        // TrashPurgeIndeterminateError (outcome_unknown) while preserving
+        // explicit non-2xx TeamHubError statuses (409/4xx/5xx).
+        if (includeTrash && frozen.trashSnapshotToken) {
+          try {
+            const purgeRes = await unwrapTrashPurgeCall(
+              client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
+                body: {
+                  purge_all: true,
+                  expected_snapshot_token: frozen.trashSnapshotToken,
+                },
+                params: { path: { tenantId: frozen.tenantId } },
+              }),
+            );
+            cleanedItems += purgeRes.purged_documents;
+            skippedItems += purgeRes.skipped_documents;
+            skippedActiveItems += purgeRes.skipped_documents;
+            freedFromTrash += purgeRes.freed_bytes;
+            receiptItems.push({
+              id: "empty_library_trash",
+              status:
+                purgeRes.skipped_documents > 0 && purgeRes.purged_documents > 0
+                  ? "partial"
+                  : purgeRes.purged_documents === 0 &&
+                      purgeRes.skipped_documents > 0
+                    ? "skipped"
+                    : "succeeded",
+              freedBytes: purgeRes.freed_bytes,
+              cleanedItems: purgeRes.purged_documents,
+              skippedItems: purgeRes.skipped_documents,
+              skippedActiveItems: purgeRes.skipped_documents,
+            });
+          } catch (err) {
+            if (isTrashSnapshotConflict(err)) {
+              trashConflict = true;
+              receiptItems.push({
+                id: "empty_library_trash",
+                status: "skipped",
+                freedBytes: 0,
+                cleanedItems: 0,
+                skippedItems: frozen.trashCount,
+                skippedActiveItems: 0,
+              });
+            } else if (isIndeterminatePurgeError(err)) {
+              // P1-4: Network drop / timeout after submitting purge -> outcome_unknown.
+              const msg = formatSafeStorageError(err);
+              trashOutcomeUnknown = true;
+              errors.push(msg);
+              receiptItems.push({
+                id: "empty_library_trash",
+                status: "outcome_unknown",
+                freedBytes: 0,
+                cleanedItems: 0,
+                skippedItems: 0,
+                skippedActiveItems: 0,
+                error: msg,
+              });
+            } else {
+              // P1-4: Safe HTTP status + request_id without stack trace.
+              const msg = formatSafeStorageError(err);
+              errors.push(msg);
+              receiptItems.push({
+                id: "empty_library_trash",
+                status: "failed",
+                freedBytes: 0,
+                cleanedItems: 0,
+                skippedItems: 0,
+                skippedActiveItems: 0,
+                error: msg,
+              });
+            }
+          }
+        }
+
+        // P1-5 & P2-1: Refresh TeamHub + Desktop (re-scanning physical data/artifacts
+        // after Trash purge too) and invalidate all related Library/Storage prefixes.
+        let refreshFailed = false;
+        const desktopRefreshPromise =
+          resolvedDesktopApi && includeTrash
+            ? resolvedDesktopApi
+                .getSummary({ forceRefresh: true })
+                .then((freshDesktop) => {
+                  if (freshDesktop.truncated || freshDesktop.incomplete) {
+                    incomplete = true;
+                  }
+                  const applied = writeDesktopSummaryToCache(
+                    freshDesktop,
+                    cleanupEpoch,
+                    tenantId,
+                  );
+                  if (applied) {
+                    updatedDesktopSummary = applied;
+                  }
+                })
+                .catch(() => {
+                  refreshFailed = true;
+                })
+            : Promise.resolve();
+
         const [refreshedTenant] = await Promise.all([
           tenantQuery.refetch(),
+          desktopRefreshPromise,
           queryClient.invalidateQueries({
             queryKey: libraryTrashQueryKey(tenantId),
           }),
           queryClient.invalidateQueries({
             queryKey: libraryDocumentsTenantQueryKey(tenantId),
           }),
+          queryClient.invalidateQueries({
+            queryKey: myDocumentTreeQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: sharedDocumentTreeQueryKey(tenantId),
+          }),
         ]);
+
+        // P1-4: Surface post-cleanup refresh failures explicitly instead of silently ignoring.
+        if (refreshedTenant.isError) {
+          refreshFailed = true;
+        }
 
         const afterMetrics = computeStorageOverviewMetrics(
           updatedDesktopSummary,
           refreshedTenant.data ?? tenantQuery.data,
         );
-        const computedDelta = Math.max(
-          0,
-          beforeBytes - afterMetrics.totalFootprintBytes,
-        );
-        const freedBytes =
-          computedDelta > 0 ? computedDelta : freedFromLocal + freedFromTrash;
+        // P1-3: Confirmed freed bytes strictly equal the sum of confirmed deletions
+        // from Desktop/Daemon + TeamHub Trash Purge — NEVER global before-minus-after!
+        const confirmedFreedBytes = freedFromLocal + freedFromTrash;
 
         setReceipt({
           beforeBytes,
           afterBytes: afterMetrics.totalFootprintBytes,
-          freedBytes,
+          freedBytes: confirmedFreedBytes,
+          incomplete,
           cleanedItems,
+          skippedItems,
           skippedActiveItems,
           daemonOfflineSkipped,
+          daemonOutdated,
+          daemonOutcomeUnknown,
+          localOutcomeUnknown,
+          trashOutcomeUnknown,
           trashConflict,
+          refreshFailed,
+          items: receiptItems,
           errors,
         });
       } finally {
@@ -237,17 +664,18 @@ export function StorageManagerTab({
     [
       client.api,
       desktopQuery.data,
-      forceRefreshSeq,
       queryClient,
       resolvedDesktopApi,
       tenantId,
       tenantQuery,
+      writeDesktopSummaryToCache,
     ],
   );
 
+  // P1-6: Wrap batch-trash in full try/catch with explicit error toast and always refresh queries.
   const handleBatchTrash = useCallback(
-    async (documentIds: readonly string[]) => {
-      if (documentIds.length === 0) return;
+    async (documentIds: readonly string[]): Promise<boolean> => {
+      if (documentIds.length === 0) return false;
       setBatchTrashBusy(true);
       try {
         const result = await teamHubData(
@@ -268,8 +696,23 @@ export function StorageManagerTab({
             tone: "success",
           });
         }
+        return succeeded > 0 && failed === 0;
+      } catch (err) {
+        showToast({
+          message: t(m.largeFilesErrorToast, {
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+          tone: "danger",
+        });
+        return false;
+      } finally {
         await Promise.all([
-          tenantQuery.refetch(),
+          queryClient.invalidateQueries({
+            queryKey: tenantStorageSummaryQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: desktopStorageSummaryQueryKey(tenantId),
+          }),
           queryClient.invalidateQueries({
             queryKey: libraryTrashQueryKey(tenantId),
           }),
@@ -283,11 +726,10 @@ export function StorageManagerTab({
             queryKey: sharedDocumentTreeQueryKey(tenantId),
           }),
         ]);
-      } finally {
         setBatchTrashBusy(false);
       }
     },
-    [client.api, queryClient, t, tenantId, tenantQuery],
+    [client.api, queryClient, t, tenantId],
   );
 
   const handleOpenFolder = useCallback(
@@ -382,15 +824,21 @@ export function StorageManagerTab({
       data-testid="storage-manager-root"
     >
       <StorageOverviewHeader
+        desktopError={isDesktopAvailable && desktopQuery.isError}
+        desktopLoading={isDesktopAvailable && desktopQuery.isPending}
         desktopSummary={desktopQuery.data}
         isDesktopAvailable={isDesktopAvailable}
         isRefreshing={isRefreshing}
         mode={mode}
         onChangeMode={setMode}
         onRefresh={handleRefresh}
+        onRetryDesktop={handleRetryDesktop}
+        onRetryTenant={handleRetryTenant}
         onSelectSegment={handleSelectSegment}
         selectedSegmentId={selectedSegmentId}
+        tenantError={tenantQuery.isError}
         tenantId={tenantId}
+        tenantLoading={tenantQuery.isPending}
         tenantSummary={tenantQuery.data}
       />
 
@@ -432,26 +880,35 @@ export function StorageManagerTab({
       {activeSection === "overview" ? (
         <StorageCleanupPanel
           busy={cleanupBusy}
+          desktopLoading={isDesktopAvailable && desktopQuery.isPending}
           desktopSummary={desktopQuery.data}
           isDesktopAvailable={isDesktopAvailable}
           onDismissReceipt={() => setReceipt(null)}
           onRunCleanup={handleRunCleanup}
           receipt={receipt}
+          tenantId={tenantId}
+          tenantLoading={tenantQuery.isPending}
           tenantSummary={tenantQuery.data}
         />
       ) : activeSection === "large-files" ? (
         <StorageLargeFilesPanel
           busy={batchTrashBusy}
           onBatchTrash={handleBatchTrash}
+          onRetryTenant={handleRetryTenant}
+          tenantError={tenantQuery.isError}
           tenantId={tenantId}
+          tenantLoading={tenantQuery.isPending}
           tenantSummary={tenantQuery.data}
         />
       ) : (
         <StorageLocalDetailsPanel
+          desktopError={isDesktopAvailable && desktopQuery.isError}
+          desktopLoading={isDesktopAvailable && desktopQuery.isPending}
           desktopSummary={desktopQuery.data}
           isDesktopAvailable={isDesktopAvailable}
           mode={mode}
           onOpenFolder={handleOpenFolder}
+          onRetryDesktop={handleRetryDesktop}
           openingTarget={openingTarget}
           tenantId={tenantId}
         />

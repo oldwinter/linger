@@ -283,9 +283,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#stopping = false;
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
+      );
     if (ctx.config.pointChatPrivacyExclusionsCorrupted?.()) {
       ctx.log.warn(
         "point-chat: corrupted privacyExclusions detected in config.json; valid rules were preserved and unverified screenshots will fail closed until saved cleanly",

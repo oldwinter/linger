@@ -109,11 +109,13 @@ export class IMessageModule implements Module {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#airgapSuspended = isDesktopAirgapEnabled();
-    this.#moduleSuspended = Boolean(
-      ctx.config
-        .get()
-        .coreModules?.disabledIds?.includes("external-connectors"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config
+          .get()
+          .coreModules?.disabledIds?.includes("external-connectors"),
+      );
     const restartOnServerChange = (): void => {
       if (!this.#bridge && !this.#bridgeHandles) return;
       this.#serverEpoch += 1;

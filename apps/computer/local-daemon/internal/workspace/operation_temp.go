@@ -20,11 +20,18 @@ type OperationTemp struct {
 }
 
 func PruneOperationTemps(base string, logger *slog.Logger) (int, int64, error) {
+	report, err := PruneOperationTempsDetailed(base, logger)
+	return report.Removed, report.FreedBytes, err
+}
+
+// PruneOperationTempsDetailed atomically claims unlocked Operation temp
+// directories before deleting them, credits only files confirmed removed by
+// this call, and surfaces deletion errors instead of swallowing them.
+func PruneOperationTempsDetailed(base string, logger *slog.Logger) (TaskTempPruneReport, error) {
 	if !filepath.IsAbs(base) {
-		return 0, 0, fmt.Errorf("Operation temp base must be absolute")
+		return TaskTempPruneReport{}, fmt.Errorf("Operation temp base must be absolute")
 	}
-	removed, bytesFreed := PruneTaskTempDirs(base, logger)
-	return removed, bytesFreed, nil
+	return PruneTaskTempDirsDetailed(base, logger)
 }
 
 // PrepareOperationTemp allocates a lock-tracked, owner-only temporary directory

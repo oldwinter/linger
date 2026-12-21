@@ -38,6 +38,11 @@ import {
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
 import { StorageManagerBridge } from "./storage-manager.js";
+import type {
+  UpdaterScanBudget,
+  UpdaterStaleDownloadsInspection,
+  UpdaterStaleDownloadsPruneResult,
+} from "./updater.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export interface DeepLinkAppLike {
@@ -168,12 +173,15 @@ export interface DesktopLocalVaultsDeps {
       readonly launchedPid?: number;
     } | void>;
   };
-  readonly localServer?: RestartCoreServiceHost;
+  readonly localServer?: RestartCoreServiceHost & {
+    readonly isGatewayManagedRecordMissing?: () => boolean;
+  };
   readonly bundleStore?: {
     readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
   };
   readonly tray?: {
     setResourceManager?: (bridge: ResourceManagerBridge) => void;
+    setUnifiedGateway?: (bridge: UnifiedGatewayBridge) => void;
     refreshResourceHealth?: () => void;
   };
   readonly optionalPacks?: {
@@ -182,6 +190,12 @@ export interface DesktopLocalVaultsDeps {
         packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
       }>;
     };
+  };
+  readonly updater?: {
+    inspectStaleUpdateDownloads(
+      budget?: UpdaterScanBudget,
+    ): Promise<UpdaterStaleDownloadsInspection>;
+    pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult>;
   };
 }
 
@@ -304,6 +318,10 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
     resolveLocalServerHome: () => resourceDeps.localServer?.home,
+    resolveLocalServerInspectionError: () =>
+      resourceDeps.localServer?.isGatewayManagedRecordMissing?.()
+        ? "Managed local server installation record is missing."
+        : undefined,
     resolveDiagnosticHomes: () =>
       [options.home, resourceDeps.localServer?.home].filter(
         (entry): entry is string => Boolean(entry),
@@ -379,6 +397,22 @@ export function createDesktopLocalVaultsHost(options: {
     userDataDir: options.userData,
     homeDir: electronApp.getPath("home"),
     lingerHomeDir: options.home,
+    resolveLingerHome: async () => {
+      if (resourceDeps.localServer?.activeHome) {
+        return await resourceDeps.localServer.activeHome();
+      }
+      return resourceDeps.localServer?.home ?? options.home;
+    },
+    ...(resourceDeps.updater
+      ? {
+          updateDownloads: {
+            inspectStaleDownloads: (budget) =>
+              resourceDeps.updater!.inspectStaleUpdateDownloads(budget),
+            pruneStaleDownloads: () =>
+              resourceDeps.updater!.pruneStaleUpdateDownloads(),
+          },
+        }
+      : {}),
     resolveDaemonStateDir,
     openPath: (dir) => shell.openPath(dir),
   });
@@ -386,6 +420,7 @@ export function createDesktopLocalVaultsHost(options: {
   const unifiedGateway = new UnifiedGatewayBridge({
     requestDaemon,
   });
+  resourceDeps.tray?.setUnifiedGateway?.(unifiedGateway);
 
   return {
     fileOrganizer,
