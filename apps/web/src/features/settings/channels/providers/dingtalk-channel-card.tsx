@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import {
@@ -19,11 +19,13 @@ export function DingTalkChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -151,6 +153,7 @@ export function DingTalkChannelCard({
       credentialKey="client_secret"
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       externalBotLink={{
         href: "https://open.dingtalk.com/document/orgapp/stream-mode",
         label: t(sm.openPortalLink),

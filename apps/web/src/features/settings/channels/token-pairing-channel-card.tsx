@@ -101,6 +101,7 @@ export interface TokenPairingChannelCardProps {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
   readonly setupSteps: readonly ChannelSetupStep[];
   readonly copy: TokenPairingCardCopy;
@@ -153,6 +154,7 @@ export function TokenPairingChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
   setupSteps,
   copy,
@@ -476,8 +478,10 @@ export function TokenPairingChannelCard({
   return (
     <ChannelCard
       collapsible
+      dataProvider={provider}
       enabled={Boolean(binding?.enabled)}
       expanded={open}
+      headerAction={headerAction}
       icon={<ChannelBrandIcon channel={provider} size={32} />}
       notice={notice}
       onToggle={() => {

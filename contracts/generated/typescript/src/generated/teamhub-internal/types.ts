@@ -2507,6 +2507,7 @@ export interface components {
       | "wechat"
       | "telegram"
       | "discord"
+      | "feishu"
       | "slack"
       | "dingtalk"
       | "matrix"

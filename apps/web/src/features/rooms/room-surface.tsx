@@ -79,6 +79,7 @@ import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runt
 import type { RoomRealtimeStatus } from "@/features/teamhub/event-transport";
 import type {
   TeamHubActor,
+  TeamHubActorRef,
   TeamHubMessage,
   TeamHubMessagePage,
   TeamHubRoom,
@@ -87,6 +88,8 @@ import type {
   TeamHubTenantAgent,
   TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
+
+import { ChannelRoomHeaderBreadcrumb } from "./side-chat/another-me-channels-lingerx/channel-room-header-breadcrumb";
 
 import {
   RoomCollaborationScope,
@@ -893,6 +896,13 @@ function RoomSurfaceContent({
             >
               <RoomHeader
                 accountId={identity.account.id}
+                anotherMeActor={
+                  tenantAgentItems.find(
+                    (agent) => agent.agent_type === "anotherme",
+                  )?.actor ??
+                  memberItems.find((member) => member.actor.kind === "agent")
+                    ?.actor
+                }
                 currentActorId={currentActorId}
                 currentActorIsOwner={currentActorIsOwner}
                 directAgent={directAgent}
@@ -1193,6 +1203,7 @@ function roomProfileSearchParams(current: URLSearchParams, actorId?: string) {
 function RoomHeader({
   accountId,
   activePanelTabId,
+  anotherMeActor,
   canCreateSideChat,
   canDeleteDeletedAgentRoom,
   creatingSideChat,
@@ -1233,6 +1244,7 @@ function RoomHeader({
 }: {
   accountId: string;
   activePanelTabId: string | null;
+  anotherMeActor?: TeamHubActorRef;
   canCreateSideChat: boolean;
   canDeleteDeletedAgentRoom: boolean;
   creatingSideChat: boolean;
@@ -1487,48 +1499,50 @@ function RoomHeader({
             onSelect: () => muteRoomMention(accountId, roomId, new Date()),
           },
         ]),
-    ...(roomHidden
-      ? [
-          {
-            icon: <Icon icon={BellIcon} size={14} />,
-            id: "dnd-show-room",
-            label: t(roomSurfaceMessages.dndShowRoomAgain),
-            onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
-            separatorBefore: true,
-          },
-        ]
-      : [
-          {
-            description: t(roomSurfaceMessages.dndHideRoomDescription),
-            icon: <Icon icon={Clock01Icon} size={14} />,
-            id: "dnd-hide-room-1h",
-            label: t(roomSurfaceMessages.dndHideRoom1Hour),
-            onSelect: () => {
-              const now = new Date();
-              setRoomSnooze(
-                accountId,
-                roomId,
-                roomSnoozeUntil("hour", now),
-                now,
-              );
+    ...(!room.channel
+      ? roomHidden
+        ? [
+            {
+              icon: <Icon icon={BellIcon} size={14} />,
+              id: "dnd-show-room",
+              label: t(roomSurfaceMessages.dndShowRoomAgain),
+              onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
+              separatorBefore: true,
             },
-            separatorBefore: true,
-          },
-          {
-            icon: <Icon icon={Moon02Icon} size={14} />,
-            id: "dnd-hide-room-morning",
-            label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
-            onSelect: () => {
-              const now = new Date();
-              setRoomSnooze(
-                accountId,
-                roomId,
-                roomSnoozeUntil("morning", now),
-                now,
-              );
+          ]
+        : [
+            {
+              description: t(roomSurfaceMessages.dndHideRoomDescription),
+              icon: <Icon icon={Clock01Icon} size={14} />,
+              id: "dnd-hide-room-1h",
+              label: t(roomSurfaceMessages.dndHideRoom1Hour),
+              onSelect: () => {
+                const now = new Date();
+                setRoomSnooze(
+                  accountId,
+                  roomId,
+                  roomSnoozeUntil("hour", now),
+                  now,
+                );
+              },
+              separatorBefore: true,
             },
-          },
-        ]),
+            {
+              icon: <Icon icon={Moon02Icon} size={14} />,
+              id: "dnd-hide-room-morning",
+              label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
+              onSelect: () => {
+                const now = new Date();
+                setRoomSnooze(
+                  accountId,
+                  roomId,
+                  roomSnoozeUntil("morning", now),
+                  now,
+                );
+              },
+            },
+          ]
+      : []),
   ];
 
   const notificationAndViewActions: ActionMenuItem[] = [
@@ -1543,7 +1557,7 @@ function RoomHeader({
       id: "room-dnd",
       label: t(roomSurfaceMessages.doNotDisturbSettings),
     },
-    ...(room.kind === "room" && !isSideChat
+    ...(room.kind === "room" && !room.channel && !isSideChat
       ? [
           {
             icon: <Icon icon={UserGroupIcon} size={14} />,
@@ -1630,6 +1644,18 @@ function RoomHeader({
     ? panelTabKey("agentInfo", { actorId: headerPeer.id })
     : panelTabKey("roomSettings", {});
   const detailsOpen = panelOpen && activePanelTabId === detailsTabId;
+  const cachedAnotherMeRoomId = room.channel
+    ? (mode?.anotherMeRoomId ??
+      queryClient
+        .getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
+        ?.items?.find(
+          (candidate) =>
+            candidate.kind === "direct" &&
+            !candidate.channel &&
+            anotherMeActor &&
+            candidate.direct_peer?.id === anotherMeActor.id,
+        )?.id)
+    : undefined;
 
   return (
     <header
@@ -1659,8 +1685,22 @@ function RoomHeader({
           data-desktop-no-drag=""
         />
       </div>
-      <div className="flex min-w-0 items-center gap-2">
-        {room.channel ? null : (
+      <div
+        className={cn(
+          "flex min-w-0 items-center gap-2",
+          room.channel && "overflow-hidden",
+        )}
+      >
+        {room.channel ? (
+          <ChannelRoomHeaderBreadcrumb
+            anotherMeActor={anotherMeActor}
+            anotherMeRoomId={cachedAnotherMeRoomId}
+            channel={room.channel}
+            compact={compact}
+            roomName={room.name}
+            tenantId={tenantId}
+          />
+        ) : (
           <>
             {/* Avatar + name chip; clicking the body opens the Agent or Room
                 page in the side panel, and the integrated chevron opens the
@@ -1834,6 +1874,7 @@ function RoomHeader({
           directAgentActorId={
             room.kind === "direct" ? headerPeer?.id : undefined
           }
+          isChannelRoom={Boolean(room.channel)}
           lifecycleActions={lifecycleActions}
           name={room.name}
           notificationAndViewActions={notificationAndViewActions}

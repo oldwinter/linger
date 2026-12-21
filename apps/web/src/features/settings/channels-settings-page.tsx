@@ -1,14 +1,16 @@
-import { Delete02Icon } from "@hugeicons/core-free-icons";
+import { Delete02Icon, Message01Icon } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
 } from "react";
-import { useSearchParams } from "react-router";
+import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -18,6 +20,13 @@ import { Spinner } from "@/components/ui/spinner";
 import { useDesktopIMessage } from "@/features/local-computer/desktop-imessage";
 import { DesktopIMessageDetail } from "@/features/local-computer/desktop-imessage-card";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
+import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
+import { roomChatPath } from "@/features/rooms/room-routes";
+import { anotherMeChannelsMessages } from "@/features/rooms/side-chat/another-me-channels-lingerx/another-me-channels.messages";
+import {
+  normalizeChannelProvider,
+  type KnownChannelProvider,
+} from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -480,6 +489,7 @@ function WeChatChannelCard({
   busy,
   defaultOpen = false,
   disconnecting,
+  headerAction,
   loading,
   onConnect,
   onDisconnect,
@@ -493,6 +503,7 @@ function WeChatChannelCard({
   busy: boolean;
   defaultOpen?: boolean;
   disconnecting: boolean;
+  headerAction?: ReactNode;
   loading: boolean;
   onConnect: () => void;
   onDisconnect: () => void;
@@ -559,8 +570,10 @@ function WeChatChannelCard({
   return (
     <ChannelCard
       collapsible={Boolean(binding)}
+      dataProvider="wechat"
       enabled={enabled}
       expanded={open}
+      headerAction={headerAction}
       icon={<ChannelBrandIcon channel="wechat" size={32} />}
       notice={notice}
       onToggle={() => {
@@ -664,18 +677,67 @@ export function ChannelsSettingsPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
+  const { tenantId } = useParams();
   const [searchParams] = useSearchParams();
   const [pairingOpen, setPairingOpen] = useState(false);
   const [actionError, setActionError] = useState(false);
   const actionInFlightRef = useRef(false);
+  const cardsContainerRef = useRef<HTMLDivElement>(null);
+  const scrolledTargetKeyRef = useRef<string | null>(null);
   const imessage = useDesktopIMessage();
   const imessageStatus = imessage?.status;
+  const hasDesktopIMessageBridge = Boolean(imessage);
+  const hasDesktopIMessageCard = Boolean(imessage && imessageStatus);
 
-  const openParam = searchParams.get("open");
+  const openParam = normalizeChannelProvider(searchParams.get("open"));
   const openIMessage = openParam === "imessage";
+  const addIMessage = searchParams.get("add") === "imessage";
   const openWeChat = openParam === "wechat";
   const openTelegram = openParam === "telegram";
   const openDiscord = openParam === "discord";
+  const openFeishu = openParam === "feishu";
+  const openSlack = openParam === "slack";
+  const openDingTalk = openParam === "dingtalk";
+  const openMatrix = openParam === "matrix";
+  const openMattermost = openParam === "mattermost";
+
+  const roomsQuery = useQuery({
+    ...tenantRoomsQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+
+  const channelRoomIdByProvider = useMemo(() => {
+    const map = new Map<KnownChannelProvider, string>();
+    const items = Array.isArray(roomsQuery.data?.items)
+      ? roomsQuery.data.items
+      : [];
+    for (const room of items) {
+      const provider = normalizeChannelProvider(room.channel);
+      if (!provider || room.archived_at) continue;
+      if (!map.has(provider)) {
+        map.set(provider, room.id);
+      }
+    }
+    return map;
+  }, [roomsQuery.data?.items]);
+
+  function viewChatAction(provider: KnownChannelProvider): ReactNode {
+    if (!tenantId) return undefined;
+    const roomId = channelRoomIdByProvider.get(provider);
+    if (!roomId) return undefined;
+    return (
+      <Link
+        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border/80 bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        data-testid={`channel-settings-view-chat-${provider}`}
+        to={roomChatPath(tenantId, roomId)}
+      >
+        <Icon icon={Message01Icon} size={13} />
+        <span>{t(anotherMeChannelsMessages.viewConversation)}</span>
+      </Link>
+    );
+  }
 
   const channelsQuery = useQuery<IMChannelListResponse>({
     queryFn: () => teamHubData(client.api.GET("/v0/channels")),
@@ -794,6 +856,28 @@ export function ChannelsSettingsPage() {
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
 
+  useEffect(() => {
+    if (!openParam) {
+      scrolledTargetKeyRef.current = null;
+      return;
+    }
+    const targetKey = `${location.key}:${openParam}`;
+    if (scrolledTargetKeyRef.current === targetKey) return;
+    const target = cardsContainerRef.current?.querySelector(
+      `[data-channel-settings-provider="${openParam}"]`,
+    );
+    if (!target) return;
+    scrolledTargetKeyRef.current = targetKey;
+    if (typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [
+    openParam,
+    location.key,
+    channelsQuery.isSuccess,
+    hasDesktopIMessageCard,
+  ]);
+
   return (
     <main className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col pb-10">
       <SettingsPageHeading
@@ -801,11 +885,31 @@ export function ChannelsSettingsPage() {
         title={t(channelsMessages.title)}
       />
 
-      <div className="mt-6 flex min-w-0 flex-col gap-4">
+      <div className="mt-6 flex min-w-0 flex-col gap-4" ref={cardsContainerRef}>
         {channelsQuery.isError ? (
           <FormFeedback tone="danger">
             {t(channelsMessages.loadFailed)}
           </FormFeedback>
+        ) : null}
+
+        {openIMessage && !hasDesktopIMessageBridge ? (
+          <section
+            aria-label={t(anotherMeChannelsMessages.imessageDesktopOnlyTitle)}
+            className="flex items-start gap-3.5 rounded-2xl border border-border bg-card px-4 py-3.5 shadow-outline"
+            data-channel-settings-provider="imessage"
+            data-testid="imessage-desktop-only-notice"
+          >
+            <ChannelBrandIcon channel="imessage" size={32} />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-foreground">
+                {t(anotherMeChannelsMessages.imessageDesktopOnlyTitle)}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {t(anotherMeChannelsMessages.imessageDesktopOnlyDescription)}
+              </p>
+            </div>
+            {viewChatAction("imessage")}
+          </section>
         ) : null}
 
         {data && !data.available ? (
@@ -818,10 +922,12 @@ export function ChannelsSettingsPage() {
           <SettingsCard>
             {imessage && imessageStatus ? (
               <DesktopIMessageDetail
-                defaultAdding={openIMessage}
+                defaultAdding={addIMessage}
                 defaultOpen={openIMessage}
+                headerAction={viewChatAction("imessage")}
                 imessage={imessage}
                 status={imessageStatus}
+                suppressAutoPairing={openIMessage && !addIMessage}
               />
             ) : null}
 
@@ -833,6 +939,7 @@ export function ChannelsSettingsPage() {
                 busy={busy}
                 defaultOpen={openWeChat}
                 disconnecting={disconnectMutation.isPending}
+                headerAction={viewChatAction("wechat")}
                 loading={channelsQuery.isPending}
                 onConnect={() => setPairingOpen(true)}
                 onDisconnect={() => {
@@ -855,6 +962,7 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={telegramBinding}
                 defaultOpen={openTelegram}
+                headerAction={viewChatAction("telegram")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -864,6 +972,7 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={discordBinding}
                 defaultOpen={openDiscord}
+                headerAction={viewChatAction("discord")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -872,7 +981,8 @@ export function ChannelsSettingsPage() {
               <FeishuChannelCard
                 available={Boolean(data?.available)}
                 binding={feishuBinding}
-                defaultOpen={!feishuBinding}
+                defaultOpen={openParam ? openFeishu : !feishuBinding}
+                headerAction={viewChatAction("feishu")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -881,7 +991,8 @@ export function ChannelsSettingsPage() {
               <SlackChannelCard
                 available={Boolean(data?.available)}
                 binding={slackBinding}
-                defaultOpen={!slackBinding}
+                defaultOpen={openParam ? openSlack : !slackBinding}
+                headerAction={viewChatAction("slack")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -889,7 +1000,8 @@ export function ChannelsSettingsPage() {
               <DingTalkChannelCard
                 available={Boolean(data?.available)}
                 binding={dingtalkBinding}
-                defaultOpen={!dingtalkBinding}
+                defaultOpen={openParam ? openDingTalk : !dingtalkBinding}
+                headerAction={viewChatAction("dingtalk")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -897,7 +1009,8 @@ export function ChannelsSettingsPage() {
               <MatrixChannelCard
                 available={Boolean(data?.available)}
                 binding={matrixBinding}
-                defaultOpen={!matrixBinding}
+                defaultOpen={openParam ? openMatrix : !matrixBinding}
+                headerAction={viewChatAction("matrix")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
@@ -905,7 +1018,8 @@ export function ChannelsSettingsPage() {
               <MattermostChannelCard
                 available={Boolean(data?.available)}
                 binding={mattermostBinding}
-                defaultOpen={!mattermostBinding}
+                defaultOpen={openParam ? openMattermost : !mattermostBinding}
+                headerAction={viewChatAction("mattermost")}
                 loading={channelsQuery.isPending}
               />
             ) : null}
