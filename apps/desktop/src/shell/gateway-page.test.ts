@@ -1,11 +1,23 @@
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
 
+import {
+  composeProject,
+  instanceRoot,
+} from "@linger/local-installation/instance";
 import { describe, expect, it, vi } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { localizePage } from "../i18n/page.js";
+import { ResourceManagerBridge } from "../main/resource-manager.js";
 import { gatewayMessages } from "./gateway.messages.js";
 
 const shellDir = import.meta.dirname;
@@ -173,6 +185,9 @@ async function mountGatewayConsoleScript(options: {
     createElement: (tag: string) => createFakeElement(tag),
   };
 
+  let onGatewayModeStateListener:
+    | ((next: Record<string, unknown>) => void)
+    | undefined;
   const api = {
     gatewayMode: {
       getState: vi.fn(async () => ({
@@ -198,7 +213,10 @@ async function mountGatewayConsoleScript(options: {
             state: { appMode: "full", phase: "full" },
           })),
       ),
-      onState: vi.fn(() => () => {}),
+      onState: vi.fn((cb: (next: Record<string, unknown>) => void) => {
+        onGatewayModeStateListener = cb;
+        return () => {};
+      }),
     },
     unifiedGateway: {
       getStatus: vi.fn(async () => ({
@@ -339,7 +357,12 @@ async function mountGatewayConsoleScript(options: {
   }
   // Allow async bootstrap() promises to settle.
   await new Promise((r) => setTimeout(r, 20));
-  return { byId, api };
+  return {
+    byId,
+    api,
+    emitGatewayModeState: (next: Record<string, unknown>) =>
+      onGatewayModeStateListener?.(next),
+  };
 }
 
 describe("Gateway Console shell page (app://shell/gateway.html)", () => {
@@ -1033,5 +1056,247 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
     const procText = collectText(zhMounted.byId.get("resources-tbody")!);
     expect(procText).toContain(zhCN.gatewayConsole.processRoleCore);
+  });
+
+  it("recomputes saved bytes and unconditionally updates topbar capsule (even at rss=0) when teamhub.json is dynamically truncated to 0 bytes (P1-2)", async () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "linger-gw-page-p1-2-"));
+    try {
+      const home = path.join(tmpRoot, "home");
+      const instRoot = instanceRoot({ name: "desktop", home });
+      mkdirSync(path.join(instRoot, "native", "processes"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      writeFileSync(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+      let reportedRssKb = 350 * 1024;
+      const resourceManager = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () =>
+          reportedRssKb > 0
+            ? [
+                {
+                  pid: 4242,
+                  type: "Browser",
+                  cpu: { percentCPUUsage: 0.5 },
+                  memory: { workingSetSize: reportedRssKb },
+                },
+              ]
+            : [],
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const mounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        gatewayModeState: {
+          stoppedServicesCount: 6,
+          stoppedServices: [
+            "postgres",
+            "teamhub",
+            "node-services",
+            "web",
+            "livekit",
+            "rustxng",
+          ],
+          serviceReconcileVerified: true,
+          estimatedSavedBytes: 720 * 1024 * 1024,
+        },
+        resourcesSnapshot: () => resourceManager.getSnapshot(),
+      });
+
+      // 1. Healthy startup: 6/6 stopped, 720 MB saved in both resources page & topbar pill.
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+      expect(mounted.byId.get("res-stopped-sub")!.textContent).toBe(
+        zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+      );
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsule
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "720 MB")
+          .replace("{count}", "6"),
+      );
+
+      // 2. Dynamically truncate teamhub.json to 0 bytes AND drop RSS to 0, then click Refresh.
+      // Even while cached gatewayMode still holds cold-boot 6 / 720 MiB and rss === 0,
+      // both resources panel and topbar capsule MUST recompute to 5 stopped + 1 unknown (600 MB)!
+      writeFileSync(
+        path.join(instRoot, "native", "processes", "teamhub.json"),
+        "",
+        { mode: 0o600 },
+      );
+      reportedRssKb = 0;
+
+      await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
+      await vi.waitFor(() => {
+        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      });
+
+      const savedText = mounted.byId.get("res-saved-mem")!.textContent;
+      const stoppedSubText = mounted.byId.get("res-stopped-sub")!.textContent;
+      const capsuleText = mounted.byId.get("memory-capsule-text")!.textContent;
+
+      expect(savedText).toBe("600 MB");
+      expect(savedText).not.toContain("720 MB");
+      expect(stoppedSubText).toBe(
+        zhCN.gatewayConsole.resourcesStoppedWithUnknown
+          .replace("{stopped}", "5")
+          .replace("{total}", "6")
+          .replace("{unknown}", "1"),
+      );
+      expect(capsuleText).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "0 B")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+      expect(capsuleText).not.toContain("720 MB");
+      expect(capsuleText).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
+      );
+
+      // 3. When controller also pushes the reconciled 5-service / 600 MiB state
+      // via onState, saved bytes MUST stay 600 MB with zero double-scaling!
+      mounted.emitGatewayModeState({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 5,
+        stoppedServices: [
+          "postgres",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 600 * 1024 * 1024,
+        updatedAt: "2026-12-22T00:01:00Z",
+      });
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "0 B")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+
+      const teamhubTile = mounted.byId
+        .get("stopped-services-grid")!
+        .children.find((el) =>
+          collectText(el).includes(zhCN.gatewayConsole.serviceTeamhub),
+        );
+      expect(collectText(teamhubTile!)).toContain(
+        zhCN.gatewayConsole.resourcesUnknownBadge,
+      );
+      expect(collectText(teamhubTile!)).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedBadge,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("localizes all process roles and unknown role fallback in zh-CN with zero raw English role tags (P2-1)", async () => {
+    const roles = [
+      "core",
+      "agent",
+      "harness",
+      "shell",
+      "build",
+      "browser",
+      "model",
+      "helper",
+      "resident",
+      "orphan",
+      "electron_main",
+      "electron_gpu",
+      "electron_renderer",
+      "electron_utility",
+      "local_model",
+      "active_task",
+      "custom_unknown_role",
+    ];
+    const zhMounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 320 * 1024 ** 2,
+          totalProcessCount: roles.length,
+        },
+        coreServices: [
+          { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "teamhub", running: false, status: "stopped", memoryBytes: 0 },
+          {
+            id: "node-services",
+            running: false,
+            status: "stopped",
+            memoryBytes: 0,
+          },
+          { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+        ],
+        processes: roles.map((role, idx) => ({
+          name: `proc-${idx + 1}`,
+          role,
+          pid: 2000 + idx,
+          memoryBytes: (roles.length - idx) * 1024 * 1024,
+          cpuPct: 0.2,
+        })),
+      }),
+    });
+
+    const rows = zhMounted.byId.get("resources-tbody")!.children;
+    expect(rows).toHaveLength(roles.length);
+    const renderedRoleCells = rows.map((tr) => tr.children[1]!.textContent);
+
+    expect(renderedRoleCells).toEqual([
+      zhCN.gatewayConsole.processRoleCore,
+      zhCN.gatewayConsole.processRoleAgent,
+      zhCN.gatewayConsole.processRoleHarness,
+      zhCN.gatewayConsole.processRoleShell,
+      zhCN.gatewayConsole.processRoleBuild,
+      zhCN.gatewayConsole.processRoleBrowser,
+      zhCN.gatewayConsole.processRoleModel,
+      zhCN.gatewayConsole.processRoleHelper,
+      zhCN.gatewayConsole.processRoleResident,
+      zhCN.gatewayConsole.processRoleOrphan,
+      zhCN.gatewayConsole.processRoleElectronMain,
+      zhCN.gatewayConsole.processRoleElectronGpu,
+      zhCN.gatewayConsole.processRoleElectronRenderer,
+      zhCN.gatewayConsole.processRoleElectronUtility,
+      zhCN.gatewayConsole.processRoleLocalModel,
+      zhCN.gatewayConsole.processRoleActiveTask,
+      zhCN.gatewayConsole.processRoleOther,
+    ]);
+    const joinedRoles = renderedRoleCells.join(" ");
+    expect(joinedRoles).not.toMatch(
+      /\b(agent|harness|shell|build|browser|model|helper|resident|orphan|core|local_model|active_task|custom_unknown_role)\b/i,
+    );
   });
 });

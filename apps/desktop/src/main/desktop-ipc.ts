@@ -1834,6 +1834,7 @@ export class DesktopIpcModule implements Module {
         () => windows.webContents(),
         () => safeStorage,
         handleMainOrGateway,
+        (snapshot) => gatewayModeController?.syncResourceSnapshot(snapshot),
       ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),

@@ -24,7 +24,25 @@ export const GATEWAY_STOPPED_SERVICES = [
 // Conservative fallback estimate (in bytes) when pre-switch service RSS
 // metrics are unavailable (for example on cold boot straight into Gateway Mode).
 const DEFAULT_ESTIMATED_SAVED_BYTES = 720 * 1024 * 1024;
+const DEFAULT_PER_SERVICE_SAVED_BYTES = Math.round(
+  DEFAULT_ESTIMATED_SAVED_BYTES / GATEWAY_STOPPED_SERVICES.length,
+);
+const SPA_RENDERER_SAVED_BYTES = 180 * 1024 * 1024;
 const BASELINE_PROBE_TIMEOUT_MS = 1_500;
+
+export interface GatewayModeResourceSnapshot {
+  readonly summary?: {
+    readonly totalLingerXMemoryBytes?: number;
+    readonly totalMemoryBytes?: number;
+  };
+  readonly coreServices?: ReadonlyArray<{
+    readonly id: string;
+    readonly running: boolean;
+    readonly status?: "running" | "stopped" | "unknown";
+    readonly inspectionError?: string;
+    readonly memoryBytes: number | null;
+  }>;
+}
 
 export interface GatewayModeTargets {
   readonly daemon?: {
@@ -90,17 +108,7 @@ export interface GatewayModeControllerOptions {
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
   };
   readonly resourceManager?: {
-    getSnapshot(): Promise<{
-      readonly summary?: {
-        readonly totalLingerXMemoryBytes?: number;
-        readonly totalMemoryBytes?: number;
-      };
-      readonly coreServices?: ReadonlyArray<{
-        readonly id: string;
-        readonly running: boolean;
-        readonly memoryBytes: number | null;
-      }>;
-    }>;
+    getSnapshot(): Promise<GatewayModeResourceSnapshot>;
   };
   readonly isUpdaterBusy?: () => boolean;
   readonly getDaemonMode?: () => Promise<"full" | "gateway_only" | undefined>;
@@ -123,6 +131,9 @@ export class GatewayModeController implements Module {
   #ctx: ModuleContext | undefined;
   #stopping = false;
   #degradedFullRecoveryPending = false;
+  #degradedDaemonModePendingFull = false;
+  #serviceBaselineBytes: ReadonlyMap<string, number> | undefined;
+  #spaSavedBaselineBytes = 0;
   #transitionChain: Promise<unknown> = Promise.resolve();
   #releaseRecoveryHold: (() => void) | undefined;
   #state: DesktopGatewayModeState;
@@ -150,6 +161,9 @@ export class GatewayModeController implements Module {
   async #startSerialized(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#degradedFullRecoveryPending = false;
+    this.#degradedDaemonModePendingFull = false;
+    this.#serviceBaselineBytes = undefined;
+    this.#spaSavedBaselineBytes = 0;
     if (this.#stopping) return;
     const savedAppMode = ctx.config.get().appMode ?? "full";
     if (savedAppMode === "gateway") {
@@ -220,21 +234,36 @@ export class GatewayModeController implements Module {
       if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
         gatewayAutoStartError = await this.#ensureGatewayRunning();
       }
+      let stoppedServices: string[] = servicesVerifiedStopped
+        ? [...GATEWAY_STOPPED_SERVICES]
+        : [];
+      let estimatedSavedBytes = servicesVerifiedStopped
+        ? DEFAULT_ESTIMATED_SAVED_BYTES
+        : 0;
+      if (servicesVerifiedStopped && this.#options.resourceManager) {
+        const snap = await this.#probeResourceSnapshot();
+        const hasManagedServiceRows = Boolean(
+          snap?.coreServices?.some((svc) =>
+            (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id),
+          ),
+        );
+        if (hasManagedServiceRows) {
+          stoppedServices = this.#extractVerifiedStoppedServices(
+            snap?.coreServices,
+          );
+          estimatedSavedBytes =
+            this.#computeSavingsForStoppedServices(stoppedServices);
+        }
+      }
       const coldBootError =
         coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
       this.#setState({
         appMode: "gateway",
         phase: "gateway",
-        stoppedServicesCount: servicesVerifiedStopped
-          ? GATEWAY_STOPPED_SERVICES.length
-          : 0,
-        stoppedServices: servicesVerifiedStopped
-          ? [...GATEWAY_STOPPED_SERVICES]
-          : [],
+        stoppedServicesCount: stoppedServices.length,
+        stoppedServices,
         serviceReconcileVerified: servicesVerifiedStopped,
-        estimatedSavedBytes: servicesVerifiedStopped
-          ? DEFAULT_ESTIMATED_SAVED_BYTES
-          : 0,
+        estimatedSavedBytes,
         ...(coldBootError ? { lastError: coldBootError } : {}),
         ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
         updatedAt: this.#now(),
@@ -265,6 +294,66 @@ export class GatewayModeController implements Module {
 
   getState(): DesktopGatewayModeState {
     return this.#state;
+  }
+
+  /**
+   * Reconciles cached Gateway Mode stopped-service counts and estimated saved
+   * bytes strictly against a live resource snapshot. Services reported as
+   * `unknown`, `running`, missing, or carrying an `inspectionError` are never
+   * counted as stopped or credited toward estimated savings.
+   */
+  syncResourceSnapshot(
+    snapshot: GatewayModeResourceSnapshot | undefined,
+  ): DesktopGatewayModeState {
+    if (this.#state.phase !== "gateway") return this.#state;
+    if (this.#state.serviceReconcileVerified === false) {
+      if (
+        this.#state.stoppedServicesCount !== 0 ||
+        this.#state.stoppedServices.length !== 0 ||
+        this.#state.estimatedSavedBytes !== 0
+      ) {
+        this.#setState({
+          ...this.#state,
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          estimatedSavedBytes: 0,
+          updatedAt: this.#now(),
+        });
+      }
+      return this.#state;
+    }
+    const stoppedServices = this.#extractVerifiedStoppedServices(
+      snapshot?.coreServices,
+    );
+    const estimatedSavedBytes =
+      this.#computeSavingsForStoppedServices(stoppedServices);
+    const sameList =
+      stoppedServices.length === this.#state.stoppedServices.length &&
+      stoppedServices.every(
+        (id, idx) => this.#state.stoppedServices[idx] === id,
+      );
+    if (
+      !sameList ||
+      this.#state.stoppedServicesCount !== stoppedServices.length ||
+      this.#state.estimatedSavedBytes !== estimatedSavedBytes
+    ) {
+      this.#setState({
+        ...this.#state,
+        stoppedServicesCount: stoppedServices.length,
+        stoppedServices,
+        estimatedSavedBytes,
+        updatedAt: this.#now(),
+      });
+    }
+    return this.#state;
+  }
+
+  async refreshResourceState(): Promise<DesktopGatewayModeState> {
+    if (this.#state.phase !== "gateway" || !this.#options.resourceManager) {
+      return this.#state;
+    }
+    const snap = await this.#probeResourceSnapshot();
+    return this.syncResourceSnapshot(snap);
   }
 
   isGatewayMode(): boolean {
@@ -548,6 +637,9 @@ export class GatewayModeController implements Module {
       ctx.config.update({ appMode: "gateway" });
       configCommitted = true;
       this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = baseline.perServiceBytes;
+      this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
 
       this.#setState({
         appMode: "gateway",
@@ -591,11 +683,14 @@ export class GatewayModeController implements Module {
               targets,
               "full",
             );
-            // Trust ONLY confirmed mode from ACK, explicit REJECTED, or
-            // readback — never guess "gateway_only" when readback is unknown.
+            // Preserve previously confirmed live daemon mode ("gateway_only")
+            // when rollback was NOT_SENT or explicitly REJECTED so we never
+            // strand a confirmed gateway_only daemon behind a full UI/config.
             confirmedDaemonMode =
               restoreRes.actualMode ??
-              (restoreRes.rejected ? preRollback.mode : undefined);
+              (restoreRes.notSent || restoreRes.rejected
+                ? preRollback.mode
+                : undefined);
             if (!restoreRes.ok) {
               compensationErrors.push(
                 restoreRes.error ??
@@ -610,6 +705,11 @@ export class GatewayModeController implements Module {
         }
       }
 
+      const daemonRollbackUnconfirmed =
+        attemptedDaemonSlim &&
+        !daemonConfirmedFull &&
+        Boolean(targets.daemon) &&
+        confirmedDaemonMode !== "full";
       const daemonStuckInGatewayOnly = confirmedDaemonMode === "gateway_only";
 
       if (!daemonStuckInGatewayOnly) {
@@ -682,6 +782,9 @@ export class GatewayModeController implements Module {
       }
 
       if (daemonStuckInGatewayOnly) {
+        this.#degradedDaemonModePendingFull = true;
+        this.#serviceBaselineBytes = baseline.perServiceBytes;
+        this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
         this.#setState({
           appMode: "gateway",
           phase: "gateway",
@@ -695,6 +798,11 @@ export class GatewayModeController implements Module {
           updatedAt: this.#now(),
         });
       } else {
+        if (confirmedDaemonMode === "full") {
+          this.#degradedDaemonModePendingFull = false;
+        } else if (daemonRollbackUnconfirmed) {
+          this.#degradedDaemonModePendingFull = true;
+        }
         this.#setState({
           appMode: "full",
           phase: "full",
@@ -733,6 +841,7 @@ export class GatewayModeController implements Module {
     if (
       this.#state.phase === "full" &&
       !this.#degradedFullRecoveryPending &&
+      !this.#degradedDaemonModePendingFull &&
       !modulesStillSuspended
     ) {
       if (options?.preferredInterfaceMode) {
@@ -837,6 +946,9 @@ export class GatewayModeController implements Module {
       ctx.config.update({ appMode: "full" });
       configCommitted = true;
       this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = undefined;
+      this.#spaSavedBaselineBytes = 0;
 
       this.#setState({
         appMode: "full",
@@ -993,6 +1105,9 @@ export class GatewayModeController implements Module {
 
       if (daemonConfirmedStuckInFull) {
         this.#degradedFullRecoveryPending = true;
+        this.#degradedDaemonModePendingFull = false;
+        this.#serviceBaselineBytes = undefined;
+        this.#spaSavedBaselineBytes = 0;
         this.#setState({
           appMode: "full",
           phase: "full",
@@ -1040,6 +1155,23 @@ export class GatewayModeController implements Module {
     options?: DesktopGatewayModeExitOptions,
   ): Promise<DesktopGatewayModeResult> {
     try {
+      if (this.#degradedDaemonModePendingFull && targets.daemon) {
+        this.#setState({
+          ...this.#state,
+          phase: "exiting_gateway",
+          step: "resuming_daemon",
+          lastError: undefined,
+          updatedAt: this.#now(),
+        });
+        const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
+        if (!modeRes.ok) {
+          throw new Error(
+            modeRes.error ??
+              "Failed to resume Local Computer Daemon into full mode.",
+          );
+        }
+        this.#degradedDaemonModePendingFull = false;
+      }
       this.#setState({
         ...this.#state,
         phase: "exiting_gateway",
@@ -1065,6 +1197,9 @@ export class GatewayModeController implements Module {
         ctx.config.update({ appMode: "full" });
       }
       this.#degradedFullRecoveryPending = false;
+      this.#degradedDaemonModePendingFull = false;
+      this.#serviceBaselineBytes = undefined;
+      this.#spaSavedBaselineBytes = 0;
       this.#setState({
         appMode: "full",
         phase: "full",
@@ -1084,7 +1219,9 @@ export class GatewayModeController implements Module {
       ctx.log.error("gateway_mode.degraded_exit_retry_failed", {
         error: message,
       });
-      this.#degradedFullRecoveryPending = true;
+      this.#degradedFullRecoveryPending =
+        this.#degradedFullRecoveryPending ||
+        Boolean(targets.coreModules?.isGatewayModeSuspended?.());
       this.#setState({
         appMode: "full",
         phase: "full",
@@ -1119,17 +1256,14 @@ export class GatewayModeController implements Module {
     }
   }
 
-  async #sampleMemoryBaseline(): Promise<{
-    readonly totalBytes?: number;
-    readonly savedBytes: number;
-  }> {
+  async #probeResourceSnapshot(): Promise<
+    GatewayModeResourceSnapshot | undefined
+  > {
     const rm = this.#options.resourceManager;
-    if (!rm) {
-      return { savedBytes: DEFAULT_ESTIMATED_SAVED_BYTES };
-    }
+    if (!rm) return undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const snap = await Promise.race([
+      return await Promise.race([
         rm.getSnapshot(),
         new Promise<undefined>((resolve) => {
           timer = setTimeout(
@@ -1139,40 +1273,99 @@ export class GatewayModeController implements Module {
           timer.unref?.();
         }),
       ]);
-      if (!snap) {
-        return { savedBytes: DEFAULT_ESTIMATED_SAVED_BYTES };
-      }
-      let servicesSum = 0;
-      for (const svc of snap.coreServices ?? []) {
-        if (
-          svc.running &&
-          (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id) &&
-          typeof svc.memoryBytes === "number" &&
-          Number.isFinite(svc.memoryBytes) &&
-          svc.memoryBytes > 0
-        ) {
-          servicesSum += svc.memoryBytes;
-        }
-      }
-      // Include estimated ~180 MiB full SPA renderer memory reclaimed when swapping
-      // from the full Web SPA to the ultra-lightweight shell console.
-      const savedBytes =
-        servicesSum > 0
-          ? servicesSum + 180 * 1024 * 1024
-          : DEFAULT_ESTIMATED_SAVED_BYTES;
-      const totalBytes =
-        snap.summary?.totalLingerXMemoryBytes ?? snap.summary?.totalMemoryBytes;
-      return {
-        ...(typeof totalBytes === "number" && totalBytes > 0
-          ? { totalBytes }
-          : {}),
-        savedBytes,
-      };
     } catch {
-      return { savedBytes: DEFAULT_ESTIMATED_SAVED_BYTES };
+      return undefined;
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  #extractVerifiedStoppedServices(
+    coreServices: GatewayModeResourceSnapshot["coreServices"],
+  ): string[] {
+    if (!Array.isArray(coreServices)) return [];
+    const byId = new Map<
+      string,
+      NonNullable<GatewayModeResourceSnapshot["coreServices"]>[number]
+    >();
+    for (const svc of coreServices) {
+      byId.set(svc.id, svc);
+    }
+    const stopped: string[] = [];
+    for (const id of GATEWAY_STOPPED_SERVICES) {
+      const row = byId.get(id);
+      if (
+        row &&
+        row.status !== "unknown" &&
+        !row.inspectionError &&
+        row.running === false &&
+        row.status !== "running"
+      ) {
+        stopped.push(id);
+      }
+    }
+    return stopped;
+  }
+
+  #computeSavingsForStoppedServices(
+    stoppedServices: readonly string[],
+  ): number {
+    if (stoppedServices.length === 0) return 0;
+    if (this.#serviceBaselineBytes && this.#serviceBaselineBytes.size > 0) {
+      let sum = 0;
+      for (const id of stoppedServices) {
+        sum += this.#serviceBaselineBytes.get(id) ?? 0;
+      }
+      const spaShare = Math.round(
+        (this.#spaSavedBaselineBytes * stoppedServices.length) /
+          GATEWAY_STOPPED_SERVICES.length,
+      );
+      return sum + spaShare;
+    }
+    return stoppedServices.length * DEFAULT_PER_SERVICE_SAVED_BYTES;
+  }
+
+  async #sampleMemoryBaseline(): Promise<{
+    readonly totalBytes?: number;
+    readonly savedBytes: number;
+    readonly perServiceBytes?: ReadonlyMap<string, number>;
+    readonly spaSavedBytes: number;
+  }> {
+    const snap = await this.#probeResourceSnapshot();
+    if (!snap) {
+      return { savedBytes: DEFAULT_ESTIMATED_SAVED_BYTES, spaSavedBytes: 0 };
+    }
+    let servicesSum = 0;
+    const perServiceBytes = new Map<string, number>();
+    for (const svc of snap.coreServices ?? []) {
+      if (
+        svc.running &&
+        (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id) &&
+        typeof svc.memoryBytes === "number" &&
+        Number.isFinite(svc.memoryBytes) &&
+        svc.memoryBytes > 0
+      ) {
+        servicesSum += svc.memoryBytes;
+        perServiceBytes.set(svc.id, svc.memoryBytes);
+      }
+    }
+    // Include estimated ~180 MiB full SPA renderer memory reclaimed when swapping
+    // from the full Web SPA to the ultra-lightweight shell console.
+    const spaSavedBytes = servicesSum > 0 ? SPA_RENDERER_SAVED_BYTES : 0;
+    const savedBytes =
+      servicesSum > 0
+        ? servicesSum + spaSavedBytes
+        : DEFAULT_ESTIMATED_SAVED_BYTES;
+    const totalBytes =
+      snap.summary?.totalLingerXMemoryBytes ?? snap.summary?.totalMemoryBytes;
+    return {
+      ...(typeof totalBytes === "number" && totalBytes > 0
+        ? { totalBytes }
+        : {}),
+      savedBytes,
+      ...(perServiceBytes.size > 0 ? { perServiceBytes } : {}),
+      spaSavedBytes,
+    };
   }
 
   #updateTransition(

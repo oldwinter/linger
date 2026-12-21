@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { IPC, type DesktopRuntimeHealthRecheckResult } from "../shared/api.js";
+import {
+  IPC,
+  type DesktopResourceSnapshot,
+  type DesktopRuntimeHealthRecheckResult,
+} from "../shared/api.js";
 import type { AgentPackagesHost } from "./agent-packages.js";
 import type { SafeStorageBackend } from "./companion-vault-keys.js";
 import type { DeepLinkRouter } from "./deep-link.js";
@@ -106,6 +110,7 @@ export function registerLocalVaultsIpcHandlers(
     channel: string,
     handler: (...args: unknown[]) => unknown,
   ) => void = handleMainFrame,
+  onResourceSnapshot?: (snapshot: DesktopResourceSnapshot) => void,
 ): () => void {
   if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
@@ -227,6 +232,7 @@ export function registerLocalVaultsIpcHandlers(
     handleMainOrGateway,
     rejectForbiddenKeys,
     host.resourceManager,
+    onResourceSnapshot,
   );
   const disposeStorageManager = registerStorageManagerIpcHandlers(
     handleMainFrame,

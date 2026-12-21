@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { ALLOWED_RESTART_CORE_SERVICES, IPC } from "../shared/api.js";
+import {
+  ALLOWED_RESTART_CORE_SERVICES,
+  IPC,
+  type DesktopResourceSnapshot,
+} from "../shared/api.js";
 import type { ResourceManagerBridge } from "./resource-manager.js";
 
 const safeIdentifierSchema = z
@@ -106,11 +110,16 @@ export function registerResourceManagerIpcHandlers(
   ) => void,
   rejectForbiddenKeys: (value: unknown) => unknown,
   bridge: ResourceManagerBridge | undefined,
+  onSnapshot?: (snapshot: DesktopResourceSnapshot) => void,
 ): () => void {
   if (!bridge) return () => {};
 
   handleMainFrame(IPC.resourcesGetHealth, () => bridge.getHealth());
-  handleMainFrame(IPC.resourcesGetSnapshot, () => bridge.getSnapshot());
+  handleMainFrame(IPC.resourcesGetSnapshot, async () => {
+    const snapshot = await bridge.getSnapshot();
+    onSnapshot?.(snapshot);
+    return snapshot;
+  });
   handleMainFrame(IPC.resourcesRunAction, (request) => {
     const parsed = actionRequestSchema.parse(rejectForbiddenKeys(request));
     return bridge.runAction(parsed);

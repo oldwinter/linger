@@ -1841,6 +1841,7 @@
         if (!api) return;
 
         const PLACEHOLDER_KEY = "sk-lx-YOUR_API_KEY";
+        const DEFAULT_PER_SERVICE_SAVED_BYTES = 120 * 1024 * 1024;
         const FULL_MODE_SERVICES = [
           { id: "postgres", labelKey: "servicePostgres" },
           { id: "teamhub", labelKey: "serviceTeamhub" },
@@ -1860,6 +1861,7 @@
           networkLoaded: false,
           networkError: null,
           resources: null,
+          resourcesAttempted: false,
           settings: null,
           airgap: { enabled: false, blockedCount: 0 },
           revealedKey: null,
@@ -2136,7 +2138,11 @@
         }
 
         function formatProcessRole(role) {
-          switch (role) {
+          const normalized = String(role || "")
+            .trim()
+            .toLowerCase();
+          if (!normalized) return "—";
+          switch (normalized) {
             case "core":
               return t("processRoleCore");
             case "electron_main":
@@ -2151,13 +2157,58 @@
               return t("processRoleLocalModel");
             case "active_task":
               return t("processRoleActiveTask");
+            case "agent":
+              return t("processRoleAgent");
+            case "harness":
+              return t("processRoleHarness");
+            case "shell":
+              return t("processRoleShell");
+            case "build":
+              return t("processRoleBuild");
+            case "browser":
+              return t("processRoleBrowser");
+            case "model":
+              return t("processRoleModel");
+            case "helper":
+              return t("processRoleHelper");
             case "orphan":
               return t("processRoleOrphan");
             case "resident":
               return t("processRoleResident");
             default:
-              return String(role || "—");
+              return t("processRoleOther");
           }
+        }
+
+        function computeEstimatedSavedBytes(svcStatus, gm) {
+          if (
+            !svcStatus ||
+            !svcStatus.known ||
+            svcStatus.stoppedCount <= 0 ||
+            gm?.serviceReconcileVerified === false
+          ) {
+            return 0;
+          }
+          const gmSaved =
+            typeof gm?.estimatedSavedBytes === "number" &&
+            Number.isFinite(gm.estimatedSavedBytes) &&
+            gm.estimatedSavedBytes > 0
+              ? gm.estimatedSavedBytes
+              : 0;
+          const gmStopped =
+            typeof gm?.stoppedServicesCount === "number" &&
+            Number.isFinite(gm.stoppedServicesCount) &&
+            gm.stoppedServicesCount > 0
+              ? Math.min(svcStatus.total, Math.round(gm.stoppedServicesCount))
+              : 0;
+          if (gmSaved > 0 && gmStopped === svcStatus.stoppedCount) {
+            return gmSaved;
+          }
+          const perServiceBytes =
+            gmSaved > 0 && gmStopped > 0
+              ? gmSaved / gmStopped
+              : DEFAULT_PER_SERVICE_SAVED_BYTES;
+          return Math.round(perServiceBytes * svcStatus.stoppedCount);
         }
 
         function computeServiceStopStatus(snap, gm) {
@@ -2221,30 +2272,32 @@
         function renderTopBar() {
           const gm = state.gatewayMode;
           const res = state.resources;
-          const appRss = res?.summary?.totalLingerXMemoryBytes ?? 0;
-          const saved =
-            typeof gm?.estimatedSavedBytes === "number"
-              ? gm.estimatedSavedBytes
+          const rawRss = res?.summary?.totalLingerXMemoryBytes;
+          const appRss =
+            typeof rawRss === "number" && Number.isFinite(rawRss) && rawRss > 0
+              ? rawRss
               : 0;
           const svcStatus = computeServiceStopStatus(res, gm);
-          if (appRss > 0) {
-            if (!svcStatus.known) {
-              $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
-                used: formatBytes(appRss),
-              });
-            } else if (!svcStatus.allVerifiedStopped) {
-              $("memory-capsule-text").textContent = t("memoryCapsulePartial", {
-                used: formatBytes(appRss),
-                stopped: svcStatus.stoppedCount,
-                total: svcStatus.total,
-              });
-            } else {
-              $("memory-capsule-text").textContent = t("memoryCapsule", {
-                used: formatBytes(appRss),
-                saved: formatBytes(saved),
-                count: svcStatus.stoppedCount,
-              });
-            }
+          const saved = computeEstimatedSavedBytes(svcStatus, gm);
+          if (!res && !state.resourcesAttempted) {
+            $("memory-capsule-text").textContent = t("memoryCapsuleLoading");
+          } else if (!svcStatus.known) {
+            $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
+              used: formatBytes(appRss),
+            });
+          } else if (!svcStatus.allVerifiedStopped) {
+            $("memory-capsule-text").textContent = t("memoryCapsulePartial", {
+              used: formatBytes(appRss),
+              saved: formatBytes(saved),
+              stopped: svcStatus.stoppedCount,
+              total: svcStatus.total,
+            });
+          } else {
+            $("memory-capsule-text").textContent = t("memoryCapsule", {
+              used: formatBytes(appRss),
+              saved: formatBytes(saved),
+              count: svcStatus.stoppedCount,
+            });
           }
           const airgapBtn = $("btn-airgap-top");
           airgapBtn.classList.toggle(
@@ -2847,9 +2900,7 @@
             });
           }
           $("res-saved-mem").textContent = formatBytes(
-            typeof gm?.estimatedSavedBytes === "number"
-              ? gm.estimatedSavedBytes
-              : 0,
+            computeEstimatedSavedBytes(svcStatus, gm),
           );
           if (!svcStatus.known) {
             $("res-stopped-sub").textContent = t("resourcesStoppedUnknown");
@@ -3065,6 +3116,8 @@
             state.resources = await api.resources.getSnapshot();
           } catch {
             // Keep prior snapshot when daemon is restarting.
+          } finally {
+            state.resourcesAttempted = true;
           }
           renderTopBar();
           renderResourcesSection();

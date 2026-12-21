@@ -1,11 +1,26 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
+import { EventEmitter } from "node:events";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import net, { createServer, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import type * as childProcess from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  composeProject,
+  instanceRoot,
+} from "@linger/local-installation/instance";
+
 import { CredentialStore } from "./computer-credential.js";
-import { ComputerDaemonModule } from "./computer-daemon.js";
+import { ComputerDaemonModule, spawnDaemon } from "./computer-daemon.js";
+import { desktopBridgeTokenPath } from "./computer-daemon-bridge.js";
 import { ConfigStore } from "./config.js";
 import { CoreModulesController } from "./core-modules-controller.js";
 import {
@@ -15,6 +30,7 @@ import {
 } from "./gateway-mode-controller.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { EventBus, type ModuleContext } from "./modules.js";
+import { ResourceManagerBridge } from "./resource-manager.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 const tempDirs: string[] = [];
@@ -1074,5 +1090,411 @@ describe("GatewayModeController", () => {
     expect(mobileSuspended).toBe(false);
     expect(shortcutsSuspended).toBe(false);
     expect(fake.events).toContain("win:full:expert");
+  });
+
+  it("preserves confirmed gateway_only over real Unix socket when enter() rollback hits NOT_SENT and restores full on exit() after reconnect (P1-1)", async () => {
+    if (process.platform === "win32") return;
+    const sockRoot = mkdtempSync(path.join("/tmp", "lx-gw-p1-1-"));
+    tempDirs.push(sockRoot);
+    const sockPath = path.join(sockRoot, "desktop-bridge.sock");
+    const tokenPath = desktopBridgeTokenPath(sockPath);
+    const validToken = "d".repeat(64);
+    const daemonDir = path.join(sockRoot, "daemon");
+    mkdirSync(daemonDir, { recursive: true, mode: 0o700 });
+
+    const { config, bus, log } = createTestContext("full");
+    config.update({
+      serverUrl: "http://127.0.0.1:3000",
+      computerId: "computer-1",
+      tenantId: "tenant-1",
+      displayName: "Studio Mac",
+      workspaceGrants: [],
+    });
+    const credentials = new CredentialStore(
+      path.join(daemonDir, "credential.json"),
+    );
+    credentials.write({
+      computerId: "computer-1",
+      token: "secret-token-never-exposed-0123456789abcdef",
+      gatewayUrl: "wss://linger.example/v1/runner-gateway",
+    });
+
+    const ctx: ModuleContext = {
+      config,
+      bus,
+      log,
+      get: (name) => {
+        if (name === "WorkspaceGrants") {
+          return { list: () => [], onChanged: () => () => {} } as never;
+        }
+        throw new Error(`unexpected ctx.get(${name})`);
+      },
+    };
+
+    let daemonMode: "full" | "gateway_only" = "full";
+    let connectionCount = 0;
+    let activeConn: Socket | undefined;
+    const modeSwitchRequests: Array<{ conn: number; mode: string }> = [];
+
+    const server = createServer((conn) => {
+      connectionCount += 1;
+      const myConn = connectionCount;
+      activeConn = conn;
+      const rl = createInterface({ input: conn });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line) as {
+          type?: string;
+          id?: string;
+          mode?: string;
+        };
+        if (msg.type === "hello") {
+          conn.write(
+            `${JSON.stringify({
+              type: "status",
+              gateway_state: "connected",
+              active_operations: 0,
+              active_model_invokes: 0,
+              computer_id: "computer-1",
+              bridge_protocol_version: 1,
+            })}\n`,
+          );
+        } else if (
+          msg.type === "daemon_mode.set" &&
+          typeof msg.id === "string" &&
+          (msg.mode === "full" || msg.mode === "gateway_only")
+        ) {
+          daemonMode = msg.mode;
+          modeSwitchRequests.push({ conn: myConn, mode: msg.mode });
+          conn.write(
+            `${JSON.stringify({
+              type: "daemon_mode.ack",
+              id: msg.id,
+              ok: true,
+              mode: daemonMode,
+              active_operations: 0,
+              active_model_invokes: 0,
+            })}\n`,
+          );
+        } else if (msg.type === "shutdown") {
+          conn.destroy();
+          stubProc.kill();
+        }
+      });
+    });
+
+    class StubDaemonProcess extends EventEmitter {
+      exitCode: number | null = null;
+      signalCode: NodeJS.Signals | null = null;
+      readonly pid = 999_998;
+      readonly kill = vi.fn(() => {
+        this.exitCode = 0;
+        this.emit("exit", 0);
+        return true;
+      });
+      readonly unref = vi.fn();
+    }
+    const stubProc = new StubDaemonProcess();
+
+    try {
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      chmodSync(sockPath, 0o600);
+      writeFileSync(tokenPath, `${validToken}\n`, { mode: 0o600 });
+      chmodSync(tokenPath, 0o600);
+
+      const daemon = new ComputerDaemonModule({
+        spawn: spawnDaemon(
+          "/opt/fake-daemon",
+          path.join(sockRoot, "daemon.log"),
+          {
+            spawnProcess: (() =>
+              stubProc) as unknown as typeof childProcess.spawn,
+            maxReconnectAttempts: 5,
+            reconnectBaseDelayMs: 180,
+          },
+        ),
+        credentials,
+        directory: daemonDir,
+        detachedSocket: true,
+        desktopSocketPath: sockPath,
+        platform: process.platform,
+        attachSocket: async () => undefined,
+      });
+
+      const fake = createFakeTargets();
+      vi.mocked(
+        fake.targets.localServer!.stopLocalServicesForGatewayMode,
+      ).mockImplementation(async () => {
+        fake.events.push("stop-services");
+        // Drop the real Unix socket connection right before stop fails so
+        // enter()'s rollback write encounters a genuine NOT_SENT.
+        const connToDrop = activeConn;
+        if (connToDrop && !connToDrop.destroyed) {
+          await new Promise<void>((resolve) => {
+            connToDrop.once("close", () => resolve());
+            connToDrop.destroy();
+          });
+        }
+        await new Promise((r) => setTimeout(r, 25));
+        throw new Error("installer stop failed while bridge disconnected");
+      });
+
+      const ctrl = new GatewayModeController({
+        resolveTargets: () => ({
+          ...fake.targets,
+          daemon,
+        }),
+      });
+
+      await daemon.start(ctx);
+      await ctrl.start(ctx);
+      try {
+        await vi.waitFor(
+          () => {
+            expect(connectionCount).toBe(1);
+            expect(daemon.state()).toBe("ready");
+          },
+          { timeout: 3_000 },
+        );
+
+        // 1. enter() ACKs gateway_only -> stopLocalServices throws & drops bridge
+        // -> rollback daemon_mode.set("full") returns NOT_SENT!
+        const enterRes = await ctrl.enter();
+        expect(enterRes.ok).toBe(false);
+        if (!enterRes.ok) {
+          expect(enterRes.message).toContain(
+            "installer stop failed while bridge disconnected",
+          );
+          expect(enterRes.message).toContain("Rollback incomplete");
+        }
+        expect(daemonMode).toBe("gateway_only");
+        expect(modeSwitchRequests).toEqual([{ conn: 1, mode: "gateway_only" }]);
+        // Must preserve confirmed gateway_only state rather than falsely resetting
+        // phase/config to "full" and stranding the daemon in gateway_only!
+        expect(ctrl.getState().phase).toBe("gateway");
+        expect(ctrl.getState().appMode).toBe("gateway");
+        expect(ctrl.getState().serviceReconcileVerified).toBe(false);
+        expect(ctrl.getState().stoppedServicesCount).toBe(0);
+        expect(ctrl.getState().estimatedSavedBytes).toBe(0);
+        expect(config.get().appMode).toBe("gateway");
+        expect(fake.getRecoveryHeld()).toBe(1);
+        expect(fake.events).not.toContain("win:full:keep");
+
+        // 2. Wait for real Unix socket bridge automatic reconnect.
+        await vi.waitFor(() => expect(connectionCount).toBe(2), {
+          timeout: 3_000,
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        // No stale queued daemon_mode.set was replayed automatically on reconnect.
+        expect(daemonMode).toBe("gateway_only");
+
+        // 3. Call exit() after reconnect: MUST genuinely send and confirm "full"!
+        const exitRes = await ctrl.exit();
+        expect(exitRes.ok).toBe(true);
+        expect(daemonMode).toBe("full");
+        expect(modeSwitchRequests).toEqual([
+          { conn: 1, mode: "gateway_only" },
+          { conn: 2, mode: "full" },
+        ]);
+        expect(ctrl.getState().phase).toBe("full");
+        expect(ctrl.getState().appMode).toBe("full");
+        expect(ctrl.getState().lastError).toBeUndefined();
+        expect(config.get().appMode).toBe("full");
+        expect(fake.getRecoveryHeld()).toBe(0);
+      } finally {
+        await ctrl.stop();
+        await daemon.stop("quit");
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("never early-returns in exit() when enter() rollback left unconfirmed daemon mode in phase='full' (P1-1)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+    fake.setStopServicesErr(new Error("stop-services failed"));
+
+    let daemonMode: "full" | "gateway_only" = "full";
+    let failRollbackFull = true;
+    const sentModes: Array<"full" | "gateway_only"> = [];
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode: vi.fn(async (mode) => {
+            sentModes.push(mode);
+            if (mode === "gateway_only") {
+              daemonMode = "gateway_only";
+              return { ok: true, mode };
+            }
+            if (failRollbackFull) {
+              return {
+                ok: false,
+                errorCode: "ACK_TIMEOUT" as const,
+                error: "rollback ACK timed out",
+              };
+            }
+            daemonMode = "full";
+            return { ok: true, mode };
+          }),
+          getDaemonMode: vi.fn(async () => {
+            throw new Error("control socket unreachable");
+          }),
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    // Rollback gets ACK_TIMEOUT + failed readback -> phase returns to "full",
+    // but degradedDaemonModePendingFull stays armed!
+    const failedEnter = await ctrl.enter();
+    expect(failedEnter.ok).toBe(false);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(config.get().appMode).toBe("full");
+    expect(daemonMode).toBe("gateway_only");
+
+    // Calling exit() while bridge is still broken MUST NOT early-return ok:true!
+    const retryWhileDown = await ctrl.exit();
+    expect(retryWhileDown.ok).toBe(false);
+    expect(daemonMode).toBe("gateway_only");
+
+    // Once bridge recovers, calling exit() genuinely sends and confirms "full"!
+    failRollbackFull = false;
+    const recovered = await ctrl.exit();
+    expect(recovered.ok).toBe(true);
+    expect(daemonMode).toBe("full");
+    expect(sentModes).toEqual(["gateway_only", "full", "full", "full"]);
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toBeUndefined();
+  });
+
+  it("dynamically recomputes stoppedServicesCount and estimatedSavedBytes when teamhub.json becomes 0-byte unknown after healthy cold boot (P1-2)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-p1-2-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const resourceManager = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    const { ctx, bus } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resourceManager,
+      resolveTargets: () => fake.targets,
+      now: () => "2026-12-22T00:00:00.000Z",
+    });
+
+    await ctrl.start(ctx);
+    // Healthy cold boot: all 6 services verified stopped -> 720 MiB saved.
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().stoppedServices).toEqual([
+      ...GATEWAY_STOPPED_SERVICES,
+    ]);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // Dynamically truncate teamhub.json to 0 bytes -> ResourceManagerBridge marks
+    // teamhub as status="unknown". Controller MUST drop teamhub from stopped count
+    // and recompute estimatedSavedBytes below 720 MiB (5 * 120 MiB = 600 MiB)!
+    let changedEvents = 0;
+    bus.on("gateway-mode.changed", () => {
+      changedEvents += 1;
+    });
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+
+    const refreshed = await ctrl.refreshResourceState();
+    expect(changedEvents).toBe(1);
+    expect(refreshed.stoppedServicesCount).toBe(5);
+    expect(refreshed.stoppedServices).not.toContain("teamhub");
+    expect(refreshed.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(refreshed.estimatedSavedBytes).toBeLessThan(720 * 1024 * 1024);
+
+    // Also verify hot-enter per-service RSS baseline excludes a service that later
+    // becomes unknown instead of crediting its measured memory!
+    const { ctx: hotCtx } = createTestContext("full");
+    const hotFake = createFakeTargets();
+    const hotCtrl = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: vi.fn(async () => ({
+          summary: { totalLingerXMemoryBytes: 1_200 * 1024 * 1024 },
+          coreServices: [
+            { id: "postgres", running: true, memoryBytes: 100 * 1024 * 1024 },
+            { id: "teamhub", running: true, memoryBytes: 240 * 1024 * 1024 },
+            {
+              id: "node-services",
+              running: true,
+              memoryBytes: 160 * 1024 * 1024,
+            },
+            { id: "web", running: true, memoryBytes: 60 * 1024 * 1024 },
+            { id: "livekit", running: true, memoryBytes: 80 * 1024 * 1024 },
+            { id: "rustxng", running: true, memoryBytes: 40 * 1024 * 1024 },
+          ],
+        })),
+      },
+      resolveTargets: () => hotFake.targets,
+    });
+    await hotCtrl.start(hotCtx);
+    const hotEntered = await hotCtrl.enter();
+    expect(hotEntered.ok).toBe(true);
+    // 680 MiB services + 180 MiB SPA = 860 MiB.
+    expect(hotCtrl.getState().estimatedSavedBytes).toBe(860 * 1024 * 1024);
+
+    const afterUnknown = hotCtrl.syncResourceSnapshot({
+      coreServices: [
+        { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+        {
+          id: "teamhub",
+          running: false,
+          status: "unknown",
+          inspectionError: "Invalid native process identity record",
+          memoryBytes: null,
+        },
+        {
+          id: "node-services",
+          running: false,
+          status: "stopped",
+          memoryBytes: 0,
+        },
+        { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+        { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+        { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+      ],
+    });
+    // Excludes teamhub's 240 MiB + 1/6 of 180 MiB SPA (30 MiB) => 590 MiB.
+    expect(afterUnknown.stoppedServicesCount).toBe(5);
+    expect(afterUnknown.stoppedServices).not.toContain("teamhub");
+    expect(afterUnknown.estimatedSavedBytes).toBe(590 * 1024 * 1024);
   });
 });
