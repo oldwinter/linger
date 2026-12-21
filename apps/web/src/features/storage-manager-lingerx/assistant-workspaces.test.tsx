@@ -1345,4 +1345,131 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
   });
+
+  it("localizes FOLDER_ALLOCATION_EXHAUSTED and INSTANCE_MISMATCH without jargon and disables Open folder when allocationUnavailable (Round 6 P2-06)", async () => {
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        syncErrorCode: "FOLDER_ALLOCATION_EXHAUSTED",
+        assistants: [
+          {
+            agentId: "actor-codex",
+            displayName: "Codex",
+            folderName: "",
+            allocationUnavailable: true,
+            effectivePath: "",
+            isCustomOverride: false,
+            exists: false,
+            bytes: 0,
+            entryCount: 0,
+            incomplete: true,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: false,
+              bytes: 0,
+              fileCount: 0,
+              incomplete: true,
+            },
+          },
+        ],
+      }),
+    );
+    (
+      awClient.pickAndSetDefaultRoot as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: false,
+      code: "FOLDER_ALLOCATION_EXHAUSTED",
+      message: "raw daemon error should never render",
+    });
+
+    await setLanguage("en");
+    const { unmount } = renderStorageTab({
+      assistantClient: awClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+
+    const row = await screen.findByTestId("assistant-folder-row-actor-codex");
+    expect(
+      within(row).getByText(/Could not create a unique folder name/i),
+    ).toBeVisible();
+    expect(
+      within(row).getByRole("button", { name: "Open folder" }),
+    ).toBeDisabled();
+
+    // Triggering FOLDER_ALLOCATION_EXHAUSTED shows localized zero-jargon toast.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Change default location" }),
+    );
+    await waitFor(() => expect(getToastsSnapshot().length).toBeGreaterThan(0));
+    const enToast = getToastsSnapshot()[0]?.message ?? "";
+    expect(enToast).toContain("Could not create a unique folder name");
+    expect(enToast).not.toMatch(/daemon|worktree|symlink|raw daemon/i);
+
+    unmount();
+    clearToasts();
+
+    // Chinese localization must also stay jargon-free.
+    await setLanguage("zh-CN");
+    const zhClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        assistants: [
+          {
+            agentId: "actor-codex",
+            displayName: "Codex",
+            folderName: "",
+            allocationUnavailable: true,
+            effectivePath: "",
+            isCustomOverride: false,
+            exists: false,
+            bytes: 0,
+            entryCount: 0,
+            incomplete: true,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: false,
+              bytes: 0,
+              fileCount: 0,
+              incomplete: true,
+            },
+          },
+        ],
+      }),
+    );
+    (
+      zhClient.pickAndSetDefaultRoot as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: false,
+      code: "INSTANCE_MISMATCH",
+      message: "raw instance mismatch",
+    });
+    renderStorageTab({
+      assistantClient: zhClient,
+      desktopClient: makeStorageClient(),
+      initialView: "simple",
+    });
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    const zhRow = await screen.findByTestId("assistant-folder-row-actor-codex");
+    expect(
+      within(zhRow).getByText(
+        zhStorageShard.storageManager.assistantErrFolderAllocationExhausted,
+      ),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhStorageShard.storageManager.assistantChangeDefaultAction,
+      }),
+    );
+    await waitFor(() => expect(getToastsSnapshot().length).toBeGreaterThan(0));
+    const zhToast = getToastsSnapshot()[0]?.message ?? "";
+    expect(zhToast).toContain(
+      zhStorageShard.storageManager.assistantErrInstanceMismatch,
+    );
+    expect(zhToast).not.toMatch(/daemon|worktree|symlink|raw instance/i);
+  });
 });

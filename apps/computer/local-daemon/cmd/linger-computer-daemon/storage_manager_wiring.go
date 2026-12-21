@@ -33,6 +33,9 @@ func newDaemonStorageManager(
 			protected = append(protected, cleanConfig)
 		}
 	}
+	if views != nil {
+		views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
+	}
 	return storagemanager.NewService(storagemanager.Dependencies{
 		StateDirectory:                       computer.StateDirectory,
 		ConfigPath:                           configPath,

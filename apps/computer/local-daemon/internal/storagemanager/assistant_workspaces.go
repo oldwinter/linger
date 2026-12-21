@@ -166,6 +166,7 @@ type AssistantWorkspaceMigrateRequest struct {
 
 // AssistantWorkspaceMigrateResult is returned by POST /v1/storage/assistant-workspaces/migrate.
 type AssistantWorkspaceMigrateResult struct {
+	InstanceID      string                   `json:"instance_id,omitempty"`
 	AgentID         string                   `json:"agent_id"`
 	Status          AssistantMigrationStatus `json:"status"`
 	DestinationPath string                   `json:"destination_path"`
@@ -1283,7 +1284,7 @@ func (s *Service) recoverPendingCommitLocked(cleanStateDir string) error {
 	}
 	cfgRoot, cfgOverrides, cfgInstanceID, cfgExists := cfgMeta.defaultRoot, cfgMeta.overrides, cfgMeta.instanceID, cfgMeta.exists
 	svcInstanceID := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
-	mirrorOwnedByInstance := configPath != "" && (svcInstanceID == "" || cfgInstanceID == "" || cfgInstanceID == svcInstanceID)
+	mirrorOwnedByInstance := configPath != "" && mirrorBelongsToInstance(svcInstanceID, cfgInstanceID)
 	cfgDigest := hashAssistantConfigTuple(cfgRoot, cfgOverrides)
 
 	rollbackRoot := journal.PrevState.DefaultRoot
@@ -1321,6 +1322,13 @@ func (s *Service) recoverPendingCommitLocked(cleanStateDir string) error {
 		return err
 	}
 	return nil
+}
+
+func mirrorBelongsToInstance(svcInstanceID, cfgInstanceID string) bool {
+	if svcInstanceID == "" {
+		return cfgInstanceID == ""
+	}
+	return cfgInstanceID == svcInstanceID
 }
 
 // loadAssistantStateFromDiskLocked always recovers any pending commit journal,
@@ -1381,9 +1389,9 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 	}
 	cfgRoot, cfgOverrides, cfgInstanceID, cfgRevision, cfgExists := cfgMeta.defaultRoot, cfgMeta.overrides, cfgMeta.instanceID, cfgMeta.revision, cfgMeta.exists
 	svcInstanceID := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
-	if svcInstanceID != "" && cfgInstanceID != "" && cfgInstanceID != svcInstanceID {
-		// ConfigPath currently holds another active home instance's mirror;
-		// never import it into this instance's isolated state (F5).
+	if !mirrorBelongsToInstance(svcInstanceID, cfgInstanceID) {
+		// ConfigPath belongs to a different or unowned instance; never import
+		// it into this instance's isolated state (F5, P1-02).
 		cfgExists = false
 		cfgRoot = ""
 		cfgOverrides = nil
@@ -1473,11 +1481,13 @@ func (s *Service) loadAssistantStateFromDiskLocked() (persistedAssistantWorkspac
 			if recErr != nil {
 				return prevBeforeOffline, recErr
 			}
-			if reconciled {
-				// Collision resolution altered folder names relative to ConfigPath;
-				// persist both stateFile and ConfigPath mirror atomically (journal
-				// snapshots the actual pre-write disk ConfigPath so rollback never
-				// clobbers the user's offline edit).
+			if reconciled || cfgRevision != nil {
+				// Either collision resolution altered folder names relative to
+				// ConfigPath OR the accepted offline edit still carried a
+				// Desktop baseline revision tag that must be cleared via atomic
+				// mirror sync so subsequent manual offline edits are never
+				// ignored as stale (P1-02, P2-02). The journal snapshots the
+				// real pre-write disk mirror so rollback never clobbers the edit.
 				saved, saveErr := s.saveAssistantStateAtomicLocked(prevBeforeOffline, state)
 				if saveErr != nil {
 					return prevBeforeOffline, saveErr
@@ -1552,7 +1562,7 @@ func (s *Service) saveAssistantStateAtomicLocked(prev persistedAssistantWorkspac
 		if diskErr != nil {
 			return prev, diskErr
 		}
-		if svcInstanceID != "" && diskMeta.instanceID != "" && diskMeta.instanceID != svcInstanceID {
+		if !mirrorBelongsToInstance(svcInstanceID, diskMeta.instanceID) {
 			syncConfigMirror = false
 		} else {
 			preWriteMirrorRoot = diskMeta.defaultRoot
@@ -1775,7 +1785,11 @@ func reconcileFolderNameCollisionsLocked(state *persistedAssistantWorkspaces, bu
 		return false
 	}
 
-	changed := false
+	// Two-phase reconciliation (P1-09):
+	// Phase 1 claims EVERY valid non-colliding persisted folder name across all
+	// sorted agents so renaming an earlier-sorted colliding agent can NEVER
+	// steal a later-sorted agent's existing valid folder (e.g. "Analyst-2").
+	var needsRename []string
 	for _, agentID := range ids {
 		entry := state.Assistants[agentID]
 		if entry.FolderName == "" || !isSinglePathSegment(entry.FolderName) {
@@ -1787,6 +1801,14 @@ func reconcileFolderNameCollisionsLocked(state *persistedAssistantWorkspaces, bu
 			claimed[key] = agentID
 			continue
 		}
+		needsRename = append(needsRename, agentID)
+	}
+
+	// Phase 2 allocates non-colliding replacement names ONLY for colliding
+	// agents against the complete claimed map + all custom paths.
+	changed := false
+	for _, agentID := range needsRename {
+		entry := state.Assistants[agentID]
 		base := SanitizeAssistantFolderName(entry.FolderName)
 		isTaken := func(cand string) bool {
 			if _, taken := claimed[strings.ToLower(cand)]; taken {
@@ -2107,9 +2129,6 @@ func (s *Service) AssistantWorkspacesSummary(ctx context.Context) (AssistantWork
 	if stateDir == "" {
 		return AssistantWorkspacesSummary{}, ErrStateDirectoryMissing
 	}
-	now := s.deps.Now()
-	builtInDefault := s.builtInDefaultAssistantRoot()
-
 	var state persistedAssistantWorkspaces
 	if err := s.withAssistantStateLock(func() error {
 		loaded, loadErr := s.loadAssistantStateFromDiskLocked()
@@ -2121,6 +2140,18 @@ func (s *Service) AssistantWorkspacesSummary(ctx context.Context) (AssistantWork
 	}); err != nil {
 		return AssistantWorkspacesSummary{}, err
 	}
+	return s.buildSummaryForState(ctx, state)
+}
+
+// buildSummaryForState computes the full summary strictly from the provided
+// persisted state snapshot without reloading newer disk revisions (P1-03).
+func (s *Service) buildSummaryForState(ctx context.Context, state persistedAssistantWorkspaces) (AssistantWorkspacesSummary, error) {
+	stateDir := strings.TrimSpace(s.deps.StateDirectory)
+	if stateDir == "" {
+		return AssistantWorkspacesSummary{}, ErrStateDirectoryMissing
+	}
+	now := s.deps.Now()
+	builtInDefault := s.builtInDefaultAssistantRoot()
 
 	effectiveDefaultRoot, isCustomDefault := effectiveDefaultRootFromState(state, builtInDefault)
 
@@ -2423,19 +2454,25 @@ func (s *Service) UpdateAssistantWorkspaceConfig(
 		return AssistantWorkspacesSummary{}, err
 	}
 
+	if s.afterUpdateCommitBeforeSummary != nil {
+		s.afterUpdateCommitBeforeSummary()
+	}
+
 	return s.postCommitSummary(ctx, committedState), nil
 }
 
-// postCommitSummary fetches a fresh summary after a config mutation has already
-// committed, falling back to an incomplete committed-state summary if disk
-// scanning fails so an already-committed PUT never returns a spurious error.
+// postCommitSummary builds the confirmation summary directly from the exact
+// committedState snapshot captured under withAssistantStateLock so a concurrent
+// writer advancing disk state after unlock can NEVER leak into this PUT's 200
+// response (P1-03). Falls back to an incomplete committed-state summary if disk
+// scanning fails.
 func (s *Service) postCommitSummary(ctx context.Context, committedState persistedAssistantWorkspaces) AssistantWorkspacesSummary {
 	if s.injectPostCommitSummaryError != nil {
 		if s.injectPostCommitSummaryError() != nil {
 			return s.buildFallbackSummaryFromState(committedState)
 		}
 	}
-	summary, sumErr := s.AssistantWorkspacesSummary(ctx)
+	summary, sumErr := s.buildSummaryForState(ctx, committedState)
 	if sumErr != nil {
 		return s.buildFallbackSummaryFromState(committedState)
 	}
@@ -2578,6 +2615,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 
 	if ctx.Err() != nil {
 		return AssistantWorkspaceMigrateResult{
+			InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 			AgentID:    req.AgentID,
 			Status:     MigrationStatusFailed,
 			ErrorCodes: []string{MigrationErrCancelled},
@@ -2716,6 +2754,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	// parent directory, registering the assistant, or bumping revision (F10).
 	if ctx.Err() != nil {
 		return AssistantWorkspaceMigrateResult{
+			InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 			AgentID:    req.AgentID,
 			Status:     MigrationStatusFailed,
 			ErrorCodes: []string{MigrationErrCancelled},
@@ -2743,6 +2782,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	if !cvExists || cvRoot == nil {
 		if ctx.Err() != nil {
 			return AssistantWorkspaceMigrateResult{
+				InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 				AgentID:    req.AgentID,
 				Status:     MigrationStatusFailed,
 				ErrorCodes: []string{MigrationErrCancelled},
@@ -2750,6 +2790,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 			}, nil
 		}
 		return AssistantWorkspaceMigrateResult{
+			InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 			AgentID:    req.AgentID,
 			Status:     MigrationStatusEmpty,
 			ErrorCodes: []string{},
@@ -2762,6 +2803,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	if len(contextNames) == 0 {
 		if ctx.Err() != nil {
 			return AssistantWorkspaceMigrateResult{
+				InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 				AgentID:    req.AgentID,
 				Status:     MigrationStatusFailed,
 				ErrorCodes: []string{MigrationErrCancelled},
@@ -2769,6 +2811,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 			}, nil
 		}
 		return AssistantWorkspaceMigrateResult{
+			InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 			AgentID:    req.AgentID,
 			Status:     MigrationStatusEmpty,
 			ErrorCodes: []string{},
@@ -2777,6 +2820,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	}
 
 	res := AssistantWorkspaceMigrateResult{
+		InstanceID: strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID),
 		AgentID:    req.AgentID,
 		ErrorCodes: []string{},
 		Errors:     []string{},
@@ -2785,7 +2829,7 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 	// Pre-scan all legacy playgrounds while surfacing ALL source open/read
 	// errors, cancellations, file/depth truncations, and cumulative byte
 	// budget overruns. Abort BEFORE creating target parent dir, registering
-	// the assistant, creating Migrated-*, or copying files (F10).
+	// the assistant, creating Migrated-*, or copying files (F10, P2-05).
 	maxFiles := s.deps.MaxMigrationFiles
 	if maxFiles <= 0 {
 		maxFiles = maxMigrationFiles
@@ -2824,12 +2868,15 @@ func (s *Service) MigrateAssistantLegacyOutputs(
 		res.Status = MigrationStatusFailed
 		return res, nil
 	}
+	if len(res.ErrorCodes) > 0 || len(res.Errors) > 0 {
+		// Any hard read/open/permission/link failure during pre-scan means the
+		// total migration set and cumulative byte budget could not be verified:
+		// abort BEFORE creating the parent folder or registering the assistant (P2-05).
+		res.Status = MigrationStatusFailed
+		return res, nil
+	}
 	if !hasAnyFile {
-		if len(res.Errors) > 0 {
-			res.Status = MigrationStatusFailed
-		} else {
-			res.Status = MigrationStatusEmpty
-		}
+		res.Status = MigrationStatusEmpty
 		return res, nil
 	}
 

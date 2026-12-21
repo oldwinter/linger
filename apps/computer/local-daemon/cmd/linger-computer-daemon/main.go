@@ -491,6 +491,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer views.Close()
+	views.SetInstanceID(computer.AssistantWorkspacesInstanceID)
 	if err := views.UseSharedTaskStorage(lingercontext.LocalSharedTaskStorage(filepath.Join(computer.StateDirectory, "task-workspaces"))); err != nil {
 		return err
 	}

@@ -1,14 +1,21 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
+	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/storagemanager"
 )
 
 func TestNewDaemonStorageManagerAllowsSandboxHomeWithoutWeakeningProtection(t *testing.T) {
@@ -81,5 +88,177 @@ func TestNewDaemonStorageManagerAllowsSandboxHomeWithoutWeakeningProtection(t *t
 	)
 	if err := prodSvc.EnsureSafeExistingVisibleWorkspace(filepath.Join(prodConfigDir, "escape")); err == nil {
 		t.Fatalf("expected subdir inside dedicated configDir %q to remain blocked", prodConfigDir)
+	}
+}
+
+func TestSharedStateDirectoryViewStoreIsolatesContextsAcrossInstances(t *testing.T) {
+	// Round 6 P1-01: Instances A and B share the exact same StateDirectory and
+	// context-views.sqlite. Unowned (instance_id == "") and Instance A rows MUST
+	// NEVER appear in Instance B's summary, preview reservations, or migration,
+	// and switching back to Instance A MUST preserve A's contexts and files!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(stateDir, "context-views.sqlite")
+	cvDir := filepath.Join(stateDir, "context-views")
+
+	manifestJSON := func(ctxKey string) ([]byte, string) {
+		doc := map[string]any{
+			"version":               1,
+			"execution_context_key": ctxKey,
+			"runtime_instance_id":   "rt-1",
+			"mappings":              []any{},
+			"skills":                []any{},
+		}
+		raw, _ := json.Marshal(doc)
+		sum := sha256.Sum256(raw)
+		return raw, hex.EncodeToString(sum[:])
+	}
+	mLegacyRaw, mLegacyDigest := manifestJSON("ctx-unowned-legacy")
+	mARaw, mADigest := manifestJSON("ctx-inst-a-owned")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/views/" + mLegacyDigest:
+			_, _ = w.Write(mLegacyRaw)
+		case "/views/" + mADigest:
+			_, _ = w.Write(mARaw)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Seed an unowned pre-isolation context row (instance_id == "") with legacy output.
+	viewsUnowned, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore unowned: %v", err)
+	}
+	recUnowned, err := viewsUnowned.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-legacy",
+		RunnerID:            "run-1",
+		AgentID:             "agent-unowned",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-unowned-legacy",
+		RuntimeInstanceID:   "rt-1",
+		ViewDigest:          mLegacyDigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure unowned: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(recUnowned.WorkspacePath, "playground"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recUnowned.WorkspacePath, "playground", "unowned.txt"), []byte("secret-unowned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = viewsUnowned.Close()
+
+	// 2. Boot Instance A with real shared ViewStore and create Instance A's context + legacy output.
+	viewsA, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore A: %v", err)
+	}
+	svcA := newDaemonStorageManager(
+		computerconfig.Config{
+			StateDirectory:                stateDir,
+			AssistantWorkspacesInstanceID: "inst-shared-a",
+		},
+		"",
+		homeDir,
+		viewsA,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	recA, err := viewsA.Ensure(context.Background(), lingercontext.ViewRequest{
+		TenantID:            "ten-a",
+		RunnerID:            "run-1",
+		AgentID:             "agent-alpha",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: "ctx-inst-a-owned",
+		RuntimeInstanceID:   "rt-1",
+		ViewDigest:          mADigest,
+	}, lingercontext.ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("Ensure A: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(recA.WorkspacePath, "playground"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(recA.WorkspacePath, "playground", "alpha.txt"), []byte("alpha-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sumA, err := svcA.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("Summary A: %v", err)
+	}
+	if len(sumA.Assistants) != 1 || sumA.Assistants[0].AgentID != "agent-alpha" || !sumA.Assistants[0].Legacy.HasLegacyOutputs {
+		t.Fatalf("expected ONLY inst-shared-a agent-alpha with legacy output, got %+v", sumA.Assistants)
+	}
+	_ = viewsA.Close()
+
+	// 3. Switch to Instance B opening the EXACT SAME context-views.sqlite & StateDirectory.
+	viewsB, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore B: %v", err)
+	}
+	svcB := newDaemonStorageManager(
+		computerconfig.Config{
+			StateDirectory:                stateDir,
+			AssistantWorkspacesInstanceID: "inst-shared-b",
+		},
+		"",
+		homeDir,
+		viewsB,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	sumB, err := svcB.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("Summary B: %v", err)
+	}
+	if len(sumB.Assistants) != 0 {
+		t.Fatalf("Instance A or unowned contexts leaked into Instance B summary: %+v", sumB.Assistants)
+	}
+	// Attempting to migrate agent-alpha from Instance B MUST see Status=empty and copy 0 files!
+	migB, err := svcB.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
+		AgentID: "agent-alpha",
+	})
+	if err != nil {
+		t.Fatalf("Migrate B: %v", err)
+	}
+	if migB.Status != storagemanager.MigrationStatusEmpty || migB.CopiedFiles != 0 || migB.InstanceID != "inst-shared-b" {
+		t.Fatalf("Instance B migrated A's legacy files! got %+v", migB)
+	}
+	_ = viewsB.Close()
+
+	// 4. Switch back to Instance A: agent-alpha's context and legacy file MUST still migrate cleanly!
+	viewsA2, err := lingercontext.OpenViewStore(dbPath, cvDir, nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore A2: %v", err)
+	}
+	defer viewsA2.Close()
+	svcA2 := newDaemonStorageManager(
+		computerconfig.Config{
+			StateDirectory:                stateDir,
+			AssistantWorkspacesInstanceID: "inst-shared-a",
+		},
+		"",
+		homeDir,
+		viewsA2,
+		func() *daemon.Daemon { return nil },
+		func() *localtools.Manager { return nil },
+	)
+	migA, err := svcA2.MigrateAssistantLegacyOutputs(context.Background(), storagemanager.AssistantWorkspaceMigrateRequest{
+		AgentID: "agent-alpha",
+	})
+	if err != nil {
+		t.Fatalf("Migrate A2: %v", err)
+	}
+	if migA.Status != storagemanager.MigrationStatusCompleted || migA.CopiedFiles != 1 || migA.InstanceID != "inst-shared-a" {
+		t.Fatalf("expected A2 migration to copy 1 file for inst-shared-a, got %+v", migA)
 	}
 }

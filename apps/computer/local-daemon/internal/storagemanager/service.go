@@ -74,17 +74,18 @@ type Service struct {
 	migrateMu sync.Mutex
 
 	// Unexported test hooks for deterministic fault/race injection.
-	onBeforePublishMigrationFile func(dstRoot *os.Root, cand string) error
-	onMigrationChunkCopied       func(chunkBytes int64) error
-	disableHardlinkPublish       bool
-	injectConfigReadError        func() error
-	injectConfigSyncError        func() error
-	injectConfigRollbackError    func() error
-	injectStateRenameError       func() error
-	injectCrashAfterConfigMirror bool
-	injectPostCommitSummaryError func() error
-	injectMigrationMetaSaveError func() error
-	maxFolderCollisionProbes     int
+	onBeforePublishMigrationFile   func(dstRoot *os.Root, cand string) error
+	onMigrationChunkCopied         func(chunkBytes int64) error
+	disableHardlinkPublish         bool
+	injectConfigReadError          func() error
+	injectConfigSyncError          func() error
+	injectConfigRollbackError      func() error
+	injectStateRenameError         func() error
+	injectCrashAfterConfigMirror   bool
+	injectPostCommitSummaryError   func() error
+	afterUpdateCommitBeforeSummary func()
+	injectMigrationMetaSaveError   func() error
+	maxFolderCollisionProbes       int
 }
 
 // NewService creates a Local Daemon Storage Manager service.

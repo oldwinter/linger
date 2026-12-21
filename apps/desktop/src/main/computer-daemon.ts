@@ -417,6 +417,7 @@ export const MAX_COMPUTER_CONFIG_BYTES = 1024 * 1024;
 
 export interface ExistingAssistantWorkspacesMirror {
   readonly instanceId?: string;
+  readonly configRevision?: number;
   readonly defaultRoot?: string;
   readonly overrides?: Readonly<
     Record<
@@ -433,6 +434,7 @@ function readExistingAssistantWorkspacesMirror(
     const raw = readFileSync(configFile, "utf8");
     const parsed = JSON.parse(raw) as {
       readonly assistant_workspaces_instance_id?: unknown;
+      readonly assistant_workspaces_config_revision?: unknown;
       readonly default_assistant_workspace_root?: unknown;
       readonly assistant_workspace_overrides?: unknown;
     };
@@ -442,6 +444,12 @@ function readExistingAssistantWorkspacesMirror(
     const instanceId =
       typeof parsed.assistant_workspaces_instance_id === "string"
         ? parsed.assistant_workspaces_instance_id.trim() || undefined
+        : undefined;
+    const configRevision =
+      typeof parsed.assistant_workspaces_config_revision === "number" &&
+      Number.isInteger(parsed.assistant_workspaces_config_revision) &&
+      parsed.assistant_workspaces_config_revision >= 0
+        ? parsed.assistant_workspaces_config_revision
         : undefined;
     const defaultRoot =
       typeof parsed.default_assistant_workspace_root === "string"
@@ -484,6 +492,7 @@ function readExistingAssistantWorkspacesMirror(
     }
     return {
       ...(instanceId ? { instanceId } : {}),
+      ...(typeof configRevision === "number" ? { configRevision } : {}),
       ...(defaultRoot ? { defaultRoot } : {}),
       ...(overrides ? { overrides } : {}),
     };
@@ -533,17 +542,18 @@ export const daemonConfig = (
     scopedAssistantWorkspaces.pendingSync ||
     (scopedAssistantWorkspaces.pendingOps?.length ?? 0) > 0,
   );
-  // Cold-start mirror protection (F3): NEVER write unconfirmed pending targets
-  // into config.json (which would bypass expected_revision conflict detection on
-  // Daemon startup). When pending changes exist, preserve the existing same-
-  // instance on-disk mirror verbatim if present, otherwise emit ONLY the last
-  // confirmed baseline tagged with its confirmed baseRevision.
+  // Cold-start mirror protection (F3, P1-02, P1-05):
+  // - NEVER write unconfirmed pending targets into config.json.
+  // - NEVER adopt an unowned (empty instanceId) mirror for a scoped instance.
+  // - Preserve the existing same-instance mirror's original configRevision
+  //   (including 0!) across repeated cold starts so stale baseline mirrors are
+  //   never stripped of their revision tag and imported over newer Daemon state.
   const existingMirrorMatchesInstance = Boolean(
     options.existingAssistantWorkspacesMirror &&
-    (!resolvedInstanceId ||
-      !options.existingAssistantWorkspacesMirror.instanceId ||
-      options.existingAssistantWorkspacesMirror.instanceId ===
-        resolvedInstanceId),
+    (resolvedInstanceId
+      ? options.existingAssistantWorkspacesMirror.instanceId ===
+        resolvedInstanceId
+      : !options.existingAssistantWorkspacesMirror.instanceId),
   );
   let sourceDefaultRoot: string | undefined;
   let sourceOverrides:
@@ -574,8 +584,10 @@ export const daemonConfig = (
         }
         sourceOverrides = mapped;
       }
-      // Existing mirror on disk is Daemon-owned; do not tag a stale revision.
-      mirrorConfigRevision = undefined;
+      // Preserve the on-disk mirror's existing revision tag (including 0) if
+      // tagged; untagged Daemon-written mirrors remain untagged (P1-05).
+      mirrorConfigRevision =
+        options.existingAssistantWorkspacesMirror?.configRevision;
     } else if (scopedAssistantWorkspaces.hasConfirmedBaseline) {
       sourceDefaultRoot = scopedAssistantWorkspaces.confirmedDefaultRoot;
       sourceOverrides = scopedAssistantWorkspaces.confirmedOverrides;
@@ -2179,6 +2191,37 @@ export class ComputerDaemonModule implements Module {
         )
           return;
       }
+      // Resolve activeLingerHome BEFORE starting any embedded driver or writing
+      // config.json, and re-verify launch validity immediately after awaiting
+      // so a stop()/restart arriving during async home resolution never writes
+      // config.json or spawns a stale child (P1-10). Keep sync/undefined fast
+      // path free of extra microtask ticks for synchronous fake-timer callers.
+      const maybeActiveHome = this.#options.resolveLingerHome?.();
+      let activeLingerHome: string | undefined;
+      if (
+        typeof maybeActiveHome === "string" ||
+        maybeActiveHome === undefined
+      ) {
+        activeLingerHome = maybeActiveHome;
+      } else {
+        activeLingerHome = await maybeActiveHome;
+        if (
+          this.#stopping ||
+          this.#child ||
+          this.#driver ||
+          generation !== this.#launchGeneration
+        ) {
+          return;
+        }
+        config = ctx.config.get();
+        if (
+          !config.computerId ||
+          !config.tenantId ||
+          this.#options.credentials.read()?.token !== credential.token
+        ) {
+          return;
+        }
+      }
       if (this.#options.createEmbeddedDriver) {
         const selected = (): boolean => {
           const current = ctx.config.get();
@@ -2196,17 +2239,13 @@ export class ComputerDaemonModule implements Module {
         if (this.#driver !== driver) return;
         if (
           !selected() ||
+          generation !== this.#launchGeneration ||
           this.#options.credentials.read()?.token !== credential.token
         ) {
           await this.#closeDriver();
           return;
         }
       }
-      const maybeActiveHome = this.#options.resolveLingerHome?.();
-      const activeLingerHome =
-        typeof maybeActiveHome === "string" || maybeActiveHome === undefined
-          ? maybeActiveHome
-          : await maybeActiveHome;
       const configFile = this.#writeConfig(
         config,
         credential,

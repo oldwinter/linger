@@ -367,6 +367,10 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Folder settings changed elsewhere. Refresh and try again.",
   assistantErrPendingQueueFull:
     "Too many unsynced folder changes are waiting. Reconnect and refresh before making more changes.",
+  assistantErrFolderAllocationExhausted:
+    "Could not create a unique folder name because too many folders already use that name. Choose a custom location or tidy up conflicting folders first.",
+  assistantErrInstanceMismatch:
+    "Local folder settings are switching to the active workspace. Refresh and try again.",
   assistantErrDaemonOffline:
     "The local helper service is offline. Reconnect and try again.",
   assistantErrOutcomeUnknown:

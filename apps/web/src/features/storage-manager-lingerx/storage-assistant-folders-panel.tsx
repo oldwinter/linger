@@ -59,6 +59,7 @@ interface MergedAssistantRow {
   /** Actor ID used exclusively for avatar display lookup (NEVER sent as runtime agentId). */
   readonly avatarActorId: string;
   readonly canManageFolder: boolean;
+  readonly allocationUnavailable: boolean;
   readonly displayName: string;
   readonly folderName: string;
   readonly effectivePath: string;
@@ -207,6 +208,7 @@ export function StorageAssistantFoldersPanel({
           agentId: "",
           avatarActorId: agent.actor.id,
           canManageFolder: false,
+          allocationUnavailable: false,
           displayName,
           folderName: fallbackFolder,
           effectivePath: joinFriendlyChildPath(defaultRoot, fallbackFolder),
@@ -228,6 +230,7 @@ export function StorageAssistantFoldersPanel({
 
       seenManagementIds.add(managementId);
       const local = byManagementId.get(managementId);
+      const allocationUnavailable = local?.allocationUnavailable === true;
       const fallbackFolder = sanitizeFallbackFolderSegment(
         displayName.trim() || managementId,
       );
@@ -236,11 +239,15 @@ export function StorageAssistantFoldersPanel({
         agentId: managementId,
         avatarActorId: agent.actor.id,
         canManageFolder: true,
+        allocationUnavailable,
         displayName,
-        folderName: local?.folderName || fallbackFolder,
-        effectivePath:
-          local?.effectivePath ||
-          joinFriendlyChildPath(defaultRoot, fallbackFolder),
+        folderName: allocationUnavailable
+          ? ""
+          : local?.folderName || fallbackFolder,
+        effectivePath: allocationUnavailable
+          ? local?.effectivePath || ""
+          : local?.effectivePath ||
+            joinFriendlyChildPath(defaultRoot, fallbackFolder),
         isCustomOverride: local?.isCustomOverride === true,
         exists: local?.exists === true,
         bytes: local?.bytes ?? 0,
@@ -269,6 +276,7 @@ export function StorageAssistantFoldersPanel({
         agentId: local.agentId,
         avatarActorId: local.agentId,
         canManageFolder: true,
+        allocationUnavailable: local.allocationUnavailable === true,
         displayName: local.displayName || local.folderName || local.agentId,
         folderName: local.folderName,
         effectivePath: local.effectivePath,
@@ -749,7 +757,13 @@ export function StorageAssistantFoldersPanel({
                         )}
                       </div>
 
-                      {row.canManageFolder && expanded ? (
+                      {row.canManageFolder && row.allocationUnavailable ? (
+                        <p className="text-[11px] text-[var(--app-status-warning-text)]">
+                          {t(m.assistantErrFolderAllocationExhausted)}
+                        </p>
+                      ) : null}
+
+                      {row.canManageFolder && expanded && displayPath ? (
                         <p className="break-all rounded-md bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
                           {displayPath}
                         </p>
@@ -767,7 +781,9 @@ export function StorageAssistantFoldersPanel({
                   {row.canManageFolder ? (
                     <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0 sm:justify-end">
                       <Button
-                        disabled={busyActionKey !== null}
+                        disabled={
+                          busyActionKey !== null || row.allocationUnavailable
+                        }
                         loading={
                           busyActionKey ===
                           `open:assistant_current:${row.agentId}`

@@ -67,7 +67,12 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		summary, err := s.AssistantWorkspacesSummary(r.Context())
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_summary_failed", "Failed to collect assistant workspaces summary")
+			switch {
+			case errors.Is(err, ErrFolderAllocationExhausted):
+				writeJSONError(w, http.StatusConflict, "folder_allocation_exhausted", err.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "assistant_workspaces_summary_failed", "Failed to collect assistant workspaces summary")
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, summary)
@@ -178,8 +183,8 @@ func (s *Service) verifyRequestInstanceID(w http.ResponseWriter, r *http.Request
 		reqInst = strings.TrimSpace(r.URL.Query().Get("instance_id"))
 	}
 	svcInst := strings.TrimSpace(s.deps.AssistantWorkspacesInstanceID)
-	if reqInst != "" && svcInst != "" && reqInst != svcInst {
-		writeJSONError(w, http.StatusConflict, "INSTANCE_MISMATCH", "Assistant workspace service is running for a different active home instance")
+	if (reqInst != "" || svcInst != "") && reqInst != svcInst {
+		writeJSONError(w, http.StatusConflict, "INSTANCE_MISMATCH", "Assistant workspace service instance does not match active home instance")
 		return false
 	}
 	return true

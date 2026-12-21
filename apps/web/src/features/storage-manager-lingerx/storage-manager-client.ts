@@ -184,6 +184,8 @@ export interface DesktopAssistantWorkspaceItem {
   readonly agentId: string;
   readonly displayName?: string;
   readonly folderName: string;
+  readonly registered?: boolean;
+  readonly allocationUnavailable?: boolean;
   readonly effectivePath: string;
   readonly isCustomOverride: boolean;
   readonly customPath?: string;
@@ -196,11 +198,21 @@ export interface DesktopAssistantWorkspaceItem {
   readonly legacy: DesktopAssistantWorkspaceLegacyInfo;
 }
 
+export type AssistantWorkspaceSyncErrorCode =
+  | "PENDING_QUEUE_FULL"
+  | "FOLDER_ALLOCATION_EXHAUSTED"
+  | "CONFIG_CONFLICT"
+  | "INSTANCE_MISMATCH"
+  | "DAEMON_OFFLINE"
+  | "OUTCOME_UNKNOWN"
+  | "FAILED";
+
 export interface DesktopAssistantWorkspacesSummary {
   readonly scannedAtMs: number;
   readonly instanceId?: string;
   readonly configRevision?: number;
   readonly hasPendingSync?: boolean;
+  readonly syncErrorCode?: AssistantWorkspaceSyncErrorCode;
   readonly daemonStatus: "online" | "offline";
   readonly daemonError?: string;
   readonly defaultRoot: string;
@@ -220,6 +232,9 @@ export interface DesktopAssistantWorkspaceActionResult {
     | "UNSAFE_PATH"
     | "READ_ONLY_GRANT"
     | "CONFIG_CONFLICT"
+    | "PENDING_QUEUE_FULL"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
     | "DAEMON_OFFLINE"
     | "OUTCOME_UNKNOWN"
     | "FAILED";
@@ -234,6 +249,9 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
     | "INVALID_AGENT_ID"
     | "NOT_FOUND"
     | "SYMLINK_BLOCKED"
+    | "PENDING_QUEUE_FULL"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
     | "UNSAFE_PATH"
     | "OPEN_FAILED";
   readonly path?: string;
@@ -248,6 +266,8 @@ export interface DesktopAssistantWorkspaceMigrateResult {
     | "INVALID_AGENT_ID"
     | "ASSISTANT_ACTIVE"
     | "CONFIG_CONFLICT"
+    | "FOLDER_ALLOCATION_EXHAUSTED"
+    | "INSTANCE_MISMATCH"
     | "DAEMON_OFFLINE"
     | "UNSAFE_PATH"
     | "MIGRATION_LIMIT_EXCEEDED"
@@ -316,6 +336,10 @@ export function resolveAssistantWorkspaceErrorMessage(
       return t(m.assistantErrConfigConflict);
     case "PENDING_QUEUE_FULL":
       return t(m.assistantErrPendingQueueFull);
+    case "FOLDER_ALLOCATION_EXHAUSTED":
+      return t(m.assistantErrFolderAllocationExhausted);
+    case "INSTANCE_MISMATCH":
+      return t(m.assistantErrInstanceMismatch);
     case "DAEMON_OFFLINE":
       return t(m.assistantErrDaemonOffline);
     case "OUTCOME_UNKNOWN":

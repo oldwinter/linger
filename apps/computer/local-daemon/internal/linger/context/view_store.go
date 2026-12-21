@@ -177,9 +177,19 @@ type ViewStore struct {
 	skills                      skillPackageCache
 	connectedMu                 sync.Mutex
 	connected                   time.Time
+	instanceID                  string
 	assistantWorkspaceResolver  func(agentID string) (string, error)
 	assistantWorkspaceValidator func(dir string) error
 	visibleCommitFault          func() error
+}
+
+// SetInstanceID binds this ViewStore to an active desktop/home instance ID.
+// Newly written Context Views persist this instance ID and AgentContextSnapshots
+// filters exclusively to rows owned by this instance when non-empty (P1-01).
+func (s *ViewStore) SetInstanceID(instanceID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.instanceID = strings.TrimSpace(instanceID)
 }
 
 // SetAssistantWorkspaceResolver wires the resolver used when creating a brand
@@ -200,18 +210,34 @@ func (s *ViewStore) SetAssistantWorkspaceValidator(validator func(dir string) er
 	s.assistantWorkspaceValidator = validator
 }
 
-// AgentContextSnapshots returns a read-only point-in-time list of all retained
-// Context Views and their bound workspace paths for storage inspection.
+// AgentContextSnapshots returns a read-only point-in-time list of retained
+// Context Views and their bound workspace paths for storage inspection. When
+// SetInstanceID configured a non-empty instance ID, only rows belonging to that
+// instance are returned so shared StateDirectories never leak contexts across
+// instances (P1-01).
 func (s *ViewStore) AgentContextSnapshots(ctx context.Context) ([]AgentContextSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrContextClosed
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
-		CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
-		FROM context_views_v3 cv
-		LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key`)
+	inst := strings.TrimSpace(s.instanceID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if inst != "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
+			CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
+			FROM context_views_v3 cv
+			LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key
+			WHERE cv.instance_id = ?`, inst)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT cv.execution_context_key, cv.view_json, cv.workspace_path,
+			CASE WHEN av.status = 'bound' THEN av.visible_workspace_path ELSE '' END
+			FROM context_views_v3 cv
+			LEFT JOIN assistant_visible_workspaces av ON av.execution_context_key = cv.execution_context_key`)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -359,9 +385,19 @@ func initializeViewSchema(db *sql.DB, root string) error {
 		view_json TEXT NOT NULL,
 		workspace_path TEXT NOT NULL,
 		ready INTEGER NOT NULL CHECK (ready IN (0,1)),
-		pending_projection_json TEXT
+		pending_projection_json TEXT,
+		instance_id TEXT NOT NULL DEFAULT ''
 	) STRICT`); err != nil {
 		return err
+	}
+	hasInstanceCol, err := tableHasColumn(tx, "context_views_v3", "instance_id")
+	if err != nil {
+		return err
+	}
+	if !hasInstanceCol {
+		if _, err := tx.Exec(`ALTER TABLE context_views_v3 ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS assistant_visible_workspaces (
 		execution_context_key TEXT PRIMARY KEY,
@@ -1526,10 +1562,11 @@ func (s *ViewStore) writePendingTx(ctx context.Context, record ViewRecord, markV
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json)
-		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
+		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID); err != nil {
 		return err
 	}
 	nowMs := s.now().UnixMilli()
@@ -1557,10 +1594,11 @@ func (s *ViewStore) writeReadyTx(ctx context.Context, record ViewRecord, bindVis
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json)
-		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
+		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID); err != nil {
 		return err
 	}
 	if s.visibleCommitFault != nil {
@@ -1589,10 +1627,11 @@ func (s *ViewStore) write(ctx context.Context, record ViewRecord) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json)
-		VALUES(?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
-		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json`,
-		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO context_views_v3(execution_context_key,view_json,workspace_path,ready,pending_projection_json,instance_id)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(execution_context_key) DO UPDATE SET view_json=excluded.view_json,
+		workspace_path=excluded.workspace_path,ready=excluded.ready,pending_projection_json=excluded.pending_projection_json,
+		instance_id=CASE WHEN context_views_v3.instance_id='' THEN excluded.instance_id ELSE context_views_v3.instance_id END`,
+		record.View.ExecutionContextKey, string(encoded), record.WorkspacePath, boolInt(!record.Unready), pending, s.instanceID)
 	return err
 }
 

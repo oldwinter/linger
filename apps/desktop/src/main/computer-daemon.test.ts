@@ -156,11 +156,14 @@ const setup = (
     resolveProxy?: ComputerDaemonOptions["resolveProxy"];
     reconcileLocalmodelsRuntime?: ComputerDaemonOptions["reconcileLocalmodelsRuntime"];
     resolveLingerHome?: ComputerDaemonOptions["resolveLingerHome"];
+    directory?: string;
   } = {},
 ) => {
-  const directory = mkdtempSync(path.join(os.tmpdir(), "computer-daemon-"));
+  const directory =
+    options.directory ??
+    mkdtempSync(path.join(os.tmpdir(), "computer-daemon-"));
   const config = new ConfigStore(path.join(directory, "config.json"));
-  if (options.enrolled !== false)
+  if (options.enrolled !== false && !options.directory)
     config.update({
       computerId: "computer-1",
       tenantId: "tenant-1",
@@ -4251,5 +4254,179 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       "/Users/me/PreservedR",
     );
     await daemon2.daemon.stop("quit");
+  });
+
+  it("aborts launch without writing config.json or spawning when stop() arrives during async resolveLingerHome (Round 6 P1-10)", async () => {
+    let resolveHome!: (value: string) => void;
+    const homePromise = new Promise<string>((resolve) => {
+      resolveHome = resolve;
+    });
+    const inst = setup({
+      resolveLingerHome: () => homePromise,
+    });
+    const configPath = path.join(inst.directory, "computer", "config.json");
+    const startPromise = inst.daemon.start(inst.ctx);
+
+    // Give start() a tick to reach await resolveLingerHome().
+    await new Promise((r) => setTimeout(r, 15));
+    expect(inst.children).toHaveLength(0);
+    expect(existsSync(configPath)).toBe(false);
+
+    // Stop daemon while resolveLingerHome() is still pending.
+    await inst.daemon.stop("quit");
+
+    // Now resolve the delayed home promise and settle startPromise.
+    resolveHome(path.join(inst.directory, "late-home"));
+    await startPromise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(existsSync(configPath)).toBe(false);
+    expect(inst.children).toHaveLength(0);
+  });
+
+  it("preserves same-instance mirror revision tag across consecutive cold starts and refuses to adopt unowned legacy mirror (Round 6 P1-05 + P1-02)", async () => {
+    const homeA = path.join(os.tmpdir(), "linger-r6-p105-home-a");
+    const homeB = path.join(os.tmpdir(), "linger-r6-p105-home-b");
+
+    // 1. Consecutive cold starts with ongoing conflict MUST preserve revision tag (including 0 and 1)!
+    const inst = setup({
+      resolveLingerHome: () => homeA,
+    });
+    const computerDir = path.join(inst.directory, "computer");
+    const stateDir = path.join(computerDir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const instA = computeAssistantWorkspacesInstanceId({
+      activeHome: homeA,
+      daemonStateDir: stateDir,
+    });
+    const instB = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir,
+    });
+    inst.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [instA]: {
+            defaultRoot: "/Users/me/ConflictingL",
+            hasConfirmedBaseline: true,
+            confirmedDefaultRoot: "/Users/me/ConfirmedX1",
+            baseRevision: 1,
+            pendingSync: true,
+            pendingOps: [
+              { kind: "set_default_root", path: "/Users/me/ConflictingL" },
+            ],
+          },
+        },
+      },
+    });
+    // Disk currently holds instance B's mirror before first cold start for A.
+    writeFileSync(
+      path.join(computerDir, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "Original",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir,
+        workspace_grants: [],
+        assistant_workspaces_instance_id: instB,
+        default_assistant_workspace_root: "/Users/me/OtherInstanceB",
+      }),
+      "utf8",
+    );
+    // Cold start #1: emits confirmed baseline X@1 with revision tag 1.
+    await inst.daemon.start(inst.ctx);
+    await vi.waitFor(() => expect(inst.children).toHaveLength(1));
+    const afterStart1 = JSON.parse(
+      readFileSync(path.join(computerDir, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+    };
+    expect(afterStart1.assistant_workspaces_instance_id).toBe(instA);
+    expect(afterStart1.default_assistant_workspace_root).toBe(
+      "/Users/me/ConfirmedX1",
+    );
+    expect(afterStart1.assistant_workspaces_config_revision).toBe(1);
+    await inst.daemon.stop("quit");
+
+    // Cold start #2 (fresh process/ComputerDaemonModule sharing same directory &
+    // ConfigStore while conflict still pending and Daemon never overwrote config.json):
+    // MUST preserve assistant_workspaces_config_revision: 1 (NEVER strip to undefined)!
+    const instCold2 = setup({
+      directory: inst.directory,
+      resolveLingerHome: () => homeA,
+    });
+    await instCold2.daemon.start(instCold2.ctx);
+    await vi.waitFor(() => expect(instCold2.children).toHaveLength(1));
+    const afterStart2 = JSON.parse(
+      readFileSync(path.join(computerDir, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+    };
+    expect(afterStart2.assistant_workspaces_instance_id).toBe(instA);
+    expect(afterStart2.default_assistant_workspace_root).toBe(
+      "/Users/me/ConfirmedX1",
+    );
+    expect(afterStart2.assistant_workspaces_config_revision).toBe(1);
+    await instCold2.daemon.stop("quit");
+
+    // 2. Unowned legacy mirror (no assistant_workspaces_instance_id) MUST NOT be
+    // adopted or re-stamped onto scoped Instance B (P1-02)!
+    const inst2 = setup({
+      resolveLingerHome: () => homeB,
+    });
+    const computerDir2 = path.join(inst2.directory, "computer");
+    const stateDir2 = path.join(computerDir2, "state");
+    mkdirSync(stateDir2, { recursive: true });
+    const scopedInstB = computeAssistantWorkspacesInstanceId({
+      activeHome: homeB,
+      daemonStateDir: stateDir2,
+    });
+    inst2.config.update({
+      assistantWorkspaces: {
+        scoped: {
+          [scopedInstB]: {
+            defaultRoot: "/Users/me/PendingB",
+            hasConfirmedBaseline: true,
+            confirmedDefaultRoot: "/Users/me/ConfirmedB0",
+            baseRevision: 0,
+            pendingSync: true,
+            pendingOps: [
+              { kind: "set_default_root", path: "/Users/me/PendingB" },
+            ],
+          },
+        },
+      },
+    });
+    writeFileSync(
+      path.join(computerDir2, "config.json"),
+      JSON.stringify({
+        runner_id: "comp-1",
+        display_name: "LegacyUnowned",
+        gateway: { url: "wss://gw.example/v1", token_env: TOKEN_ENV },
+        state_directory: stateDir2,
+        workspace_grants: [],
+        default_assistant_workspace_root: "/Users/me/LegacyUnownedA",
+      }),
+      "utf8",
+    );
+    await inst2.daemon.start(inst2.ctx);
+    await vi.waitFor(() => expect(inst2.children).toHaveLength(1));
+    const afterStartB = JSON.parse(
+      readFileSync(path.join(computerDir2, "config.json"), "utf8"),
+    ) as {
+      default_assistant_workspace_root?: string;
+      assistant_workspaces_instance_id?: string;
+      assistant_workspaces_config_revision?: number;
+    };
+    expect(afterStartB.assistant_workspaces_instance_id).toBe(scopedInstB);
+    expect(afterStartB.default_assistant_workspace_root).toBe(
+      "/Users/me/ConfirmedB0",
+    );
+    expect(afterStartB.assistant_workspaces_config_revision).toBe(0);
+    await inst2.daemon.stop("quit");
   });
 });

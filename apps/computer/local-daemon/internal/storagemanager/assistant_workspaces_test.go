@@ -2443,6 +2443,16 @@ func TestAssistantWorkspacesStaleDesktopMirrorRevisionDoesNotOverwriteNewerDaemo
 	homeDir := filepath.Join(base, "home")
 	stateDir := filepath.Join(base, "state")
 	cfgPath := writeTestComputerConfig(t, base, stateDir)
+	// Tag config.json with inst-f3 just as Desktop writes it for inst-f3.
+	if rawInit, err := os.ReadFile(cfgPath); err == nil {
+		var initFields map[string]any
+		if json.Unmarshal(rawInit, &initFields) == nil {
+			initFields["assistant_workspaces_instance_id"] = "inst-f3"
+			if enc, mErr := json.MarshalIndent(initFields, "", "  "); mErr == nil {
+				_ = os.WriteFile(cfgPath, append(enc, '\n'), 0o600)
+			}
+		}
+	}
 	rootR := filepath.Join(homeDir, "RootR")
 	rootX0 := filepath.Join(homeDir, "RootX0")
 	if err := os.MkdirAll(rootR, 0o750); err != nil {
@@ -2755,5 +2765,396 @@ func TestFolderAllocationAvoidsAllSevenCollidingCustomPathsAndErrorsWhenExhauste
 	})
 	if !errors.Is(exhaustErr, ErrFolderAllocationExhausted) {
 		t.Fatalf("expected ErrFolderAllocationExhausted when all bounded candidates claimed, got %v", exhaustErr)
+	}
+
+	// Round 6 P2-06: HTTP GET /v1/storage/assistant-workspaces MUST return 409 folder_allocation_exhausted
+	// (NOT 500) when previewing an unregistered agent whose candidates are exhausted!
+	svcExhaustGet := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{
+				{ExecutionContextKey: "ctx-exhaust", AgentID: targetID2, WorkspacePath: filepath.Join(stateDir, "context-views", "ctx-exhaust", "workspace")},
+			}, nil
+		},
+	})
+	svcExhaustGet.maxFolderCollisionProbes = 2
+	// Block targetID2's sanitized raw-ID base + all 6 hashes + seq -2 via custom paths so preview exhausts too.
+	idBase := SanitizeAssistantFolderName(targetID2)
+	idBlocked := []string{idBase, idBase + "-2"}
+	for hashLen := 6; hashLen <= 16; hashLen += 2 {
+		idBlocked = append(idBlocked, idBase+"-"+stableShortAgentHash(targetID2, hashLen))
+	}
+	for i, folder := range idBlocked {
+		p := filepath.Join(defaultRoot, folder)
+		if err := os.MkdirAll(p, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svcExhaustGet.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+			AgentID:       fmt.Sprintf("agent-get-blocker-%d", i),
+			DisplayName:   fmt.Sprintf("GetBlocker%d", i),
+			SetCustomPath: &p,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqGetExhaust := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces", nil)
+	recGetExhaust := httptest.NewRecorder()
+	svcExhaustGet.HTTPHandler().ServeHTTP(recGetExhaust, reqGetExhaust)
+	if recGetExhaust.Code != http.StatusConflict || !strings.Contains(recGetExhaust.Body.String(), "folder_allocation_exhausted") {
+		t.Fatalf("expected HTTP GET 409 folder_allocation_exhausted, got %d %s", recGetExhaust.Code, recGetExhaust.Body.String())
+	}
+}
+
+func TestHTTPInstanceIDStrictRejectsUninstancedMismatchAndIgnoresUnownedMirror(t *testing.T) {
+	// Round 6 P1-02:
+	// 1. Uninstanced Daemon MUST reject requests carrying a non-empty X-Linger-Assistant-Instance-ID with 409 INSTANCE_MISMATCH.
+	// 2. Instanced Daemon MUST reject requests omitting instance ID with 409 INSTANCE_MISMATCH.
+	// 3. Instanced Daemon MUST NOT import an unowned (empty instance_id) legacy config.json mirror.
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := writeTestComputerConfig(t, base, stateDir)
+	legacyRoot := filepath.Join(homeDir, "LegacyUnownedRoot")
+	if err := os.MkdirAll(legacyRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Write an unowned legacy mirror (NO assistant_workspaces_instance_id).
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["default_assistant_workspace_root"] = legacyRoot
+	delete(fields, "assistant_workspaces_instance_id")
+	enc, _ := json.MarshalIndent(fields, "", "  ")
+	if err := os.WriteFile(cfgPath, append(enc, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	uninstancedSvc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		ConfigPath:     cfgPath,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+	})
+	// Request WITH header against uninstanced Daemon -> 409 INSTANCE_MISMATCH.
+	reqWithHdr := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces", nil)
+	reqWithHdr.Header.Set("X-Linger-Assistant-Instance-ID", "inst-b")
+	recWithHdr := httptest.NewRecorder()
+	uninstancedSvc.HTTPHandler().ServeHTTP(recWithHdr, reqWithHdr)
+	if recWithHdr.Code != http.StatusConflict || !strings.Contains(recWithHdr.Body.String(), "INSTANCE_MISMATCH") {
+		t.Fatalf("expected 409 INSTANCE_MISMATCH when instanced client hits uninstanced daemon, got %d %s", recWithHdr.Code, recWithHdr.Body.String())
+	}
+
+	// Instanced Daemon B MUST NOT import the unowned legacy mirror, and MUST reject headerless HTTP requests.
+	instancedSvc := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-b",
+	})
+	sumB, err := instancedSvc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumB.IsCustomDefaultRoot || sumB.EffectiveDefaultRoot == legacyRoot {
+		t.Fatalf("instanced daemon imported unowned legacy mirror: %+v", sumB)
+	}
+	reqNoHdr := httptest.NewRequest(http.MethodGet, "/v1/storage/assistant-workspaces", nil)
+	recNoHdr := httptest.NewRecorder()
+	instancedSvc.HTTPHandler().ServeHTTP(recNoHdr, reqNoHdr)
+	if recNoHdr.Code != http.StatusConflict || !strings.Contains(recNoHdr.Body.String(), "INSTANCE_MISMATCH") {
+		t.Fatalf("expected 409 INSTANCE_MISMATCH when uninstanced client hits instanced daemon, got %d %s", recNoHdr.Code, recNoHdr.Body.String())
+	}
+}
+
+func TestUpdateAssistantWorkspaceConfigReturnsExactCommittedRevisionDespiteConcurrentWriter(t *testing.T) {
+	// Round 6 P1-03: Writer 1 commits root X at rev 1; immediately after unlock
+	// and BEFORE Writer 1 constructs its 200 summary, Writer 2 commits agent-y=R
+	// at rev 2. Writer 1's 200 summary MUST return rev 1 WITHOUT agent-y=R!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	rootX := filepath.Join(homeDir, "RootX")
+	customR := filepath.Join(homeDir, "CustomR")
+	if err := os.MkdirAll(rootX, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customR, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+	})
+	if _, err := svc.AssistantWorkspacesSummary(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	concurrentCommitted := false
+	svc.afterUpdateCommitBeforeSummary = func() {
+		if concurrentCommitted {
+			return
+		}
+		concurrentCommitted = true
+		rev1 := int64(1)
+		if _, w2Err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+			ExpectedRevision: &rev1,
+			AgentID:          "agent-y",
+			DisplayName:      "Y",
+			SetCustomPath:    &customR,
+		}); w2Err != nil {
+			t.Errorf("concurrent writer failed: %v", w2Err)
+		}
+	}
+
+	rev0 := int64(0)
+	sum1, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		ExpectedRevision: &rev0,
+		SetDefaultRoot:   &rootX,
+	})
+	if err != nil {
+		t.Fatalf("Writer 1 PUT failed: %v", err)
+	}
+	if !concurrentCommitted {
+		t.Fatalf("expected concurrent writer hook to execute")
+	}
+	if sum1.ConfigRevision != 1 {
+		t.Fatalf("Writer 1 200 summary leaked concurrent writer revision! got rev=%d want 1", sum1.ConfigRevision)
+	}
+	for _, item := range sum1.Assistants {
+		if item.AgentID == "agent-y" {
+			t.Fatalf("Writer 1 200 summary leaked concurrent writer's agent-y: %+v", item)
+		}
+	}
+	// Disk itself holds rev 2 with agent-y=R intact.
+	latest, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest.ConfigRevision != 2 || len(latest.Assistants) != 1 || latest.Assistants[0].CustomPath != customR {
+		t.Fatalf("expected disk state at rev 2 with agent-y=R, got %+v", latest)
+	}
+}
+
+func TestReconcileCollisionsDoesNotStealLaterSortedAgentExistingFolder(t *testing.T) {
+	// Round 6 P1-09: Agent A ("agent-a") has folder "Analyst", later-sorted
+	// Agent B ("agent-b") already owns "Analyst-2". All 6 hash candidates for A
+	// are occupied by custom paths, and another assistant sets customPath=T/Analyst.
+	// Reconciliation MUST keep B bound to "Analyst-2" and allocate "Analyst-3" for A!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	rootT := filepath.Join(homeDir, "RootT")
+	if err := os.MkdirAll(rootT, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	state := persistedAssistantWorkspaces{
+		Version:     1,
+		DefaultRoot: rootT,
+		Assistants: map[string]persistedAssistantEntry{
+			"agent-a": {FolderName: "Analyst", DisplayName: "Analyst"},
+			"agent-b": {FolderName: "Analyst-2", DisplayName: "Analyst"},
+			"agent-c": {FolderName: "Gamma", CustomPath: filepath.Join(rootT, "Analyst")},
+		},
+	}
+	for hashLen := 6; hashLen <= 16; hashLen += 2 {
+		h := stableShortAgentHash("agent-a", hashLen)
+		state.Assistants[fmt.Sprintf("agent-h-%d", hashLen)] = persistedAssistantEntry{
+			FolderName: fmt.Sprintf("Blocker%d", hashLen),
+			CustomPath: filepath.Join(rootT, "Analyst-"+h),
+		}
+	}
+
+	changed, err := reconcileFolderNameCollisionsLocked(&state, DefaultAssistantWorkspacesRoot(homeDir), defaultMaxFolderCollisionProbes)
+	if err != nil {
+		t.Fatalf("reconcileFolderNameCollisionsLocked: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected agent-a collision to be reconciled")
+	}
+	if state.Assistants["agent-b"].FolderName != "Analyst-2" {
+		t.Fatalf("reconciliation stole agent-b's existing folder! got %q want Analyst-2", state.Assistants["agent-b"].FolderName)
+	}
+	if state.Assistants["agent-a"].FolderName != "Analyst-3" {
+		t.Fatalf("expected agent-a to skip Analyst-2 and get Analyst-3, got %q", state.Assistants["agent-a"].FolderName)
+	}
+}
+
+func TestAcceptedTaggedOfflineEditStripsRevisionTagSoSecondManualEditImports(t *testing.T) {
+	// Round 6 P2-02: Desktop writes X@1 with assistant_workspaces_config_revision=1.
+	// User manually edits config.json offline to Y (leaving tag=1) -> Daemon accepts
+	// Y (rev 2) and strips the stale tag via atomic mirror sync. User manually edits
+	// offline a second time to Z -> Daemon accepts Z (rev 3) instead of ignoring it!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	cfgPath := writeTestComputerConfig(t, base, stateDir)
+	rootX := filepath.Join(homeDir, "RootX")
+	rootY := filepath.Join(homeDir, "RootY")
+	rootZ := filepath.Join(homeDir, "RootZ")
+	rootStale := filepath.Join(homeDir, "RootStale")
+	for _, d := range []string{rootX, rootY, rootZ, rootStale} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfigMirror := func(root string, rev *int64) {
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["assistant_workspaces_instance_id"] = "inst-p202"
+		fields["default_assistant_workspace_root"] = root
+		if rev != nil {
+			fields["assistant_workspaces_config_revision"] = *rev
+		} else {
+			delete(fields, "assistant_workspaces_config_revision")
+		}
+		enc, _ := json.MarshalIndent(fields, "", "  ")
+		if err := os.WriteFile(cfgPath, append(enc, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeConfigMirror(rootX, nil)
+	svc := NewService(Dependencies{
+		StateDirectory:                stateDir,
+		ConfigPath:                    cfgPath,
+		HomeDirectory:                 homeDir,
+		ProtectedPaths:                []string{stateDir},
+		AssistantWorkspacesInstanceID: "inst-p202",
+	})
+	// Establish rev 1 with rootX.
+	rev0 := int64(0)
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		ExpectedRevision: &rev0,
+		SetDefaultRoot:   &rootX,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Desktop mirror tagged at rev=1, then user manually edits rootX -> rootY leaving tag=1.
+	rev1 := int64(1)
+	writeConfigMirror(rootY, &rev1)
+
+	sumAfterY, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumAfterY.ConfigRevision != 2 || sumAfterY.EffectiveDefaultRoot != rootY {
+		t.Fatalf("first manual offline edit Y not imported: rev=%d root=%q", sumAfterY.ConfigRevision, sumAfterY.EffectiveDefaultRoot)
+	}
+	// Verify tag was stripped from config.json!
+	rawAfterY, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(rawAfterY), "assistant_workspaces_config_revision") {
+		t.Fatalf("expected accepted tagged offline edit to strip stale revision tag from config.json, got:\n%s", string(rawAfterY))
+	}
+
+	// User manually edits config.json a second time: rootY -> rootZ (no tag left!).
+	rawNow, _ := os.ReadFile(cfgPath)
+	var fieldsNow map[string]any
+	_ = json.Unmarshal(rawNow, &fieldsNow)
+	fieldsNow["default_assistant_workspace_root"] = rootZ
+	encZ, _ := json.MarshalIndent(fieldsNow, "", "  ")
+	if err := os.WriteFile(cfgPath, append(encZ, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sumAfterZ, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumAfterZ.ConfigRevision != 3 || sumAfterZ.EffectiveDefaultRoot != rootZ {
+		t.Fatalf("second manual offline edit Z was ignored! rev=%d root=%q", sumAfterZ.ConfigRevision, sumAfterZ.EffectiveDefaultRoot)
+	}
+
+	// Unaccepted stale mirror (rev=1 < 3) MUST still be ignored (P1-05 protection intact).
+	writeConfigMirror(rootStale, &rev1)
+	sumAfterStale, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumAfterStale.ConfigRevision != 3 || sumAfterStale.EffectiveDefaultRoot != rootZ {
+		t.Fatalf("stale mirror rev=1 overwrote rev=3! rev=%d root=%q", sumAfterStale.ConfigRevision, sumAfterStale.EffectiveDefaultRoot)
+	}
+}
+
+func TestMigrationMixedReadableAndUnreadableContextsAbortsBeforeCreatingDirOrRegistering(t *testing.T) {
+	// Round 6 P2-05: Context 1 has a readable file (hasAnyFile = true), while
+	// Context 2 fails pre-scan (unsafe symlink playground or unreadable directory).
+	// Migration MUST abort with Status=failed BEFORE creating parent dir or
+	// registering the assistant or bumping revision!
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	ctx1 := filepath.Join(stateDir, "context-views", "ctx-readable", "workspace")
+	ctx2 := filepath.Join(stateDir, "context-views", "ctx-unreadable", "workspace")
+	writeBytes(t, filepath.Join(ctx1, "playground", "ok.txt"), 32)
+	if err := os.MkdirAll(ctx2, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside-target")
+	if err := os.MkdirAll(outside, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ctx2, "playground")); err != nil {
+		t.Skipf("symlink unavailable on this platform: %v", err)
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{
+				{ExecutionContextKey: "k1", AgentID: "agent-mixed", WorkspacePath: ctx1},
+				{ExecutionContextKey: "k2", AgentID: "agent-mixed", WorkspacePath: ctx2},
+			}, nil
+		},
+	})
+	before, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.MigrateAssistantLegacyOutputs(context.Background(), AssistantWorkspaceMigrateRequest{
+		AgentID:     "agent-mixed",
+		DisplayName: "MixedBot",
+	})
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if res.Status != MigrationStatusFailed || res.DestinationPath != "" || res.CopiedFiles != 0 {
+		t.Fatalf("expected failed pre-scan abort with empty destination and 0 copied files, got %+v", res)
+	}
+	if len(res.ErrorCodes) == 0 {
+		t.Fatalf("expected pre-scan error code to be surfaced, got %+v", res)
+	}
+	expectedParent := filepath.Join(DefaultAssistantWorkspacesRoot(homeDir), "MixedBot")
+	if _, statErr := os.Stat(expectedParent); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("parent directory %q MUST NOT be created on mixed pre-scan failure (statErr=%v)", expectedParent, statErr)
+	}
+	after, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ConfigRevision != before.ConfigRevision {
+		t.Fatalf("ConfigRevision bumped despite pre-scan abort: before=%d after=%d", before.ConfigRevision, after.ConfigRevision)
+	}
+	for _, it := range after.Assistants {
+		if it.AgentID == "agent-mixed" && it.Registered {
+			t.Fatalf("assistant MUST remain unregistered after pre-scan abort: %+v", it)
+		}
 	}
 }
