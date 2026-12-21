@@ -25,6 +25,37 @@ const client = (fetch: typeof globalThis.fetch, cookie = "sid=1") =>
     fetch,
   });
 
+it("scopes run status and cancellation to the iMessage Room using the signed-in client", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ items: [] }))
+    .mockResolvedValueOnce(
+      Response.json({ status: "already_terminal", run_id: "a/b" }),
+    );
+  const hub = client(fetch);
+  expect(await hub.roomRuns("room/1")).toEqual({
+    ok: true,
+    value: { items: [] },
+  });
+  expect(await hub.cancelRun("room/1", "a/b", "request")).toMatchObject({
+    ok: true,
+    value: { status: "already_terminal" },
+  });
+  expect(fetch).toHaveBeenNthCalledWith(
+    1,
+    new URL("https://linger.test/v0/rooms/room%2F1/run-statuses"),
+    expect.objectContaining({ method: "GET" }),
+  );
+  expect(fetch).toHaveBeenNthCalledWith(
+    2,
+    new URL("https://linger.test/v0/rooms/room%2F1/runs/a%2Fb/cancel"),
+    expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ request_id: "request" }),
+    }),
+  );
+});
+
 describe("parseSse", () => {
   it("splits events across chunks and drops comments", async () => {
     expect(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 
+from .catalog_audio import build_audio_catalog
 from .catalog_onnx import ONNX_ENGINES, ONNX_MODELS
 from .catalog_types import (
     APPLE_SILICON_PLATFORMS,
@@ -23,6 +24,10 @@ __all__ = [
     "ArtifactSpec",
     "EngineSpec",
     "ModelSpec",
+    "ONNX_ENGINES",
+    "ONNX_MODELS",
+    "AUDIO_ENGINES",
+    "AUDIO_MODELS",
     "ENGINES",
     "MODELS",
     "ENGINES_BY_ID",
@@ -187,8 +192,15 @@ _BASE_MODELS: Tuple[ModelSpec, ...] = (
     ),
 )
 
-ENGINES: Tuple[EngineSpec, ...] = _BASE_ENGINES + ONNX_ENGINES
-MODELS: Tuple[ModelSpec, ...] = _BASE_MODELS + ONNX_MODELS
+AUDIO_ENGINES, AUDIO_MODELS = build_audio_catalog(
+    EngineSpec,
+    ModelSpec,
+    ArtifactSpec,
+    APPLE_SILICON_PLATFORMS,
+)
+
+ENGINES: Tuple[EngineSpec, ...] = _BASE_ENGINES + ONNX_ENGINES + AUDIO_ENGINES
+MODELS: Tuple[ModelSpec, ...] = _BASE_MODELS + ONNX_MODELS + AUDIO_MODELS
 
 ENGINES_BY_ID: Dict[str, EngineSpec] = {spec.id: spec for spec in ENGINES}
 MODELS_BY_ID: Dict[str, ModelSpec] = {spec.id: spec for spec in MODELS}

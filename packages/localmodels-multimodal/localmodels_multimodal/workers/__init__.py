@@ -1,1 +1,1 @@
-"""Local loopback inference workers for managed multimodal engines."""
+"""Local loopback inference workers for managed multimodal and audio engines."""

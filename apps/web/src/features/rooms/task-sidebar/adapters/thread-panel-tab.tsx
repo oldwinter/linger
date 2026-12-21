@@ -62,6 +62,7 @@ export function ThreadPanelTab({
       {hidden && !keepMounted ? null : (
         <ThreadPanel
           accountId={accountId}
+          hidden={hidden}
           linkedJumpNonce={linkedJumpNonce}
           linkedMessageHighlight={linkedMessageHighlight}
           linkedMessageId={linkedMessageId}

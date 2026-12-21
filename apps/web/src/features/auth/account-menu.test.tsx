@@ -759,4 +759,68 @@ describe("AccountMenu unsaved document logout confirmation", () => {
       window.removeEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
     }
   });
+
+  it("exposes Gateway mode as the 3rd interface mode option when the desktop gatewayMode bridge is available", async () => {
+    const checkBusy = vi.fn(async () => ({
+      busy: false,
+      activeOperations: 0,
+      activeModelInvokes: 0,
+      voiceActive: false,
+      updateTransitioning: false,
+    }));
+    const enter = vi.fn(async () => ({
+      ok: true as const,
+      state: {
+        appMode: "gateway" as const,
+        phase: "gateway" as const,
+        stoppedServicesCount: 6,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        updatedAt: "2026-12-21T00:00:00Z",
+      },
+    }));
+    installDesktop(
+      { kind: "idle" },
+      {
+        gatewayMode: {
+          getState: vi.fn(),
+          checkBusy,
+          enter,
+          exit: vi.fn(),
+          onState: vi.fn(() => () => {}),
+        },
+      },
+    );
+    render(
+      <InterfaceContext
+        value={
+          {
+            simple: true,
+            preview: false,
+            choose: vi.fn(),
+          } as unknown as React.ContextType<typeof InterfaceContext>
+        }
+      >
+        <AccountMenu
+          identity={identity}
+          tenantId="tenant-1"
+          isPending={false}
+          onLogout={vi.fn()}
+          onNavigate={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+      </InterfaceContext>,
+    );
+
+    const menu = await openMenu();
+    const modeSubmenu = within(menu).getByRole("menuitem", {
+      name: "Interface mode",
+    });
+    fireEvent.keyDown(modeSubmenu, { key: "ArrowRight" });
+    const gatewayOption = await screen.findByRole("menuitemradio", {
+      name: "Gateway mode",
+    });
+    fireEvent.click(gatewayOption);
+    await waitFor(() => expect(enter).toHaveBeenCalledWith(undefined));
+  });
 });

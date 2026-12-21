@@ -21,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -184,6 +185,14 @@ type Options struct {
 	HostRAMBytes func() uint64
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
 	LocalVaults *localVaultService
+	// AudioProvider optionally injects the Phase 3 Sherpa-ONNX / MLX Audio provider.
+	// When nil and StateDirectory is set, Daemon initializes a default instance.
+	AudioProvider *multimodal.AudioProvider
+	// InitialMode starts the Daemon in "full" (default) or "gateway_only".
+	InitialMode string
+	// OnModeChange is invoked synchronously on reversible full <-> gateway_only
+	// transitions so the host process can suspend/resume non-model watchers.
+	OnModeChange func(mode string)
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -470,33 +479,37 @@ type Daemon struct {
 	activeOperations  map[string]*activeOperation
 	// A yielded Operation whose native cleanup is unknown still occupies this
 	// Computer. Its Runtime refuses new work until the Daemon restarts.
-	uncleanOperations   []OperationIdentity
-	preparationMu       sync.Mutex
-	preparedOperations  map[string]*preparedOperation
-	providerPrepareMu   sync.Mutex
-	providerPrepares    map[string]*providerPrepare
-	sessionCompactMu    sync.Mutex
-	sessionCompacts     map[string]*sessionCompact
-	takeParkedSession   func(runtimeType, contextKey string) parkedSession
-	touchParkedResident func(runtimeType, contextKey string) bool
-	modelInvoker        ModelInvoker
-	modelInvokeMu       sync.Mutex
-	modelInvokes        map[string]*modelInvoke
-	localModels         LocalModelLibrary
-	piSessionCache      piSessionCache
-	localModelsStateDir string
-	basePiAgentDir      string
-	localModelsKit      LocalModelsKitUpdater
-	localSpeech         LocalSpeechLibrary
-	localTts            LocalTtsLibrary
-	localMedia          *LocalMediaService
-	worldRadio          *worldradio.Gateway
-	atlasVideos         *atlasvideos.Gateway
-	externalGateway     *ExternalGatewayService
-	modelSource         ModelSourceManager
-	systemTelemetry     SystemTelemetryProvider
-	localAiControl      *LocalAiController
-	telemetryTracker    *telemetry.Tracker
+	uncleanOperations        []OperationIdentity
+	preparationMu            sync.Mutex
+	preparedOperations       map[string]*preparedOperation
+	providerPrepareMu        sync.Mutex
+	providerPrepares         map[string]*providerPrepare
+	sessionCompactMu         sync.Mutex
+	sessionCompacts          map[string]*sessionCompact
+	takeParkedSession        func(runtimeType, contextKey string) parkedSession
+	touchParkedResident      func(runtimeType, contextKey string) bool
+	modelInvoker             ModelInvoker
+	modelInvokeMu            sync.Mutex
+	modelInvokes             map[string]*modelInvoke
+	localModels              LocalModelLibrary
+	piSessionCache           piSessionCache
+	localModelsStateDir      string
+	basePiAgentDir           string
+	localModelsKit           LocalModelsKitUpdater
+	localSpeech              LocalSpeechLibrary
+	localTts                 LocalTtsLibrary
+	audioProvider            *multimodal.AudioProvider
+	localMedia               *LocalMediaService
+	worldRadio               *worldradio.Gateway
+	atlasVideos              *atlasvideos.Gateway
+	explicitWorldRadio       *worldradio.Gateway
+	explicitAtlasVideos      *atlasvideos.Gateway
+	worldRadioAllowedOrigins []string
+	externalGateway          *ExternalGatewayService
+	modelSource              ModelSourceManager
+	systemTelemetry          SystemTelemetryProvider
+	localAiControl           *LocalAiController
+	telemetryTracker         *telemetry.Tracker
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork  func(ctx context.Context, network, address string) error
@@ -515,9 +528,11 @@ type Daemon struct {
 	// localSpeechMu orders runner.local_speech sends with their revision.
 	localSpeechMu       sync.Mutex
 	localSpeechRevision uint64
+	lastSpeechBase      *wire.LocalSpeechSnapshot
 	// localTtsMu orders runner.local_tts sends with their revision.
 	localTtsMu       sync.Mutex
 	localTtsRevision uint64
+	lastTtsBase      *wire.LocalTtsSnapshot
 	ttsStreamsMu     sync.Mutex
 	ttsStreams       map[string]*ttsStreamEntry
 	ttsStreamsWG     sync.WaitGroup
@@ -615,6 +630,20 @@ type Daemon struct {
 	welcomedEpochs map[uint64]bool
 	locallyStopped map[string]bool
 	shutdownReason string
+
+	// Reversible full <-> gateway_only mode supervision.
+	modeTransitionMu      sync.Mutex
+	modeMu                sync.Mutex
+	mode                  string
+	modeChanged           chan struct{}
+	runCtx                context.Context
+	connCancel            context.CancelFunc
+	meshCancel            context.CancelFunc
+	meshDone              chan struct{}
+	automationPrefEnabled bool
+	worldRadioAirGapped   bool
+	atlasVideosAirGapped  bool
+	onModeChange          func(mode string)
 }
 
 type activeOperation struct {
@@ -674,6 +703,20 @@ func New(options Options) (*Daemon, error) {
 		enabled := *options.WindowsGitBash
 		windowsGitBash = &enabled
 	}
+	initialMode, modeErr := NormalizeDaemonMode(options.InitialMode)
+	if modeErr != nil {
+		return nil, modeErr
+	}
+	initialGatewayState := "connecting"
+	if initialMode == DaemonModeGatewayOnly {
+		initialGatewayState = GatewayStateGatewayOnly
+	}
+	localMedia := resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels)
+	var sharedArbiter *multimodal.MemoryArbiter
+	if localMedia != nil {
+		sharedArbiter = localMedia.arbiter
+	}
+	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
 	d := &Daemon{
 		controlPlane:                   options.ControlPlane,
 		identityStore:                  options.IdentityStore,
@@ -702,7 +745,8 @@ func New(options Options) (*Daemon, error) {
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,
 		localTts:                       options.LocalTts,
-		localMedia:                     resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
+		audioProvider:                  audioProvider,
+		localMedia:                     localMedia,
 		ttsStreams:                     make(map[string]*ttsStreamEntry),
 		modelSource:                    options.ModelSource,
 		downloadSourceFile:             options.DownloadSourceFile,
@@ -729,9 +773,16 @@ func New(options Options) (*Daemon, error) {
 		antigravityHome:                options.AntigravityHome,
 		runtimeObservations:            append([]transport.RegistrationObservation(nil), options.RuntimeObservations...),
 		diagnosticsRevision:            nextRevisionAbove(1, options.RuntimeObservations),
-		gatewayState:                   "connecting",
+		gatewayState:                   initialGatewayState,
 		locallyStopped:                 make(map[string]bool),
 		welcomedEpochs:                 make(map[uint64]bool),
+		mode:                           initialMode,
+		modeChanged:                    make(chan struct{}, 1),
+		automationPrefEnabled:          true,
+		onModeChange:                   options.OnModeChange,
+		explicitWorldRadio:             options.WorldRadio,
+		explicitAtlasVideos:            options.AtlasVideos,
+		worldRadioAllowedOrigins:       append([]string(nil), options.WorldRadioAllowedOrigins...),
 		ledger:                         options.Ledger,
 		registrations:                  options.Registrations,
 		assignments:                    options.Assignments,
@@ -790,6 +841,12 @@ func New(options Options) (*Daemon, error) {
 			}
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
+		if d.audioProvider != nil {
+			d.audioProvider.SetChangeCallbacks(d.republishMergedLocalSpeech, d.republishMergedLocalTts)
+			d.localAiControl.SetOnHardwareAccelChange(func(enabled bool) {
+				d.audioProvider.ReloadHardwareAccel(enabled)
+			})
+		}
 		if d.stateDirectory != "" {
 			d.externalGateway = NewExternalGatewayService(ExternalGatewayServiceOptions{
 				StateDir: d.stateDirectory,
@@ -816,8 +873,13 @@ func New(options Options) (*Daemon, error) {
 	if options.LocalModelsKit != nil {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
-	d.worldRadio = resolveDefaultWorldRadio(d, options.WorldRadio, options.WorldRadioAllowedOrigins)
-	d.atlasVideos = resolveDefaultAtlasVideos(d, options.AtlasVideos, options.WorldRadioAllowedOrigins)
+	if initialMode != DaemonModeGatewayOnly {
+		d.worldRadio = resolveDefaultWorldRadio(d, options.WorldRadio, options.WorldRadioAllowedOrigins)
+		d.atlasVideos = resolveDefaultAtlasVideos(d, options.AtlasVideos, options.WorldRadioAllowedOrigins)
+	} else {
+		d.worldRadio = options.WorldRadio
+		d.atlasVideos = options.AtlasVideos
+	}
 	return d, nil
 }
 
@@ -924,50 +986,43 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
 		}
 	}
-	if d.worldRadio != nil && d.stateDirectory != "" {
-		if radioErr := d.worldRadio.Start(); radioErr != nil {
-			slog.Warn("world_radio.gateway_start_failed", "error", radioErr)
+	d.modeTransitionMu.Lock()
+	d.modeMu.Lock()
+	d.runCtx = ctx
+	initialMode := d.mode
+	d.modeMu.Unlock()
+	if initialMode != DaemonModeGatewayOnly {
+		d.startFullModeSubsystems(ctx)
+	} else {
+		d.setGatewayState(GatewayStateGatewayOnly)
+		if controller, ok := d.localTools.(computerUseController); ok {
+			controller.SetComputerAutomationEnabled(false)
 		}
 	}
-	if d.atlasVideos != nil && d.stateDirectory != "" {
-		if atlasErr := d.atlasVideos.Start(); atlasErr != nil {
-			slog.Warn("atlas_videos.gateway_start_failed", "error", atlasErr)
-		}
-	}
+	d.modeTransitionMu.Unlock()
 	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
 		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
 			d.reconcileAirlockGateway()
 		}
 	}
-	meshCtx, meshCancel := context.WithCancel(ctx)
-	meshDone := make(chan struct{})
-	if d.localAiControl != nil {
-		go func() {
-			defer close(meshDone)
-			d.localAiControl.RunAdaptiveComputeMeshLoop(meshCtx)
-		}()
-	} else {
-		close(meshDone)
-	}
 	defer func() {
-		meshCancel()
-		<-meshDone
+		d.modeTransitionMu.Lock()
+		d.modeMu.Lock()
+		d.runCtx = nil
+		d.modeMu.Unlock()
+		d.stopFullModeSubsystems(context.Background())
+		d.modeTransitionMu.Unlock()
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
+		}
+		if d.audioProvider != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.audioProvider.Close(closeCtx)
+			closeCancel()
 		}
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.localMedia.Close(closeCtx)
-			closeCancel()
-		}
-		if d.worldRadio != nil {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = d.worldRadio.Close(closeCtx)
-			closeCancel()
-		}
-		if d.atlasVideos != nil {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = d.atlasVideos.Close(closeCtx)
 			closeCancel()
 		}
 		_, _ = native.StopAllParkedResidents()
@@ -989,19 +1044,39 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.daemonID = deviceIdentity.DaemonID
 	var quickRedialUntil time.Time
 	for attempt := 0; ; attempt++ {
+		if d.waitWhileGatewayOnly(ctx) {
+			return ctx.Err()
+		}
 		d.setGatewayState("connecting")
 		d.resetConnectionWelcome()
 		if d.selfUpdate != nil {
 			d.selfUpdate.ConnectionStarted()
 		}
-		err := d.runConnection(ctx, deviceIdentity)
-		d.setGatewayState("connecting")
+		connCtx, cancelConn := context.WithCancel(ctx)
+		d.setActiveConnCancel(cancelConn)
+		// Re-check mode after publishing connCancel so a concurrent SetMode
+		// cannot miss cancelling this connection attempt.
+		if d.DaemonMode() == DaemonModeGatewayOnly {
+			cancelConn()
+			d.setActiveConnCancel(nil)
+			attempt = -1
+			continue
+		}
+		err := d.runConnectionWithCancel(ctx, connCtx, deviceIdentity)
+		cancelConn()
+		d.setActiveConnCancel(nil)
 		if fatalErr := d.fatalError(); fatalErr != nil {
 			return fatalErr
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if d.DaemonMode() == DaemonModeGatewayOnly {
+			// Intentional park in gateway_only mode: zero reconnect noise.
+			attempt = -1
+			continue
+		}
+		d.setGatewayState("connecting")
 		if err != nil {
 			slog.Warn("Runner Gateway connection ended", "error", redact.Text(err.Error()))
 		}
@@ -1047,6 +1122,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-d.modeChanged:
+			timer.Stop()
+			attempt = -1
 		case <-timer.C:
 		}
 	}
@@ -1122,6 +1200,14 @@ func (d *Daemon) StopAllComputerUse() {
 // SetComputerAutomationEnabled gates future Computer Use tool registration and
 // stops active sessions and embedded cua-driver when disabled.
 func (d *Daemon) SetComputerAutomationEnabled(enabled bool) {
+	d.modeMu.Lock()
+	d.automationPrefEnabled = enabled
+	inGatewayOnly := d.mode == DaemonModeGatewayOnly
+	d.modeMu.Unlock()
+	if inGatewayOnly && enabled {
+		// Record user preference without waking cua-driver while in gateway_only.
+		return
+	}
 	if controller, ok := d.localTools.(computerUseController); ok {
 		controller.SetComputerAutomationEnabled(enabled)
 	}

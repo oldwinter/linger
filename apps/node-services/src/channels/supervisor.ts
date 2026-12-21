@@ -126,6 +126,8 @@ interface ActiveRunner extends OutboundRunnerState {
   readonly inboundIntents: Map<string, BoundInboundIntent>;
   readonly persistedInboundIntentIds: Set<string>;
   ownerExternalId: string | undefined;
+  readonly botUsername?: string;
+  readonly botId?: string;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
   persistedOutboundRoomId: string | undefined;
   strictEpochRequired: boolean;
@@ -900,6 +902,12 @@ export class ChannelSupervisor {
       done: Promise.resolve(),
       roomId: hydrated.roomId,
       ownerExternalId: resolveBoundOwnerExternalId(binding),
+      ...(typeof binding.config.bot_username === "string"
+        ? { botUsername: binding.config.bot_username }
+        : {}),
+      ...(typeof binding.config.bot_id === "string"
+        ? { botId: binding.config.bot_id }
+        : {}),
       persistedOutboundRoomId: binding.outbound_room_id,
       outboundRoomEpoch: initialRoomEpoch ?? 0,
       outboundRoomEpochConfirmed: initialRoomEpoch !== undefined,

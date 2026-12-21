@@ -15,10 +15,12 @@ import type {
   TeamHubActor,
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouInbox,
+  TeamHubRoom,
   TeamHubRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import archivedZhCN from "@/i18n/locales/lingerx/agent-task-sidebar-archived.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -151,6 +153,8 @@ function setupRuntime(options?: {
   decisions?: TeamHubNeedsYouDecisionItem[];
   items?: TeamHubWorkItem[];
   lookAroundEnabled?: boolean;
+  memoryUpdatedAt?: string | null;
+  room?: Partial<TeamHubRoom>;
   routines?: TeamHubRoutine[];
   suggestions?: {
     id: string;
@@ -240,6 +244,29 @@ function setupRuntime(options?: {
     snoozePatches: [] as unknown[],
     transitions: [] as unknown[],
   };
+
+  runtime.server.on("GET", "/v0/rooms/{roomId}", () => ({
+    created_at: "2026-12-01T00:00:00Z",
+    created_by: {
+      display_name: "Jenny",
+      id: HUMAN_ID,
+      kind: "human" as const,
+      tenant_id: TENANT_ID,
+    },
+    direct_peer: AGENT_ACTOR,
+    direct_peer_active: true,
+    direct_peer_archived: false,
+    id: ROOM_ID,
+    kind: "direct" as const,
+    latest_room_seq: 0,
+    name: "Codex",
+    read_through_room_seq: 0,
+    tenant_id: TENANT_ID,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    updated_at: "2026-12-12T09:00:00Z",
+    ...options?.room,
+  }));
 
   runtime.server.on("GET", "/v0/rooms/{roomId}/work-items", () => ({
     items: state.items,
@@ -448,7 +475,10 @@ function setupRuntime(options?: {
       memory: "- Release cadence is weekly.",
       revision: 3,
       summary: "Release notes",
-      updated_at: "2026-12-12T08:30:00Z",
+      updated_at:
+        options?.memoryUpdatedAt === undefined
+          ? "2026-12-12T08:30:00Z"
+          : (options.memoryUpdatedAt ?? ""),
     }),
   );
 
@@ -1228,5 +1258,675 @@ describe("AgentTaskSidebarPanel", () => {
     expect(
       await screen.findByText("Keep sidebar alive on null work item"),
     ).toBeVisible();
+  });
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows archived read-only empty guidance and hides active triggers for archived direct assistants (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [],
+        lookAroundEnabled: true,
+        memoryUpdatedAt: null,
+        room: {
+          direct_peer_active: false,
+          direct_peer_archived: true,
+        },
+        routines: [],
+        suggestions: [
+          {
+            id: "sug-archived",
+            summary: "Should stay hidden while archived.",
+            title: "Archived look-around suggestion",
+          },
+        ],
+      });
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+      }));
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agent-availability",
+        () => ({
+          items: [
+            {
+              actor_id: AGENT_ID,
+              availability: {
+                active_task_count: 0,
+                label: "Online",
+                status: "online",
+              },
+            },
+          ],
+          page: { has_more: false },
+        }),
+      );
+
+      const onOpenAgentSettings =
+        vi.fn<(tab?: AgentSettingsDestination) => void>();
+      renderPanel(runtime, { onOpenAgentSettings, roomArchived: true });
+
+      const workItemsEmpty = await screen.findByTestId(
+        "agent-work-items-empty-state",
+      );
+      const expectedTitle =
+        language === "en"
+          ? "No work items"
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedTitle;
+      const expectedWorkBody =
+        language === "en"
+          ? "Codex is archived and read-only, so it won't take on new work. Restore this assistant first to assign new tasks."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedAssistantBody.replace(
+              "{name}",
+              "Codex",
+            );
+      await waitFor(() =>
+        expect(workItemsEmpty).toHaveTextContent(expectedWorkBody),
+      );
+      expect(workItemsEmpty).toHaveTextContent(expectedTitle);
+      expect(workItemsEmpty).not.toHaveTextContent(
+        language === "en"
+          ? "When Codex takes on work"
+          : zhCN.agentTaskSidebar.emptyNoItemsBody.replace("{name}", "Codex"),
+      );
+
+      const automationsPrompt = screen.getByTestId(
+        "agent-automations-empty-prompt",
+      );
+      const expectedAutomationsBody =
+        language === "en"
+          ? "Automations are paused while Codex is archived. Restore this assistant first to set up new automations."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.automationsArchivedAssistantEmptyPrompt.replace(
+              "{name}",
+              "Codex",
+            );
+      expect(automationsPrompt).toHaveTextContent(expectedAutomationsBody);
+      expect(automationsPrompt).not.toHaveTextContent(
+        language === "en"
+          ? "Ask Codex in chat"
+          : zhCN.agentTaskSidebar.automationsEmptyPrompt.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+
+      // Tidy memory shows Paused instead of Auto when never updated, and remains readable.
+      const tidyRow = screen.getByTestId("agent-tidy-memory-row");
+      expect(tidyRow).toHaveTextContent(
+        language === "en" ? "Paused" : zhCN.agentTaskSidebar.routinePaused,
+      );
+      expect(tidyRow).not.toHaveTextContent(
+        language === "en" ? "Auto" : zhCN.agentTaskSidebar.tidyMemoryAutoBadge,
+      );
+      expect(tidyRow).toHaveAttribute(
+        "title",
+        language === "en"
+          ? "Paused while this assistant is archived. Click to view saved working memory."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.tidyMemoryArchivedHint,
+      );
+      fireEvent.click(tidyRow);
+      expect(onOpenAgentSettings).toHaveBeenCalledWith("memory");
+
+      // New Automation button and Up Next suggestions are hidden while archived.
+      expect(
+        screen.queryByRole("button", {
+          name:
+            language === "en"
+              ? "New Automation"
+              : zhCN.agentTaskSidebar.newRoutine,
+        }),
+      ).toBeNull();
+      expect(screen.queryByTestId("agent-task-up-next-section")).toBeNull();
+
+      // Avatar online status dot is hidden while archived.
+      const header = screen.getByRole("banner");
+      expect(header.querySelector(".rounded-full.ring-2")).toBeNull();
+
+      // More menu disables New work item and omits Look around now.
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "en"
+              ? "More actions"
+              : zhCN.agentTaskSidebar.moreActions,
+        }),
+      );
+      expect(
+        screen.getByRole("menuitem", {
+          name:
+            language === "en"
+              ? "New work item"
+              : zhCN.agentTaskSidebar.newWorkItem,
+        }),
+      ).toBeDisabled();
+      expect(
+        screen.queryByRole("menuitem", {
+          name:
+            language === "en"
+              ? "Look around now"
+              : zhCN.agentTaskSidebar.triggerLookAround,
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "uses conversation-archived copy without claiming assistant or memory is paused in an active assistant's archived side chat (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [],
+        lookAroundEnabled: true,
+        memoryUpdatedAt: null,
+        room: {
+          archived_at: "2026-12-12T08:00:00Z",
+          direct_peer_active: true,
+          direct_peer_archived: false,
+          side_chat_of_room_id: "room-dm-parent",
+        },
+        routines: [],
+        suggestions: [
+          {
+            id: "sug-side-chat",
+            summary: "Write restrictions still apply in archived side chat.",
+            title: "Side chat suggestion",
+          },
+        ],
+      });
+      renderPanel(runtime, { roomArchived: true });
+
+      const workItemsEmpty = await screen.findByTestId(
+        "agent-work-items-empty-state",
+      );
+      const expectedWorkBody =
+        language === "en"
+          ? "This conversation is archived and read-only. Restore this conversation first to add new work items."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx
+              .emptyArchivedConversationBody;
+      expect(workItemsEmpty).toHaveTextContent(expectedWorkBody);
+      expect(workItemsEmpty).not.toHaveTextContent(
+        language === "en"
+          ? "Restore this assistant"
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedAssistantBody.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+
+      const automationsPrompt = screen.getByTestId(
+        "agent-automations-empty-prompt",
+      );
+      expect(automationsPrompt).toHaveTextContent(
+        language === "en"
+          ? "Automations in this conversation are paused while it is archived. Restore this conversation first to set up new automations."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx
+              .automationsArchivedConversationEmptyPrompt,
+      );
+      expect(automationsPrompt).not.toHaveTextContent(
+        language === "en"
+          ? "Restore this assistant"
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.automationsArchivedAssistantEmptyPrompt.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+
+      // Active assistant's Tidy memory is NOT falsely reported as paused.
+      const tidyRow = screen.getByTestId("agent-tidy-memory-row");
+      expect(tidyRow).toHaveTextContent(
+        language === "en" ? "Auto" : zhCN.agentTaskSidebar.tidyMemoryAutoBadge,
+      );
+      expect(tidyRow).not.toHaveTextContent(
+        language === "en" ? "Paused" : zhCN.agentTaskSidebar.routinePaused,
+      );
+      expect(tidyRow).toHaveAttribute(
+        "title",
+        language === "en"
+          ? "Auto-consolidates working memory in the background (or when requested by the Agent)"
+          : zhCN.agentTaskSidebar.tidyMemoryNightly,
+      );
+
+      // Active assistant keeps its online dot while conversation write controls stay blocked.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("banner").querySelector(".rounded-full.ring-2"),
+        ).not.toBeNull(),
+      );
+      expect(
+        screen.queryByRole("button", {
+          name:
+            language === "en"
+              ? "New Automation"
+              : zhCN.agentTaskSidebar.newRoutine,
+        }),
+      ).toBeNull();
+      expect(screen.queryByTestId("agent-task-up-next-section")).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "en"
+              ? "More actions"
+              : zhCN.agentTaskSidebar.moreActions,
+        }),
+      );
+      expect(
+        screen.getByRole("menuitem", {
+          name:
+            language === "en"
+              ? "New work item"
+              : zhCN.agentTaskSidebar.newWorkItem,
+        }),
+      ).toBeDisabled();
+      expect(
+        screen.queryByRole("menuitem", {
+          name:
+            language === "en"
+              ? "Look around now"
+              : zhCN.agentTaskSidebar.triggerLookAround,
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "uses conversation-archived copy without prompting to restore an assistant in a deleted assistant's archived direct chat (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [],
+        memoryUpdatedAt: null,
+        room: {
+          archived_at: "2026-12-12T08:00:00Z",
+          direct_peer_active: false,
+          direct_peer_archived: false,
+        },
+        routines: [],
+      });
+      renderPanel(runtime, { roomArchived: true });
+
+      const workItemsEmpty = await screen.findByTestId(
+        "agent-work-items-empty-state",
+      );
+      expect(workItemsEmpty).toHaveTextContent(
+        language === "en"
+          ? "This conversation is archived and read-only. Restore this conversation first to add new work items."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx
+              .emptyArchivedConversationBody,
+      );
+      expect(workItemsEmpty).not.toHaveTextContent(
+        language === "en"
+          ? "Restore this assistant"
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedAssistantBody.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+
+      const automationsPrompt = screen.getByTestId(
+        "agent-automations-empty-prompt",
+      );
+      expect(automationsPrompt).toHaveTextContent(
+        language === "en"
+          ? "Automations in this conversation are paused while it is archived. Restore this conversation first to set up new automations."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx
+              .automationsArchivedConversationEmptyPrompt,
+      );
+
+      // Deleted assistant does not show an online status dot or archived-assistant memory copy.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("banner").querySelector(".rounded-full.ring-2"),
+        ).toBeNull(),
+      );
+      expect(screen.getByTestId("agent-tidy-memory-row")).not.toHaveAttribute(
+        "title",
+        language === "en"
+          ? "Paused while this assistant is archived. Click to view saved working memory."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.tidyMemoryArchivedHint,
+      );
+      expect(
+        screen.queryByRole("button", {
+          name:
+            language === "en"
+              ? "New Automation"
+              : zhCN.agentTaskSidebar.newRoutine,
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "shows archived read-only empty guidance for archived group Rooms (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [],
+        room: {
+          archived_at: "2026-12-12T08:00:00Z",
+          direct_peer: undefined,
+          direct_peer_active: undefined,
+          direct_peer_archived: false,
+          kind: "room",
+          name: "Planning",
+        },
+        routines: [],
+      });
+      renderPanel(runtime, { groupRoom: true, roomArchived: true });
+
+      const workItemsEmpty = await screen.findByTestId(
+        "agent-work-items-empty-state",
+      );
+      expect(workItemsEmpty).toHaveTextContent(
+        language === "en"
+          ? "This Room is archived and read-only. Restore this Room first to add new work items."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedRoomBody,
+      );
+
+      const automationsPrompt = screen.getByTestId(
+        "agent-automations-empty-prompt",
+      );
+      expect(automationsPrompt).toHaveTextContent(
+        language === "en"
+          ? "Automations are paused while this Room is archived. Restore this Room first to set up new automations."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx
+              .automationsArchivedRoomEmptyPrompt,
+      );
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "keeps historical work items and automations viewable on archived assistants while showing automations as paused (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const historicalItem = makeItem({
+        description: "Historical verification report.",
+        id: "wi-archived-history",
+        number: 42,
+        resolution: "completed",
+        state: "resolved",
+        title: "Compile quarterly recap",
+      });
+      const historicalRoutine: TeamHubRoutine = {
+        cadence: {
+          hour: 17,
+          kind: "weekly",
+          minute: 0,
+          timezone: "UTC",
+          weekdays: ["friday"],
+        },
+        created_at: "2026-12-01T00:00:00Z",
+        created_by_actor_id: HUMAN_ID,
+        enabled: true,
+        id: "routine-archived-history",
+        instruction: "Send weekly progress recap",
+        mention_actor_id: AGENT_ID,
+        name: "Friday progress digest",
+        next_run_at: "2026-12-25T17:00:00Z",
+        revision: 1,
+        room_id: ROOM_ID,
+        updated_at: "2026-12-01T00:00:00Z",
+      };
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [historicalItem],
+        memoryUpdatedAt: "2026-12-10T08:30:00Z",
+        room: {
+          direct_peer_active: false,
+          direct_peer_archived: true,
+        },
+        routines: [historicalRoutine],
+      });
+      renderPanel(runtime, { roomArchived: true });
+
+      const itemRow = await screen.findByTestId(
+        "agent-task-row-wi-archived-history",
+      );
+      expect(itemRow).toBeVisible();
+      expect(itemRow).toHaveTextContent("Compile quarterly recap");
+
+      // Historical routine stays visible, shows Paused even when enabled=true, and cannot be toggled/edited.
+      const routineRow = await screen.findByTestId(
+        "agent-routine-row-routine-archived-history",
+      );
+      expect(routineRow).toHaveTextContent("Friday progress digest");
+      expect(routineRow).toHaveTextContent(
+        language === "en" ? "Paused" : zhCN.agentTaskSidebar.routinePaused,
+      );
+      expect(
+        within(routineRow).queryByRole("button", {
+          name:
+            language === "en" ? "Pause" : zhCN.agentTaskSidebar.routinePause,
+        }),
+      ).toBeNull();
+      expect(within(routineRow).getByRole("button")).toBeDisabled();
+
+      // Tidy memory preserves its historical Updated timestamp.
+      const tidyRow = screen.getByTestId("agent-tidy-memory-row");
+      expect(tidyRow).not.toHaveTextContent(
+        language === "en" ? "Auto" : zhCN.agentTaskSidebar.tidyMemoryAutoBadge,
+      );
+
+      // Historical work item detail remains viewable on click.
+      fireEvent.click(within(itemRow).getByRole("button", { name: /#42/ }));
+      const detail = await screen.findByTestId("agent-task-item-detail");
+      expect(
+        within(detail).getByText("Historical verification report."),
+      ).toBeVisible();
+    },
+  );
+
+  it.each(["en", "zh-CN"] as const)(
+    "updates guidance, subtitle, and triggers immediately when an archived assistant is restored (%s) (#1972)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        decisions: [],
+        items: [],
+        lookAroundEnabled: true,
+        memoryUpdatedAt: null,
+        room: {
+          direct_peer_active: false,
+          direct_peer_archived: true,
+        },
+        routines: [],
+        suggestions: [
+          {
+            id: "sug-restored",
+            summary: "Ready after restore.",
+            title: "Follow up on launch checklist",
+          },
+        ],
+      });
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [],
+      }));
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const onOpenAgentSettings =
+        vi.fn<(tab?: AgentSettingsDestination) => void>();
+      const renderTree = (roomArchived: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <AgentTaskSidebarPanel
+                agentActor={AGENT_ACTOR}
+                currentActorId={HUMAN_ID}
+                isDirectRoom
+                mentionOptions={[AGENT_ACTOR]}
+                onOpenAgentSettings={onOpenAgentSettings}
+                roomArchived={roomArchived}
+                roomId={ROOM_ID}
+                roomName="Codex"
+                tenantId={TENANT_ID}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+
+      const { rerender } = render(renderTree(true));
+
+      const archivedSubtitle =
+        language === "en" ? "Archived" : zhCN.chat.roomArchived;
+      expect(await screen.findByTitle(archivedSubtitle)).toHaveTextContent(
+        archivedSubtitle,
+      );
+      const archivedWorkItemsEmpty = await screen.findByTestId(
+        "agent-work-items-empty-state",
+      );
+      await waitFor(() =>
+        expect(archivedWorkItemsEmpty).toHaveTextContent(
+          language === "en"
+            ? "Restore this assistant first to assign new tasks."
+            : archivedZhCN.agentTaskSidebarArchivedLingerx.emptyArchivedAssistantBody.replace(
+                "{name}",
+                "Codex",
+              ),
+        ),
+      );
+      expect(
+        screen.getByTestId("agent-automations-empty-prompt"),
+      ).toHaveTextContent(
+        language === "en"
+          ? "Restore this assistant first to set up new automations."
+          : archivedZhCN.agentTaskSidebarArchivedLingerx.automationsArchivedAssistantEmptyPrompt.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+      expect(screen.queryByTestId("agent-task-up-next-section")).toBeNull();
+
+      // Simulate immediate restore (roomArchived flips true -> false on the same panel instance).
+      rerender(renderTree(false));
+
+      expect(screen.queryByTitle(archivedSubtitle)).toBeNull();
+      expect(await screen.findByTitle("Online")).toHaveTextContent("Online");
+      expect(
+        screen.getByRole("banner").querySelector(".rounded-full.ring-2"),
+      ).not.toBeNull();
+      expect(
+        await screen.findByTestId("agent-work-items-empty-state"),
+      ).toHaveTextContent(
+        language === "en"
+          ? "When Codex takes on work or you add an item, it shows up here."
+          : zhCN.agentTaskSidebar.emptyNoItemsBody.replace("{name}", "Codex"),
+      );
+      expect(
+        screen.getByTestId("agent-automations-empty-prompt"),
+      ).toHaveTextContent(
+        language === "en"
+          ? "Ask Codex in chat to run something on a schedule or when something happens."
+          : zhCN.agentTaskSidebar.automationsEmptyPrompt.replace(
+              "{name}",
+              "Codex",
+            ),
+      );
+      expect(screen.getByTestId("agent-tidy-memory-row")).toHaveTextContent(
+        language === "en" ? "Auto" : zhCN.agentTaskSidebar.tidyMemoryAutoBadge,
+      );
+      expect(
+        screen.getByRole("button", {
+          name:
+            language === "en"
+              ? "New Automation"
+              : zhCN.agentTaskSidebar.newRoutine,
+        }),
+      ).toBeVisible();
+      expect(
+        await screen.findByTestId("agent-task-up-next-section"),
+      ).toHaveTextContent("Follow up on launch checklist");
+    },
+  );
+
+  it("resets open work-item and automation dialog state on active -> archived -> restored transitions (#1972)", async () => {
+    const editableRoutine: TeamHubRoutine = {
+      cadence: {
+        hour: 9,
+        kind: "daily",
+        minute: 0,
+        timezone: "UTC",
+      },
+      created_at: "2026-12-01T00:00:00Z",
+      created_by_actor_id: HUMAN_ID,
+      enabled: true,
+      id: "routine-editable",
+      instruction: "Morning digest",
+      mention_actor_id: AGENT_ID,
+      name: "Morning digest",
+      next_run_at: "2026-12-13T09:00:00Z",
+      revision: 1,
+      room_id: ROOM_ID,
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+    const { runtime } = setupRuntime({
+      decisions: [],
+      items: [],
+      room: {
+        direct_peer_active: true,
+        direct_peer_archived: false,
+      },
+      routines: [editableRoutine],
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const renderTree = (roomArchived: boolean) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <AgentTaskSidebarPanel
+              agentActor={AGENT_ACTOR}
+              currentActorId={HUMAN_ID}
+              isDirectRoom
+              mentionOptions={[AGENT_ACTOR]}
+              roomArchived={roomArchived}
+              roomId={ROOM_ID}
+              roomName="Codex"
+              tenantId={TENANT_ID}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(renderTree(false));
+    await screen.findByTestId("agent-routine-row-routine-editable");
+
+    // 1. Open WorkItemCreateDialog -> archive -> restore -> stays closed.
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "New work item" }));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    rerender(renderTree(true));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    rerender(renderTree(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 2. Open new RoutineDialog -> archive -> restore -> stays closed.
+    fireEvent.click(screen.getByRole("button", { name: "New Automation" }));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    rerender(renderTree(true));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    rerender(renderTree(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 3. Open edit RoutineDialog on an existing routine -> archive -> restore -> stays closed.
+    const routineRow = await screen.findByTestId(
+      "agent-routine-row-routine-editable",
+    );
+    fireEvent.click(within(routineRow).getAllByRole("button")[0]!);
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    rerender(renderTree(true));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    rerender(renderTree(false));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

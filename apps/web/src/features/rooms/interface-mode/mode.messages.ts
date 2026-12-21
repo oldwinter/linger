@@ -5,6 +5,12 @@ export const modeMessages = defineMessages("interfaceMode", {
   mode: "Interface mode",
   simple: "Simple mode",
   expert: "Expert mode",
+  gateway: "Gateway mode",
+  gatewayBusyTitle: "Switch to Gateway Mode while tasks are active?",
+  gatewayBusyDescription:
+    "Full LingerX services will pause and {count} active task or session will be interrupted. Installed local models and the Unified Gateway will stay running.",
+  gatewayBusyConfirm: "Switch to Gateway Mode",
+  gatewayEnterFailed: "Could not switch to Gateway Mode.",
   deviceOnly: "Applies to this account on this device.",
   explore: "Explore the full workspace",
   preview: "Preview Expert mode",

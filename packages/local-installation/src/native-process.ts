@@ -130,7 +130,10 @@ async function stored(
   name: NativeService,
 ): Promise<Lease | undefined> {
   const text = await readPrivate(paths(root, name).record);
-  if (!text) return;
+  if (text === undefined) return;
+  if (text.trim().length === 0) {
+    throw new Error("Invalid native process identity record");
+  }
   const record = JSON.parse(text) as Lease;
   if (
     record.schemaVersion !== 1 ||

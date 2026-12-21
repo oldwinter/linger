@@ -13,9 +13,18 @@ func TestEnsureExtractedIsDeterministicAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureExtracted first call: %v", err)
 	}
-	mainPy := filepath.Join(dir1, "localmodels_multimodal", "__main__.py")
-	if info, statErr := os.Stat(mainPy); statErr != nil || info.IsDir() {
-		t.Fatalf("expected __main__.py at %s, err=%v", mainPy, statErr)
+	for _, rel := range []string{
+		filepath.Join("localmodels_multimodal", "__main__.py"),
+		filepath.Join("localmodels_multimodal", "catalog_audio.py"),
+		filepath.Join("localmodels_multimodal", "workers", "__init__.py"),
+		filepath.Join("localmodels_multimodal", "workers", "_audio_http.py"),
+		filepath.Join("localmodels_multimodal", "workers", "sherpa_audio_server.py"),
+		filepath.Join("localmodels_multimodal", "workers", "mlx_audio_server.py"),
+	} {
+		full := filepath.Join(dir1, rel)
+		if info, statErr := os.Stat(full); statErr != nil || info.IsDir() {
+			t.Fatalf("expected embedded file at %s, err=%v", full, statErr)
+		}
 	}
 	for _, rel := range []string{
 		filepath.Join("localmodels_multimodal", "catalog_onnx.py"),

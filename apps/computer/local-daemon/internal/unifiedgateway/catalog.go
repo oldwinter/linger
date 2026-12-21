@@ -2,14 +2,35 @@ package unifiedgateway
 
 import (
 	"context"
+	"slices"
 	"strings"
 )
 
+// Canonical model capability identifiers surfaced on /v1/models and control.sock.
+const (
+	CapabilityChat               = "chat"
+	CapabilityVision             = "vision"
+	CapabilityReasoning          = "reasoning"
+	CapabilityEmbedding          = "embedding"
+	CapabilityAudioTranscription = "audio_transcription"
+	CapabilityAudioSpeech        = "audio_speech"
+)
+
+// Canonical model kinds grouped by serving protocol.
+const (
+	ModelKindLLM                = "llm"
+	ModelKindEmbedding          = "embedding"
+	ModelKindAudioTranscription = "audio_transcription"
+	ModelKindAudioSpeech        = "audio_speech"
+)
+
 // ModelInfo describes one locally installed model surfaced by the Daemon's
-// localmodels library or pluggable backend (such as oMLX).
+// localmodels library, pluggable backends (such as oMLX), or speech/TTS libraries.
 type ModelInfo struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
+	Kind            string   `json:"kind,omitempty"`
+	Capabilities    []string `json:"capabilities,omitempty"`
 	PiModel         string   `json:"pi_model"`
 	State           string   `json:"state"` // loaded, idle, loading, downloading, failed, absent
 	Engine          string   `json:"engine,omitempty"`
@@ -17,13 +38,93 @@ type ModelInfo struct {
 	ServedModel     string   `json:"-"`
 	APIKey          string   `json:"-"`
 	ContextTokens   uint64   `json:"context_tokens,omitempty"`
+	SizeBytes       uint64   `json:"size_bytes,omitempty"`
+	VRAMBytes       uint64   `json:"vram_bytes,omitempty"`
 	Vision          bool     `json:"vision"`
 	Reasoning       bool     `json:"reasoning"`
 	Efforts         []string `json:"efforts,omitempty"`
 	DefaultEffort   string   `json:"default_effort,omitempty"`
 	ThinkingControl string   `json:"-"`
+	Voices          []string `json:"voices,omitempty"`
+	DefaultVoice    string   `json:"default_voice,omitempty"`
 	MaxConcurrency  int      `json:"max_concurrency"`
 	Installed       bool     `json:"installed"`
+}
+
+// EffectiveKind returns the normalized model kind, defaulting to llm for
+// backwards compatibility with Phase 1 catalog fixtures.
+func (m ModelInfo) EffectiveKind() string {
+	switch strings.ToLower(strings.TrimSpace(m.Kind)) {
+	case ModelKindEmbedding:
+		return ModelKindEmbedding
+	case ModelKindAudioTranscription:
+		return ModelKindAudioTranscription
+	case ModelKindAudioSpeech:
+		return ModelKindAudioSpeech
+	default:
+		if slices.Contains(m.Capabilities, CapabilityEmbedding) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindEmbedding
+		}
+		if slices.Contains(m.Capabilities, CapabilityAudioTranscription) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindAudioTranscription
+		}
+		if slices.Contains(m.Capabilities, CapabilityAudioSpeech) && !slices.Contains(m.Capabilities, CapabilityChat) {
+			return ModelKindAudioSpeech
+		}
+		return ModelKindLLM
+	}
+}
+
+// EffectiveCapabilities returns the canonical deduplicated capability tags for m.
+func (m ModelInfo) EffectiveCapabilities() []string {
+	var out []string
+	add := func(capName string) {
+		c := strings.ToLower(strings.TrimSpace(capName))
+		if c == "" {
+			return
+		}
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	if len(m.Capabilities) > 0 {
+		for _, c := range m.Capabilities {
+			add(c)
+		}
+		if m.Vision {
+			add(CapabilityVision)
+		}
+		if m.Reasoning {
+			add(CapabilityReasoning)
+		}
+		return out
+	}
+	switch m.EffectiveKind() {
+	case ModelKindEmbedding:
+		add(CapabilityEmbedding)
+	case ModelKindAudioTranscription:
+		add(CapabilityAudioTranscription)
+	case ModelKindAudioSpeech:
+		add(CapabilityAudioSpeech)
+	default:
+		add(CapabilityChat)
+		if m.Vision {
+			add(CapabilityVision)
+		}
+		if m.Reasoning {
+			add(CapabilityReasoning)
+		}
+	}
+	return out
+}
+
+// HasCapability reports whether the model declares the given canonical capability.
+func (m ModelInfo) HasCapability(capability string) bool {
+	target := strings.ToLower(strings.TrimSpace(capability))
+	if target == "" {
+		return false
+	}
+	return slices.Contains(m.EffectiveCapabilities(), target)
 }
 
 // EffectiveMaxConcurrency guarantees every model has a safe positive bound.
@@ -45,6 +146,80 @@ type ModelCatalog interface {
 	ResolveModel(ctx context.Context, requestedID string) (ModelInfo, bool)
 	EnsureLoaded(ctx context.Context, modelID string) error
 	AcquireLease(piModel string) (release func(), ok bool)
+}
+
+// ModelLifecycleController is an optional interface implemented by catalogs
+// that support explicit owner-initiated load/unload actions over control.sock
+// (used by the standalone Gateway Console with zero TeamHub dependency).
+type ModelLifecycleController interface {
+	LoadModel(ctx context.Context, modelID string) error
+	UnloadModel(ctx context.Context, modelID string) error
+}
+
+// SpeechTranscribeInput holds validated audio transcription parameters passed
+// to the Daemon's local SpeechLibrary adapter.
+type SpeechTranscribeInput struct {
+	ModelID  string
+	Language string
+	Prompt   string
+	Audio    []byte
+	Filename string
+}
+
+// SpeechTranscribeOutput holds the structured transcript returned by the local
+// speech sidecar.
+type SpeechTranscribeOutput struct {
+	Text     string
+	Language string
+	Duration *float64
+	Model    string
+}
+
+// SpeechProvider is a narrow interface bridging local ASR models (SpeechLibrary)
+// into Unified Gateway's /v1/audio/transcriptions endpoint and model catalog.
+type SpeechProvider interface {
+	ListSpeechModels(ctx context.Context) []ModelInfo
+	Transcribe(ctx context.Context, req SpeechTranscribeInput) (SpeechTranscribeOutput, error)
+	LoadModel(ctx context.Context, modelID string) error
+	UnloadModel(ctx context.Context, modelID string) error
+}
+
+// TTSSynthesizeInput holds validated text-to-speech synthesis parameters passed
+// to the Daemon's local TtsLibrary adapter.
+type TTSSynthesizeInput struct {
+	ModelID        string
+	Input          string
+	Voice          string
+	ResponseFormat string // "wav" or "pcm"
+	Speed          *float64
+}
+
+// TTSSynthesizeOutput holds synthesized audio bytes returned by the local TTS
+// sidecar for non-streaming requests.
+type TTSSynthesizeOutput struct {
+	Audio       []byte
+	ContentType string
+	SampleRate  uint64
+	Model       string
+	Voice       string
+}
+
+// TTSStreamChunkMeta carries sample rate and voice metadata before the first
+// streamed PCM chunk is written to the HTTP client.
+type TTSStreamChunkMeta struct {
+	SampleRate uint64
+	Model      string
+	Voice      string
+}
+
+// TTSProvider is a narrow interface bridging local TTS models (TtsLibrary)
+// into Unified Gateway's /v1/audio/speech endpoint and model catalog.
+type TTSProvider interface {
+	ListTTSModels(ctx context.Context) []ModelInfo
+	Synthesize(ctx context.Context, req TTSSynthesizeInput) (TTSSynthesizeOutput, error)
+	SynthesizeStream(ctx context.Context, req TTSSynthesizeInput, onChunk func(meta TTSStreamChunkMeta, pcm []byte) error) (uint64, error)
+	LoadModel(ctx context.Context, modelID string) error
+	UnloadModel(ctx context.Context, modelID string) error
 }
 
 func isValidCatalogModel(m ModelInfo) bool {

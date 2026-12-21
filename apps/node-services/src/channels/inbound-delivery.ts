@@ -4,10 +4,15 @@ import {
   matchQuotedRoomMessage,
   type PendingCardState,
 } from "@linger/service-kit/channel-bridge";
-import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
-import type { OutboundRunnerState } from "./outbound-delivery.js";
+import {
+  acknowledgeRunCommandReplay,
+  handleRunCommand,
+  parseRunCommand,
+  type CommandRunner,
+  type CommandContext,
+} from "./inbound-commands-lingerx.js";
 import {
   matchesPendingCardTarget,
   readPendingCardOriginMeta,
@@ -32,27 +37,19 @@ import {
   hasUncommittedQuestionDelivery,
   isPendingCardSuperseded,
 } from "./supervisor-room-state.js";
-import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 const MAX_INBOUND_ATTACHMENTS = 5;
 export const MAX_INBOUND_INTENTS = 100;
 
-export interface InboundDeliveryRunner extends OutboundRunnerState {
-  readonly controller: AbortController;
+export interface InboundDeliveryRunner extends CommandRunner {
   readonly handledCardExternalIds: Set<string>;
   readonly inboundIntents: Map<string, BoundInboundIntent>;
-  readonly persistedInboundIntentIds: Set<string>;
-  ownerExternalId?: string | undefined;
   initialOutboundSynced: boolean;
 }
 
-export interface InboundDeliveryContext {
-  readonly teamHub: ChannelsTeamHubClient;
-  readonly logger: JsonLogger;
-  readonly drainOutbound: () => Promise<void>;
+export interface InboundDeliveryContext extends CommandContext {
   readonly resetRunnerForRoomSwitch: (newRoomId: string) => void;
   readonly rememberHandledCard: (externalId: string) => void;
-  readonly sendNotice: (text: string) => Promise<void>;
   readonly setTypingBestEffort: (active: boolean) => void;
   readonly tryHandleEmojiReaction?: (
     msg: InboundChannelMessage,
@@ -278,6 +275,30 @@ export async function handleInboundChannelMessage(
 ): Promise<boolean> {
   if (runner.handledCardExternalIds.has(msg.externalId)) {
     return false;
+  }
+  const bound = runner.inboundIntents.get(msg.externalId);
+  if (bound?.kind === "command")
+    return acknowledgeRunCommandReplay(runner, msg, ctx);
+  if (runner.pendingCommandIds?.has(msg.externalId)) return false;
+  if (!bound) {
+    const command = parseRunCommand(msg, runner);
+    if (command) {
+      return handleRunCommand(runner, msg, ctx, command, async (cursor) => {
+        // Stage the bounded snapshot without evicting a committed entry on failure.
+        const intent = { kind: "command" } as const;
+        const entries = serializeInboundIntents(runner.inboundIntents);
+        entries.push({ externalId: msg.externalId, intent });
+        const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+          touch_inbound: true,
+          adapter_state_patch: {
+            ...cursor,
+            inbound_intents: entries.slice(-MAX_INBOUND_INTENTS),
+          },
+        });
+        if (saved) rememberInboundIntent(runner, msg.externalId, intent, true);
+        return saved;
+      });
+    }
   }
   // P1-1: Commit any already-sent next question step from WAL BEFORE evaluating
   // new plain-text input so a failed final write on Q1 -> Q2 can never mis-bind

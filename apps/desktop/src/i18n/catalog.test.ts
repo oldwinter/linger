@@ -6,6 +6,7 @@ import type { Message, MessageSource } from "@linger/service-kit/messages";
 import { describe, expect, it } from "vitest";
 
 import { dialogMessages } from "../main/dialogs.messages.js";
+import { gatewayMessages } from "../shell/gateway.messages.js";
 import { hudIslandMessages } from "../shell/hud-island.messages.js";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -237,6 +238,7 @@ describe("desktop message catalogs", () => {
 // A page names its messages in markup and script; a name the page's
 // namespace lacks would show as the bare name.
 describe.each([
+  ["gateway.html", gatewayMessages],
   ["hud-island.html", hudIslandMessages],
   ["mobile-companion.html", mobileCompanionMessages],
   ["setup.html", setupMessages],

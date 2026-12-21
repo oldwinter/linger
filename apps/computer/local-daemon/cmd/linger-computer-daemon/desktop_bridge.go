@@ -325,6 +325,7 @@ type desktopBridge struct {
 	onInterruptForUpdate     func(reason string)
 	onAirgapSet              func(enabled bool, source string) error
 	onModuleSet              func(module string, enabled bool) error
+	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
 	statusSource             desktopStatusSource
 	shutdown                 func(reason string)
@@ -972,6 +973,9 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		return false
 	case "module.set":
 		b.handleModuleSetLine(client, line)
+		return false
+	case "daemon_mode.set":
+		b.handleDaemonModeSetLine(client, line)
 		return false
 	default:
 		b.mu.Unlock()

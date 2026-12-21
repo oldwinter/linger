@@ -9,7 +9,10 @@ import {
   type CredentialVaultIpcTarget,
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
-import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import {
+  registerResourceManagerIpcHandlers,
+  type ResourceSnapshotObserver,
+} from "./desktop-ipc-resource-manager.js";
 import { registerStorageManagerIpcHandlers } from "./desktop-ipc-storage-manager.js";
 import { registerUnifiedGatewayIpcHandlers } from "./desktop-ipc-unified-gateway.js";
 import type { FileOrganizerBridge } from "./file-organizer.js";
@@ -102,6 +105,11 @@ export function registerLocalVaultsIpcHandlers(
   host: DesktopLocalVaultsIpcHost | undefined,
   getWebContents?: () => unknown,
   getSafeStorage?: () => SafeStorageBackend,
+  handleMainOrGateway: (
+    channel: string,
+    handler: (...args: unknown[]) => unknown,
+  ) => void = handleMainFrame,
+  onResourceSnapshot?: ResourceSnapshotObserver,
 ): () => void {
   if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
@@ -220,9 +228,10 @@ export function registerLocalVaultsIpcHandlers(
     getWebContents,
   );
   const disposeResources = registerResourceManagerIpcHandlers(
-    handleMainFrame,
+    handleMainOrGateway,
     rejectForbiddenKeys,
     host.resourceManager,
+    onResourceSnapshot,
   );
   const disposeStorageManager = registerStorageManagerIpcHandlers(
     handleMainFrame,
@@ -230,7 +239,7 @@ export function registerLocalVaultsIpcHandlers(
     host.storageManager,
   );
   const disposeUnifiedGateway = registerUnifiedGatewayIpcHandlers(
-    handleMainFrame,
+    handleMainOrGateway,
     rejectForbiddenKeys,
     host.unifiedGateway,
   );

@@ -26,12 +26,12 @@ const (
 )
 
 func embeddedPythonFiles() ([]string, error) {
-	var paths []string
+	paths := make([]string, 0, 16)
 	err := fs.WalkDir(pythonFS, "localmodels_multimodal", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || !strings.HasSuffix(rel, ".py") {
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".py") {
 			return nil
 		}
 		paths = append(paths, rel)

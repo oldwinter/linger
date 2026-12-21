@@ -14,24 +14,54 @@ export const storageManagerMessages = defineMessages("storageManager", {
   cachedTag: "Cached",
   diskFreeOfTotal: "{free} free of {total}",
   totalLingerFootprint: "{size} used by LingerX",
+  physicalDiskLabel: "On this computer",
   libraryFootprintWeb: "{size} across {count} files",
   webModeBadge: "Web view",
   daemonOnlineLabel: "Local service ready",
+  daemonScanningLabel: "Scanning local storage…",
+  daemonErrorLabel: "Local scan unavailable",
   daemonOfflineLabel: "Local helper service offline",
   daemonOfflineNotice:
-    "The local helper service is offline. Preview caches, archived logs, and Library Trash can still be managed here.",
+    "The local helper service is offline. Archived logs, stale installers, and Library Trash can still be managed here.",
   webModeNotice:
-    "You are viewing Library storage from a web browser. Local preview caches, logs, and helper folders are available in the LingerX desktop app.",
+    "You are viewing Library storage from a web browser. Local logs, update archives, and helper folders are available in the LingerX desktop app.",
+  partialScanNotice:
+    "Some folders reached the scan limit, so totals may be slightly undercounted.",
 
-  // 6-bucket attribution bar & legend (zero developer jargon in Simple mode)
+  // Per-source error banners (P2-2 & P2-3: shown even when stale cache exists)
+  tenantSourceErrorTitle: "Could not load Library storage totals",
+  tenantRefreshErrorTitle:
+    "Could not refresh Library totals — showing last loaded data",
+  desktopSourceErrorTitle: "Could not scan local folders on this computer",
+  desktopRefreshErrorTitle:
+    "Could not refresh local folder scan — showing last scanned data",
+  sourceRetry: "Retry",
+
+  // Pure Web standalone database reference note (P1-6: never added to logical total)
+  standaloneDatabaseSimple:
+    "Total app data store: {size} (already includes active files above; shown for reference)",
+  standaloneDatabaseExpert:
+    "Total database size: {size} (already includes active files above; not added twice)",
+
+  // Logical Library & Trash summary strip (P1-5: separated cleanly from physical disk total)
+  logicalStripTitle: "Library & Trash (Logical)",
+  logicalActiveSummary: "{count} active files · {size} deduplicated",
+  logicalScopeSplit: "Mine {owned} · Shared/Helpers {shared}",
+  logicalTrashSummary: "Trash: {count} files · {size} reclaimable",
+  logicalTrashEmpty: "Trash is empty",
+  logicalPhysicalNote:
+    "Already included in the on-device file store above; never double-counted.",
+
+  // Physical 5-bucket bar + reclaimable callout (zero developer jargon in Simple mode)
   breakdownBarAria: "Storage usage breakdown by category",
   bucketLibrary: "Library files & attachments",
   bucketAssistants: "Helper workspaces & cache",
   bucketModels: "Local models & voice packs",
   bucketDatabaseSimple: "App data & backups",
   bucketDatabaseExpert: "Database & upgrade backups",
-  bucketLogsPreviews: "Logs & preview cache",
+  bucketLogsPreviews: "Logs & local copies",
   bucketReclaimable: "Safe to free",
+  bucketReclaimableHint: "Caches above + Trash",
   manageModelsLink: "Manage models →",
   bucketHoverSummary: "{label}: {size} ({pct}%)",
 
@@ -44,7 +74,8 @@ export const storageManagerMessages = defineMessages("storageManager", {
   // One-click Safe Cleanup
   cleanupTitle: "One-click safe cleanup",
   cleanupSubtitle:
-    "Select temporary caches or Library Trash to free space safely. Active helper runs and your documents are never removed.",
+    "Select temporary caches or Library Trash to free space safely. Active helper runs, locally opened editable copies, and your documents are never removed.",
+  cleanupLoadingSubtitle: "Scanning temporary caches and Library Trash…",
   cleanupNothingReclaimable:
     "Everything looks tidy — no temporary caches or trashed files need cleaning right now.",
   cleanupSelectedSummary: "Selected: ~{size}",
@@ -61,12 +92,12 @@ export const storageManagerMessages = defineMessages("storageManager", {
   cleanupTrashCount: "{count} in Trash",
 
   // Cleanup category labels & descriptions (Simple-safe, zero dev jargon)
-  catPreviewCachesTitle: "File preview caches",
+  catPreviewCachesTitle: "Opened document copies",
   catPreviewCachesDesc:
-    "Temporary previews generated when opening documents or exported folders. Rebuilt automatically when needed.",
+    "Protected because externally opened documents or folders may contain local edits.",
   catLogsUpdatesTitle: "Archived logs & old installers",
   catLogsUpdatesDesc:
-    "Past diagnostic log archives and completed update installers. Current logs and active downloads stay untouched.",
+    "Past diagnostic log archives and expired update installers. Current logs, active downloads, and pending updates stay protected.",
   catRuntimeHomesTitle: "Idle helper caches",
   catRuntimeHomesDesc:
     "Unused isolated helper runtime caches. Any helper that is currently running stays locked and untouched.",
@@ -75,31 +106,54 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Temporary scratch files left behind after completed runs. Running tasks are never affected.",
   catStaleCachesTitle: "Temporary tool caches",
   catStaleCachesDesc:
-    "Temporary tool catalogs and empty leftover working folders. User files and active workspaces are never removed.",
+    "Expired built-in tool caches. Active tools and helper working folders are never removed.",
   catLibraryTrashTitle: "Empty Library Trash",
   catLibraryTrashDesc:
     "Permanently erase trashed Library documents and reclaim their stored files. This action cannot be undone.",
 
-  // Cleanup confirmation dialog
+  // Cleanup confirmation dialog (P0-2 frozen snapshot + drift protection)
   confirmCleanupTitle: "Confirm safe cleanup",
   confirmCleanupBody:
     "LingerX will safely clean {count} selected categories and free an estimated {size}.",
   confirmCleanupTrashWarning:
     "Emptying Library Trash permanently erases {count} trashed documents and cannot be undone.",
+  confirmCleanupDriftWarning:
+    "Library Trash or workspace contents changed while this dialog was open. Close this dialog and review the latest list before confirming.",
   confirmCleanupCancel: "Cancel",
   confirmCleanupProceed: "Clean now",
 
-  // Before/After comparison receipt
+  // Before/After comparison receipt (P1-3 confirmed freed bytes + P1-4 per-category breakdown)
   receiptTitle: "Cleanup complete",
   receiptTitlePartial: "Cleanup completed with notes",
-  receiptBeforeAfter: "Before {before} → After {after} · Freed {freed}",
+  receiptTitleFailed: "Cleanup failed",
+  receiptBeforeAfter:
+    "Confirmed freed {freed} (Storage total {before} → {after})",
+  receiptConfirmedOnly: "Confirmed freed {freed}",
+  receiptIncompleteNote:
+    "One or more folders hit the scan limit; totals before/after may be partial.",
   receiptCleanedCount: "{count} items cleaned",
   receiptSkippedActive:
     "{count} active or protected items were safely skipped.",
+  receiptSkippedOrdinary: "{count} additional items were skipped.",
   receiptDaemonOfflineSkipped:
     "Helper cache cleanup was skipped because the local helper service is offline.",
+  receiptDaemonOutdated:
+    "Temporary tool cache cleanup was skipped because the background service needs a restart to finish updating.",
+  receiptDaemonUnknown:
+    "The local helper service timed out or disconnected mid-cleanup. Refresh to verify actual freed space.",
+  receiptLocalUnknown:
+    "Cleanup was submitted, but the local app connection timed out or dropped before returning a result. Click Refresh to verify actual freed space.",
+  receiptTrashUnknown:
+    "Empty Library Trash was submitted, but the connection timed out or dropped before a reply arrived. Click Refresh to verify whether Trash was cleared.",
   receiptTrashConflict:
     "Library Trash changed just before cleanup. Latest totals have been refreshed — review and confirm again if you still want to empty Trash.",
+  receiptRefreshFailed:
+    "Cleanup finished, but refreshing the latest storage totals failed. Click Refresh to check current usage.",
+  receiptStatusSucceeded: "Cleaned",
+  receiptStatusPartial: "Partial",
+  receiptStatusSkipped: "Skipped",
+  receiptStatusFailed: "Failed",
+  receiptStatusUnknown: "Result unknown",
   receiptDismiss: "Dismiss",
 
   // Large files & by-helper breakdown
@@ -109,6 +163,9 @@ export const storageManagerMessages = defineMessages("storageManager", {
   largeFilesEmptyTitle: "No active files yet",
   largeFilesEmptyBody:
     "Documents and attachments you or your helpers save in Library will appear here ranked by size.",
+  largeFilesLoadErrorTitle: "Could not load large files",
+  largeFilesLoadErrorBody:
+    "Library storage details could not be fetched right now. Try refreshing.",
   largeFilesSelectAria: "Select {title}",
   largeFilesReadOnlyHint: "View-only",
   largeFilesScopeOwned: "My file",
@@ -120,9 +177,12 @@ export const storageManagerMessages = defineMessages("storageManager", {
   largeFilesMovedToast: "Moved {count} files to Library Trash.",
   largeFilesPartialFailToast:
     "Moved {succeeded} files to Trash; {failed} could not be moved.",
+  largeFilesErrorToast: "Could not move files to Trash: {reason}",
   largeFilesNonOwnerTitle: "Move shared files to Trash?",
   largeFilesNonOwnerBody:
     "{count} selected file(s) belong to someone else. Only the owner can restore them from Trash later.",
+  largeFilesNonOwnerDriftWarning:
+    "One or more selected files changed while this confirmation was open. Close and review the latest list before continuing.",
   largeFilesNonOwnerConfirm: "Move to Trash",
 
   byOwnerTitle: "Usage by person & helper",
@@ -143,10 +203,16 @@ export const storageManagerMessages = defineMessages("storageManager", {
     "Full folder paths, item counts, active locks, and quick folder access.",
   localDetailsEmpty:
     "Local folder statistics are only available inside the LingerX desktop app.",
+  localDetailsLoadError:
+    "Could not read local folder usage on this computer. Try scanning again.",
   localEntryOpenFolder: "Open folder",
   localEntryOpenFailed: "Could not open folder: {reason}",
   localEntryNotCreated: "Not created yet",
   localEntryProtectedBadge: "Protected",
+  localEntryEditableProtectedNote:
+    "Contains locally opened or editable document copies — protected from automatic cleanup.",
+  localEntryWorktreesProtectedNote:
+    "Helper working folders are excluded from automatic cleanup to protect unsaved edits.",
   localEntryActiveBadge: "{count} active",
   localEntryReclaimableBadge: "{size} reclaimable",
   localEntryFilesCount: "{count} files",
@@ -174,8 +240,9 @@ export const storageManagerMessages = defineMessages("storageManager", {
   dirLocalSpeechExpert: "Local speech packs (local-speech)",
   dirLocalTtsSimple: "Local voice packs",
   dirLocalTtsExpert: "Local voice packs (local-tts)",
-  dirPreviewCachesSimple: "File preview caches",
-  dirPreviewCachesExpert: "Preview caches (artifact-files / artifact-folders)",
+  dirPreviewCachesSimple: "Opened document copies",
+  dirPreviewCachesExpert:
+    "Opened document copies (artifact-files / artifact-folders)",
   dirLogsUpdatesSimple: "Logs & update downloads",
   dirLogsUpdatesExpert: "Logs & updates (logs / updates / downloads)",
   dirUserWorkspaceSimple: "Default LingerX workspace",

@@ -43,8 +43,10 @@ class EngineSpec:
     description: str = ""
     supported_platforms: Tuple[str, ...] = APPLE_SILICON_PLATFORMS
     packages: Tuple[str, ...] = ()
+    extra_packages: Tuple[str, ...] = ()
     verify_imports: Tuple[str, ...] = ()
     python_version_spec: str = ""
+    min_python: str = ""
     platform_python_version_specs: Tuple[Tuple[str, str], ...] = ()
     prefer_binary_wheels: bool = False
     launcher_name: str = ""

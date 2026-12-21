@@ -1,6 +1,7 @@
 import { type ReactNode, useId } from "react";
 
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import { phase3VoiceModelDisplayName } from "@/features/local-models/multi-angle/voice-models-enhanced";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -113,15 +114,20 @@ export function voiceModelCapabilityLabels(
         model.quality_rating === "high-multilingual" &&
         !isCompactMultilingualSpeechModel(model),
     );
+  const labels = new Map<string, string>();
   const groups = new Map<CapabilityMessage, VoiceModelTraits[]>();
   for (const model of models) {
+    const explicitLabel = phase3VoiceModelDisplayName(model.id, t);
+    if (explicitLabel) {
+      labels.set(model.id, explicitLabel);
+      continue;
+    }
     const base =
       model.id === legacyId
         ? m.capabilityLegacy
         : baseCapability(model, compactAsTiny);
     groups.set(base, [...(groups.get(base) ?? []), model]);
   }
-  const labels = new Map<string, string>();
   for (const [base, group] of groups) {
     const label = t(base);
     const bySize = [...group].sort(

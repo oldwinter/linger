@@ -1,3 +1,7 @@
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import type { TeamHubTenantStorageSummary } from "@/features/teamhub/teamhub-types";
 
 export type StorageCleanupCategory =
@@ -5,7 +9,19 @@ export type StorageCleanupCategory =
   | "old_logs_and_updates"
   | "runtime_homes_idle"
   | "operation_tmp_stale"
-  | "stale_worktrees_and_caches";
+  | "stale_tool_caches_v2";
+
+export type StorageCleanupItemStatus =
+  | "succeeded"
+  | "partial"
+  | "skipped"
+  | "failed"
+  | "outcome_unknown";
+
+export type StorageProtectedReason =
+  | "editable_local_copies"
+  | "worktrees_excluded"
+  | "system_protected";
 
 export type AllowedStorageFolderTarget =
   | "userWorkspace"
@@ -45,6 +61,7 @@ export interface DesktopStorageDirectoryEntry {
   readonly path: string;
   readonly openFolderTarget?: AllowedStorageFolderTarget;
   readonly cleanupCategory?: StorageCleanupCategory;
+  readonly protectedReason?: StorageProtectedReason;
 }
 
 export interface DesktopStorageContextItem {
@@ -70,7 +87,11 @@ export interface DesktopStorageBuckets {
 
 export interface DesktopStorageSummary {
   readonly scannedAtMs: number;
+  readonly instanceId?: string;
+  readonly scanGeneration?: number;
   readonly cached: boolean;
+  readonly truncated?: boolean;
+  readonly incomplete?: boolean;
   readonly disk: DesktopStorageDiskSpace;
   readonly totalLingerBytes: number;
   readonly totalReclaimableBytes: number;
@@ -84,6 +105,7 @@ export interface DesktopStorageSummary {
 
 export interface DesktopStorageCleanupItemReceipt {
   readonly category: StorageCleanupCategory;
+  readonly status?: StorageCleanupItemStatus;
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
@@ -97,12 +119,15 @@ export interface DesktopStorageCleanupResult {
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly freedBytes: number;
+  readonly incomplete?: boolean;
   readonly cleanedItems: number;
   readonly skippedItems: number;
   readonly skippedActiveItems: number;
   readonly errors: readonly string[];
   readonly items: readonly DesktopStorageCleanupItemReceipt[];
   readonly daemonOfflineSkippedCategories: readonly StorageCleanupCategory[];
+  readonly daemonOutcomeUnknownCategories?: readonly StorageCleanupCategory[];
+  readonly daemonOutdatedCategories?: readonly StorageCleanupCategory[];
   readonly summary: DesktopStorageSummary;
 }
 
@@ -142,6 +167,8 @@ export interface StorageSegmentDescriptor {
   readonly bytes: number;
   readonly colorClass: string;
   readonly targetSection: "overview" | "large-files" | "local";
+  /** True when this item is part of the mutually exclusive top bar sum. */
+  readonly inBar: boolean;
 }
 
 export const STORAGE_SEGMENT_CLASSES: Readonly<
@@ -200,153 +227,346 @@ export function isTrashSnapshotConflict(cause: unknown): boolean {
   return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
 }
 
+/**
+ * Thrown when `POST /v0/tenants/{tenantId}/library/trash/purge` succeeded at
+ * the HTTP transport layer (200) but the body could not be decoded or missed
+ * required receipt fields, leaving the purge outcome indeterminate (P1-4).
+ */
+export class TrashPurgeIndeterminateError extends Error {
+  constructor(message = "Trash purge response was incomplete") {
+    super(message);
+    this.name = "TrashPurgeIndeterminateError";
+  }
+}
+
+export interface ValidatedTrashPurgeReceipt {
+  readonly purged_documents: number;
+  readonly freed_bytes: number;
+  readonly skipped_documents: number;
+}
+
+function isFiniteNonNegNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Validates the Library Trash purge receipt fields. Missing or non-numeric
+ * fields after a submitted HTTP 200 request throw `TrashPurgeIndeterminateError`
+ * so the caller classifies the purge as `outcome_unknown` rather than `failed`.
+ */
+export function parseTrashPurgeReceipt(
+  raw: unknown,
+): ValidatedTrashPurgeReceipt {
+  if (!raw || typeof raw !== "object") {
+    throw new TrashPurgeIndeterminateError(
+      "Library Trash purge returned an empty or unreadable receipt",
+    );
+  }
+  const rec = raw as {
+    readonly purged_documents?: unknown;
+    readonly freed_bytes?: unknown;
+    readonly skipped_documents?: unknown;
+  };
+  if (
+    !isFiniteNonNegNumber(rec.purged_documents) ||
+    !isFiniteNonNegNumber(rec.freed_bytes) ||
+    !isFiniteNonNegNumber(rec.skipped_documents)
+  ) {
+    throw new TrashPurgeIndeterminateError(
+      "Library Trash purge receipt was missing required counts",
+    );
+  }
+  return {
+    purged_documents: rec.purged_documents,
+    freed_bytes: rec.freed_bytes,
+    skipped_documents: rec.skipped_documents,
+  };
+}
+
+/**
+ * Executes a Library Trash purge call and validates the returned receipt so
+ * ANY non-TeamHubError thrown after submission (including a plain `Error` from
+ * an interrupted HTTP 200 `ReadableStream`, `response.json()`/`response.text()`,
+ * or missing receipt fields) is wrapped as `TrashPurgeIndeterminateError`
+ * (`outcome_unknown`), while explicit non-2xx `TeamHubError`s (409/4xx/5xx)
+ * propagate intact (P1-2).
+ */
+export async function unwrapTrashPurgeCall(
+  call: Promise<{ readonly data?: unknown }>,
+): Promise<ValidatedTrashPurgeReceipt> {
+  try {
+    const result = await call;
+    return parseTrashPurgeReceipt(result?.data);
+  } catch (err) {
+    if (err instanceof TeamHubError) {
+      throw err;
+    }
+    if (err instanceof TrashPurgeIndeterminateError) {
+      throw err;
+    }
+    throw new TrashPurgeIndeterminateError(
+      err instanceof Error
+        ? err.message
+        : "Library Trash purge response was interrupted",
+    );
+  }
+}
+
+export interface DesktopCleanupGenerationFloor {
+  readonly instanceId: string;
+  readonly minGeneration: number;
+}
+
+/**
+ * Pure cache-layer guard (P2-4): returns `true` only when `incoming` is safe
+ * to store over `existing` in the shared React Query cache. For the same
+ * `instanceId`, a lower `scanGeneration` (e.g. G3 vs G4) or any generation at
+ * or below an active cleanup floor is strictly rejected regardless of mount
+ * lifecycle or manual-refresh epochs.
+ */
+export function shouldAcceptDesktopSummaryForCache(
+  existing: DesktopStorageSummary | undefined,
+  incoming: DesktopStorageSummary,
+  floor?: DesktopCleanupGenerationFloor,
+): boolean {
+  const incomingGen =
+    typeof incoming.scanGeneration === "number"
+      ? incoming.scanGeneration
+      : undefined;
+
+  if (
+    floor &&
+    incoming.instanceId !== undefined &&
+    incoming.instanceId === floor.instanceId &&
+    incomingGen !== undefined &&
+    incomingGen <= floor.minGeneration
+  ) {
+    return false;
+  }
+
+  if (
+    existing?.instanceId !== undefined &&
+    incoming.instanceId !== undefined &&
+    existing.instanceId === incoming.instanceId &&
+    typeof existing.scanGeneration === "number" &&
+    incomingGen !== undefined &&
+    incomingGen < existing.scanGeneration
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Reports whether a Trash purge failure happened after request submission
+ * without a definitive server verdict (network drop, abort, HTTP 200 body
+ * stream/JSON decode failure, incomplete receipt, or gateway timeout).
+ */
+export function isIndeterminatePurgeError(cause: unknown): boolean {
+  if (cause instanceof TrashPurgeIndeterminateError) return true;
+  if (cause instanceof TeamHubTransportError) return true;
+  if (cause instanceof SyntaxError) return true;
+  if (cause instanceof TypeError) return true;
+  if (cause instanceof TeamHubError) {
+    return cause.status === 408 || cause.status === 502 || cause.status === 504;
+  }
+  if (cause instanceof Error && cause.name === "AbortError") {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats an error for storage receipts with safe HTTP status and request ID
+ * (never exposing stack traces or dropping server error context).
+ */
+export function formatSafeStorageError(cause: unknown): string {
+  if (cause instanceof TeamHubError) {
+    const ref = cause.requestId
+      ? `HTTP ${cause.status} · ${cause.requestId}`
+      : `HTTP ${cause.status}`;
+    return `${cause.message} (${ref})`;
+  }
+  if (cause instanceof Error) {
+    const firstLine = cause.message.split("\n")[0]?.trim();
+    return firstLine || cause.name;
+  }
+  return "Request failed";
+}
+
+/**
+ * Computes storage overview metrics with ZERO double counting (P1-5 & P1-6):
+ * - In Desktop mode, `totalFootprintBytes` and the top segmented bar represent
+ *   strictly mutually exclusive on-disk physical directory buckets. Logical
+ *   Library Trash bytes are NEVER added on top of `data/artifacts`, and
+ *   "Safe to free" is rendered as a non-additive callout ("Caches above + Trash").
+ * - In pure Web mode (no physical disk buckets), `active_unique_bytes` already
+ *   includes database-stored document bodies, so `database_size_bytes` is NEVER
+ *   added to `totalFootprintBytes` or `barSegments`; it is returned separately
+ *   as `standaloneDatabaseBytes` for read-only display.
+ */
 export function computeStorageOverviewMetrics(
   desktop: DesktopStorageSummary | undefined,
   tenant: TeamHubTenantStorageSummary | undefined,
 ): {
+  readonly isPhysical: boolean;
   readonly totalFootprintBytes: number;
   readonly reclaimableBytes: number;
-  readonly segments: readonly StorageSegmentDescriptor[];
+  readonly standaloneDatabaseBytes: number | null;
+  readonly barSegments: readonly StorageSegmentDescriptor[];
+  readonly legendItems: readonly StorageSegmentDescriptor[];
 } {
   const trashReclaimable = tenant?.trash_reclaimable_bytes ?? 0;
 
   if (desktop) {
-    const libraryBytes = Math.max(
-      desktop.buckets.libraryBytes,
-      tenant?.active_unique_bytes ?? 0,
-    );
-    const databaseBytes =
-      desktop.buckets.databaseBackupsBytes > 0
-        ? desktop.buckets.databaseBackupsBytes
-        : (tenant?.database_size_bytes ?? 0);
-    const localReclaimable = desktop.totalReclaimableBytes;
-    const totalReclaimable = localReclaimable + trashReclaimable;
+    const libraryPhysical = desktop.buckets.libraryBytes;
+    const assistantsPhysical = desktop.buckets.assistantsBytes;
+    const modelsPhysical = desktop.buckets.modelsBytes;
+    const databasePhysical = desktop.buckets.databaseBackupsBytes;
+    const logsPreviewsPhysical = desktop.buckets.logsPreviewsBytes;
+    const totalPhysical =
+      libraryPhysical +
+      assistantsPhysical +
+      modelsPhysical +
+      databasePhysical +
+      logsPreviewsPhysical;
 
-    // Subtract reclaimable local caches from the non-reclaimable bar portion
-    // so the 6-category segmented bar sums cleanly without double-counting.
-    const logsPreviewsNonReclaimable = Math.max(
-      0,
-      desktop.buckets.logsPreviewsBytes -
-        sumReclaimableForBucket(desktop.entries, "logs_previews"),
-    );
-    const assistantsNonReclaimable = Math.max(
-      0,
-      desktop.buckets.assistantsBytes -
-        sumReclaimableForBucket(desktop.entries, "assistants"),
-    );
+    const totalReclaimable = desktop.totalReclaimableBytes + trashReclaimable;
 
-    const segments: readonly StorageSegmentDescriptor[] = [
+    const physicalSegments: readonly StorageSegmentDescriptor[] = [
       {
         id: "library",
-        bytes: libraryBytes,
+        bytes: libraryPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.library,
         targetSection: "large-files",
+        inBar: true,
       },
       {
         id: "assistants",
-        bytes: assistantsNonReclaimable,
+        bytes: assistantsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.assistants,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "models",
-        bytes: desktop.buckets.modelsBytes,
+        bytes: modelsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.models,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "database",
-        bytes: databaseBytes,
+        bytes: databasePhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.database,
         targetSection: "local",
+        inBar: true,
       },
       {
         id: "logs_previews",
-        bytes: logsPreviewsNonReclaimable,
+        bytes: logsPreviewsPhysical,
         colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
         targetSection: "overview",
-      },
-      {
-        id: "reclaimable",
-        bytes: totalReclaimable,
-        colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
-        targetSection: "overview",
+        inBar: true,
       },
     ];
 
-    const totalFootprintBytes =
-      libraryBytes +
-      desktop.buckets.assistantsBytes +
-      desktop.buckets.modelsBytes +
-      databaseBytes +
-      desktop.buckets.logsPreviewsBytes +
-      trashReclaimable;
+    const reclaimableCallout: StorageSegmentDescriptor = {
+      id: "reclaimable",
+      bytes: totalReclaimable,
+      colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
+      targetSection: "overview",
+      inBar: false,
+    };
 
     return {
-      totalFootprintBytes,
+      isPhysical: true,
+      totalFootprintBytes: totalPhysical,
       reclaimableBytes: totalReclaimable,
-      segments,
+      standaloneDatabaseBytes: null,
+      barSegments: physicalSegments,
+      legendItems: [...physicalSegments, reclaimableCallout],
     };
   }
 
-  // Pure Web fallback: show Library active unique bytes, optional DB bytes, and Trash reclaimable.
+  // P1-6 Pure Web fallback: NEVER add `database_size_bytes` on top of
+  // `active_unique_bytes` (active documents already include DB-stored bodies).
   const libraryBytes = tenant?.active_unique_bytes ?? 0;
-  const databaseBytes = tenant?.database_size_bytes ?? 0;
-  const segments: readonly StorageSegmentDescriptor[] = [
+  const standaloneDatabaseBytes =
+    typeof tenant?.database_size_bytes === "number" &&
+    tenant.database_size_bytes > 0
+      ? tenant.database_size_bytes
+      : null;
+
+  const barSegments: readonly StorageSegmentDescriptor[] = [
     {
       id: "library",
       bytes: libraryBytes,
       colorClass: STORAGE_SEGMENT_CLASSES.library,
       targetSection: "large-files",
-    },
-    {
-      id: "assistants",
-      bytes: 0,
-      colorClass: STORAGE_SEGMENT_CLASSES.assistants,
-      targetSection: "local",
-    },
-    {
-      id: "models",
-      bytes: 0,
-      colorClass: STORAGE_SEGMENT_CLASSES.models,
-      targetSection: "local",
-    },
-    {
-      id: "database",
-      bytes: databaseBytes,
-      colorClass: STORAGE_SEGMENT_CLASSES.database,
-      targetSection: "local",
-    },
-    {
-      id: "logs_previews",
-      bytes: 0,
-      colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
-      targetSection: "overview",
+      inBar: true,
     },
     {
       id: "reclaimable",
       bytes: trashReclaimable,
       colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
       targetSection: "overview",
+      inBar: true,
+    },
+  ];
+
+  const legendItems: readonly StorageSegmentDescriptor[] = [
+    {
+      id: "library",
+      bytes: libraryBytes,
+      colorClass: STORAGE_SEGMENT_CLASSES.library,
+      targetSection: "large-files",
+      inBar: true,
+    },
+    {
+      id: "assistants",
+      bytes: 0,
+      colorClass: STORAGE_SEGMENT_CLASSES.assistants,
+      targetSection: "local",
+      inBar: false,
+    },
+    {
+      id: "models",
+      bytes: 0,
+      colorClass: STORAGE_SEGMENT_CLASSES.models,
+      targetSection: "local",
+      inBar: false,
+    },
+    {
+      id: "database",
+      bytes: 0,
+      colorClass: STORAGE_SEGMENT_CLASSES.database,
+      targetSection: "local",
+      inBar: false,
+    },
+    {
+      id: "logs_previews",
+      bytes: 0,
+      colorClass: STORAGE_SEGMENT_CLASSES.logs_previews,
+      targetSection: "overview",
+      inBar: false,
+    },
+    {
+      id: "reclaimable",
+      bytes: trashReclaimable,
+      colorClass: STORAGE_SEGMENT_CLASSES.reclaimable,
+      targetSection: "overview",
+      inBar: true,
     },
   ];
 
   return {
-    totalFootprintBytes: libraryBytes + databaseBytes + trashReclaimable,
+    isPhysical: false,
+    totalFootprintBytes: libraryBytes + trashReclaimable,
     reclaimableBytes: trashReclaimable,
-    segments,
+    standaloneDatabaseBytes,
+    barSegments,
+    legendItems,
   };
-}
-
-function sumReclaimableForBucket(
-  entries: readonly DesktopStorageDirectoryEntry[],
-  bucket: DesktopStorageBucketId,
-): number {
-  let sum = 0;
-  for (const entry of entries) {
-    if (entry.bucket === bucket) {
-      sum += entry.reclaimableBytes;
-    }
-  }
-  return sum;
 }

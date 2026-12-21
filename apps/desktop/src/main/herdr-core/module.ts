@@ -65,9 +65,13 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("terminal-workspace"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config
+          .get()
+          .coreModules?.disabledIds?.includes("terminal-workspace"),
+      );
     const worktreeService = new HerdrCoreWorktreeService({
       stateDir: this.#options.stateDir,
       openPath: this.#options.openPath,
@@ -103,13 +107,13 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async setModuleSuspended(suspended: boolean): Promise<void> {
     if (this.#moduleSuspended === suspended) return;
-    this.#moduleSuspended = suspended;
     if (suspended) {
       const bridge = this.#bridge;
       this.#bridge = undefined;
       if (bridge) {
         await bridge.stop();
       }
+      this.#moduleSuspended = true;
       return;
     }
     if (!this.#bridge && this.#ctx && this.#worktreeService) {
@@ -124,6 +128,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       await bridge.start();
       this.#bridge = bridge;
     }
+    this.#moduleSuspended = false;
   }
 
   isRunning(): boolean {

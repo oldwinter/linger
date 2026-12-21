@@ -332,7 +332,11 @@ def _effective_python_version_spec(spec: EngineSpec, platform_info: Dict[str, An
     for plat, py_spec in spec.platform_python_version_specs:
         if plat.strip().lower() == key and py_spec.strip():
             return py_spec.strip()
-    return spec.python_version_spec.strip()
+    if spec.python_version_spec.strip():
+        return spec.python_version_spec.strip()
+    if spec.min_python.strip():
+        return f">={spec.min_python.strip()}"
+    return ""
 
 
 def _find_compatible_system_python(
@@ -581,7 +585,7 @@ def install_engine(
         install_packages: List[str] = (
             [package_override]
             if package_override
-            else (list(spec.packages) if spec.packages else [spec.package_spec])
+            else (list(spec.packages) if spec.packages else [pkg_spec, *spec.extra_packages])
         )
         prefer_wheels = bool(spec.prefer_binary_wheels and not package_override)
 

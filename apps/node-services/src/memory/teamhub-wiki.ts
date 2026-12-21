@@ -124,7 +124,7 @@ export async function applyPublishedWikiLintWarnings(
   };
 }
 
-interface WikiReadCache {
+export interface WikiReadCache {
   etag?: string;
   wiki?: PublishedWiki;
 }
@@ -406,7 +406,22 @@ export class PersonalWikiGenerationFailedError extends Error {
   }
 }
 
+export class PersonalWikiPublicationTimeoutError extends Error {
+  constructor(
+    readonly reason: "unpublished" | "refreshing" | "stale" | "read_error",
+  ) {
+    super("Timed out waiting for current Personal Wiki publication");
+  }
+}
+
+export function isSettledWikiPublication(wiki: PublishedWiki): boolean {
+  return (
+    wiki.isCurrent === true && (wiki.state === "idle" || wiki.state === "clean")
+  );
+}
+
 interface WaitForPublishedWikiOptions {
+  cache?: WikiReadCache;
   timeoutMs?: number;
   pollMs?: number;
   signal?: AbortSignal;
@@ -415,8 +430,8 @@ interface WaitForPublishedWikiOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-/** Waits for a Wiki published from the current sources, not merely for any
- * newer revision; with `until: "idle"`, only until no refresh runs, whether
+/** Waits for a Wiki published from the current sources. Nightly lint also
+ * requires a settled generation. With `until: "idle"`, wait only until no refresh runs, whether
  * the last one published or failed. An idle wait resolves `undefined` when the
  * first generation failed and no Revision was ever published. */
 export function waitForCurrentPublishedWiki(
@@ -427,12 +442,16 @@ export function waitForCurrentPublishedWiki(
 export function waitForCurrentPublishedWiki(
   access: TeamHubWikiAccess,
   actorId: string,
-  options?: WaitForPublishedWikiOptions & { until?: "current" },
+  options?: WaitForPublishedWikiOptions & {
+    until?: "current" | "current_and_idle";
+  },
 ): Promise<PublishedWiki>;
 export async function waitForCurrentPublishedWiki(
   access: TeamHubWikiAccess,
   actorId: string,
-  options: WaitForPublishedWikiOptions & { until?: "current" | "idle" } = {},
+  options: WaitForPublishedWikiOptions & {
+    until?: "current" | "idle" | "current_and_idle";
+  } = {},
 ): Promise<PublishedWiki | undefined> {
   const now = options.now ?? Date.now;
   const sleep =
@@ -442,7 +461,8 @@ export async function waitForCurrentPublishedWiki(
       await setTimeout(ms, undefined, { signal });
     });
   const deadline = now() + (options.timeoutMs ?? 35 * 60_000);
-  const cache: WikiReadCache = {};
+  const cache: WikiReadCache = options.cache ?? {};
+  let reason: PersonalWikiPublicationTimeoutError["reason"] = "unpublished";
   let delay = options.pollMs ?? 2_000;
   while (now() < deadline) {
     options.signal?.throwIfAborted();
@@ -457,6 +477,11 @@ export async function waitForCurrentPublishedWiki(
           AbortSignal.timeout(Math.max(1, Math.min(120_000, deadline - now()))),
         ]),
       });
+      reason = !wiki
+        ? "unpublished"
+        : wiki.state === "refreshing"
+          ? "refreshing"
+          : "stale";
     } catch (error) {
       // A failed first generation is terminal: idle has nothing published.
       if (
@@ -466,14 +491,20 @@ export async function waitForCurrentPublishedWiki(
         return undefined;
       if (!(error instanceof TeamHubWikiReadError) || !error.retryable)
         throw error;
+      reason = "read_error";
       retryAfterMs = error.retryAfterMs ?? 0;
     }
     if (wiki && options.until === "idle") {
       if (wiki.state !== "refreshing") return wiki;
     } else if (wiki) {
-      if (wiki.isCurrent === undefined)
+      const requireIdle = options.until === "current_and_idle";
+      if (
+        wiki.isCurrent === undefined ||
+        (requireIdle && wiki.state === undefined)
+      )
         throw new Error("TeamHub does not provide Wiki publication freshness");
-      if (wiki.isCurrent) return wiki;
+      if (requireIdle ? isSettledWikiPublication(wiki) : wiki.isCurrent)
+        return wiki;
       if (wiki.state === "failed")
         throw new PersonalWikiGenerationFailedError();
     }
@@ -489,5 +520,5 @@ export async function waitForCurrentPublishedWiki(
     );
     delay = Math.min(15_000, delay * 2);
   }
-  throw new Error("Timed out waiting for current Personal Wiki publication");
+  throw new PersonalWikiPublicationTimeoutError(reason);
 }

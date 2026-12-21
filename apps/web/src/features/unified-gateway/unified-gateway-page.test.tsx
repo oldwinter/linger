@@ -672,4 +672,119 @@ describe("UnifiedGatewayPage", () => {
       ).toHaveTextContent("sk-lx-SecondSameSecondSecret"),
     );
   });
+
+  it("displays multimodal endpoints, capability badges, and Gateway Mode entry with busy-task confirmation", async () => {
+    createMockBridge({
+      status: sampleStatus({
+        endpoints: {
+          base: "http://127.0.0.1:23333/v1",
+          openaiChat: "http://127.0.0.1:23333/v1/chat/completions",
+          openaiResponses: "http://127.0.0.1:23333/v1/responses",
+          anthropicMessages: "http://127.0.0.1:23333/v1/messages",
+          openaiEmbeddings: "http://127.0.0.1:23333/v1/embeddings",
+          audioTranscriptions: "http://127.0.0.1:23333/v1/audio/transcriptions",
+          audioSpeech: "http://127.0.0.1:23333/v1/audio/speech",
+          models: "http://127.0.0.1:23333/v1/models",
+        },
+      }),
+      models: [
+        ...sampleModels(),
+        {
+          id: "qwen3-embedding-0.6b",
+          name: "Qwen3 Embedding 0.6B",
+          piModel: "qwen3-embedding-0.6b",
+          state: "loaded",
+          engine: "omlx",
+          kind: "embedding",
+          capabilities: ["embedding"],
+          vision: false,
+          reasoning: false,
+          maxConcurrency: 2,
+          exposed: true,
+          activeRequests: 0,
+        },
+        {
+          id: "sensevoice-small",
+          name: "SenseVoice Small",
+          piModel: "sensevoice-small",
+          state: "loaded",
+          engine: "sherpa-onnx",
+          kind: "asr",
+          capabilities: ["audio_transcription"],
+          vision: false,
+          reasoning: false,
+          maxConcurrency: 1,
+          exposed: true,
+          activeRequests: 0,
+        },
+        {
+          id: "kokoro-v1.0-int8",
+          name: "Kokoro TTS",
+          piModel: "kokoro-v1.0-int8",
+          state: "loaded",
+          engine: "kokoro-onnx",
+          kind: "tts",
+          capabilities: ["audio_speech"],
+          vision: false,
+          reasoning: false,
+          maxConcurrency: 1,
+          exposed: true,
+          activeRequests: 0,
+        },
+      ],
+    });
+    const enter = vi.fn(async () => ({
+      ok: true as const,
+      state: {
+        appMode: "gateway" as const,
+        phase: "gateway" as const,
+        stoppedServicesCount: 6,
+        stoppedServices: [],
+        estimatedSavedBytes: 720 * 1024 * 1024,
+        updatedAt: "2026-12-21T00:00:00Z",
+      },
+    }));
+    const checkBusy = vi.fn(async () => ({
+      busy: true,
+      activeOperations: 2,
+      activeModelInvokes: 0,
+      voiceActive: false,
+      updateTransitioning: false,
+    }));
+    (window as { lingerDesktop?: Record<string, unknown> }).lingerDesktop = {
+      ...(window as { lingerDesktop?: Record<string, unknown> }).lingerDesktop,
+      gatewayMode: {
+        getState: vi.fn(),
+        checkBusy,
+        enter,
+        exit: vi.fn(),
+        onState: vi.fn(() => () => {}),
+      },
+    };
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    expect(screen.getByTestId("gateway-endpoint-embeddings")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1/embeddings",
+    );
+    expect(
+      screen.getByTestId("gateway-endpoint-transcriptions"),
+    ).toHaveTextContent("http://127.0.0.1:23333/v1/audio/transcriptions");
+    expect(screen.getByTestId("gateway-endpoint-speech")).toHaveTextContent(
+      "http://127.0.0.1:23333/v1/audio/speech",
+    );
+    expect(screen.getByText("Embedding")).toBeVisible();
+    expect(screen.getByText("Speech ASR")).toBeVisible();
+    expect(screen.getByText("Speech TTS")).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("unified-gateway-enter-mode-btn"));
+    await screen.findByText("Switch to Gateway Mode while tasks are active?");
+    expect(enter).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch to Gateway Mode" }),
+    );
+    await waitFor(() => expect(enter).toHaveBeenCalledWith({ force: true }));
+  });
 });

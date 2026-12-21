@@ -68,6 +68,7 @@ import { ActorAvatar } from "../../members/actor-avatar";
 import { AgentStatusDot } from "../../members/agent-status";
 import { RoomAvatar } from "../../members/room-avatar";
 import {
+  roomQueryOptions,
   roomRoutinesQueryKey,
   tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
@@ -96,6 +97,7 @@ import {
   formatCompactRelativeTime,
   isAgentSidebarFilterActive,
 } from "./agent-task-sidebar-model";
+import { agentTaskSidebarArchivedMessages as am } from "./agent-task-sidebar-archived.messages";
 import { agentTaskSidebarMessages as m } from "./agent-task-sidebar.messages";
 import { AgentTaskStatusIcon } from "./agent-task-status-icon";
 import { AgentTaskUpNextSection } from "./agent-task-up-next-section";
@@ -208,8 +210,34 @@ export function AgentTaskSidebarPanel({
     setSelectedDecisionId(null);
     setFilter(DEFAULT_AGENT_SIDEBAR_FILTER);
     setClosedLimit(INITIAL_CLOSED_LIMIT);
+    setCreateDialogOpen(false);
     setRowError(null);
   }
+
+  // Clear open creation dialog state on transition into archived read-only mode
+  // so restoring later never ghost-reopens a stale dialog.
+  const [prevRoomArchived, setPrevRoomArchived] = useState(roomArchived);
+  if (prevRoomArchived !== roomArchived) {
+    setPrevRoomArchived(roomArchived);
+    if (roomArchived) {
+      setCreateDialogOpen(false);
+    }
+  }
+
+  const roomQuery = useQuery({
+    ...roomQueryOptions(client, tenantId, roomId),
+    enabled: !hidden && roomArchived && Boolean(roomId),
+    retry: false,
+  });
+  const assistantArchived = Boolean(
+    roomArchived && roomQuery.data?.direct_peer_archived,
+  );
+  const directPeerDeleted = Boolean(
+    roomArchived &&
+    isDirectRoom &&
+    roomQuery.data?.direct_peer_active === false &&
+    !roomQuery.data?.direct_peer_archived,
+  );
 
   const workItemsQuery = useRoomWorkItems({
     client,
@@ -230,7 +258,7 @@ export function AgentTaskSidebarPanel({
     enabled: !hidden && Boolean(agentActor),
   });
   const lookAroundConfigQuery = useQuery({
-    enabled: !hidden && Boolean(agentActor?.id),
+    enabled: !hidden && !roomArchived && Boolean(agentActor?.id),
     queryFn: () =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/agents/{agentId}/look-around", {
@@ -601,7 +629,9 @@ export function AgentTaskSidebarPanel({
       disabled: roomArchived,
       icon: <Icon icon={PlusSignIcon} size={14} />,
       label: t(m.newWorkItem),
-      onSelect: () => setCreateDialogOpen(true),
+      onSelect: () => {
+        if (!roomArchived) setCreateDialogOpen(true);
+      },
     },
     {
       icon: <Icon icon={RefreshIcon} size={14} />,
@@ -614,7 +644,7 @@ export function AgentTaskSidebarPanel({
       onSelect: () => void navigate(dashboardPath(tenantId)),
       separatorBefore: true,
     },
-    ...(agentActor && lookAroundConfigQuery.data?.enabled
+    ...(!roomArchived && agentActor && lookAroundConfigQuery.data?.enabled
       ? [
           {
             disabled: triggerLookAroundMutation.isPending,
@@ -688,7 +718,9 @@ export function AgentTaskSidebarPanel({
                     showTitle={false}
                     size="sm"
                   />
-                  {agentAvailability ? (
+                  {agentAvailability &&
+                  !assistantArchived &&
+                  !directPeerDeleted ? (
                     <AgentStatusDot
                       availability={agentAvailability}
                       className="absolute -right-0.5 -bottom-0.5"
@@ -968,14 +1000,23 @@ export function AgentTaskSidebarPanel({
               <div className="h-6 w-4/5 motion-safe:animate-pulse rounded bg-muted/70" />
             </div>
           ) : !hasAnyItems ? (
-            <div className="flex flex-col gap-1 px-2 py-3 text-left text-xs text-muted-foreground">
+            <div
+              className="flex flex-col gap-1 px-2 py-3 text-left text-xs text-muted-foreground"
+              data-testid="agent-work-items-empty-state"
+            >
               <p className="text-[13px] font-medium text-foreground">
-                {t(m.emptyNoItemsTitle)}
+                {t(roomArchived ? am.emptyArchivedTitle : m.emptyNoItemsTitle)}
               </p>
               <p className="leading-4">
-                {isDirectRoom
-                  ? t(m.emptyNoItemsBody, { name: headerName })
-                  : t(roomActionsMessages.roomWorkIdle)}
+                {roomArchived
+                  ? assistantArchived
+                    ? t(am.emptyArchivedAssistantBody, { name: headerName })
+                    : isDirectRoom
+                      ? t(am.emptyArchivedConversationBody)
+                      : t(am.emptyArchivedRoomBody)
+                  : isDirectRoom
+                    ? t(m.emptyNoItemsBody, { name: headerName })
+                    : t(roomActionsMessages.roomWorkIdle)}
               </p>
             </div>
           ) : !hasVisibleMatches ? (
@@ -1133,6 +1174,7 @@ export function AgentTaskSidebarPanel({
           <AgentTaskAutomationsSection
             agentActorId={agentActor?.id}
             agentName={headerName}
+            assistantArchived={assistantArchived}
             isDirectRoom={isDirectRoom}
             mentionOptions={mentionOptions}
             nowMs={nowMs}
@@ -1147,7 +1189,7 @@ export function AgentTaskSidebarPanel({
           />
 
           {/* Bottom Up Next (Look Around suggestions) section */}
-          {agentActor ? (
+          {agentActor && !roomArchived ? (
             <AgentTaskUpNextSection
               agentActorId={agentActor.id}
               onPromoted={handleOpenItem}
@@ -1157,7 +1199,7 @@ export function AgentTaskSidebarPanel({
         </div>
       )}
 
-      {createDialogOpen ? (
+      {createDialogOpen && !roomArchived ? (
         <Suspense fallback={null}>
           <WorkItemCreateDialog
             assigneeActorIds={agentActor ? [agentActor.id] : undefined}

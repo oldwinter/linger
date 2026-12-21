@@ -138,6 +138,7 @@ export class IMessageChannel {
   #tenantId: string | undefined;
   #roomId: string | undefined;
   #agentActorId: string | undefined;
+  #isolatedRoom = false;
   #humanActorId: string | undefined;
   #sessionExpired = false;
   #pairingCompleting = false;
@@ -347,12 +348,15 @@ export class IMessageChannel {
     const { agentActorId, roomId: directRoomId } = anotherMe.value;
     if (!agentActorId) return "no_another_me";
     let roomId: string | undefined;
+    let isolated = false;
     if (teamhub.openChannelRoom) {
       const channelRoom = tenantId
         ? await teamhub.openChannelRoom("imessage", tenantId)
         : await teamhub.openChannelRoom("imessage");
-      if (channelRoom.ok) roomId = channelRoom.value.roomId;
-      else if (
+      if (channelRoom.ok) {
+        roomId = channelRoom.value.roomId;
+        isolated = roomId !== directRoomId;
+      } else if (
         channelRoom.status === 404 &&
         channelRoom.code === "ANOTHER_ME_NOT_FOUND"
       )
@@ -369,6 +373,7 @@ export class IMessageChannel {
       this.#roomEpoch += 1;
     }
     this.#roomId = roomId;
+    this.#isolatedRoom = isolated;
     this.#agentActorId = agentActorId;
 
     let state = store.get();
@@ -727,6 +732,8 @@ export class IMessageChannel {
         const accountEpoch = this.#accountEpoch;
         const roomEpoch = this.#roomEpoch;
         const roomId = this.#roomId;
+        const agentId = this.#agentActorId;
+        const isolated = this.#isolatedRoom;
         const attemptStore: ChannelStore = {
           get: () => this.#options.store.get(),
           update: (patch) => {
@@ -739,10 +746,13 @@ export class IMessageChannel {
           ...this.#inboundCtx,
           store: attemptStore,
           roomId,
+          ...(isolated && agentId ? { commandAgentId: agentId } : {}),
           isAccountCurrent: () => this.#accountEpoch === accountEpoch,
           isRoomCurrent: () =>
             this.#accountEpoch === accountEpoch &&
             this.#roomEpoch === roomEpoch &&
+            this.#isolatedRoom === isolated &&
+            this.#agentActorId === agentId &&
             this.#roomId === roomId,
         };
         let step: InboundStep;
