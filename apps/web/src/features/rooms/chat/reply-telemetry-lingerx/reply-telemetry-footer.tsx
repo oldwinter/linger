@@ -69,6 +69,7 @@ export function ReplyTelemetryFooter({
 
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
+  const [hoverPending, setHoverPending] = useState(false);
   const [popoverCoords, setPopoverCoords] = useState<{
     readonly left: number;
     readonly top: number;
@@ -85,6 +86,7 @@ export function ReplyTelemetryFooter({
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
+    setHoverPending(false);
   }, []);
 
   const isNodeInside = useCallback((target: EventTarget | null): boolean => {
@@ -98,7 +100,7 @@ export function ReplyTelemetryFooter({
   useEffect(() => clearTimers, [clearTimers]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen && !hoverPending) return;
     function onPointerDown(event: PointerEvent) {
       if (!isNodeInside(event.target)) {
         clearTimers();
@@ -108,10 +110,12 @@ export function ReplyTelemetryFooter({
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        const wasOpen = isOpen;
         clearTimers();
         setPinnedOpen(false);
         setHoverOpen(false);
         if (
+          wasOpen &&
           triggerRef.current &&
           document.activeElement !== triggerRef.current
         ) {
@@ -120,7 +124,12 @@ export function ReplyTelemetryFooter({
         }
         return;
       }
-      if (event.key === "Tab" && event.shiftKey && popoverRef.current) {
+      if (
+        isOpen &&
+        event.key === "Tab" &&
+        event.shiftKey &&
+        popoverRef.current
+      ) {
         const focusables =
           popoverRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
         if (focusables.length > 0 && document.activeElement === focusables[0]) {
@@ -129,13 +138,17 @@ export function ReplyTelemetryFooter({
         }
       }
     }
-    document.addEventListener("pointerdown", onPointerDown);
+    if (isOpen) {
+      document.addEventListener("pointerdown", onPointerDown);
+    }
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
+      if (isOpen) {
+        document.removeEventListener("pointerdown", onPointerDown);
+      }
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [clearTimers, isNodeInside, isOpen]);
+  }, [clearTimers, hoverPending, isNodeInside, isOpen]);
 
   // Position the portaled popover cleanly inside the viewport (never clipped by
   // the scrolling chat timeline or composer bar), flipping upward near bottom
@@ -201,7 +214,12 @@ export function ReplyTelemetryFooter({
 
   const handleMouseEnter = () => {
     clearTimers();
+    if (!isOpen) {
+      setHoverPending(true);
+    }
     openTimerRef.current = window.setTimeout(() => {
+      openTimerRef.current = null;
+      setHoverPending(false);
       setHoverOpen(true);
     }, HOVER_OPEN_DELAY_MS);
   };

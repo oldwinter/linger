@@ -292,6 +292,7 @@ interface LocalRunExecution {
   preStartStatusPublish: Promise<void> | null;
   preStartStatusActive: boolean;
   startupActivity?: StartupActivity;
+  runTimeline?: RunTimeline;
   runtimeStatusEvents: Promise<void> | null;
   removeAbortListener: (() => void) | undefined;
   upstreamCanceled: boolean;
@@ -1503,9 +1504,15 @@ export class RunLoop {
     } = { timeout: null };
     const watchdogStop = new AbortController();
 
-    const runTimeline = new RunTimeline(this.#logger, runId, attemptCount, {
-      runtimeType: this.#runtimeType,
-    });
+    const runTimeline =
+      execution.runTimeline ??
+      new RunTimeline(this.#logger, runId, attemptCount, {
+        runtimeType: this.#runtimeType,
+      });
+    if (execution.runTimeline) {
+      runTimeline.reopenForRecovery();
+    }
+    execution.runTimeline = runTimeline;
     execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
       runId,
       run.events,
@@ -1564,6 +1571,7 @@ export class RunLoop {
           }
         },
       },
+      true,
     );
     // Settled after run.wait(); suppress premature unhandled rejection if it fails first.
     void execution.runtimeStatusEvents.catch(() => undefined);
@@ -1640,6 +1648,11 @@ export class RunLoop {
               runTimeline,
               replyDelivery,
               undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              true,
             );
             void execution.runtimeStatusEvents.catch(() => undefined);
             const r = await recoveryRun.wait();
@@ -2089,6 +2102,7 @@ export class RunLoop {
     // completes the Run's message delivery record.
     const statusDrainStartedAt = performance.now();
     await this.#settleRuntimeStatusEvents(execution);
+    await this.#publishFinalUsageUpdate(execution);
     const runtimeStatusDrainMs = performance.now() - statusDrainStartedAt;
     const terminal = await this.#completedTerminal(
       execution,
@@ -2355,6 +2369,7 @@ export class RunLoop {
     }
     try {
       await this.#settleRuntimeStatusEvents(execution);
+      await this.#publishFinalUsageUpdate(execution);
       terminal = failedRunTerminal(
         error,
         controller.signal,
@@ -2578,6 +2593,7 @@ export class RunLoop {
       readonly signal: AbortSignal;
       readonly onTimeout: (snapshot: WaitingBackgroundTimeoutSnapshot) => void;
     },
+    deferFinalUsage = false,
   ): Promise<void> {
     let canPublish = !!this.#runtimeStatusPublisher;
     let pending: RuntimeStatusUpdate[] = [];
@@ -2820,8 +2836,10 @@ export class RunLoop {
         );
       }
       cancelUnfinishedCompaction();
-      const finalUsage = timeline.takeFinalUsageUpdate();
-      if (finalUsage) enqueue(finalUsage);
+      const trailingUsage = deferFinalUsage
+        ? timeline.takePendingUsageUpdate()
+        : timeline.takeFinalUsageUpdate();
+      if (trailingUsage) enqueue(trailingUsage);
       closed = true;
       notify();
       await drain;
@@ -2831,6 +2849,28 @@ export class RunLoop {
           shed,
         });
       }
+    }
+  }
+
+  async #publishFinalUsageUpdate(execution: LocalRunExecution): Promise<void> {
+    const finalUsage = execution.runTimeline?.takeFinalUsageUpdate();
+    if (!finalUsage) return;
+    if (execution.runtimeStatusOpening) {
+      execution.runtimeStatus ??= await execution.runtimeStatusOpening;
+      execution.runtimeStatusOpening = null;
+    }
+    const status = execution.runtimeStatus;
+    if (!status) return;
+    try {
+      await status.publish([finalUsage]);
+    } catch (error) {
+      if (await this.#reconcileRevocation(execution, error)) {
+        return;
+      }
+      this.#logger.log("warn", "runtime_status.final_usage_failed", {
+        runId: execution.runId,
+        error,
+      });
     }
   }
 

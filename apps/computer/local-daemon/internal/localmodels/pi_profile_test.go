@@ -305,6 +305,58 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 		if got, ok := afterCompat["supportsUsageInStreaming"].(bool); !ok || got {
 			t.Fatalf("supportsUsageInStreaming = %#v, want explicit false preserved", afterCompat["supportsUsageInStreaming"])
 		}
+
+		// Rotating across ephemeral Airlock loopback proxy URLs (new port & token),
+		// removing the proxy entry on Daemon shutdown, restarting on a fresh proxy
+		// URL, and toggling back to direct must preserve supportsUsageInStreaming=false
+		// by stable real upstream identity.
+		proxyURL1 := "http://127.0.0.1:41001/p/aaaa1111bbbb2222cccc3333dddd4444/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL1, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(proxyURL1): %v", err)
+		}
+		if !managedPiMatchesByok(stateDir, creds, proxyURL1, "openai-completions") {
+			t.Fatal("managedPiMatchesByok(proxyURL1) = false, want true")
+		}
+		p1Compat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if got, ok := p1Compat["supportsUsageInStreaming"].(bool); !ok || got {
+			t.Fatalf("proxyURL1 supportsUsageInStreaming = %#v, want false", p1Compat["supportsUsageInStreaming"])
+		}
+
+		proxyURL2 := "http://127.0.0.1:41002/p/eeee5555ffff66667777888899990000/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL2, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(proxyURL2): %v", err)
+		}
+		p2Compat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if got, ok := p2Compat["supportsUsageInStreaming"].(bool); !ok || got {
+			t.Fatalf("proxyURL2 supportsUsageInStreaming = %#v, want false", p2Compat["supportsUsageInStreaming"])
+		}
+
+		if err := SaveByokCredentials(stateDir, creds); err != nil {
+			t.Fatalf("SaveByokCredentials: %v", err)
+		}
+		if err := RemoveProxyByokPiProvider(stateDir); err != nil {
+			t.Fatalf("RemoveProxyByokPiProvider: %v", err)
+		}
+		proxyURL3 := "http://127.0.0.1:41003/p/11112222333344445555666677778888/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, creds, proxyURL3, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(proxyURL3 after shutdown): %v", err)
+		}
+		p3Compat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if got, ok := p3Compat["supportsUsageInStreaming"].(bool); !ok || got {
+			t.Fatalf("proxyURL3 after RemoveProxyByokPiProvider supportsUsageInStreaming = %#v, want false", p3Compat["supportsUsageInStreaming"])
+		}
+
+		// Switching to a different real remote upstream must NOT inherit the old upstream's false bit.
+		otherCreds := creds
+		otherCreds.BaseURL = "https://other-provider.example.com"
+		otherProxyURL := "http://127.0.0.1:41004/p/9999aaaabbbbccccddddeeeeffff0000/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, otherCreds, otherProxyURL, "openai-completions"); err != nil {
+			t.Fatalf("WriteByokPiProfile(otherCreds): %v", err)
+		}
+		otherCompat, _ := readRawPiModelJSON(t, piDir, byokPiProviderID)["compat"].(map[string]any)
+		if _, exists := otherCompat["supportsUsageInStreaming"]; exists {
+			t.Fatalf("different upstream inherited stale supportsUsageInStreaming = %#v", otherCompat["supportsUsageInStreaming"])
+		}
 	})
 }
 

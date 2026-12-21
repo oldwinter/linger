@@ -4426,6 +4426,60 @@ it("preserves llama.cpp timings telemetry and injects stream_options.include_usa
     ),
   ).toBeUndefined();
 
+  // When Pi SDK pre-fills stream_options.include_usage=true on an upstream with
+  // explicit supportsUsageInStreaming=false, strip include_usage (and drop
+  // stream_options completely when empty, while keeping sibling options).
+  const disabledRemoteByokCtx = {
+    model: {
+      provider: "localmodels-byok",
+      id: "remote-no-usage",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:41234/p/0123456789abcdef/v1",
+      compat: {
+        supportsDeveloperRole: false,
+        supportsUsageInStreaming: false,
+      },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+  });
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: {
+          model: "remote-no-usage",
+          stream: true,
+          messages: [],
+          stream_options: { include_usage: true, continuous_usage_stats: true },
+        },
+      },
+      disabledRemoteByokCtx,
+    ),
+  ).toEqual({
+    model: "remote-no-usage",
+    stream: true,
+    messages: [],
+    stream_options: { continuous_usage_stats: true },
+  });
+
   // Timings-only payloads (no AssistantMessage.usage) are preserved without dropping telemetry.
   expect(
     summarizeTurnKvUsage(undefined, {
@@ -4526,6 +4580,171 @@ it("preserves llama.cpp timings telemetry and injects stream_options.include_usa
     tokensPerSecond: 86.4,
   });
 });
+
+it("omits stream_options.include_usage on the wire in real Pi SDK RPC when supportsUsageInStreaming is false", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-pi-no-stream-usage-"));
+  const receivedBodies: Array<Record<string, unknown>> = [];
+  let llmServer: Server | undefined;
+  try {
+    llmServer = createServer((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        const body = JSON.parse(
+          Buffer.concat(chunks).toString("utf8"),
+        ) as Record<string, unknown>;
+        receivedBodies.push(body);
+        response.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        response.end(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-no-usage",
+            object: "chat.completion.chunk",
+            choices: [
+              {
+                index: 0,
+                delta: { role: "assistant", content: "ok" },
+              },
+            ],
+          })}\n\ndata: ${JSON.stringify({
+            id: "chatcmpl-no-usage",
+            object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\ndata: [DONE]\n\n`,
+        );
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      llmServer!.listen(0, "127.0.0.1", resolve),
+    );
+    const llmAddr = llmServer.address();
+    if (!llmAddr || typeof llmAddr === "string") {
+      throw new Error("LLM server did not bind TCP port");
+    }
+
+    const agentDir = path.join(root, "agent");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          "localmodels-byok": {
+            baseUrl: `http://127.0.0.1:${llmAddr.port}/p/0123456789abcdef0123456789abcdef/v1`,
+            api: "openai-completions",
+            apiKey: "test-key",
+            models: [
+              {
+                id: "remote-strict-no-stream-options",
+                compat: {
+                  supportsDeveloperRole: false,
+                  supportsUsageInStreaming: false,
+                },
+              },
+            ],
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const systemPromptPath = path.join(root, "prompt.md");
+    await writeFile(systemPromptPath, "Answer briefly.", { mode: 0o600 });
+
+    const piCliPath = fileURLToPath(
+      new URL(
+        "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        import.meta.url,
+      ),
+    );
+    const piMcpPath = fileURLToPath(
+      new URL("../tools/pi-mcp.mjs", import.meta.url),
+    );
+    const { spawn } = await import("node:child_process");
+    const child = spawn(
+      process.execPath,
+      [
+        piCliPath,
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--system-prompt",
+        systemPromptPath,
+        "--model",
+        "localmodels-byok/remote-strict-no-stream-options",
+        "--extension",
+        piMcpPath,
+        "--tools",
+        "read",
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          PI_CODING_AGENT_DIR: agentDir,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+
+    const settled = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
+            ),
+          ),
+        15_000,
+      );
+      const check = () => {
+        for (const raw of stdout.split("\n")) {
+          if (!raw.trim()) continue;
+          try {
+            const parsed = JSON.parse(raw) as Record<string, unknown>;
+            if (
+              parsed.type === "agent_settled" ||
+              parsed.type === "agent_end"
+            ) {
+              clearTimeout(timer);
+              child.stdout.off("data", check);
+              resolve();
+              return;
+            }
+          } catch {
+            // ignore partial line
+          }
+        }
+      };
+      child.stdout.on("data", check);
+    });
+
+    child.stdin.write(
+      JSON.stringify({ type: "prompt", message: "Reply with ok." }) + "\n",
+    );
+    await settled;
+    child.kill("SIGTERM");
+
+    expect(receivedBodies.length).toBeGreaterThanOrEqual(1);
+    expect(receivedBodies[0]?.stream).toBe(true);
+    expect(receivedBodies[0]?.stream_options).toBeUndefined();
+  } finally {
+    if (llmServer) {
+      await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25_000);
 
 it("detects oMLX aliases/loopback port 8000 and extracts raw SSE cache usage cleanly", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;

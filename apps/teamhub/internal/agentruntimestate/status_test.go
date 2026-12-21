@@ -145,6 +145,50 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 		t.Fatalf("expected valid usage.updated with telemetry fields, got %v", err)
 	}
 
+	// Overflowing optional telemetry fields (e.g. tokens_per_second=1e308 or
+	// absurdly large decode_ms) must strip only the offending metric and accept
+	// the rest of the usage.updated event intact.
+	overflow := json.RawMessage(`{
+		"type":"usage.updated",
+		"model":"localmodels-lib-qwen/Qwen3-14B",
+		"last_usage":{"input":180,"cache_read":820,"cache_write":0,"output":242},
+		"cumulative_usage":{"input":180,"cache_read":820,"cache_write":0,"output":242},
+		"request_count":1,
+		"tool_count":0,
+		"tool_error_count":0,
+		"tool_total_ms":0,
+		"prompt_ms":380,
+		"decode_ms":99999999999999,
+		"tokens_per_second":1e308,
+		"steps":[{
+			"sequence":1,
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":4200,
+			"usage":{"input":180,"cache_read":820,"cache_write":0,"output":242},
+			"prompt_ms":380,
+			"decode_ms":99999999999999,
+			"tokens_per_second":1e308
+		}]
+	}`)
+	normalizedOverflow, err := normalizeOfferedPresentationEvent(overflow)
+	if err != nil {
+		t.Fatalf("expected overflow optional telemetry metric to be stripped rather than rejecting event, got %v", err)
+	}
+	var decodedOverflow usageUpdatedEvent
+	if err := json.Unmarshal(normalizedOverflow.Payload, &decodedOverflow); err != nil {
+		t.Fatalf("unmarshal sanitized payload: %v", err)
+	}
+	if decodedOverflow.TokensPerSecond != nil || decodedOverflow.DecodeMs != nil {
+		t.Fatalf("expected overflowing top-level speed/decode stripped, got tps=%v decode=%v", decodedOverflow.TokensPerSecond, decodedOverflow.DecodeMs)
+	}
+	if decodedOverflow.PromptMs == nil || *decodedOverflow.PromptMs != 380 || decodedOverflow.CumulativeUsage.Output != 242 {
+		t.Fatalf("expected valid fields preserved, got promptMs=%v usage=%+v", decodedOverflow.PromptMs, decodedOverflow.CumulativeUsage)
+	}
+	if len(decodedOverflow.Steps) != 1 || decodedOverflow.Steps[0].TokensPerSecond != nil || decodedOverflow.Steps[0].DecodeMs != nil {
+		t.Fatalf("expected overflowing step speed/decode stripped, got %+v", decodedOverflow.Steps)
+	}
+
 	for _, tc := range []struct {
 		name string
 		raw  string
@@ -172,10 +216,6 @@ func TestNormalizeUsageUpdatedReplyTelemetryValidation(t *testing.T) {
 		{
 			name: "step negative decode_ms",
 			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"steps":[{"sequence":1,"granularity":"delta","started_at_unix_ms":1,"responded_at_unix_ms":2,"usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"decode_ms":-2}]}`,
-		},
-		{
-			name: "overflow tokens_per_second 1e308",
-			raw:  `{"type":"usage.updated","last_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"cumulative_usage":{"input":1,"cache_read":0,"cache_write":0,"output":1},"request_count":1,"tool_count":0,"tool_error_count":0,"tool_total_ms":0,"tokens_per_second":1e308}`,
 		},
 		{
 			name: "explicit null engine",

@@ -12,6 +12,7 @@ import {
   hasRenderableReplyTelemetry,
   syncRoomReplyTelemetry,
   type LiveReplyTelemetryEntry,
+  type RoomRunTelemetryObservation,
 } from "./reply-telemetry-store";
 
 const MIN_CLIENT_DECODE_MS = 50;
@@ -387,14 +388,13 @@ export interface DeriveRoomReplyTelemetryInput {
 }
 
 /**
- * Pure aggregator that maps each Room Run's highest-ordinal `usage.updated`
- * presentation event strictly onto that Run's final non-continuing Assistant
- * reply via explicit `presentation.output_created` linkage (never by fuzzy
- * timestamp guessing across Runs).
+ * Pure aggregator that produces per-Run telemetry observations with strict
+ * monotonic output & usage ordinals from explicit `presentation.output_created`
+ * linkage (never by fuzzy timestamp guessing across Runs).
  */
-export function deriveRoomReplyTelemetry(
+export function deriveRoomReplyTelemetryObservations(
   input: DeriveRoomReplyTelemetryInput,
-): readonly LiveReplyTelemetryEntry[] {
+): readonly RoomRunTelemetryObservation[] {
   const {
     messages,
     roomId,
@@ -402,7 +402,7 @@ export function deriveRoomReplyTelemetry(
     runtimePresentationEventsByRunStatusId,
   } = input;
 
-  if (runStatuses.length === 0 || messages.length === 0) {
+  if (runStatuses.length === 0) {
     return [];
   }
 
@@ -411,7 +411,7 @@ export function deriveRoomReplyTelemetry(
     messageById.set(message.id, message);
   }
 
-  const entries: LiveReplyTelemetryEntry[] = [];
+  const observations: RoomRunTelemetryObservation[] = [];
 
   for (const runStatus of runStatuses) {
     const rawRecords =
@@ -428,30 +428,38 @@ export function deriveRoomReplyTelemetry(
         break;
       }
     }
-    if (
-      !latestUsageRecord ||
-      latestUsageRecord.event.type !== "usage.updated"
-    ) {
-      continue;
-    }
 
     // Walk presentation outputs in ascending event_ordinal order to find the
-    // Run's globally latest non-continuing conversation message. If the Run's
-    // latest final reply lives in another Room/Thread or has not yet arrived
-    // in `messages`, this Room must not claim the Run's telemetry on an older
-    // reply.
+    // Run's globally latest non-continuing conversation message and its exact
+    // output ordinal so older batches can never retract or overwrite newer
+    // targets and newer targets supersede persisted older messages.
     const continuingMessageIds = new Set<string>();
     let targetMessageId: string | undefined;
+    let targetRoomSeq: number | undefined;
+    let latestOutputOrdinal: bigint | undefined;
+    let supersededByOtherRoom = false;
+    let targetMarkedContinuing = false;
 
     for (const record of sortedRecords) {
       if (record.event.type !== "presentation.output_created") continue;
       if (record.event.output_kind !== "message") continue;
+
+      const recordOrdinal = parseEventOrdinal(record.event_ordinal);
+      if (
+        recordOrdinal !== undefined &&
+        (latestOutputOrdinal === undefined ||
+          recordOrdinal > latestOutputOrdinal)
+      ) {
+        latestOutputOrdinal = recordOrdinal;
+      }
 
       if (record.event.continues) {
         if (record.message_id) {
           continuingMessageIds.add(record.message_id);
           if (targetMessageId === record.message_id) {
             targetMessageId = undefined;
+            targetRoomSeq = undefined;
+            targetMarkedContinuing = true;
           }
         }
         continue;
@@ -459,6 +467,9 @@ export function deriveRoomReplyTelemetry(
 
       if (record.message_room_id && record.message_room_id !== roomId) {
         targetMessageId = undefined;
+        targetRoomSeq = undefined;
+        supersededByOtherRoom = true;
+        targetMarkedContinuing = false;
         continue;
       }
 
@@ -469,12 +480,17 @@ export function deriveRoomReplyTelemetry(
       const candidate = messageById.get(record.message_id);
       if (!candidate) {
         targetMessageId = undefined;
+        targetRoomSeq = undefined;
+        supersededByOtherRoom = true;
+        targetMarkedContinuing = false;
         continue;
       }
       if (candidate.continues) {
         continuingMessageIds.add(record.message_id);
         if (targetMessageId === record.message_id) {
           targetMessageId = undefined;
+          targetRoomSeq = undefined;
+          targetMarkedContinuing = true;
         }
         continue;
       }
@@ -483,26 +499,80 @@ export function deriveRoomReplyTelemetry(
         !continuingMessageIds.has(record.message_id)
       ) {
         targetMessageId = record.message_id;
+        targetRoomSeq = candidate.room_seq;
+        supersededByOtherRoom = false;
+        targetMarkedContinuing = false;
       }
     }
 
-    if (!targetMessageId) continue;
+    const usageOrdinal = latestUsageRecord
+      ? parseEventOrdinal(latestUsageRecord.event_ordinal)
+      : undefined;
 
-    const telemetry = buildReplyTelemetryFromUsageEvent(
-      latestUsageRecord.event,
-      runStatus,
-    );
-    if (!telemetry) continue;
+    let entry: LiveReplyTelemetryEntry | undefined;
+    if (
+      targetMessageId &&
+      latestUsageRecord &&
+      latestUsageRecord.event.type === "usage.updated"
+    ) {
+      const telemetry = buildReplyTelemetryFromUsageEvent(
+        latestUsageRecord.event,
+        runStatus,
+      );
+      if (telemetry) {
+        entry = {
+          messageId: targetMessageId,
+          roomId,
+          telemetry,
+          ...(usageOrdinal !== undefined ? { eventOrdinal: usageOrdinal } : {}),
+          ...(latestOutputOrdinal !== undefined
+            ? { outputOrdinal: latestOutputOrdinal }
+            : {}),
+          ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+        };
+      }
+    }
 
-    const eventOrdinal = parseEventOrdinal(latestUsageRecord.event_ordinal);
-    entries.push({
-      messageId: targetMessageId,
-      roomId,
-      telemetry,
-      ...(eventOrdinal !== undefined ? { eventOrdinal } : {}),
-    });
+    if (
+      entry ||
+      supersededByOtherRoom ||
+      targetMarkedContinuing ||
+      latestOutputOrdinal !== undefined
+    ) {
+      observations.push({
+        roomId,
+        runId: runStatus.run_id,
+        ...(targetMessageId !== undefined ? { targetMessageId } : {}),
+        ...(latestOutputOrdinal !== undefined
+          ? { outputOrdinal: latestOutputOrdinal }
+          : {}),
+        ...(targetRoomSeq !== undefined ? { targetRoomSeq } : {}),
+        ...(usageOrdinal !== undefined ? { usageOrdinal } : {}),
+        ...(supersededByOtherRoom ? { supersededByOtherRoom: true } : {}),
+        ...(targetMarkedContinuing ? { targetMarkedContinuing: true } : {}),
+        ...(entry !== undefined ? { entry } : {}),
+      });
+    }
   }
 
+  return observations;
+}
+
+/**
+ * Pure aggregator that maps each Room Run's highest-ordinal `usage.updated`
+ * presentation event strictly onto that Run's final non-continuing Assistant
+ * reply via explicit `presentation.output_created` linkage (never by fuzzy
+ * timestamp guessing across Runs).
+ */
+export function deriveRoomReplyTelemetry(
+  input: DeriveRoomReplyTelemetryInput,
+): readonly LiveReplyTelemetryEntry[] {
+  const entries: LiveReplyTelemetryEntry[] = [];
+  for (const obs of deriveRoomReplyTelemetryObservations(input)) {
+    if (obs.entry) {
+      entries.push(obs.entry);
+    }
+  }
   return entries;
 }
 
@@ -517,9 +587,9 @@ export function ReplyTelemetryCollector({
   runStatuses,
   runtimePresentationEventsByRunStatusId,
 }: DeriveRoomReplyTelemetryInput) {
-  const entries = useMemo(
+  const observations = useMemo(
     () =>
-      deriveRoomReplyTelemetry({
+      deriveRoomReplyTelemetryObservations({
         messages,
         roomId,
         runStatuses,
@@ -528,14 +598,9 @@ export function ReplyTelemetryCollector({
     [messages, roomId, runStatuses, runtimePresentationEventsByRunStatusId],
   );
 
-  const observedRunIds = useMemo(
-    () => runStatuses.map((status) => status.run_id).filter(Boolean),
-    [runStatuses],
-  );
-
   useEffect(() => {
-    syncRoomReplyTelemetry(roomId, entries, observedRunIds);
-  }, [entries, observedRunIds, roomId]);
+    syncRoomReplyTelemetry(roomId, observations);
+  }, [observations, roomId]);
 
   return null;
 }

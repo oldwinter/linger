@@ -670,7 +670,11 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		return normalized, err
 	case "usage.updated":
 		var event usageUpdatedEvent
-		if hasExplicitNullUsageField(raw) || strictJSON(raw, &event) != nil || !validUsageUpdatedEvent(event) {
+		if hasExplicitNullUsageField(raw) || strictJSON(raw, &event) != nil {
+			return normalizedPresentationEvent{}, ErrInvalid
+		}
+		sanitizeOptionalUsageUpdatedMetrics(&event)
+		if !validUsageUpdatedEvent(event) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		return normalizedEvent(event.Type, event)
@@ -763,6 +767,34 @@ func hasExplicitNullUsageField(raw json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// sanitizeOptionalUsageUpdatedMetrics strips out-of-range or non-finite
+// optional speed/duration fields (such as 1e308 floats) so one malformed
+// optional telemetry metric never causes the entire usage.updated event to be
+// dropped. Negative values and explicit JSON nulls still fail validation.
+func sanitizeOptionalUsageUpdatedMetrics(event *usageUpdatedEvent) {
+	if event.TokensPerSecond != nil && (math.IsNaN(*event.TokensPerSecond) || math.IsInf(*event.TokensPerSecond, 0) || *event.TokensPerSecond > maxUsageUpdatedTokensPerSecond) {
+		event.TokensPerSecond = nil
+	}
+	if event.DecodeMs != nil && *event.DecodeMs > maxUsageUpdatedDurationMs {
+		event.DecodeMs = nil
+	}
+	if event.PromptMs != nil && *event.PromptMs > maxUsageUpdatedDurationMs {
+		event.PromptMs = nil
+	}
+	for i := range event.Steps {
+		step := &event.Steps[i]
+		if step.TokensPerSecond != nil && (math.IsNaN(*step.TokensPerSecond) || math.IsInf(*step.TokensPerSecond, 0) || *step.TokensPerSecond > maxUsageUpdatedTokensPerSecond) {
+			step.TokensPerSecond = nil
+		}
+		if step.DecodeMs != nil && *step.DecodeMs > maxUsageUpdatedDurationMs {
+			step.DecodeMs = nil
+		}
+		if step.PromptMs != nil && *step.PromptMs > maxUsageUpdatedDurationMs {
+			step.PromptMs = nil
+		}
+	}
 }
 
 func validUsageUpdatedTokensPerSecond(value *float64) bool {

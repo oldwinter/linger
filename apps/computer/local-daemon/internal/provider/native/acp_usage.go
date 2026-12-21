@@ -328,7 +328,7 @@ func (t *antigravityTurn) recordPromptUsage(
 	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
 		usedCount := TokenCount{Input: observedUsed}
 		last[model] = usedCount
-		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount, Engine: "antigravity"}, now)
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: "context-used-step-1", Usage: usedCount, Engine: "antigravity"}, now)
 		response.Granularity = GranularityItem
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	default:

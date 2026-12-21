@@ -791,5 +791,132 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
     const overflowFinal = overflowTimeline.takeFinalUsageUpdate();
     expect(overflowFinal?.tokensPerSecond).toBeUndefined();
     expect(overflowFinal?.cumulativeUsage.output).toBe(50);
+
+    // 10. Per-step separation of context_used window occupancy (8192) vs real
+    //     usage (150): must NEVER sum into 8342 in either order.
+    const mixedContextFirst = new RunTimeline(logger, "run-acp-mixed-1", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "gemini",
+    });
+    mixedContextFirst.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_400,
+      granularity: "item",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "context-used-step-1",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    mixedContextFirst.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_500,
+      respondedAtUnixMs: 2_200,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      messageId: "transcript-step-1",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+    });
+    const mixedFirstFinal = mixedContextFirst.takeFinalUsageUpdate();
+    expect(mixedFirstFinal?.cumulativeUsage).toEqual({
+      input: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 50,
+    });
+    expect(mixedFirstFinal?.steps?.[0]?.usage).toEqual({
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+
+    const mixedRealFirst = new RunTimeline(logger, "run-acp-mixed-2", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "cursor",
+    });
+    mixedRealFirst.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 1_500,
+      granularity: "delta",
+      model: "cursor-model",
+      engine: "cursor",
+      messageId: "transcript-step-1",
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+    });
+    mixedRealFirst.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_600,
+      respondedAtUnixMs: 2_000,
+      granularity: "item",
+      model: "cursor-model",
+      engine: "cursor",
+      usage: { input: 8_192, cacheRead: 0, cacheWrite: 0, output: 0 },
+    });
+    const mixedRealFirstFinal = mixedRealFirst.takeFinalUsageUpdate();
+    expect(mixedRealFirstFinal?.cumulativeUsage).toEqual({
+      input: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 50,
+    });
+    expect(mixedRealFirstFinal?.lastUsage).toEqual({
+      input: 8_192,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    });
+    expect(mixedRealFirstFinal?.lastUsageSource).toBe("context_used");
+
+    // 11. Empty-turn recovery defers final:true via takePendingUsageUpdate and
+    //     recomputes run-wide cache hit ratio (900 / 1000 = 0.9, NOT 0%).
+    const recoveryTimeline = new RunTimeline(logger, "run-empty-recovery", 1, {
+      midTurnThrottleMs: 10_000,
+      runtimeType: "pi",
+    });
+    recoveryTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_200,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      kvHitRatio: 1,
+      cumulativeKvHitRatio: 1,
+      usage: { input: 0, cacheRead: 900, cacheWrite: 0, output: 10 },
+    });
+    const preRecoveryPending = recoveryTimeline.takePendingUsageUpdate();
+    expect(preRecoveryPending?.final).not.toBe(true);
+    expect(preRecoveryPending?.cumulativeKvHitRatio).toBe(1);
+
+    recoveryTimeline.reopenForRecovery();
+    recoveryTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 2_500,
+      firstItemAtUnixMs: 2_700,
+      respondedAtUnixMs: 3_500,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      kvHitRatio: 0,
+      cumulativeKvHitRatio: 0,
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+    });
+    const postRecoveryFinal = recoveryTimeline.takeFinalUsageUpdate();
+    expect(postRecoveryFinal).toMatchObject({
+      final: true,
+      requestCount: 2,
+      cumulativeUsage: {
+        input: 100,
+        cacheRead: 900,
+        cacheWrite: 0,
+        output: 60,
+      },
+      cumulativeKvHitRatio: 0.9,
+    });
+    expect(postRecoveryFinal?.steps?.[1]?.cumulativeKvHitRatio).toBe(0.9);
   });
 });

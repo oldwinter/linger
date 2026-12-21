@@ -1257,4 +1257,265 @@ describe("reply-telemetry-lingerx", () => {
       expect(footers[200]?.textContent).toContain("500 tok");
     });
   });
+
+  it("suppresses persisted older message A when same Run emits newer message B, and prevents older out-of-order batches from retracting B", async () => {
+    const persistedMsgA = makeMessage({
+      created_at: "2026-12-21T10:00:02.000Z",
+      id: "msg-persisted-a",
+      raw_message: "Earlier reply from run-same.",
+      reply_telemetry: {
+        duration_ms: 1200,
+        engine: "llama.cpp",
+        final: true,
+        granularity: "delta",
+        input_tokens: 70,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 30,
+        run_id: "run-same",
+        step_count: 1,
+        total_tokens: 100,
+      },
+      room_seq: 1,
+    });
+    const newerMsgB = makeMessage({
+      created_at: "2026-12-21T10:00:05.000Z",
+      id: "msg-newer-b",
+      raw_message: "Final reply from run-same.",
+      room_seq: 2,
+    });
+    const runSame = makeRunStatus({
+      id: "run-status-same",
+      run_id: "run-same",
+      status: "completed",
+    });
+
+    const newerBatchEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          output_id: "out-a",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "2",
+        message_id: persistedMsgA.id,
+        message_room_id: "room-1",
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          output_id: "out-b",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "4",
+        message_id: newerMsgB.id,
+        message_room_id: "room-1",
+        segment_id: "seg-2",
+      },
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 150,
+            output: 60,
+          },
+          engine: "llama.cpp",
+          final: true,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 80,
+            output: 30,
+          },
+          model: "Qwen3-14B",
+          request_count: 2,
+          responded_at_unix_ms: 4000,
+          started_at_unix_ms: 1000,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          type: "usage.updated",
+        },
+        event_ordinal: "5",
+        segment_id: "seg-2",
+      },
+    ];
+
+    const view = render(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA, newerMsgB]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{
+            [runSame.id]: newerBatchEvents,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    // Persisted message A (100 tok) MUST be suppressed once newer same-Run B (210 tok) arrives.
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+      expect(footers[0]?.textContent).not.toContain("100 tok");
+    });
+
+    // Replaying an older independent batch (ordinal 2 -> A only, or ordinal 1 continuing-only)
+    // must NEVER retract B or revert to A!
+    const olderBatchPointingToA: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        {
+          event: {
+            output_id: "out-a",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
+          },
+          event_ordinal: "2",
+          message_id: persistedMsgA.id,
+          message_room_id: "room-1",
+          segment_id: "seg-1",
+        },
+        {
+          event: {
+            cumulative_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            engine: "llama.cpp",
+            final: false,
+            granularity: "delta",
+            is_local: true,
+            last_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 70,
+              output: 30,
+            },
+            model: "Qwen3-14B",
+            request_count: 1,
+            responded_at_unix_ms: 2200,
+            started_at_unix_ms: 1000,
+            tool_count: 0,
+            tool_error_count: 0,
+            tool_total_ms: 0,
+            type: "usage.updated",
+          },
+          event_ordinal: "3",
+          segment_id: "seg-1",
+        },
+      ];
+
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA, newerMsgB]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{
+            [runSame.id]: olderBatchPointingToA,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    const olderContinuingOnlyBatch: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        {
+          event: {
+            continues: true,
+            output_id: "out-interim",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
+          },
+          event_ordinal: "1",
+          message_id: "msg-interim-0",
+          message_room_id: "room-1",
+          segment_id: "seg-0",
+        },
+      ];
+
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[persistedMsgA, newerMsgB]}
+          roomId="room-1"
+          runStatuses={[runSame]}
+          runtimePresentationEventsByRunStatusId={{
+            [runSame.id]: olderContinuingOnlyBatch,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={persistedMsgA} />
+        <MessageReplyTelemetrySlot message={newerMsgB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("210 tok");
+    });
+  });
+
+  it("cancels pending 180ms hover open timer when Escape is pressed before the popover opens", () => {
+    vi.useFakeTimers();
+    try {
+      const telemetry: TeamHubMessageReplyTelemetry = {
+        duration_ms: 1500,
+        engine: "llama.cpp",
+        final: true,
+        granularity: "delta",
+        input_tokens: 100,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 50,
+        tokens_per_second: 80,
+        total_tokens: 150,
+      };
+      const msg = makeMessage({
+        id: "msg-hover-esc",
+        reply_telemetry: telemetry,
+      });
+
+      render(
+        <ReplyTelemetryFooter
+          message={msg}
+          telemetry={telemetry}
+          visibility="always"
+        />,
+      );
+
+      const containerEl = screen.getByTestId("reply-telemetry-footer");
+      fireEvent.mouseEnter(containerEl);
+      act(() => {
+        vi.advanceTimersByTime(80);
+      });
+      expect(screen.queryByTestId("reply-telemetry-popover")).toBeNull();
+
+      // Press Escape during the 180ms delay window -> cancels pending timer.
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(screen.queryByTestId("reply-telemetry-popover")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -2281,6 +2281,14 @@ function roundTelemetryFloat(value) {
 
 const BYOK_PROXY_PATH_RE = /^\/p\/[0-9a-f]+(?:\/|$)/i;
 
+function isStreamingUsageExplicitlyDisabled(model) {
+  return (
+    isPlainRecord(model) &&
+    isPlainRecord(model.compat) &&
+    model.compat.supportsUsageInStreaming === false
+  );
+}
+
 function shouldInjectLoopbackStreamingUsage(model) {
   if (!isPlainRecord(model)) {
     return false;
@@ -2559,16 +2567,35 @@ export function registerKvCacheTelemetry(pi, options = {}) {
           : undefined,
       model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
     };
-    if (
-      shouldInjectLoopbackStreamingUsage(ctx?.model) &&
-      isPlainRecord(event?.payload) &&
-      event.payload.stream === true &&
-      event.payload.stream_options === undefined
-    ) {
-      return {
-        ...event.payload,
-        stream_options: { include_usage: true },
-      };
+    if (isPlainRecord(event?.payload)) {
+      if (
+        isStreamingUsageExplicitlyDisabled(ctx?.model) &&
+        isPlainRecord(event.payload.stream_options) &&
+        Object.prototype.hasOwnProperty.call(
+          event.payload.stream_options,
+          "include_usage",
+        )
+      ) {
+        const restStreamOptions = { ...event.payload.stream_options };
+        delete restStreamOptions.include_usage;
+        const nextPayload = { ...event.payload };
+        if (Object.keys(restStreamOptions).length > 0) {
+          nextPayload.stream_options = restStreamOptions;
+        } else {
+          delete nextPayload.stream_options;
+        }
+        return nextPayload;
+      }
+      if (
+        shouldInjectLoopbackStreamingUsage(ctx?.model) &&
+        event.payload.stream === true &&
+        event.payload.stream_options === undefined
+      ) {
+        return {
+          ...event.payload,
+          stream_options: { include_usage: true },
+        };
+      }
     }
     return undefined;
   });

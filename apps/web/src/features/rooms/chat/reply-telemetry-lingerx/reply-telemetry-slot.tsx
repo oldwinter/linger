@@ -10,6 +10,7 @@ import {
   hasRenderableReplyTelemetry,
   mergeReplyTelemetry,
   useMessageReplyTelemetry,
+  useRunTelemetrySuperseded,
 } from "./reply-telemetry-store";
 
 const ReplyTelemetryFooter = lazy(async () => ({
@@ -18,9 +19,10 @@ const ReplyTelemetryFooter = lazy(async () => ({
 
 /**
  * Lightweight slot rendered beneath completed Assistant conversation replies.
- * Subscribes only to its own `message.id` in the volatile live store and
- * lazy-loads the footer + popover chunk only when renderable metrics exist
- * under the current display preference.
+ * Subscribes only to its own `message.id` (and its persisted `run_id`, if any,
+ * so a newer reply from the same Run suppresses an older persisted copy
+ * without double-rendering) and lazy-loads the footer + popover chunk only
+ * when renderable metrics exist under the current display preference.
  */
 export const MessageReplyTelemetrySlot = memo(
   function MessageReplyTelemetrySlot({
@@ -29,16 +31,22 @@ export const MessageReplyTelemetrySlot = memo(
     readonly message: TeamHubMessage;
   }) {
     const liveTelemetry = useMessageReplyTelemetry(message.id);
+    const supersededByRun = useRunTelemetrySuperseded(
+      message.room_id,
+      message.id,
+      message.reply_telemetry?.run_id,
+      message.room_seq,
+    );
     const visibility = useReplyTelemetryVisibility();
 
     if (message.continues || message.card) {
       return null;
     }
 
-    const telemetry = mergeReplyTelemetry(
-      message.reply_telemetry,
-      liveTelemetry,
-    );
+    const effectivePersisted = supersededByRun
+      ? undefined
+      : message.reply_telemetry;
+    const telemetry = mergeReplyTelemetry(effectivePersisted, liveTelemetry);
     if (
       !hasRenderableReplyTelemetry(telemetry) ||
       !shouldShowReplyTelemetry(telemetry, visibility)

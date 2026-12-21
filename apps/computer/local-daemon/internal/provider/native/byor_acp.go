@@ -1918,7 +1918,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: usedCount}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount, Engine: byorEngine}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: usedCount, Engine: byorEngine}, now)
 				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
@@ -1930,7 +1930,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count, Engine: byorEngine}, now)
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: "context-used-step-1", Usage: count, Engine: byorEngine}, now)
 				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}

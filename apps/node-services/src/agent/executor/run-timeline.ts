@@ -22,6 +22,7 @@ const ACP_RUNTIME_TYPES = new Set([
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
 const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
+const CONTEXT_USED_STEP_MESSAGE_ID_PREFIX = "context-used-step-";
 const MIN_CLIENT_DECODE_MS = 50;
 const MIN_CLIENT_DECODE_OUTPUT_TOKENS = 2;
 const MAX_TOKENS_PER_SECOND = 1e7;
@@ -207,6 +208,7 @@ export class RunTimeline {
   #wavesAtLastMainResponse = 0;
   #lastMainResponseTranscriptVerified = false;
   #lastMainResponseUsageVerified = false;
+  #lastMainResponseContextUsed = false;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
   #firstStepGranularity: RuntimeTurnMetricsGranularity | undefined;
@@ -215,6 +217,7 @@ export class RunTimeline {
   #lastEngine: string | undefined;
   #lastUsage: RuntimeUsageTokenCounts | undefined;
   #hasSubAgentRequests = false;
+  #hasRecovered = false;
   #cumulativeInput = 0;
   #cumulativeCacheRead = 0;
   #cumulativeCacheWrite = 0;
@@ -261,12 +264,14 @@ export class RunTimeline {
   }
 
   /**
-   * Reopens the timeline before an empty-turn recovery turn for the same
-   * `local_run_id` so recovery usage accumulates onto the initial turn instead
-   * of resetting counts and splitting history snapshots.
+   * Reopens the timeline before an empty-turn recovery or resumed yield turn
+   * for the same `local_run_id` so subsequent provider steps accumulate onto
+   * the initial turn and recompute run-wide cache hit ratio instead of
+   * resetting counts or inheriting a provider-local 0% ratio.
    */
   reopenForRecovery(): void {
     this.#finalEmitted = false;
+    this.#hasRecovered = true;
   }
 
   observe(event: RunEvent): void {
@@ -285,35 +290,6 @@ export class RunTimeline {
             : nonNegativeInt(event.usage.reasoning);
         const promptTokens = input + cacheRead + cacheWrite;
 
-        this.#requestCount += 1;
-        this.#cumulativeInput += input;
-        this.#cumulativeCacheRead += cacheRead;
-        this.#cumulativeCacheWrite += cacheWrite;
-        this.#cumulativeOutput += output;
-        if (reasoning !== undefined) {
-          this.#hasReasoning = true;
-          this.#cumulativeReasoning += reasoning;
-        }
-        const cumPromptTokens =
-          this.#cumulativeInput +
-          this.#cumulativeCacheRead +
-          this.#cumulativeCacheWrite;
-        const derivedKvHitRatio =
-          clampUnitRatio(event.kvHitRatio) ??
-          (promptTokens > 0
-            ? clampUnitRatio(cacheRead / promptTokens)
-            : undefined);
-        const derivedCumKvHitRatio =
-          clampUnitRatio(event.cumulativeKvHitRatio) ??
-          (cumPromptTokens > 0
-            ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
-            : undefined);
-        const degradedReason =
-          typeof event.kvDegradedReason === "string" &&
-          event.kvDegradedReason.trim().length > 0
-            ? event.kvDegradedReason.trim().slice(0, 64)
-            : undefined;
-
         const usageRecord: RuntimeUsageTokenCounts = {
           input,
           cacheRead,
@@ -321,6 +297,67 @@ export class RunTimeline {
           output,
           ...(reasoning === undefined ? {} : { reasoning }),
         };
+        // Strictly distinguish per-step context-window occupancy readings
+        // (`context_used`) from real token consumption so an occupancy reading
+        // (e.g. 8192 context used) is never summed with real step consumption
+        // (e.g. 150 tokens -> must stay 150, never 8342).
+        const isContextUsedOnlyStep =
+          (typeof event.messageId === "string" &&
+            event.messageId.startsWith(CONTEXT_USED_STEP_MESSAGE_ID_PREFIX)) ||
+          (isACPRuntimeType(this.#runtimeType) &&
+            !(
+              typeof event.messageId === "string" &&
+              (event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX) ||
+                event.messageId.startsWith(
+                  USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX,
+                ))
+            ) &&
+            isUsedOnlyUsage(usageRecord));
+
+        this.#requestCount += 1;
+        if (agent !== MAIN_AGENT) {
+          this.#hasSubAgentRequests = true;
+        }
+        if (!isContextUsedOnlyStep) {
+          this.#cumulativeInput += input;
+          this.#cumulativeCacheRead += cacheRead;
+          this.#cumulativeCacheWrite += cacheWrite;
+          this.#cumulativeOutput += output;
+          if (reasoning !== undefined) {
+            this.#hasReasoning = true;
+            this.#cumulativeReasoning += reasoning;
+          }
+        }
+        const cumPromptTokens =
+          this.#cumulativeInput +
+          this.#cumulativeCacheRead +
+          this.#cumulativeCacheWrite;
+        const derivedKvHitRatio = isContextUsedOnlyStep
+          ? undefined
+          : (clampUnitRatio(event.kvHitRatio) ??
+            (promptTokens > 0
+              ? clampUnitRatio(cacheRead / promptTokens)
+              : undefined));
+        const mustRecomputeRunWideKvRatio =
+          this.#hasSubAgentRequests || this.#hasRecovered;
+        const derivedCumKvHitRatio = isContextUsedOnlyStep
+          ? undefined
+          : mustRecomputeRunWideKvRatio
+            ? cumPromptTokens > 0
+              ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+              : undefined
+            : (clampUnitRatio(event.cumulativeKvHitRatio) ??
+              (cumPromptTokens > 0
+                ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+                : undefined));
+        const degradedReason =
+          typeof event.kvDegradedReason === "string" &&
+          event.kvDegradedReason.trim().length > 0
+            ? event.kvDegradedReason.trim().slice(0, 64)
+            : undefined;
+        const stepUsageRecord: RuntimeUsageTokenCounts = isContextUsedOnlyStep
+          ? { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+          : usageRecord;
         const startedAt = nonNegativeInt(event.startedAtUnixMs);
         const respondedAt = Math.max(
           startedAt,
@@ -397,6 +434,7 @@ export class RunTimeline {
         } else if (
           event.granularity === "delta" &&
           !hasUnisolatedToolSpan &&
+          !isContextUsedOnlyStep &&
           !isUsedOnlyUsage(usageRecord) &&
           firstItemAt !== undefined &&
           respondedAt - firstItemAt >= MIN_CLIENT_DECODE_MS &&
@@ -422,12 +460,9 @@ export class RunTimeline {
           }
         }
 
-        if (agent !== MAIN_AGENT) {
-          this.#hasSubAgentRequests = true;
-        }
         // Keep run-wide timing bounds, first-step granularity/firstItemAt
-        // provenance, and cumulative KV ratio consistent across main and
-        // sub-agent steps.
+        // provenance, and cumulative KV ratio consistent across main, sub-agent,
+        // and recovery steps.
         if (
           this.#firstStartedAtUnixMs === undefined ||
           startedAt < this.#firstStartedAtUnixMs
@@ -442,13 +477,7 @@ export class RunTimeline {
         ) {
           this.#lastRespondedAtUnixMs = respondedAt;
         }
-        if (this.#hasSubAgentRequests) {
-          if (cumPromptTokens > 0) {
-            this.#cumulativeKvHitRatio = clampUnitRatio(
-              this.#cumulativeCacheRead / cumPromptTokens,
-            );
-          }
-        } else if (derivedCumKvHitRatio !== undefined) {
+        if (derivedCumKvHitRatio !== undefined) {
           this.#cumulativeKvHitRatio = derivedCumKvHitRatio;
         }
 
@@ -466,6 +495,7 @@ export class RunTimeline {
             this.#lastMainResponseUsageVerified =
               typeof event.messageId === "string" &&
               event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
+            this.#lastMainResponseContextUsed = isContextUsedOnlyStep;
           }
           this.#lastUsage = usageRecord;
           if (trimmedModel) this.#lastModel = trimmedModel;
@@ -487,7 +517,7 @@ export class RunTimeline {
             ? {}
             : { firstItemAtUnixMs: firstItemAt }),
           respondedAtUnixMs: respondedAt,
-          usage: usageRecord,
+          usage: stepUsageRecord,
           ...(derivedKvHitRatio === undefined
             ? {}
             : { kvHitRatio: derivedKvHitRatio }),
@@ -659,6 +689,31 @@ export class RunTimeline {
   }
 
   /**
+   * Returns a non-final `usage.updated` snapshot when a provider turn ends
+   * with unemitted requests or tools before the Run reaches its true terminal
+   * state (e.g. before empty-turn recovery or a yield).
+   */
+  takePendingUsageUpdate(
+    nowMs: number = Date.now(),
+  ): RuntimeUsageUpdatedEvent | undefined {
+    if (this.#requestCount === 0 && this.#toolCount === 0) {
+      return undefined;
+    }
+    if (
+      this.#requestCount === this.#lastEmittedRequestCount &&
+      this.#toolCount === this.#lastEmittedToolCount &&
+      this.#kvDegradedReason === this.#lastEmittedKvDegradedReason
+    ) {
+      return undefined;
+    }
+    this.#lastEmittedRequestCount = this.#requestCount;
+    this.#lastEmittedToolCount = this.#toolCount;
+    this.#lastEmittedAtMs = nowMs;
+    this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    return this.#snapshotUsageEvent(false);
+  }
+
+  /**
    * Returns the final bounded turn metrics summary once at run end so Activity
    * and Waterfall drawers can render exact phase breakdowns.
    */
@@ -678,6 +733,7 @@ export class RunTimeline {
 
   #hasTrustedSingleStepLastUsage(): boolean {
     if (!this.#lastUsage) return false;
+    if (this.#lastMainResponseContextUsed) return true;
     if (!isACPRuntimeType(this.#runtimeType)) return true;
     if (isUsedOnlyUsage(this.#lastUsage)) return true;
     if (
@@ -717,6 +773,7 @@ export class RunTimeline {
       return "transcript_step";
     }
     if (
+      this.#lastMainResponseContextUsed ||
       this.#lastMainResponseUsageVerified ||
       isUsedOnlyUsage(this.#lastUsage)
     ) {
