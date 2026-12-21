@@ -1414,6 +1414,7 @@ export interface DesktopPowerAwakeStateSnapshot {
   readonly temporarilyPaused: boolean;
   readonly battery: DesktopPowerAwakeBatterySnapshot;
   readonly debouncingRelease: boolean;
+  readonly keepOnlineActive?: boolean;
 }
 
 export interface DesktopPowerAwakePreferencesPatch {
@@ -1439,6 +1440,26 @@ export interface DesktopPowerAwakeBridge {
  * Smart Power Awake Guard bridge exposed by LingerX Desktop.
  * Absent in pure Web browser sessions and older desktop shells.
  */
+export interface DesktopComputerStatusBridge {
+  getStatus(): Promise<{ readonly computerId?: string } | undefined>;
+  onStatus?(
+    callback: (status: { readonly computerId?: string } | undefined) => void,
+  ): () => void;
+}
+
+export function desktopComputer(): DesktopComputerStatusBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as Window & {
+      lingerDesktop?: { computer?: DesktopComputerStatusBridge };
+    }
+  ).lingerDesktop?.computer;
+  if (!candidate || typeof candidate.getStatus !== "function") {
+    return undefined;
+  }
+  return candidate;
+}
+
 export function desktopPowerAwake(): DesktopPowerAwakeBridge | undefined {
   if (typeof window === "undefined") return undefined;
   const candidate = (

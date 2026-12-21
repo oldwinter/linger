@@ -844,6 +844,19 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/general`);
           return;
         }
+        if (
+          path === "/settings#power-awake" ||
+          path === "/settings/general#power-awake"
+        ) {
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setAccountMenuOpen(false);
+          setMobileNavigationOpen(false);
+          void navigate(
+            `/t/${encodeURIComponent(tenantId)}/settings/general#power-awake`,
+          );
+          return;
+        }
         if (path === "/settings/about") {
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/about`);
           return;

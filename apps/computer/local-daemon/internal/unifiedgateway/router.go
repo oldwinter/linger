@@ -64,7 +64,11 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		}
 
 		s.activeRequests.Add(1)
-		defer s.activeRequests.Add(-1)
+		s.notifyActivityChange()
+		defer func() {
+			s.activeRequests.Add(-1)
+			s.notifyActivityChange()
+		}()
 
 		switch {
 		case r.URL.Path == "/v1/models":

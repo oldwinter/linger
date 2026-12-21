@@ -657,6 +657,23 @@ type activeOperation struct {
 	pendingInputs           map[string]*pendingOperationInput
 	rejectionSnapshot       provider.RejectionSnapshot
 	hasRejectionSnapshot    bool
+	waitingForHuman         func() bool
+}
+
+func (op *activeOperation) isWaitingForHuman() bool {
+	if op == nil {
+		return false
+	}
+	if op.execution != nil && op.execution.WaitingForHuman() {
+		return true
+	}
+	if op.mcpProxies != nil && op.mcpProxies.WaitingForHuman() {
+		return true
+	}
+	if op.waitingForHuman != nil && op.waitingForHuman() {
+		return true
+	}
+	return false
 }
 
 func New(options Options) (*Daemon, error) {
@@ -1133,6 +1150,20 @@ func (d *Daemon) ActiveOperationCount() int {
 	d.activeMu.Lock()
 	defer d.activeMu.Unlock()
 	return len(d.activeOperations)
+}
+
+// ActiveExecutingOperationCount returns the number of active Operations that
+// are actively executing rather than paused waiting for human approval/input.
+func (d *Daemon) ActiveExecutingOperationCount() int {
+	d.activeMu.Lock()
+	defer d.activeMu.Unlock()
+	count := 0
+	for _, op := range d.activeOperations {
+		if !op.isWaitingForHuman() {
+			count++
+		}
+	}
+	return count
 }
 
 // ActiveModelInvokeCount returns the number of in-flight one-shot model

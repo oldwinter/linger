@@ -2012,7 +2012,109 @@ describe("TrayModule availability", () => {
       );
       expect(lowBattItem).toBeDefined();
       lowBattItem?.click?.(undefined as never, undefined, undefined as never);
-      expect(navigate).toHaveBeenCalledWith("/settings#power-awake");
+      expect(navigate).toHaveBeenCalledWith("/settings/general#power-awake");
+
+      // P2-2: Keep Online active while paused shows honest sublabel.
+      awakeSnapshot = {
+        ...awakeSnapshot,
+        effectiveState: "paused_manual",
+        temporarilyPaused: true,
+        keepOnlineActive: true,
+      } as typeof awakeSnapshot & { keepOnlineActive: boolean };
+      bus.emit("power-awake.changed", awakeSnapshot);
+      const items4 = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const pausedKeepOnline = items4.find(
+        (item) => item.label === "Awake Paused for Run",
+      );
+      expect(pausedKeepOnline?.sublabel).toBe("Keep Online is still active");
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("P2-6: opens Gateway Console directly on Quick Settings power-awake section when clicking low-battery tray item in Gateway Mode", async () => {
+    const bus = new EventBus();
+    const showGatewayConsole = vi.fn();
+    const tray = new TrayModule({ quit: () => {} });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        {
+          ...stubModule("PowerAwakeGuard"),
+          snapshot: () => ({
+            mode: "prevent-app-suspension",
+            pauseOnLowBattery: true,
+            lowBatteryThresholdPercent: 20,
+            effectiveState: "paused_low_battery",
+            blocking: false,
+            blockingMode: null,
+            activeRunCount: 1,
+            temporarilyPaused: false,
+            battery: {
+              supported: true,
+              onBattery: true,
+              percent: 12,
+              isLow: true,
+            },
+            debouncingRelease: false,
+          }),
+        } as never,
+        {
+          ...stubModule("GatewayModeController"),
+          isGatewayMode: () => true,
+          getState: () => ({ appMode: "gateway", phase: "gateway" }),
+        } as never,
+        {
+          ...stubModule("WindowManager"),
+          show: vi.fn(),
+          showGatewayConsole,
+        } as never,
+        {
+          ...stubModule("PocketHandoff"),
+          snapshot: () => ({ trayActivity: null }),
+        } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    await host.start();
+    try {
+      const items = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const lowBattItem = items.find(
+        (item) => item.label === "Low Battery · Awake Paused",
+      );
+      expect(lowBattItem).toBeDefined();
+      lowBattItem?.click?.(undefined as never, undefined, undefined as never);
+      expect(showGatewayConsole).toHaveBeenCalledWith({
+        navigate: { tab: "settings", focusSection: "power-awake" },
+      });
     } finally {
       await host.stop("quit");
     }

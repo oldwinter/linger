@@ -503,7 +503,10 @@ export class ComputerDaemonModule implements Module {
   #state: RuntimeState = "stopped";
   #connection = "disconnected";
   #running = 0;
+  #executing: number | undefined;
   #modelInvokes = 0;
+  #gatewayActiveRequests: number | undefined;
+  #localModelBusyIds: readonly string[] | undefined;
   #computerUseApps: readonly ComputerUseApp[] = [];
   #failures = 0;
   #startedAt = 0;
@@ -734,6 +737,30 @@ export class ComputerDaemonModule implements Module {
   // Operations the daemon is executing right now.
   running(): number {
     return this.#running;
+  }
+
+  // Operations actively executing (excluding operations waiting for human
+  // approval/input). Falls back to `running()` for older daemons that omit
+  // `executing_operations`.
+  executingOperations(): number {
+    return this.#executing ?? this.#running;
+  }
+
+  // True once the connected daemon reports explicit `executing_operations`.
+  reportsExecutingOperations(): boolean {
+    return this.#executing !== undefined;
+  }
+
+  // Live Unified Gateway active request count pushed by the daemon, or
+  // undefined when the daemon does not report it.
+  gatewayActiveRequests(): number | undefined {
+    return this.#gatewayActiveRequests;
+  }
+
+  // Live busy (downloading/loading/active) local model IDs pushed by the
+  // daemon, or undefined when the daemon does not report them.
+  localModelBusyIds(): readonly string[] | undefined {
+    return this.#localModelBusyIds;
   }
 
   // One-shot background model invocations the daemon is executing right now.
@@ -1255,6 +1282,7 @@ export class ComputerDaemonModule implements Module {
     this.#child = undefined;
     const closingDriver = this.#closeDriver();
     this.#setRunning(0);
+    this.#resetExtendedActivity();
     this.#setModelInvokes(0);
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
@@ -2060,7 +2088,10 @@ export class ComputerDaemonModule implements Module {
       draining?: unknown;
       gateway_state?: unknown;
       active_operations?: unknown;
+      executing_operations?: unknown;
       active_model_invokes?: unknown;
+      active_gateway_requests?: unknown;
+      local_model_busy_ids?: unknown;
       computer_use_apps?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
@@ -2190,8 +2221,33 @@ export class ComputerDaemonModule implements Module {
       this.#setConnection(connectionState(status.gateway_state));
     if (typeof status.active_operations === "number")
       this.#setRunning(status.active_operations);
+    if (
+      typeof status.executing_operations === "number" &&
+      Number.isFinite(status.executing_operations)
+    ) {
+      this.#setExecuting(Math.max(0, Math.trunc(status.executing_operations)));
+    }
     if (typeof status.active_model_invokes === "number")
       this.#setModelInvokes(status.active_model_invokes);
+    if (
+      typeof status.active_gateway_requests === "number" &&
+      Number.isFinite(status.active_gateway_requests)
+    ) {
+      this.#setGatewayActiveRequests(
+        Math.max(0, Math.trunc(status.active_gateway_requests)),
+      );
+    }
+    if (Array.isArray(status.local_model_busy_ids)) {
+      const normalized = status.local_model_busy_ids
+        .filter(
+          (id): id is string => typeof id === "string" && id.trim().length > 0,
+        )
+        .map((id) => id.trim());
+      this.#setLocalModelBusyIds(normalized);
+    } else if (typeof status.active_gateway_requests === "number") {
+      // Daemon supports gateway/model activity fields and omitted empty array via omitempty.
+      this.#setLocalModelBusyIds([]);
+    }
     if (
       typeof status.executable_path === "string" &&
       isSafeExecutablePath(status.executable_path)
@@ -2232,6 +2288,7 @@ export class ComputerDaemonModule implements Module {
       );
       void this.#closeDriver();
       this.#setRunning(0);
+      this.#resetExtendedActivity();
       this.#setModelInvokes(0);
       this.#setComputerUseApps([]);
       this.#setConnection("disconnected");
@@ -2404,6 +2461,7 @@ export class ComputerDaemonModule implements Module {
     this.#child = undefined;
     this.#resolvePendingDrainAcksUnconfirmed();
     this.#setRunning(0);
+    this.#resetExtendedActivity();
     this.#setModelInvokes(0);
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
@@ -2459,6 +2517,46 @@ export class ComputerDaemonModule implements Module {
     if (this.#running === running) return;
     this.#running = running;
     this.#ctx?.bus.emit("runtime.activity", running);
+  }
+
+  #setExecuting(executing: number): void {
+    if (this.#executing === executing) return;
+    this.#executing = executing;
+    this.#ctx?.bus.emit("runtime.executing_activity", executing);
+  }
+
+  #setGatewayActiveRequests(activeRequests: number): void {
+    if (this.#gatewayActiveRequests === activeRequests) return;
+    this.#gatewayActiveRequests = activeRequests;
+    this.#ctx?.bus.emit("runtime.gateway_activity", activeRequests);
+  }
+
+  #setLocalModelBusyIds(ids: readonly string[]): void {
+    const prev = this.#localModelBusyIds;
+    if (
+      prev !== undefined &&
+      prev.length === ids.length &&
+      prev.every((v, i) => v === ids[i])
+    ) {
+      return;
+    }
+    this.#localModelBusyIds = ids;
+    this.#ctx?.bus.emit("runtime.local_model_activity", ids);
+  }
+
+  #resetExtendedActivity(): void {
+    if (this.#executing !== undefined) {
+      this.#executing = undefined;
+      this.#ctx?.bus.emit("runtime.executing_activity", 0);
+    }
+    if (this.#gatewayActiveRequests !== undefined) {
+      this.#gatewayActiveRequests = undefined;
+      this.#ctx?.bus.emit("runtime.gateway_activity", 0);
+    }
+    if (this.#localModelBusyIds !== undefined) {
+      this.#localModelBusyIds = undefined;
+      this.#ctx?.bus.emit("runtime.local_model_activity", []);
+    }
   }
 
   #setModelInvokes(modelInvokes: number): void {

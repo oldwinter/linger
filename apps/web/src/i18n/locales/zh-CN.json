@@ -12944,6 +12944,7 @@
     "saveFailed": "无法更新防休眠设置，请重试。",
     "statusLiveBlockingDisplay": "当前生效中 · 正在保持电脑与屏幕常亮",
     "statusLiveBlockingSleep": "当前生效中 · 正在防止电脑休眠",
+    "statusLivePausedKeepOnline": "本次运行自动防休眠已暂停，但「保持在线」仍处于开启状态，电脑将继续保持唤醒",
     "statusLivePausedLowBattery": "电量偏低已自动暂停 · 插电或电量恢复后自动继续",
     "statusLivePausedLowBatteryPercent": "电量偏低（{percent}%）已自动暂停 · 插电或电量恢复后自动继续",
     "statusLivePausedManual": "本次运行已临时暂停 · 下次新任务启动时将自动恢复",

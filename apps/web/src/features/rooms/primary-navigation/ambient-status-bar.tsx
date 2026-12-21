@@ -16,7 +16,6 @@ import {
   hasValidExactContextOccupancy,
 } from "@/components/ui/telemetry-viz";
 import { useCoreModuleEnabled } from "@/features/core-modules";
-import { DesktopPowerAwakeIndicator } from "@/features/local-computer/desktop-power-awake-indicator";
 import { appNames } from "@/features/local-computer/runtime-app-names";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { antigravityAccountsQueryOptions } from "@/features/local-models/antigravity-accounts-queries";
@@ -643,8 +642,6 @@ export function AmbientStatusBar({
         {hasLeadingRightReminder ? (
           <span aria-hidden="true" className="h-3 w-px shrink-0 bg-border/80" />
         ) : null}
-
-        <DesktopPowerAwakeIndicator tenantId={tenantId} variant="statusbar" />
 
         <button
           className="inline-flex h-5 shrink-0 items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"

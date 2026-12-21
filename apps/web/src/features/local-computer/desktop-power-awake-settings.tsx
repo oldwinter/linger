@@ -1,5 +1,6 @@
 import "@/app/library-surface.css";
 import { type KeyboardEvent, useEffect, useId, useRef } from "react";
+import { useLocation } from "react-router";
 
 import type { DesktopPowerAwakeMode } from "@/app/desktop-shell";
 import { useT } from "@/i18n/use-translation";
@@ -40,6 +41,7 @@ export function DesktopPowerAwakeSettings({
   readonly className?: string;
 }) {
   const t = useT();
+  const location = useLocation();
   const labelId = useId();
   const sectionRef = useRef<HTMLDivElement>(null);
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -55,16 +57,14 @@ export function DesktopPowerAwakeSettings({
 
   useEffect(() => {
     if (!available) return;
-    if (
-      typeof window !== "undefined" &&
-      window.location.hash === "#power-awake"
-    ) {
-      sectionRef.current?.scrollIntoView({
+    if (location.hash === "#power-awake") {
+      sectionRef.current?.scrollIntoView?.({
         behavior: "smooth",
         block: "center",
       });
+      sectionRef.current?.focus?.({ preventScroll: true });
     }
-  }, [available]);
+  }, [available, location.hash]);
 
   if (!available || !state) return null;
 
@@ -101,21 +101,26 @@ export function DesktopPowerAwakeSettings({
         ? t(m.statusLiveBlockingDisplay)
         : t(m.statusLiveBlockingSleep)
       : state.effectiveState === "paused_manual"
-        ? t(m.statusLivePausedManual)
+        ? state.keepOnlineActive
+          ? t(m.statusLivePausedKeepOnline)
+          : t(m.statusLivePausedManual)
         : state.effectiveState === "paused_low_battery"
-          ? state.battery.percent !== null
-            ? t(m.statusLivePausedLowBatteryPercent, {
-                percent: String(state.battery.percent),
-              })
-            : t(m.statusLivePausedLowBattery)
+          ? state.keepOnlineActive
+            ? t(m.statusLivePausedKeepOnline)
+            : state.battery.percent !== null
+              ? t(m.statusLivePausedLowBatteryPercent, {
+                  percent: String(state.battery.percent),
+                })
+              : t(m.statusLivePausedLowBattery)
           : null;
 
   return (
     <div
-      className={cn("px-4 py-3.5", className)}
+      className={cn("px-4 py-3.5 focus:outline-none", className)}
       data-testid="power-awake-settings"
       id="power-awake"
       ref={sectionRef}
+      tabIndex={-1}
     >
       <div className="space-y-3">
         <div className="min-w-0">

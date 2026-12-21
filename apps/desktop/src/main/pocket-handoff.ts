@@ -475,6 +475,15 @@ function higherRiskTier(a: HudRiskTier, b: HudRiskTier): HudRiskTier {
  * herdr-core terminal, and TeamHub Needs You state, and dispatches content-free
  * Pocket Handoff transitions to `POST /v0/me/desktop/handoff-state`.
  */
+export interface PocketPowerAwakeSnapshot {
+  readonly remoteActiveRunIds: readonly string[];
+  readonly remoteObservedAtMs: number | undefined;
+  readonly localTerminalRunIds: readonly string[];
+  readonly localObservedAtMs: number | undefined;
+  readonly authenticated: boolean;
+  readonly online: boolean;
+}
+
 export class PocketHandoffModule implements Module {
   readonly name = "PocketHandoff";
   readonly dependsOn = ["Config", "Status", "Language"];
@@ -495,6 +504,8 @@ export class PocketHandoffModule implements Module {
   #authenticated = false;
   #authBackoff = false;
   #lastInboxSyncAt: number | undefined;
+  #lastRoomActivitySyncAt: number | undefined;
+  #lastHerdrSyncAt: number | undefined;
   #lastTargetsSyncAt: number | undefined;
   #lastEmittedSignature: string | undefined;
   #pollTimer: NodeJS.Timeout | undefined;
@@ -774,6 +785,79 @@ export class PocketHandoffModule implements Module {
     return merged.slice(0, 6);
   }
 
+  /**
+   * Untruncated snapshot of actively executing runs for PowerAwakeGuard.
+   * Excludes tasks waiting for human approval/input, avoids the Top-8 tray
+   * preview cap, reports the exact timestamp of the last successful poll
+   * (so stale caches cannot renew their own lease), and returns empty remote
+   * runs whenever authentication is lost or the server is offline.
+   */
+  powerAwakeActivity(): PocketPowerAwakeSnapshot {
+    const online = this.#isOnline();
+    const authenticated = this.#authenticated && !this.#authBackoff;
+    const remoteActiveRunIds: string[] = [];
+    if (online && authenticated) {
+      const seen = new Set<string>();
+      const waitingCoveredRooms = new Set<string>();
+      const activeCoveredRooms = new Set<string>();
+      for (const task of this.#runningTasks) {
+        if (task.status === "waiting_for_approval") {
+          if (task.roomId) waitingCoveredRooms.add(task.roomId);
+          continue;
+        }
+        const id = `pocket:${task.id}`;
+        if (!seen.has(id)) {
+          seen.add(id);
+          remoteActiveRunIds.push(id);
+        }
+        if (task.roomId) activeCoveredRooms.add(task.roomId);
+      }
+      for (const roomId of this.#runningRoomIds) {
+        if (this.#runningTaskRoomCoverage.has(roomId)) continue;
+        if (
+          waitingCoveredRooms.has(roomId) &&
+          !activeCoveredRooms.has(roomId)
+        ) {
+          continue;
+        }
+        const id = `pocket:room:${roomId}`;
+        if (!seen.has(id)) {
+          seen.add(id);
+          remoteActiveRunIds.push(id);
+        }
+      }
+    }
+    const localTerminalRunIds: string[] = [];
+    const seenLocal = new Set<string>();
+    for (const term of this.#herdrTerminals) {
+      if (term.status !== "working") continue;
+      const id = `pocket:terminal:${term.address}`;
+      if (!seenLocal.has(id)) {
+        seenLocal.add(id);
+        localTerminalRunIds.push(id);
+      }
+    }
+    return {
+      remoteActiveRunIds,
+      remoteObservedAtMs:
+        online && authenticated ? this.#lastRoomActivitySyncAt : undefined,
+      localTerminalRunIds,
+      localObservedAtMs: this.#herdrAvailable
+        ? this.#lastHerdrSyncAt
+        : undefined,
+      authenticated,
+      online,
+    };
+  }
+
+  #clearRemoteActivityCache(): void {
+    this.#runningRoomIds = [];
+    this.#runningTasks = [];
+    this.#runningTaskRoomCoverage = new Set<string>();
+    this.#failedRooms = [];
+    this.#lastRoomActivitySyncAt = undefined;
+  }
+
   buildSummary(): LiveActivitySummary {
     const activeCount = this.#computeRunningCount();
     const blockedTerminals = this.#deduplicatedBlockedTerminalsCount();
@@ -1010,15 +1094,22 @@ export class PocketHandoffModule implements Module {
     this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
     this.#herdrPrimaryLabel = herdr.primaryLabel;
     this.#herdrTerminals = herdr.terminals ?? [];
+    if (this.#herdrAvailable) {
+      this.#lastHerdrSyncAt = this.#now();
+    }
     this.#updateBurstProgress();
 
     if (!this.#canQueryServer()) {
+      if (!this.#isOnline()) {
+        this.#clearRemoteActivityCache();
+      }
       this.#emitUpdated();
       return;
     }
 
     const { serverUrl, tenantId } = ctx.config.get();
     if (!serverUrl || !tenantId) {
+      this.#clearRemoteActivityCache();
       this.#emitUpdated();
       return;
     }
@@ -1032,6 +1123,7 @@ export class PocketHandoffModule implements Module {
     if (!cookie || this.#stopped) {
       this.#authenticated = false;
       this.#authBackoff = true;
+      this.#clearRemoteActivityCache();
       this.#clearPollTimer();
       this.#emitUpdated();
       return;
@@ -1083,6 +1175,7 @@ export class PocketHandoffModule implements Module {
     ) {
       this.#authenticated = false;
       this.#authBackoff = true;
+      this.#clearRemoteActivityCache();
       this.#clearPollTimer();
       this.#emitUpdated();
       return;
@@ -1152,6 +1245,7 @@ export class PocketHandoffModule implements Module {
         this.#runningTasks = parsed.runningTasks;
         this.#runningTaskRoomCoverage = parsed.runningTaskRoomCoverage;
         this.#failedRooms = parsed.failedRooms;
+        this.#lastRoomActivitySyncAt = this.#now();
       } catch (error) {
         ctx.log.warn("pocket_handoff.room_activity_refresh_failed", {
           error: String(error),

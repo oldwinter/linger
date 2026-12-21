@@ -10,6 +10,8 @@ import {
 } from "../shared/power-awake-api.js";
 import { registerPowerAwakeIpc } from "./desktop-ipc-power-awake.js";
 import { rejectForbiddenKeys } from "./desktop-ipc-sanitizers.js";
+import { PocketHandoffModule } from "./pocket-handoff.js";
+import { createQuitGuard } from "./quit-guard.js";
 import {
   DEFAULT_RELEASE_DEBOUNCE_MS,
   extractActivePocketRunIds,
@@ -722,5 +724,692 @@ describe("registerPowerAwakeIpc", () => {
 
     off();
     await h.host.stop("quit");
+  });
+
+  it("enforces P1-1..P1-7 and P2-1..P2-5 invariants: zero optional-packs network, confirmed-quit fence, stop() retry, daemon executing split, bounded PocketHandoff, Full-mode local model download, gateway probe failure/timing/atomic pause, pre-start busy without disk reads, Keep Online dedup, battery epoch/debounce, and strict Windows/Linux parsers", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+
+    // --- P1-1: OptionalPacks zero remote snapshot() calls + in-memory downloads ---
+    let optionalSnapshotCalls = 0;
+    let activePackIds: string[] = [];
+    const packListeners = new Set<(ids: readonly string[]) => void>();
+    const optionalPacksStub = {
+      activeDownloadPackIds: () => activePackIds as never,
+      onActiveDownloadsChange: (fn: (ids: readonly string[]) => void) => {
+        packListeners.add(fn);
+        return () => packListeners.delete(fn);
+      },
+      snapshot: vi.fn(async () => {
+        optionalSnapshotCalls += 1;
+        throw new Error("snapshot() must never be called by PowerAwakeGuard");
+      }),
+    };
+
+    // --- P2-1: Pre-start busy flags hydrated without calling disk-reading localServer.status() ---
+    let localServerBusy = true;
+    let driverBusy = true;
+    let localServerStatusCalls = 0;
+    const bgModel:
+      | { readonly model: string; readonly state: "downloading" | "done" }
+      | undefined = undefined;
+
+    // --- P2-2: Explicit Keep Online (PowerGuard) state ---
+    let keepOnlineOn = false;
+
+    // --- P1-4: Daemon active_operations vs executing_operations split ---
+    let daemonRunning = 1;
+    let daemonExecuting = 0; // waiting for approval
+    const daemonReportsExec = true;
+
+    // --- P1-5: Untruncated PocketHandoff activity with bounded observedAtMs ---
+    let nowMs = 1_700_000_000_000;
+    let pocketActivity = {
+      remoteActiveRunIds: ["pocket:task:9"], // 9th task beyond Top-8 tray cap
+      remoteObservedAtMs: nowMs,
+      localTerminalRunIds: [] as string[],
+      localObservedAtMs: undefined as number | undefined,
+      authenticated: true,
+      online: true,
+    };
+
+    // --- P1-6 & P1-7: UnifiedGatewayBridge real probeStatus / probeModels ---
+    let gwProbeOk = true;
+    let gwRunning = false; // Full mode with gateway HTTP listener OFF
+    let gwActiveReqs = 0;
+    let gwModels: Array<{
+      readonly id: string;
+      readonly state: string;
+      readonly activeRequests: number;
+    }> = [];
+    const gwListeners = new Set<() => void>();
+    const unifiedGatewayStub = {
+      getStatus: vi.fn(async () => ({
+        daemonReachable: gwProbeOk,
+        running: gwRunning,
+        activeRequests: gwActiveReqs,
+      })),
+      listModels: vi.fn(async () => gwModels),
+      probeStatus: vi.fn(async () =>
+        gwProbeOk
+          ? ({
+              ok: true as const,
+              status: {
+                daemonReachable: true,
+                running: gwRunning,
+                activeRequests: gwActiveReqs,
+              },
+            } as never)
+          : ({ ok: false as const } as const),
+      ),
+      probeModels: vi.fn(async () =>
+        gwProbeOk
+          ? ({ ok: true as const, models: gwModels } as never)
+          : ({ ok: false as const } as const),
+      ),
+      onActivityChange: (fn: () => void) => {
+        gwListeners.add(fn);
+        return () => gwListeners.delete(fn);
+      },
+    };
+
+    // --- P2-4: Controllable async battery probe to test AC-switch race & debounce ---
+    let batteryListener: ((onBattery: boolean) => void) | undefined;
+    let pendingBatteryResolve:
+      | ((r: PowerAwakeBatteryReading) => void)
+      | undefined;
+    let batteryMode: "immediate" | "deferred" = "immediate";
+    let currentBattery: PowerAwakeBatteryReading = {
+      supported: true,
+      onBattery: false,
+      percent: 75,
+    };
+
+    const blocker = createFakeBlocker();
+    const hostApi: PowerAwakeHostApi = {
+      blocker: blocker.api,
+      battery: {
+        isOnBatteryPower: () => currentBattery.onBattery,
+        readBatteryStatus: () => {
+          if (batteryMode === "deferred") {
+            return new Promise<PowerAwakeBatteryReading>((resolve) => {
+              pendingBatteryResolve = resolve;
+            });
+          }
+          return Promise.resolve(currentBattery);
+        },
+        onBatterySourceChange: (listener) => {
+          batteryListener = listener;
+          return () => {
+            batteryListener = undefined;
+          };
+        },
+      },
+    };
+
+    const guard = new PowerAwakeLingerxModule({
+      host: hostApi,
+      releaseDebounceMs: 4_000,
+      reconcileIntervalMs: 5_000,
+      gatewayPollIntervalMs: 1_000,
+      gatewayProbeLeaseTtlMs: 15_000,
+      pocketActivityMaxAgeMs: 60_000,
+      unifiedGateway: unifiedGatewayStub as never,
+      optionalPacks: optionalPacksStub as never,
+      driverUpdater: { isBusy: () => driverBusy },
+      now: () => nowMs,
+    });
+
+    const host = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        running: () => daemonRunning,
+        executingOperations: () => daemonExecuting,
+        reportsExecutingOperations: () => daemonReportsExec,
+        modelInvokes: () => 0,
+      } as never,
+      {
+        ...stubModule("LocalServer"),
+        isBusy: () => localServerBusy,
+        backgroundModelState: () => bgModel,
+        status: () => {
+          localServerStatusCalls += 1;
+          return { backgroundModel: bgModel };
+        },
+      } as never,
+      {
+        ...stubModule("PocketHandoff"),
+        powerAwakeActivity: () => pocketActivity,
+      } as never,
+      {
+        ...stubModule("GatewayModeController"),
+        isGatewayMode: () => false,
+      } as never,
+      {
+        ...stubModule("PowerGuard"),
+        alwaysOn: () => keepOnlineOn,
+        active: () => keepOnlineOn,
+      } as never,
+      guard,
+    ]);
+
+    await host.start();
+
+    // P1-1: OptionalPacks.snapshot() was NEVER called; P2-1: LocalServer.status() was NEVER called.
+    expect(optionalSnapshotCalls).toBe(0);
+    expect(localServerStatusCalls).toBe(0);
+    // P2-1: Pre-start local-server & driver busy flags were hydrated immediately!
+    expect(guard.activeRunIds()).toContain("local-server:busy");
+    expect(guard.activeRunIds()).toContain("driver-update:busy");
+    // P1-4: daemonRunning=1 but daemonExecuting=0 (waiting approval) -> no daemon:op run!
+    expect(guard.activeRunIds().some((id) => id.startsWith("daemon:op"))).toBe(
+      false,
+    );
+    // P1-5: 9th Pocket task beyond Top-8 tray cap is present!
+    expect(guard.activeRunIds()).toContain("pocket:task:9");
+    expect(guard.snapshot().blocking).toBe(true);
+
+    // Clear pre-start busy flags and test P1-5 24h stale PocketHandoff expiry + auth loss.
+    localServerBusy = false;
+    driverBusy = false;
+    host.ctx.bus.emit("local-server.busy", false);
+    host.ctx.bus.emit("driver-update.busy", false);
+    // Still held by pocket:task:9.
+    expect(guard.activeRunIds()).toEqual(["pocket:task:9"]);
+
+    // Advance 24 hours without updating pocketActivity.remoteObservedAtMs (screen locked).
+    nowMs += 24 * 60 * 60 * 1000;
+    await guard.reconcileNow();
+    // Re-reading stale cache MUST NOT renew lease -> pocket:task:9 expired!
+    expect(guard.activeRunIds()).toEqual([]);
+    // P2-4: Healthy 75% battery reading during 4s debounce MUST NOT cut short debounce!
+    guard.setBatteryReading({ supported: true, onBattery: false, percent: 75 });
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(guard.snapshot().debouncingRelease).toBe(true);
+    vi.advanceTimersByTime(3_999);
+    expect(guard.snapshot().blocking).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // P1-5: Auth loss clears remote runs immediately even when timestamp is fresh.
+    pocketActivity = {
+      ...pocketActivity,
+      remoteObservedAtMs: nowMs,
+      authenticated: false,
+    };
+    host.ctx.bus.emit("pocket-handoff.updated");
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // P1-4: Concurrent 1 waiting + 1 executing daemon operation -> holds lock until executing=0.
+    daemonRunning = 2;
+    daemonExecuting = 1;
+    host.ctx.bus.emit("runtime.executing_activity", 1);
+    expect(guard.snapshot().blocking).toBe(true);
+    daemonRunning = 1;
+    daemonExecuting = 0;
+    host.ctx.bus.emit("runtime.executing_activity", 0);
+    vi.advanceTimersByTime(4_000);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // P1-6: Full Mode with Unified Gateway listener OFF (running=false) still detects downloading local model!
+    gwRunning = false;
+    gwModels = [{ id: "qwen3-8b", state: "downloading", activeRequests: 0 }];
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toContain("gateway:model:qwen3-8b");
+    expect(guard.snapshot().blocking).toBe(true);
+    gwModels = [];
+    await guard.reconcileNow();
+    vi.advanceTimersByTime(4_000);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // P1-7a: 3.8s gateway-only request locks promptly (<= 1s) and releases within <= 5s after end.
+    gwRunning = true;
+    gwActiveReqs = 1;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    // P1-7b: Single transient probe failure while gateway request is active MUST NOT drop lock!
+    gwProbeOk = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(guard.activeRunIds()).toContain("gateway:req:1");
+    gwProbeOk = true;
+
+    // P1-7c: Same-round request->0 while model download starts MUST NOT reset manual pause!
+    guard.setTemporaryPause(true);
+    expect(guard.snapshot().effectiveState).toBe("paused_manual");
+    gwActiveReqs = 0;
+    gwModels = [{ id: "qwen3-14b", state: "downloading", activeRequests: 0 }];
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["gateway:model:qwen3-14b"]);
+    expect(guard.snapshot().temporarilyPaused).toBe(true);
+    expect(guard.snapshot().effectiveState).toBe("paused_manual");
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // End download -> temporary pause resets cleanly once total merged active runs hit 0.
+    gwModels = [];
+    await guard.reconcileNow();
+    expect(guard.snapshot().temporarilyPaused).toBe(false);
+    expect(guard.snapshot().effectiveState).toBe("idle");
+
+    // P1-1: In-memory optional pack download event holds & releases without calling snapshot().
+    activePackIds = ["computer-use"];
+    for (const cb of packListeners) cb(activePackIds);
+    expect(guard.snapshot().blocking).toBe(true);
+    expect(optionalSnapshotCalls).toBe(0);
+    activePackIds = [];
+    for (const cb of packListeners) cb(activePackIds);
+    vi.advanceTimersByTime(4_000);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // P2-4: Battery probe race: slow 12% discharging probe resolving AFTER AC plug-in is discarded!
+    guard.addActiveRun("battery-race-run", "test");
+    expect(guard.snapshot().blocking).toBe(true);
+    batteryMode = "deferred";
+    const slowProbe = guard.refreshBatteryStatus(true);
+    // Plug into AC power BEFORE the stale 12% battery reading resolves.
+    currentBattery = { supported: true, onBattery: false, percent: 80 };
+    batteryMode = "immediate";
+    batteryListener?.(false);
+    // Now resolve the stale earlier-epoch probe with 12% onBattery=true!
+    pendingBatteryResolve?.({ supported: true, onBattery: true, percent: 12 });
+    await slowProbe;
+    expect(guard.snapshot().effectiveState).toBe("blocking");
+    expect(guard.snapshot().battery.onBattery).toBe(false);
+
+    // P2-2: Explicit Keep Online deduplicates same-level blocker & reports keepOnlineActive honestly.
+    const startsBeforeKeepOnline = blocker.startedHistory.length;
+    keepOnlineOn = true;
+    host.ctx.bus.emit("power.changed");
+    // Own same-level blocker released (0 duplicate OS blockers!), snapshot still reports active + keepOnlineActive.
+    expect(blocker.active.size).toBe(0);
+    expect(blocker.startedHistory.length).toBe(startsBeforeKeepOnline);
+    expect(guard.snapshot()).toMatchObject({
+      blocking: true,
+      blockingMode: "prevent-app-suspension",
+      keepOnlineActive: true,
+    });
+    // Switching to stronger display-sleep acquires its own display blocker.
+    guard.updatePreferences({ mode: "prevent-display-sleep" });
+    expect(blocker.active.size).toBe(1);
+    expect([...blocker.active.values()][0]).toBe("prevent-display-sleep");
+    // Pausing releases display blocker and honestly sets keepOnlineActive=true.
+    guard.setTemporaryPause(true);
+    expect(blocker.active.size).toBe(0);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      blocking: false,
+      keepOnlineActive: true,
+    });
+    // Resume + switch back to sleep + turn Keep Online off mid-run -> immediately acquires own blocker!
+    guard.setTemporaryPause(false);
+    guard.updatePreferences({ mode: "prevent-app-suspension" });
+    expect(blocker.active.size).toBe(0);
+    keepOnlineOn = false;
+    host.ctx.bus.emit("power.changed");
+    expect(blocker.active.size).toBe(1);
+
+    // P1-2: Confirmed quit forceRelease blocks ALL late events from re-locking!
+    guard.forceRelease("prepare_quit");
+    expect(blocker.active.size).toBe(0);
+    guard.addActiveRun("late-run", "test");
+    host.ctx.bus.emit("runtime.executing_activity", 3);
+    host.ctx.bus.emit("local-server.busy", true);
+    guard.syncRendererActiveRuns(["late-web-run"]);
+    await guard.reconcileNow();
+    expect(blocker.active.size).toBe(0);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(optionalSnapshotCalls).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("P1-3: retains unconfirmed blocker IDs when stop() or isStarted() throws and retries cleanly across mode-off, mode-switch, and module stop", async () => {
+    let nextId = 0;
+    const active = new Map<number, PowerAwakeActiveBlockerMode>();
+    const failStopOnce = new Set<number>();
+    let throwIsStartedFor: number | undefined;
+
+    const flakyBlocker = {
+      start(mode: PowerAwakeActiveBlockerMode): number {
+        nextId += 1;
+        active.set(nextId, mode);
+        return nextId;
+      },
+      stop(id: number): void {
+        if (failStopOnce.has(id)) {
+          failStopOnce.delete(id);
+          throw new Error(`transient stop failure for ${String(id)}`);
+        }
+        active.delete(id);
+      },
+      isStarted(id: number): boolean {
+        if (throwIsStartedFor === id) {
+          throw new Error(`transient isStarted error for ${String(id)}`);
+        }
+        return active.has(id);
+      },
+    };
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: flakyBlocker },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const host = testHost([
+      stubModule("Config"),
+      {
+        ...stubModule("ComputerDaemon"),
+        running: () => 0,
+        modelInvokes: () => 0,
+      } as never,
+      guard,
+    ]);
+    await host.start();
+
+    // Case 1: Mode switched to "off" while stop(1) throws -> UI honestly reports blocking=true, retry releases ID 1!
+    guard.addActiveRun("run-1", "test");
+    expect(active.has(1)).toBe(true);
+    failStopOnce.add(1);
+    guard.updatePreferences({ mode: "off" });
+    expect(active.has(1)).toBe(true);
+    expect(guard.snapshot().blocking).toBe(true);
+    await guard.reconcileNow();
+    expect(active.has(1)).toBe(false);
+    expect(guard.snapshot().blocking).toBe(false);
+
+    // Case 2: Hot mode switch while stop(2) throws -> ID 2 stays tracked beside ID 3 and retries cleanly!
+    guard.updatePreferences({ mode: "prevent-app-suspension" });
+    expect(active.has(2)).toBe(true);
+    failStopOnce.add(2);
+    guard.updatePreferences({ mode: "prevent-display-sleep" });
+    expect(active.has(2)).toBe(true);
+    expect(active.has(3)).toBe(true);
+    await guard.reconcileNow();
+    expect(active.has(2)).toBe(false);
+    expect(active.has(3)).toBe(true);
+
+    // Case 3: isStarted() throwing is treated as unknown (still blocking), not stopped.
+    throwIsStartedFor = 3;
+    expect(guard.snapshot().blocking).toBe(true);
+    throwIsStartedFor = undefined;
+
+    // Case 4: Module stop() encounters stop(3) throwing -> ID 3 remains tracked and is released on forceRelease()!
+    failStopOnce.add(3);
+    await host.stop("quit");
+    expect(active.has(3)).toBe(true);
+    expect(guard.snapshot().blocking).toBe(true);
+    guard.forceRelease("process_exit");
+    expect(active.size).toBe(0);
+    expect(guard.snapshot().blocking).toBe(false);
+  });
+
+  it("P2-5: rejects missing Windows/Linux battery percentages and excludes Linux peripheral Device batteries", async () => {
+    expect(parseWindowsBattery("1|")).toEqual({
+      supported: false,
+      onBattery: false,
+      percent: null,
+    });
+    expect(parseWindowsBattery("1|   \r\n")).toEqual({
+      supported: false,
+      onBattery: false,
+      percent: null,
+    });
+
+    // Linux empty capacity file must NOT resolve to 0%.
+    const emptyDir = tempDirectory();
+    const emptyBat = path.join(emptyDir, "BAT0");
+    mkdirSync(emptyBat, { recursive: true });
+    writeFileSync(path.join(emptyBat, "type"), "Battery\n");
+    writeFileSync(path.join(emptyBat, "capacity"), "\n");
+    writeFileSync(path.join(emptyBat, "status"), "Discharging\n");
+    expect(await readLinuxBatteryStatus(emptyDir)).toEqual({
+      supported: false,
+      onBattery: false,
+      percent: null,
+    });
+
+    // Linux 10% system battery + 90% Bluetooth mouse (scope=Device) -> reports 10%, NOT 50%!
+    const mixedDir = tempDirectory();
+    const sysBat = path.join(mixedDir, "BAT0");
+    mkdirSync(sysBat, { recursive: true });
+    writeFileSync(path.join(sysBat, "type"), "Battery\n");
+    writeFileSync(path.join(sysBat, "scope"), "System\n");
+    writeFileSync(path.join(sysBat, "capacity"), "10\n");
+    writeFileSync(path.join(sysBat, "status"), "Discharging\n");
+
+    const mouseBat = path.join(mixedDir, "hidpp_battery_0");
+    mkdirSync(mouseBat, { recursive: true });
+    writeFileSync(path.join(mouseBat, "type"), "Battery\n");
+    writeFileSync(path.join(mouseBat, "scope"), "Device\n");
+    writeFileSync(path.join(mouseBat, "capacity"), "90\n");
+    writeFileSync(path.join(mouseBat, "status"), "Discharging\n");
+
+    expect(await readLinuxBatteryStatus(mixedDir)).toEqual({
+      supported: true,
+      onBattery: true,
+      percent: 10,
+    });
+  });
+
+  it("P2-3: isolates WebContents leases across window replacements and detaches old listeners without clobbering new runs", async () => {
+    const h = await createHarness({ releaseDebounceMs: 0 });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+
+    const makeFakeContents = () => {
+      const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+      return {
+        listeners,
+        on(event: string, fn: (...args: unknown[]) => void) {
+          let set = listeners.get(event);
+          if (!set) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(fn);
+        },
+        off(event: string, fn: (...args: unknown[]) => void) {
+          listeners.get(event)?.delete(fn);
+        },
+        emit(event: string) {
+          for (const fn of [...(listeners.get(event) ?? [])]) fn();
+        },
+        listenerCount() {
+          let total = 0;
+          for (const set of listeners.values()) total += set.size;
+          return total;
+        },
+      };
+    };
+
+    const windowA = makeFakeContents();
+    const windowB = makeFakeContents();
+    let currentContents = windowA;
+
+    const off = registerPowerAwakeIpc({
+      ctx: h.host.ctx,
+      powerAwake: h.guard,
+      handleMainFrame: (ch, fn) => handlers.set(ch, fn),
+      handleMainOrGateway: (ch, fn) => handlers.set(ch, fn),
+      sendToWindowAndGateway: () => {},
+      rejectForbiddenKeys,
+      getMainWebContents: () => currentContents,
+    });
+
+    // Window A syncs active run -> listeners attached on A.
+    handlers.get(POWER_AWAKE_IPC.powerAwakeSyncActiveRuns)!([
+      "web:room:from-a",
+    ]);
+    expect(windowA.listenerCount()).toBe(3);
+    expect(h.guard.activeRunIds()).toEqual(["web:room:from-a"]);
+
+    // Window B replaces Window A -> Window A listeners detached immediately!
+    currentContents = windowB;
+    handlers.get(POWER_AWAKE_IPC.powerAwakeSyncActiveRuns)!([
+      "web:room:from-b",
+    ]);
+    expect(windowA.listenerCount()).toBe(0);
+    expect(windowB.listenerCount()).toBe(3);
+    expect(h.guard.activeRunIds()).toEqual(["web:room:from-b"]);
+
+    // Stale late destroyed event on Window A must NOT clear Window B's active runs!
+    windowA.emit("destroyed");
+    expect(h.guard.activeRunIds()).toEqual(["web:room:from-b"]);
+    expect(h.guard.snapshot().blocking).toBe(true);
+
+    // Destroying active Window B clears runs and detaches Window B's listeners.
+    windowB.emit("destroyed");
+    expect(windowB.listenerCount()).toBe(0);
+    expect(h.guard.activeRunIds()).toEqual([]);
+    expect(h.guard.snapshot().blocking).toBe(false);
+
+    off();
+    await h.host.stop("quit");
+  });
+
+  it("P1-2: preserves guard lock & reconcile timer when busy quit is cancelled, and releases only on confirmed prepareQuit", async () => {
+    const h = await createHarness({
+      reconcileIntervalMs: 5_000,
+      releaseDebounceMs: 4_000,
+    });
+    h.guard.addActiveRun("busy-task", "test");
+    expect(h.guard.snapshot().blocking).toBe(true);
+
+    let confirmAnswer = false;
+    const exitApp = vi.fn();
+    let appQuitRequested = false;
+    const quitGuard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => false,
+      confirmBusyQuit: async () => confirmAnswer,
+      prepareQuit: () => {
+        h.guard.forceRelease("prepare_quit");
+        return "quit";
+      },
+      stopHost: async () => {},
+      requestAppQuit: () => {
+        appQuitRequested = true;
+        quitGuard.handleBeforeQuit({ preventDefault: () => {} });
+      },
+      relaunchIfNeeded: () => {},
+      exitApp,
+    });
+
+    // User triggers Cmd+Q -> cancels confirmation dialog -> guard MUST keep blocking!
+    quitGuard.handleBeforeQuit({ preventDefault: () => {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(appQuitRequested).toBe(false);
+    expect(h.guard.snapshot().blocking).toBe(true);
+    expect(h.blocker.active.size).toBe(1);
+    // Guard continues tracking new runs after cancelled quit!
+    h.guard.addActiveRun("post-cancel-task", "test");
+    expect(h.guard.activeRunIds()).toContain("post-cancel-task");
+
+    // Now user confirms quit -> prepareQuit calls forceRelease -> blocker released & late events ignored!
+    confirmAnswer = true;
+    await quitGuard.requestQuit();
+    expect(appQuitRequested).toBe(true);
+    expect(h.blocker.active.size).toBe(0);
+    h.guard.addActiveRun("late-during-quit", "test");
+    expect(h.blocker.active.size).toBe(0);
+
+    await h.host.stop("quit");
+  });
+
+  it("P1-5: PocketHandoffModule.powerAwakeActivity() exposes 9th running task past Top-8 waiting_for_approval cap and clears on 401 auth loss", async () => {
+    let authStatus = 200;
+    const waitingTasks = Array.from({ length: 8 }, (_, idx) => ({
+      task_id: `wait-${String(idx + 1)}`,
+      title: `Wait ${String(idx + 1)}`,
+      status: "waiting_for_approval",
+      origin_room_id: `room-wait-${String(idx + 1)}`,
+    }));
+    const runningTask9 = {
+      task_id: "run-9",
+      title: "Active 9th task",
+      status: "running",
+      origin_room_id: "room-run-9",
+    };
+
+    let nowMs = 1_700_000_000_000;
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (authStatus !== 200) {
+          return new Response("{}", { status: authStatus });
+        }
+        if (url.includes("/room-activity")) {
+          return new Response(
+            JSON.stringify({
+              running_room_ids: ["room-run-9"],
+              running_tasks: [...waitingTasks, runningTask9],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+
+    // Even with 8 waiting_for_approval tasks occupying Top-8 tray slots, 9th running task is exposed!
+    const snap1 = pocket.powerAwakeActivity();
+    expect(snap1.authenticated).toBe(true);
+    expect(snap1.remoteObservedAtMs).toBe(nowMs);
+    expect(snap1.remoteActiveRunIds).toContain("pocket:task:run-9");
+    expect(snap1.remoteActiveRunIds.some((id) => id.includes("wait-"))).toBe(
+      false,
+    );
+
+    // 401 auth loss clears remote active runs immediately!
+    authStatus = 401;
+    nowMs += 10_000;
+    await pocket.refreshNow();
+    const snap2 = pocket.powerAwakeActivity();
+    expect(snap2.authenticated).toBe(false);
+    expect(snap2.remoteActiveRunIds).toEqual([]);
+    expect(snap2.remoteObservedAtMs).toBeUndefined();
+
+    await host.stop("quit");
   });
 });

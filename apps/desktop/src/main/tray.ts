@@ -1096,7 +1096,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         if (this.#appMode() === "gateway") {
           this.#optional<WindowManagerModule>(
             "WindowManager",
-          )?.showGatewayConsole();
+          )?.showGatewayConsole({
+            navigate: { tab: "settings", focusSection: "power-awake" },
+          });
         } else {
           this.#navigateMain(POWER_AWAKE_SETTINGS_NAVIGATE_PATH);
         }

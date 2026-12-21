@@ -12,6 +12,7 @@ import {
 } from "../shared/gateway-mode-api.js";
 import {
   POWER_AWAKE_IPC,
+  type GatewayConsoleNavigateTarget,
   type GatewayConsolePowerAwakeApi,
   type PowerAwakeStateSnapshot,
 } from "../shared/power-awake-api.js";
@@ -263,6 +264,15 @@ const api: LingerGatewayConsoleApi = {
       ipcRenderer.on(POWER_AWAKE_IPC.powerAwakeStateEvent, listener);
       return () =>
         ipcRenderer.off(POWER_AWAKE_IPC.powerAwakeStateEvent, listener);
+    },
+    onNavigate: (callback) => {
+      const listener = (
+        _event: unknown,
+        target: GatewayConsoleNavigateTarget,
+      ) => callback(target);
+      ipcRenderer.on(POWER_AWAKE_IPC.gatewayConsoleNavigate, listener);
+      return () =>
+        ipcRenderer.off(POWER_AWAKE_IPC.gatewayConsoleNavigate, listener);
     },
   },
 };

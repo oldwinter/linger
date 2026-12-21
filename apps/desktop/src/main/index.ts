@@ -1320,6 +1320,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ? { unifiedGateway: localVaultsHost.unifiedGateway }
       : {}),
     optionalPacks: optionalPacks.manager,
+    driverUpdater,
   });
   process.once("exit", () => {
     powerAwake.forceRelease("process_exit");
@@ -1528,6 +1529,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       language,
     }),
     prepareQuit: () => {
+      // Only release PowerAwakeGuard once quit is confirmed (never before
+      // busy-quit confirmation, so cancelling quit preserves sleep blocking).
+      powerAwake.forceRelease("prepare_quit");
       const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
@@ -1605,7 +1609,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   requestQuit = () => quitGuard.requestQuit();
   app.on("before-quit", (event) => {
-    powerAwake.forceRelease("before_quit");
     quitGuard.handleBeforeQuit(event);
   });
 

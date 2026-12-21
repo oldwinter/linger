@@ -47,7 +47,18 @@ function fallbackPowerAwakeSnapshot(
       isLow: false,
     },
     debouncingRelease: false,
+    keepOnlineActive: false,
   };
+}
+
+interface ObservableWebContents {
+  readonly id?: number;
+  on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  off?: (event: string, listener: (...args: unknown[]) => void) => void;
+  removeListener?: (
+    event: string,
+    listener: (...args: unknown[]) => void,
+  ) => void;
 }
 
 export interface PowerAwakeIpcOptions {
@@ -79,28 +90,53 @@ export function registerPowerAwakeIpc(
     getMainWebContents,
   } = options;
 
-  const observedContents = new WeakSet<object>();
-  const cleanups: (() => void)[] = [];
+  let activeContents: ObservableWebContents | undefined;
+  let activeToken = 0;
+  let detachActiveContents: (() => void) | undefined;
 
-  const clearRendererRuns = (): void => {
+  const detachCurrentObserver = (): void => {
+    const detach = detachActiveContents;
+    detachActiveContents = undefined;
+    activeContents = undefined;
+    detach?.();
+  };
+
+  const clearRendererRunsForToken = (token: number): void => {
+    // Ignore stale destroyed/gone callbacks from an already-replaced WebContents
+    // so a previous window closing never clobbers the active window's leases.
+    if (token !== activeToken) return;
     powerAwake?.clearSource("renderer:runs");
   };
 
   const observeRendererLifecycle = (): void => {
     const contents = getMainWebContents?.() as
-      | {
-          on?: (event: string, listener: (...args: unknown[]) => void) => void;
-          off?: (event: string, listener: (...args: unknown[]) => void) => void;
-        }
+      | ObservableWebContents
       | undefined;
-    if (
-      !contents ||
-      typeof contents.on !== "function" ||
-      observedContents.has(contents)
-    ) {
+    if (!contents || typeof contents.on !== "function") {
       return;
     }
-    observedContents.add(contents);
+    if (activeContents === contents) {
+      return;
+    }
+    // Detach the previous WebContents immediately so dead windows never retain
+    // strong references or fire stale cleanup listeners later.
+    detachCurrentObserver();
+
+    const token = ++activeToken;
+    activeContents = contents;
+
+    const detach = (): void => {
+      const remove =
+        typeof contents.off === "function"
+          ? contents.off.bind(contents)
+          : typeof contents.removeListener === "function"
+            ? contents.removeListener.bind(contents)
+            : undefined;
+      remove?.("did-start-navigation", onNavigate);
+      remove?.("render-process-gone", onGone);
+      remove?.("destroyed", onGone);
+    };
+
     const onNavigate = (
       _event: unknown,
       _url: unknown,
@@ -108,20 +144,23 @@ export function registerPowerAwakeIpc(
       isMainFrame: unknown,
     ): void => {
       if (isMainFrame !== false && isInPlace !== true) {
-        clearRendererRuns();
+        clearRendererRunsForToken(token);
       }
     };
+
     const onGone = (): void => {
-      clearRendererRuns();
+      if (activeToken === token) {
+        detachCurrentObserver();
+      } else {
+        detach();
+      }
+      clearRendererRunsForToken(token);
     };
+
     contents.on("did-start-navigation", onNavigate);
     contents.on("render-process-gone", onGone);
     contents.on("destroyed", onGone);
-    cleanups.push(() => {
-      contents.off?.("did-start-navigation", onNavigate);
-      contents.off?.("render-process-gone", onGone);
-      contents.off?.("destroyed", onGone);
-    });
+    detachActiveContents = detach;
   };
 
   const readSnapshot = (): PowerAwakeStateSnapshot =>
@@ -172,10 +211,11 @@ export function registerPowerAwakeIpc(
   const offBus = ctx.bus.on("power-awake.changed", (state) => {
     sendToWindowAndGateway(POWER_AWAKE_IPC.powerAwakeStateEvent, state);
   });
-  cleanups.push(offBus);
 
   return () => {
-    clearRendererRuns();
-    for (const off of cleanups.splice(0)) off();
+    activeToken += 1;
+    detachCurrentObserver();
+    powerAwake?.clearSource("renderer:runs");
+    offBus();
   };
 }

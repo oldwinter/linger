@@ -1,7 +1,4 @@
-import BatteryLowIcon from "@hugeicons/core-free-icons/BatteryLowIcon";
-import Moon02Icon from "@hugeicons/core-free-icons/Moon02Icon";
-import Settings02Icon from "@hugeicons/core-free-icons/Settings02Icon";
-import Sun02Icon from "@hugeicons/core-free-icons/Sun02Icon";
+import { Settings02Icon, Sun01Icon } from "@hugeicons/core-free-icons";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
@@ -12,142 +9,88 @@ import { cn } from "@/lib/cn";
 import { powerAwakeMessages as m } from "./power-awake.messages";
 import { useDesktopPowerAwake } from "./use-desktop-power-awake";
 
-export type PowerAwakeIndicatorVariant = "capsule" | "statusbar";
-
 /**
- * Quiet, zero-animation awake-guard indicator for the desktop shell header
- * and bottom status bar. Completely hidden when idle, off, or in pure Web
- * browsers. Clicking opens a restrained control popover to pause/resume for
- * the current run or jump directly to Settings › General.
+ * Quiet, zero-pulse topbar capsule for the Smart Power Awake Guard.
+ *
+ * Strictly visible ONLY while sleep prevention is actively blocking
+ * (`effectiveState === "blocking"`). Completely hidden when idle, off,
+ * manually paused, paused on low battery, or running in a pure Web browser.
+ * Clicking opens a compact popover to pause stay-awake for the current run
+ * (which hides the capsule immediately; resume remains available in Settings ›
+ * General and the native system tray) or jump directly to sleep settings.
  */
 export function DesktopPowerAwakeIndicator({
   className,
   compact = false,
   tenantId,
-  variant = "capsule",
 }: {
   readonly className?: string;
   readonly compact?: boolean;
   readonly tenantId: string;
-  readonly variant?: PowerAwakeIndicatorVariant;
 }) {
   const t = useT();
-  const { available, saving, setTemporaryPause, state } =
+  const { available, blockingSessionSeq, saving, setTemporaryPause, state } =
     useDesktopPowerAwake();
-  const [open, setOpen] = useState(false);
+  const [openedSessionSeq, setOpenedSessionSeq] = useState<number | null>(null);
+  const popoverId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverId = useId();
 
-  const close = useCallback(() => setOpen(false), []);
+  const visible = Boolean(
+    available && state && state.effectiveState === "blocking",
+  );
+  // Pure derived open state: hides immediately when leaving "blocking" (unmounting
+  // global Escape/pointer listeners) and never auto-reopens on a later run.
+  const open = visible && openedSessionSeq === blockingSessionSeq;
+
+  const close = useCallback(() => setOpenedSessionSeq(null), []);
 
   useEffect(() => {
     if (!open) return;
-    const onOutsidePointer = (event: Event) => {
-      if (
-        event.target instanceof Node &&
-        !rootRef.current?.contains(event.target)
-      ) {
-        setOpen(false);
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target || !rootRef.current?.contains(target)) {
+        setOpenedSessionSeq(null);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        event.preventDefault();
-        setOpen(false);
+        event.stopPropagation();
+        setOpenedSessionSeq(null);
         triggerRef.current?.focus();
       }
     };
-    document.addEventListener("pointerdown", onOutsidePointer, true);
-    document.addEventListener("mousedown", onOutsidePointer, true);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("pointerdown", onOutsidePointer, true);
-      document.removeEventListener("mousedown", onOutsidePointer, true);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
-  if (
-    !available ||
-    !state ||
-    state.effectiveState === "idle" ||
-    state.effectiveState === "off"
-  ) {
-    return null;
-  }
+  if (!visible || !state) return null;
 
-  const isBlocking = state.effectiveState === "blocking";
-  const isPausedManual = state.effectiveState === "paused_manual";
-  const isLowBattery = state.effectiveState === "paused_low_battery";
-
-  const label = isBlocking
-    ? t(m.indicatorActive)
-    : isPausedManual
-      ? t(m.indicatorPaused)
-      : t(m.indicatorLowBattery);
-  const ariaLabel = isBlocking
-    ? t(m.indicatorAriaActive)
-    : isPausedManual
-      ? t(m.indicatorAriaPaused)
-      : t(m.indicatorAriaLowBattery);
-  const icon = isBlocking
-    ? Sun02Icon
-    : isLowBattery
-      ? BatteryLowIcon
-      : Moon02Icon;
-
-  const popoverTitle = isBlocking
-    ? t(m.popoverTitleActive)
-    : isPausedManual
-      ? t(m.popoverTitlePaused)
-      : t(m.popoverTitleLowBattery);
-  const popoverBody = isBlocking
-    ? state.blockingMode === "prevent-display-sleep"
+  const label = t(m.indicatorActive);
+  const ariaLabel = t(m.indicatorAriaActive);
+  const popoverTitle = t(m.popoverTitleActive);
+  const popoverBody =
+    state.blockingMode === "prevent-display-sleep"
       ? t(m.popoverBodyDisplay)
-      : t(m.popoverBodySleep)
-    : isPausedManual
-      ? t(m.popoverBodyPaused)
-      : state.battery.percent !== null
-        ? t(m.popoverBodyLowBatteryKnown, {
-            current: String(state.battery.percent),
-            threshold: String(state.lowBatteryThresholdPercent),
-          })
-        : t(m.popoverBodyLowBattery, {
-            percent: String(state.lowBatteryThresholdPercent),
-          });
+      : t(m.popoverBodySleep);
 
-  const encodedTenant = encodeURIComponent(tenantId);
-  const settingsPath = `/t/${encodedTenant}/settings#power-awake`;
+  const settingsPath = `/t/${encodeURIComponent(tenantId)}/settings/general#power-awake`;
 
-  const triggerClassName =
-    variant === "statusbar"
-      ? cn(
-          "inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 text-[11px] leading-none transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          isBlocking ? "font-medium text-app-ink" : "text-app-muted",
-        )
-      : cn(
-          "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-          isBlocking
-            ? "border-border/85 bg-app-surface text-foreground hover:bg-app-hover"
-            : "border-border/75 bg-app-surface text-muted-foreground hover:bg-app-hover hover:text-foreground",
-        );
-
-  const popoverPositionClass =
-    variant === "statusbar"
-      ? "bottom-full right-0 mb-1.5"
-      : "top-full right-0 mt-1.5";
+  const triggerClassName = cn(
+    "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border border-border/70 bg-card/85 px-2.5 text-xs font-medium text-foreground transition-colors duration-150 hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+    compact && "px-2",
+  );
 
   return (
     <div
       className={cn("relative inline-flex shrink-0 items-center", className)}
       data-desktop-no-drag=""
       data-power-awake-state={state.effectiveState}
-      data-testid={
-        variant === "statusbar"
-          ? "status-bar-power-awake"
-          : "power-awake-capsule"
-      }
+      data-testid="power-awake-capsule"
       ref={rootRef}
     >
       <button
@@ -158,22 +101,19 @@ export function DesktopPowerAwakeIndicator({
         data-desktop-no-drag=""
         data-testid="power-awake-status-trigger"
         data-voice-risk="never"
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() =>
+          setOpenedSessionSeq((prev) =>
+            prev === blockingSessionSeq ? null : blockingSessionSeq,
+          )
+        }
         ref={triggerRef}
         title={label}
         type="button"
       >
         <Icon
-          className={cn(
-            "shrink-0",
-            isBlocking
-              ? "text-app-success"
-              : isLowBattery
-                ? "text-(--app-status-warning-text)"
-                : "text-muted-foreground",
-          )}
-          icon={icon}
-          size={variant === "statusbar" ? 11 : 13}
+          className="shrink-0 text-app-success"
+          icon={Sun01Icon}
+          size={13}
         />
         {compact ? null : <span className="truncate">{label}</span>}
       </button>
@@ -181,25 +121,15 @@ export function DesktopPowerAwakeIndicator({
       {open ? (
         <div
           aria-label={popoverTitle}
-          className={cn(
-            "absolute z-50 w-68 rounded-xl border border-border bg-popover p-3 text-left text-xs text-foreground shadow-lg",
-            popoverPositionClass,
-          )}
+          className="absolute right-0 top-full z-50 mt-1.5 w-68 rounded-xl border border-border bg-popover p-3 text-left text-xs text-foreground shadow-lg"
           data-testid="power-awake-popover"
           id={popoverId}
           role="region"
         >
           <div className="flex items-center gap-2 font-medium text-foreground">
             <Icon
-              className={cn(
-                "shrink-0",
-                isBlocking
-                  ? "text-app-success"
-                  : isLowBattery
-                    ? "text-(--app-status-warning-text)"
-                    : "text-muted-foreground",
-              )}
-              icon={icon}
+              className="shrink-0 text-app-success"
+              icon={Sun01Icon}
               size={14}
             />
             <span>{popoverTitle}</span>
@@ -208,22 +138,19 @@ export function DesktopPowerAwakeIndicator({
             {popoverBody}
           </p>
           <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/70 pt-2.5">
-            {isBlocking || isPausedManual ? (
-              <button
-                className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                data-testid="power-awake-popover-toggle-pause"
-                data-voice-risk="never"
-                disabled={saving}
-                onClick={() => {
-                  setTemporaryPause(isBlocking);
-                }}
-                type="button"
-              >
-                {isBlocking ? t(m.actionPauseForRun) : t(m.actionResumeForRun)}
-              </button>
-            ) : (
-              <span />
-            )}
+            <button
+              className="inline-flex h-7 cursor-pointer items-center rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-testid="power-awake-popover-toggle-pause"
+              data-voice-risk="never"
+              disabled={saving}
+              onClick={() => {
+                setOpenedSessionSeq(null);
+                setTemporaryPause(true);
+              }}
+              type="button"
+            >
+              {t(m.actionPauseForRun)}
+            </button>
             <Link
               className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="power-awake-popover-settings-link"

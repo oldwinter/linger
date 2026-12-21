@@ -371,6 +371,12 @@ func (e *Execution) markReady() {
 	})
 }
 
+// WaitingForHuman reports whether this execution is currently blocked awaiting
+// human approval or interactive input via its native interaction bridge.
+func (e *Execution) WaitingForHuman() bool {
+	return e != nil && e.interactions != nil && e.interactions.Waiting()
+}
+
 type SteerError struct {
 	Effect       string
 	Reason       string

@@ -64,6 +64,18 @@ func (m *concurrencyManager) ActiveFor(modelID string) int {
 	return 0
 }
 
+func (m *concurrencyManager) ActiveModelIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ids []string
+	for id, g := range m.gates {
+		if g != nil && g.active > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func (m *concurrencyManager) Acquire(ctx context.Context, modelID string, limit int) (func(), error) {
 	if limit <= 0 {
 		limit = 1

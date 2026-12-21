@@ -14,6 +14,7 @@ import {
   type PowerAwakeStateSnapshot,
 } from "../shared/power-awake-api.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
+import type { DriverUpdater } from "./driver-updater.js";
 import type { GatewayModeController } from "./gateway-mode-controller.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -21,13 +22,18 @@ import type { OptionalPackManager } from "./optional-packs/index.js";
 import type {
   LiveRunningPreviewItem,
   PocketHandoffModule,
+  PocketPowerAwakeSnapshot,
 } from "./pocket-handoff.js";
+import type { PowerGuardModule } from "./power-guard.js";
 import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export const DEFAULT_RELEASE_DEBOUNCE_MS = 4_000;
 export const DEFAULT_RECONCILE_INTERVAL_MS = 5_000;
+export const DEFAULT_GATEWAY_POLL_INTERVAL_MS = 1_000;
+export const DEFAULT_GATEWAY_PROBE_LEASE_TTL_MS = 15_000;
 export const DEFAULT_BATTERY_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_RENDERER_LEASE_TTL_MS = 45_000;
+export const DEFAULT_POCKET_ACTIVITY_MAX_AGE_MS = 120_000;
 
 const BATTERY_PROBE_TIMEOUT_MS = 2_500;
 const MAX_ACTIVE_IDS_PER_SOURCE = 256;
@@ -61,18 +67,36 @@ export interface PowerAwakeExternalProbeResult {
   readonly activeDownloadIds?: readonly string[];
 }
 
+export type PowerAwakeUnifiedGatewaySource = Pick<
+  UnifiedGatewayBridge,
+  "getStatus" | "listModels"
+> &
+  Partial<
+    Pick<
+      UnifiedGatewayBridge,
+      "probeStatus" | "probeModels" | "onActivityChange"
+    >
+  >;
+
+export type PowerAwakeOptionalPacksSource = Pick<
+  OptionalPackManager,
+  "activeDownloadPackIds"
+> &
+  Partial<Pick<OptionalPackManager, "onActiveDownloadsChange">>;
+
 export interface PowerAwakeLingerxOptions {
   readonly host: PowerAwakeHostApi;
   readonly releaseDebounceMs?: number;
   readonly reconcileIntervalMs?: number;
+  readonly gatewayPollIntervalMs?: number;
+  readonly gatewayProbeLeaseTtlMs?: number;
   readonly batteryPollIntervalMs?: number;
   readonly lowBatteryThresholdPercent?: number;
   readonly rendererLeaseTtlMs?: number;
-  readonly unifiedGateway?: Pick<
-    UnifiedGatewayBridge,
-    "getStatus" | "listModels"
-  >;
-  readonly optionalPacks?: Pick<OptionalPackManager, "snapshot">;
+  readonly pocketActivityMaxAgeMs?: number;
+  readonly unifiedGateway?: PowerAwakeUnifiedGatewaySource;
+  readonly optionalPacks?: PowerAwakeOptionalPacksSource;
+  readonly driverUpdater?: Pick<DriverUpdater, "isBusy">;
   readonly probeExternal?: () => Promise<PowerAwakeExternalProbeResult | null>;
   readonly now?: () => number;
 }
@@ -84,6 +108,8 @@ interface ActiveRunEntry {
   readonly expiresAtMs: number | null;
 }
 
+type BlockerProbeState = "started" | "stopped" | "unknown";
+
 const UNKNOWN_BATTERY: PowerAwakeBatteryReading = {
   supported: false,
   onBattery: false,
@@ -93,6 +119,26 @@ const UNKNOWN_BATTERY: PowerAwakeBatteryReading = {
 function clampPercent(raw: number | null | undefined): number | null {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
   return Math.max(0, Math.min(100, Math.round(raw)));
+}
+
+/**
+ * Parses a strictly non-empty numeric percentage string so empty strings such
+ * as `"1|"` on Windows or empty Linux sysfs files resolve to `null` (unknown)
+ * rather than coercing via `Number("") === 0` to `0%`.
+ */
+function parseStrictPercent(raw: string | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+(?:\.\d+)?$/u.test(trimmed)) return null;
+  return clampPercent(Number(trimmed));
+}
+
+function parseStrictInteger(raw: string | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/u.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 /**
@@ -126,7 +172,7 @@ export function parseMacPmsetBattery(
   if (!pctMatch) {
     return UNKNOWN_BATTERY;
   }
-  const percent = clampPercent(Number(pctMatch[1]));
+  const percent = parseStrictPercent(pctMatch[1]);
   if (percent === null) return UNKNOWN_BATTERY;
   const lineDischarging =
     /\bdischarging\b/i.test(battLine) && !/\bnot charging\b/i.test(battLine);
@@ -141,7 +187,8 @@ export function parseMacPmsetBattery(
 
 /**
  * Parses Windows `Win32_Battery` `<BatteryStatus>|<EstimatedChargeRemaining>` output.
- * Empty output (desktop PC with no battery) degrades to `supported: false`.
+ * Empty output (desktop PC with no battery) or missing percentage (`"1|"`)
+ * degrades safely to `supported: false` rather than `0%`.
  */
 export function parseWindowsBattery(
   stdout: string,
@@ -149,23 +196,25 @@ export function parseWindowsBattery(
 ): PowerAwakeBatteryReading {
   const trimmed = stdout.trim();
   if (!trimmed) return UNKNOWN_BATTERY;
-  const [statusRaw, pctRaw] = trimmed.split("|");
-  const percent = clampPercent(Number(pctRaw));
+  const parts = trimmed.split("|");
+  if (parts.length < 2) return UNKNOWN_BATTERY;
+  const percent = parseStrictPercent(parts[1]);
   if (percent === null) return UNKNOWN_BATTERY;
-  const statusCode = Number(statusRaw);
+  const statusCode = parseStrictInteger(parts[0]);
   // Win32_Battery.BatteryStatus === 1 means discharging (on battery power).
   const onBattery =
     fallbackOnBattery !== undefined
       ? fallbackOnBattery
-      : Number.isFinite(statusCode)
+      : statusCode !== null
         ? statusCode === 1
         : false;
   return { supported: true, onBattery, percent };
 }
 
 /**
- * Reads battery capacity and discharging state from Linux sysfs without
- * spawning a subprocess. Desktops without a Battery entry degrade gracefully.
+ * Reads system battery capacity and discharging state from Linux sysfs without
+ * spawning a subprocess. Excludes peripheral device batteries (`scope=Device`)
+ * and rejects empty/non-numeric `capacity` files rather than reading `0%`.
  */
 export async function readLinuxBatteryStatus(
   powerSupplyDir = "/sys/class/power_supply",
@@ -181,12 +230,27 @@ export async function readLinuxBatteryStatus(
         () => "",
       );
       if (typeRaw.trim().toLowerCase() !== "battery") continue;
+
+      // Ignore peripheral batteries (mice, keyboards, headphones, styluses).
+      const scopeRaw = await readFile(path.join(base, "scope"), "utf8").catch(
+        () => "",
+      );
+      const scope = scopeRaw.trim().toLowerCase();
+      if (scope && scope !== "system") continue;
+
+      const presentRaw = await readFile(
+        path.join(base, "present"),
+        "utf8",
+      ).catch(() => "");
+      if (presentRaw.trim() === "0") continue;
+
       const capRaw = await readFile(path.join(base, "capacity"), "utf8").catch(
         () => "",
       );
-      const cap = clampPercent(Number(capRaw.trim()));
+      const cap = parseStrictPercent(capRaw);
       if (cap === null) continue;
       percents.push(cap);
+
       const statusRaw = await readFile(path.join(base, "status"), "utf8").catch(
         () => "",
       );
@@ -329,6 +393,7 @@ function sameSnapshot(
     a.activeRunCount === b.activeRunCount &&
     a.temporarilyPaused === b.temporarilyPaused &&
     a.debouncingRelease === b.debouncingRelease &&
+    Boolean(a.keepOnlineActive) === Boolean(b.keepOnlineActive) &&
     a.battery.supported === b.battery.supported &&
     a.battery.onBattery === b.battery.onBattery &&
     a.battery.percent === b.battery.percent &&
@@ -340,9 +405,10 @@ function sameSnapshot(
  * On-demand Smart Power Awake Guard shared by both Full Desktop Mode and
  * Gateway Mode. Uses snapshot reconciliation of unique active run IDs (never
  * bare reference counting), debounced release (default 4 s), hot mode
- * switching without leaking blocker IDs, low-battery auto-pause (< 20% on
- * battery), single-run temporary pause with automatic zero-run reset,
- * periodic orphan self-checks, and forced release on quit.
+ * switching with persistent unconfirmed-release tracking (no orphan blocker IDs),
+ * low-battery auto-pause (< 20% on battery) with epoch-fenced battery probes,
+ * single-run temporary pause reset only when the merged total active set hits 0,
+ * zero outbound network calls, and confirmed-quit forced release.
  */
 export class PowerAwakeLingerxModule implements Module {
   readonly name = "PowerAwakeGuard";
@@ -351,18 +417,21 @@ export class PowerAwakeLingerxModule implements Module {
     "LocalServer",
     "PocketHandoff",
     "GatewayModeController",
+    "PowerGuard",
   ];
 
   readonly #host: PowerAwakeHostApi;
   readonly #releaseDebounceMs: number;
   readonly #reconcileIntervalMs: number;
+  readonly #gatewayPollIntervalMs: number;
+  readonly #gatewayProbeLeaseTtlMs: number;
   readonly #batteryPollIntervalMs: number;
   readonly #lowBatteryThresholdPercent: number;
   readonly #rendererLeaseTtlMs: number;
-  readonly #unifiedGateway:
-    | Pick<UnifiedGatewayBridge, "getStatus" | "listModels">
-    | undefined;
-  readonly #optionalPacks: Pick<OptionalPackManager, "snapshot"> | undefined;
+  readonly #pocketActivityMaxAgeMs: number;
+  readonly #unifiedGateway: PowerAwakeUnifiedGatewaySource | undefined;
+  readonly #optionalPacks: PowerAwakeOptionalPacksSource | undefined;
+  readonly #driverUpdater: Pick<DriverUpdater, "isBusy"> | undefined;
   readonly #probeExternal:
     | (() => Promise<PowerAwakeExternalProbeResult | null>)
     | undefined;
@@ -371,16 +440,33 @@ export class PowerAwakeLingerxModule implements Module {
   #ctx: ModuleContext | undefined;
   #started = false;
   #stopped = false;
-  #blockerId: number | undefined;
-  #blockerMode: PowerAwakeActiveBlockerMode | undefined;
+  #quitting = false;
+  #activeBlocker:
+    | { readonly id: number; readonly mode: PowerAwakeActiveBlockerMode }
+    | undefined;
+  // Every started blocker ID not yet confirmed stopped via `isStarted(id) === false`.
+  readonly #pendingReleaseIds = new Map<number, PowerAwakeActiveBlockerMode>();
   #releaseTimer: NodeJS.Timeout | undefined;
   #reconcileTimer: NodeJS.Timeout | undefined;
+  #gatewayPollTimer: NodeJS.Timeout | undefined;
   #temporarilyPaused = false;
   #battery: PowerAwakeBatteryReading = UNKNOWN_BATTERY;
+  #batteryEpoch = 0;
   #lastBatteryProbeAtMs = 0;
   #batteryProbeInFlight: Promise<void> | undefined;
+  #batteryProbeEpoch = -1;
   #externalProbeInFlight: Promise<void> | undefined;
   #lastEmitted: PowerAwakeStateSnapshot | undefined;
+
+  // Tracks whether the connected daemon actively pushes extended fields so
+  // legacy fallback paths do not overwrite authoritative daemon signals.
+  #daemonReportsExecuting = false;
+  #daemonReportsGatewayActivity = false;
+  #daemonReportsLocalModelBusy = false;
+
+  // Legacy PocketHandoff fallback observation tracking (never renews stale previews).
+  #legacyPocketKey = "";
+  #legacyPocketObservedAtMs: number | undefined;
 
   // Source-namespaced unique active run sets: Map<source, Map<runId, entry>>
   readonly #runsBySource = new Map<string, Map<string, ActiveRunEntry>>();
@@ -396,6 +482,14 @@ export class PowerAwakeLingerxModule implements Module {
       0,
       options.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS,
     );
+    this.#gatewayPollIntervalMs = Math.max(
+      0,
+      options.gatewayPollIntervalMs ?? DEFAULT_GATEWAY_POLL_INTERVAL_MS,
+    );
+    this.#gatewayProbeLeaseTtlMs = Math.max(
+      1_000,
+      options.gatewayProbeLeaseTtlMs ?? DEFAULT_GATEWAY_PROBE_LEASE_TTL_MS,
+    );
     this.#batteryPollIntervalMs = Math.max(
       0,
       options.batteryPollIntervalMs ?? DEFAULT_BATTERY_POLL_INTERVAL_MS,
@@ -407,8 +501,13 @@ export class PowerAwakeLingerxModule implements Module {
       1_000,
       options.rendererLeaseTtlMs ?? DEFAULT_RENDERER_LEASE_TTL_MS,
     );
+    this.#pocketActivityMaxAgeMs = Math.max(
+      1_000,
+      options.pocketActivityMaxAgeMs ?? DEFAULT_POCKET_ACTIVITY_MAX_AGE_MS,
+    );
     this.#unifiedGateway = options.unifiedGateway;
     this.#optionalPacks = options.optionalPacks;
+    this.#driverUpdater = options.driverUpdater;
     this.#probeExternal = options.probeExternal;
     this.#now = options.now ?? (() => Date.now());
   }
@@ -417,14 +516,24 @@ export class PowerAwakeLingerxModule implements Module {
     this.#ctx = ctx;
     this.#started = true;
     this.#stopped = false;
+    this.#quitting = false;
     this.#temporarilyPaused = false;
     this.#lastEmitted = undefined;
+    this.#daemonReportsExecuting = false;
+    this.#daemonReportsGatewayActivity = false;
+    this.#daemonReportsLocalModelBusy = false;
+    this.#legacyPocketKey = "";
+    this.#legacyPocketObservedAtMs = undefined;
     this.#runsBySource.clear();
 
+    // Hydrate every in-memory source before the initial single evaluation so
+    // pre-start busy flags and active runs are never missed and zero disk/network
+    // I/O runs during startup reconciliation.
     const daemon = ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    this.#reconcileDaemonCounts(daemon.running(), daemon.modelInvokes());
-    this.#reconcileLocalServer();
-    this.#reconcilePocketHandoff();
+    this.#syncDaemonSources(daemon);
+    this.#syncLocalServerAndDriverSources();
+    this.#syncOptionalPackSources();
+    this.#syncPocketHandoffSources();
 
     if (this.#host.battery?.isOnBatteryPower) {
       try {
@@ -438,7 +547,20 @@ export class PowerAwakeLingerxModule implements Module {
     }
 
     this.#unsubscribe.push(
+      ctx.bus.on("runtime.executing_activity", (executing) => {
+        this.#daemonReportsExecuting = true;
+        this.reconcileSource(
+          "daemon:ops",
+          syntheticCountIds("daemon:op", executing),
+        );
+      }),
       ctx.bus.on("runtime.activity", (running) => {
+        if (
+          this.#daemonReportsExecuting ||
+          daemon.reportsExecutingOperations?.()
+        ) {
+          return;
+        }
         this.reconcileSource(
           "daemon:ops",
           syntheticCountIds("daemon:op", running),
@@ -450,16 +572,36 @@ export class PowerAwakeLingerxModule implements Module {
           syntheticCountIds("daemon:model", modelInvokes),
         );
       }),
+      ctx.bus.on("runtime.gateway_activity", (activeRequests) => {
+        this.#daemonReportsGatewayActivity = true;
+        this.reconcileSource(
+          "gateway:requests",
+          syntheticCountIds("gateway:req", activeRequests),
+        );
+      }),
+      ctx.bus.on("runtime.local_model_activity", (busyModelIds) => {
+        this.#daemonReportsLocalModelBusy = true;
+        this.reconcileSource(
+          "gateway:models",
+          busyModelIds.map((id) => `gateway:model:${id}`),
+        );
+      }),
       ctx.bus.on("computer.connection", (state) => {
         if (state === "disconnected" || state === "stopped") {
-          this.#reconcileDaemonCounts(daemon.running(), daemon.modelInvokes());
+          this.#daemonReportsExecuting = false;
+          this.#daemonReportsGatewayActivity = false;
+          this.#daemonReportsLocalModelBusy = false;
+          this.#syncDaemonSources(daemon);
+          this.#evaluate();
         }
       }),
       ctx.bus.on("pocket-handoff.updated", () => {
-        this.#reconcilePocketHandoff();
+        this.#syncPocketHandoffSources();
+        this.#evaluate();
       }),
       ctx.bus.on("local-server.changed", () => {
-        this.#reconcileLocalServer();
+        this.#syncLocalServerAndDriverSources();
+        this.#evaluate();
       }),
       ctx.bus.on("local-server.busy", (busy) => {
         this.reconcileSource(
@@ -473,28 +615,56 @@ export class PowerAwakeLingerxModule implements Module {
           busy ? ["driver-update:busy"] : [],
         );
       }),
+      ctx.bus.on("power.changed", () => {
+        this.#evaluate();
+      }),
       ctx.bus.on("gateway-mode.changed", () => {
         const gw = this.#optional<GatewayModeController>(
           "GatewayModeController",
         );
         if (gw?.isGatewayMode()) {
           // Full-mode Web SPA and PocketHandoff pause in Gateway Mode; keep
-          // daemon/gateway/download sources active seamlessly.
-          this.clearSource("renderer:runs");
-          this.clearSource("pocket:runs");
+          // daemon/gateway/download sources active seamlessly without
+          // triggering a premature zero-run evaluation.
+          this.#setSourceRuns("renderer:runs", []);
+          this.#setSourceRuns("pocket:remote", []);
+          this.#setSourceRuns("pocket:local", []);
         }
         void this.reconcileNow();
       }),
     );
 
+    if (this.#optionalPacks?.onActiveDownloadsChange) {
+      this.#unsubscribe.push(
+        this.#optionalPacks.onActiveDownloadsChange((packIds) => {
+          this.reconcileSource(
+            "optional-packs:download",
+            packIds.map((id) => `optional-pack:${id}`),
+          );
+        }),
+      );
+    }
+
+    if (this.#unifiedGateway?.onActivityChange) {
+      this.#unsubscribe.push(
+        this.#unifiedGateway.onActivityChange(() => {
+          void this.#runExternalProbe();
+        }),
+      );
+    }
+
     if (this.#host.battery?.onBatterySourceChange) {
       const offBattery = this.#host.battery.onBatterySourceChange(
         (onBattery) => {
+          if (this.#stopped || this.#quitting) return;
+          this.#batteryEpoch += 1;
           this.#battery = {
             ...this.#battery,
             onBattery,
           };
-          this.#evaluate({ immediateRelease: true });
+          // Low-battery pause already releases immediately inside #evaluate();
+          // healthy AC/battery switches must NOT cut short idle release debounce.
+          this.#evaluate();
           void this.refreshBatteryStatus(true);
         },
       );
@@ -511,6 +681,27 @@ export class PowerAwakeLingerxModule implements Module {
       }, this.#reconcileIntervalMs);
       this.#reconcileTimer.unref?.();
     }
+
+    if (
+      this.#gatewayPollIntervalMs > 0 &&
+      (this.#unifiedGateway || this.#probeExternal)
+    ) {
+      this.#gatewayPollTimer = setInterval(() => {
+        if (this.#stopped || this.#quitting) return;
+        if (
+          this.#daemonReportsGatewayActivity &&
+          this.#daemonReportsLocalModelBusy &&
+          !this.#probeExternal
+        ) {
+          return;
+        }
+        if (this.#configuredMode() === "off" && !this.#hasAnyOwnBlocker()) {
+          return;
+        }
+        void this.#runExternalProbe();
+      }, this.#gatewayPollIntervalMs);
+      this.#gatewayPollTimer.unref?.();
+    }
   }
 
   async stop(): Promise<void> {
@@ -526,11 +717,16 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   /**
-   * Synchronous hard cleanup hook for `app.on("before-quit")` and abnormal exit
-   * handlers so no orphan Electron `powerSaveBlocker` ever outlives the app.
+   * Synchronous confirmed-quit cleanup hook invoked from QuitGuard's
+   * `prepareQuit` (only after any busy-quit confirmation succeeds) and on
+   * `process.once("exit")`. Sets the terminal quitting fence and unsubscribes
+   * all listeners BEFORE releasing blockers so late shutdown events can never
+   * re-acquire a lock.
    */
-  forceRelease(reason = "before_quit"): void {
+  forceRelease(reason = "prepare_quit"): void {
+    this.#quitting = true;
     this.#clearTimers();
+    for (const off of this.#unsubscribe.splice(0)) off();
     this.#runsBySource.clear();
     this.#temporarilyPaused = false;
     this.#releaseBlockerNow(reason);
@@ -542,15 +738,35 @@ export class PowerAwakeLingerxModule implements Module {
     const pauseOnLowBattery = this.#configuredPauseOnLowBattery();
     const activeRunCount = this.#countUniqueActiveRuns();
     const isLow = this.#isLowBattery();
+    const keepOnlineActive = this.#isKeepOnlineActive();
     const battery: PowerAwakeBatterySnapshot = {
       supported: this.#battery.supported,
       onBattery: this.#battery.onBattery,
       percent: this.#battery.percent,
       isLow,
     };
-    const blocking = this.#isBlockerLive();
+    const ownBlocker = this.#inspectOwnBlockerState();
+    const coveredByKeepOnline =
+      !this.#stopped &&
+      !this.#quitting &&
+      keepOnlineActive &&
+      mode === "prevent-app-suspension" &&
+      activeRunCount > 0 &&
+      !(pauseOnLowBattery && isLow) &&
+      !this.#temporarilyPaused;
+
+    const blocking = ownBlocker.blocking || coveredByKeepOnline;
+    const blockingMode: PowerAwakeActiveBlockerMode | null = ownBlocker.blocking
+      ? ownBlocker.mode
+      : coveredByKeepOnline
+        ? "prevent-app-suspension"
+        : null;
+
     let effectiveState: PowerAwakeEffectiveState;
-    if (mode === "off") {
+    if (ownBlocker.blocking && mode === "off") {
+      // Honesty invariant: never report non-blocking while an OS blocker failed to stop.
+      effectiveState = "blocking";
+    } else if (mode === "off") {
       effectiveState = "off";
     } else if (blocking) {
       effectiveState = "blocking";
@@ -569,18 +785,19 @@ export class PowerAwakeLingerxModule implements Module {
       lowBatteryThresholdPercent: this.#lowBatteryThresholdPercent,
       effectiveState,
       blocking,
-      blockingMode: blocking ? (this.#blockerMode ?? null) : null,
+      blockingMode,
       activeRunCount,
       temporarilyPaused: this.#temporarilyPaused,
       battery,
       debouncingRelease: this.#releaseTimer !== undefined,
+      keepOnlineActive,
     };
   }
 
   updatePreferences(
     patch: PowerAwakePreferencesPatch,
   ): PowerAwakeStateSnapshot {
-    if (!this.#ctx) return this.snapshot();
+    if (!this.#ctx || this.#stopped || this.#quitting) return this.snapshot();
     const currentMode = this.#configuredMode();
     const currentPause = this.#configuredPauseOnLowBattery();
     const nextMode = patch.mode ?? currentMode;
@@ -592,7 +809,7 @@ export class PowerAwakeLingerxModule implements Module {
       },
     });
     // Mode change to "off" or enabling low-battery protection takes effect immediately.
-    this.#evaluate({ immediateRelease: true });
+    this.#evaluate({ immediateRelease: nextMode === "off" });
     if (nextPause && !currentPause) {
       void this.refreshBatteryStatus(true);
     }
@@ -600,6 +817,7 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   setTemporaryPause(paused: boolean): PowerAwakeStateSnapshot {
+    if (this.#stopped || this.#quitting) return this.snapshot();
     const activeRunCount = this.#countUniqueActiveRuns();
     if (paused && activeRunCount === 0 && this.#releaseTimer !== undefined) {
       // User clicked pause during the idle release debounce window: release immediately.
@@ -623,6 +841,7 @@ export class PowerAwakeLingerxModule implements Module {
    * with a lease TTL so renderer crashes or reloads never leak orphan locks.
    */
   syncRendererActiveRuns(runIds: readonly string[]): PowerAwakeStateSnapshot {
+    if (this.#stopped || this.#quitting) return this.snapshot();
     this.reconcileSource("renderer:runs", runIds, {
       ttlMs: this.#rendererLeaseTtlMs,
     });
@@ -635,25 +854,10 @@ export class PowerAwakeLingerxModule implements Module {
   reconcileSource(
     source: string,
     runIds: Iterable<string>,
-    options?: { readonly ttlMs?: number },
+    options?: { readonly ttlMs?: number; readonly expiresAtMs?: number | null },
   ): void {
-    const nowMs = this.#now();
-    const expiresAtMs =
-      options?.ttlMs !== undefined && Number.isFinite(options.ttlMs)
-        ? nowMs + Math.max(0, options.ttlMs)
-        : null;
-    const nextMap = new Map<string, ActiveRunEntry>();
-    for (const raw of runIds) {
-      const id = typeof raw === "string" ? raw.trim() : "";
-      if (!id || nextMap.has(id)) continue;
-      if (nextMap.size >= MAX_ACTIVE_IDS_PER_SOURCE) break;
-      nextMap.set(id, { id, source, updatedAtMs: nowMs, expiresAtMs });
-    }
-    if (nextMap.size === 0) {
-      this.#runsBySource.delete(source);
-    } else {
-      this.#runsBySource.set(source, nextMap);
-    }
+    if (this.#stopped || this.#quitting) return;
+    this.#setSourceRuns(source, runIds, options);
     this.#evaluate();
   }
 
@@ -663,15 +867,18 @@ export class PowerAwakeLingerxModule implements Module {
   addActiveRun(
     runId: string,
     source = "manual",
-    options?: { readonly ttlMs?: number },
+    options?: { readonly ttlMs?: number; readonly expiresAtMs?: number | null },
   ): void {
+    if (this.#stopped || this.#quitting) return;
     const id = runId.trim();
     if (!id) return;
     const nowMs = this.#now();
     const expiresAtMs =
-      options?.ttlMs !== undefined && Number.isFinite(options.ttlMs)
-        ? nowMs + Math.max(0, options.ttlMs)
-        : null;
+      options?.expiresAtMs !== undefined
+        ? options.expiresAtMs
+        : options?.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+          ? nowMs + Math.max(0, options.ttlMs)
+          : null;
     let map = this.#runsBySource.get(source);
     if (!map) {
       map = new Map<string, ActiveRunEntry>();
@@ -687,6 +894,7 @@ export class PowerAwakeLingerxModule implements Module {
    * if `source` is omitted).
    */
   removeActiveRun(runId: string, source?: string): void {
+    if (this.#stopped || this.#quitting) return;
     const id = runId.trim();
     if (!id) return;
     if (source !== undefined) {
@@ -707,6 +915,7 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   clearSource(source: string): void {
+    if (this.#stopped || this.#quitting) return;
     if (!this.#runsBySource.delete(source)) return;
     this.#evaluate();
   }
@@ -724,17 +933,21 @@ export class PowerAwakeLingerxModule implements Module {
    * external battery hooks) and immediately reconciles lock state.
    */
   setBatteryReading(reading: PowerAwakeBatteryReading): void {
+    if (this.#stopped || this.#quitting) return;
+    this.#batteryEpoch += 1;
     this.#battery = {
       supported: Boolean(reading.supported),
       onBattery: Boolean(reading.onBattery),
       percent: clampPercent(reading.percent),
     };
     this.#lastBatteryProbeAtMs = this.#now();
-    this.#evaluate({ immediateRelease: true });
+    // Low-battery pause releases immediately inside #evaluate(); healthy
+    // readings must not truncate an in-flight idle release debounce.
+    this.#evaluate();
   }
 
   async refreshBatteryStatus(force = false): Promise<void> {
-    if (this.#stopped) return;
+    if (this.#stopped || this.#quitting) return;
     const reader = this.#host.battery?.readBatteryStatus;
     if (!reader) return;
     const nowMs = this.#now();
@@ -745,26 +958,41 @@ export class PowerAwakeLingerxModule implements Module {
     ) {
       return;
     }
-    if (this.#batteryProbeInFlight) return this.#batteryProbeInFlight;
+    const probeEpoch = this.#batteryEpoch;
+    if (this.#batteryProbeInFlight && this.#batteryProbeEpoch === probeEpoch) {
+      return this.#batteryProbeInFlight;
+    }
+    this.#batteryProbeEpoch = probeEpoch;
     const run = Promise.resolve().then(async () => {
       try {
         const reading = await reader();
-        if (this.#stopped) return;
+        if (
+          this.#stopped ||
+          this.#quitting ||
+          probeEpoch !== this.#batteryEpoch
+        ) {
+          return;
+        }
         this.#battery = {
           supported: Boolean(reading.supported),
           onBattery: Boolean(reading.onBattery),
           percent: clampPercent(reading.percent),
         };
         this.#lastBatteryProbeAtMs = this.#now();
-        this.#evaluate({ immediateRelease: true });
+        this.#evaluate();
       } catch {
         // Graceful fallback on unsupported platforms or probe failure.
-        if (!this.#stopped) {
+        if (
+          !this.#stopped &&
+          !this.#quitting &&
+          probeEpoch === this.#batteryEpoch
+        ) {
           this.#lastBatteryProbeAtMs = this.#now();
         }
       } finally {
         if (this.#batteryProbeInFlight === run) {
           this.#batteryProbeInFlight = undefined;
+          this.#batteryProbeEpoch = -1;
         }
       }
     });
@@ -773,27 +1001,61 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   /**
-   * Periodic self-check reconciliation: expires stale leased runs, re-syncs
-   * authoritative daemon / local-server / PocketHandoff / Unified Gateway
-   * sources, and refreshes battery state when needed.
+   * Periodic self-check reconciliation: retries any unconfirmed blocker
+   * releases, expires stale leased runs, merges all authoritative sources
+   * atomically before evaluating once, and refreshes battery state when needed.
    */
   async reconcileNow(): Promise<void> {
-    if (!this.#started || this.#stopped || !this.#ctx) return;
+    if (!this.#started || this.#stopped || this.#quitting || !this.#ctx) return;
+    this.#drainPendingReleases("reconcile");
     this.#pruneExpiredRuns();
     const daemon = this.#optional<ComputerDaemonModule>("ComputerDaemon");
     if (daemon) {
-      this.#reconcileDaemonCounts(daemon.running(), daemon.modelInvokes());
+      this.#syncDaemonSources(daemon);
     }
-    this.#reconcileLocalServer();
-    this.#reconcilePocketHandoff();
-    await this.#runExternalProbe();
+    this.#syncLocalServerAndDriverSources();
+    this.#syncOptionalPackSources();
+    this.#syncPocketHandoffSources();
+    await this.#runExternalProbe({ deferEvaluate: true });
+    if (this.#stopped || this.#quitting) return;
     if (
       this.#configuredPauseOnLowBattery() &&
       (this.#countUniqueActiveRuns() > 0 || this.#battery.onBattery)
     ) {
       await this.refreshBatteryStatus(false);
     }
+    if (this.#stopped || this.#quitting) return;
     this.#evaluate();
+  }
+
+  #setSourceRuns(
+    source: string,
+    runIds: Iterable<string>,
+    options?: { readonly ttlMs?: number; readonly expiresAtMs?: number | null },
+  ): void {
+    const nowMs = this.#now();
+    const expiresAtMs =
+      options?.expiresAtMs !== undefined
+        ? options.expiresAtMs
+        : options?.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+          ? nowMs + Math.max(0, options.ttlMs)
+          : null;
+    if (expiresAtMs !== null && expiresAtMs <= nowMs) {
+      this.#runsBySource.delete(source);
+      return;
+    }
+    const nextMap = new Map<string, ActiveRunEntry>();
+    for (const raw of runIds) {
+      const id = typeof raw === "string" ? raw.trim() : "";
+      if (!id || nextMap.has(id)) continue;
+      if (nextMap.size >= MAX_ACTIVE_IDS_PER_SOURCE) break;
+      nextMap.set(id, { id, source, updatedAtMs: nowMs, expiresAtMs });
+    }
+    if (nextMap.size === 0) {
+      this.#runsBySource.delete(source);
+    } else {
+      this.#runsBySource.set(source, nextMap);
+    }
   }
 
   #optional<T extends Module>(name: string): T | undefined {
@@ -815,6 +1077,16 @@ export class PowerAwakeLingerxModule implements Module {
     );
   }
 
+  #isKeepOnlineActive(): boolean {
+    const powerGuard = this.#optional<PowerGuardModule>("PowerGuard");
+    if (!powerGuard) return false;
+    try {
+      return Boolean(powerGuard.alwaysOn?.() && powerGuard.active?.());
+    } catch {
+      return false;
+    }
+  }
+
   #isLowBattery(): boolean {
     return (
       this.#battery.supported &&
@@ -824,113 +1096,270 @@ export class PowerAwakeLingerxModule implements Module {
     );
   }
 
-  #reconcileDaemonCounts(running: number, modelInvokes: number): void {
-    this.reconcileSource("daemon:ops", syntheticCountIds("daemon:op", running));
-    this.reconcileSource(
-      "daemon:model",
-      syntheticCountIds("daemon:model", modelInvokes),
+  #syncDaemonSources(daemon: ComputerDaemonModule): void {
+    const reportsExec = Boolean(daemon.reportsExecutingOperations?.());
+    if (reportsExec) {
+      this.#daemonReportsExecuting = true;
+    }
+    const executing =
+      typeof daemon.executingOperations === "function"
+        ? daemon.executingOperations()
+        : daemon.running();
+    this.#setSourceRuns(
+      "daemon:ops",
+      syntheticCountIds("daemon:op", executing),
     );
-  }
-
-  #reconcileLocalServer(): void {
-    const localServer = this.#optional<LocalServerModule>("LocalServer");
-    const bg = localServer?.status?.()?.backgroundModel;
-    if (bg?.state === "downloading") {
-      const id = `local-server:download:${bg.model || "default"}`;
-      this.reconcileSource("local-server:download", [id]);
-    } else {
-      this.clearSource("local-server:download");
+    this.#setSourceRuns(
+      "daemon:model",
+      syntheticCountIds("daemon:model", daemon.modelInvokes()),
+    );
+    const gwReqs = daemon.gatewayActiveRequests?.();
+    if (typeof gwReqs === "number") {
+      this.#daemonReportsGatewayActivity = true;
+      this.#setSourceRuns(
+        "gateway:requests",
+        syntheticCountIds("gateway:req", gwReqs),
+      );
+    }
+    const busyModels = daemon.localModelBusyIds?.();
+    if (Array.isArray(busyModels)) {
+      this.#daemonReportsLocalModelBusy = true;
+      this.#setSourceRuns(
+        "gateway:models",
+        busyModels.map((id) => `gateway:model:${id}`),
+      );
     }
   }
 
-  #reconcilePocketHandoff(): void {
+  #syncLocalServerAndDriverSources(): void {
+    const localServer = this.#optional<LocalServerModule>("LocalServer");
+    if (localServer) {
+      if (typeof localServer.isBusy === "function") {
+        this.#setSourceRuns(
+          "local-server:busy",
+          localServer.isBusy() ? ["local-server:busy"] : [],
+        );
+      }
+      // Prefer pure in-memory backgroundModelState() to avoid periodic sync disk reads.
+      const bg =
+        typeof localServer.backgroundModelState === "function"
+          ? localServer.backgroundModelState()
+          : localServer.status?.()?.backgroundModel;
+      if (bg?.state === "downloading") {
+        const id = `local-server:download:${bg.model || "default"}`;
+        this.#setSourceRuns("local-server:download", [id]);
+      } else {
+        this.#setSourceRuns("local-server:download", []);
+      }
+    }
+    if (this.#driverUpdater) {
+      this.#setSourceRuns(
+        "driver-update:busy",
+        this.#driverUpdater.isBusy() ? ["driver-update:busy"] : [],
+      );
+    }
+  }
+
+  #syncOptionalPackSources(): void {
+    if (!this.#optionalPacks) return;
+    const packIds = this.#optionalPacks.activeDownloadPackIds();
+    this.#setSourceRuns(
+      "optional-packs:download",
+      packIds.map((id) => `optional-pack:${id}`),
+    );
+  }
+
+  #syncPocketHandoffSources(): void {
     const gw = this.#optional<GatewayModeController>("GatewayModeController");
     if (gw?.isGatewayMode()) {
-      this.clearSource("pocket:runs");
+      this.#setSourceRuns("pocket:remote", []);
+      this.#setSourceRuns("pocket:local", []);
       return;
     }
     const handoff = this.#optional<PocketHandoffModule>("PocketHandoff");
-    if (!handoff || typeof handoff.snapshot !== "function") return;
+    if (!handoff) return;
+
+    if (typeof handoff.powerAwakeActivity === "function") {
+      const activity: PocketPowerAwakeSnapshot = handoff.powerAwakeActivity();
+      const remoteExpiresAt =
+        activity.remoteObservedAtMs !== undefined
+          ? activity.remoteObservedAtMs + this.#pocketActivityMaxAgeMs
+          : null;
+      this.#setSourceRuns(
+        "pocket:remote",
+        activity.authenticated &&
+          activity.online &&
+          activity.remoteObservedAtMs !== undefined
+          ? activity.remoteActiveRunIds
+          : [],
+        { expiresAtMs: remoteExpiresAt },
+      );
+      const localExpiresAt =
+        activity.localObservedAtMs !== undefined
+          ? activity.localObservedAtMs + this.#pocketActivityMaxAgeMs
+          : null;
+      this.#setSourceRuns(
+        "pocket:local",
+        activity.localObservedAtMs !== undefined
+          ? activity.localTerminalRunIds
+          : [],
+        { expiresAtMs: localExpiresAt },
+      );
+      return;
+    }
+
+    // Fallback for test stubs implementing only `snapshot().trayActivity`.
+    if (typeof handoff.snapshot !== "function") return;
+    const snap = handoff.snapshot();
     const activeIds = extractActivePocketRunIds(
-      handoff.snapshot().trayActivity?.runningItems,
+      snap.trayActivity?.runningItems,
     );
-    this.reconcileSource("pocket:runs", activeIds);
+    const key = activeIds.join("\n");
+    if (activeIds.length === 0) {
+      this.#legacyPocketKey = "";
+      this.#legacyPocketObservedAtMs = undefined;
+      this.#setSourceRuns("pocket:remote", []);
+      return;
+    }
+    if (key !== this.#legacyPocketKey) {
+      this.#legacyPocketKey = key;
+      this.#legacyPocketObservedAtMs = this.#now();
+    }
+    const expiresAtMs =
+      this.#legacyPocketObservedAtMs !== undefined
+        ? this.#legacyPocketObservedAtMs + this.#pocketActivityMaxAgeMs
+        : null;
+    this.#setSourceRuns("pocket:remote", activeIds, { expiresAtMs });
   }
 
-  async #runExternalProbe(): Promise<void> {
-    if (this.#stopped) return;
+  async #runExternalProbe(options?: {
+    readonly deferEvaluate?: boolean;
+  }): Promise<void> {
+    if (this.#stopped || this.#quitting) return;
     if (this.#externalProbeInFlight) return this.#externalProbeInFlight;
     const run = Promise.resolve().then(async () => {
       try {
         if (this.#probeExternal) {
           const result = await this.#probeExternal();
-          if (this.#stopped || !result) return;
+          if (this.#stopped || this.#quitting || !result) return;
           if (result.gatewayRequestCount !== undefined) {
-            this.reconcileSource(
+            this.#setSourceRuns(
               "gateway:requests",
               syntheticCountIds("gateway:req", result.gatewayRequestCount),
+              { ttlMs: this.#gatewayProbeLeaseTtlMs },
             );
           }
           if (result.activeGatewayModelIds !== undefined) {
-            this.reconcileSource(
+            this.#setSourceRuns(
               "gateway:models",
               result.activeGatewayModelIds.map((id) => `gateway:model:${id}`),
+              { ttlMs: this.#gatewayProbeLeaseTtlMs },
             );
           }
           if (result.activeDownloadIds !== undefined) {
-            this.reconcileSource(
+            this.#setSourceRuns(
               "external:downloads",
               result.activeDownloadIds.map((id) => `download:${id}`),
+              { ttlMs: this.#gatewayProbeLeaseTtlMs },
             );
+          }
+          if (!options?.deferEvaluate) {
+            this.#evaluate();
           }
           return;
         }
 
         if (this.#unifiedGateway) {
-          const status = await this.#unifiedGateway
-            .getStatus()
-            .catch(() => undefined);
-          if (this.#stopped) return;
-          const activeRequests =
-            status && status.running ? status.activeRequests : 0;
-          this.reconcileSource(
-            "gateway:requests",
-            syntheticCountIds("gateway:req", activeRequests),
-          );
-          const gwController = this.#optional<GatewayModeController>(
-            "GatewayModeController",
-          );
-          if (
-            status?.daemonReachable &&
-            (status.running || gwController?.isGatewayMode())
-          ) {
-            const models = await this.#unifiedGateway
-              .listModels()
-              .catch(() => []);
-            if (this.#stopped) return;
-            const busyModels = models
-              .filter(
-                (model) =>
-                  model.activeRequests > 0 ||
-                  model.state === "downloading" ||
-                  model.state === "loading",
-              )
-              .map((model) => `gateway:model:${model.id}`);
-            this.reconcileSource("gateway:models", busyModels);
+          let probedStatus:
+            | {
+                readonly ok: true;
+                readonly status: Awaited<
+                  ReturnType<UnifiedGatewayBridge["getStatus"]>
+                >;
+              }
+            | { readonly ok: false };
+          if (typeof this.#unifiedGateway.probeStatus === "function") {
+            probedStatus = await this.#unifiedGateway
+              .probeStatus()
+              .catch(() => ({ ok: false as const }));
           } else {
-            this.clearSource("gateway:models");
+            probedStatus = await this.#unifiedGateway
+              .getStatus()
+              .then((status) =>
+                status.daemonReachable
+                  ? { ok: true as const, status }
+                  : { ok: false as const },
+              )
+              .catch(() => ({ ok: false as const }));
           }
+          if (this.#stopped || this.#quitting) return;
+
+          // Only mutate gateway:requests on a confirmed healthy daemon response;
+          // a single transient probe failure leaves existing bounded leases
+          // intact instead of dropping an active lock.
+          if (probedStatus.ok && probedStatus.status.daemonReachable) {
+            const activeRequests = probedStatus.status.running
+              ? probedStatus.status.activeRequests
+              : 0;
+            if (!this.#daemonReportsGatewayActivity) {
+              this.#setSourceRuns(
+                "gateway:requests",
+                syntheticCountIds("gateway:req", activeRequests),
+                { ttlMs: this.#gatewayProbeLeaseTtlMs },
+              );
+            }
+
+            // Always inspect local model downloading/loading/busy state whenever
+            // the daemon is reachable—even in Full Mode with the Unified Gateway
+            // HTTP listener turned off.
+            if (!this.#daemonReportsLocalModelBusy) {
+              let probedModels:
+                | {
+                    readonly ok: true;
+                    readonly models: Awaited<
+                      ReturnType<UnifiedGatewayBridge["listModels"]>
+                    >;
+                  }
+                | { readonly ok: false };
+              if (typeof this.#unifiedGateway.probeModels === "function") {
+                probedModels = await this.#unifiedGateway
+                  .probeModels()
+                  .catch(() => ({ ok: false as const }));
+              } else {
+                probedModels = await this.#unifiedGateway
+                  .listModels()
+                  .then((models) => ({ ok: true as const, models }))
+                  .catch(() => ({ ok: false as const }));
+              }
+              if (this.#stopped || this.#quitting) return;
+              if (probedModels.ok) {
+                const busyModels = probedModels.models
+                  .filter(
+                    (model) =>
+                      model.activeRequests > 0 ||
+                      model.state === "downloading" ||
+                      model.state === "loading",
+                  )
+                  .map((model) => `gateway:model:${model.id}`);
+                this.#setSourceRuns("gateway:models", busyModels, {
+                  ttlMs: this.#gatewayProbeLeaseTtlMs,
+                });
+              }
+            }
+          }
+
+          // Merge in-memory optional pack downloads in the same atomic batch.
+          this.#syncOptionalPackSources();
+
+          if (!options?.deferEvaluate) {
+            this.#evaluate();
+          }
+          return;
         }
 
-        if (this.#optionalPacks) {
-          const packs = await this.#optionalPacks
-            .snapshot()
-            .catch(() => undefined);
-          if (this.#stopped) return;
-          const downloadingPacks = (packs?.packs ?? [])
-            .filter((pack) => pack.state === "downloading")
-            .map((pack) => `optional-pack:${pack.id}`);
-          this.reconcileSource("optional-packs:download", downloadingPacks);
+        this.#syncOptionalPackSources();
+        if (!options?.deferEvaluate) {
+          this.#evaluate();
         }
       } catch {
         // Best-effort probe; never destabilize guard loop.
@@ -967,13 +1396,66 @@ export class PowerAwakeLingerxModule implements Module {
     return unique.size;
   }
 
-  #isBlockerLive(): boolean {
-    if (this.#blockerId === undefined) return false;
+  #probeBlockerId(id: number): BlockerProbeState {
     try {
-      return Boolean(this.#host.blocker.isStarted(this.#blockerId));
+      return this.#host.blocker.isStarted(id) ? "started" : "stopped";
     } catch {
+      return "unknown";
+    }
+  }
+
+  #tryStopBlockerId(id: number): boolean {
+    const before = this.#probeBlockerId(id);
+    if (before === "stopped") return true;
+    try {
+      this.#host.blocker.stop(id);
+    } catch (error) {
+      this.#ctx?.log.warn("power_awake.stop_failed", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return false;
     }
+    return this.#probeBlockerId(id) === "stopped";
+  }
+
+  #drainPendingReleases(reason: string): void {
+    if (this.#pendingReleaseIds.size === 0) return;
+    for (const id of [...this.#pendingReleaseIds.keys()]) {
+      if (this.#tryStopBlockerId(id)) {
+        this.#pendingReleaseIds.delete(id);
+        this.#ctx?.log.info("power_awake.released", { id, reason });
+      }
+    }
+  }
+
+  #hasAnyOwnBlocker(): boolean {
+    return (
+      this.#activeBlocker !== undefined || this.#pendingReleaseIds.size > 0
+    );
+  }
+
+  #inspectOwnBlockerState(): {
+    readonly blocking: boolean;
+    readonly mode: PowerAwakeActiveBlockerMode | null;
+  } {
+    if (this.#activeBlocker) {
+      const state = this.#probeBlockerId(this.#activeBlocker.id);
+      if (state === "stopped") {
+        this.#activeBlocker = undefined;
+      } else {
+        return { blocking: true, mode: this.#activeBlocker.mode };
+      }
+    }
+    for (const [id, mode] of [...this.#pendingReleaseIds.entries()]) {
+      const state = this.#probeBlockerId(id);
+      if (state === "stopped") {
+        this.#pendingReleaseIds.delete(id);
+      } else {
+        return { blocking: true, mode };
+      }
+    }
+    return { blocking: false, mode: null };
   }
 
   #clearReleaseTimer(): void {
@@ -988,14 +1470,23 @@ export class PowerAwakeLingerxModule implements Module {
       clearInterval(this.#reconcileTimer);
       this.#reconcileTimer = undefined;
     }
+    if (this.#gatewayPollTimer) {
+      clearInterval(this.#gatewayPollTimer);
+      this.#gatewayPollTimer = undefined;
+    }
   }
 
   #evaluate(options?: { readonly immediateRelease?: boolean }): void {
-    if (this.#stopped) return;
+    if (this.#stopped || this.#quitting) {
+      this.#drainPendingReleases("stopped");
+      return;
+    }
+    this.#drainPendingReleases("reconcile");
     this.#pruneExpiredRuns();
     const activeRunCount = this.#countUniqueActiveRuns();
 
-    // Auto-reset single-run temporary pause as soon as all active runs finish.
+    // Auto-reset single-run temporary pause ONLY when the merged total active
+    // run set across every source truly drops to 0.
     if (activeRunCount === 0 && this.#temporarilyPaused) {
       this.#temporarilyPaused = false;
     }
@@ -1019,15 +1510,21 @@ export class PowerAwakeLingerxModule implements Module {
     }
 
     if (activeRunCount > 0) {
-      // Cancel any pending idle release debounce and ensure blocker matches mode.
       this.#clearReleaseTimer();
-      this.#ensureBlocker(mode);
+      // When explicit "Keep Online" (`preventSleep`) already holds a
+      // `prevent-app-suspension` blocker, avoid holding a duplicate same-level
+      // blocker while still acquiring `prevent-display-sleep` when requested.
+      if (mode === "prevent-app-suspension" && this.#isKeepOnlineActive()) {
+        this.#releaseBlockerNow("dedup_keep_online");
+      } else {
+        this.#ensureBlocker(mode);
+      }
       this.#emitIfChanged();
       return;
     }
 
     // activeRunCount === 0 and mode !== "off": release after debounce window.
-    if (this.#blockerId === undefined) {
+    if (!this.#activeBlocker) {
       this.#clearReleaseTimer();
       this.#emitIfChanged();
       return;
@@ -1042,14 +1539,20 @@ export class PowerAwakeLingerxModule implements Module {
 
     // Keep existing blocker through debounce window; if mode changed during
     // debounce, hot-swap cleanly while debounce continues.
-    if (this.#blockerMode !== mode) {
+    if (mode === "prevent-app-suspension" && this.#isKeepOnlineActive()) {
+      this.#clearReleaseTimer();
+      this.#releaseBlockerNow("dedup_keep_online");
+      this.#emitIfChanged();
+      return;
+    }
+    if (this.#activeBlocker.mode !== mode) {
       this.#ensureBlocker(mode);
     }
 
     if (!this.#releaseTimer) {
       this.#releaseTimer = setTimeout(() => {
         this.#releaseTimer = undefined;
-        if (this.#stopped) return;
+        if (this.#stopped || this.#quitting) return;
         this.#pruneExpiredRuns();
         if (this.#countUniqueActiveRuns() === 0) {
           this.#releaseBlockerNow("idle_debounce_elapsed");
@@ -1062,21 +1565,29 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   #ensureBlocker(mode: PowerAwakeActiveBlockerMode): void {
-    const live = this.#isBlockerLive();
-    if (live && this.#blockerMode === mode) return;
+    this.#drainPendingReleases("ensure_blocker");
+    if (this.#activeBlocker) {
+      const state = this.#probeBlockerId(this.#activeBlocker.id);
+      if (state === "started" && this.#activeBlocker.mode === mode) {
+        return;
+      }
+      if (state === "stopped") {
+        this.#activeBlocker = undefined;
+      }
+    }
 
-    const previousId = this.#blockerId;
+    const previous = this.#activeBlocker;
     try {
       const nextId = this.#host.blocker.start(mode);
-      this.#blockerId = nextId;
-      this.#blockerMode = mode;
-      if (previousId !== undefined && previousId !== nextId) {
-        this.#stopBlockerIdSafe(previousId);
+      this.#activeBlocker = { id: nextId, mode };
+      if (previous && previous.id !== nextId) {
+        this.#pendingReleaseIds.set(previous.id, previous.mode);
+        this.#drainPendingReleases("mode_switch");
       }
       this.#ctx?.log.info("power_awake.blocking", {
         mode,
         active_runs: this.#countUniqueActiveRuns(),
-        switched: previousId !== undefined,
+        switched: previous !== undefined,
       });
     } catch (error) {
       this.#ctx?.log.warn("power_awake.start_failed", {
@@ -1087,25 +1598,14 @@ export class PowerAwakeLingerxModule implements Module {
   }
 
   #releaseBlockerNow(reason: string): void {
-    const id = this.#blockerId;
-    this.#blockerId = undefined;
-    this.#blockerMode = undefined;
-    if (id === undefined) return;
-    this.#stopBlockerIdSafe(id);
-    this.#ctx?.log.info("power_awake.released", { reason });
-  }
-
-  #stopBlockerIdSafe(id: number): void {
-    try {
-      if (this.#host.blocker.isStarted(id)) {
-        this.#host.blocker.stop(id);
-      }
-    } catch (error) {
-      this.#ctx?.log.warn("power_awake.stop_failed", {
-        id,
-        error: error instanceof Error ? error.message : String(error),
-      });
+    if (this.#activeBlocker) {
+      this.#pendingReleaseIds.set(
+        this.#activeBlocker.id,
+        this.#activeBlocker.mode,
+      );
+      this.#activeBlocker = undefined;
     }
+    this.#drainPendingReleases(reason);
   }
 
   #emitIfChanged(): void {

@@ -1716,7 +1716,9 @@
 
                 <div class="row-item" id="row-power-awake-mode">
                   <div class="row-meta">
-                    <strong data-t="settingsPowerAwakeLabel"
+                    <strong
+                      id="label-power-awake-mode"
+                      data-t="settingsPowerAwakeLabel"
                       >Keep computer awake while models work</strong
                     >
                     <div class="subtext" data-t="settingsPowerAwakeDesc">
@@ -1727,10 +1729,15 @@
                   <div
                     class="segmented"
                     id="power-awake-segmented"
+                    role="radiogroup"
+                    aria-labelledby="label-power-awake-mode"
                     data-testid="gateway-power-awake-segmented"
                   >
                     <button
                       type="button"
+                      role="radio"
+                      aria-checked="true"
+                      tabindex="0"
                       class="seg-btn active"
                       data-power-awake-mode="prevent-app-suspension"
                       data-t="settingsPowerAwakeModeSleep"
@@ -1739,6 +1746,9 @@
                     </button>
                     <button
                       type="button"
+                      role="radio"
+                      aria-checked="false"
+                      tabindex="-1"
                       class="seg-btn"
                       data-power-awake-mode="prevent-display-sleep"
                       data-t="settingsPowerAwakeModeDisplay"
@@ -1747,6 +1757,9 @@
                     </button>
                     <button
                       type="button"
+                      role="radio"
+                      aria-checked="false"
+                      tabindex="-1"
                       class="seg-btn"
                       data-power-awake-mode="off"
                       data-t="settingsPowerAwakeModeOff"
@@ -1758,11 +1771,14 @@
 
                 <div class="row-item" id="row-power-awake-battery">
                   <div class="row-meta">
-                    <strong data-t="settingsPowerAwakeLowBatteryLabel"
+                    <strong
+                      id="label-power-awake-low-battery"
+                      data-t="settingsPowerAwakeLowBatteryLabel"
                       >Pause automatically on low battery</strong
                     >
                     <div
                       class="subtext"
+                      id="desc-power-awake-low-battery"
                       data-t="settingsPowerAwakeLowBatteryDesc"
                     >
                       Pause stay-awake when unplugged and below 20% battery to
@@ -1773,9 +1789,28 @@
                     type="button"
                     role="switch"
                     aria-checked="true"
+                    aria-labelledby="label-power-awake-low-battery"
+                    aria-describedby="desc-power-awake-low-battery"
                     class="switch"
                     id="switch-power-awake-low-battery"
                     data-testid="gateway-power-awake-low-battery"
+                  ></button>
+                </div>
+
+                <div
+                  class="row-item hidden"
+                  id="row-power-awake-status"
+                  data-testid="gateway-power-awake-status"
+                >
+                  <div class="row-meta">
+                    <strong id="power-awake-status-title"></strong>
+                    <div class="subtext" id="power-awake-status-detail"></div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm hidden"
+                    id="btn-power-awake-settings-pause"
+                    data-testid="gateway-power-awake-toggle-pause"
                   ></button>
                 </div>
 
@@ -2419,22 +2454,14 @@
           const awakeLabel = $("power-awake-top-label");
           const awakeDot = $("power-awake-top-dot");
           if (awakeBtn && awakeLabel && awakeDot) {
+            // Strict quiet topbar invariant: show ONLY while actively blocking;
+            // hide completely when idle, off, manually paused, or low-battery paused.
             const awakeState = state.powerAwake?.effectiveState;
             if (awakeState === "blocking") {
               awakeBtn.classList.remove("hidden");
               awakeDot.className = "dot ok";
               awakeLabel.textContent = t("powerAwakePillActive");
               awakeBtn.title = t("powerAwakePillPauseHint");
-            } else if (awakeState === "paused_manual") {
-              awakeBtn.classList.remove("hidden");
-              awakeDot.className = "dot";
-              awakeLabel.textContent = t("powerAwakePillPaused");
-              awakeBtn.title = t("powerAwakePillResumeHint");
-            } else if (awakeState === "paused_low_battery") {
-              awakeBtn.classList.remove("hidden");
-              awakeDot.className = "dot warn";
-              awakeLabel.textContent = t("powerAwakePillLowBattery");
-              awakeBtn.title = t("powerAwakePillSettingsHint");
             } else {
               awakeBtn.classList.add("hidden");
             }
@@ -3143,10 +3170,11 @@
             for (const btn of document.querySelectorAll(
               "[data-power-awake-mode]",
             )) {
-              btn.classList.toggle(
-                "active",
-                btn.getAttribute("data-power-awake-mode") === pa.mode,
-              );
+              const selected =
+                btn.getAttribute("data-power-awake-mode") === pa.mode;
+              btn.classList.toggle("active", selected);
+              btn.setAttribute("aria-checked", String(selected));
+              btn.setAttribute("tabindex", selected ? "0" : "-1");
             }
             const lowBattSwitch = $("switch-power-awake-low-battery");
             if (lowBattSwitch) {
@@ -3155,6 +3183,38 @@
                 String(pa.pauseOnLowBattery !== false),
               );
               lowBattSwitch.disabled = pa.mode === "off";
+            }
+            const statusRow = $("row-power-awake-status");
+            const statusTitle = $("power-awake-status-title");
+            const statusDetail = $("power-awake-status-detail");
+            const pauseBtn = $("btn-power-awake-settings-pause");
+            if (statusRow && statusTitle && statusDetail && pauseBtn) {
+              const showStatus =
+                pa.effectiveState === "blocking" ||
+                pa.effectiveState === "paused_manual" ||
+                pa.effectiveState === "paused_low_battery";
+              statusRow.classList.toggle("hidden", !showStatus);
+              if (pa.effectiveState === "blocking") {
+                statusTitle.textContent = t("powerAwakePillActive");
+                statusDetail.textContent = t("powerAwakeStatusBlockingDetail");
+                pauseBtn.classList.remove("hidden");
+                pauseBtn.textContent = t("powerAwakeActionPause");
+              } else if (pa.effectiveState === "paused_manual") {
+                statusTitle.textContent = t("powerAwakePillPaused");
+                statusDetail.textContent = pa.keepOnlineActive
+                  ? t("powerAwakeStatusPausedKeepOnline")
+                  : t("powerAwakeStatusPausedDetail");
+                pauseBtn.classList.remove("hidden");
+                pauseBtn.textContent = t("powerAwakeActionResume");
+              } else if (pa.effectiveState === "paused_low_battery") {
+                statusTitle.textContent = t("powerAwakePillLowBattery");
+                statusDetail.textContent = pa.keepOnlineActive
+                  ? t("powerAwakeStatusPausedKeepOnline")
+                  : t("powerAwakeStatusLowBatteryDetail");
+                pauseBtn.classList.add("hidden");
+              } else {
+                pauseBtn.classList.add("hidden");
+              }
             }
           }
           $("select-idle-ttl").value = String(cfg.idleUnloadTtlSec ?? 0);
@@ -3620,16 +3680,41 @@
           });
           renderSettingsSection();
         });
-        for (const btn of document.querySelectorAll(
-          "[data-power-awake-mode]",
-        )) {
+        const powerAwakeModeButtons = Array.from(
+          document.querySelectorAll("[data-power-awake-mode]"),
+        );
+        const selectPowerAwakeMode = async (mode) => {
+          if (!api.powerAwake || !mode) return;
+          state.powerAwake = await api.powerAwake.update({ mode });
+          renderTopBar();
+          renderSettingsSection();
+        };
+        for (let idx = 0; idx < powerAwakeModeButtons.length; idx += 1) {
+          const btn = powerAwakeModeButtons[idx];
           btn.addEventListener("click", async () => {
-            if (!api.powerAwake) return;
             const mode = btn.getAttribute("data-power-awake-mode");
-            if (!mode) return;
-            state.powerAwake = await api.powerAwake.update({ mode });
-            renderTopBar();
-            renderSettingsSection();
+            await selectPowerAwakeMode(mode);
+          });
+          btn.addEventListener("keydown", async (event) => {
+            let nextIdx = -1;
+            if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+              nextIdx = (idx + 1) % powerAwakeModeButtons.length;
+            } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+              nextIdx =
+                (idx - 1 + powerAwakeModeButtons.length) %
+                powerAwakeModeButtons.length;
+            } else if (event.key === "Home") {
+              nextIdx = 0;
+            } else if (event.key === "End") {
+              nextIdx = powerAwakeModeButtons.length - 1;
+            }
+            if (nextIdx < 0) return;
+            event.preventDefault();
+            const targetBtn = powerAwakeModeButtons[nextIdx];
+            targetBtn?.focus?.();
+            await selectPowerAwakeMode(
+              targetBtn.getAttribute("data-power-awake-mode"),
+            );
           });
         }
         $("switch-power-awake-low-battery")?.addEventListener(
@@ -3646,16 +3731,22 @@
         );
         $("btn-power-awake-top")?.addEventListener("click", async () => {
           if (!api.powerAwake || !state.powerAwake) return;
-          if (state.powerAwake.effectiveState === "paused_low_battery") {
-            setTab("settings");
-            return;
-          }
-          state.powerAwake = await api.powerAwake.setTemporaryPause(
-            !state.powerAwake.temporarilyPaused,
-          );
+          if (state.powerAwake.effectiveState !== "blocking") return;
+          state.powerAwake = await api.powerAwake.setTemporaryPause(true);
           renderTopBar();
           renderSettingsSection();
         });
+        $("btn-power-awake-settings-pause")?.addEventListener(
+          "click",
+          async () => {
+            if (!api.powerAwake || !state.powerAwake) return;
+            const nextPaused = state.powerAwake.effectiveState === "blocking";
+            state.powerAwake =
+              await api.powerAwake.setTemporaryPause(nextPaused);
+            renderTopBar();
+            renderSettingsSection();
+          },
+        );
         $("btn-save-diag").addEventListener("click", async () => {
           try {
             await api.settings.saveDiagnostics();
@@ -3682,6 +3773,19 @@
           state.powerAwake = next;
           renderTopBar();
           renderSettingsSection();
+        });
+        api.powerAwake?.onNavigate?.((target) => {
+          if (!target || typeof target.tab !== "string") return;
+          setTab(target.tab);
+          if (target.focusSection === "power-awake") {
+            const row = $("row-power-awake-mode");
+            row?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+            const activeRadio =
+              document.querySelector(
+                '[data-power-awake-mode][aria-checked="true"]',
+              ) || document.querySelector("[data-power-awake-mode]");
+            activeRadio?.focus?.();
+          }
         });
 
         // Periodic lightweight poll (5s)

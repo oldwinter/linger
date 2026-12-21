@@ -160,6 +160,7 @@ export const trayMessages = defineMessages("tray", {
   powerAwakeClickToPause: "Click to pause for this run",
   powerAwakePaused: "Awake Paused for Run",
   powerAwakeClickToResume: "Click to resume",
+  powerAwakePausedKeepOnline: "Keep Online is still active",
   powerAwakeLowBattery: "Low Battery · Awake Paused",
   powerAwakeOpenSettings: "Open sleep settings…",
   powerAwakeShortActive: "Awake",

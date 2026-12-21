@@ -97,6 +97,9 @@ export interface BusEvents {
   "power.resume": [];
   "power-awake.changed": [state: PowerAwakeStateSnapshot];
   "runtime.activity": [running: number];
+  "runtime.executing_activity": [executing: number];
+  "runtime.gateway_activity": [activeRequests: number];
+  "runtime.local_model_activity": [busyModelIds: readonly string[]];
   "runtime.model_activity": [running: number];
   "runtime.state": [state: string];
   "server.changed": [serverUrl: string];

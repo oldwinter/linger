@@ -14,17 +14,21 @@ import type {
   DesktopPowerAwakePreferencesPatch,
   DesktopPowerAwakeStateSnapshot,
 } from "@/app/desktop-shell";
+import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
+import { tenantRoomActivityQueryKey } from "@/features/rooms/room-queries";
 import { setLanguage } from "@/i18n/language";
 
 import { DesktopPowerAwakeIndicator } from "./desktop-power-awake-indicator";
 import { DesktopPowerAwakeSettings } from "./desktop-power-awake-settings";
 import { DesktopPowerAwakeSync } from "./desktop-power-awake-sync";
-import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 type WindowWithDesktop = Window & {
   lingerDesktop?: {
     powerAwake?: DesktopPowerAwakeBridge;
+    computer?: {
+      getStatus: () => Promise<{ computerId?: string }>;
+      onStatus?: (cb: (status: { computerId?: string }) => void) => () => void;
+    };
   };
 };
 
@@ -47,11 +51,15 @@ function makeState(
       isLow: false,
     },
     debouncingRelease: false,
+    keepOnlineActive: false,
     ...overrides,
   };
 }
 
-function installDesktopPowerAwake(initial: DesktopPowerAwakeStateSnapshot) {
+function installDesktopPowerAwake(
+  initial: DesktopPowerAwakeStateSnapshot,
+  computerId = "cmp-local-1",
+) {
   let state = initial;
   const listeners = new Set<(s: DesktopPowerAwakeStateSnapshot) => void>();
   const update = vi.fn(async (patch: DesktopPowerAwakePreferencesPatch) => {
@@ -111,7 +119,13 @@ function installDesktopPowerAwake(initial: DesktopPowerAwakeStateSnapshot) {
       return () => listeners.delete(cb);
     },
   };
-  (window as WindowWithDesktop).lingerDesktop = { powerAwake: bridge };
+  (window as WindowWithDesktop).lingerDesktop = {
+    powerAwake: bridge,
+    computer: {
+      getStatus: vi.fn(async () => ({ computerId })),
+      onStatus: () => () => {},
+    },
+  };
   return {
     bridge,
     update,
@@ -125,6 +139,7 @@ function installDesktopPowerAwake(initial: DesktopPowerAwakeStateSnapshot) {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   delete (window as WindowWithDesktop).lingerDesktop;
   await setLanguage("en");
   vi.restoreAllMocks();
@@ -133,12 +148,18 @@ afterEach(async () => {
 describe("DesktopPowerAwakeSettings", () => {
   it("hides cleanly in pure Web browsers with zero console errors", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { container } = render(<DesktopPowerAwakeSettings />);
+    const { container } = render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
     expect(container).toBeEmptyDOMElement();
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
-  it("renders three plain-language modes, switches mode, toggles low-battery pause, and uses zero jargon or pulse animations", async () => {
+  it("renders three plain-language modes, switches mode, toggles low-battery pause, shows honest Keep Online paused copy, and scrolls/focuses on #power-awake", async () => {
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
     const mock = installDesktopPowerAwake(
       makeState({
         effectiveState: "blocking",
@@ -148,11 +169,19 @@ describe("DesktopPowerAwakeSettings", () => {
       }),
     );
 
-    const { container } = render(<DesktopPowerAwakeSettings />);
+    const { container } = render(
+      <MemoryRouter
+        initialEntries={["/t/tenant-1/settings/general#power-awake"]}
+      >
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
 
-    expect(
-      await screen.findByTestId("power-awake-settings"),
-    ).toBeInTheDocument();
+    const section = await screen.findByTestId("power-awake-settings");
+    expect(section).toBeInTheDocument();
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+    expect(document.activeElement).toBe(section);
+
     const sleepRadio = screen.getByTestId(
       "power-awake-mode-prevent-app-suspension",
     );
@@ -177,6 +206,25 @@ describe("DesktopPowerAwakeSettings", () => {
     expect(container.innerHTML).not.toMatch(
       /animate-pulse|animate-ping|animate-bounce/,
     );
+
+    // P2-2: Honest paused copy when explicit Keep Online is still enabled.
+    act(() =>
+      mock.push(
+        makeState({
+          effectiveState: "paused_manual",
+          blocking: false,
+          activeRunCount: 1,
+          temporarilyPaused: true,
+          keepOnlineActive: true,
+        }),
+      ),
+    );
+    expect(screen.getByTestId("power-awake-live-status")).toHaveTextContent(
+      /Keep Online is still enabled/i,
+    );
+    expect(
+      screen.getByTestId("power-awake-settings-toggle-pause"),
+    ).toHaveTextContent(/Resume for this run/i);
 
     // Switch mode via click to Keep screen awake too.
     fireEvent.click(displayRadio);
@@ -206,10 +254,10 @@ describe("DesktopPowerAwakeSettings", () => {
 });
 
 describe("DesktopPowerAwakeIndicator", () => {
-  it("stays completely hidden in pure Web browsers, when idle, or when mode is off", async () => {
+  it("P2-7: stays completely hidden in pure Web browsers, idle, off, paused_manual, and paused_low_battery", async () => {
     const { container: webContainer } = render(
       <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" variant="statusbar" />
+        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
       </MemoryRouter>,
     );
     expect(webContainer).toBeEmptyDOMElement();
@@ -219,21 +267,33 @@ describe("DesktopPowerAwakeIndicator", () => {
     );
     const { container } = render(
       <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" variant="statusbar" />
+        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
       </MemoryRouter>,
     );
     await waitFor(() => expect(mock.bridge.getState).toHaveBeenCalled());
     expect(container).toBeEmptyDOMElement();
 
-    act(() =>
-      mock.push(
-        makeState({ mode: "off", effectiveState: "off", blocking: false }),
-      ),
-    );
-    expect(container).toBeEmptyDOMElement();
+    for (const hiddenState of [
+      makeState({ mode: "off", effectiveState: "off", blocking: false }),
+      makeState({
+        effectiveState: "paused_manual",
+        blocking: false,
+        activeRunCount: 1,
+        temporarilyPaused: true,
+      }),
+      makeState({
+        effectiveState: "paused_low_battery",
+        blocking: false,
+        activeRunCount: 1,
+        battery: { supported: true, onBattery: true, percent: 15, isLow: true },
+      }),
+    ]) {
+      act(() => mock.push(hiddenState));
+      expect(container).toBeEmptyDOMElement();
+    }
   });
 
-  it("shows a quiet zero-pulse indicator when blocking, toggles pause/resume from its popover, and links to Settings", async () => {
+  it("P2-6, P2-7, P2-8: shows quiet zero-pulse capsule when blocking, links directly to settings/general#power-awake, hides on pause, stops intercepting Escape once hidden, and does not auto-reopen on next run", async () => {
     const mock = installDesktopPowerAwake(
       makeState({
         effectiveState: "blocking",
@@ -245,43 +305,25 @@ describe("DesktopPowerAwakeIndicator", () => {
 
     const { container } = render(
       <MemoryRouter>
-        <DesktopPowerAwakeIndicator tenantId="tenant-1" variant="statusbar" />
+        <DesktopPowerAwakeIndicator tenantId="tenant-1" />
       </MemoryRouter>,
     );
 
-    const pill = await screen.findByTestId("status-bar-power-awake");
+    const pill = await screen.findByTestId("power-awake-capsule");
     expect(pill).toHaveTextContent("Running · Awake");
     // Strictly zero pulse/ping/bounce animations!
     expect(container.innerHTML).not.toMatch(
       /animate-pulse|animate-ping|animate-bounce/,
     );
 
-    // Click to open popover.
+    // Click to open popover -> link targets /t/tenant-1/settings/general#power-awake directly.
     fireEvent.click(screen.getByTestId("power-awake-status-trigger"));
     expect(screen.getByTestId("power-awake-popover")).toBeInTheDocument();
     expect(
       screen.getByTestId("power-awake-popover-settings-link"),
-    ).toHaveAttribute("href", "/t/tenant-1/settings#power-awake");
+    ).toHaveAttribute("href", "/t/tenant-1/settings/general#power-awake");
 
-    // Click temporary pause -> calls bridge and switches indicator to paused state.
-    fireEvent.click(screen.getByTestId("power-awake-popover-toggle-pause"));
-    await waitFor(() =>
-      expect(mock.setTemporaryPause).toHaveBeenCalledWith(true),
-    );
-    expect(screen.getByTestId("status-bar-power-awake")).toHaveTextContent(
-      "Awake paused",
-    );
-
-    // Click resume -> returns to blocking state.
-    fireEvent.click(screen.getByTestId("power-awake-popover-toggle-pause"));
-    await waitFor(() =>
-      expect(mock.setTemporaryPause).toHaveBeenCalledWith(false),
-    );
-    expect(screen.getByTestId("status-bar-power-awake")).toHaveTextContent(
-      "Running · Awake",
-    );
-
-    // Transition to idle -> indicator disappears completely.
+    // P2-8: Transition to idle while popover is open -> capsule hides AND Escape is NOT intercepted!
     act(() =>
       mock.push(
         makeState({
@@ -291,28 +333,99 @@ describe("DesktopPowerAwakeIndicator", () => {
         }),
       ),
     );
-    expect(screen.queryByTestId("status-bar-power-awake")).toBeNull();
+    expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
+    const docEscapeSpy = vi.fn();
+    document.addEventListener("keydown", docEscapeSpy);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    document.removeEventListener("keydown", docEscapeSpy);
+    expect(docEscapeSpy).toHaveBeenCalledTimes(1);
+
+    // P2-8: Re-entering blocking state MUST NOT auto-reopen the popover!
+    act(() =>
+      mock.push(
+        makeState({
+          effectiveState: "blocking",
+          blocking: true,
+          blockingMode: "prevent-app-suspension",
+          activeRunCount: 1,
+        }),
+      ),
+    );
+    expect(screen.getByTestId("power-awake-capsule")).toBeInTheDocument();
+    expect(screen.queryByTestId("power-awake-popover")).toBeNull();
+
+    // P2-7: Clicking temporary pause from popover calls bridge and hides the capsule completely.
+    fireEvent.click(screen.getByTestId("power-awake-status-trigger"));
+    fireEvent.click(screen.getByTestId("power-awake-popover-toggle-pause"));
+    await waitFor(() =>
+      expect(mock.setTemporaryPause).toHaveBeenCalledWith(true),
+    );
+    expect(screen.queryByTestId("power-awake-capsule")).toBeNull();
   });
 });
 
 describe("DesktopPowerAwakeSync", () => {
-  it("reports active running tasks & cached downloads while excluding waiting_for_approval tasks", async () => {
-    const mock = installDesktopPowerAwake(makeState());
-    const runtime = createTestTeamHubRuntime();
+  it("P1-1 & P1-6: makes ZERO network calls, reads real LocalModelsView models[].model scoped to current tenant & computer, excludes waiting_for_approval, ignores cross-tenant flat caches, and stops renewing stale cache", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("DesktopPowerAwakeSync must never call fetch()");
+    });
+
+    const mock = installDesktopPowerAwake(makeState(), "cmp-local-1");
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const tenantId = runtime.seed.tenant.id;
+    const tenantId = "tenant-a";
 
-    // Seed cached local model download (zero extra fetch required).
-    queryClient.setQueryData(["local-models", tenantId], {
+    // Seed OTHER tenant's stale flat cache (must be completely ignored!).
+    queryClient.setQueryData(["local-models", "tenant-other"], {
+      models: [{ id: "foreign-flat-model", state: "downloading" }],
+    });
+    queryClient.setQueryData(
+      localModelsQueryKey("tenant-other", "cmp-local-1"),
+      {
+        computer: { computer_id: "cmp-local-1" },
+        available: true,
+        models: [
+          {
+            model: { id: "foreign-tenant-model", state: "downloading" },
+            used_by: [],
+          },
+        ],
+      },
+    );
+    // Seed REMOTE computer's download in current tenant (must be ignored!).
+    queryClient.setQueryData(localModelsQueryKey(tenantId, "cmp-remote-2"), {
+      computer: { computer_id: "cmp-remote-2" },
+      available: true,
       models: [
-        { id: "qwen3-8b", state: "downloading" },
-        { id: "llama3-3b", state: "installed" },
+        {
+          model: { id: "remote-computer-model", state: "downloading" },
+          used_by: [],
+        },
       ],
     });
-    // Seed room-activity response with one active task and one waiting_for_approval task.
-    queryClient.setQueryData(["teamhub", tenantId, "room-activity"], {
+
+    // Seed REAL wire-contract LocalModelsView for current tenant + current local computer.
+    queryClient.setQueryData(localModelsQueryKey(tenantId, "cmp-local-1"), {
+      computer: { computer_id: "cmp-local-1" },
+      viewer_is_owner: true,
+      available: true,
+      observed_at: new Date().toISOString(),
+      pools: [],
+      models: [
+        {
+          model: { id: "qwen3-8b", state: "downloading" },
+          used_by: [],
+        },
+        {
+          model: { id: "llama3-3b", state: "idle" },
+          used_by: [],
+        },
+      ],
+    });
+    // Seed fresh room-activity for current tenant.
+    queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
       running_room_ids: ["room-running", "room-waiting"],
       failed_room_ids: [],
       failed_rooms: [],
@@ -336,21 +449,31 @@ describe("DesktopPowerAwakeSync", () => {
 
     const { unmount } = render(
       <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <DesktopPowerAwakeSync tenantId={tenantId} />
-        </TeamHubRuntimeProvider>
+        <DesktopPowerAwakeSync tenantId={tenantId} />
       </QueryClientProvider>,
     );
 
-    await waitFor(() =>
-      expect(mock.syncActiveRuns).toHaveBeenCalledWith([
-        "local-model-download:qwen3-8b",
-        "web:room:room-running",
-        "web:task:t-run",
-      ]),
-    );
+    // Flush computer.getStatus() promise so localComputerId resolves.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([
+      "local-model-download:qwen3-8b",
+      "web:room:room-running",
+      "web:task:t-run",
+    ]);
+    // Zero network requests made!
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Advance past 60s cache freshness window -> stale cached entries drop to [] instead of renewing!
+    await act(async () => {
+      vi.advanceTimersByTime(80_000);
+    });
+    expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([]);
+    expect(fetchSpy).not.toHaveBeenCalled();
 
     unmount();
-    expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([]);
   });
 });

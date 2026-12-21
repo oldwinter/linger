@@ -38,7 +38,8 @@ export const RESOURCES_NAVIGATE_PATH = "/settings/resources";
 export const LOCAL_MODEL_CHECKUP_NAVIGATE_PATH = "/settings/models/checkup";
 export const PINNED_CARDS_NAVIGATE_PATH = "/library/pinned-cards";
 export const SETTINGS_NAVIGATE_PATH = "/settings";
-export const POWER_AWAKE_SETTINGS_NAVIGATE_PATH = "/settings#power-awake";
+export const POWER_AWAKE_SETTINGS_NAVIGATE_PATH =
+  "/settings/general#power-awake";
 export const ABOUT_NAVIGATE_PATH = "/settings/about";
 export const EVOLUTION_ATLAS_NAVIGATE_PATH = "/evolution";
 
@@ -923,7 +924,9 @@ function powerAwakeMenuItem(
         action: "toggle-power-awake-pause",
         icon: "power-awake-paused",
         label: t(m.powerAwakePaused),
-        sublabel: t(m.powerAwakeClickToResume),
+        sublabel: powerAwake.keepOnlineActive
+          ? t(m.powerAwakePausedKeepOnline)
+          : t(m.powerAwakeClickToResume),
       };
     case "paused_low_battery":
       return {
@@ -931,7 +934,9 @@ function powerAwakeMenuItem(
         action: "open-power-awake-settings",
         icon: "power-awake-low-battery",
         label: t(m.powerAwakeLowBattery),
-        sublabel: t(m.powerAwakeOpenSettings),
+        sublabel: powerAwake.keepOnlineActive
+          ? t(m.powerAwakePausedKeepOnline)
+          : t(m.powerAwakeOpenSettings),
       };
     case "idle":
     case "off":

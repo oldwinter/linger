@@ -269,6 +269,16 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   powerAwakePillPauseHint: "Click to pause stay-awake for this run",
   powerAwakePillResumeHint: "Click to resume stay-awake for this run",
   powerAwakePillSettingsHint: "Open Quick Settings",
+  powerAwakeStatusBlockingDetail:
+    "Keeping this computer awake while local models finish their current work.",
+  powerAwakeStatusPausedDetail:
+    "Stay-awake is paused for the rest of this run and will automatically turn back on for the next task.",
+  powerAwakeStatusPausedKeepOnline:
+    "Automatic stay-awake is paused for this run, but Keep Online is still enabled so this computer will stay awake.",
+  powerAwakeStatusLowBatteryDetail:
+    "Paused to protect battery power while unplugged below 20%. Plug in to resume automatically.",
+  powerAwakeActionPause: "Pause for this run",
+  powerAwakeActionResume: "Resume for this run",
   settingsDiagnosticsLabel: "Redacted Diagnostics",
   settingsDiagnosticsDesc:
     "Save a sanitized local support bundle with API keys and credentials stripped.",

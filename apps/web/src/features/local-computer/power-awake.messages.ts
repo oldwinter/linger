@@ -22,6 +22,8 @@ export const powerAwakeMessages = defineMessages("powerAwake", {
     "Active now · Keeping screen awake while work runs",
   statusLivePausedManual:
     "Paused for this run · Turns back on automatically for the next task",
+  statusLivePausedKeepOnline:
+    "Automatic stay-awake paused for this run, but Keep Online is still enabled so this computer will stay awake",
   statusLivePausedLowBattery:
     "Paused on low battery · Resumes automatically once plugged in or charged",
   statusLivePausedLowBatteryPercent:

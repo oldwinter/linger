@@ -8,37 +8,55 @@ import {
   type DesktopPowerAwakeStateSnapshot,
 } from "@/app/desktop-shell";
 
+interface BridgeRecord {
+  state: DesktopPowerAwakeStateSnapshot;
+  blockingSessionSeq: number;
+}
+
 const listenersByBridge = new WeakMap<
   DesktopPowerAwakeBridge,
-  Set<(state: DesktopPowerAwakeStateSnapshot) => void>
+  Set<(record: BridgeRecord) => void>
 >();
-const latestByBridge = new WeakMap<
-  DesktopPowerAwakeBridge,
-  DesktopPowerAwakeStateSnapshot
->();
+const latestByBridge = new WeakMap<DesktopPowerAwakeBridge, BridgeRecord>();
+
+function recordState(
+  bridge: DesktopPowerAwakeBridge,
+  next: DesktopPowerAwakeStateSnapshot,
+): BridgeRecord {
+  const prev = latestByBridge.get(bridge);
+  const wasBlocking = prev?.state.effectiveState === "blocking";
+  const isBlocking = next.effectiveState === "blocking";
+  const blockingSessionSeq =
+    isBlocking && !wasBlocking
+      ? (prev?.blockingSessionSeq ?? 0) + 1
+      : (prev?.blockingSessionSeq ?? (isBlocking ? 1 : 0));
+  const record: BridgeRecord = { state: next, blockingSessionSeq };
+  latestByBridge.set(bridge, record);
+  return record;
+}
 
 function broadcast(
   bridge: DesktopPowerAwakeBridge,
   next: DesktopPowerAwakeStateSnapshot,
 ) {
-  latestByBridge.set(bridge, next);
+  const record = recordState(bridge, next);
   const listeners = listenersByBridge.get(bridge);
   if (!listeners) return;
-  for (const listener of listeners) listener(next);
+  for (const listener of listeners) listener(record);
 }
 
 /**
- * Shared hook synchronizing Smart Power Awake Guard state between Settings,
- * desktop header capsules, and the ambient status bar. Absent in pure Web
- * browsers (returns `available: false` with zero console errors).
+ * Shared hook synchronizing Smart Power Awake Guard state between Settings and
+ * desktop header capsules. Absent in pure Web browsers (returns
+ * `available: false` with zero console errors).
  */
 export function useDesktopPowerAwake() {
   const [bridge] = useState<DesktopPowerAwakeBridge | undefined>(
     desktopPowerAwake,
   );
-  const [state, setState] = useState<
-    DesktopPowerAwakeStateSnapshot | undefined
-  >(() => (bridge ? latestByBridge.get(bridge) : undefined));
+  const [record, setRecord] = useState<BridgeRecord | undefined>(() =>
+    bridge ? latestByBridge.get(bridge) : undefined,
+  );
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const revision = useRef(0);
@@ -48,11 +66,11 @@ export function useDesktopPowerAwake() {
     let mounted = true;
     let receivedPush = false;
 
-    const apply = (next: DesktopPowerAwakeStateSnapshot) => {
+    const applyRecord = (nextRecord: BridgeRecord) => {
       if (!mounted) return;
       receivedPush = true;
       revision.current += 1;
-      setState(next);
+      setRecord(nextRecord);
       setFailed(false);
     };
 
@@ -61,14 +79,14 @@ export function useDesktopPowerAwake() {
       listeners = new Set();
       listenersByBridge.set(bridge, listeners);
     }
-    listeners.add(apply);
+    listeners.add(applyRecord);
 
     void bridge
       .getState()
       .then((initial) => {
         if (!mounted || receivedPush || !initial) return;
-        latestByBridge.set(bridge, initial);
-        setState(initial);
+        const initialRecord = recordState(bridge, initial);
+        setRecord(initialRecord);
       })
       .catch(() => undefined);
 
@@ -76,14 +94,14 @@ export function useDesktopPowerAwake() {
       typeof bridge.onState === "function"
         ? bridge.onState((next) => {
             if (!next) return;
-            latestByBridge.set(bridge, next);
-            apply(next);
+            const nextRecord = recordState(bridge, next);
+            applyRecord(nextRecord);
           })
         : undefined;
 
     return () => {
       mounted = false;
-      listeners.delete(apply);
+      listeners.delete(applyRecord);
       off?.();
     };
   }, [bridge]);
@@ -138,9 +156,13 @@ export function useDesktopPowerAwake() {
     [bridge],
   );
 
+  const state = record?.state;
+  const blockingSessionSeq = record?.blockingSessionSeq ?? 0;
+
   return {
     available: Boolean(bridge && state),
     state,
+    blockingSessionSeq,
     saving,
     failed,
     setMode,

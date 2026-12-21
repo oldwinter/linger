@@ -234,6 +234,7 @@ type Service struct {
 
 	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
+	activityHook   atomic.Pointer[func()]
 
 	metricsMu       sync.Mutex
 	totalRequests   int64
@@ -1879,6 +1880,42 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 		})
 	}
 	return entries
+}
+
+// SetActivityHook registers a non-blocking callback invoked whenever in-flight
+// Unified Gateway request activity changes (start/end) so callers such as the
+// Desktop power awake guard can react immediately without polling delay.
+func (s *Service) SetActivityHook(fn func()) {
+	if fn == nil {
+		s.activityHook.Store(nil)
+		return
+	}
+	s.activityHook.Store(&fn)
+}
+
+func (s *Service) notifyActivityChange() {
+	if fn := s.activityHook.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
+
+// ActiveRequestCount returns the current number of in-flight Unified Gateway
+// inference/API requests.
+func (s *Service) ActiveRequestCount() int {
+	n := s.activeRequests.Load()
+	if n < 0 {
+		return 0
+	}
+	return int(n)
+}
+
+// ActiveModelIDs returns the model IDs currently executing requests through the
+// Unified Gateway limiter.
+func (s *Service) ActiveModelIDs() []string {
+	if s.limiter == nil {
+		return nil
+	}
+	return s.limiter.ActiveModelIDs()
 }
 
 // LoadModel loads an installed LLM, embedding, ASR, or TTS model directly via
