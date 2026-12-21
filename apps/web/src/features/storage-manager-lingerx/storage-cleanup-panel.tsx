@@ -532,7 +532,12 @@ export function StorageCleanupPanel({
                 ) : null}
               </div>
             </div>
-            <Button onClick={onDismissReceipt} size="compact" tone="ghost">
+            <Button
+              data-voice-close="true"
+              onClick={onDismissReceipt}
+              size="compact"
+              tone="ghost"
+            >
               {t(m.receiptDismiss)}
             </Button>
           </div>

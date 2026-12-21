@@ -652,18 +652,18 @@ func (c *contextTopK) finalize() []ContextUsageItem {
 	return sortAndCapContextsLimit(c.items, c.limit)
 }
 
-func scanOperationTmp(ctx context.Context, root string, active activeTracker, budget *scanBudget) (StorageDirectoryStat, error) {
+func scanOperationTmp(ctx context.Context, root string, active activeTracker, budget *scanBudget) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  "operation_tmp",
 		Path: root,
 	}
 	rootInfo, err := os.Lstat(root)
 	if err != nil {
-		return stat, nil
+		return stat
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 		stat.Exists = true
-		return stat, nil
+		return stat
 	}
 	stat.Exists = true
 	truncated, _ := readDirBatched(ctx, root, budget, func(entry os.DirEntry) bool {
@@ -705,7 +705,7 @@ func scanOperationTmp(ctx context.Context, root string, active activeTracker, bu
 	if truncated {
 		stat.Truncated = true
 	}
-	return stat, nil
+	return stat
 }
 
 func scanRuntimeHomes(ctx context.Context, root string, active activeTracker, budget *scanBudget, topK *contextTopK) StorageDirectoryStat {
