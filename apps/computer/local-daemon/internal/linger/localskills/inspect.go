@@ -525,15 +525,6 @@ func containsSkillManifest(source string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func readSafeManifestExcerpt(root, source string, currentUID int) string {
-	dir, err := openOwnedAndPrivateSkillDir(root, source, currentUID)
-	if err != nil {
-		return ""
-	}
-	defer dir.Close()
-	return readSafeManifestExcerptFromDir(dir, currentUID)
-}
-
 func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {
 	if dir == nil {
 		return ""

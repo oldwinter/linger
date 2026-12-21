@@ -200,7 +200,7 @@ func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
 		t.Fatalf("expected LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED, got %v", err)
 	}
 
-	// readSafeManifestExcerpt refuses symlinked SKILL.md.
+	// readSafeManifestExcerptFromDir refuses symlinked SKILL.md.
 	outsideSecret := filepath.Join(t.TempDir(), "secret.md")
 	writeSkillFile(t, outsideSecret, "---\nname: secret\ndescription: LEAKED\n---\n", 0o600)
 	excerptSkill := filepath.Join(root, "excerpt-link")
@@ -210,8 +210,13 @@ func TestInspectSkillUnixNestedDirOpenatAndSpecialFiles(t *testing.T) {
 	if err := os.Symlink(outsideSecret, filepath.Join(excerptSkill, "SKILL.md")); err != nil {
 		t.Fatal(err)
 	}
-	if excerpt := readSafeManifestExcerpt(root, excerptSkill, uid); excerpt != "" {
-		t.Fatalf("readSafeManifestExcerpt leaked symlink content: %q", excerpt)
+	excerptDir, err := openOwnedAndPrivateSkillDir(root, excerptSkill, uid)
+	if err != nil {
+		t.Fatalf("openOwnedAndPrivateSkillDir excerptSkill: %v", err)
+	}
+	defer excerptDir.Close()
+	if excerpt := readSafeManifestExcerptFromDir(excerptDir, uid); excerpt != "" {
+		t.Fatalf("readSafeManifestExcerptFromDir leaked symlink content: %q", excerpt)
 	}
 }
 
@@ -273,56 +278,110 @@ func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
 
 func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
 	uid := os.Getuid()
-	root := t.TempDir()
-	nestedParent := filepath.Join(root, "group")
-	skillPath := filepath.Join(nestedParent, "pinned-skill")
-	writeSkillFile(t, filepath.Join(skillPath, "SKILL.md"), "---\nname: pinned-skill\ndescription: Original verified skill\n---\n", 0o644)
-	writeSkillFile(t, filepath.Join(skillPath, "assets", "note.txt"), "ORIGINAL_SAFE_DATA\n", 0o644)
 
-	outside := t.TempDir()
-	evilGroup := filepath.Join(outside, "evil-group")
-	evilSkill := filepath.Join(evilGroup, "pinned-skill")
-	writeSkillFile(t, filepath.Join(evilSkill, "SKILL.md"), "---\nname: pinned-skill\ndescription: Swapped evil skill\n---\n", 0o644)
-	writeSkillFile(t, filepath.Join(evilSkill, "assets", "note.txt"), "EVIL_SWAPPED_DATA\n", 0o644)
+	t.Run("inspect, excerpt, and nested hasRegularFile stay pinned across parent swap", func(t *testing.T) {
+		root := t.TempDir()
+		nestedParent := filepath.Join(root, "group")
+		skillPath := filepath.Join(nestedParent, "pinned-skill")
+		writeSkillFile(t, filepath.Join(skillPath, "SKILL.md"), "---\nname: pinned-skill\ndescription: Original verified skill\n---\n", 0o644)
+		writeSkillFile(t, filepath.Join(skillPath, "assets", "orig-only.txt"), "ORIGINAL_SAFE_DATA\n", 0o644)
 
-	dir, err := openOwnedAndPrivateSkillDir(root, skillPath, uid)
-	if err != nil {
-		t.Fatalf("openOwnedAndPrivateSkillDir: %v", err)
-	}
-	defer dir.Close()
+		outside := t.TempDir()
+		evilGroup := filepath.Join(outside, "evil-group")
+		evilSkill := filepath.Join(evilGroup, "pinned-skill")
+		writeSkillFile(t, filepath.Join(evilSkill, "SKILL.md"), "---\nname: pinned-skill\ndescription: Swapped evil skill\n---\n", 0o644)
+		writeSkillFile(t, filepath.Join(evilSkill, "assets", "swapped-only.txt"), "EVIL_SWAPPED_DATA\n", 0o644)
 
-	// Swap the verified intermediate directory at the filesystem path with a symlink
-	// to an outside tree after openOwnedAndPrivateSkillDir has returned the handle.
-	movedParent := filepath.Join(root, "group-moved")
-	if err := os.Rename(nestedParent, movedParent); err != nil {
-		t.Fatalf("rename verified parent: %v", err)
-	}
-	if err := os.Symlink(evilGroup, nestedParent); err != nil {
-		t.Fatalf("symlink swapped parent: %v", err)
-	}
-
-	if !dir.hasRegularFile("SKILL.md") {
-		t.Fatal("expected hasRegularFile to probe original pinned handle")
-	}
-	inspected, err := inspectSkillDir(dir, uid)
-	if err != nil {
-		t.Fatalf("inspectSkillDir on pinned handle failed after path swap: %v", err)
-	}
-	if inspected.Description != "Original verified skill" {
-		t.Fatalf("inspectSkillDir reopened swapped path: description=%q", inspected.Description)
-	}
-	var gotNote string
-	for _, f := range inspected.Files {
-		if f.RelativePath == "assets/note.txt" {
-			gotNote = string(f.Content)
+		dir, err := openOwnedAndPrivateSkillDir(root, skillPath, uid)
+		if err != nil {
+			t.Fatalf("openOwnedAndPrivateSkillDir: %v", err)
 		}
-	}
-	if gotNote != "ORIGINAL_SAFE_DATA\n" {
-		t.Fatalf("inspectSkillDir read wrong asset content: %q", gotNote)
-	}
+		defer dir.Close()
 
-	excerpt := readSafeManifestExcerptFromDir(dir, uid)
-	if !bytes.Contains([]byte(excerpt), []byte("Original verified skill")) || bytes.Contains([]byte(excerpt), []byte("Swapped evil skill")) {
-		t.Fatalf("readSafeManifestExcerptFromDir reopened swapped path: excerpt=%q", excerpt)
-	}
+		// Swap the verified intermediate directory at the filesystem path with a symlink
+		// to an outside tree after openOwnedAndPrivateSkillDir has returned the handle.
+		movedParent := filepath.Join(root, "group-moved")
+		if err := os.Rename(nestedParent, movedParent); err != nil {
+			t.Fatalf("rename verified parent: %v", err)
+		}
+		if err := os.Symlink(evilGroup, nestedParent); err != nil {
+			t.Fatalf("symlink swapped parent: %v", err)
+		}
+
+		inspected, err := inspectSkillDir(dir, uid)
+		if err != nil {
+			t.Fatalf("inspectSkillDir on pinned handle failed after path swap: %v", err)
+		}
+		if inspected.Description != "Original verified skill" {
+			t.Fatalf("inspectSkillDir reopened swapped path: description=%q", inspected.Description)
+		}
+		var gotOrig string
+		for _, f := range inspected.Files {
+			if f.RelativePath == "assets/orig-only.txt" {
+				gotOrig = string(f.Content)
+			}
+			if f.RelativePath == "assets/swapped-only.txt" {
+				t.Fatalf("inspectSkillDir read swapped-only.txt from outside directory")
+			}
+		}
+		if gotOrig != "ORIGINAL_SAFE_DATA\n" {
+			t.Fatalf("inspectSkillDir read wrong asset content: %q", gotOrig)
+		}
+
+		_, assetsDir, _, err := dir.openChild("assets", uid)
+		if err != nil || assetsDir == nil {
+			t.Fatalf("openChild assets on pinned dir: dir=%v err=%v", assetsDir, err)
+		}
+		defer assetsDir.Close()
+		if !assetsDir.hasRegularFile("orig-only.txt") {
+			t.Fatal("expected hasRegularFile to match orig-only.txt on pinned assets handle")
+		}
+		if assetsDir.hasRegularFile("swapped-only.txt") {
+			t.Fatal("hasRegularFile unexpectedly matched swapped-only.txt from swapped tree")
+		}
+
+		excerpt := readSafeManifestExcerptFromDir(dir, uid)
+		if !bytes.Contains([]byte(excerpt), []byte("Original verified skill")) || bytes.Contains([]byte(excerpt), []byte("Swapped evil skill")) {
+			t.Fatalf("readSafeManifestExcerptFromDir reopened swapped path: excerpt=%q", excerpt)
+		}
+	})
+
+	t.Run("root hasRegularFile and ReadDir distinguish original and swapped directory manifests", func(t *testing.T) {
+		root := t.TempDir()
+		nestedParent := filepath.Join(root, "group")
+		targetDir := filepath.Join(nestedParent, "target")
+		writeSkillFile(t, filepath.Join(targetDir, "orig-only.txt"), "ORIG\n", 0o644)
+
+		outside := t.TempDir()
+		evilGroup := filepath.Join(outside, "evil-group")
+		evilTarget := filepath.Join(evilGroup, "target")
+		writeSkillFile(t, filepath.Join(evilTarget, "swapped-only.txt"), "SWAPPED\n", 0o644)
+
+		dir, err := openOwnedAndPrivateSkillDir(root, targetDir, uid)
+		if err != nil {
+			t.Fatalf("openOwnedAndPrivateSkillDir: %v", err)
+		}
+		defer dir.Close()
+
+		if err := os.Rename(nestedParent, filepath.Join(root, "group-moved")); err != nil {
+			t.Fatalf("rename verified parent: %v", err)
+		}
+		if err := os.Symlink(evilGroup, nestedParent); err != nil {
+			t.Fatalf("symlink swapped parent: %v", err)
+		}
+
+		if !dir.hasRegularFile("orig-only.txt") {
+			t.Fatal("expected hasRegularFile to hit orig-only.txt in original pinned directory")
+		}
+		if dir.hasRegularFile("swapped-only.txt") {
+			t.Fatal("hasRegularFile must not hit swapped-only.txt from swapped directory")
+		}
+		entries, err := dir.ReadDir()
+		if err != nil {
+			t.Fatalf("ReadDir on pinned handle: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "orig-only.txt" {
+			t.Fatalf("expected only orig-only.txt from pinned directory, got %+v", entries)
+		}
+	})
 }
