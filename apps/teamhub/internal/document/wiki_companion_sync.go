@@ -1,11 +1,9 @@
 package document
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -65,7 +63,8 @@ func (s *Service) ApplyCompanionWikiPages(
 	}
 	slices.Sort(keys)
 
-	objects := make(map[string]wikiPageObject, len(keys))
+	preparedObjects := make(map[string]artifactObjectWrite, len(keys))
+	preparedMeta := make(map[string]wikiPageObject, len(keys))
 	for _, k := range keys {
 		w := normalizedByKey[k]
 		if w.Deleted {
@@ -74,24 +73,16 @@ func (s *Service) ApplyCompanionWikiPages(
 		digest := sha256.Sum256(w.Markdown)
 		sha := hex.EncodeToString(digest[:])
 		objKey := stableCreateID("object_", "wiki_page", tenantID, sha)
-		obj, _, err := s.objects.PutIfAbsent(
-			ctx,
-			objKey,
-			bytes.NewReader(w.Markdown),
-			int64(len(w.Markdown)),
-			digest,
-		)
-		if err != nil || obj.Key != objKey || obj.Size != int64(len(w.Markdown)) {
-			if err == nil {
-				err = ErrObjectStoreUnavailable
-			}
-			return errors.Join(ErrObjectStoreUnavailable, err)
+		preparedObjects[k] = artifactObjectWrite{
+			Key:      objKey,
+			Contents: w.Markdown,
+			Digest:   digest,
 		}
-		objects[k] = wikiPageObject{Key: objKey, SHA256: sha, SizeBytes: obj.Size}
+		preparedMeta[k] = wikiPageObject{Key: objKey, SHA256: sha, SizeBytes: int64(len(w.Markdown))}
 	}
 
 	return retryWikiTransaction(ctx, func() error {
-		return s.applyCompanionWikiPagesOnce(ctx, tenantID, accountID, keys, normalizedByKey, objects)
+		return s.applyCompanionWikiPagesOnce(ctx, tenantID, accountID, keys, normalizedByKey, preparedObjects, preparedMeta)
 	})
 }
 
@@ -116,6 +107,7 @@ func (s *Service) applyCompanionWikiPagesOnce(
 	tenantID, accountID string,
 	keys []string,
 	writes map[string]CompanionWikiPageWrite,
+	preparedObjects map[string]artifactObjectWrite,
 	objects map[string]wikiPageObject,
 ) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
@@ -146,6 +138,24 @@ func (s *Service) applyCompanionWikiPagesOnce(
 
 	heads, err := loadWikiPageHeads(ctx, tx, tenantID, wikiID)
 	if err != nil {
+		return err
+	}
+
+	// Acquire canonical object-key locks inside this committing transaction and
+	// ensure every written object exists on disk before publishing DB references.
+	objectWrites := make([]artifactObjectWrite, 0, len(preparedObjects))
+	for _, pageKey := range keys {
+		w := writes[pageKey]
+		if w.Deleted {
+			continue
+		}
+		head, mapped := heads[pageKey]
+		obj := objects[pageKey]
+		if !mapped || head.SHA256 != obj.SHA256 {
+			objectWrites = append(objectWrites, preparedObjects[pageKey])
+		}
+	}
+	if _, err := ensureArtifactObjectsUnderLock(ctx, tx, s.objects, objectWrites); err != nil {
 		return err
 	}
 

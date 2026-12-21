@@ -44,6 +44,8 @@ import { useLogout } from "@/features/auth/use-logout";
 import { Button } from "@/components/ui/button";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
+import { DeveloperModeProvider } from "@/features/developer-mode/developer-mode-context";
+import { DeveloperDebugPanelHost } from "@/features/developer-mode/developer-mode-host";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
@@ -1429,7 +1431,10 @@ function RoomShellContent({
           roomsLoaded={roomsLoaded}
           tenantId={tenantId}
         >
-          <TeachTaskProvider>{shell}</TeachTaskProvider>
+          <DeveloperModeProvider>
+            <TeachTaskProvider>{shell}</TeachTaskProvider>
+            <DeveloperDebugPanelHost />
+          </DeveloperModeProvider>
           <RoomShellBridges
             accountId={safeIdentity.account.id}
             tenantId={tenantId}

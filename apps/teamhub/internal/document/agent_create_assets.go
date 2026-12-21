@@ -11,6 +11,12 @@ import (
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 )
 
+// errAgentOrphanGuardMissing signals that a concurrent attempt cleared a
+// pre-registered document_purge_object_gc guard row before this transaction
+// locked the object keys; CreateAgentDocument rolls back and retries from
+// pre-registration so PutIfAbsent never runs without a durable GC guard row.
+var errAgentOrphanGuardMissing = errors.New("agent asset orphan guard row missing")
+
 // agentDocumentAsset is one embedded image of an Agent's Markdown, stored
 // under an Asset ID derived from the creation command.
 type agentDocumentAsset struct {
@@ -52,23 +58,208 @@ func (s *Service) planAgentDocumentAssets(commandID, documentID, markdown string
 	return request, assets, nil
 }
 
-// storeAgentDocumentAssets stores the images right before the transaction
-// that records them, so a rejected import stores nothing; an image of a
-// creation whose transaction then fails stays only in the object store, where
-// the retry finds it.
-func (s *Service) storeAgentDocumentAssets(ctx context.Context, assets []agentDocumentAsset) error {
+// preRegisterAgentAssetOrphanGuards atomically inserts delayed GC guard rows
+// for all embedded assets in one SQL statement BEFORE BeginTx(Serializable),
+// returning ONLY the candidates newly inserted by this call. Because all keys
+// register in a single statement, partial multi-asset pre-registration cannot
+// strand uncompensated rows, and the subsequent Serializable snapshot is
+// guaranteed to observe the inserted rows.
+func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets []agentDocumentAsset) ([]purgeObjectCandidate, error) {
+	if len(assets) == 0 || s.pool == nil {
+		return nil, nil
+	}
+	if s.objects == nil {
+		return nil, ErrObjectStoreUnavailable
+	}
+	dedup := make(map[string]int64, len(assets))
 	for _, asset := range assets {
-		expected := sha256.Sum256(asset.Contents)
-		_, _, err := s.objects.PutIfAbsent(ctx, assetObjectID(asset.Plan.IdempotencyKey),
-			bytes.NewReader(asset.Contents), int64(len(asset.Contents)), expected)
-		if errors.Is(err, artifactstore.ErrObjectConflict) {
-			return ErrAssetQuarantined
+		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
+		if objectKey == "" {
+			continue
 		}
-		if err != nil {
-			return err
+		size := int64(len(asset.Contents))
+		if existing, ok := dedup[objectKey]; !ok || size > existing {
+			dedup[objectKey] = size
 		}
 	}
-	return nil
+	if len(dedup) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(dedup))
+	for key := range dedup {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	sizes := make([]int64, len(keys))
+	for i, key := range keys {
+		sizes[i] = dedup[key]
+	}
+	rows, err := s.pool.Query(ctx, `
+		INSERT INTO document_purge_object_gc (object_key, expected_size_bytes, enqueued_at, next_attempt_at)
+		SELECT t.object_key, t.expected_size_bytes, clock_timestamp(), clock_timestamp() + interval '1 minute'
+		FROM unnest($1::text[], $2::bigint[]) AS t(object_key, expected_size_bytes)
+		ON CONFLICT (object_key) DO NOTHING
+		RETURNING object_key, expected_size_bytes
+	`, keys, sizes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	inserted := make([]purgeObjectCandidate, 0, len(keys))
+	for rows.Next() {
+		var c purgeObjectCandidate
+		if scanErr := rows.Scan(&c.Key, &c.Size); scanErr != nil {
+			return nil, scanErr
+		}
+		inserted = append(inserted, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(inserted, func(a, b purgeObjectCandidate) int {
+		if a.Key < b.Key {
+			return -1
+		}
+		if a.Key > b.Key {
+			return 1
+		}
+		return 0
+	})
+	return inserted, nil
+}
+
+// mergePurgeObjectCandidates returns the sorted, deduplicated union of two
+// candidate lists, keeping the larger expected size on duplicate keys.
+func mergePurgeObjectCandidates(a, b []purgeObjectCandidate) []purgeObjectCandidate {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	merged := make(map[string]int64, len(a)+len(b))
+	for _, c := range a {
+		if c.Key == "" {
+			continue
+		}
+		if prev, ok := merged[c.Key]; !ok || c.Size > prev {
+			merged[c.Key] = c.Size
+		}
+	}
+	for _, c := range b {
+		if c.Key == "" {
+			continue
+		}
+		if prev, ok := merged[c.Key]; !ok || c.Size > prev {
+			merged[c.Key] = c.Size
+		}
+	}
+	out := make([]purgeObjectCandidate, 0, len(merged))
+	for k, sz := range merged {
+		out = append(out, purgeObjectCandidate{Key: k, Size: sz})
+	}
+	slices.SortFunc(out, func(x, y purgeObjectCandidate) int {
+		if x.Key < y.Key {
+			return -1
+		}
+		if x.Key > y.Key {
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+func purgeCandidateKeys(candidates []purgeObjectCandidate) []string {
+	if len(candidates) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.Key != "" {
+			keys = append(keys, c.Key)
+		}
+	}
+	return keys
+}
+
+// storeAgentDocumentAssetsTx acquires canonical artifact-object advisory locks
+// inside the committing creation transaction (after idempotency replay checks
+// have already passed), verifies under FOR UPDATE that every asset's
+// pre-registered document_purge_object_gc guard row still exists, and only then
+// writes each embedded image before DB asset rows commit. Returning
+// errAgentOrphanGuardMissing before any PutIfAbsent lets CreateAgentDocument
+// roll back and retry from pre-registration if a concurrent failed attempt
+// cleared the guard rows.
+func (s *Service) storeAgentDocumentAssetsTx(ctx context.Context, tx pgx.Tx, assets []agentDocumentAsset) ([]purgeObjectCandidate, error) {
+	if len(assets) == 0 {
+		return nil, nil
+	}
+	if s.objects == nil {
+		return nil, ErrObjectStoreUnavailable
+	}
+	ordered := make([]agentDocumentAsset, len(assets))
+	copy(ordered, assets)
+	slices.SortFunc(ordered, func(a, b agentDocumentAsset) int {
+		ka, kb := assetObjectID(a.Plan.IdempotencyKey), assetObjectID(b.Plan.IdempotencyKey)
+		if ka < kb {
+			return -1
+		}
+		if ka > kb {
+			return 1
+		}
+		return 0
+	})
+	requiredKeys := make([]string, 0, len(ordered))
+	for _, asset := range ordered {
+		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
+		if len(requiredKeys) == 0 || requiredKeys[len(requiredKeys)-1] != objectKey {
+			requiredKeys = append(requiredKeys, objectKey)
+		}
+	}
+	for _, objectKey := range requiredKeys {
+		if err := lockArtifactObjectTx(ctx, tx, objectKey); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT object_key
+		FROM document_purge_object_gc
+		WHERE object_key = ANY($1)
+		ORDER BY object_key ASC
+		FOR UPDATE
+	`, requiredKeys)
+	if err != nil {
+		return nil, err
+	}
+	foundCount := 0
+	for rows.Next() {
+		var key string
+		if scanErr := rows.Scan(&key); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		foundCount++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if foundCount != len(requiredKeys) {
+		return nil, errAgentOrphanGuardMissing
+	}
+	written := make([]purgeObjectCandidate, 0, len(ordered))
+	for _, asset := range ordered {
+		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
+		expected := sha256.Sum256(asset.Contents)
+		obj, _, err := s.objects.PutIfAbsent(ctx, objectKey,
+			bytes.NewReader(asset.Contents), int64(len(asset.Contents)), expected)
+		if errors.Is(err, artifactstore.ErrObjectConflict) {
+			return written, ErrAssetQuarantined
+		}
+		if err != nil {
+			return written, err
+		}
+		written = append(written, purgeObjectCandidate{Key: obj.Key, Size: obj.Size})
+	}
+	return written, nil
 }
 
 // insertAgentDocumentAssets admits and records the stored images the imported

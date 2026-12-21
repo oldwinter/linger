@@ -31,6 +31,13 @@ import type {
   PendingDocumentUpload,
   UploadFailure,
 } from "./library-upload-queue";
+import {
+  LARGE_FILE_THRESHOLD_BYTES,
+  LibraryQuickFilterPills,
+  LibrarySelectAllBar,
+  type LibraryQuickFilter,
+} from "./library-quick-filters";
+import type { LibrarySelectionKey } from "./use-library-bulk-actions";
 import type { WorkspaceTab } from "./library-workspace-tabs";
 import { libraryMessages as m } from "./library.messages";
 
@@ -44,15 +51,40 @@ function matchesSearchTerms(haystack: string, terms: readonly string[]) {
   return terms.every((term) => normalized.includes(term));
 }
 
-/** The rows one Library level shows: matching the search query, in the chosen order. */
+/** The rows one Library level shows: matching the search query and quick filters, in the chosen order. */
 export function filterLibraryDocuments(
   documents: readonly LibraryRowDocument[],
-  { query, sortBy }: { query?: string; sortBy: string },
+  {
+    filters,
+    query,
+    sortBy,
+  }: {
+    filters?: ReadonlySet<LibraryQuickFilter>;
+    query?: string;
+    sortBy: string;
+  },
 ): LibraryRowDocument[] {
   const terms = queryTerms(query);
   return (Array.isArray(documents) ? documents : [])
     .filter((document): document is LibraryRowDocument => {
       if (!document || typeof document !== "object") return false;
+      if (filters && filters.size > 0) {
+        if (
+          filters.has("large") &&
+          (document.size_bytes ?? 0) < LARGE_FILE_THRESHOLD_BYTES
+        ) {
+          return false;
+        }
+        if (filters.has("assistant") && document.owner?.kind !== "agent") {
+          return false;
+        }
+        if (
+          filters.has("unlinked") &&
+          (!Array.isArray(document.from) || document.from.length > 0)
+        ) {
+          return false;
+        }
+      }
       if (terms.length === 0) return true;
       const fromList: readonly { binding_kind?: string; label?: string }[] =
         Array.isArray(document.from) ? document.from : [];
@@ -65,17 +97,35 @@ export function filterLibraryDocuments(
         terms,
       );
     })
-    .sort((a, b) =>
-      sortBy === "name"
+    .sort((a, b) => {
+      if (sortBy === "size") {
+        const diff = (b.size_bytes ?? 0) - (a.size_bytes ?? 0);
+        if (diff !== 0) return diff;
+        return (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
+      }
+      return sortBy === "name"
         ? (documentFileName(a) ?? "").localeCompare(documentFileName(b) ?? "")
-        : (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
-    );
+        : (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
+    });
 }
 
-function filterLibraryFolders(
+export function filterLibraryFolders(
   folders: readonly LibraryFolder[],
-  { query, sortBy }: { query?: string; sortBy: string },
+  {
+    filters,
+    folderSizesById,
+    query,
+    sortBy,
+  }: {
+    filters?: ReadonlySet<LibraryQuickFilter>;
+    folderSizesById?: ReadonlyMap<string, number>;
+    query?: string;
+    sortBy: string;
+  },
 ): LibraryFolder[] {
+  // When file-attribute quick filters are active, hide folders so matching
+  // files stand out cleanly without unrelated empty containers.
+  if (filters && filters.size > 0) return [];
   const terms = queryTerms(query);
   return (Array.isArray(folders) ? folders : [])
     .filter(
@@ -84,11 +134,16 @@ function filterLibraryFolders(
         typeof folder === "object" &&
         matchesSearchTerms(folder.name ?? "", terms),
     )
-    .sort((a, b) =>
-      sortBy === "name"
+    .sort((a, b) => {
+      if (sortBy === "size") {
+        const diff =
+          (folderSizesById?.get(b.id) ?? 0) - (folderSizesById?.get(a.id) ?? 0);
+        if (diff !== 0) return diff;
+      }
+      return sortBy === "name"
         ? (a.name ?? "").localeCompare(b.name ?? "")
-        : (b.updated_at ?? "").localeCompare(a.updated_at ?? ""),
-    );
+        : (b.updated_at ?? "").localeCompare(a.updated_at ?? "");
+    });
 }
 
 /** How My pages and Shared with me order their rows; the page shows it beside the tabs. */
@@ -109,6 +164,7 @@ export function LibrarySortSelect({
       variant="pill"
     >
       <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
+      <SelectItem value="size">{t(m.sortBySize)}</SelectItem>
       <SelectItem value="name">{t(m.sortByName)}</SelectItem>
     </Select>
   );
@@ -119,6 +175,7 @@ export function LibrarySortSelect({
  * inline search, the breadcrumb, errors, queued uploads and the rows themselves.
  */
 export function LibraryFolderListing({
+  activeFilters,
   activeView,
   browsedError,
   browsedPending,
@@ -131,19 +188,25 @@ export function LibraryFolderListing({
   failedUploads = [],
   folderActions,
   folderId,
+  folderSizesById,
   folders,
   onClearFilters,
   onCopy,
   onDismissError,
   onDismissFailedUpload,
   onOpenFolder,
+  onQuickDelete,
   onRetryAllFailedUploads,
   onRetryFailedUpload,
   onSearchQueryChange,
+  onToggleFilter,
+  onToggleFolderSelected,
+  onToggleSelectAll,
   onToggleSelected,
   pendingUploads,
   searchQuery,
   selectedDocumentIds,
+  selectedFolderIds,
   sortBy,
   tab,
   tenantId,
@@ -151,6 +214,7 @@ export function LibraryFolderListing({
   trailing,
   uploadsActive = false,
 }: {
+  activeFilters?: ReadonlySet<LibraryQuickFilter>;
   activeView: { empty: string; label: string };
   browsedError: Error | null;
   browsedPending: boolean;
@@ -166,19 +230,36 @@ export function LibraryFolderListing({
   failedUploads?: readonly UploadFailure[];
   folderActions?: LibraryFolderRowActions;
   folderId: string | undefined;
+  folderSizesById?: ReadonlyMap<string, number>;
   folders: LibraryFolder[];
   onClearFilters: () => void;
   onCopy: (document: LibraryRowDocument) => void;
   onDismissError: () => void;
   onDismissFailedUpload?: (failureId: string) => void;
   onOpenFolder: (folderId?: string) => void;
+  onQuickDelete?: (document: TeamHubDocumentTreeSummary) => void;
   onRetryAllFailedUploads?: () => void;
   onRetryFailedUpload?: (failureId: string) => void;
   onSearchQueryChange: (query: string) => void;
-  onToggleSelected: (documentId: string) => void;
+  onToggleFilter?: (filter: LibraryQuickFilter) => void;
+  onToggleFolderSelected?: (
+    folderId: string,
+    shiftKey: boolean,
+    orderedKeys: readonly LibrarySelectionKey[],
+  ) => void;
+  onToggleSelectAll?: (
+    visibleFolderIds: readonly string[],
+    visibleDocumentIds: readonly string[],
+  ) => void;
+  onToggleSelected: (
+    documentId: string,
+    shiftKey?: boolean,
+    orderedKeys?: readonly LibrarySelectionKey[],
+  ) => void;
   pendingUploads: readonly PendingDocumentUpload[];
   searchQuery: string;
   selectedDocumentIds: ReadonlySet<string>;
+  selectedFolderIds?: ReadonlySet<string>;
   sortBy: string;
   tab: Exclude<WorkspaceTab, "meetings">;
   tenantId: string;
@@ -189,16 +270,43 @@ export function LibraryFolderListing({
 }) {
   const t = useT();
   const visibleDocuments = filterLibraryDocuments(documents, {
+    filters: activeFilters,
     query: searchQuery,
     sortBy,
   });
   const visibleFolders = filterLibraryFolders(folders, {
+    filters: activeFilters,
+    folderSizesById,
     query: searchQuery,
     sortBy,
   });
-  const isFiltered = Boolean(searchQuery.trim());
+  const isFiltered =
+    Boolean(searchQuery.trim()) ||
+    Boolean(activeFilters && activeFilters.size > 0);
   /** The open folder names the copy; the tab names it at the root level. */
   const contentsHeading = folderId ? trail.at(-1)!.name : activeView.label;
+  const orderedKeys: LibrarySelectionKey[] = [
+    ...visibleFolders.map(
+      (folder): LibrarySelectionKey => `folder:${folder.id}`,
+    ),
+    ...visibleDocuments.map(
+      (document): LibrarySelectionKey => `doc:${document.id}`,
+    ),
+  ];
+  const visibleFolderIds = visibleFolders.map((folder) => folder.id);
+  const visibleDocumentIds = visibleDocuments.map((document) => document.id);
+  const totalVisibleSelectable =
+    visibleFolderIds.length + visibleDocumentIds.length;
+  const selectedVisibleCount =
+    visibleFolderIds.filter((id) => selectedFolderIds?.has(id)).length +
+    visibleDocumentIds.filter((id) => selectedDocumentIds.has(id)).length;
+  const selectAllState: "none" | "some" | "all" =
+    selectedVisibleCount === 0
+      ? "none"
+      : selectedVisibleCount >= totalVisibleSelectable
+        ? "all"
+        : "some";
+
   return (
     <>
       {bulkBar}
@@ -206,35 +314,44 @@ export function LibraryFolderListing({
           apply to. */}
       {examples ? null : (
         <div className="workspace-file-filters mb-4 flex flex-wrap items-center justify-between gap-2.5">
-          <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
-            <Icon icon={Search01Icon} size={14} />
-            <input
-              aria-label={t(m.searchDocumentsAndFolders)}
-              className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
-              onChange={(event) => onSearchQueryChange(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.keyCode === 229)
-                  return;
-                if (event.key !== "Escape" || !searchQuery) return;
-                event.preventDefault();
-                onSearchQueryChange("");
-              }}
-              placeholder={t(m.searchDocumentsAndFoldersPlaceholder)}
-              role="searchbox"
-              type="text"
-              value={searchQuery}
-            />
-            {searchQuery ? (
-              <button
-                aria-label={t(m.clearSearch)}
-                className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                onClick={() => onSearchQueryChange("")}
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={12} />
-              </button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
+              <Icon icon={Search01Icon} size={14} />
+              <input
+                aria-label={t(m.searchDocumentsAndFolders)}
+                className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-app-placeholder"
+                onChange={(event) => onSearchQueryChange(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229)
+                    return;
+                  if (event.key !== "Escape" || !searchQuery) return;
+                  event.preventDefault();
+                  onSearchQueryChange("");
+                }}
+                placeholder={t(m.searchDocumentsAndFoldersPlaceholder)}
+                role="searchbox"
+                type="text"
+                value={searchQuery}
+              />
+              {searchQuery ? (
+                <button
+                  aria-label={t(m.clearSearch)}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  onClick={() => onSearchQueryChange("")}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              ) : null}
+            </label>
+            {activeFilters && onToggleFilter ? (
+              <LibraryQuickFilterPills
+                activeFilters={activeFilters}
+                onToggleFilter={onToggleFilter}
+                showAssistantFilter={tab === "shared"}
+              />
             ) : null}
-          </label>
+          </div>
           {visibleDocuments.length > 0 ? (
             <FolderContentsCopyAction
               disabled={browsedPending}
@@ -250,6 +367,16 @@ export function LibraryFolderListing({
           onOpen={onOpenFolder}
           rootLabel={activeView.label}
           trail={trail}
+        />
+      ) : null}
+      {!examples && !browsedPending && !browsedError && onToggleSelectAll ? (
+        <LibrarySelectAllBar
+          onToggleAll={() =>
+            onToggleSelectAll(visibleFolderIds, visibleDocumentIds)
+          }
+          selectAllState={selectAllState}
+          selectedCount={selectedVisibleCount}
+          totalSelectable={totalVisibleSelectable}
         />
       ) : null}
       {error ? (
@@ -352,13 +479,23 @@ export function LibraryFolderListing({
         error={browsedError}
         examples={examples}
         folderActions={folderActions}
+        folderSizesById={folderSizesById}
         folders={visibleFolders}
         isFiltered={isFiltered}
         onClearFilters={onClearFilters}
         trailing={isFiltered ? undefined : trailing}
         onCopy={onCopy}
         onOpenFolder={onOpenFolder}
-        onToggleSelected={onToggleSelected}
+        onQuickDelete={onQuickDelete}
+        onToggleFolderSelected={
+          onToggleFolderSelected
+            ? (targetFolderId, shiftKey) =>
+                onToggleFolderSelected(targetFolderId, shiftKey, orderedKeys)
+            : undefined
+        }
+        onToggleSelected={(documentId, shiftKey) =>
+          onToggleSelected(documentId, shiftKey, orderedKeys)
+        }
         pending={browsedPending}
         pendingUploads={
           tab === "owned"
@@ -367,6 +504,7 @@ export function LibraryFolderListing({
         }
         section={tab === "shared" ? "shared-with-me" : "my-documents"}
         selectedDocumentIds={selectedDocumentIds}
+        selectedFolderIds={selectedFolderIds}
         tenantId={tenantId}
       />
     </>

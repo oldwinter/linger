@@ -39,6 +39,163 @@ export const libraryMessages = defineMessages("library", {
   sortDocuments: "Sort documents",
   sortByModified: "Sort by last modified",
   sortByName: "Sort by name",
+  sortBySize: "Sort by largest",
+  quickFilters: "Quick filters",
+  filterLargeFiles: "Large files (>5 MB)",
+  filterAssistantOutputs: "Assistant outputs",
+  filterUnlinked: "Unlinked",
+  selectAll: "Select all",
+  deselectAll: "Deselect all",
+  selectedFileCount: { one: "{count} file", other: "{count} files" },
+  selectedFolderCount: { one: "{count} folder", other: "{count} folders" },
+  moveToTrash: "Move to Trash",
+  quickDeleteFile: "Move {name} to Trash",
+  movedToTrashToast: "Moved {title} to Trash",
+  movedManyToTrashToast: {
+    one: "Moved {count} file to Trash",
+    other: "Moved {count} files to Trash",
+  },
+  movedToTrashNoUndoToast: "Deleted {title}.",
+  undo: "Undo",
+  undoAll: "Undo all",
+  restoredToast: "Restored {title}",
+  restoredManyToast: {
+    one: "Restored {count} file",
+    other: "Restored {count} files",
+  },
+  restoreFailed: "Could not restore {title}.",
+  restoreManyFailed:
+    "Restored {restored} of {total} files; {failed} could not be restored.",
+  trashButton: "Trash",
+  trashTitle: "Trash",
+  trashEmptyTitle: "Trash is empty",
+  trashEmptyBody:
+    "Files you delete stay here until you restore them or empty Trash to free up space.",
+  trashSummary: {
+    one: "{count} file · {size}",
+    other: "{count} files · {size}",
+  },
+  trashSummaryWithLogical: {
+    one: "{count} file · up to {size} reclaimable ({logical} total)",
+    other: "{count} files · up to {size} reclaimable ({logical} total)",
+  },
+  trashShowingCount: "Showing {loaded} of {total}",
+  trashLoadMore: "Load more",
+  trashLoadingMore: "Loading more…",
+  trashSnapshotChanged:
+    "Trash changed while this dialog was open. Review the updated list and confirm again.",
+  trashSnapshotChangedRefreshFailed:
+    "Trash changed before deletion started, so no files were permanently deleted. Refreshing the list also failed; reload manually before retrying.",
+  trashSelectionChangedNotice: {
+    one: "{count} selected file changed state and was deselected. Review the updated list before continuing.",
+    other:
+      "{count} selected files changed state and were deselected. Review the updated list before continuing.",
+  },
+  trashLoading: "Loading Trash…",
+  trashUnavailable: "Trash is unavailable.",
+  trashRestore: "Restore",
+  trashRestoreSelected: "Restore selected ({count})",
+  trashPurgeSelected: "Delete permanently ({count})",
+  trashEmptyAction: "Empty Trash (Free {size})",
+  trashEmptyConfirmTitle: "Empty Trash permanently?",
+  trashEmptyConfirmBody: {
+    one: "Permanently remove {count} file and free up to {size} of disk space? This cannot be undone.",
+    other:
+      "Permanently remove {count} files and free up to {size} of disk space? This cannot be undone.",
+  },
+  trashPurgeSelectedConfirmTitle: "Delete selected files permanently?",
+  trashPurgeSelectedConfirmBody: {
+    one: "Permanently remove {count} selected file? This cannot be undone.",
+    other: "Permanently remove {count} selected files? This cannot be undone.",
+  },
+  trashPurgeConfirmButton: "Delete permanently",
+  trashPurgedToast: {
+    one: "Permanently cleared {count} file, freed {size}.",
+    other: "Permanently cleared {count} files, freed {size}.",
+  },
+  trashPurgedPartialToast: {
+    one: "Permanently cleared {count} file, freed {size}. Skipped {skipped} file(s) still in use or protected.",
+    other:
+      "Permanently cleared {count} files, freed {size}. Skipped {skipped} file(s) still in use or protected.",
+  },
+  trashPurgedNoneSkippedToast: {
+    one: "{count} file could not be permanently deleted because it is still in use or protected.",
+    other:
+      "{count} files could not be permanently deleted because they are still in use or protected.",
+  },
+  trashPurgeFailed: "Could not clear Trash.",
+  trashPurgePartialFailure: {
+    one: "Permanently cleared {count} file ({size}), then a later batch failed ({reason}). The list has been refreshed.",
+    other:
+      "Permanently cleared {count} files ({size}), then a later batch failed ({reason}). The list has been refreshed.",
+  },
+  trashPurgePartialFailureRefreshFailed: {
+    one: "Permanently cleared {count} file ({size}), then a later batch failed ({reason}). Refreshing the list also failed; reload manually before retrying.",
+    other:
+      "Permanently cleared {count} files ({size}), then a later batch failed ({reason}). Refreshing the list also failed; reload manually before retrying.",
+  },
+  trashPurgePartialSnapshotConflict: {
+    one: "Permanently cleared {count} file ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
+    other:
+      "Permanently cleared {count} files ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
+  },
+  trashPurgePartialSnapshotConflictRefreshFailed: {
+    one: "Permanently cleared {count} file ({size}), then Trash changed before the remaining batch completed, and refreshing the list failed. Reload manually before retrying.",
+    other:
+      "Permanently cleared {count} files ({size}), then Trash changed before the remaining batch completed, and refreshing the list failed. Reload manually before retrying.",
+  },
+  trashPurgeRefreshFailed:
+    "Permanent deletion completed, but refreshing Trash failed. Reload manually to see the latest list.",
+  trashDeletedAt: "Deleted {time}",
+  deleteFolderLoadingSummary: "Checking folder contents…",
+  deleteFolderSummaryFailed: "Could not check folder contents. Try again.",
+  deleteFolderNotEmptyChanged:
+    "This folder is no longer empty. Review the updated contents and confirm again.",
+  deleteFolderContains: "Contains {details} ({size})",
+  deleteFolderOwnedRecursiveNote:
+    "The folder structure will be removed permanently. All files inside will move to Trash and can be restored later.",
+  deleteSharedFolderOptionInclude: "Delete folder and removable files inside",
+  deleteSharedFolderOptionIncludeAll: {
+    one: "Folder is removed permanently. {count} removable file ({size}) will be deleted; files owned by you or your assistants move to your Trash, while other shared files you manage cannot be restored from your Trash.",
+    other:
+      "Folder is removed permanently. {count} removable files ({size}) will be deleted; files owned by you or your assistants move to your Trash, while other shared files you manage cannot be restored from your Trash.",
+  },
+  deleteSharedFolderOptionIncludePartial:
+    "Folder is removed permanently. {deletable} of {total} files ({size}) will be deleted (files owned by you or your assistants move to your Trash; other managed shared files cannot be restored from your Trash); {kept} protected file(s) will stay at the top level.",
+  deleteSharedFolderOptionFolderOnly:
+    "Delete folder only and keep files at the top level",
+  deleteSharedFolderOptionFolderOnlyHint:
+    "Permanently removes the folder structure without deleting any files inside.",
+  deleteFolderReceiptTrashed: {
+    one: "Deleted folder and moved {count} file to Trash.",
+    other: "Deleted folder and moved {count} files to Trash.",
+  },
+  deleteFolderReceiptPartial:
+    "Deleted folder, deleted {trashed} file(s), and kept {kept} at the top level.",
+  deleteFolderReceiptFolderOnly: {
+    one: "Deleted folder and kept {count} file at the top level.",
+    other: "Deleted folder and kept {count} files at the top level.",
+  },
+  deleteFolderReceiptEmpty: "Deleted folder {name}.",
+  bulkDeleteMixedTitle: "Delete selected items?",
+  bulkDeleteMixedBody:
+    "Selected folders will be removed permanently ({items}). Removable files inside them and selected files will be deleted; files you or your assistants own move to Trash and can be restored.",
+  bulkDeleteMixedSharedNote:
+    "Selected folders will be removed permanently ({items}). Choose how to handle files inside those folders:",
+  bulkDeleteStandaloneNote: {
+    one: "{count} additional file outside the selected folders will also be deleted.",
+    other:
+      "{count} additional files outside the selected folders will also be deleted.",
+  },
+  bulkDeleteNonRestorableNote: {
+    one: "{count} selected file belongs to someone else and cannot be restored from your Trash.",
+    other:
+      "{count} selected files belong to someone else and cannot be restored from your Trash.",
+  },
+  bulkDeleteMixedReceipt: "Deleted {folders} and {trashed}.",
+  bulkDeleteMixedReceiptPartial:
+    "Deleted {folders}, deleted {trashed}, and kept {kept} at the top level.",
+  bulkDeletedWithFolders: "Deleted {items}.",
   dismiss: "Dismiss",
   retryUpload: "Retry",
   retryAllUploads: "Retry all",
@@ -79,6 +236,7 @@ export const libraryMessages = defineMessages("library", {
   bulkDeletedPartial: "Deleted {succeeded} of {documents}. Failed: {names}.",
   deleteFolderTitle: "Delete folder",
   deleteFolderBody: "Delete <name>{name}</name>? This action cannot be undone.",
+  deleteFolderBodyNonEmpty: "Delete <name>{name}</name>?",
   deleteFolderConfirm: "Delete folder",
 
   // The upload queue and what went wrong in it.
@@ -180,7 +338,9 @@ export const libraryMessages = defineMessages("library", {
   fileName: "File name",
   deleteDocumentTitle: "Delete Document?",
   deleteDocumentBody:
-    "{title} will be deleted from all Rooms and shared locations. It cannot currently be restored from the product.",
+    "{title} will be deleted from all Rooms and shared locations. You can restore it from Trash or empty Trash to free space.",
+  deleteDocumentBodyNonRestorable:
+    "{title} will be removed for everyone in all Rooms and shared locations. Because you don't own this file, you cannot undo this action or restore it from your Trash.",
   copyToMyDocuments: "Copy to My Documents",
   copyToMyDocumentsDescription: "Save an independent copy to My pages",
   destination: "Destination",

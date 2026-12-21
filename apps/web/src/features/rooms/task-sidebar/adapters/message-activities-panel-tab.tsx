@@ -3,11 +3,14 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Activity01Icon,
   ArrowLeft01Icon,
+  Bug01Icon,
   Loading03Icon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
+import { useOptionalDeveloperMode } from "@/features/developer-mode/developer-mode-context";
+import { developerModeMessages } from "@/features/developer-mode/developer-mode.messages";
 import { useT } from "@/i18n/use-translation";
 import { RuntimeHistoryView } from "./runtime-history-view";
 import { extractTurnTelemetry } from "./native-activity-records";
@@ -47,6 +50,7 @@ export function MessageActivitiesPanelTab({
   tenantId: string;
 }) {
   const t = useT();
+  const devMode = useOptionalDeveloperMode();
   const back = backLabel ?? t(m.backToAgentInfo);
   const { client } = useTeamHubRuntime();
   const activities = useQuery({
@@ -81,28 +85,65 @@ export function MessageActivitiesPanelTab({
       !hidden && typeof client.listRoomRuntimePresentationRuns === "function",
     retry: false,
   });
-  const matchedRun = Array.isArray(linkedRuns.data?.items)
-    ? linkedRuns.data.items.at(-1)
-    : undefined;
+  const linkedItems = Array.isArray(linkedRuns.data?.items)
+    ? linkedRuns.data.items
+    : [];
+  // Prefer server-authoritative activity.run_id; while activities are pending,
+  // NEVER bind an unrelated active room run onto this message (P1-4).
+  const authoritativeRunId = activities.data?.run_id;
+  const fallbackCandidateRun = (() => {
+    if (authoritativeRunId || activities.isPending) return undefined;
+    const nonActive = linkedItems.filter((item) => item.status !== "active");
+    if (nonActive.length === 1) return nonActive[0];
+    return undefined;
+  })();
+  const candidateRunForEvents = authoritativeRunId
+    ? (linkedItems.find((item) => item.run_id === authoritativeRunId) ?? {
+        id: authoritativeRunId,
+        run_id: authoritativeRunId,
+        created_at: undefined as string | undefined,
+      })
+    : fallbackCandidateRun;
   const linkedPresentationEvents = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
       tenantId,
       roomId,
-      matchedRun?.id ?? "",
+      candidateRunForEvents?.id ?? "",
     ),
     enabled:
       !hidden &&
-      Boolean(matchedRun?.id) &&
+      Boolean(candidateRunForEvents?.id) &&
       typeof client.api?.GET === "function",
     retry: false,
   });
+  const fallbackEventsVerified = useMemo(() => {
+    if (authoritativeRunId) return true;
+    const items = linkedPresentationEvents.data?.items;
+    if (!Array.isArray(items) || items.length === 0) return false;
+    return items.some(
+      (rec) =>
+        rec.event.type === "presentation.output_created" &&
+        rec.event.output_id === message.id,
+    );
+  }, [authoritativeRunId, linkedPresentationEvents.data?.items, message.id]);
+  const matchedRun = authoritativeRunId
+    ? linkedItems.find((item) => item.run_id === authoritativeRunId)
+    : fallbackEventsVerified
+      ? fallbackCandidateRun
+      : undefined;
+  // Pass runId to Trace Inspector ONLY when confirmed by server activity.run_id
+  // or strictly verified via output_id === message.id (P1-4).
+  const exactTraceRunId =
+    authoritativeRunId ??
+    (fallbackEventsVerified ? fallbackCandidateRun?.run_id : undefined);
   const linkedUsage = useMemo(
     () =>
+      fallbackEventsVerified &&
       Array.isArray(linkedPresentationEvents.data?.items)
         ? latestRuntimeUsageEvent(linkedPresentationEvents.data.items)
         : undefined,
-    [linkedPresentationEvents.data?.items],
+    [fallbackEventsVerified, linkedPresentationEvents.data?.items],
   );
   const loading = activities.isPending;
   const availableRecords =
@@ -171,6 +212,27 @@ export function MessageActivitiesPanelTab({
             </h2>
             <p className="truncate text-xs text-app-muted">{t(m.activity)}</p>
           </div>
+          {devMode?.state.enabled ? (
+            <button
+              aria-label={t(developerModeMessages.inspectTrace)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              onClick={() =>
+                devMode.openTraceTarget({
+                  id: exactTraceRunId ?? message.id,
+                  roomId,
+                  messageId: message.id,
+                  ...(exactTraceRunId ? { runId: exactTraceRunId } : {}),
+                  agentName: message.author.display_name,
+                  createdAt: message.created_at,
+                })
+              }
+              title={t(developerModeMessages.inspectTrace)}
+              type="button"
+            >
+              <Icon icon={Bug01Icon} size={13} />
+              <span>{t(developerModeMessages.viewTraceButton)}</span>
+            </button>
+          ) : null}
           <button
             aria-label={t(m.refreshMessageActivities)}
             className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60"

@@ -192,6 +192,7 @@ components:
         write: { type: boolean }
         manage: { type: boolean }
         delete: { type: boolean }
+        can_restore: { type: boolean }
         duplicate: { type: boolean }
         export: { type: boolean }
         comment: { type: boolean }
@@ -500,6 +501,11 @@ components:
         search_match:
           $ref: "#/components/schemas/DocumentSearchMatch"
           description: Present only in Document search responses; says how the body text took part in the match.
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Approximate current payload size in bytes (current version or native body plus active assets).
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
@@ -826,6 +832,224 @@ components:
           description: Current actor's ordinary access provenance for Shared with me navigation; never an access source itself.
           items:
             $ref: "#/components/schemas/DocumentAccessSourceV2"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Approximate current payload size in bytes (current version or native body plus active assets).
+    DocumentFolderSummary:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          folder_count,
+          document_count,
+          deletable_document_count,
+          total_size_bytes,
+        ]
+      properties:
+        folder_count:
+          type: integer
+          minimum: 0
+        document_count:
+          type: integer
+          minimum: 0
+        deletable_document_count:
+          type: integer
+          minimum: 0
+        total_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+    DocumentFolderDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [deleted_folders, trashed_documents, kept_documents]
+      properties:
+        deleted_folders:
+          type: integer
+          minimum: 0
+        trashed_documents:
+          type: integer
+          minimum: 0
+        kept_documents:
+          type: integer
+          minimum: 0
+        trashed_document_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+    DocumentBatchTrashRequest:
+      type: object
+      additionalProperties: false
+      required: [document_ids]
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+    DocumentBatchTrashFailure:
+      type: object
+      additionalProperties: false
+      required: [document_id, code, message]
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        code:
+          type: string
+          minLength: 1
+          maxLength: 64
+        message:
+          type: string
+          minLength: 1
+          maxLength: 255
+    DocumentBatchTrashResult:
+      type: object
+      additionalProperties: false
+      required: [succeeded, failed]
+      properties:
+        succeeded:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+        failed:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocumentBatchTrashFailure"
+    LibraryTrashDocument:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          title,
+          format,
+          representation_format,
+          owner,
+          size_bytes,
+          trashed_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        format:
+          type: string
+          minLength: 1
+          maxLength: 120
+        representation_format:
+          type: string
+          minLength: 1
+          maxLength: 120
+        owner:
+          $ref: "#/components/schemas/UnifiedDocumentActor"
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trashed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LibraryTrashPage:
+      type: object
+      additionalProperties: false
+      required: [items, total_count, total_size_bytes, snapshot_token, page]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LibraryTrashDocument"
+        total_count:
+          type: integer
+          minimum: 0
+        total_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        logical_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
+        page:
+          $ref: "./common.yaml#/components/schemas/PageMeta"
+    LibraryTrashPurgeTarget:
+      type: object
+      additionalProperties: false
+      required: [document_id, expected_trashed_at]
+      properties:
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        expected_trashed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    LibraryTrashPurgeTargetsRequest:
+      type: object
+      additionalProperties: false
+      required: [targets]
+      properties:
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/LibraryTrashPurgeTarget"
+    LibraryTrashPurgeSelectedRequest:
+      type: object
+      additionalProperties: false
+      required: [document_ids]
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
+    LibraryTrashPurgeAllRequest:
+      type: object
+      additionalProperties: false
+      required: [purge_all, expected_snapshot_token]
+      properties:
+        purge_all:
+          type: boolean
+          const: true
+        expected_snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
+    LibraryTrashPurgeRequest:
+      description: >-
+        Purge either generation-checked trashed Documents (`targets`), a list of
+        trashed Document IDs (`document_ids`), or all confirmed trashed Documents
+        matching `expected_snapshot_token` (`purge_all: true`). The three modes
+        are mutually exclusive.
+      oneOf:
+        - $ref: "#/components/schemas/LibraryTrashPurgeTargetsRequest"
+        - $ref: "#/components/schemas/LibraryTrashPurgeSelectedRequest"
+        - $ref: "#/components/schemas/LibraryTrashPurgeAllRequest"
+    LibraryTrashPurgeResult:
+      type: object
+      additionalProperties: false
+      required: [purged_documents, freed_bytes, skipped_documents]
+      properties:
+        purged_documents:
+          type: integer
+          minimum: 0
+        freed_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        skipped_documents:
+          type: integer
+          minimum: 0
     DocumentPlacementNode:
       oneOf:
         - $ref: "#/components/schemas/DocumentPlacementFolder"

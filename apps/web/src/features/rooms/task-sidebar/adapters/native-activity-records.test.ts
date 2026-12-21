@@ -97,4 +97,58 @@ describe("indexToolCalls", () => {
       indexToolCalls([first, failure, call(2), failedResult(3)]),
     ).toMatchObject([{ record: first, result: failure }]);
   });
+
+  it("isolates identical-input retries and result pairing by distinct authoritative activity_id (P1-2)", () => {
+    const firstCall: TeamHubMessageActivityRecord = {
+      ...call(0),
+      activity_id: "activity-retry-a",
+    };
+    const secondCall: TeamHubMessageActivityRecord = {
+      ...call(1),
+      activity_id: "activity-retry-b",
+    };
+    const secondSuccess: TeamHubMessageActivityRecord = {
+      category: "tool_result",
+      native_type: "response_item.function_call_output",
+      native_record: { payload: { exit_code: 0, output: "check passed" } },
+      ordinal: 2,
+      redacted_fields: [],
+      tool_call_id: "shared",
+      activity_id: "activity-retry-b",
+    };
+    const indexed = indexToolCalls([firstCall, secondCall, secondSuccess]);
+    expect(indexed.map(({ record, result }) => [record, result])).toEqual([
+      [firstCall, undefined],
+      [secondCall, secondSuccess],
+    ]);
+  });
+
+  it("keeps identical complete call-result pairs separate when authoritative activity_ids differ (P1-2)", () => {
+    const firstCall: TeamHubMessageActivityRecord = {
+      ...call(0),
+      activity_id: "activity-fail-1",
+    };
+    const firstFailure: TeamHubMessageActivityRecord = {
+      ...failedResult(1),
+      activity_id: "activity-fail-1",
+    };
+    const secondCall: TeamHubMessageActivityRecord = {
+      ...call(2),
+      activity_id: "activity-fail-2",
+    };
+    const secondFailure: TeamHubMessageActivityRecord = {
+      ...failedResult(3),
+      activity_id: "activity-fail-2",
+    };
+    const indexed = indexToolCalls([
+      firstCall,
+      firstFailure,
+      secondCall,
+      secondFailure,
+    ]);
+    expect(indexed.map(({ record, result }) => [record, result])).toEqual([
+      [firstCall, firstFailure],
+      [secondCall, secondFailure],
+    ]);
+  });
 });

@@ -415,6 +415,9 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Server-authoritative Room Run ID linked to this activity log, when known.
         reason:
           type: string
           minLength: 1
@@ -425,6 +428,8 @@ components:
         truncated:
           type: boolean
           description: True when the response reached the bounded record limit.
+        instructions:
+          $ref: "#/components/schemas/MessageActivityInstructions"
         records:
           type: array
           maxItems: 10000
@@ -433,6 +438,62 @@ components:
             exact tool-call records are returned.
           items:
             $ref: "#/components/schemas/MessageActivityRecord"
+    MessageActivityInstructions:
+      type: object
+      additionalProperties: false
+      required: [status, source, blocks]
+      description: >-
+        Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly
+        requested via include_instructions=true.
+      properties:
+        status:
+          type: string
+          enum: [available, unavailable]
+          x-enum-varnames:
+            - MessageActivityInstructionsStatusAvailable
+            - MessageActivityInstructionsStatusUnavailable
+        source:
+          type: string
+          minLength: 1
+          maxLength: 64
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        truncated:
+          type: boolean
+          description: True when instruction blocks were truncated to stay within the response byte budget.
+        blocks:
+          type: array
+          maxItems: 512
+          items:
+            $ref: "#/components/schemas/MessageActivityInstructionBlock"
+    MessageActivityInstructionBlock:
+      type: object
+      additionalProperties: false
+      required: [record_ordinal, record_type, field, text]
+      properties:
+        record_ordinal:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        record_type:
+          type: string
+          minLength: 1
+          maxLength: 256
+        field:
+          type: string
+          minLength: 1
+          maxLength: 256
+        content_ordinal:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        timestamp:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        text:
+          type: string
+          maxLength: 524288
     MessageActivityRecord:
       type: object
       additionalProperties: false
@@ -478,6 +539,20 @@ components:
           type: string
           minLength: 1
           maxLength: 256
+        activity_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: >-
+            Canonical published runtime presentation activity_id correlated with this native tool record when available.
+        call_activity_ids:
+          type: array
+          maxItems: 256
+          description: >-
+            Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs
+            for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages).
+          items:
+            $ref: "#/components/schemas/MessageActivityCallActivityId"
         tool_name:
           type: string
           minLength: 1
@@ -498,6 +573,22 @@ components:
           maxItems: 1024
           items:
             $ref: "#/components/schemas/MessageActivityRedactedField"
+    MessageActivityCallActivityId:
+      type: object
+      additionalProperties: false
+      required: [call_id, activity_id]
+      description: >-
+        Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime
+        presentation activity ID.
+      properties:
+        call_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        activity_id:
+          type: string
+          minLength: 1
+          maxLength: 256
     MessageActivityRedactedField:
       type: object
       additionalProperties: false

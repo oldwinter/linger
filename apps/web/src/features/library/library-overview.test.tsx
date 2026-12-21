@@ -566,9 +566,11 @@ describe("Library Home", () => {
     const deleteDialog = await screen.findByRole("dialog", {
       name: "Delete folder",
     });
-    fireEvent.click(
-      within(deleteDialog).getByRole("button", { name: "Delete folder" }),
-    );
+    const confirmDeleteBtn = within(deleteDialog).getByRole("button", {
+      name: "Delete folder",
+    });
+    await waitFor(() => expect(confirmDeleteBtn).not.toBeDisabled());
+    fireEvent.click(confirmDeleteBtn);
     await waitFor(() => expect(deleteCalls).toEqual(["folder-archive"]));
   });
 

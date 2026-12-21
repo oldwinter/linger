@@ -24,6 +24,21 @@ export function roomDiagnostic(event: string, fields: Record<string, unknown>) {
   if (roomDiagnosticsEnabled()) console.debug(event, fields);
 }
 
+export function setRoomDiagnosticsEnabled(next: boolean): void {
+  enabled = next;
+  try {
+    const storage =
+      typeof window !== "undefined" ? window.localStorage : undefined;
+    if (next) {
+      storage?.setItem(ROOM_DIAGNOSTICS_STORAGE_KEY, "1");
+    } else {
+      storage?.removeItem(ROOM_DIAGNOSTICS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write failures in private browsing.
+  }
+}
+
 export function setRoomDiagnosticsEnabledForTest(value: boolean | undefined) {
   enabled = value;
 }

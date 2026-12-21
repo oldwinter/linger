@@ -10,6 +10,7 @@ import {
   type DesktopAirgapState,
   type DesktopCoreModulesState,
   type DesktopDeepLinkEvent,
+  type DesktopDeveloperModeState,
   type DesktopDriverInstallState,
   type DesktopGatewayModeState,
   type DesktopInterfaceMode,
@@ -671,6 +672,21 @@ const api: LingerDesktopApi = {
   wrapped: {
     setWallpaper: (request) =>
       ipcRenderer.invoke(WRAPPED_IPC.setWallpaper, request),
+  },
+  developerMode: {
+    getState: () => ipcRenderer.invoke(IPC.developerModeGetState),
+    update: (patch) => ipcRenderer.invoke(IPC.developerModeUpdate, patch),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopDeveloperModeState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.developerModeStateEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.developerModeStateEvent, listener);
+      };
+    },
+    openDevTools: () => ipcRenderer.invoke(IPC.developerModeOpenDevTools),
   },
 };
 

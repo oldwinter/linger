@@ -9857,6 +9857,24 @@ func (e MessageCardKind) Valid() bool {
 	}
 }
 
+// Defines values for MessageActivityInstructionsStatus.
+const (
+	MessageActivityInstructionsStatusAvailable   MessageActivityInstructionsStatus = "available"
+	MessageActivityInstructionsStatusUnavailable MessageActivityInstructionsStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MessageActivityInstructionsStatus enum.
+func (e MessageActivityInstructionsStatus) Valid() bool {
+	switch e {
+	case MessageActivityInstructionsStatusAvailable:
+		return true
+	case MessageActivityInstructionsStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MessageActivityLogStatus.
 const (
 	MessageActivityLogStatusAvailable   MessageActivityLogStatus = "available"
@@ -16649,6 +16667,24 @@ func (e GetLocalComputerPerfRollupParamsWindow) Valid() bool {
 	}
 }
 
+// Defines values for DeleteMySharedDocumentFolderParamsMode.
+const (
+	FolderOnly                DeleteMySharedDocumentFolderParamsMode = "folder_only"
+	IncludeDeletableDocuments DeleteMySharedDocumentFolderParamsMode = "include_deletable_documents"
+)
+
+// Valid indicates whether the value is a known member of the DeleteMySharedDocumentFolderParamsMode enum.
+func (e DeleteMySharedDocumentFolderParamsMode) Valid() bool {
+	switch e {
+	case FolderOnly:
+		return true
+	case IncludeDeletableDocuments:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListPersonalGoalsParamsStatus.
 const (
 	ListPersonalGoalsParamsStatusAchieved ListPersonalGoalsParamsStatus = "achieved"
@@ -21322,11 +21358,14 @@ type Document struct {
 	From            []UnifiedDocumentFrom             `json:"from"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                   Id                    `json:"id"`
-	Owner                UnifiedDocumentActor  `json:"owner"`
-	RepresentationFormat string                `json:"representation_format"`
-	SearchMatch          *DocumentSearchMatch  `json:"search_match,omitempty"`
-	Status               UnifiedDocumentStatus `json:"status"`
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+	SearchMatch          *DocumentSearchMatch `json:"search_match,omitempty"`
+
+	// SizeBytes Approximate current payload size in bytes (current version or native body plus active assets).
+	SizeBytes *int64                `json:"size_bytes,omitempty"`
+	Status    UnifiedDocumentStatus `json:"status"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id     `json:"tenant_id"`
@@ -21475,6 +21514,26 @@ type DocumentAssetUploadRequest struct {
 
 // DocumentAuthorizationModeV2 defines model for DocumentAuthorizationModeV2.
 type DocumentAuthorizationModeV2 string
+
+// DocumentBatchTrashFailure defines model for DocumentBatchTrashFailure.
+type DocumentBatchTrashFailure struct {
+	Code string `json:"code"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Message    string `json:"message"`
+}
+
+// DocumentBatchTrashRequest defines model for DocumentBatchTrashRequest.
+type DocumentBatchTrashRequest struct {
+	DocumentIds []Id `json:"document_ids"`
+}
+
+// DocumentBatchTrashResult defines model for DocumentBatchTrashResult.
+type DocumentBatchTrashResult struct {
+	Failed    []DocumentBatchTrashFailure `json:"failed"`
+	Succeeded []Id                        `json:"succeeded"`
+}
 
 // DocumentComment defines model for DocumentComment.
 type DocumentComment struct {
@@ -21741,6 +21800,22 @@ type DocumentFolderCreateRequest struct {
 	ParentId *Id `json:"parent_id,omitempty"`
 }
 
+// DocumentFolderDeleteResult defines model for DocumentFolderDeleteResult.
+type DocumentFolderDeleteResult struct {
+	DeletedFolders     int   `json:"deleted_folders"`
+	KeptDocuments      int   `json:"kept_documents"`
+	TrashedDocumentIds *[]Id `json:"trashed_document_ids,omitempty"`
+	TrashedDocuments   int   `json:"trashed_documents"`
+}
+
+// DocumentFolderSummary defines model for DocumentFolderSummary.
+type DocumentFolderSummary struct {
+	DeletableDocumentCount int   `json:"deletable_document_count"`
+	DocumentCount          int   `json:"document_count"`
+	FolderCount            int   `json:"folder_count"`
+	TotalSizeBytes         int64 `json:"total_size_bytes"`
+}
+
 // DocumentHistoryCheckpoint defines model for DocumentHistoryCheckpoint.
 type DocumentHistoryCheckpoint struct {
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -21982,11 +22057,14 @@ type DocumentTreeSummary struct {
 	Format               string                      `json:"format"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	Id                   Id                    `json:"id"`
-	Owner                UnifiedDocumentActor  `json:"owner"`
-	RepresentationFormat string                `json:"representation_format"`
-	Status               UnifiedDocumentStatus `json:"status"`
-	Title                string                `json:"title"`
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+
+	// SizeBytes Approximate current payload size in bytes (current version or native body plus active assets).
+	SizeBytes *int64                `json:"size_bytes,omitempty"`
+	Status    UnifiedDocumentStatus `json:"status"`
+	Title     string                `json:"title"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -24611,6 +24689,68 @@ type LatestMessageSummary struct {
 
 	// RoomSeq Monotonically increasing sequence allocated within one Room.
 	RoomSeq RoomSeq `json:"room_seq"`
+}
+
+// LibraryTrashDocument defines model for LibraryTrashDocument.
+type LibraryTrashDocument struct {
+	Format string `json:"format"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                   Id                   `json:"id"`
+	Owner                UnifiedDocumentActor `json:"owner"`
+	RepresentationFormat string               `json:"representation_format"`
+	SizeBytes            int64                `json:"size_bytes"`
+	Title                string               `json:"title"`
+
+	// TrashedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	TrashedAt Timestamp `json:"trashed_at"`
+}
+
+// LibraryTrashPage defines model for LibraryTrashPage.
+type LibraryTrashPage struct {
+	Items            []LibraryTrashDocument `json:"items"`
+	LogicalSizeBytes *int64                 `json:"logical_size_bytes,omitempty"`
+	Page             PageMeta               `json:"page"`
+	SnapshotToken    string                 `json:"snapshot_token"`
+	TotalCount       int                    `json:"total_count"`
+	TotalSizeBytes   int64                  `json:"total_size_bytes"`
+}
+
+// LibraryTrashPurgeAllRequest defines model for LibraryTrashPurgeAllRequest.
+type LibraryTrashPurgeAllRequest struct {
+	ExpectedSnapshotToken string `json:"expected_snapshot_token"`
+	PurgeAll              bool   `json:"purge_all"`
+}
+
+// LibraryTrashPurgeRequest Purge either generation-checked trashed Documents (`targets`), a list of trashed Document IDs (`document_ids`), or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The three modes are mutually exclusive.
+type LibraryTrashPurgeRequest struct {
+	union json.RawMessage
+}
+
+// LibraryTrashPurgeResult defines model for LibraryTrashPurgeResult.
+type LibraryTrashPurgeResult struct {
+	FreedBytes       int64 `json:"freed_bytes"`
+	PurgedDocuments  int   `json:"purged_documents"`
+	SkippedDocuments int   `json:"skipped_documents"`
+}
+
+// LibraryTrashPurgeSelectedRequest defines model for LibraryTrashPurgeSelectedRequest.
+type LibraryTrashPurgeSelectedRequest struct {
+	DocumentIds []Id `json:"document_ids"`
+}
+
+// LibraryTrashPurgeTarget defines model for LibraryTrashPurgeTarget.
+type LibraryTrashPurgeTarget struct {
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// ExpectedTrashedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpectedTrashedAt Timestamp `json:"expected_trashed_at"`
+}
+
+// LibraryTrashPurgeTargetsRequest defines model for LibraryTrashPurgeTargetsRequest.
+type LibraryTrashPurgeTargetsRequest struct {
+	Targets []LibraryTrashPurgeTarget `json:"targets"`
 }
 
 // LifeAlchemyOverviewResponse defines model for LifeAlchemyOverviewResponse.
@@ -27995,16 +28135,54 @@ type Message struct {
 // MessageCardKind Present only with card_title. profile marks the Agent's delivery of the Human's Personal Profile; Web shows the Wiki Profile entry only for it.
 type MessageCardKind string
 
+// MessageActivityCallActivityId Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime presentation activity ID.
+type MessageActivityCallActivityId struct {
+	ActivityId string `json:"activity_id"`
+	CallId     string `json:"call_id"`
+}
+
+// MessageActivityInstructionBlock defines model for MessageActivityInstructionBlock.
+type MessageActivityInstructionBlock struct {
+	ContentOrdinal *int   `json:"content_ordinal,omitempty"`
+	Field          string `json:"field"`
+	RecordOrdinal  int    `json:"record_ordinal"`
+	RecordType     string `json:"record_type"`
+	Text           string `json:"text"`
+
+	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
+	Timestamp *Timestamp `json:"timestamp,omitempty"`
+}
+
+// MessageActivityInstructions Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true.
+type MessageActivityInstructions struct {
+	Blocks []MessageActivityInstructionBlock `json:"blocks"`
+	Reason *string                           `json:"reason,omitempty"`
+	Source string                            `json:"source"`
+	Status MessageActivityInstructionsStatus `json:"status"`
+
+	// Truncated True when instruction blocks were truncated to stay within the response byte budget.
+	Truncated *bool `json:"truncated,omitempty"`
+}
+
+// MessageActivityInstructionsStatus defines model for MessageActivityInstructions.Status.
+type MessageActivityInstructionsStatus string
+
 // MessageActivityLog defines model for MessageActivityLog.
 type MessageActivityLog struct {
 	// HasNativeTurn True when Activity identity resolved a Provider-native turn.
-	HasNativeTurn bool    `json:"has_native_turn"`
-	ProviderKind  string  `json:"provider_kind"`
-	Reason        *string `json:"reason,omitempty"`
+	HasNativeTurn bool `json:"has_native_turn"`
+
+	// Instructions Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true.
+	Instructions *MessageActivityInstructions `json:"instructions,omitempty"`
+	ProviderKind string                       `json:"provider_kind"`
+	Reason       *string                      `json:"reason,omitempty"`
 
 	// Records Sanitized Provider-native records for the exact turn. When the Provider omits native turn identity, only exact tool-call records are returned.
-	Records []MessageActivityRecord  `json:"records"`
-	Status  MessageActivityLogStatus `json:"status"`
+	Records []MessageActivityRecord `json:"records"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  *Id                      `json:"run_id,omitempty"`
+	Status MessageActivityLogStatus `json:"status"`
 
 	// Truncated True when the response reached the bounded record limit.
 	Truncated bool `json:"truncated"`
@@ -28015,13 +28193,18 @@ type MessageActivityLogStatus string
 
 // MessageActivityRecord defines model for MessageActivityRecord.
 type MessageActivityRecord struct {
-	Category       MessageActivityRecordCategory  `json:"category"`
-	NativeRecord   map[string]interface{}         `json:"native_record"`
-	NativeType     string                         `json:"native_type"`
-	Ordinal        int                            `json:"ordinal"`
-	Phase          *string                        `json:"phase,omitempty"`
-	RedactedFields []MessageActivityRedactedField `json:"redacted_fields"`
-	Role           *string                        `json:"role,omitempty"`
+	// ActivityId Canonical published runtime presentation activity_id correlated with this native tool record when available.
+	ActivityId *string `json:"activity_id,omitempty"`
+
+	// CallActivityIds Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages).
+	CallActivityIds *[]MessageActivityCallActivityId `json:"call_activity_ids,omitempty"`
+	Category        MessageActivityRecordCategory    `json:"category"`
+	NativeRecord    map[string]interface{}           `json:"native_record"`
+	NativeType      string                           `json:"native_type"`
+	Ordinal         int                              `json:"ordinal"`
+	Phase           *string                          `json:"phase,omitempty"`
+	RedactedFields  []MessageActivityRedactedField   `json:"redacted_fields"`
+	Role            *string                          `json:"role,omitempty"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 	Timestamp  *Timestamp `json:"timestamp,omitempty"`
@@ -34298,14 +34481,15 @@ type UnifiedDocumentActor = ActorRef
 
 // UnifiedDocumentCapabilities defines model for UnifiedDocumentCapabilities.
 type UnifiedDocumentCapabilities struct {
-	Comment      bool `json:"comment"`
-	Delete       bool `json:"delete"`
-	Duplicate    bool `json:"duplicate"`
-	Export       bool `json:"export"`
-	Manage       bool `json:"manage"`
-	Read         bool `json:"read"`
-	UseAsContext bool `json:"use_as_context"`
-	Write        bool `json:"write"`
+	CanRestore   *bool `json:"can_restore,omitempty"`
+	Comment      bool  `json:"comment"`
+	Delete       bool  `json:"delete"`
+	Duplicate    bool  `json:"duplicate"`
+	Export       bool  `json:"export"`
+	Manage       bool  `json:"manage"`
+	Read         bool  `json:"read"`
+	UseAsContext bool  `json:"use_as_context"`
+	Write        bool  `json:"write"`
 }
 
 // UnifiedDocumentFrom defines model for UnifiedDocumentFrom.
@@ -37135,6 +37319,12 @@ type CreateMessageParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetMessageActivitiesParams defines parameters for GetMessageActivities.
+type GetMessageActivitiesParams struct {
+	// IncludeInstructions When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection.
+	IncludeInstructions *bool `form:"include_instructions,omitempty" json:"include_instructions,omitempty"`
+}
+
 // ForwardRoomMessageParams defines parameters for ForwardRoomMessage.
 type ForwardRoomMessageParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -37153,6 +37343,12 @@ type NotifyRoomPresenceJSONBodyIntent string
 type ListRoomRoutinesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetRunActivitiesParams defines parameters for GetRunActivities.
+type GetRunActivitiesParams struct {
+	// IncludeInstructions When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection.
+	IncludeInstructions *bool `form:"include_instructions,omitempty" json:"include_instructions,omitempty"`
 }
 
 // ListRoomRuntimePresentationEventsParams defines parameters for ListRoomRuntimePresentationEvents.
@@ -37449,6 +37645,12 @@ type GetNeedsYouInboxParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListLibraryTrashDocumentsParams defines parameters for ListLibraryTrashDocuments.
+type ListLibraryTrashDocumentsParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetLifeAlchemyOverviewParams defines parameters for GetLifeAlchemyOverview.
 type GetLifeAlchemyOverviewParams struct {
 	Redact *bool   `form:"redact,omitempty" json:"redact,omitempty"`
@@ -37495,6 +37697,11 @@ type GetLocalComputerPerfRollupParams struct {
 // GetLocalComputerPerfRollupParamsWindow defines parameters for GetLocalComputerPerfRollup.
 type GetLocalComputerPerfRollupParamsWindow string
 
+// DeleteTenantMyDocumentFolderParams defines parameters for DeleteTenantMyDocumentFolder.
+type DeleteTenantMyDocumentFolderParams struct {
+	Recursive *bool `form:"recursive,omitempty" json:"recursive,omitempty"`
+}
+
 // ListPocketNotesParams defines parameters for ListPocketNotes.
 type ListPocketNotesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -37506,6 +37713,15 @@ type PutTodayPocketNoteParams struct {
 	// ExpectedDate Only write if this is still the TeamHub calendar day. A mismatch returns 409 POCKET_NOTE_CONFLICT without changing any page.
 	ExpectedDate *PocketNoteDate `form:"expected_date,omitempty" json:"expected_date,omitempty"`
 }
+
+// DeleteMySharedDocumentFolderParams defines parameters for DeleteMySharedDocumentFolder.
+type DeleteMySharedDocumentFolderParams struct {
+	Recursive *bool                                   `form:"recursive,omitempty" json:"recursive,omitempty"`
+	Mode      *DeleteMySharedDocumentFolderParamsMode `form:"mode,omitempty" json:"mode,omitempty"`
+}
+
+// DeleteMySharedDocumentFolderParamsMode defines parameters for DeleteMySharedDocumentFolder.
+type DeleteMySharedDocumentFolderParamsMode string
 
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
@@ -38010,6 +38226,9 @@ type DeleteRoomDocumentCommentJSONRequestBody = DocumentCommentVersionRequest
 // UpdateRoomDocumentCommentJSONRequestBody defines body for UpdateRoomDocumentComment for application/json ContentType.
 type UpdateRoomDocumentCommentJSONRequestBody = DocumentCommentUpdateRequest
 
+// BatchTrashDocumentsJSONRequestBody defines body for BatchTrashDocuments for application/json ContentType.
+type BatchTrashDocumentsJSONRequestBody = DocumentBatchTrashRequest
+
 // UpdateDocumentMetadataJSONRequestBody defines body for UpdateDocumentMetadata for application/json ContentType.
 type UpdateDocumentMetadataJSONRequestBody = DocumentMetadataUpdateRequest
 
@@ -38426,6 +38645,9 @@ type SnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxSnoozeRequest
 
 // UnsnoozeNeedsYouInboxItemJSONRequestBody defines body for UnsnoozeNeedsYouInboxItem for application/json ContentType.
 type UnsnoozeNeedsYouInboxItemJSONRequestBody = NeedsYouInboxUnsnoozeRequest
+
+// PurgeLibraryTrashDocumentsJSONRequestBody defines body for PurgeLibraryTrashDocuments for application/json ContentType.
+type PurgeLibraryTrashDocumentsJSONRequestBody = LibraryTrashPurgeRequest
 
 // RecordLifeAlchemyFlashbackActionJSONRequestBody defines body for RecordLifeAlchemyFlashbackAction for application/json ContentType.
 type RecordLifeAlchemyFlashbackActionJSONRequestBody = LifeFlashbackActionRequest
@@ -41833,6 +42055,94 @@ func (t DocumentPlacementNode) MarshalJSON() ([]byte, error) {
 }
 
 func (t *DocumentPlacementNode) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsLibraryTrashPurgeTargetsRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeTargetsRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeTargetsRequest() (LibraryTrashPurgeTargetsRequest, error) {
+	var body LibraryTrashPurgeTargetsRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeTargetsRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeTargetsRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeTargetsRequest(v LibraryTrashPurgeTargetsRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeTargetsRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeTargetsRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeTargetsRequest(v LibraryTrashPurgeTargetsRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsLibraryTrashPurgeSelectedRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeSelectedRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeSelectedRequest() (LibraryTrashPurgeSelectedRequest, error) {
+	var body LibraryTrashPurgeSelectedRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeSelectedRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeSelectedRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeSelectedRequest(v LibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeSelectedRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeSelectedRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeSelectedRequest(v LibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsLibraryTrashPurgeAllRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeAllRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeAllRequest() (LibraryTrashPurgeAllRequest, error) {
+	var body LibraryTrashPurgeAllRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeAllRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeAllRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeAllRequest(v LibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeAllRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeAllRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeAllRequest(v LibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t LibraryTrashPurgeRequest) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *LibraryTrashPurgeRequest) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

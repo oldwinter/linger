@@ -1,6 +1,7 @@
 import {
   ArrowLeft01Icon,
   ArrowRight01Icon,
+  Delete02Icon,
   FileAddIcon,
   FileImportIcon,
   Loading03Icon,
@@ -26,6 +27,7 @@ import {
 } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
+import { formatBytes } from "@/lib/format-bytes";
 
 import { documentFileName } from "./document-display-name";
 import {
@@ -258,18 +260,22 @@ export function LibraryDocumentResults({
   error,
   examples,
   folderActions,
+  folderSizesById,
   folders,
   isFiltered = false,
   onClearFilters,
   onCopy,
+  onQuickDelete,
   trailing,
   onOpenFolder,
+  onToggleFolderSelected,
   onToggleSelected,
   documentActions,
   pending,
   pendingUploads,
   section,
   selectedDocumentIds,
+  selectedFolderIds,
   tenantId,
 }: {
   activeView: { empty: string; label: string };
@@ -279,12 +285,15 @@ export function LibraryDocumentResults({
   /** Shown in place of the empty message when there is nothing at all. */
   examples?: ReactNode;
   folderActions?: LibraryFolderRowActions;
+  folderSizesById?: ReadonlyMap<string, number>;
   folders: readonly LibraryFolder[];
   isFiltered?: boolean;
   onClearFilters?: () => void;
   onCopy: (document: LibraryRowDocument) => void;
   onOpenFolder: (folderId: string) => void;
-  onToggleSelected?: (documentId: string) => void;
+  onQuickDelete?: (document: TeamHubDocumentTreeSummary) => void;
+  onToggleFolderSelected?: (folderId: string, shiftKey: boolean) => void;
+  onToggleSelected?: (documentId: string, shiftKey: boolean) => void;
   documentActions: (
     document: TeamHubDocumentTreeSummary,
   ) => RoomDocumentMenuActions;
@@ -292,6 +301,7 @@ export function LibraryDocumentResults({
   pendingUploads: readonly PendingDocumentUpload[];
   section: LibrarySection;
   selectedDocumentIds?: ReadonlySet<string>;
+  selectedFolderIds?: ReadonlySet<string>;
   tenantId: string;
   /** Rows after the listing, kept below every Document. */
   trailing?: ReactNode;
@@ -369,9 +379,12 @@ export function LibraryDocumentResults({
           actions={folderActions}
           editedInline={own}
           folder={folder}
+          folderSizeBytes={folderSizesById?.get(folder.id)}
           hasSelectionColumn={Boolean(onToggleSelected)}
           key={folder.id}
           onOpen={onOpenFolder}
+          onToggleSelected={onToggleFolderSelected}
+          selected={selectedFolderIds?.has(folder.id) ?? false}
         />
       ))}
       {pendingUploads.map((upload) => (
@@ -403,34 +416,48 @@ export function LibraryDocumentResults({
           ) : null}
         </div>
       ))}
-      {documents.map((document) => (
-        <DocumentRow
-          context={
-            own
-              ? t(m.lastEdited, {
-                  time: formatUpdatedAt(
-                    document.updated_at,
-                    undefined,
-                    translation,
-                  ),
-                })
-              : documentContext(document, showUnlinked, t)
-          }
-          editedInline={own}
-          document={document}
-          key={document.id}
-          actions={documentActions(document)}
-          onCopyToMyDocuments={
-            section === "shared-with-me" &&
-            Boolean(document.capabilities?.duplicate)
-              ? () => onCopy(document)
-              : undefined
-          }
-          onToggleSelected={onToggleSelected}
-          selected={selectedDocumentIds?.has(document.id) ?? false}
-          tenantId={tenantId}
-        />
-      ))}
+      {documents.map((document) => {
+        const sizeLabel =
+          typeof document.size_bytes === "number" && document.size_bytes > 0
+            ? formatBytes(document.size_bytes)
+            : null;
+        const ownedSubtitle = sizeLabel
+          ? `${sizeLabel} · ${t(m.lastEdited, {
+              time: formatUpdatedAt(
+                document.updated_at,
+                undefined,
+                translation,
+              ),
+            })}`
+          : t(m.lastEdited, {
+              time: formatUpdatedAt(
+                document.updated_at,
+                undefined,
+                translation,
+              ),
+            });
+        return (
+          <DocumentRow
+            context={
+              own ? ownedSubtitle : documentContext(document, showUnlinked, t)
+            }
+            editedInline={own}
+            document={document}
+            key={document.id}
+            actions={documentActions(document)}
+            onCopyToMyDocuments={
+              section === "shared-with-me" &&
+              Boolean(document.capabilities?.duplicate)
+                ? () => onCopy(document)
+                : undefined
+            }
+            onQuickDelete={onQuickDelete}
+            onToggleSelected={onToggleSelected}
+            selected={selectedDocumentIds?.has(document.id) ?? false}
+            tenantId={tenantId}
+          />
+        );
+      })}
       {trailing}
     </div>
   );
@@ -449,6 +476,7 @@ function DocumentRow({
   editedInline,
   actions,
   onCopyToMyDocuments,
+  onQuickDelete,
   onToggleSelected,
   selected,
   tenantId,
@@ -458,11 +486,13 @@ function DocumentRow({
   document: LibraryRowDocument;
   actions: RoomDocumentMenuActions;
   onCopyToMyDocuments?: () => void;
-  onToggleSelected?: (documentId: string) => void;
+  onQuickDelete?: (document: TeamHubDocumentTreeSummary) => void;
+  onToggleSelected?: (documentId: string, shiftKey: boolean) => void;
   selected: boolean;
   tenantId: string;
 }) {
   const t = useT();
+  const shiftRef = useRef(false);
   const fileName = documentFileName(document);
   return (
     <div className="workspace-file-row">
@@ -472,7 +502,10 @@ function DocumentRow({
             aria-label={t(m.selectFile, { fileName })}
             checked={selected}
             className="size-4 shrink-0 accent-primary"
-            onChange={() => onToggleSelected(document.id)}
+            onChange={() => onToggleSelected(document.id, shiftRef.current)}
+            onClick={(event) => {
+              shiftRef.current = event.shiftKey;
+            }}
             type="checkbox"
           />
           <Link
@@ -505,11 +538,26 @@ function DocumentRow({
         </Link>
       )}
       {editedInline ? null : <WorkspaceFileMetadata document={document} />}
-      <DocumentActionsMenu
-        actions={{ ...actions, onCopyToMyDocuments }}
-        buttonClassName="workspace-file-action size-9! sm:size-8!"
-        label={t(m.actionsFor, { name: document.title })}
-      />
+      <div className="workspace-file-row-actions">
+        {actions.canDelete && onQuickDelete ? (
+          <button
+            aria-label={t(m.quickDeleteFile, { name: fileName })}
+            className="workspace-file-action workspace-file-quick-delete size-9! sm:size-8!"
+            data-voice-risk="never"
+            disabled={actions.busy}
+            onClick={() => onQuickDelete(document)}
+            title={t(m.moveToTrash)}
+            type="button"
+          >
+            <Icon icon={Delete02Icon} size={14} />
+          </button>
+        ) : null}
+        <DocumentActionsMenu
+          actions={{ ...actions, onCopyToMyDocuments }}
+          buttonClassName="workspace-file-action size-9! sm:size-8!"
+          label={t(m.actionsFor, { name: document.title })}
+        />
+      </div>
     </div>
   );
 }
@@ -521,6 +569,10 @@ function WorkspaceFileMetadata({
 }) {
   const translation = useTranslation();
   const owner = document.owner;
+  const sizeLabel =
+    typeof document.size_bytes === "number" && document.size_bytes > 0
+      ? formatBytes(document.size_bytes)
+      : "";
   return (
     <div className="workspace-file-metadata">
       {owner ? (
@@ -537,7 +589,10 @@ function WorkspaceFileMetadata({
           />
           <span>{owner.display_name}</span>
         </span>
-      ) : null}
+      ) : (
+        <span aria-hidden="true" />
+      )}
+      <span className="workspace-file-size">{sizeLabel}</span>
       <time
         className="tabular-nums"
         dateTime={document.updated_at}

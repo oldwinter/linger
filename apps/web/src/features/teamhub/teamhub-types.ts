@@ -69,6 +69,10 @@ export type TeamHubRoomRunUsageSummary =
   components["schemas"]["RoomRunUsageSummary"];
 export type TeamHubCreatableAgentType =
   components["schemas"]["CreatableAgentType"];
+export type TeamHubMessageActivityLog =
+  components["schemas"]["MessageActivityLog"];
+export type TeamHubMessageActivityInstructions =
+  components["schemas"]["MessageActivityInstructions"];
 export type TeamHubMessageActivityRecord =
   components["schemas"]["MessageActivityRecord"];
 export type TeamHubAnotherMe = components["schemas"]["AnotherMe"];
@@ -202,6 +206,17 @@ export type TeamHubDocumentPlacementNode =
   components["schemas"]["DocumentPlacementNode"];
 export type TeamHubDocumentTreeSummary =
   components["schemas"]["DocumentTreeSummary"];
+export type TeamHubDocumentFolderSummary =
+  components["schemas"]["DocumentFolderSummary"];
+export type TeamHubDocumentFolderDeleteResult =
+  components["schemas"]["DocumentFolderDeleteResult"];
+export type TeamHubDocumentBatchTrashResult =
+  components["schemas"]["DocumentBatchTrashResult"];
+export type TeamHubLibraryTrashDocument =
+  components["schemas"]["LibraryTrashDocument"];
+export type TeamHubLibraryTrashPage = components["schemas"]["LibraryTrashPage"];
+export type TeamHubLibraryTrashPurgeResult =
+  components["schemas"]["LibraryTrashPurgeResult"];
 export type TeamHubVoiceSession = components["schemas"]["VoiceSession"];
 export type TeamHubVoiceMediaPolicy = components["schemas"]["VoiceMediaPolicy"];
 export type TeamHubVoiceSpeechProvider =

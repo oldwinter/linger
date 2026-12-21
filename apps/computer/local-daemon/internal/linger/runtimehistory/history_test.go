@@ -323,3 +323,118 @@ func record(recordType, payloadType string, fields map[string]any) map[string]an
 	}
 	return map[string]any{"timestamp": "2026-08-24T12:00:01Z", "type": recordType, "payload": payload}
 }
+
+func TestSanitizeStringRedactsFullHeadersLegacyFragmentsAndJSONCredentials(t *testing.T) {
+	input := strings.Join([]string{
+		"Authorization: Basic dXNlcjpzZWNyZXQ=",
+		"Proxy-Authorization: Basic cHJveHk6c2VjcmV0",
+		`API_KEY="DEMO_DAEMON_KEY"`,
+		`SECRET='DEMO_DAEMON_SINGLE'`,
+		"Cookie: a=1; session=secretCookieTwo; csrf=secretCookieThree",
+		"Set-Cookie: sid=topSecretFour; HttpOnly; Path=/",
+		"Authorization=[REDACTED] legacyBasicTail999",
+		"Cookie=[REDACTED]; b=legacyCookieTail888",
+		`prefix {"set-cookie":["a=daemonMultiA; HttpOnly","b=daemonMultiB"],"safe":"preserve"}`,
+		`embedded json: {"authorization":"Bearer jsonBearer777","cookie":"x=1; y=jsonCookie666","api_key":"jsonKey555","th_svc_dynKeyDaemon":"dynValDaemon"}`,
+	}, "\n")
+
+	var redactions []RedactedField
+	got := sanitizeStringWithRoots(input, nil, "/instructions/0", &redactions)
+	for _, secret := range []string{
+		"dXNlcjpzZWNyZXQ=",
+		"cHJveHk6c2VjcmV0",
+		"DEMO_DAEMON_KEY",
+		"DEMO_DAEMON_SINGLE",
+		"secretCookieTwo",
+		"secretCookieThree",
+		"topSecretFour",
+		"legacyBasicTail999",
+		"legacyCookieTail888",
+		"daemonMultiA",
+		"daemonMultiB",
+		"jsonBearer777",
+		"jsonCookie666",
+		"jsonKey555",
+		"th_svc_dynKeyDaemon",
+		"dynValDaemon",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("leaked secret %q in daemon sanitized output: %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, `"safe":"preserve"`) {
+		t.Fatalf("expected non-secret JSON field to be preserved: %s", got)
+	}
+
+	// Truncated / unclosed sensitive payloads must fail closed.
+	for _, tc := range []struct {
+		raw       string
+		forbidden []string
+	}{
+		{`truncated cookie: {"cookie": "sid=unclosedDaemonCookie`, []string{"unclosedDaemonCookie"}},
+		{`truncated tokens: {"tokens": ["unclosedDaemonTok1", "unclosedDaemonTok2`, []string{"unclosedDaemonTok1", "unclosedDaemonTok2"}},
+		{`API_KEY="unclosedDaemonEnv`, []string{"unclosedDaemonEnv"}},
+	} {
+		out := sanitizeStringWithRoots(tc.raw, nil, "/payload/text", &redactions)
+		for _, secret := range tc.forbidden {
+			if strings.Contains(out, secret) {
+				t.Fatalf("leaked truncated secret %q in daemon output: %s", secret, out)
+			}
+		}
+	}
+
+	// Standalone JSON string input is also redacted structurally including dynamic secret keys.
+	jsonOnly := `{"authorization":"Basic am9objpzZWNyZXQ=","cookie":"a=1; b=2","th_svc_topLevelKey":"topVal","safe":"ok"}`
+	gotJSON := sanitizeStringWithRoots(jsonOnly, nil, "/payload/arguments", &redactions)
+	for _, forbidden := range []string{"am9objpzZWNyZXQ=", "a=1", "th_svc_topLevelKey", "topVal"} {
+		if strings.Contains(gotJSON, forbidden) {
+			t.Fatalf("leaked %q in standalone JSON string: %s", forbidden, gotJSON)
+		}
+	}
+	if !strings.Contains(gotJSON, `"safe":"ok"`) {
+		t.Fatalf("expected non-secret JSON field to be preserved: %s", gotJSON)
+	}
+
+	// Top-level native JSON record with dynamic secret key must scrub both key and manifest path.
+	var topRedactions []RedactedField
+	sanitizedObj := sanitizeWithRoots(map[string]any{
+		"th_svc_nativeDynKey": "nativeDynVal",
+		"safe":                "kept",
+	}, nil, "", false, false, 0, &topRedactions)
+	encodedObj, _ := json.Marshal(struct {
+		Record     any             `json:"record"`
+		Redactions []RedactedField `json:"redactions"`
+	}{sanitizedObj, topRedactions})
+	if strings.Contains(string(encodedObj), "th_svc_nativeDynKey") || strings.Contains(string(encodedObj), "nativeDynVal") {
+		t.Fatalf("leaked dynamic key in native record or redaction manifest: %s", string(encodedObj))
+	}
+
+	// P1-4: 64 KiB deeply nested arrays scan strictly linearly with zero leakage,
+	// and malformed outer wrappers still fall back to nested valid JSON objects.
+	deepEmpty := strings.Repeat("[", 32768) + strings.Repeat("]", 32768)
+	deepWithJSON := "log: " + strings.Repeat("[", 16384) + `{"cookie":"deepDaemonCookie","safe":"ok"}` + strings.Repeat("]", 16384)
+	brokenOuter := `log: {"outer": broken_unquoted, "nested": {"cookie":"nestedDaemonCookie","th_svc_innerD":"innerValD","safe":"kept"}}`
+	started := time.Now()
+	_ = sanitizeStringWithRoots(deepEmpty, nil, "/payload/deep1", &redactions)
+	gotDeep := sanitizeStringWithRoots(deepWithJSON, nil, "/payload/deep2", &redactions)
+	gotBroken := sanitizeStringWithRoots(brokenOuter, nil, "/payload/deep3", &redactions)
+	elapsed := time.Since(started)
+	// Generous ceiling accommodates -race overhead on shared CI runners while catching O(n^2).
+	if elapsed > 5*time.Second {
+		t.Fatalf("deep nested array scan took %v, expected linear <5s", elapsed)
+	}
+	if strings.Contains(gotDeep, "deepDaemonCookie") {
+		t.Fatalf("leaked secret inside deeply nested array")
+	}
+	if !strings.Contains(gotDeep, `"safe":"ok"`) {
+		t.Fatalf("expected non-secret JSON field preserved inside deeply nested array")
+	}
+	for _, forbidden := range []string{"nestedDaemonCookie", "th_svc_innerD", "innerValD"} {
+		if strings.Contains(gotBroken, forbidden) {
+			t.Fatalf("leaked %q inside nested JSON under broken outer wrapper: %s", forbidden, gotBroken)
+		}
+	}
+	if !strings.Contains(gotBroken, `"safe":"kept"`) {
+		t.Fatalf("expected non-secret nested JSON field preserved: %s", gotBroken)
+	}
+}

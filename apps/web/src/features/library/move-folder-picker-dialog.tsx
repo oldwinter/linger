@@ -27,6 +27,7 @@ export function MoveFolderPickerDialog({
   currentParentId,
   disabledFolderIds = new Set<string>(),
   folders,
+  hasMixedParents = false,
   label,
   onCancel,
   onMove,
@@ -35,6 +36,8 @@ export function MoveFolderPickerDialog({
   currentParentId?: string;
   disabledFolderIds?: ReadonlySet<string>;
   folders: MoveFolder[];
+  /** When true, selected items span multiple parents so every destination (including root) is selectable. */
+  hasMixedParents?: boolean;
   /** The name of what moves; without one the title says "document". */
   label: string | undefined;
   onCancel: () => void;
@@ -46,8 +49,10 @@ export function MoveFolderPickerDialog({
     () => folders.filter((folder) => !disabledFolderIds.has(folder.id)),
     [disabledFolderIds, folders],
   );
-  const currentTargetId = currentParentId ?? rootId;
-  const [targetId, setTargetId] = useState(currentTargetId);
+  const currentTargetId = hasMixedParents
+    ? undefined
+    : (currentParentId ?? rootId);
+  const [targetId, setTargetId] = useState(currentTargetId ?? rootId);
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(() =>
     expandedCurrentPath(availableFolders, currentParentId),
@@ -97,7 +102,9 @@ export function MoveFolderPickerDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
-            disabled={targetId === currentTargetId}
+            disabled={
+              currentTargetId !== undefined && targetId === currentTargetId
+            }
             onClick={() => onMove(targetId)}
             tone="primary"
           >
@@ -193,7 +200,7 @@ function FolderTreeLevel({
   targetId,
 }: {
   childrenByParent: ReadonlyMap<string, MoveFolder[]>;
-  currentTargetId: string;
+  currentTargetId: string | undefined;
   expanded: ReadonlySet<string>;
   level: number;
   onSelect: (folderId: string) => void;
@@ -313,7 +320,7 @@ function FolderSearchResults({
   pathsById,
   targetId,
 }: {
-  currentTargetId: string;
+  currentTargetId: string | undefined;
   folders: MoveFolder[];
   onSelect: (folderId: string) => void;
   pathsById: ReadonlyMap<string, string>;

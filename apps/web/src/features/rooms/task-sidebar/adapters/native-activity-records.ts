@@ -116,6 +116,47 @@ function contentBlockCategory(type: unknown): HistoryCategory | undefined {
   }
 }
 
+function buildCallActivityQueues(
+  record: TeamHubMessageActivityRecord,
+): Map<string, string[]> {
+  const queues = new Map<string, string[]>();
+  const correlations = record.call_activity_ids;
+  if (!Array.isArray(correlations) || correlations.length === 0) {
+    return queues;
+  }
+  for (const item of correlations) {
+    if (!item?.call_id || !item?.activity_id) continue;
+    const list = queues.get(item.call_id);
+    if (list) {
+      list.push(item.activity_id);
+    } else {
+      queues.set(item.call_id, [item.activity_id]);
+    }
+  }
+  return queues;
+}
+
+function takeCorrelatedActivityId(
+  record: TeamHubMessageActivityRecord,
+  callId: string | undefined,
+  queues: Map<string, string[]>,
+): string | undefined {
+  if (callId) {
+    const queue = queues.get(callId);
+    if (queue && queue.length > 0) {
+      return queue.shift();
+    }
+  }
+  if (
+    (!record.call_activity_ids || record.call_activity_ids.length === 0) &&
+    callId &&
+    callId === record.tool_call_id
+  ) {
+    return record.activity_id;
+  }
+  return undefined;
+}
+
 function contentBlockRecords(
   record: TeamHubMessageActivityRecord,
 ): TeamHubMessageActivityRecord[] {
@@ -128,17 +169,28 @@ function contentBlockRecords(
   const blocks = messageContentBlocks(record);
   if (!blocks) return [record];
   const message = asObject(native!.message)!;
+  const activityQueues = buildCallActivityQueues(record);
   return blocks.flatMap((block) => {
     const category = contentBlockCategory(block.type);
     if (!category) return [];
-    const callId = stringValue(
-      category === "tool_result" ? (block.tool_use_id ?? block.id) : block.id,
-    );
+    const isToolBlock = category === "tool_call" || category === "tool_result";
+    const callId = isToolBlock
+      ? stringValue(
+          category === "tool_result"
+            ? (block.tool_use_id ?? block.id)
+            : block.id,
+        )
+      : undefined;
+    const blockActivityId = isToolBlock
+      ? takeCorrelatedActivityId(record, callId, activityQueues)
+      : undefined;
     return [
       {
         ...record,
         category,
         tool_call_id: callId,
+        activity_id: blockActivityId,
+        call_activity_ids: undefined,
         tool_name:
           stringValue(block.name) ??
           (callId && callId === record.tool_call_id
@@ -165,25 +217,35 @@ function antigravityPlannerRecords(
       category: "message",
       role: "assistant",
       tool_call_id: undefined,
+      activity_id: undefined,
+      call_activity_ids: undefined,
       tool_name: undefined,
       native_record: base,
     });
   }
   if (Array.isArray(rawToolCalls)) {
     const { content: _content, ...toolBase } = base;
+    const activityQueues = buildCallActivityQueues(record);
     for (let toolIndex = 0; toolIndex < rawToolCalls.length; toolIndex += 1) {
       const call = asObject(rawToolCalls[toolIndex]);
       if (!call) continue;
       const name = stringValue(call.name);
       const rawArgs = asObject(call.args);
       const args = rawArgs ? decodeAntigravityArgs(rawArgs) : undefined;
+      const rawCallId = stringValue(call.id);
+      const blockActivityId = takeCorrelatedActivityId(
+        record,
+        rawCallId,
+        activityQueues,
+      );
       result.push({
         ...record,
         category: "tool_call",
         role: "assistant",
         tool_call_id:
-          stringValue(call.id) ??
-          `antigravity-tool-${record.ordinal}-${toolIndex}`,
+          rawCallId ?? `antigravity-tool-${record.ordinal}-${toolIndex}`,
+        activity_id: blockActivityId,
+        call_activity_ids: undefined,
         tool_name: name,
         native_record: {
           ...toolBase,
@@ -372,6 +434,7 @@ export interface IndexedActivityRecord {
 }
 
 interface ToolOccurrence extends IndexedActivityRecord {
+  activityId?: string;
   turn?: string;
   parent?: string | null;
 }
@@ -392,6 +455,7 @@ function toolScope(record: TeamHubMessageActivityRecord) {
           ? `ordinal-${record.ordinal}`
           : `step-${native.step_index}`));
   return {
+    activityId: stringValue(record.activity_id),
     turn:
       stringValue(block?.turn_id) ??
       (rowTurn ? undefined : turn) ??
@@ -408,6 +472,13 @@ function toolScope(record: TeamHubMessageActivityRecord) {
 }
 
 function compatible(left: ToolOccurrence, right: ToolOccurrence) {
+  if (
+    left.activityId &&
+    right.activityId &&
+    left.activityId !== right.activityId
+  ) {
+    return false;
+  }
   return (
     (!left.turn || !right.turn || left.turn === right.turn) &&
     (left.parent === undefined ||
@@ -421,6 +492,7 @@ function sameNativeRecord(
   right: TeamHubMessageActivityRecord,
 ) {
   if (left === right) return true;
+  if (left.activity_id !== right.activity_id) return false;
   if (
     left.tool_name !== right.tool_name ||
     left.native_type !== right.native_type ||
@@ -444,7 +516,12 @@ function uniqueOccurrences(
 ) {
   const unique: ToolOccurrence[] = [];
   for (const entry of entries) {
-    const matches = unique.filter((other) => compatible(other, entry));
+    // Distinct authoritative activity_ids (or authoritative vs unlinked)
+    // represent separate executions and must never collapse as replays (P1-2).
+    const matches = unique.filter(
+      (other) =>
+        other.activityId === entry.activityId && compatible(other, entry),
+    );
     const latest = matches.at(-1);
     const hasInterveningBoundary = (other: ToolOccurrence) =>
       boundaries.some(
@@ -486,11 +563,16 @@ function uniqueOccurrences(
 }
 
 function matchingCall(calls: ToolOccurrence[], result: ToolOccurrence) {
+  // Prefer exact authoritative activity_id correlation; only fall back to
+  // tool_call_id ordering when neither side carries an authoritative activity_id (P1-2).
+  const candidates = result.activityId
+    ? calls.filter((call) => call.activityId === result.activityId)
+    : calls.filter((call) => !call.activityId);
   // Among equally scoped matches use the nearest preceding call, or the
   // first following call when the transcript reports a result out of order.
   let best: ToolOccurrence | undefined;
   let bestScope = -1;
-  for (const call of calls) {
+  for (const call of candidates) {
     if (!compatible(call, result)) continue;
     const scope =
       Number(Boolean(call.turn && result.turn)) +

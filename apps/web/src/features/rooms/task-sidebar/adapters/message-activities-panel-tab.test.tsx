@@ -1,8 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  DeveloperModeProvider,
+  useDeveloperMode,
+} from "@/features/developer-mode/developer-mode-context";
+import { resetDeveloperModeStoreForTest } from "@/features/developer-mode/developer-mode-store";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -403,6 +408,143 @@ describe("MessageActivitiesPanelTab", () => {
     expect(chips).toHaveLength(2);
     expect(chips[0]).toHaveTextContent("150ms");
     expect(chips[1]).toHaveTextContent("1.8s");
+  });
+
+  it("never binds an unrelated active Run B while Message A activities are pending, and adopts authoritative run_id once resolved (P1-4)", async () => {
+    window.localStorage.setItem(
+      "linger.developerMode.v1",
+      JSON.stringify({ version: 1, enabled: true }),
+    );
+    resetDeveloperModeStoreForTest();
+
+    let resolveActivities: ((value: unknown) => void) | undefined;
+    const activitiesPromise = new Promise((resolve) => {
+      resolveActivities = resolve;
+    });
+
+    const getApi = vi.fn(
+      async (
+        path: string,
+        opts?: { params?: { path?: { runId?: string } } },
+      ) => {
+        if (path.includes("/messages/{messageId}/activities")) {
+          return { data: await activitiesPromise };
+        }
+        if (path.includes("runtime-presentation-events")) {
+          return {
+            data: {
+              has_more: false,
+              items: [],
+              published_through_ordinal: "0",
+              runIdSeen: opts?.params?.path?.runId,
+            },
+          };
+        }
+        return { data: { items: [] } };
+      },
+    );
+
+    const mockClient = {
+      api: { GET: getApi },
+      listRoomRuntimePresentationRuns: vi.fn(async () => ({
+        items: [
+          {
+            id: "run-active-B",
+            run_id: "run-active-B",
+            room_id: "room-1",
+            status: "active",
+            created_at: "2026-12-21T09:00:00Z",
+          },
+        ],
+      })),
+    };
+
+    const captured: {
+      current: { runId?: string; messageId?: string } | null;
+    } = { current: null };
+    function TargetObserver() {
+      const dev = useDeveloperMode();
+      captured.current = dev.selectedTrace;
+      return null;
+    }
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider
+          runtime={{ client: mockClient } as unknown as never}
+        >
+          <MemoryRouter>
+            <DeveloperModeProvider>
+              <TargetObserver />
+              <MessageActivitiesPanelTab
+                hidden={false}
+                message={message()}
+                roomId="room-1"
+                tenantId="tenant-1"
+              />
+            </DeveloperModeProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Wait for linkedRuns (with active Run B) to settle while activities is STILL pending.
+    await waitFor(() => {
+      expect(mockClient.listRoomRuntimePresentationRuns).toHaveBeenCalled();
+    });
+
+    // Must NOT fetch presentation events for unrelated active Run B.
+    expect(
+      getApi.mock.calls.some(([p]) =>
+        String(p).includes("runtime-presentation-events"),
+      ),
+    ).toBe(false);
+
+    // Clicking "Trace" while activities is pending must NOT attach run-active-B.
+    fireEvent.click(screen.getByRole("button", { name: /Inspect trace/i }));
+    await waitFor(() => {
+      expect(captured.current?.messageId).toBe("message-1");
+    });
+    expect(captured.current?.runId).toBeUndefined();
+
+    // Now resolve Message A's authoritative run_id = "run-A".
+    resolveActivities?.({
+      has_native_turn: true,
+      provider_kind: "codex",
+      run_id: "run-A",
+      records: [],
+      status: "available",
+      truncated: false,
+    });
+
+    await waitFor(() => {
+      expect(
+        getApi.mock.calls.some(
+          ([p, opts]) =>
+            String(p).includes("runtime-presentation-events") &&
+            opts?.params?.path?.runId === "run-A",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      getApi.mock.calls.some(
+        ([p, opts]) =>
+          String(p).includes("runtime-presentation-events") &&
+          opts?.params?.path?.runId === "run-active-B",
+      ),
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Inspect trace/i }));
+    await waitFor(() => {
+      expect(captured.current?.runId).toBe("run-A");
+    });
+
+    window.localStorage.clear();
+    resetDeveloperModeStoreForTest();
   });
 });
 
