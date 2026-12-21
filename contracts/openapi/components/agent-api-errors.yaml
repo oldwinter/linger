@@ -284,12 +284,6 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/AgentApiErrorEnvelope"
-    GatewayTimeout:
-      description: The Local Computer or upstream runtime did not complete the request in time.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/AgentApiErrorEnvelope"
     TooManyRequests:
       description: A connected application Provider rejected a pre-dispatch request due to rate limiting.
       content:

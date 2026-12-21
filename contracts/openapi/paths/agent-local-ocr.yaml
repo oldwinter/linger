@@ -98,6 +98,10 @@ post:
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
       "504":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/GatewayTimeout"
+        description: The Local Computer or upstream runtime did not complete the OCR request in time.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-api-errors.yaml#/components/schemas/AgentApiErrorEnvelope"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

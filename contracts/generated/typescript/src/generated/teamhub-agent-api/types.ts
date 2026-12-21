@@ -10615,15 +10615,6 @@ export interface components {
         "application/json": components["schemas"]["AgentApiErrorEnvelope"];
       };
     };
-    /** @description The Local Computer or upstream runtime did not complete the request in time. */
-    GatewayTimeout: {
-      headers: {
-        [name: string]: unknown;
-      };
-      content: {
-        "application/json": components["schemas"]["AgentApiErrorEnvelope"];
-      };
-    };
     /** @description Rejected or retryable file operation. Native latest changed throughout bounded rendering retries returns 202 with latest_not_ready, private/no-store and no document bytes. Retry after one second. Other conflicts include current and base version IDs. Service failures and exhausted serialization retries remain unavailable. */
     FileError: {
       headers: {
@@ -13851,7 +13842,15 @@ export interface operations {
       413: components["responses"]["PayloadTooLarge"];
       429: components["responses"]["TooManyRequests"];
       503: components["responses"]["ServiceUnavailable"];
-      504: components["responses"]["GatewayTimeout"];
+      /** @description The Local Computer or upstream runtime did not complete the OCR request in time. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentApiErrorEnvelope"];
+        };
+      };
       default: components["responses"]["InternalError"];
     };
   };
