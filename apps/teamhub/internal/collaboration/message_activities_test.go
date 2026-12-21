@@ -1146,6 +1146,211 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 			t.Fatalf("chunk 1 claude correlation = %+v, want (toolu_bulk_256, %s)", c1Corrs[0], claudeActIDs[256])
 		}
 	})
+
+	t.Run("stashes out-of-order tool_results by full scope and backfills on matching tool_call or allocates distinct orphan IDs (Round-7 P1)", func(t *testing.T) {
+		hashOp := func(opID, rawCallID string) string {
+			localDigest := sha256.Sum256([]byte(opID + "\x00" + rawCallID))
+			return "activity-" + hex.EncodeToString(localDigest[:16])
+		}
+		actA := hashOp("op-ooo-a", "shared-ooo")
+		actB := hashOp("op-ooo-b", "shared-ooo")
+		ordinals := map[string]int64{actA: 10, actB: 20}
+		wantOrder := []string{actA, actB, actA, actB}
+
+		// Case A: Out-of-order across parent_tool_use_id: Result A(ok) -> Result B(error) -> Call A -> Call B.
+		parentInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"exit_code": 0, "output": "root ok"}},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": "sub-1", "payload": map[string]any{"exit_code": 1, "output": "sub failed"}},
+					},
+					{
+						Ordinal: 3, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"cmd": "root"}},
+					},
+					{
+						Ordinal: 4, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": "sub-1", "payload": map[string]any{"cmd": "sub"}},
+					},
+				},
+			},
+		}}
+		parentIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			parentInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-ooo-a", "op-ooo-b"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentRecords, _, err := readMessageActivityRecords(context.Background(), parentInspector, roomagent.RuntimeContextTarget{}, parentIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentOut := messageActivityLogFromIdentity(parentIdentity, parentRecords, false, false, "run-ooo-parent")
+		if len(parentOut.Records) != len(wantOrder) {
+			t.Fatalf("Case A expected %d records, got %d", len(wantOrder), len(parentOut.Records))
+		}
+		for i, want := range wantOrder {
+			if parentOut.Records[i].ActivityId == nil || *parentOut.Records[i].ActivityId != want {
+				t.Fatalf("Case A record[%d] bound %v, want %s", i, parentOut.Records[i].ActivityId, want)
+			}
+		}
+
+		// Case B: Out-of-order across turn_id: Result A(ok, turn-1) -> Result B(error, turn-2) -> Call A(turn-1) -> Call B(turn-2).
+		turnInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-ooo"},
+					{Ordinal: 2, TurnID: "turn-2", Category: "tool_result", ToolCallID: "shared-ooo"},
+					{Ordinal: 3, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-ooo"},
+					{Ordinal: 4, TurnID: "turn-2", Category: "tool_call", ToolCallID: "shared-ooo"},
+				},
+			},
+		}}
+		turnIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			turnInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1", "turn-2"},
+			[]string{"op-ooo-a", "op-ooo-b"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnRecords, _, err := readMessageActivityRecords(context.Background(), turnInspector, roomagent.RuntimeContextTarget{}, turnIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnOut := messageActivityLogFromIdentity(turnIdentity, turnRecords, false, false, "run-ooo-turn")
+		if len(turnOut.Records) != len(wantOrder) {
+			t.Fatalf("Case B expected %d records, got %d", len(wantOrder), len(turnOut.Records))
+		}
+		for i, want := range wantOrder {
+			if turnOut.Records[i].ActivityId == nil || *turnOut.Records[i].ActivityId != want {
+				t.Fatalf("Case B record[%d] bound %v, want %s", i, turnOut.Records[i].ActivityId, want)
+			}
+		}
+
+		// Case C: Pure orphan results across two distinct scopes (no subsequent tool_call) receive distinct ordered IDs.
+		orphanInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-ooo",
+						NativeRecord: map[string]any{"parent_tool_use_id": "sub-1"},
+					},
+				},
+			},
+		}}
+		orphanIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			orphanInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-ooo-a", "op-ooo-b"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanRecords, _, err := readMessageActivityRecords(context.Background(), orphanInspector, roomagent.RuntimeContextTarget{}, orphanIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orphanOut := messageActivityLogFromIdentity(orphanIdentity, orphanRecords, false, false, "run-ooo-orphan")
+		if len(orphanOut.Records) != 2 {
+			t.Fatalf("Case C expected 2 orphan records, got %d", len(orphanOut.Records))
+		}
+		if orphanOut.Records[0].ActivityId == nil || *orphanOut.Records[0].ActivityId != actA {
+			t.Fatalf("Case C orphan[0] bound %v, want %s", orphanOut.Records[0].ActivityId, actA)
+		}
+		if orphanOut.Records[1].ActivityId == nil || *orphanOut.Records[1].ActivityId != actB {
+			t.Fatalf("Case C orphan[1] bound %v, want %s", orphanOut.Records[1].ActivityId, actB)
+		}
+
+		// Case D: Compound message.content out-of-order tool_result blocks backfill cleanly into CallActivityIds.
+		compoundInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "claude",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "message",
+						NativeRecord: map[string]any{
+							"type": "user",
+							"message": map[string]any{
+								"role": "user",
+								"content": []any{
+									map[string]any{"type": "tool_result", "tool_use_id": "shared-ooo", "parent_tool_use_id": nil, "content": "root ok"},
+									map[string]any{"type": "tool_result", "tool_use_id": "shared-ooo", "parent_tool_use_id": "sub-1", "is_error": true, "content": "sub failed"},
+								},
+							},
+						},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "message",
+						NativeRecord: map[string]any{
+							"type": "assistant",
+							"message": map[string]any{
+								"role": "assistant",
+								"content": []any{
+									map[string]any{"type": "tool_use", "id": "shared-ooo", "parent_tool_use_id": nil, "name": "exec"},
+									map[string]any{"type": "tool_use", "id": "shared-ooo", "parent_tool_use_id": "sub-1", "name": "exec"},
+								},
+							},
+						},
+					},
+				},
+			},
+		}}
+		compoundIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			compoundInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-ooo-a", "op-ooo-b"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compoundRecords, _, err := readMessageActivityRecords(context.Background(), compoundInspector, roomagent.RuntimeContextTarget{}, compoundIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		compoundOut := messageActivityLogFromIdentity(compoundIdentity, compoundRecords, false, false, "run-ooo-compound")
+		if len(compoundOut.Records) != 2 || compoundOut.Records[0].CallActivityIds == nil || compoundOut.Records[1].CallActivityIds == nil {
+			t.Fatalf("Case D expected 2 compound records with CallActivityIds, got %+v", compoundOut.Records)
+		}
+		resCorrs := *compoundOut.Records[0].CallActivityIds
+		callCorrs := *compoundOut.Records[1].CallActivityIds
+		if len(resCorrs) != 2 || resCorrs[0].ActivityId != actA || resCorrs[1].ActivityId != actB {
+			t.Fatalf("Case D result CallActivityIds = %+v, want [%s, %s]", resCorrs, actA, actB)
+		}
+		if len(callCorrs) != 2 || callCorrs[0].ActivityId != actA || callCorrs[1].ActivityId != actB {
+			t.Fatalf("Case D call CallActivityIds = %+v, want [%s, %s]", callCorrs, actA, actB)
+		}
+	})
 }
 
 type messageActivityInspectorStub struct {

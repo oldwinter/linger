@@ -443,6 +443,23 @@ type activeToolCallBinding struct {
 	activityID string
 }
 
+type activityBindingSlot struct {
+	callID     string
+	activityID string
+}
+
+type pendingResultSlot struct {
+	scope toolCallScopeKey
+	slot  *activityBindingSlot
+}
+
+type plannedActivityRecord struct {
+	record           roomagent.RuntimeHistoryRecord
+	compound         bool
+	scalarSlot       *activityBindingSlot
+	correlationSlots []*activityBindingSlot
+}
+
 type recordToolCallEntry struct {
 	callID          string
 	turnID          string
@@ -451,20 +468,19 @@ type recordToolCallEntry struct {
 }
 
 type activityCorrelationState struct {
-	callActivityIDs  map[string][]string
-	callOccurrence   map[string]int
-	activeByScope    map[toolCallScopeKey]string
-	activeHistory    map[string][]activeToolCallBinding
-	resultOccurrence map[toolCallScopeKey]int
+	callActivityIDs map[string][]string
+	callOccurrence  map[string]int
+	activeByScope   map[toolCallScopeKey]string
+	activeHistory   map[string][]activeToolCallBinding
+	pendingResults  []pendingResultSlot
 }
 
 func newActivityCorrelationState(callActivityIDs map[string][]string) *activityCorrelationState {
 	return &activityCorrelationState{
-		callActivityIDs:  callActivityIDs,
-		callOccurrence:   map[string]int{},
-		activeByScope:    map[toolCallScopeKey]string{},
-		activeHistory:    map[string][]activeToolCallBinding{},
-		resultOccurrence: map[toolCallScopeKey]int{},
+		callActivityIDs: callActivityIDs,
+		callOccurrence:  map[string]int{},
+		activeByScope:   map[toolCallScopeKey]string{},
+		activeHistory:   map[string][]activeToolCallBinding{},
 	}
 }
 
@@ -550,13 +566,39 @@ func recordToolScope(record roomagent.RuntimeHistoryRecord, block map[string]any
 	return turnID, parentID
 }
 
-func (st *activityCorrelationState) resolve(entry recordToolCallEntry) string {
-	if len(st.callActivityIDs) == 0 || entry.callID == "" {
-		return ""
+func scopesCompatible(left, right toolCallScopeKey) bool {
+	if left.callID != right.callID || left.parentToolUseID != right.parentToolUseID {
+		return false
 	}
-	matches := st.callActivityIDs[entry.callID]
+	if left.turnID != "" && right.turnID != "" && left.turnID != right.turnID {
+		return false
+	}
+	return true
+}
+
+func (st *activityCorrelationState) nextActivityID(callID string) string {
+	matches := st.callActivityIDs[callID]
 	if len(matches) == 0 {
 		return ""
+	}
+	index := st.callOccurrence[callID]
+	st.callOccurrence[callID] = index + 1
+	if index >= len(matches) {
+		index = len(matches) - 1
+	}
+	return matches[index]
+}
+
+// resolveSlot binds a tool_call immediately (and backfills any earlier
+// out-of-order tool_result stashed under a matching scope), or stashes an
+// out-of-order tool_result slot until a matching tool_call arrives or pure
+// orphans are finalized at the end of the pass (Round-7 P1).
+func (st *activityCorrelationState) resolveSlot(entry recordToolCallEntry) *activityBindingSlot {
+	if len(st.callActivityIDs) == 0 || entry.callID == "" {
+		return nil
+	}
+	if len(st.callActivityIDs[entry.callID]) == 0 {
+		return nil
 	}
 	scope := toolCallScopeKey{
 		turnID:          entry.turnID,
@@ -564,41 +606,61 @@ func (st *activityCorrelationState) resolve(entry recordToolCallEntry) string {
 		callID:          entry.callID,
 	}
 	if !entry.isResult {
-		index := st.callOccurrence[entry.callID]
-		st.callOccurrence[entry.callID] = index + 1
-		if index >= len(matches) {
-			index = len(matches) - 1
-		}
-		actID := matches[index]
+		actID := st.nextActivityID(entry.callID)
 		st.activeByScope[scope] = actID
 		st.activeHistory[entry.callID] = append(st.activeHistory[entry.callID], activeToolCallBinding{
 			scope:      scope,
 			activityID: actID,
 		})
-		return actID
+		if len(st.pendingResults) > 0 {
+			remaining := st.pendingResults[:0]
+			for _, pending := range st.pendingResults {
+				if scopesCompatible(pending.scope, scope) {
+					pending.slot.activityID = actID
+					continue
+				}
+				remaining = append(remaining, pending)
+			}
+			st.pendingResults = remaining
+		}
+		return &activityBindingSlot{callID: entry.callID, activityID: actID}
 	}
-	// P1-1: Match tool_result strictly by (turn_id, parent_tool_use_id, call_id).
+	// Match tool_result strictly by (turn_id, parent_tool_use_id, call_id).
 	if active, ok := st.activeByScope[scope]; ok {
-		return active
+		return &activityBindingSlot{callID: entry.callID, activityID: active}
 	}
 	// Fall back only when turn_id is missing on one side while parent matches.
 	history := st.activeHistory[entry.callID]
 	for i := len(history) - 1; i >= 0; i-- {
-		prev := history[i]
-		if prev.scope.parentToolUseID != scope.parentToolUseID {
+		if scopesCompatible(history[i].scope, scope) {
+			return &activityBindingSlot{callID: entry.callID, activityID: history[i].activityID}
+		}
+	}
+	// Out-of-order result with no preceding matching tool_call yet: stash slot
+	// for backfill when the first matching tool_call arrives (or orphan allocation).
+	slot := &activityBindingSlot{callID: entry.callID}
+	st.pendingResults = append(st.pendingResults, pendingResultSlot{scope: scope, slot: slot})
+	return slot
+}
+
+// finalizePendingOrphans assigns remaining unconsumed activity IDs to pure
+// orphan tool_results (whose tool_call was never present in the page) in
+// scope first-appearance order without aliasing distinct scopes onto index 0.
+func (st *activityCorrelationState) finalizePendingOrphans() {
+	if len(st.pendingResults) == 0 {
+		return
+	}
+	orphanByScope := map[toolCallScopeKey]string{}
+	for _, pending := range st.pendingResults {
+		if actID, ok := orphanByScope[pending.scope]; ok {
+			pending.slot.activityID = actID
 			continue
 		}
-		if prev.scope.turnID != "" && scope.turnID != "" && prev.scope.turnID != scope.turnID {
-			continue
-		}
-		return prev.activityID
+		actID := st.nextActivityID(pending.scope.callID)
+		orphanByScope[pending.scope] = actID
+		pending.slot.activityID = actID
 	}
-	index := st.resultOccurrence[scope]
-	st.resultOccurrence[scope] = index + 1
-	if index >= len(matches) {
-		index = len(matches) - 1
-	}
-	return matches[index]
+	st.pendingResults = nil
 }
 
 func toolCallEntryFromContentBlock(
@@ -677,10 +739,10 @@ func copyPlannerContinuationNative(src map[string]any, calls []any) map[string]a
 	return dst
 }
 
-func compoundRecordModels(
+func planCompoundRecords(
 	record roomagent.RuntimeHistoryRecord,
 	st *activityCorrelationState,
-) ([]httpapi.MessageActivityRecord, bool) {
+) ([]plannedActivityRecord, bool) {
 	native := record.NativeRecord
 	if native == nil {
 		return nil, false
@@ -692,33 +754,30 @@ func compoundRecordModels(
 			return nil, false
 		}
 		type plannerChunk struct {
-			calls        []any
-			correlations []httpapi.MessageActivityCallActivityId
-			firstCallID  string
+			calls       []any
+			slots       []*activityBindingSlot
+			firstCallID string
 		}
 		var chunks []plannerChunk
 		cur := plannerChunk{}
 		for _, item := range toolCalls {
 			call, _ := item.(map[string]any)
-			var corr *httpapi.MessageActivityCallActivityId
+			var slot *activityBindingSlot
 			callID := ""
 			if call != nil {
 				callID = mapStringField(call, "id")
 				if callID != "" {
 					turnID, parentID := recordToolScope(record, call)
-					if actID := st.resolve(recordToolCallEntry{
+					slot = st.resolveSlot(recordToolCallEntry{
 						callID:          callID,
 						turnID:          turnID,
 						parentToolUseID: parentID,
 						isResult:        false,
-					}); actID != "" {
-						c := httpapi.MessageActivityCallActivityId{CallId: callID, ActivityId: actID}
-						corr = &c
-					}
+					})
 				}
 			}
-			// P1-2: Keep native blocks and call_activity_ids chunked together <= 256.
-			if corr != nil && len(cur.correlations) >= maxMessageActivityCallActivityIDs {
+			// Keep native blocks and call_activity_ids chunked together <= 256.
+			if slot != nil && len(cur.slots) >= maxMessageActivityCallActivityIDs {
 				chunks = append(chunks, cur)
 				cur = plannerChunk{}
 			}
@@ -726,25 +785,25 @@ func compoundRecordModels(
 				cur.firstCallID = callID
 			}
 			cur.calls = append(cur.calls, item)
-			if corr != nil {
-				cur.correlations = append(cur.correlations, *corr)
+			if slot != nil {
+				cur.slots = append(cur.slots, slot)
 			}
 		}
 		if len(cur.calls) > 0 {
 			chunks = append(chunks, cur)
 		}
 		if len(chunks) <= 1 {
-			var corrs []httpapi.MessageActivityCallActivityId
+			var slots []*activityBindingSlot
 			if len(chunks) == 1 {
-				corrs = chunks[0].correlations
+				slots = chunks[0].slots
 			}
-			scalar := ""
-			if len(corrs) == 1 && record.ToolCallID == corrs[0].CallId {
-				scalar = corrs[0].ActivityId
-			}
-			return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, scalar, corrs)}, true
+			return []plannedActivityRecord{{
+				record:           record,
+				compound:         true,
+				correlationSlots: slots,
+			}}, true
 		}
-		out := make([]httpapi.MessageActivityRecord, 0, len(chunks))
+		out := make([]plannedActivityRecord, 0, len(chunks))
 		for idx, ch := range chunks {
 			chunkRec := record
 			if idx == 0 {
@@ -756,11 +815,11 @@ func compoundRecordModels(
 				chunkRec.RedactedFields = nil
 			}
 			chunkRec.ToolCallID = ch.firstCallID
-			scalar := ""
-			if len(ch.correlations) == 1 && chunkRec.ToolCallID == ch.correlations[0].CallId {
-				scalar = ch.correlations[0].ActivityId
-			}
-			out = append(out, messageActivityRecordModel(chunkRec, scalar, ch.correlations))
+			out = append(out, plannedActivityRecord{
+				record:           chunkRec,
+				compound:         true,
+				correlationSlots: ch.slots,
+			})
 		}
 		return out, true
 	}
@@ -790,26 +849,23 @@ func compoundRecordModels(
 	}
 
 	type contentChunk struct {
-		blocks       []any
-		correlations []httpapi.MessageActivityCallActivityId
-		firstCallID  string
+		blocks      []any
+		slots       []*activityBindingSlot
+		firstCallID string
 	}
 	var chunks []contentChunk
 	cur := contentChunk{}
 	for _, item := range content {
 		block, _ := item.(map[string]any)
-		var corr *httpapi.MessageActivityCallActivityId
+		var slot *activityBindingSlot
 		callID := ""
 		if block != nil {
 			if entry, isTool := toolCallEntryFromContentBlock(record, block); isTool {
 				callID = entry.callID
-				if actID := st.resolve(entry); actID != "" {
-					c := httpapi.MessageActivityCallActivityId{CallId: entry.callID, ActivityId: actID}
-					corr = &c
-				}
+				slot = st.resolveSlot(entry)
 			}
 		}
-		if corr != nil && len(cur.correlations) >= maxMessageActivityCallActivityIDs {
+		if slot != nil && len(cur.slots) >= maxMessageActivityCallActivityIDs {
 			chunks = append(chunks, cur)
 			cur = contentChunk{}
 		}
@@ -817,25 +873,25 @@ func compoundRecordModels(
 			cur.firstCallID = callID
 		}
 		cur.blocks = append(cur.blocks, item)
-		if corr != nil {
-			cur.correlations = append(cur.correlations, *corr)
+		if slot != nil {
+			cur.slots = append(cur.slots, slot)
 		}
 	}
 	if len(cur.blocks) > 0 {
 		chunks = append(chunks, cur)
 	}
 	if len(chunks) <= 1 {
-		var corrs []httpapi.MessageActivityCallActivityId
+		var slots []*activityBindingSlot
 		if len(chunks) == 1 {
-			corrs = chunks[0].correlations
+			slots = chunks[0].slots
 		}
-		scalar := ""
-		if len(corrs) == 1 && record.ToolCallID == corrs[0].CallId {
-			scalar = corrs[0].ActivityId
-		}
-		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, scalar, corrs)}, true
+		return []plannedActivityRecord{{
+			record:           record,
+			compound:         true,
+			correlationSlots: slots,
+		}}, true
 	}
-	out := make([]httpapi.MessageActivityRecord, 0, len(chunks))
+	out := make([]plannedActivityRecord, 0, len(chunks))
 	for idx, ch := range chunks {
 		chunkRec := record
 		msgCopy := shallowCopyMap(message)
@@ -847,44 +903,72 @@ func compoundRecordModels(
 			chunkRec.RedactedFields = nil
 		}
 		chunkRec.ToolCallID = ch.firstCallID
-		scalar := ""
-		if len(ch.correlations) == 1 && chunkRec.ToolCallID == ch.correlations[0].CallId {
-			scalar = ch.correlations[0].ActivityId
-		}
-		out = append(out, messageActivityRecordModel(chunkRec, scalar, ch.correlations))
+		out = append(out, plannedActivityRecord{
+			record:           chunkRec,
+			compound:         true,
+			correlationSlots: ch.slots,
+		})
 	}
 	return out, true
 }
 
-func expandRecordModels(
+func planRecordModels(
 	record roomagent.RuntimeHistoryRecord,
 	st *activityCorrelationState,
-) []httpapi.MessageActivityRecord {
+) []plannedActivityRecord {
 	switch record.Category {
 	case "provider_event", "usage", "compaction", "reasoning":
-		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+		return []plannedActivityRecord{{record: record}}
 	}
-	if models, handled := compoundRecordModels(record, st); handled {
-		return models
+	if planned, handled := planCompoundRecords(record, st); handled {
+		return planned
 	}
 	if record.Category != "tool_call" && record.Category != "tool_result" {
-		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+		return []plannedActivityRecord{{record: record}}
 	}
 	callID := record.ToolCallID
 	if callID == "" && record.NativeRecord != nil {
 		callID = mapStringField(record.NativeRecord, "tool_call_id")
 	}
 	if callID == "" {
-		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+		return []plannedActivityRecord{{record: record}}
 	}
 	turnID, parentID := recordToolScope(record, nil)
-	actID := st.resolve(recordToolCallEntry{
+	slot := st.resolveSlot(recordToolCallEntry{
 		callID:          callID,
 		turnID:          turnID,
 		parentToolUseID: parentID,
 		isResult:        record.Category == "tool_result",
 	})
-	return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, actID, nil)}
+	return []plannedActivityRecord{{
+		record:     record,
+		scalarSlot: slot,
+	}}
+}
+
+func materializePlannedRecord(planned plannedActivityRecord) httpapi.MessageActivityRecord {
+	if !planned.compound {
+		actID := ""
+		if planned.scalarSlot != nil {
+			actID = planned.scalarSlot.activityID
+		}
+		return messageActivityRecordModel(planned.record, actID, nil)
+	}
+	corrs := make([]httpapi.MessageActivityCallActivityId, 0, len(planned.correlationSlots))
+	for _, slot := range planned.correlationSlots {
+		if slot == nil || slot.activityID == "" {
+			continue
+		}
+		corrs = append(corrs, httpapi.MessageActivityCallActivityId{
+			CallId:     slot.callID,
+			ActivityId: slot.activityID,
+		})
+	}
+	scalar := ""
+	if len(corrs) == 1 && planned.record.ToolCallID == corrs[0].CallId {
+		scalar = corrs[0].ActivityId
+	}
+	return messageActivityRecordModel(planned.record, scalar, corrs)
 }
 
 func messageActivityLogFromIdentity(
@@ -918,19 +1002,24 @@ func messageActivityLogFromIdentity(
 		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records)
 	}
 	corrState := newActivityCorrelationState(identity.callActivityIDs)
+	planned := make([]plannedActivityRecord, 0, len(records))
 	for _, record := range records {
-		expanded := expandRecordModels(record, corrState)
-		remaining := messageActivityRecordLimit - len(model.Records)
+		expanded := planRecordModels(record, corrState)
+		remaining := messageActivityRecordLimit - len(planned)
 		if remaining <= 0 {
 			model.Truncated = true
 			break
 		}
 		if len(expanded) > remaining {
-			model.Records = append(model.Records, expanded[:remaining]...)
+			planned = append(planned, expanded[:remaining]...)
 			model.Truncated = true
 			break
 		}
-		model.Records = append(model.Records, expanded...)
+		planned = append(planned, expanded...)
+	}
+	corrState.finalizePendingOrphans()
+	for _, item := range planned {
+		model.Records = append(model.Records, materializePlannedRecord(item))
 	}
 	return model
 }
