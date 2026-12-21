@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 )
 
+// Request describes one of the four fixed actions accepted by TeamHub.
 type Request struct {
 	Action  string   `json:"action"`
 	Receipt string   `json:"receipt,omitempty"`
@@ -25,15 +26,21 @@ type Request struct {
 	Options []string `json:"options,omitempty"`
 }
 
+// State is the server's result for a run communication request.
 type State string
 
 const (
-	Denied    State = "denied"
-	Unknown   State = "unknown"
+	// Denied means TeamHub rejected the request or the grant was unavailable.
+	Denied State = "denied"
+	// Unknown means delivery could not be established safely.
+	Unknown State = "unknown"
+	// Confirmed means TeamHub verified the requested action.
 	Confirmed State = "confirmed"
-	Conflict  State = "conflict"
+	// Conflict means TeamHub detected a conflicting request.
+	Conflict State = "conflict"
 )
 
+// Client sends signed run communication requests to the pinned TeamHub.
 type Client struct {
 	mu            sync.Mutex
 	standard      bool
@@ -63,6 +70,7 @@ func New(req clicredential.RunTokenRequest, issued clicredential.IssuedRunToken)
 // Room authorization path. It never substitutes for a configured reviewer.
 func (c *Client) Standard() bool { return c.standard }
 
+// Renew replaces the client's grant after validating its run and profile.
 func (c *Client) Renew(issued clicredential.IssuedRunToken) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -76,7 +84,7 @@ func (c *Client) Renew(issued clicredential.IssuedRunToken) bool {
 	return true
 }
 
-// An uncertain write is followed by at most one receipt query. Never replay
+// Execute sends one action and verifies an uncertain write with one receipt query. Never replay
 // its body, including on redirects, timeout, truncated JSON or server errors.
 func (c *Client) Execute(ctx context.Context, r Request) State {
 	switch r.Action {
