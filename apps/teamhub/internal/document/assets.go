@@ -292,11 +292,15 @@ func (s *Service) storeAssetUpload(ctx context.Context, contents io.Reader, reco
 		_ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
 		return AssetResult{}, err
 	}
+	if s.testHooks.afterAssetPutIfAbsent != nil {
+		s.testHooks.afterAssetPutIfAbsent(record.ID)
+	}
 	available, err := s.finalizeAssetUpload(ctx, record.ID, attemptID, tokenHash, object)
 	if err != nil {
-		if errors.Is(err, ErrAssetUnavailable) {
-			err = errors.Join(err, s.cleanupFailedAssetUpload(ctx, record.ID, attemptID, tokenHash, record.ObjectID))
-		}
+		// Always run bounded WithoutCancel orphan/lease cleanup after PutIfAbsent
+		// wrote bytes to disk (covers ErrAssetUnavailable, context.Canceled,
+		// DeadlineExceeded, and transient DB failures after late writes).
+		err = errors.Join(err, s.cleanupFailedAssetUpload(ctx, record.ID, attemptID, tokenHash, record.ObjectID, object.Size))
 		return AssetResult{}, err
 	}
 	body, err := json.Marshal(available.Asset)
@@ -545,6 +549,9 @@ func (s *Service) finalizeAssetUpload(ctx context.Context, assetID, attemptID st
 		return assetRecord{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockArtifactObjectTx(ctx, tx, object.Key); err != nil {
+		return assetRecord{}, err
+	}
 	now := time.Now().UTC()
 	result, err := tx.Exec(ctx, `UPDATE document_assets asset SET status='stored',
 		observed_size_bytes=$4,observed_sha256=$5,observed_at=$6,stored_at=coalesce(stored_at,$6),
@@ -580,13 +587,34 @@ func (s *Service) finalizeAssetUpload(ctx context.Context, assetID, attemptID st
 	return record, nil
 }
 
+// cleanupFailedAssetUpload clears the failed upload attempt's lease (when the
+// asset row still exists) and guarantees that any unreferenced object written
+// by a late upload (e.g. after lease expiry and Library Trash purge deleted the
+// asset row) is durably enqueued into document_purge_object_gc and reclaimed
+// under the canonical artifact-object advisory lock.
 func (s *Service) cleanupFailedAssetUpload(
-	ctx context.Context,
+	parent context.Context,
 	assetID, attemptID string,
 	tokenHash []byte,
 	objectID string,
+	objectSize int64,
 ) error {
-	result, err := s.pool.Exec(ctx, `UPDATE document_assets SET
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), documentPurgeOrphanCompensateTimeout)
+	defer cancel()
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockArtifactObjectTx(ctx, tx, objectID); err != nil {
+		return err
+	}
+	result, err := tx.Exec(ctx, `UPDATE document_assets SET
 		upload_attempt_id=NULL,upload_lease_token_hash=NULL,upload_lease_expires_at=NULL,
 		upload_started_at=NULL,upload_completed_at=NULL,updated_at=clock_timestamp()
 	WHERE id=$1 AND upload_attempt_id=$2 AND upload_lease_token_hash=$3
@@ -594,10 +622,37 @@ func (s *Service) cleanupFailedAssetUpload(
 	if err != nil {
 		return err
 	}
-	if result.RowsAffected() == 0 {
-		return nil
+	if result.RowsAffected() > 0 {
+		// Asset row still exists and is no longer leased; delete its unreferenced
+		// object directly while holding artifact-object|<key>.
+		if delErr := artifactstore.DeleteDetached(ctx, s.objects, objectID); delErr != nil {
+			_, _ = s.enqueuePurgedObjectsTx(ctx, tx, []purgeObjectCandidate{{Key: objectID, Size: objectSize}})
+			_ = tx.Commit(ctx)
+			return delErr
+		}
+		return tx.Commit(ctx)
 	}
-	return artifactstore.DeleteDetached(ctx, s.objects, objectID)
+
+	// Row is gone (e.g. purged after lease expiry) or transitioned elsewhere:
+	// only reclaim when zero DB references remain across every artifact table.
+	referenced, err := objectStillReferencedInTx(ctx, tx, objectID)
+	if err != nil {
+		return err
+	}
+	if referenced {
+		return tx.Commit(ctx)
+	}
+	keys, err := s.enqueuePurgedObjectsTx(ctx, tx, []purgeObjectCandidate{{Key: objectID, Size: objectSize}})
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(keys) > 0 && s.objects != nil {
+		_ = s.DrainPurgedObjectGC(ctx, keys)
+	}
+	return nil
 }
 
 func (s *Service) releaseAssetUpload(ctx context.Context, assetID, attemptID string, tokenHash []byte) error {

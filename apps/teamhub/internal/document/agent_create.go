@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"strings"
 	"unicode/utf8"
 
@@ -82,13 +83,14 @@ func (s *Service) CreateAgentDocument(
 	); err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
-	if err := s.storeAgentDocumentAssets(ctx, assets); err != nil {
-		return CreateAgentDocumentResult{}, err
-	}
 	for attempt := 0; attempt < 3; attempt++ {
 		result, err := s.commitAgentDocumentCreation(ctx, input, requestHash, authority,
 			commandID, documentID, assets, computed)
-		if !isDocumentSerializationFailure(err) || attempt == 2 {
+		retryable := isDocumentSerializationFailure(err) || errors.Is(err, errAgentOrphanGuardMissing)
+		if !retryable || attempt == 2 {
+			if errors.Is(err, errAgentOrphanGuardMissing) {
+				return CreateAgentDocumentResult{}, ErrConflict
+			}
 			return result, err
 		}
 	}
@@ -153,7 +155,65 @@ func (s *Service) commitAgentDocumentCreation(
 	commandID, documentID string,
 	assets []agentDocumentAsset,
 	computed ImportedState,
-) (CreateAgentDocumentResult, error) {
+) (res CreateAgentDocumentResult, retErr error) {
+	var writtenAssetObjects []purgeObjectCandidate
+	var preRegistered []purgeObjectCandidate
+	committed := false
+	replayed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if replayed {
+			if len(preRegistered) > 0 {
+				// Reclaim or drop our pre-registered guard rows AFTER tx.Commit
+				// released the pool connection (safe on MaxConns=1). Because
+				// DrainPurgedObjectGC runs reclaimOnePurgedObject under
+				// artifact-object|<key> with a full DB reference check, it
+				// safely drops guard rows for still-referenced active docs AND
+				// never silently deletes a PurgeTrash-upgraded real GC entry.
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
+				defer cancel()
+				_ = s.DrainPurgedObjectGC(cleanCtx, purgeCandidateKeys(preRegistered))
+			}
+			return
+		}
+		candidates := mergePurgeObjectCandidates(preRegistered, writtenAssetObjects)
+		if len(candidates) == 0 {
+			return
+		}
+		if len(writtenAssetObjects) > 0 {
+			if compErr := s.enqueueAndDrainOrphanObjects(ctx, candidates); compErr != nil {
+				slog.Error(
+					"agent document creation failed to compensate orphan objects",
+					"document_id", documentID,
+					"object_count", len(candidates),
+					"error", compErr,
+				)
+				retErr = errors.Join(retErr, compErr)
+			}
+			return
+		}
+		// Early failure before any bytes were written to disk: reconcile guard
+		// rows under artifact-object|<key> with full DB reference checks
+		// instead of blindly deleting rows PurgeTrash may have upgraded.
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
+		defer cancel()
+		_ = s.DrainPurgedObjectGC(cleanCtx, purgeCandidateKeys(candidates))
+	}()
+	// Pre-register delayed GC guard rows atomically BEFORE BeginTx so:
+	// 1. We never borrow a second pool connection while holding tx (safe even
+	//    when pool MaxConns == 1 or under pool saturation).
+	// 2. The Serializable transaction's snapshot is guaranteed to observe the
+	//    pre-registered rows and delete them atomically on commit.
+	var err error
+	preRegistered, err = s.preRegisterAgentAssetOrphanGuards(ctx, assets)
+	if err != nil {
+		return CreateAgentDocumentResult{}, err
+	}
+	if s.testHooks.afterAgentOrphanGuardRegistered != nil {
+		s.testHooks.afterAgentOrphanGuardRegistered(documentID)
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
@@ -166,7 +226,11 @@ func (s *Service) commitAgentDocumentCreation(
 	if replay, err := agentCreationReplay(ctx, tx, preflight.AgentActorID, input.SourceInvocationID,
 		requestHash); err != nil || replay != nil {
 		if replay != nil {
-			return *replay, tx.Commit(ctx)
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return CreateAgentDocumentResult{}, commitErr
+			}
+			replayed = true
+			return *replay, nil
 		}
 		return CreateAgentDocumentResult{}, err
 	}
@@ -188,6 +252,15 @@ func (s *Service) commitAgentDocumentCreation(
 	if current != preflight {
 		return CreateAgentDocumentResult{}, ErrNotFound
 	}
+	writtenAssetObjects, err = s.storeAgentDocumentAssetsTx(ctx, tx, assets)
+	if err != nil {
+		return CreateAgentDocumentResult{}, err
+	}
+	if s.testHooks.afterAgentAssetsStored != nil {
+		if err := s.testHooks.afterAgentAssetsStored(documentID); err != nil {
+			return CreateAgentDocumentResult{}, err
+		}
+	}
 	tenantID, agentActorID := current.TenantID, current.AgentActorID
 	revisionID := stableCreateID("document_revision_", documentID, commandID)
 	bindingID := stableCreateID("document_binding_", documentID, current.ContextKind, current.ContextID)
@@ -202,6 +275,11 @@ func (s *Service) commitAgentDocumentCreation(
 		assets, computed.CompleteAssetIDs)
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
+	}
+	if guardKeys := purgeCandidateKeys(mergePurgeObjectCandidates(preRegistered, writtenAssetObjects)); len(guardKeys) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, guardKeys); err != nil {
+			return CreateAgentDocumentResult{}, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO document_revisions(
 		id,tenant_id,document_id,persisted_seq,state_vector,full_state_fingerprint,
@@ -233,6 +311,7 @@ func (s *Service) commitAgentDocumentCreation(
 	if err := tx.Commit(ctx); err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
+	committed = true
 	return CreateAgentDocumentResult{DocumentID: documentID, RevisionID: revisionID}, nil
 }
 

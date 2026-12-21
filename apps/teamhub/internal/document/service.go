@@ -35,6 +35,8 @@ var (
 	ErrAssetQuarantined       = errors.New("Document Asset quarantined")
 	ErrAssetQuotaExceeded     = errors.New("Document Asset quota exceeded")
 	ErrAssetStorageCapacity   = errors.New("Document Asset storage capacity exhausted")
+	// ErrTrashSnapshotChanged indicates Library Trash changed since the caller's snapshot.
+	ErrTrashSnapshotChanged = errors.New("Library Trash changed since snapshot")
 )
 
 type View string
@@ -58,7 +60,7 @@ type VersionRef struct {
 }
 
 type Capabilities struct {
-	Read, Write, Manage, Delete, Duplicate, Export, Comment, UseAsContext bool
+	Read, Write, Manage, Delete, CanRestore, Duplicate, Export, Comment, UseAsContext bool
 }
 
 type Source struct {
@@ -112,6 +114,7 @@ type Document struct {
 	Capabilities                                                               Capabilities
 	AccessV2                                                                   *AccessEnvelopeV2
 	SearchMatch                                                                *SearchMatch
+	SizeBytes                                                                  int64
 	CanEditNativeContent                                                       bool
 	CreatedAt, UpdatedAt                                                       time.Time
 }
@@ -183,6 +186,13 @@ type Service struct {
 	materializeProjection func(ctx context.Context, tenantID string, candidate latestProjectionCandidate) (bool, error)
 	nativeImportMu        sync.Mutex
 	nativeImportInFlight  map[string]struct{}
+	testHooks             struct {
+		beforePurgeGCLock               func(objectKey string)
+		beforePurgeGCDelete             func(objectKey string)
+		afterAssetPutIfAbsent           func(assetID string)
+		afterAgentOrphanGuardRegistered func(documentID string)
+		afterAgentAssetsStored          func(documentID string) error
+	}
 }
 
 type cursorState struct {
@@ -535,7 +545,7 @@ func decodeCursor(encoded, kind, accountID, filter string) (*cursorState, error)
 		cursor.PrincipalHash != principalHash(accountID) || cursor.Filter != filter {
 		return nil, ErrInvalidInput
 	}
-	if ((kind == "library" || kind == "room" || kind == "wiki" || kind == "search" || kind == "history") &&
+	if ((kind == "library" || kind == "room" || kind == "wiki" || kind == "search" || kind == "history" || kind == "trash") &&
 		(cursor.ID == "" || cursor.Updated.IsZero())) ||
 		(kind == "versions" && cursor.Version < 1) {
 		return nil, ErrInvalidInput

@@ -935,6 +935,7 @@ type Document struct {
 	LinkShareRole               pgtype.Text        `json:"link_share_role"`
 	LinkShareStatus             pgtype.Text        `json:"link_share_status"`
 	LinkShareVersion            pgtype.Int8        `json:"link_share_version"`
+	PurgedAt                    pgtype.Timestamptz `json:"purged_at"`
 }
 
 type DocumentAsset struct {
@@ -1087,6 +1088,15 @@ type DocumentPublicationGroupItem struct {
 	DocumentID         string `json:"document_id"`
 	DocumentVersionID  string `json:"document_version_id"`
 	Excerpt            string `json:"excerpt"`
+}
+
+type DocumentPurgeObjectGc struct {
+	ObjectKey         string             `json:"object_key"`
+	ExpectedSizeBytes int64              `json:"expected_size_bytes"`
+	EnqueuedAt        pgtype.Timestamptz `json:"enqueued_at"`
+	Attempts          int32              `json:"attempts"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LastError         pgtype.Text        `json:"last_error"`
 }
 
 type DocumentRecentOpen struct {

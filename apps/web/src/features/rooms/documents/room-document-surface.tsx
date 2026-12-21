@@ -377,6 +377,7 @@ function UnifiedDocumentPageDialogs({
       ) : null}
       {trashConfirmOpen && document && !isWikiPage ? (
         <DocumentDeleteDialog
+          canRestore={Boolean(document.capabilities?.can_restore)}
           error={trashError}
           onCancel={() => setTrashConfirmOpen(false)}
           onConfirm={() => void trashDocument()}

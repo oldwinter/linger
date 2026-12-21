@@ -10,6 +10,7 @@ export interface ShowToastOptions {
   readonly tone?: ToastTone;
   readonly durationMs?: number;
   readonly action?: ToastAction;
+  readonly onDismiss?: () => void;
 }
 
 export interface ToastRecord {
@@ -18,6 +19,7 @@ export interface ToastRecord {
   readonly tone: ToastTone;
   readonly durationMs: number;
   readonly action?: ToastAction;
+  readonly onDismiss?: () => void;
 }
 
 interface ToastTimerEntry {
@@ -67,11 +69,13 @@ export function showToast(options: ShowToastOptions): string {
     tone: options.tone ?? "neutral",
     durationMs,
     ...(options.action ? { action: options.action } : {}),
+    ...(options.onDismiss ? { onDismiss: options.onDismiss } : {}),
   };
 
   let next = [...toasts, record];
+  let overflow: ToastRecord[] = [];
   if (next.length > MAX_VISIBLE_TOASTS) {
-    const overflow = next.slice(0, next.length - MAX_VISIBLE_TOASTS);
+    overflow = next.slice(0, next.length - MAX_VISIBLE_TOASTS);
     for (const removed of overflow) clearTimer(removed.id);
     next = next.slice(-MAX_VISIBLE_TOASTS);
   }
@@ -79,21 +83,26 @@ export function showToast(options: ShowToastOptions): string {
   toasts = next;
   scheduleTimer(id, durationMs);
   notify();
+  for (const removed of overflow) removed.onDismiss?.();
   return id;
 }
 
 export function dismissToast(id: string): void {
   clearTimer(id);
-  if (!toasts.some((toast) => toast.id === id)) return;
+  const removed = toasts.find((toast) => toast.id === id);
+  if (!removed) return;
   toasts = toasts.filter((toast) => toast.id !== id);
   notify();
+  removed.onDismiss?.();
 }
 
 export function clearToasts(): void {
   for (const id of [...timers.keys()]) clearTimer(id);
   if (toasts.length === 0) return;
+  const previous = toasts;
   toasts = [];
   notify();
+  for (const removed of previous) removed.onDismiss?.();
 }
 
 export function pauseToastTimer(id: string): void {

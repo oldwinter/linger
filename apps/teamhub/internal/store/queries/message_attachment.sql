@@ -5,14 +5,41 @@ SELECT (item.value->>'id')::text AS id,message.id AS message_id,message.tenant_i
        (item.value->>'document_id')::text AS document_id,
        (item.value->>'document_version_id')::text AS document_version_id,
        source.room_id AS source_room_id,
-       version.filename,version.media_type,
-       version.size_bytes,version.sha256,
-       (document.status='active')::boolean AS available
+       COALESCE(
+           version.filename,
+           CASE WHEN jsonb_typeof(item.value->'filename') = 'string' THEN NULLIF(item.value->>'filename','') END,
+           document.title
+       )::text AS filename,
+       COALESCE(
+           version.media_type,
+           CASE WHEN jsonb_typeof(item.value->'media_type') = 'string' THEN NULLIF(item.value->>'media_type','') END,
+           'application/octet-stream'
+       )::text AS media_type,
+       COALESCE(
+           version.size_bytes,
+           CASE
+               WHEN jsonb_typeof(item.value->'size_bytes') = 'number'
+                AND (item.value->>'size_bytes') ~ '^[0-9]+$'
+                AND (item.value->>'size_bytes')::numeric <= 9223372036854775807
+               THEN (item.value->>'size_bytes')::bigint
+               ELSE 0::bigint
+           END
+       )::bigint AS size_bytes,
+       COALESCE(
+           version.sha256,
+           CASE
+               WHEN jsonb_typeof(item.value->'sha256') = 'string'
+                AND (item.value->>'sha256') ~ '^[a-f0-9]{64}$'
+               THEN (item.value->>'sha256')::text
+               ELSE repeat('0', 64)
+           END
+       )::text AS sha256,
+       (document.status='active' AND document.purged_at IS NULL AND version.id IS NOT NULL)::boolean AS available
 FROM messages message
 CROSS JOIN LATERAL jsonb_array_elements(message.attachments) WITH ORDINALITY item(value,ordinality)
 JOIN documents document
   ON document.id=item.value->>'document_id' AND document.tenant_id=message.tenant_id
-JOIN document_versions version
+LEFT JOIN document_versions version
   ON version.id=item.value->>'document_version_id'
  AND version.tenant_id=message.tenant_id
  AND version.document_id=item.value->>'document_id'
@@ -26,6 +53,7 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) source ON true
 WHERE message.id=ANY(sqlc.arg(message_ids)::text[])
+  AND (version.id IS NOT NULL OR document.purged_at IS NOT NULL)
   AND EXISTS (
       SELECT 1
       FROM jsonb_array_elements(message.segments) segment(value)

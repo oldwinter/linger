@@ -696,8 +696,24 @@ func (a *App) updateMySharedDocumentFolder(c *gin.Context) {
 
 func (a *App) deleteMySharedDocumentFolder(c *gin.Context) {
 	tenantID := c.Param("tenantId")
-	err := a.documents.DeleteSharedFolder(c.Request.Context(), document.DeleteSharedFolderInput{AccountID: currentPrincipal(c).Session.AccountID, TenantID: tenantID, FolderID: c.Param("folderId")})
+	params := contractParams[httpapi.DeleteMySharedDocumentFolderParams](c)
+	recursive := params.Recursive != nil && *params.Recursive
+	var mode document.SharedFolderDeleteMode
+	if params.Mode != nil {
+		mode = document.SharedFolderDeleteMode(*params.Mode)
+	}
+	result, err := a.documents.DeleteSharedFolderWithResult(c.Request.Context(), document.DeleteSharedFolderInput{
+		AccountID: currentPrincipal(c).Session.AccountID,
+		TenantID:  tenantID,
+		FolderID:  c.Param("folderId"),
+		Recursive: recursive,
+		Mode:      mode,
+	})
 	if a.writeUnifiedDocumentError(c, "delete shared Document folder", err) {
+		return
+	}
+	if recursive {
+		c.JSON(http.StatusOK, documentFolderDeleteResultModel(result))
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -767,10 +783,19 @@ func (a *App) updateMyDocumentPlacement(c *gin.Context) {
 
 func (a *App) deleteMyDocumentFolder(c *gin.Context) {
 	tenantID := c.Param("tenantId")
-	err := a.documents.DeleteFolder(c.Request.Context(), document.DeleteFolderInput{
-		AccountID: currentPrincipal(c).Session.AccountID, TenantID: tenantID, PlacementID: c.Param("placementId"),
+	params := contractParams[httpapi.DeleteTenantMyDocumentFolderParams](c)
+	recursive := params.Recursive != nil && *params.Recursive
+	result, err := a.documents.DeleteFolderWithResult(c.Request.Context(), document.DeleteFolderInput{
+		AccountID:   currentPrincipal(c).Session.AccountID,
+		TenantID:    tenantID,
+		PlacementID: c.Param("placementId"),
+		Recursive:   recursive,
 	})
 	if a.writeUnifiedDocumentError(c, "delete My Document Folder", err) {
+		return
+	}
+	if recursive {
+		c.JSON(http.StatusOK, documentFolderDeleteResultModel(result))
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -786,6 +811,7 @@ func documentModel(value document.Document) httpapi.Document {
 		CanEditNativeContent: value.CanEditNativeContent,
 		Capabilities:         documentCapabilitiesModel(value.Capabilities),
 		From:                 make([]httpapi.UnifiedDocumentFrom, 0, len(value.From)),
+		SizeBytes:            &value.SizeBytes,
 		CreatedAt:            value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
 	if value.CurrentVersion != nil {
@@ -918,9 +944,11 @@ func (a *App) listDocumentAgentMentionCandidates(c *gin.Context) {
 }
 
 func documentCapabilitiesModel(value document.Capabilities) httpapi.UnifiedDocumentCapabilities {
+	canRestore := value.CanRestore
 	return httpapi.UnifiedDocumentCapabilities{
 		Read: value.Read, Write: value.Write, Manage: value.Manage, Delete: value.Delete,
-		Duplicate: value.Duplicate, Export: value.Export, Comment: value.Comment,
+		CanRestore: &canRestore,
+		Duplicate:  value.Duplicate, Export: value.Export, Comment: value.Comment,
 		UseAsContext: value.UseAsContext,
 	}
 }
@@ -1002,17 +1030,18 @@ func documentPlacementModel(value document.Placement) (httpapi.DocumentPlacement
 }
 
 func documentTreeSummaryModel(value document.PlacementDocumentSummary) httpapi.DocumentTreeSummary {
+	canRestore := value.Capabilities.CanRestore
 	model := httpapi.DocumentTreeSummary{
 		Id: value.ID, Title: value.Title, Format: value.Format,
 		RepresentationFormat: value.RepresentationFormat,
 		Status:               httpapi.UnifiedDocumentStatus(value.Status), Owner: unifiedDocumentActorModel(value.Owner),
 		Capabilities: httpapi.UnifiedDocumentCapabilities{
 			Read: value.Capabilities.Read, Write: value.Capabilities.Write, Manage: value.Capabilities.Manage,
-			Delete: value.Capabilities.Delete, Duplicate: value.Capabilities.Duplicate,
+			Delete: value.Capabilities.Delete, CanRestore: &canRestore, Duplicate: value.Capabilities.Duplicate,
 			Export: value.Capabilities.Export, Comment: value.Capabilities.Comment,
 			UseAsContext: value.Capabilities.UseAsContext,
 		},
-		CanEditNativeContent: value.CanEditNativeContent, UpdatedAt: value.UpdatedAt,
+		CanEditNativeContent: value.CanEditNativeContent, SizeBytes: &value.SizeBytes, UpdatedAt: value.UpdatedAt,
 	}
 	if value.AccessSources != nil {
 		sources := make([]httpapi.DocumentAccessSourceV2, 0, len(value.AccessSources))
@@ -1050,6 +1079,8 @@ func (a *App) writeUnifiedDocumentError(c *gin.Context, action string, err error
 		a.writeError(c, http.StatusConflict, "DOCUMENT_FOLDER_NOT_EMPTY", "Document Folder is not empty")
 	case errors.Is(err, document.ErrFolderNameTaken):
 		a.writeError(c, http.StatusConflict, "DOCUMENT_FOLDER_NAME_TAKEN", "A folder with this name already exists here")
+	case errors.Is(err, document.ErrTrashSnapshotChanged):
+		a.writeError(c, http.StatusConflict, "LIBRARY_TRASH_CHANGED", "Trash changed since you opened it; refresh and confirm again")
 	case errors.Is(err, document.ErrConflict):
 		a.writeError(c, http.StatusConflict, "DOCUMENT_TREE_CONFLICT", "Document tree changed concurrently")
 	case errors.Is(err, document.ErrLatestProjectionNotReady):

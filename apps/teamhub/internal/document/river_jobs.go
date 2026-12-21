@@ -104,6 +104,7 @@ func (WikiRefreshFollowupArgs) InsertOpts() river.InsertOpts {
 // owns the client that runs them.
 func AddJobWorkers(workers *river.Workers, service *Service, updater PublishedWikiGraphUpdater) {
 	river.AddWorker(workers, &latestProjectionObjectCleanupWorker{service: service})
+	river.AddWorker(workers, &documentPurgeObjectGCWorker{service: service})
 	river.AddWorker(workers, &personalWikiGraphUpdateWorker{updater: updater})
 	river.AddWorker(workers, &wikiRefreshFollowupWorker{service: service})
 	river.AddWorker(workers, &mailWikiInitWorker{service: service})

@@ -21,6 +21,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { RichMessage, useT, useTranslation } from "@/i18n/use-translation";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
+import { formatBytes } from "@/lib/format-bytes";
 
 import type { PendingDocumentUpload } from "./library-upload-queue";
 import { libraryMessages as m } from "./library.messages";
@@ -193,18 +194,25 @@ export function LibraryFolderRow({
   actions,
   editedInline = false,
   folder,
+  folderSizeBytes,
   hasSelectionColumn = false,
   onOpen,
+  onToggleSelected,
+  selected = false,
 }: {
   actions?: LibraryFolderRowActions;
   /** Say when it was last edited under its name, with no date column. */
   editedInline?: boolean;
   folder: LibraryFolder;
+  folderSizeBytes?: number;
   hasSelectionColumn?: boolean;
   onOpen: (folderId: string) => void;
+  onToggleSelected?: (folderId: string, shiftKey: boolean) => void;
+  selected?: boolean;
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const shiftRef = useRef(false);
   const exactTitle = Number.isFinite(Date.parse(folder.updated_at))
     ? formatDateTime(
         folder.updated_at,
@@ -212,6 +220,10 @@ export function LibraryFolderRow({
         formatLocale(translation.language),
       )
     : undefined;
+  const sizeLabel =
+    typeof folderSizeBytes === "number" && folderSizeBytes > 0
+      ? formatBytes(folderSizeBytes)
+      : null;
   const openButton = (
     <button
       aria-label={t(m.openFolder, { name: folder.name })}
@@ -227,7 +239,8 @@ export function LibraryFolderRow({
         <span className="workspace-file-context">
           {editedInline ? (
             <>
-              {t(m.folder)} ·{" "}
+              {t(m.folder)}
+              {sizeLabel ? ` · ${sizeLabel}` : ""} ·{" "}
               <time dateTime={folder.updated_at} title={exactTitle}>
                 {t(m.lastEdited, {
                   time: formatUpdatedAt(
@@ -249,7 +262,20 @@ export function LibraryFolderRow({
     <div className="workspace-file-row">
       {hasSelectionColumn ? (
         <div className="flex min-w-0 items-center gap-3">
-          <span aria-hidden="true" className="size-4 shrink-0" />
+          {onToggleSelected ? (
+            <input
+              aria-label={t(m.selectFolder, { name: folder.name })}
+              checked={selected}
+              className="size-4 shrink-0 accent-primary"
+              onChange={() => onToggleSelected(folder.id, shiftRef.current)}
+              onClick={(event) => {
+                shiftRef.current = event.shiftKey;
+              }}
+              type="checkbox"
+            />
+          ) : (
+            <span aria-hidden="true" className="size-4 shrink-0" />
+          )}
           {openButton}
         </div>
       ) : (
@@ -257,8 +283,10 @@ export function LibraryFolderRow({
       )}
       {editedInline ? null : (
         <div className="workspace-file-metadata">
+          <span aria-hidden="true" />
+          <span className="workspace-file-size">{sizeLabel ?? ""}</span>
           <time
-            className="col-start-2 tabular-nums"
+            className="tabular-nums"
             dateTime={folder.updated_at}
             title={exactTitle}
           >
@@ -267,35 +295,37 @@ export function LibraryFolderRow({
         </div>
       )}
       {actions ? (
-        <ActionMenu
-          buttonClassName="workspace-file-action size-9! sm:size-8!"
-          items={[
-            {
-              disabled: actions.busy,
-              icon: <Icon icon={PencilEdit01Icon} size={14} />,
-              label: t(m.rename),
-              onSelect: () => actions.onRename(folder),
-            },
-            {
-              disabled: actions.busy,
-              icon: <Icon icon={FolderExportIcon} size={14} />,
-              label: t(m.move),
-              onSelect: () => actions.onMove(folder),
-            },
-            {
-              danger: true,
-              disabled: actions.busy,
-              icon: <Icon icon={Delete02Icon} size={14} />,
-              label: t(commonMessages.delete),
-              onSelect: () => actions.onDelete(folder.id),
-              separatorBefore: true,
-              voiceRisk: "never",
-            },
-          ]}
-          label={t(m.actionsFor, { name: folder.name })}
-          placement="bottom-end"
-          trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
-        />
+        <div className="workspace-file-row-actions">
+          <ActionMenu
+            buttonClassName="workspace-file-action size-9! sm:size-8!"
+            items={[
+              {
+                disabled: actions.busy,
+                icon: <Icon icon={PencilEdit01Icon} size={14} />,
+                label: t(m.rename),
+                onSelect: () => actions.onRename(folder),
+              },
+              {
+                disabled: actions.busy,
+                icon: <Icon icon={FolderExportIcon} size={14} />,
+                label: t(m.move),
+                onSelect: () => actions.onMove(folder),
+              },
+              {
+                danger: true,
+                disabled: actions.busy,
+                icon: <Icon icon={Delete02Icon} size={14} />,
+                label: t(commonMessages.delete),
+                onSelect: () => actions.onDelete(folder.id),
+                separatorBefore: true,
+                voiceRisk: "never",
+              },
+            ]}
+            label={t(m.actionsFor, { name: folder.name })}
+            placement="bottom-end"
+            trigger={<Icon icon={MoreHorizontalIcon} size={14} />}
+          />
+        </div>
       ) : (
         <span aria-hidden="true" />
       )}

@@ -17,20 +17,22 @@ import {
 import { Link, useLocation } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
-import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubDocumentPlacementNode,
   TeamHubDocumentTreeSummary,
 } from "@/features/teamhub/teamhub-types";
-import { commonMessages } from "@/i18n/common.messages";
-import { RichMessage, useT } from "@/i18n/use-translation";
+import { useT } from "@/i18n/use-translation";
 
 import { DocumentDeleteDialog } from "./document-delete-dialog";
 import { documentFileName } from "./document-display-name";
+import {
+  localFolderSummary,
+  RecursiveDeleteFolderDialog,
+} from "./library-folder-delete-dialog";
 import { libraryMessages as m } from "./library.messages";
 import {
   readDroppedUploadSources,
@@ -65,7 +67,7 @@ export function MyDocumentsTreeView({
 }: MyDocumentsTreeModel & {
   collapseCollectionInitially?: boolean;
 }) {
-  const t = useT();
+  const { client } = useTeamHubRuntime();
   const location = useLocation();
   const closeMobileSidebar = useLibrarySidebarClose();
   const rename = useDocumentRename(model.tenantId);
@@ -109,6 +111,7 @@ export function MyDocumentsTreeView({
     >
       {model.trashingDocument ? (
         <DocumentDeleteDialog
+          canRestore={model.trashingDocument.capabilities?.can_restore ?? true}
           error={model.error}
           onCancel={model.onTrashCancel}
           onConfirm={model.onTrashConfirm}
@@ -117,40 +120,23 @@ export function MyDocumentsTreeView({
         />
       ) : null}
       {confirmingDeleteFolder ? (
-        <ModalDialog
-          closeOnBackdrop={!deletingFolderPending}
-          description={
-            <RichMessage
-              message={m.deleteFolderBody}
-              tags={{ name: (text) => <strong>{text}</strong> }}
-              values={{ name: confirmingDeleteFolder.name }}
-            />
+        <RecursiveDeleteFolderDialog
+          client={client}
+          error={model.error}
+          folderId={confirmingDeleteFolder.id}
+          initialSummary={localFolderSummary(
+            model.items,
+            confirmingDeleteFolder.id,
+          )}
+          name={confirmingDeleteFolder.name}
+          onCancel={model.onCancelDeleteFolder}
+          onConfirm={(options) =>
+            model.onConfirmDeleteFolderWithOptions(options)
           }
-          footer={
-            <>
-              <Button
-                disabled={deletingFolderPending}
-                onClick={model.onCancelDeleteFolder}
-                tone="secondary"
-              >
-                {t(commonMessages.cancel)}
-              </Button>
-              <Button
-                data-voice-risk="never"
-                loading={deletingFolderPending}
-                onClick={model.onConfirmDeleteFolder}
-                tone="danger"
-              >
-                {t(m.deleteFolderConfirm)}
-              </Button>
-            </>
-          }
-          onClose={model.onCancelDeleteFolder}
-          size="sm"
-          title={t(m.deleteFolderTitle)}
-        >
-          {null}
-        </ModalDialog>
+          pending={deletingFolderPending}
+          scope="owned"
+          tenantId={model.tenantId}
+        />
       ) : null}
       <OwnedTreeHeading
         collectionCollapsed={collectionCollapsed}

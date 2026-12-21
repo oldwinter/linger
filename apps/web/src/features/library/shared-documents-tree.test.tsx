@@ -42,6 +42,16 @@ describe("SharedDocumentsTree", () => {
       () => ({ items }),
     );
     runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      () => ({
+        deletable_document_count: 0,
+        document_count: 0,
+        folder_count: 0,
+        total_size_bytes: 0,
+      }),
+    );
+    runtime.server.on(
       "DELETE",
       "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
       ({ params }) => {
@@ -104,9 +114,11 @@ describe("SharedDocumentsTree", () => {
     const confirmDialog = await screen.findByRole("dialog", {
       name: "Delete folder",
     });
-    fireEvent.click(
-      within(confirmDialog).getByRole("button", { name: "Delete folder" }),
-    );
+    const confirmDeleteButton = within(confirmDialog).getByRole("button", {
+      name: "Delete folder",
+    });
+    await waitFor(() => expect(confirmDeleteButton).not.toBeDisabled());
+    fireEvent.click(confirmDeleteButton);
 
     await waitFor(() =>
       expect(

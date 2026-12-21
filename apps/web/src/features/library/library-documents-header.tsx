@@ -1,4 +1,5 @@
 import {
+  Delete02Icon,
   FileAddIcon,
   FileImportIcon,
   FolderAddIcon,
@@ -9,7 +10,7 @@ import {
 import { type RefObject, useRef } from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
-import { buttonClassName } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
@@ -24,7 +25,9 @@ export function LibraryDocumentsHeader({
   onImport,
   onImportPick,
   onNewFolder,
+  onOpenTrash,
   onUploadFolder,
+  trashCount = 0,
 }: {
   createBusy: boolean;
   importRef: RefObject<HTMLInputElement | null>;
@@ -33,14 +36,32 @@ export function LibraryDocumentsHeader({
   onImport: (file: File) => void;
   onImportPick: () => void;
   onNewFolder: () => void;
+  onOpenTrash?: () => void;
   onUploadFolder: (files: File[]) => void;
+  trashCount?: number;
 }) {
   const t = useT();
   const folderInputRef = useRef<HTMLInputElement>(null);
   return (
     <header className="workspace-files-heading">
       <h1>{t(m.title)}</h1>
-      <div className="ml-auto flex items-center gap-1">
+      <div className="ml-auto flex items-center gap-2">
+        {onOpenTrash ? (
+          <Button
+            data-testid="library-trash-button"
+            onClick={onOpenTrash}
+            size="large"
+            tone="secondary"
+          >
+            <Icon icon={Delete02Icon} size={15} />
+            <span>{t(m.trashButton)}</span>
+            {trashCount > 0 ? (
+              <span className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none font-medium text-muted-foreground tabular-nums">
+                {trashCount}
+              </span>
+            ) : null}
+          </Button>
+        ) : null}
         <input
           hidden
           onChange={(event) => {
