@@ -153,9 +153,13 @@ func (s *Service) commitAgentDocumentCreation(
 	computed ImportedState,
 ) (res CreateAgentDocumentResult, retErr error) {
 	var writtenAssetObjects []purgeObjectCandidate
+	var preRegisteredKeys []string
 	committed := false
 	defer func() {
-		if !committed && len(writtenAssetObjects) > 0 {
+		if committed {
+			return
+		}
+		if len(writtenAssetObjects) > 0 {
 			if compErr := s.enqueueAndDrainOrphanObjects(ctx, writtenAssetObjects); compErr != nil {
 				slog.Error(
 					"agent document creation failed to compensate orphan objects",
@@ -165,8 +169,22 @@ func (s *Service) commitAgentDocumentCreation(
 				)
 				retErr = errors.Join(retErr, compErr)
 			}
+		} else if len(preRegisteredKeys) > 0 {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), documentPurgeOrphanCompensateTimeout)
+			defer cancel()
+			_, _ = s.pool.Exec(cleanCtx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys)
 		}
 	}()
+	// Pre-register delayed GC guard rows BEFORE BeginTx so:
+	// 1. We never borrow a second pool connection while holding tx (safe even
+	//    when pool MaxConns == 1 or under pool saturation).
+	// 2. The Serializable transaction's snapshot is guaranteed to observe the
+	//    pre-registered rows and delete them atomically on commit.
+	var err error
+	preRegisteredKeys, err = s.preRegisterAgentAssetOrphanGuards(ctx, assets)
+	if err != nil {
+		return CreateAgentDocumentResult{}, err
+	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
@@ -179,6 +197,11 @@ func (s *Service) commitAgentDocumentCreation(
 	if replay, err := agentCreationReplay(ctx, tx, preflight.AgentActorID, input.SourceInvocationID,
 		requestHash); err != nil || replay != nil {
 		if replay != nil {
+			if len(preRegisteredKeys) > 0 {
+				if _, delErr := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys); delErr != nil {
+					return CreateAgentDocumentResult{}, delErr
+				}
+			}
 			return *replay, tx.Commit(ctx)
 		}
 		return CreateAgentDocumentResult{}, err
@@ -200,13 +223,6 @@ func (s *Service) commitAgentDocumentCreation(
 	}
 	if current != preflight {
 		return CreateAgentDocumentResult{}, ErrNotFound
-	}
-	// Pre-register delayed GC guard rows before writing any bytes to disk so
-	// even a hard crash or DB disconnect during rollback leaves durable rows
-	// for the periodic sweep to reclaim.
-	preRegisteredKeys, err := s.preRegisterAgentAssetOrphanGuards(ctx, assets)
-	if err != nil {
-		return CreateAgentDocumentResult{}, err
 	}
 	writtenAssetObjects, err = s.storeAgentDocumentAssetsTx(ctx, tx, assets)
 	if err != nil {
@@ -232,8 +248,13 @@ func (s *Service) commitAgentDocumentCreation(
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
 	}
-	if len(preRegisteredKeys) > 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys); err != nil {
+	if len(writtenAssetObjects) > 0 || len(preRegisteredKeys) > 0 {
+		guardKeys := make([]string, 0, len(writtenAssetObjects)+len(preRegisteredKeys))
+		for _, obj := range writtenAssetObjects {
+			guardKeys = append(guardKeys, obj.Key)
+		}
+		guardKeys = append(guardKeys, preRegisteredKeys...)
+		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, guardKeys); err != nil {
 			return CreateAgentDocumentResult{}, err
 		}
 	}

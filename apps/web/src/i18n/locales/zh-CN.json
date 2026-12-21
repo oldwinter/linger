@@ -8353,6 +8353,7 @@
     "trashLoadMore": "加载更多",
     "trashLoadingMore": "正在加载更多…",
     "trashSnapshotChanged": "回收站内容在你打开期间发生了变化，已刷新列表，请核对后重新确认。",
+    "trashSnapshotChangedRefreshFailed": "清理前回收站内容已发生变化，未执行任何永久清理，且列表刷新失败，请手动刷新后再重试。",
     "trashSelectionChangedNotice": {
       "other": "有 {count} 个已选文件的状态发生变化，已自动取消勾选，请核对后再操作。"
     },

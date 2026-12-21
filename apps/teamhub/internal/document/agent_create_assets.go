@@ -52,11 +52,11 @@ func (s *Service) planAgentDocumentAssets(commandID, documentID, markdown string
 	return request, assets, nil
 }
 
-// preRegisterAgentAssetOrphanGuards writes delayed GC guard rows outside the
-// committing creation transaction before PutIfAbsent writes bytes to disk.
-// On commit, commitAgentDocumentCreation deletes these rows atomically alongside
-// document_assets; on rollback or crash, either the rollback defer drains them
-// immediately or the periodic sweep reclaims them once next_attempt_at passes.
+// preRegisterAgentAssetOrphanGuards writes delayed GC guard rows BEFORE the
+// committing creation transaction starts, returning ONLY the keys newly inserted
+// by this call. Because this commits before BeginTx(Serializable), the creation
+// transaction's snapshot is guaranteed to see the inserted rows and delete them
+// atomically alongside document_assets under artifact-object|<key>.
 func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets []agentDocumentAsset) ([]string, error) {
 	if len(assets) == 0 || s.pool == nil {
 		return nil, nil
@@ -67,14 +67,20 @@ func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets 
 		if objectKey == "" {
 			continue
 		}
-		if _, err := s.pool.Exec(ctx, `
+		var insertedKey string
+		err := s.pool.QueryRow(ctx, `
 			INSERT INTO document_purge_object_gc (object_key, expected_size_bytes, enqueued_at, next_attempt_at)
 			VALUES ($1, $2, clock_timestamp(), clock_timestamp() + interval '1 minute')
 			ON CONFLICT (object_key) DO NOTHING
-		`, objectKey, int64(len(asset.Contents))); err != nil {
+			RETURNING object_key
+		`, objectKey, int64(len(asset.Contents))).Scan(&insertedKey)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, objectKey)
+		keys = append(keys, insertedKey)
 	}
 	return keys, nil
 }

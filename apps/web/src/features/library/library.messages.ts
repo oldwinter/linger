@@ -84,6 +84,8 @@ export const libraryMessages = defineMessages("library", {
   trashLoadingMore: "Loading more…",
   trashSnapshotChanged:
     "Trash changed while this dialog was open. Review the updated list and confirm again.",
+  trashSnapshotChangedRefreshFailed:
+    "Trash changed before deletion started, so no files were permanently deleted. Refreshing the list also failed; reload manually before retrying.",
   trashSelectionChangedNotice: {
     one: "{count} selected file changed state and was deselected. Review the updated list before continuing.",
     other:

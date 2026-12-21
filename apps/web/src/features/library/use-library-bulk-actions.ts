@@ -519,6 +519,19 @@ export function useLibraryBulkActions({
         removeSelectionIds(docOutcome.succeeded, EMPTY_SELECTION);
       }
 
+      // In folder_only mode, uncheck every document and nested folder covered
+      // by selected folders BEFORE issuing any folder DELETE request. That way,
+      // even if a folder DELETE's HTTP response is lost after the server
+      // already moved its files to root, retrying remaining folders can NEVER
+      // reclassify those returned files as standalone files for batch-trash.
+      if (effectiveSharedMode === "folder_only" && foldedFolders.length > 0) {
+        const allCoveredFolders = new Set<string>();
+        for (const subIds of descendantFoldersByFolderId.values()) {
+          for (const subId of subIds) allCoveredFolders.add(subId);
+        }
+        removeSelectionIds(coveredDocIds, allCoveredFolders);
+      }
+
       const succeededFolderIds = new Set<string>();
       const failedFolders: LibraryFolder[] = [];
       const conflictFolders: LibraryFolder[] = [];

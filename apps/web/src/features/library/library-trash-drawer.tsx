@@ -156,9 +156,10 @@ export function LibraryTrashDrawer({
     () => new Map(items.map((item) => [item.id, item])),
     [items],
   );
-  if (lastSyncedItems !== items) {
+  const isMutating = bulkBusy || Boolean(restoringId);
+  if (!isMutating && lastSyncedItems !== items) {
     setLastSyncedItems(items);
-    if (!bulkBusy && selectedById.size > 0) {
+    if (selectedById.size > 0) {
       let driftedCount = 0;
       const next = new Map<string, string>();
       for (const [id, frozenTrashedAt] of selectedById) {
@@ -390,7 +391,7 @@ export function LibraryTrashDrawer({
                 },
               )
             : refreshFailed
-              ? t(m.trashPurgeRefreshFailed)
+              ? t(m.trashSnapshotChangedRefreshFailed)
               : t(m.trashSnapshotChanged),
         );
       } else {

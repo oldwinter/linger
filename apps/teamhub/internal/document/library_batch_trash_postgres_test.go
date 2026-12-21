@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +27,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
 
 type failingDeleteObjectStore struct {
@@ -98,7 +98,7 @@ func splitGooseMigration(raw string) (upSQL, downSQL string) {
 // setupIsolatedLibraryTrashPool creates a fresh isolated PostgreSQL database
 // and runs all migrations so table-wide sweeps (GC, AssetCollector, 01033 Down)
 // cannot interfere with any other test running against TEST_DATABASE_URL.
-func setupIsolatedLibraryTrashPool(t *testing.T) *pgxpool.Pool {
+func setupIsolatedLibraryTrashPool(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 	controlURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
 	if controlURL == "" {
@@ -125,12 +125,10 @@ func setupIsolatedLibraryTrashPool(t *testing.T) *pgxpool.Pool {
 		_, _ = controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
 	})
 
-	parsed, err := url.Parse(controlURL)
+	testDBURL, err := testdb.WithDatabase(controlURL, dbName)
 	if err != nil {
-		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+		t.Fatalf("testdb.WithDatabase(%s): %v", dbName, err)
 	}
-	parsed.Path = "/" + dbName
-	testDBURL := parsed.String()
 	if err := migrations.Up(ctx, testDBURL); err != nil {
 		t.Fatalf("migrations.Up(%s): %v", dbName, err)
 	}
@@ -139,12 +137,12 @@ func setupIsolatedLibraryTrashPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("connect isolated test db: %v", err)
 	}
 	t.Cleanup(pool.Close)
-	return pool
+	return pool, testDBURL
 }
 
 func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 	ctx := context.Background()
-	pool := setupIsolatedLibraryTrashPool(t)
+	pool, testDBURL := setupIsolatedLibraryTrashPool(t)
 
 	objStore, err := artifactstore.NewLocalStore(t.TempDir(), 64<<20)
 	if err != nil {
@@ -1785,6 +1783,111 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		}
 		if _, headErr := objStore.Head(ctx, expectedKeyRB); !errors.Is(headErr, os.ErrNotExist) {
 			t.Fatalf("agent_create rollback left orphan object on disk: %v", headErr)
+		}
+	})
+
+	// 22. [P1-2 + P2-1] agent_create with MaxConns=1 pool must never self-deadlock
+	// and must atomically clear pre-registered document_purge_object_gc guard rows
+	// on both commit and rollback.
+	t.Run("P1-2 and P2-1 agent_create succeeds and rolls back on MaxConns=1 pool with zero residual GC guards", func(t *testing.T) {
+		singleCfg, err := pgxpool.ParseConfig(testDBURL)
+		if err != nil {
+			t.Fatalf("ParseConfig(testDBURL): %v", err)
+		}
+		singleCfg.MaxConns = 1
+		singlePool, err := pgxpool.NewWithConfig(ctx, singleCfg)
+		if err != nil {
+			t.Fatalf("NewWithConfig(MaxConns=1): %v", err)
+		}
+		defer singlePool.Close()
+
+		roomSingle := "room_ag_single_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'SingleConnRoom',$3)`, roomSingle, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomSingle, tenantID, actorAlice, actorAgent)
+		credSingle := "cred_ag_single_" + suffix
+		credSingleHash := sha256.Sum256([]byte("cred-single-" + suffix))
+		mustExec(`INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'single-conn-test',clock_timestamp()+interval '1 hour')`,
+			credSingle, credSingleHash[:], tenantID, actorAgent, agentMgmt)
+
+		mdSingle := "![px](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII=)\n"
+		preparedSingle, err := PrepareImport([]byte(mdSingle))
+		if err != nil {
+			t.Fatalf("PrepareImport single: %v", err)
+		}
+
+		// 22a. Commit path on MaxConns=1 pool: zero deadlock, object stored, 0 guard rows left!
+		invOK := "inv_single_ok_" + suffix
+		cmdOK := stableCreateID("document_agent_creation_", actorAgent, invOK)
+		docOK := stableCreateID("document_", actorAgent, invOK)
+		_, plannedOK, err := svc.planAgentDocumentAssets(cmdOK, docOK, mdSingle, preparedSingle)
+		if err != nil || len(plannedOK) != 1 {
+			t.Fatalf("planAgentDocumentAssets ok=(%d, %v)", len(plannedOK), err)
+		}
+		keyOK := assetObjectID(plannedOK[0].Plan.IdempotencyKey)
+
+		boundedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		svcSingle := NewWithRuntime(singlePool, stubAgentImportRuntime{assetID: plannedOK[0].Plan.IdempotencyKey}, objStore)
+		created, err := svcSingle.CreateAgentDocument(boundedCtx, CreateAgentDocumentInput{
+			Principal:          &agentcredential.Principal{TenantID: tenantID, AgentActorID: actorAgent, AgentID: agentMgmt, CredentialID: credSingle},
+			SourceInvocationID: invOK,
+			TargetKind:         "room",
+			TargetID:           roomSingle,
+			Title:              "Single Conn Commit",
+			Markdown:           mdSingle,
+		})
+		if err != nil || created.DocumentID != docOK {
+			t.Fatalf("MaxConns=1 CreateAgentDocument commit=(%+v, %v)", created, err)
+		}
+		var remainingGuardCount int
+		if err := singlePool.QueryRow(boundedCtx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key=$1`, keyOK).Scan(&remainingGuardCount); err != nil {
+			t.Fatalf("check remaining guard count: %v", err)
+		}
+		if remainingGuardCount != 0 {
+			t.Fatalf("committed agent_create left %d residual guard row(s) in document_purge_object_gc", remainingGuardCount)
+		}
+		if _, headErr := objStore.Head(boundedCtx, keyOK); headErr != nil {
+			t.Fatalf("expected committed object on disk: %v", headErr)
+		}
+
+		// 22b. Rollback path on MaxConns=1 pool: zero deadlock, orphan drained, 0 guard rows left!
+		invFail := "inv_single_fail_" + suffix
+		cmdFail := stableCreateID("document_agent_creation_", actorAgent, invFail)
+		docFail := stableCreateID("document_", actorAgent, invFail)
+		_, plannedFail, err := svc.planAgentDocumentAssets(cmdFail, docFail, mdSingle, preparedSingle)
+		if err != nil || len(plannedFail) != 1 {
+			t.Fatalf("planAgentDocumentAssets fail=(%d, %v)", len(plannedFail), err)
+		}
+		keyFail := assetObjectID(plannedFail[0].Plan.IdempotencyKey)
+
+		injectedFail := errors.New("rollback after store on MaxConns=1")
+		svcSingleFail := NewWithRuntime(singlePool, stubAgentImportRuntime{assetID: plannedFail[0].Plan.IdempotencyKey}, objStore)
+		svcSingleFail.testHooks.afterAgentAssetsStored = func(docID string) error {
+			if docID == docFail {
+				return injectedFail
+			}
+			return nil
+		}
+		if _, err := svcSingleFail.CreateAgentDocument(boundedCtx, CreateAgentDocumentInput{
+			Principal:          &agentcredential.Principal{TenantID: tenantID, AgentActorID: actorAgent, AgentID: agentMgmt, CredentialID: credSingle},
+			SourceInvocationID: invFail,
+			TargetKind:         "room",
+			TargetID:           roomSingle,
+			Title:              "Single Conn Rollback",
+			Markdown:           mdSingle,
+		}); !errors.Is(err, injectedFail) {
+			t.Fatalf("MaxConns=1 CreateAgentDocument rollback err=%v want %v", err, injectedFail)
+		}
+		if _, headErr := objStore.Head(boundedCtx, keyFail); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("MaxConns=1 rollback left orphan object on disk: %v", headErr)
+		}
+		if err := singlePool.QueryRow(boundedCtx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key=$1`, keyFail).Scan(&remainingGuardCount); err != nil {
+			t.Fatalf("check remaining rollback guard count: %v", err)
+		}
+		if remainingGuardCount != 0 {
+			t.Fatalf("rolled-back agent_create left %d residual guard row(s) in document_purge_object_gc", remainingGuardCount)
 		}
 	})
 }

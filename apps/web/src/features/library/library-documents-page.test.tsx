@@ -3669,6 +3669,167 @@ describe("Library Documents", () => {
     clearToasts();
   });
 
+  it("reconciles drifted Trash selection and shows notice after bulk restore finishes mutating", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    let generation = 1;
+    let restoredB = false;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", () => {
+      const items = [
+        {
+          format: "plain_text" as const,
+          id: "trash-drift-a",
+          owner: {
+            display_name: "Jenny",
+            id: "actor-jenny",
+            kind: "human" as const,
+            tenant_id: "tenant-northstar",
+          },
+          representation_format: "markdown",
+          size_bytes: 2_000,
+          title: "Drifted Doc A",
+          trashed_at:
+            generation === 1
+              ? "2026-10-01T10:00:00.000Z"
+              : "2026-10-01T10:30:00.000Z",
+        },
+        ...(restoredB
+          ? []
+          : [
+              {
+                format: "plain_text" as const,
+                id: "trash-drift-b",
+                owner: {
+                  display_name: "Jenny",
+                  id: "actor-jenny",
+                  kind: "human" as const,
+                  tenant_id: "tenant-northstar",
+                },
+                representation_format: "markdown",
+                size_bytes: 1_000,
+                title: "Restored Doc B",
+                trashed_at: "2026-10-01T09:00:00.000Z",
+              },
+            ]),
+      ];
+      return {
+        items,
+        logical_size_bytes: items.reduce((sum, i) => sum + i.size_bytes, 0),
+        page: { has_more: false },
+        snapshot_token: `snap_bulk_restore_${generation}_${restoredB}`,
+        total_count: items.length,
+        total_size_bytes: items.reduce((sum, i) => sum + i.size_bytes, 0),
+      };
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/restore",
+      ({ params }: { params: Record<string, string> }) => {
+        if (params.documentId === "trash-drift-b") {
+          restoredB = true;
+          return undefined;
+        }
+        // Doc A fails restore while another client already restored/edited/re-trashed it to gen 2.
+        generation = 2;
+        return teamHubErrorResponse(409, "CONFLICT", "Document changed");
+      },
+    );
+    renderPage(runtime);
+
+    fireEvent.click(await screen.findByTestId("library-trash-button"));
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Drifted Doc A")).toBeVisible();
+    fireEvent.click(
+      within(drawer).getByRole("checkbox", { name: "Select all" }),
+    );
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: "Restore selected (2)" }),
+    );
+
+    // After bulkBusy finishes, drifted Doc A must be deselected and notice banner shown!
+    await waitFor(() =>
+      expect(
+        within(drawer).getByRole("checkbox", {
+          name: selectFile("Drifted Doc A"),
+        }),
+      ).not.toBeChecked(),
+    );
+    expect(within(drawer).getByRole("status")).toHaveTextContent(
+      /1 selected file changed state and was deselected/i,
+    );
+    expect(
+      within(drawer).queryByRole("button", { name: /Delete permanently \(/i }),
+    ).toBeNull();
+    clearToasts();
+  });
+
+  it("reports honest no-deletion error when first-batch 409 LIBRARY_TRASH_CHANGED coincides with refetch failure", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    let failTrashFetch = false;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", () => {
+      if (failTrashFetch) {
+        return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Offline");
+      }
+      return {
+        items: [
+          {
+            format: "plain_text",
+            id: "trash-409-rf-1",
+            owner: {
+              display_name: "Jenny",
+              id: "actor-jenny",
+              kind: "human",
+              tenant_id: "tenant-northstar",
+            },
+            representation_format: "markdown",
+            size_bytes: 2_000,
+            title: "Unchanged Draft",
+            trashed_at: "2026-10-01T10:00:00.000Z",
+          },
+        ],
+        logical_size_bytes: 2_000,
+        page: { has_more: false },
+        snapshot_token: "snap_409_rf",
+        total_count: 1,
+        total_size_bytes: 2_000,
+      };
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      () => {
+        failTrashFetch = true;
+        return teamHubErrorResponse(
+          409,
+          "LIBRARY_TRASH_CHANGED",
+          "Trash changed before purge",
+        );
+      },
+    );
+    renderPage(runtime);
+
+    fireEvent.click(await screen.findByTestId("library-trash-button"));
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Unchanged Draft")).toBeVisible();
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: /Empty Trash/i }),
+    );
+    const confirm = await screen.findByRole("dialog", {
+      name: "Empty Trash permanently?",
+    });
+    fireEvent.click(
+      within(confirm).getByRole("button", { name: "Delete permanently" }),
+    );
+
+    const honestAlert = await within(drawer).findByText(
+      /Trash changed before deletion started, so no files were permanently deleted\. Refreshing the list also failed/i,
+    );
+    expect(honestAlert).toBeVisible();
+    expect(drawer).not.toHaveTextContent(/Permanent deletion completed/i);
+    clearToasts();
+  });
+
   it("handles 409 LIBRARY_TRASH_CHANGED on Empty Trash by refreshing and requiring re-confirmation", async () => {
     clearToasts();
     const runtime = await signedInRuntime();
@@ -4154,6 +4315,182 @@ describe("Library Documents", () => {
     ).toBeChecked();
 
     // Retrying Delete now only deletes folderG and MUST NOT batch-trash fileInF!
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Delete" },
+      ),
+    );
+    const dialog2 = await screen.findByRole("dialog", {
+      name: "Delete selected items?",
+    });
+    const confirmRetryBtn = within(dialog2).getByRole("button", {
+      name: "Delete",
+    });
+    await waitFor(() => expect(confirmRetryBtn).not.toBeDisabled());
+    fireEvent.click(confirmRetryBtn);
+
+    await waitFor(() => expect(deleteSharedFolderSpy).toHaveBeenCalledTimes(3));
+    expect(batchTrashSpy).not.toHaveBeenCalled();
+    clearToasts();
+  });
+
+  it("does not batch-trash files moved to root when folder_only DELETE loses its response and remaining folder is retried", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const folderF: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "sh-lost-f",
+      name: "Shared LostResp",
+      node_kind: "folder",
+      sort_key: "a",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const folderG: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "sh-lost-g",
+      name: "Shared Sibling",
+      node_kind: "folder",
+      sort_key: "b",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const fileInF = seedNativeDocument(runtime, "sh-lost-doc-in-f");
+    fileInF.title = "Shared Rooted File";
+    fileInF.owner = {
+      display_name: "Helper Agent",
+      id: "actor-agent-lost",
+      kind: "agent",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, fileInF);
+    let sharedItems: TeamHubDocumentPlacementNode[] = [
+      folderF,
+      folderG,
+      {
+        created_at: fileInF.created_at,
+        document: {
+          can_edit_native_content: false,
+          capabilities: fileInF.capabilities,
+          format: fileInF.format,
+          id: fileInF.id,
+          owner: fileInF.owner,
+          representation_format: fileInF.representation_format,
+          size_bytes: 2_048,
+          status: "active",
+          title: fileInF.title,
+          updated_at: fileInF.updated_at,
+        },
+        document_id: fileInF.id,
+        id: "sh-lost-doc-pl",
+        node_kind: "document",
+        parent_id: folderF.id,
+        sort_key: "c",
+        updated_at: fileInF.updated_at,
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: sharedItems }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      ({ params }: { params: Record<string, string> }) => ({
+        deletable_document_count: params.folderId === folderF.id ? 1 : 0,
+        document_count: params.folderId === folderF.id ? 1 : 0,
+        folder_count: 0,
+        total_size_bytes: params.folderId === folderF.id ? 2_048 : 0,
+      }),
+    );
+    let gAttempts = 0;
+    const deleteSharedFolderSpy = vi.fn(
+      ({ params }: { params: Record<string, string> }) => {
+        if (params.folderId === folderF.id) {
+          // Server commits folder_only (removes F and moves fileInF to root),
+          // BUT the HTTP response is lost / errors before reaching the browser!
+          sharedItems = sharedItems
+            .filter((item) => item.id !== folderF.id)
+            .map((item) =>
+              item.node_kind === "document" && item.document_id === fileInF.id
+                ? { ...item, parent_id: undefined }
+                : item,
+            );
+          return teamHubErrorResponse(502, "BAD_GATEWAY", "Response lost");
+        }
+        gAttempts += 1;
+        if (gAttempts === 1) {
+          return teamHubErrorResponse(503, "TEMP_ERROR", "Try again");
+        }
+        sharedItems = sharedItems.filter((item) => item.id !== folderG.id);
+        return {
+          deleted_folders: 1,
+          kept_documents: 0,
+          trashed_document_ids: [],
+          trashed_documents: 0,
+        };
+      },
+    );
+    const batchTrashSpy = vi.fn(() => ({ failed: [], succeeded: [] }));
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      deleteSharedFolderSpy,
+    );
+    runtime.server.on("POST", "/v0/documents/batch-trash", batchTrashSpy);
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Shared with me" }),
+    );
+    fireEvent.change(
+      screen.getByRole("searchbox", { name: "Search documents and folders" }),
+      { target: { value: "Shared" } },
+    );
+    const list = await screen.findByLabelText("Shared with me documents");
+    expect(
+      await within(list).findByRole("checkbox", {
+        name: "Select Shared LostResp",
+      }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Delete" },
+      ),
+    );
+    const dialog1 = await screen.findByRole("dialog", {
+      name: "Delete selected items?",
+    });
+    fireEvent.click(
+      await within(dialog1).findByRole("radio", {
+        name: /Delete folder only and keep files at the top level/i,
+      }),
+    );
+    fireEvent.click(within(dialog1).getByRole("button", { name: "Delete" }));
+
+    // Even though DELETE F errored (lost response) after moving fileInF to root,
+    // fileInF MUST ALREADY be unchecked so retrying G NEVER batch-trashes it!
+    await waitFor(() => expect(deleteSharedFolderSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        within(list).queryByRole("checkbox", {
+          name: "Select Shared LostResp",
+        }),
+      ).toBeNull(),
+    );
+    expect(
+      within(list).getByRole("checkbox", {
+        name: selectFile("Shared Rooted File.md"),
+      }),
+    ).not.toBeChecked();
+    expect(
+      within(list).getByRole("checkbox", { name: "Select Shared Sibling" }),
+    ).toBeChecked();
+
+    // Retry G -> succeeds and batch-trash is NEVER called!
     fireEvent.click(
       within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
         "button",
