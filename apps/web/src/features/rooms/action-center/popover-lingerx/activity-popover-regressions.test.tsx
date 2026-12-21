@@ -6552,3 +6552,259 @@ describe("Activity Popover regressions (Codex Round 6)", () => {
     ).toBeDisabled();
   });
 });
+
+describe("Activity Popover regressions (Codex Round 7)", () => {
+  beforeEach(() => {
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  it("R7-P1-1 & R7-P2-1: persists windowExhausted across snooze refetch + limit=50 503 + top-20 refresh + unmount, shows snoozed-specific copy without suggesting snooze again, and unlocks ONLY once a real revision arrives", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const targetId = "trk-r7-item-51";
+    const requestedLimits: number[] = [];
+    const postedActs: Array<{ action: string; expected_revision: number }> = [];
+
+    const makeEarlierSlice = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        can_mute: false,
+        category: "tracking_todo",
+        created_at: "2026-12-12T08:00:00Z",
+        fact: `Earlier ${i + 1}`,
+        id: `ah-r7-${i + 1}`,
+        priority: "medium",
+        source: "due_followup",
+        tracking_item: {
+          kind: "todo",
+          revision: 1,
+          tracking_item_id: `trk-r7-earlier-${i + 1}`,
+        },
+      }));
+
+    let limit50Mode: "absent" | "503" | "rev4" = "absent";
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", ({ request }) => {
+        const limit = Number(
+          new URL(request.url).searchParams.get("limit") ?? "20",
+        );
+        requestedLimits.push(limit);
+        if (limit >= 50) {
+          if (limit50Mode === "503") {
+            return Response.json(
+              { error: { code: "UNAVAILABLE", message: "503 limit=50" } },
+              { status: 503 },
+            );
+          }
+          if (limit50Mode === "rev4") {
+            return {
+              counts: { due_followup: 50, total: 50 },
+              items: [
+                ...makeEarlierSlice(49),
+                {
+                  can_mute: false,
+                  category: "tracking_todo",
+                  created_at: "2026-12-12T08:00:00Z",
+                  fact: "Item #51 moved into window",
+                  id: "ah-r7-target",
+                  priority: "high",
+                  source: "due_followup",
+                  tracking_item: {
+                    kind: "todo",
+                    revision: 4,
+                    tracking_item_id: targetId,
+                  },
+                },
+              ],
+            };
+          }
+          return {
+            counts: { due_followup: 65, total: 65 },
+            items: makeEarlierSlice(50),
+          };
+        }
+        return {
+          counts: { due_followup: 65, total: 65 },
+          items: makeEarlierSlice(20),
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const payload = body as { action: string; expected_revision: number };
+          postedActs.push(payload);
+          return { revision: payload.expected_revision + 1 };
+        },
+      );
+
+    const baseItem: TeamHubNeedsYouTrackingItem = {
+      content: "Item #51 real snooze + 503 persistence",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: targetId,
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const queryClient = makeQueryClient();
+    const onUnsnooze = vi.fn(async () => undefined);
+
+    function Harness({ initialSnoozed }: { readonly initialSnoozed: boolean }) {
+      const [snoozed, setSnoozed] = useState(initialSnoozed);
+      return (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <TrackingPopoverView
+                item={{
+                  ...baseItem,
+                  snoozed,
+                  snoozed_until: snoozed ? "2026-12-13T10:00:00Z" : undefined,
+                }}
+                itemKey={`tracking:${targetId}`}
+                nowMs={Date.parse("2026-12-12T12:00:00Z")}
+                onClose={vi.fn()}
+                onNavigate={vi.fn()}
+                onSnooze={async () => {
+                  // Simulate real use-needs-you-inbox.ts snooze invalidating action-home
+                  setSnoozed(true);
+                  await queryClient.invalidateQueries({
+                    queryKey: actionHomeFeedQueryKey(tenantId),
+                  });
+                }}
+                onUnsnooze={onUnsnooze}
+                presentInInbox
+                roomsById={new Map()}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    const v1 = render(<Harness initialSnoozed={false} />);
+
+    // 1. Exhausts 50-item window once and shows unsnoozed hint (suggests snoozing)
+    const initialNotice = await screen.findByTestId(
+      "activity-popover-tracking-window-limit",
+    );
+    expect(initialNotice).toHaveTextContent(/snooze it here/i);
+    expect(requestedLimits).toEqual([20, 50]);
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(
+      screen.getByTestId("activity-popover-tracking-reschedule"),
+    ).toBeDisabled();
+
+    // 2. Real snooze triggers action-home invalidation while limit=50 returns 503!
+    limit50Mode = "503";
+    fireEvent.click(screen.getByRole("button", { name: /Snooze/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Snooze until Tomorrow/i }),
+    );
+
+    // Wait for snoozed state + refetch cycle to settle (limit=20 200, limit=50 503)
+    const unsnoozeBtn = await screen.findByRole("button", {
+      name: /Unsnooze/i,
+    });
+    await waitFor(() =>
+      expect(requestedLimits.length).toBeGreaterThanOrEqual(4),
+    );
+
+    // P2-1: Snoozed notice must NOT tell user to snooze again; guides Open in chat / unsnooze
+    const snoozedNotice = screen.getByTestId(
+      "activity-popover-tracking-window-limit",
+    );
+    expect(snoozedNotice).toHaveTextContent(/is snoozed/i);
+    expect(snoozedNotice).toHaveTextContent(/unsnooze/i);
+    expect(snoozedNotice.textContent).not.toMatch(/or snooze it/i);
+    expect(
+      zhPopover.activityPopover.trackingOutsideWindowSnoozedHint,
+    ).not.toContain("\u5148\u6682\u7f13");
+    expect(unsnoozeBtn).not.toBeDisabled();
+
+    // P1-1: Even after limit=50 returned 503 AND another top-20 refresh succeeds,
+    // Mark done & Move to tomorrow MUST stay locked!
+    await act(async () => {
+      await queryClient.refetchQueries({
+        exact: true,
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+    });
+    const limitsAfterRefetch = requestedLimits.length;
+    const completeBtn = screen.getByTestId(
+      "activity-popover-tracking-complete",
+    );
+    const rescheduleBtn = screen.getByTestId(
+      "activity-popover-tracking-reschedule",
+    );
+    expect(completeBtn).toBeDisabled();
+    expect(rescheduleBtn).toBeDisabled();
+
+    // Clicking three times under sustained 503 triggers ZERO GET [20, 50] and ZERO POST
+    fireEvent.click(completeBtn);
+    fireEvent.click(rescheduleBtn);
+    fireEvent.click(completeBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requestedLimits.length).toBe(limitsAfterRefetch);
+    expect(postedActs).toEqual([]);
+
+    // 3. Unmount & remount while limit=50 still returns 503 -> STILL locked!
+    v1.unmount();
+    const v2 = render(<Harness initialSnoozed />);
+    expect(
+      screen.getByTestId("activity-popover-tracking-window-limit"),
+    ).toHaveTextContent(/is snoozed/i);
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(
+      screen.getByTestId("activity-popover-tracking-reschedule"),
+    ).toBeDisabled();
+
+    // 4. Once server returns a real valid revision (rev 4) for this trackingItemId,
+    //    windowExhausted clears and Mark done succeeds with expected_revision: 4!
+    limit50Mode = "rev4";
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    expect(
+      screen.queryByTestId("activity-popover-tracking-window-limit"),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() =>
+      expect(postedActs).toEqual([
+        { action: "complete", expected_revision: 4 },
+      ]),
+    );
+    v2.unmount();
+  });
+});

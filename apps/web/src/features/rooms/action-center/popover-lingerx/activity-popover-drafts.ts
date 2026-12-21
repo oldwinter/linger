@@ -45,6 +45,7 @@ export interface TrackingItemGuardState {
   readonly confirmedGone: boolean;
   readonly inFlightAction: TrackingItemActionKind | null;
   readonly rejectedRevisionFloor: number | null;
+  readonly windowExhausted: boolean;
 }
 
 const DEFAULT_DRAFT: ActivityPopoverDraft = {
@@ -61,6 +62,7 @@ const DEFAULT_TRACKING_GUARD: TrackingItemGuardState = {
   confirmedGone: false,
   inFlightAction: null,
   rejectedRevisionFloor: null,
+  windowExhausted: false,
 };
 
 const RETIRED_INTENT_SENTINEL = "__retired__";
@@ -387,12 +389,64 @@ export function endTrackingItemAction(
   const key = trackingGuardKey(tenantId, trackingItemId);
   const current = trackingItemGuards.get(key);
   if (!current || current.inFlightAction === null) return;
-  if (!current.confirmedGone && current.rejectedRevisionFloor === null) {
+  if (
+    !current.confirmedGone &&
+    current.rejectedRevisionFloor === null &&
+    !current.windowExhausted
+  ) {
     trackingItemGuards.delete(key);
   } else {
     trackingItemGuards.set(key, {
       ...current,
       inFlightAction: null,
+    });
+  }
+  emit();
+}
+
+/**
+ * Persists a confirmed limit=50 window-exhaustion lock across 503/network
+ * refetches, top-20 refreshes, and component unmounts so beyond-50 items never
+ * re-enable Mark done / Move to tomorrow into GET [20, 50] retry loops.
+ * Cleared ONLY when the server later returns a real valid revision for this
+ * exact `(tenantId, trackingItemId)`.
+ */
+export function markTrackingItemWindowExhausted(
+  tenantId: string,
+  trackingItemId: string,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key) ?? DEFAULT_TRACKING_GUARD;
+  if (current.windowExhausted) return;
+  trackingItemGuards.set(key, {
+    ...current,
+    windowExhausted: true,
+  });
+  emit();
+}
+
+/**
+ * Clears `windowExhausted` ONLY once the server returns a real valid revision
+ * for `(tenantId, trackingItemId)`. Never touches `confirmedGone` or the
+ * monotonic `rejectedRevisionFloor`.
+ */
+export function clearTrackingItemWindowExhausted(
+  tenantId: string,
+  trackingItemId: string,
+): void {
+  const key = trackingGuardKey(tenantId, trackingItemId);
+  const current = trackingItemGuards.get(key);
+  if (!current || !current.windowExhausted) return;
+  if (
+    !current.confirmedGone &&
+    current.rejectedRevisionFloor === null &&
+    current.inFlightAction === null
+  ) {
+    trackingItemGuards.delete(key);
+  } else {
+    trackingItemGuards.set(key, {
+      ...current,
+      windowExhausted: false,
     });
   }
   emit();
