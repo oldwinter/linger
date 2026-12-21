@@ -174,6 +174,9 @@ func TestR5_P1C1_CaseInsensitiveJSONKeysRejectMalformedWithoutPanic(t *testing.T
 			script string
 		}{
 			{"Choices_null", "data: {\"id\":\"c\",\"Choices\":[null]}\n\ndata: [DONE]\n\n"},
+			{"Choices_valid_body_uppercase_key", "data: {\"id\":\"c\",\"Choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"},
+			{"Delta_valid_body_uppercase_key", "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"Delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"},
+			{"Content_valid_body_uppercase_key", "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"Content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"},
 			{"CHOICES_empty_obj", "data: {\"id\":\"c\",\"CHOICES\":[{}]}\n\ndata: [DONE]\n\n"},
 			{"Message_shell_mixed_case", "data: {\"id\":\"c\",\"Choices\":[{\"index\":0,\"Message\":{},\"Finish_Reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"},
 			{"duplicate_choices_casing", "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}],\"Choices\":[null]}\n\ndata: [DONE]\n\n"},
@@ -253,6 +256,9 @@ func TestR5_P1C1_CaseInsensitiveJSONKeysRejectMalformedWithoutPanic(t *testing.T
 			body string
 		}{
 			{"Choices_null", `{"id":"c","Choices":[null]}`},
+			{"Choices_valid_body_uppercase_key", `{"id":"c","Choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`},
+			{"Message_valid_body_uppercase_key", `{"id":"c","choices":[{"index":0,"Message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`},
+			{"Content_valid_body_uppercase_key", `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","Content":"hi"},"finish_reason":"stop"}]}`},
 			{"CHOICES_empty_obj", `{"id":"c","CHOICES":[{}]}`},
 			{"Message_empty_obj", `{"id":"c","Choices":[{"index":0,"Message":{}}]}`},
 			{"Error_mixed_case", `{"Error":"boom"}`},

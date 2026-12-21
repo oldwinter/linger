@@ -519,49 +519,105 @@ func lookupJSONKeyFold(m map[string]any, target string) (any, bool) {
 	return nil, false
 }
 
+// rejectNonCanonicalReservedKeys rejects any JSON object key matching one of
+// the canonical OpenAI protocol keys with non-canonical casing (e.g. "Choices",
+// "Delta", "Message", "Content", "Finish_Reason", "Usage") so Go encoding/json
+// case-folding can never silently accept or forward uppercase variants that
+// standard lowercase-reading OpenAI clients fail to parse.
+func rejectNonCanonicalReservedKeys(m map[string]any, reserved ...string) error {
+	for k := range m {
+		for _, canon := range reserved {
+			if k != canon && strings.EqualFold(k, canon) {
+				return errUpstreamMalformedJSON
+			}
+		}
+	}
+	return nil
+}
+
+func validateCanonicalUsageMap(doc map[string]any) error {
+	rawUsage, ok := doc["usage"]
+	if !ok || rawUsage == nil {
+		return nil
+	}
+	usageMap, ok := rawUsage.(map[string]any)
+	if !ok {
+		return errUpstreamMalformedJSON
+	}
+	if err := rejectNonCanonicalReservedKeys(usageMap, "prompt_tokens", "completion_tokens", "total_tokens", "completion_tokens_details"); err != nil {
+		return err
+	}
+	if rawDetails, hasDetails := usageMap["completion_tokens_details"]; hasDetails && rawDetails != nil {
+		detailsMap, ok := rawDetails.(map[string]any)
+		if !ok {
+			return errUpstreamMalformedJSON
+		}
+		if err := rejectNonCanonicalReservedKeys(detailsMap, "reasoning_tokens"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCanonicalToolCallsSlice(container map[string]any) error {
+	rawTCs, hasTCs := container["tool_calls"]
+	if !hasTCs || rawTCs == nil {
+		return nil
+	}
+	tcs, ok := rawTCs.([]any)
+	if !ok {
+		return errUpstreamMalformedJSON
+	}
+	for _, rawTC := range tcs {
+		tc, ok := rawTC.(map[string]any)
+		if !ok || tc == nil {
+			return errUpstreamMalformedJSON
+		}
+		if err := rejectNonCanonicalReservedKeys(tc, "index", "id", "type", "function"); err != nil {
+			return err
+		}
+		if rawFn, hasFn := tc["function"]; hasFn && rawFn != nil {
+			fn, ok := rawFn.(map[string]any)
+			if !ok {
+				return errUpstreamMalformedJSON
+			}
+			if err := rejectNonCanonicalReservedKeys(fn, "name", "arguments"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func hasSubstantiveStreamDeltaMap(delta map[string]any) bool {
 	if delta == nil {
 		return false
 	}
-	if roleVal, ok := lookupJSONKeyFold(delta, "role"); ok {
-		if role, ok := roleVal.(string); ok && strings.TrimSpace(role) != "" {
-			return true
-		}
+	if role, ok := delta["role"].(string); ok && strings.TrimSpace(role) != "" {
+		return true
 	}
 	// Explicitly present string content (including legitimate empty string ""
 	// paired with finish_reason: "stop") counts as valid delta progress.
-	if contentVal, ok := lookupJSONKeyFold(delta, "content"); ok {
-		if _, ok := contentVal.(string); ok {
-			return true
-		}
+	if _, ok := delta["content"].(string); ok {
+		return true
 	}
-	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
-		if v, ok := lookupJSONKeyFold(delta, field); ok && hasNonEmptyString(v) {
-			return true
-		}
+	if hasNonEmptyString(delta["reasoning_content"]) ||
+		hasNonEmptyString(delta["reasoning"]) ||
+		hasNonEmptyString(delta["refusal"]) {
+		return true
 	}
-	if rawTCs, ok := lookupJSONKeyFold(delta, "tool_calls"); ok {
-		if tcs, ok := rawTCs.([]any); ok {
-			for _, rawTC := range tcs {
-				tc, ok := rawTC.(map[string]any)
-				if !ok || tc == nil {
-					continue
-				}
-				if idVal, ok := lookupJSONKeyFold(tc, "id"); ok && hasNonEmptyString(idVal) {
+	if tcs, ok := delta["tool_calls"].([]any); ok {
+		for _, rawTC := range tcs {
+			tc, ok := rawTC.(map[string]any)
+			if !ok || tc == nil {
+				continue
+			}
+			if hasNonEmptyString(tc["id"]) || hasNonEmptyString(tc["type"]) {
+				return true
+			}
+			if fn, ok := tc["function"].(map[string]any); ok {
+				if hasNonEmptyString(fn["name"]) || hasNonEmptyString(fn["arguments"]) {
 					return true
-				}
-				if typVal, ok := lookupJSONKeyFold(tc, "type"); ok && hasNonEmptyString(typVal) {
-					return true
-				}
-				if fnVal, ok := lookupJSONKeyFold(tc, "function"); ok {
-					if fn, ok := fnVal.(map[string]any); ok {
-						if nameVal, ok := lookupJSONKeyFold(fn, "name"); ok && hasNonEmptyString(nameVal) {
-							return true
-						}
-						if argsVal, ok := lookupJSONKeyFold(fn, "arguments"); ok && hasNonEmptyString(argsVal) {
-							return true
-						}
-					}
 				}
 			}
 		}
@@ -575,10 +631,13 @@ type streamChunkValidation struct {
 }
 
 // validateStreamChunkChoicesRaw validates every SSE chunk's choices array
-// per-frame using case-insensitive key matching aligned with Go encoding/json:
-//   - Rejects duplicate differently-cased protocol keys (e.g. "choices" + "Choices").
+// per-frame with strict canonical lowercase protocol key enforcement:
+//   - Rejects ANY non-canonical casing of reserved protocol keys (such as
+//     "Choices", "Delta", "Message", "Content", "Finish_Reason", "Usage") so
+//     neither Go struct case-folding nor Chat pass-through can accept uppercase
+//     keys that standard OpenAI clients cannot read.
 //   - Every choice element must be a non-null JSON object.
-//   - Streaming choices must NEVER carry a "message" field (any casing).
+//   - Streaming choices must NEVER carry a "message" field.
 //   - Every streaming choice must include a valid "delta" object or a valid
 //     non-empty "finish_reason" string (hollow choices:[{}] fails immediately!).
 //   - Tracks choices[0] delta progress separately from any-choice progress so
@@ -590,15 +649,14 @@ func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 	if jsonErr := json.Unmarshal(raw, &doc); jsonErr != nil || doc == nil {
 		return out, errUpstreamMalformedJSON
 	}
-	choiceVals, hasChoices := findJSONKeysFold(doc, "choices")
-	if !hasChoices {
-		return out, nil
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+		return out, err
 	}
-	if len(choiceVals) > 1 {
-		return out, errUpstreamMalformedJSON
+	if err := validateCanonicalUsageMap(doc); err != nil {
+		return out, err
 	}
-	rawChoices := choiceVals[0]
-	if rawChoices == nil {
+	rawChoices, hasChoices := doc["choices"]
+	if !hasChoices || rawChoices == nil {
 		return out, nil
 	}
 	choices, ok := rawChoices.([]any)
@@ -613,41 +671,40 @@ func validateStreamChunkChoicesRaw(raw []byte) (streamChunkValidation, error) {
 		if !ok || choice == nil {
 			return out, errUpstreamMalformedJSON
 		}
-		if _, hasMsg := findJSONKeysFold(choice, "message"); hasMsg {
+		if err := rejectNonCanonicalReservedKeys(choice, "index", "delta", "message", "finish_reason", "logprobs"); err != nil {
+			return out, err
+		}
+		if _, hasMsg := choice["message"]; hasMsg {
 			return out, errUpstreamMalformedJSON
 		}
 		hasValidDeltaObj := false
-		if deltaVals, hasDelta := findJSONKeysFold(choice, "delta"); hasDelta {
-			if len(deltaVals) > 1 {
+		if rawDelta, hasDelta := choice["delta"]; hasDelta && rawDelta != nil {
+			deltaMap, ok := rawDelta.(map[string]any)
+			if !ok {
 				return out, errUpstreamMalformedJSON
 			}
-			if rawDelta := deltaVals[0]; rawDelta != nil {
-				deltaMap, ok := rawDelta.(map[string]any)
-				if !ok {
-					return out, errUpstreamMalformedJSON
-				}
-				hasValidDeltaObj = true
-				if hasSubstantiveStreamDeltaMap(deltaMap) {
-					out.anyChoiceDeltaProgress = true
-					if i == 0 {
-						out.firstChoiceDeltaProgress = true
-					}
+			if err := rejectNonCanonicalReservedKeys(deltaMap, "role", "content", "reasoning_content", "reasoning", "refusal", "tool_calls"); err != nil {
+				return out, err
+			}
+			if err := validateCanonicalToolCallsSlice(deltaMap); err != nil {
+				return out, err
+			}
+			hasValidDeltaObj = true
+			if hasSubstantiveStreamDeltaMap(deltaMap) {
+				out.anyChoiceDeltaProgress = true
+				if i == 0 {
+					out.firstChoiceDeltaProgress = true
 				}
 			}
 		}
 		hasValidFinish := false
-		if frVals, hasFR := findJSONKeysFold(choice, "finish_reason"); hasFR {
-			if len(frVals) > 1 {
+		if rawFR, hasFR := choice["finish_reason"]; hasFR && rawFR != nil {
+			fr, ok := rawFR.(string)
+			if !ok {
 				return out, errUpstreamMalformedJSON
 			}
-			if rawFR := frVals[0]; rawFR != nil {
-				fr, ok := rawFR.(string)
-				if !ok {
-					return out, errUpstreamMalformedJSON
-				}
-				if strings.TrimSpace(fr) != "" {
-					hasValidFinish = true
-				}
+			if strings.TrimSpace(fr) != "" {
+				hasValidFinish = true
 			}
 		}
 		if !hasValidDeltaObj && !hasValidFinish {
@@ -663,41 +720,45 @@ func hasSubstantiveNonStreamMessage(msg map[string]any) bool {
 	}
 	// Explicitly present string content (including legitimate empty string ""
 	// paired with finish_reason: "stop") counts as substantive structure.
-	if contentVal, ok := lookupJSONKeyFold(msg, "content"); ok {
-		if _, ok := contentVal.(string); ok {
-			return true
-		}
-		if parts, ok := contentVal.([]any); ok && len(parts) > 0 {
-			return true
-		}
+	if _, ok := msg["content"].(string); ok {
+		return true
 	}
-	if tcsVal, ok := lookupJSONKeyFold(msg, "tool_calls"); ok {
-		if tcs, ok := tcsVal.([]any); ok && len(tcs) > 0 {
-			return true
-		}
+	if parts, ok := msg["content"].([]any); ok && len(parts) > 0 {
+		return true
 	}
-	for _, field := range []string{"reasoning_content", "reasoning", "refusal"} {
-		if v, ok := lookupJSONKeyFold(msg, field); ok && hasNonEmptyString(v) {
-			return true
-		}
+	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+		return true
+	}
+	if hasNonEmptyString(msg["reasoning_content"]) || hasNonEmptyString(msg["reasoning"]) {
+		return true
+	}
+	if hasNonEmptyString(msg["refusal"]) {
+		return true
 	}
 	return false
 }
 
-// validateNonStreamChoices enforces strict upstream response structure across
-// all three protocols using case-insensitive key matching aligned with Go
-// encoding/json so `"Choices": [null]`, `"CHOICES": [{}]`, and hollow
-// `choices: [{"Message":{}}]` are rejected as 502 upstream errors.
+// validateNonStreamChoices enforces strict upstream response structure and
+// canonical lowercase protocol keys across all three protocols so uppercase
+// variants (e.g. "Choices", "Message", "Content"), `choices: [null]`,
+// `choices: [{}]`, and hollow `choices: [{"message":{}}]` are all rejected as
+// 502 upstream errors.
 func validateNonStreamChoices(raw []byte) error {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return errors.New("upstream returned invalid JSON")
 	}
-	choiceVals, exists := findJSONKeysFold(doc, "choices")
-	if !exists || len(choiceVals) != 1 || choiceVals[0] == nil {
+	if err := rejectNonCanonicalReservedKeys(doc, "id", "object", "created", "model", "choices", "usage", "error", "type"); err != nil {
+		return errors.New("upstream returned non-canonical protocol key casing")
+	}
+	if err := validateCanonicalUsageMap(doc); err != nil {
+		return errors.New("upstream returned malformed usage object")
+	}
+	rawChoices, exists := doc["choices"]
+	if !exists || rawChoices == nil {
 		return errors.New("upstream returned response with no choices")
 	}
-	choices, ok := choiceVals[0].([]any)
+	choices, ok := rawChoices.([]any)
 	if !ok || len(choices) == 0 {
 		return errors.New("upstream returned response with no choices")
 	}
@@ -706,13 +767,18 @@ func validateNonStreamChoices(raw []byte) error {
 		if !ok || choice == nil {
 			return errors.New("upstream returned malformed null or non-object choice")
 		}
-		msgVals, hasMsg := findJSONKeysFold(choice, "message")
-		if !hasMsg || len(msgVals) != 1 || msgVals[0] == nil {
-			return errors.New("upstream returned choice without a valid message object")
+		if err := rejectNonCanonicalReservedKeys(choice, "index", "delta", "message", "finish_reason", "logprobs"); err != nil {
+			return errors.New("upstream returned non-canonical choice key casing")
 		}
-		msg, ok := msgVals[0].(map[string]any)
+		msg, ok := choice["message"].(map[string]any)
 		if !ok || msg == nil {
 			return errors.New("upstream returned choice without a valid message object")
+		}
+		if err := rejectNonCanonicalReservedKeys(msg, "role", "content", "reasoning_content", "reasoning", "refusal", "tool_calls"); err != nil {
+			return errors.New("upstream returned non-canonical message key casing")
+		}
+		if err := validateCanonicalToolCallsSlice(msg); err != nil {
+			return errors.New("upstream returned malformed tool_calls")
 		}
 		if !hasSubstantiveNonStreamMessage(msg) {
 			return errors.New("upstream returned empty assistant message without content, tool_calls, reasoning, or refusal")
