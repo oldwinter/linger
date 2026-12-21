@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -481,7 +482,8 @@ func appendUniqueStrings(dst []string, items ...string) []string {
 }
 
 // formatSystemRouteSummary produces the canonical summary string used in
-// param_diffs (e.g. "follow_another_me" or "custom:<model>@<effort>").
+// param_diffs (e.g. "follow_another_me", "custom:<model>@<effort>", or
+// "custom:<model>@<effort>|temp=<value>" when a custom temperature is set).
 func formatSystemRouteSummary(route SystemRouteRecord) string {
 	mode := strings.TrimSpace(route.Mode)
 	if mode == "" || mode == string(httpapi.SystemModelRouteModeFollowAnotherMe) {
@@ -492,10 +494,15 @@ func formatSystemRouteSummary(route SystemRouteRecord) string {
 	if model == "" {
 		model = strings.TrimSpace(route.LocalRuntimeType)
 	}
+	base := fmt.Sprintf("custom:%s", model)
 	if effort != "" {
-		return fmt.Sprintf("custom:%s@%s", model, effort)
+		base = fmt.Sprintf("custom:%s@%s", model, effort)
 	}
-	return fmt.Sprintf("custom:%s", model)
+	if route.RuntimeTemperature != nil && !math.IsNaN(*route.RuntimeTemperature) && !math.IsInf(*route.RuntimeTemperature, 0) {
+		rounded := math.Round(*route.RuntimeTemperature*100) / 100
+		return fmt.Sprintf("%s|temp=%g", base, rounded)
+	}
+	return base
 }
 
 func parseKnobKeyTarget(knobKey, prefix, explicitTarget string) string {

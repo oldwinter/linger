@@ -685,23 +685,90 @@ func localModelLoadFailureCode(ctx context.Context) string {
 	return "local_model_load_failed"
 }
 
-func isFixedTemperatureModel(model string) bool {
+func modelBasenameLower(model string) string {
 	trimmed := strings.ToLower(strings.TrimSpace(model))
 	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx < len(trimmed)-1 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+func matchesModelTokenPrefix(name, prefix string, allowDigits bool) bool {
+	if name == prefix {
+		return true
+	}
+	if !strings.HasPrefix(name, prefix) || len(name) <= len(prefix) {
 		return false
 	}
-	if idx := strings.LastIndexAny(trimmed, "/:"); idx >= 0 && idx < len(trimmed)-1 {
-		trimmed = trimmed[idx+1:]
+	next := name[len(prefix)]
+	if next == '-' || next == '_' || next == '.' || next == ':' {
+		return true
 	}
-	for _, prefix := range []string{"o1", "o3", "o4-mini"} {
-		if trimmed == prefix {
+	return allowDigits && next >= '0' && next <= '9'
+}
+
+func isFixedTemperatureModel(model string) bool {
+	base := modelBasenameLower(model)
+	if base == "" {
+		return false
+	}
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+		if matchesModelTokenPrefix(base, prefix, false) {
 			return true
 		}
-		if strings.HasPrefix(trimmed, prefix) {
-			next := trimmed[len(prefix)]
-			if next == '-' || next == '_' || next == '.' {
-				return true
-			}
+	}
+	return false
+}
+
+func isTrustedLocalPiModelID(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "localmodels-byok") || strings.HasPrefix(lower, "subscription/") {
+		return false
+	}
+	for _, prefix := range []string{
+		"localmodels-lib",
+		"localmodels-library/",
+		"localmodels/",
+		"local/",
+		"ollama/",
+		"lmstudio/",
+		"lm-studio/",
+		"omlx/",
+		"mlx/",
+		"vllm/",
+		"llamacpp/",
+		"llama.cpp/",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownTemperatureCapableCloudModel(model string) bool {
+	if isFixedTemperatureModel(model) {
+		return false
+	}
+	base := modelBasenameLower(model)
+	if base == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"gpt-4o", "gpt-4", "gpt-3.5",
+		"claude", "gemini", "deepseek",
+		"qwen", "qwq", "llama", "meta-llama",
+		"mistral", "mixtral", "codestral", "devstral", "ministral",
+		"gemma", "glm", "chatglm", "grok", "kimi", "moonshot", "spark",
+	} {
+		if matchesModelTokenPrefix(base, prefix, true) {
+			return true
 		}
 	}
 	return false
@@ -709,6 +776,9 @@ func isFixedTemperatureModel(model string) bool {
 
 func filterModelInvokeTemperature(runtimeType, model string, temp *float64) *float64 {
 	if temp == nil || runtimeType != "pi" || isFixedTemperatureModel(model) {
+		return nil
+	}
+	if !isTrustedLocalPiModelID(model) && !isKnownTemperatureCapableCloudModel(model) {
 		return nil
 	}
 	return temp

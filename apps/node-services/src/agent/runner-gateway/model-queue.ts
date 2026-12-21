@@ -1024,10 +1024,23 @@ export class ModelQueue {
     probeCap?: number,
   ) {
     let earliestTakeoverDeadline = Infinity;
+    let hasWaitingOfflineBatch = false;
     let hasEligibleOfflineBatch = false;
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;
+      if (
+        isOfflineBatchModelCall(waiter.kind) &&
+        !shouldDeferForHostPressure(
+          this.hostAdmission,
+          this.#endpoints.values(),
+          state.endpoint,
+          waiter,
+          now,
+        )
+      ) {
+        hasWaitingOfflineBatch = true;
+      }
       const cap = probeCap ?? waiterCap(limit, waiter);
       if (state.active >= cap) continue;
       if (isOfflineBatchModelCall(waiter.kind)) {
@@ -1038,9 +1051,13 @@ export class ModelQueue {
         this.#waiterLocalityDeadlineAt(state, waiter),
       );
     }
+    // Once the fast lane hits its aging streak while an offline batch waiter is
+    // waiting (even on multi-slot endpoints where active >= softLimit prevents
+    // immediate batch admission), stop refilling the fast lane so active slots
+    // drain below softLimit and the aged batch waiter cannot starve.
     const deferFastBackgroundForBatch =
       state.fastLaneStreak >= MAX_FAST_LANE_STREAK_BEFORE_BATCH &&
-      hasEligibleOfflineBatch;
+      (hasEligibleOfflineBatch || hasWaitingOfflineBatch);
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       if (this.#botAtCapacity(waiter)) continue;

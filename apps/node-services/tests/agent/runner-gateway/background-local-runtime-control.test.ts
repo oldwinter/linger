@@ -753,4 +753,309 @@ describe("Background local runtime control (dual-lane queue, sampling passthroug
       connection.disconnect();
     }
   });
+
+  it("prevents memory starvation under 101 consecutive overlapping triage calls on a 2-slot endpoint", async () => {
+    let nowMs = 1_000;
+    const queue = new ModelQueue(
+      () => ({ initial: 2, max: 2, fixed: true }),
+      () => nowMs,
+    );
+    const endpoint = {
+      computerId: "comp_starve_2slot",
+      runtimeType: "pi" as const,
+      model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+    };
+    const signal = new AbortController().signal;
+
+    // Occupy both slots initially with two overlapping triage calls.
+    const order: string[] = [];
+    let memoryAdmitted = false;
+    let nextTriageIdx = 0;
+    const triagePromises: Promise<void>[] = [];
+    const activeReleases: Array<() => void> = [];
+
+    const startTriage = () => {
+      const idx = nextTriageIdx;
+      nextTriageIdx += 1;
+      const p = queue
+        .acquire(
+          endpoint,
+          {
+            priority: FAST_BACKGROUND_PRIORITY,
+            kind: "triage",
+            key: `triage2:${idx}`,
+          },
+          signal,
+        )
+        .then((lease) => {
+          order.push(`triage2:${idx}`);
+          if (nextTriageIdx < 101) {
+            startTriage();
+          }
+          nowMs += 10;
+          activeReleases.push(() => lease.release({ outcome: "completed" }));
+        });
+      triagePromises.push(p);
+    };
+
+    startTriage();
+    startTriage();
+    await vi.waitFor(() => expect(activeReleases).toHaveLength(2));
+
+    // Queue memory while 2 triage calls are active and 101 overlapping triages keep arriving.
+    const memoryPromise = queue
+      .acquire(
+        endpoint,
+        {
+          priority: 40,
+          kind: "memory",
+          key: "memory:2slot-target",
+        },
+        signal,
+      )
+      .then((lease) => {
+        memoryAdmitted = true;
+        order.push("memory:2slot-target");
+        lease.release({ outcome: "completed" });
+      });
+
+    // Step releases one by one (overlapping 2-slot triage stream).
+    while (!memoryAdmitted || activeReleases.length > 0) {
+      const release = activeReleases.shift();
+      if (release) {
+        release();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      if (
+        memoryAdmitted &&
+        nextTriageIdx >= 101 &&
+        activeReleases.length === 0
+      ) {
+        break;
+      }
+    }
+
+    await memoryPromise;
+    await Promise.all(triagePromises);
+
+    expect(memoryAdmitted).toBe(true);
+    const memoryRank = order.indexOf("memory:2slot-target");
+    expect(memoryRank).toBeGreaterThanOrEqual(0);
+    expect(memoryRank).toBeLessThanOrEqual(8);
+  });
+
+  it("releases queue slot and rejects instead of starting on a mismatched slot when Look Around target oscillates Pi -> Claude -> Pi across waits", async () => {
+    const tenantId = "tenant-acme";
+    const ownerActorId = "human-alice";
+    const agentId = "agent-another-me";
+    const computerId = "computer-oscillate";
+    const workspaceGrantId = "grant-oscillate";
+    const sparkModel =
+      "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m/Spark-X2.6-4B-Q4_K_M";
+    const claudeModel = "claude-sonnet-4-6";
+
+    const computerRegistry = createTestLocalComputerRegistry();
+    computerRegistry.enroll({ computerId, tenantId, ownerActorId });
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      computerRegistry,
+      modelQueueConcurrency: 1,
+    });
+
+    const makeDiagnostics = (piReady: boolean) =>
+      runtimeDiagnostics({
+        ready: piReady ? ["claude", "pi"] : ["claude"],
+        link: "api",
+      }).map((diag) =>
+        diag.type === "pi"
+          ? {
+              ...diag,
+              status: piReady ? ("ready" as const) : ("not_installed" as const),
+              models: [
+                {
+                  id: sparkModel,
+                  label: "Spark-X2.6 4B (Q4_K_M)",
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  is_default: true,
+                  link: "api" as const,
+                },
+              ],
+            }
+          : diag.type === "claude"
+            ? {
+                ...diag,
+                models: [
+                  {
+                    id: claudeModel,
+                    label: "Claude Sonnet 4.6",
+                    allowed_reasoning_effort: ["low", "medium", "high"],
+                    is_default: true,
+                    link: "subscription" as const,
+                  },
+                ],
+              }
+            : diag,
+      ) as ReturnType<typeof runtimeDiagnostics>;
+
+    const sent: AgentToDaemonEnvelope[] = [];
+    const connection = await gateway.acceptConnection(
+      {
+        runnerId: computerId,
+        credentialGeneration: 0,
+        tenantOwners: [{ tenantId, ownerActorId }],
+      },
+      {
+        type: "runner.hello",
+        platform: "darwin",
+        protocol_version: "2",
+        daemon_version: "0.86.0",
+        ...currentRunnerIdentity(),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+        runner_id: computerId,
+        display_name: "Oscillate Mac",
+        connection_nonce: "nonce-oscillate-1",
+        sent_at: new Date().toISOString(),
+        runtimes: ["claude", "pi"],
+        runtime_diagnostics: makeDiagnostics(true),
+        workspace_grants: [
+          {
+            grant_id: workspaceGrantId,
+            tenant_id: tenantId,
+            label: "Owner workspace",
+            mode: "workspace-write",
+            scope: "owner",
+          },
+        ],
+        agent_runners: [],
+        active_operations: [],
+      },
+      {
+        send: vi.fn(async (envelope: AgentToDaemonEnvelope) => {
+          sent.push(envelope);
+          if (envelope.type === "agent_runner.ensure") {
+            queueMicrotask(() => {
+              void connection.receive({
+                type: "agent_runner.state",
+                state: "ready",
+                protocol_version: "2",
+                command_id: envelope.command_id,
+                tenant_id: envelope.tenant_id,
+                registration_id: envelope.registration_id,
+                assignment_revision: envelope.assignment_revision,
+                runner_id: envelope.runner_id,
+                agent_id: envelope.agent_id,
+                connection_epoch: envelope.connection_epoch,
+                runner_revision: envelope.runner_revision,
+                runner_pid: 100,
+              });
+            });
+          }
+        }),
+        close: vi.fn(),
+      },
+    );
+
+    try {
+      // Ensure primary Claude agent runner is registered and ready so startOperation
+      // exercises the exact Pi -> Claude -> Pi re-plan oscillation across waits.
+      await gateway.ensureReadyLocalAgentRunner({
+        placement: {
+          type: "local",
+          tenantId,
+          ownerActorId,
+          computerId,
+          runtimeType: "claude",
+          workspaceGrantId,
+          assignmentRevision: 1,
+        },
+        modelId: claudeModel,
+        agentId,
+      });
+
+      let resumeStep = 0;
+      const startPromise = gateway.startOperation({
+        tenantId,
+        ownerActorId,
+        agentId,
+        runnerId: computerId,
+        workspaceGrantId,
+        executionContextKey: "ctx-oscillate-1",
+        runtimeInstanceId: "look_around:oscillate-1",
+        contextViewRef: { view_digest: "sha256:oscillate-1" },
+        runtimeOverride: "pi",
+        modelOverride: sparkModel,
+        runKind: "proactive",
+        beforeYieldResume: async () => {
+          resumeStep += 1;
+          if (resumeStep === 1) {
+            // After waiting on Pi slot, Pi disappears -> re-plans to Claude.
+            await connection.receive({
+              type: "runner.runtime_diagnostics",
+              protocol_version: "2",
+              runner_id: computerId,
+              sent_at: new Date().toISOString(),
+              revision: 1,
+              runtime_diagnostics: makeDiagnostics(false),
+            });
+          } else if (resumeStep === 2) {
+            // After waiting on Claude slot, Pi returns -> retry cap reached,
+            // MUST release Claude slot and reject rather than launching Pi on Claude's slot!
+            await connection.receive({
+              type: "runner.runtime_diagnostics",
+              protocol_version: "2",
+              runner_id: computerId,
+              sent_at: new Date().toISOString(),
+              revision: 2,
+              runtime_diagnostics: makeDiagnostics(true),
+            });
+          }
+        },
+        request: {
+          kind: "run.start",
+          runtime: {
+            type: "claude",
+            model: claudeModel,
+            reasoning_effort: "low",
+          },
+          session_options: { thread_name: "Look Around" },
+          session: {},
+          run_context: {
+            execution_run_ref: "run_oscillate_1",
+            source_inbox_ids: [],
+            permission_review: true,
+            policy_mode: "read_only_sweep",
+          },
+          run_resources: {
+            mcp_servers: [],
+          },
+          input: { type: "text", text: "Check repo status" },
+        },
+      });
+
+      await expect(startPromise).rejects.toThrow(
+        /target model changed repeatedly/u,
+      );
+      expect(resumeStep).toBe(2);
+      // Never started on the mismatched slot.
+      expect(
+        sent.filter((frame) => frame.type === "operation.start"),
+      ).toHaveLength(0);
+      // Both Pi and Claude slots were properly released (immediately re-acquirable).
+      const probePi = await gateway.acquireModelCall(
+        { computerId, runtimeType: "pi", model: sparkModel },
+        { priority: 10, kind: "chat", key: "chat:verify-pi-released" },
+        AbortSignal.timeout(500),
+      );
+      probePi.release({ outcome: "completed" });
+      const probeClaude = await gateway.acquireModelCall(
+        { computerId, runtimeType: "claude", model: claudeModel },
+        { priority: 10, kind: "chat", key: "chat:verify-claude-released" },
+        AbortSignal.timeout(500),
+      );
+      probeClaude.release({ outcome: "completed" });
+    } finally {
+      connection.disconnect();
+    }
+  });
 });

@@ -20,6 +20,9 @@ func TestSystemModelRoutesTemperatureMigration(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS runtime_temperature double precision",
 		"system_model_routes_temperature_check",
 		"runtime_temperature >= 0.0 AND runtime_temperature <= 2.0",
+		"clear_system_model_route_temperature_on_follow",
+		"BEFORE INSERT OR UPDATE ON public.system_model_routes",
+		"NEW.runtime_temperature := NULL",
 	} {
 		if !strings.Contains(upPart, needle) {
 			t.Errorf("Up migration missing %q", needle)

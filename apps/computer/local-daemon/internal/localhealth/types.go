@@ -446,13 +446,14 @@ type TeamHubContext struct {
 
 // TeamHubSystemRoute describes one workload row in TeamHub system_model_routes.
 type TeamHubSystemRoute struct {
-	WorkloadKind           string `json:"workload_kind"`
-	Mode                   string `json:"mode"`
-	ComputerID             string `json:"computer_id"`
-	LocalRuntimeType       string `json:"local_runtime_type"`
-	RuntimeModel           string `json:"runtime_model"`
-	RuntimeReasoningEffort string `json:"runtime_reasoning_effort"`
-	UpdatedAt              string `json:"updated_at"`
+	WorkloadKind           string   `json:"workload_kind"`
+	Mode                   string   `json:"mode"`
+	ComputerID             string   `json:"computer_id"`
+	LocalRuntimeType       string   `json:"local_runtime_type"`
+	RuntimeModel           string   `json:"runtime_model"`
+	RuntimeReasoningEffort string   `json:"runtime_reasoning_effort"`
+	RuntimeTemperature     *float64 `json:"runtime_temperature,omitempty"`
+	UpdatedAt              string   `json:"updated_at"`
 }
 
 // TeamHubAgentConfig describes one Agent registration relevant to this Computer.

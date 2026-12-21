@@ -605,6 +605,44 @@ func TestMatrixA_ZeroOutboundNetworkProof(t *testing.T) {
 	}
 }
 
+func TestR06EffortTuningPreservesCustomTemperatureAndFormatsDriftSummary(t *testing.T) {
+	now := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC)
+	in := baseEvalInput(now)
+	in.ActiveModel.SupportedEfforts = []string{"none", "low", "medium", "high"}
+	in.Window7d.ThinkingTurns = 20
+	in.Window7d.Metrics.ReasoningTokenRatioPct = f64(75)
+	in.Window7d.Metrics.TTFTMsP50 = f64(5000)
+	in.TeamHub = &TeamHubContext{
+		SystemRoutes: []TeamHubSystemRoute{{
+			WorkloadKind:           "memory",
+			Mode:                   "custom",
+			ComputerID:             "comp_test_1",
+			LocalRuntimeType:       "pi",
+			RuntimeModel:           in.ActiveModel.PiModel,
+			RuntimeReasoningEffort: "high",
+			RuntimeTemperature:     f64(0.42),
+		}},
+	}
+	res := EvaluateCheckup(in)
+	if len(res.Report.Findings) != 1 || res.Report.Findings[0].RuleID != RuleR06ReasoningBloat {
+		t.Fatalf("expected R06 finding, got %+v", res.Report.Findings)
+	}
+	steps := res.FindingPlans[res.Report.Findings[0].FindingID]
+	if len(steps) != 1 {
+		t.Fatalf("expected 1 mutation step, got %d", len(steps))
+	}
+	step := steps[0]
+	if step.Payload["runtime_temperature"] != 0.42 {
+		t.Fatalf("step.Payload[runtime_temperature] = %v, want 0.42", step.Payload["runtime_temperature"])
+	}
+	if step.BeforeValue != "custom:"+in.ActiveModel.PiModel+"@high|temp=0.42" {
+		t.Fatalf("step.BeforeValue = %q, want temp=0.42 suffix", step.BeforeValue)
+	}
+	if step.AfterValue != "custom:"+in.ActiveModel.PiModel+"@none|temp=0.42" {
+		t.Fatalf("step.AfterValue = %q, want temp=0.42 suffix", step.AfterValue)
+	}
+}
+
 func hasFindingRule(r Report, ruleID string) bool {
 	for _, f := range append(append([]Finding(nil), r.Findings...), r.SecondaryFindings...) {
 		if f.RuleID == ruleID {

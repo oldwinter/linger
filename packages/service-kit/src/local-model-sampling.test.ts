@@ -4,7 +4,9 @@ import {
   ALL_PRESET_BACKGROUND_WORKLOADS,
   classifyModelParameterTier,
   isFixedTemperatureReasoningModel,
+  isKnownTemperatureCapableCloudModel,
   isLocalModelTarget,
+  isTrustedLocalModelTarget,
   MEDIUM_LOCAL_TIER_WORKLOADS,
   normalizeTemperature,
   parseModelParameterBillions,
@@ -157,34 +159,103 @@ describe("local-model-sampling", () => {
     expect(smallAllLocal.perWorkloadEffort.wiki).toBe("low");
   });
 
-  it("unifies local-model classification and capability filtering across Pi local, Pi BYOK o3, Claude, and Look Around", () => {
-    expect(isLocalModelTarget("pi", "ollama/qwen3-4b")).toBe(true);
+  it("unifies trusted local provenance, colon-delimited Ollama tags, and allowlist cloud temperature capabilities", () => {
+    // Trusted local provenance: explicit local providers only (never guess from -FP16 / -Q4 suffixes).
+    expect(isTrustedLocalModelTarget("pi", "ollama/qwen3-4b")).toBe(true);
+    expect(isTrustedLocalModelTarget("pi", "ollama/qwen3:4b")).toBe(true);
     expect(isLocalModelTarget("pi", "lmstudio/gemma-3-4b")).toBe(true);
     expect(
       isLocalModelTarget("pi", "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M"),
     ).toBe(true);
+    expect(
+      isTrustedLocalModelTarget(
+        "pi",
+        "subscription/customcloud/reasoning-FP16",
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedLocalModelTarget(
+        "pi",
+        "customcloud/reasoning-FP16",
+        "subscription",
+      ),
+    ).toBe(false);
+    expect(isTrustedLocalModelTarget("pi", "customcloud/reasoning-FP16")).toBe(
+      false,
+    );
+    expect(isTrustedLocalModelTarget("pi", "openrouter/qwen3-4b-Q4_K_M")).toBe(
+      false,
+    );
     expect(isLocalModelTarget("pi", "openai/o3")).toBe(false);
     expect(isLocalModelTarget("pi", "localmodels-byok/o3-mini")).toBe(false);
     expect(isLocalModelTarget("claude", "claude-sonnet-4-6")).toBe(false);
 
+    // P2-4: colon-delimited Ollama tags resolve model family and parameter tier identically to hyphens.
+    const ollamaColon = resolveEffectiveTemperature({
+      modelId: "ollama/qwen3:4b",
+      workloadKind: "triage",
+    });
+    expect(ollamaColon.profile.familyId).toBe("qwen_thinking");
+    expect(ollamaColon.profile.parameterBillions).toBe(4);
+    expect(ollamaColon.temperature).toBe(0.4);
+    expect(ollamaColon.source).toBe("model_recommended");
+
+    const ollamaDeepSeekColon = resolveEffectiveTemperature({
+      modelId: "ollama/deepseek-r1:14b",
+      workloadKind: "triage",
+    });
+    expect(ollamaDeepSeekColon.profile.familyId).toBe("deepseek_r1");
+    expect(ollamaDeepSeekColon.profile.parameterBillions).toBe(14);
+    expect(ollamaDeepSeekColon.temperature).toBe(0.5);
+
+    // P1-2: fixed-temperature reasoning & GPT-5 models + unknown cloud models are denied by default.
     expect(isFixedTemperatureReasoningModel("openai/o3")).toBe(true);
     expect(isFixedTemperatureReasoningModel("localmodels-byok/o3-mini")).toBe(
       true,
     );
     expect(isFixedTemperatureReasoningModel("o4-mini")).toBe(true);
+    expect(
+      isFixedTemperatureReasoningModel("localmodels-byok/gpt-5-mini"),
+    ).toBe(true);
+    expect(
+      isFixedTemperatureReasoningModel("localmodels-byok/gpt-5-nano"),
+    ).toBe(true);
+    expect(isFixedTemperatureReasoningModel("openai/gpt-5.4")).toBe(true);
     expect(isFixedTemperatureReasoningModel("Spark-X2.6-4B-Q4_K_M")).toBe(
       false,
     );
+    expect(isKnownTemperatureCapableCloudModel("localmodels-byok/gpt-4o")).toBe(
+      true,
+    );
+    expect(
+      isKnownTemperatureCapableCloudModel("localmodels-byok/gpt-5-mini"),
+    ).toBe(false);
+    expect(
+      isKnownTemperatureCapableCloudModel("localmodels-byok/unknown-cloud-v1"),
+    ).toBe(false);
 
-    const o3Caps = resolveModelSamplingCapabilities({
+    for (const modelId of [
+      "localmodels-byok/o3",
+      "localmodels-byok/gpt-5-mini",
+      "localmodels-byok/gpt-5-nano",
+      "localmodels-byok/unknown-cloud-v1",
+    ]) {
+      const caps = resolveModelSamplingCapabilities({
+        runtimeType: "pi",
+        modelId,
+        allowedEfforts: ["low", "medium", "high"],
+      });
+      expect(caps.isLocalModel).toBe(false);
+      expect(caps.supportsTemperature).toBe(false);
+      expect(caps.temperatureUnsupportedReason).toBe("model_fixed_temperature");
+    }
+
+    const byokGpt4oCaps = resolveModelSamplingCapabilities({
       runtimeType: "pi",
-      modelId: "localmodels-byok/o3",
-      allowedEfforts: ["low", "medium", "high"],
+      modelId: "localmodels-byok/gpt-4o-mini",
     });
-    expect(o3Caps.isLocalModel).toBe(false);
-    expect(o3Caps.supportsTemperature).toBe(false);
-    expect(o3Caps.temperatureUnsupportedReason).toBe("model_fixed_temperature");
-    expect(o3Caps.supportsThinkingNone).toBe(false);
+    expect(byokGpt4oCaps.isLocalModel).toBe(false);
+    expect(byokGpt4oCaps.supportsTemperature).toBe(true);
 
     const claudeCaps = resolveModelSamplingCapabilities({
       runtimeType: "claude",
@@ -211,7 +282,7 @@ describe("local-model-sampling", () => {
 
     const ollamaCaps = resolveModelSamplingCapabilities({
       runtimeType: "pi",
-      modelId: "ollama/qwen3-4b",
+      modelId: "ollama/qwen3:4b",
       workloadKind: "triage",
       allowedEfforts: ["none", "low", "medium", "high"],
     });

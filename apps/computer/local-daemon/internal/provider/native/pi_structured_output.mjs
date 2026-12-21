@@ -13,6 +13,9 @@ const {
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 
+const FIXED_TEMPERATURE_MODEL_RE =
+  /(?:^|[/:])(?:o1|o3|o4|gpt-5)(?:[-_.\s:]|$)/iu;
+
 export default function registerStructuredOutputExtension(pi) {
   if (omlxCacheStoreOff) {
     pi.on("before_provider_headers", (event) => {
@@ -25,16 +28,21 @@ export default function registerStructuredOutputExtension(pi) {
     if (!event?.payload || typeof event.payload !== "object") {
       return undefined;
     }
+    const payloadModel =
+      typeof event.payload.model === "string" ? event.payload.model : "";
+    const allowTemperature =
+      typeof temperature === "number" &&
+      Number.isFinite(temperature) &&
+      !FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
     const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
       ...(budget ? { reasoning_budget_tokens: budget } : {}),
-      ...(typeof temperature === "number" && Number.isFinite(temperature)
-        ? { temperature }
-        : {}),
+      ...(allowTemperature ? { temperature } : {}),
     };
     // Emit only a single token-cap field (matching whichever key the provider
-    // payload already uses) and never raise an existing lower ceiling.
+    // payload already uses) clamped to the minimum of all positive ceilings so
+    // an existing lower max_tokens or max_completion_tokens is never raised.
     if (
       typeof maxTokens === "number" &&
       Number.isFinite(maxTokens) &&
@@ -53,12 +61,18 @@ export default function registerStructuredOutputExtension(pi) {
         nextPayload.max_tokens > 0
           ? Math.trunc(nextPayload.max_tokens)
           : undefined;
+      let clamped = cap;
+      if (existingCompletion !== undefined && existingCompletion < clamped) {
+        clamped = existingCompletion;
+      }
+      if (existingMax !== undefined && existingMax < clamped) {
+        clamped = existingMax;
+      }
       if (existingCompletion !== undefined) {
-        nextPayload.max_completion_tokens = Math.min(existingCompletion, cap);
+        nextPayload.max_completion_tokens = clamped;
         delete nextPayload.max_tokens;
       } else {
-        nextPayload.max_tokens =
-          existingMax !== undefined ? Math.min(existingMax, cap) : cap;
+        nextPayload.max_tokens = clamped;
         delete nextPayload.max_completion_tokens;
       }
     }

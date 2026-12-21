@@ -180,12 +180,12 @@ export function useApplySystemModelRoutePreset(tenantId: string) {
     mutationFn: (input: TeamHubApplySystemModelRoutePresetRequest) =>
       client.applySystemModelRoutePreset(tenantId, input),
     onMutate: (input) => {
-      const baseline = new Map(getSeqMap(queryClient));
+      const affected = new Set(affectedPresetWorkloads(input));
       const seqByKind = new Map<TeamHubSystemWorkloadKind, number>();
-      for (const kind of affectedPresetWorkloads(input)) {
+      for (const kind of affected) {
         seqByKind.set(kind, advanceRouteSeq(queryClient, tenantId, kind));
       }
-      return { baseline, seqByKind };
+      return { affected, seqByKind };
     },
     onSuccess: (
       response: TeamHubApplySystemModelRoutePresetResponse,
@@ -199,27 +199,46 @@ export function useApplySystemModelRoutePreset(tenantId: string) {
         queryClient.setQueryData<TeamHubSystemModelRouteList>(
           systemModelRoutesQueryKey(tenantId),
           (previous) => {
-            const previousByKind = new Map(
-              (previous?.items ?? []).map((item) => [item.workload_kind, item]),
+            if (!previous) {
+              return {
+                ...response.routes,
+                items: incomingItems,
+              };
+            }
+            const incomingByKind = new Map(
+              incomingItems.map((item) => [item.workload_kind, item]),
             );
-            const mergedItems = incomingItems.map((item) => {
+            const seen = new Set<TeamHubSystemWorkloadKind>();
+            // Merge ONLY rows targeted by this bulk preset/reset (and not
+            // superseded by a newer mutation); leave unaffected rows such as
+            // a concurrently updated `voice` route untouched.
+            const mergedItems = previous.items.map((existing) => {
+              seen.add(existing.workload_kind);
+              if (!context?.affected.has(existing.workload_kind)) {
+                return existing;
+              }
+              const incoming = incomingByKind.get(existing.workload_kind);
+              if (!incoming) {
+                return existing;
+              }
+              const expectedSeq = context.seqByKind.get(existing.workload_kind);
               const latestSeq = currentRouteSeq(
                 queryClient,
                 tenantId,
-                item.workload_kind,
+                existing.workload_kind,
               );
-              const expectedSeq =
-                context?.seqByKind.get(item.workload_kind) ??
-                context?.baseline.get(
-                  routeSeqKey(tenantId, item.workload_kind),
-                ) ??
-                0;
-              if (latestSeq > expectedSeq) {
-                return previousByKind.get(item.workload_kind) ?? item;
+              if (expectedSeq !== undefined && latestSeq > expectedSeq) {
+                return existing;
               }
-              return item;
+              return incoming;
             });
+            for (const incoming of incomingItems) {
+              if (!seen.has(incoming.workload_kind)) {
+                mergedItems.push(incoming);
+              }
+            }
             return {
+              ...previous,
               ...response.routes,
               items: mergedItems,
             };

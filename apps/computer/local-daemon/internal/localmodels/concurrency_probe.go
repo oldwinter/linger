@@ -29,10 +29,9 @@ const (
 	concurrencyProbeTempPrefix = ".concurrency-probes-"
 	// concurrencyProbeVersion invalidates cached entries written by older
 	// probe logic without changing the file schema.
-	// v3 calibrates the slowdown threshold for unified-memory prefill contention
-	// (1.6x slowdown / 1.85x deadline, lighter unified prompt) while still
-	// rejecting serialized ~2.0x single-slot engines as 1.
-	concurrencyProbeVersion = uint64(3)
+	// v4 invalidates early v3 caches and enforces the short-baseline relative
+	// noise allowance cap alongside calibrated unified-memory thresholds.
+	concurrencyProbeVersion = uint64(4)
 
 	maxProbedConcurrency     = uint64(2)
 	maxLocalModelConcurrency = uint64(64) // Runner Gateway LocalModel.concurrency
@@ -307,16 +306,59 @@ func (p *concurrencyProber) currentTime() time.Time {
 }
 
 type deployRecord struct {
-	ID   string `json:"id"`
-	Plan *struct {
+	ID      string `json:"id"`
+	PiModel string `json:"pi_model"`
+	Plan    *struct {
 		Endpoint *struct {
-			BaseURL string `json:"base_url"`
-			Model   string `json:"model"`
+			BaseURL      string `json:"base_url"`
+			Model        string `json:"model"`
+			GatewayModel string `json:"gateway_model"`
+			PiModel      string `json:"pi_model"`
 		} `json:"endpoint"`
 		Service *struct {
 			DeployDir string `json:"deploy_dir"`
 		} `json:"service"`
 	} `json:"plan"`
+	Registration *struct {
+		PiModel string `json:"pi_model"`
+		Model   string `json:"model"`
+	} `json:"registration"`
+}
+
+func deployRecordMatchesModelAlias(rec deployRecord, fileBase, modelID, sanitizedTarget string) (int, bool) {
+	trimmedTarget := strings.TrimSpace(modelID)
+	if trimmedTarget == "" {
+		return 1, true
+	}
+	if rec.ID != "" && rec.ID == trimmedTarget {
+		return 3, true
+	}
+	if rec.PiModel != "" && rec.PiModel == trimmedTarget {
+		return 3, true
+	}
+	if rec.Registration != nil {
+		if rec.Registration.PiModel != "" && rec.Registration.PiModel == trimmedTarget {
+			return 3, true
+		}
+		if rec.Registration.Model != "" && rec.Registration.Model == trimmedTarget {
+			return 3, true
+		}
+	}
+	if rec.Plan != nil && rec.Plan.Endpoint != nil {
+		if rec.Plan.Endpoint.PiModel != "" && rec.Plan.Endpoint.PiModel == trimmedTarget {
+			return 3, true
+		}
+		if rec.Plan.Endpoint.GatewayModel != "" && rec.Plan.Endpoint.GatewayModel == trimmedTarget {
+			return 3, true
+		}
+		if rec.Plan.Endpoint.Model != "" && rec.Plan.Endpoint.Model == trimmedTarget {
+			return 3, true
+		}
+	}
+	if sanitizedTarget != "" && (fileBase == sanitizedTarget || (rec.ID != "" && sanitizeModelFilename(rec.ID) == sanitizedTarget)) {
+		return 2, true
+	}
+	return 0, false
 }
 
 func sanitizeModelFilename(id string) string {
@@ -371,18 +413,17 @@ func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMa
 				continue
 			}
 		}
-		rank := 0
 		fileBase := strings.TrimSuffix(name, ".json")
-		switch {
-		case rec.ID != "" && rec.ID == modelID:
-			rank = 3
-		case fileBase == sanitizedTarget || (rec.ID != "" && sanitizeModelFilename(rec.ID) == sanitizedTarget):
-			rank = 2
-		case requireEndpointMatch:
-			rank = 1
-		case normalizedTargetURL != "" && rec.Plan != nil && rec.Plan.Endpoint != nil &&
-			normalizeEndpointURL(rec.Plan.Endpoint.BaseURL) == normalizedTargetURL:
-			rank = 1
+		rank, modelMatched := deployRecordMatchesModelAlias(rec, fileBase, modelID, sanitizedTarget)
+		if requireEndpointMatch {
+			if !modelMatched {
+				continue
+			}
+		} else if !modelMatched {
+			if normalizedTargetURL != "" && rec.Plan != nil && rec.Plan.Endpoint != nil &&
+				normalizeEndpointURL(rec.Plan.Endpoint.BaseURL) == normalizedTargetURL {
+				rank = 1
+			}
 		}
 		if rank > bestRank {
 			bestRank = rank
@@ -674,10 +715,12 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 	}
 
 	// Cap default fixed noise allowance as a bounded share of the baseline (15%)
-	// so very fast baselines (e.g. 20ms) cannot let a strictly serialized 2.0x
-	// second request slip under threshold (1.6x + 0.15x = 1.75x < 2.0x).
+	// for real inference baselines (>= 10ms) so fast baselines (e.g. 20ms) cannot
+	// let a strictly serialized 2.0x second request slip under threshold
+	// (1.6x + 0.15x = 1.75x < 2.0x), while preserving the small fixed loopback
+	// jitter cushion for sub-10ms synthetic/instant responses.
 	effectiveNoise := p.cfg.noiseAllowance
-	if effectiveNoise <= defaultProbeNoiseAllowance {
+	if t1 >= defaultProbeNoiseAllowance && effectiveNoise <= defaultProbeNoiseAllowance {
 		effectiveNoise = min(effectiveNoise, time.Duration(0.15*float64(t1)))
 	}
 	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + effectiveNoise

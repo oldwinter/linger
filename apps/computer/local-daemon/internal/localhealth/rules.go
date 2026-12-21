@@ -835,16 +835,20 @@ func evalR06ReasoningBloat(in EvalInput) (plannedFinding, bool) {
 				KnobKey: k, Layer: LayerTeamHub, TargetID: ptrString(route.WorkloadKind),
 				BeforeValue: beforeVal, AfterValue: afterVal,
 			})
+			stepPayload := map[string]any{
+				"mode":                     "custom",
+				"computer_id":              in.ComputerID,
+				"local_runtime_type":       nonEmpty(route.LocalRuntimeType, "pi"),
+				"runtime_model":            targetModel,
+				"runtime_reasoning_effort": bgTarget,
+			}
+			if route.RuntimeTemperature != nil {
+				stepPayload["runtime_temperature"] = *route.RuntimeTemperature
+			}
 			steps = append(steps, MutationStep{
 				KnobKey: k, Layer: LayerTeamHub, TargetID: route.WorkloadKind,
 				BeforeValue: beforeVal, AfterValue: afterVal,
-				Payload: map[string]any{
-					"mode":                     "custom",
-					"computer_id":              in.ComputerID,
-					"local_runtime_type":       nonEmpty(route.LocalRuntimeType, "pi"),
-					"runtime_model":            targetModel,
-					"runtime_reasoning_effort": bgTarget,
-				},
+				Payload: stepPayload,
 			})
 		}
 		for _, ag := range in.TeamHub.Agents {

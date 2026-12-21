@@ -118,8 +118,18 @@ func TestFilterModelInvokeTemperatureBlocksNonPiAndFixedTempReasoningModels(t *t
 	t.Parallel()
 
 	v := 0.27
-	if got := filterModelInvokeTemperature("pi", "localmodels-lib-spark/Spark-X2.6-4B", &v); got == nil || *got != 0.27 {
-		t.Fatalf("local pi temp = %v, want 0.27", got)
+	for _, allowed := range []struct {
+		runtime string
+		model   string
+	}{
+		{"pi", "localmodels-lib-spark/Spark-X2.6-4B"},
+		{"pi", "ollama/qwen3:4b"},
+		{"pi", "localmodels-byok/gpt-4o"},
+		{"pi", "localmodels-byok/claude-sonnet-4-6"},
+	} {
+		if got := filterModelInvokeTemperature(allowed.runtime, allowed.model, &v); got == nil || *got != 0.27 {
+			t.Fatalf("filterModelInvokeTemperature(%q, %q) = %v, want 0.27", allowed.runtime, allowed.model, got)
+		}
 	}
 	for _, blocked := range []struct {
 		runtime string
@@ -129,6 +139,10 @@ func TestFilterModelInvokeTemperatureBlocksNonPiAndFixedTempReasoningModels(t *t
 		{"pi", "openai/o3-mini"},
 		{"pi", "o1-preview"},
 		{"pi", "openai/o4-mini"},
+		{"pi", "localmodels-byok/gpt-5-mini"},
+		{"pi", "localmodels-byok/gpt-5-nano"},
+		{"pi", "openai/gpt-5.4"},
+		{"pi", "localmodels-byok/unknown-cloud-v1"},
 		{"claude", "claude-sonnet-4-6"},
 		{"codex", "gpt-5.4"},
 	} {
@@ -166,13 +180,19 @@ register({ on(name, fn) { handlers[name] = fn; } });
 const withCompletionCap = handlers.before_provider_request({
   payload: { model: "spark", max_completion_tokens: 8192, reasoning_effort: "high" }
 });
+const withBothCapsLowerMax = handlers.before_provider_request({
+  payload: { model: "spark", max_tokens: 128, max_completion_tokens: 8192 }
+});
 const withLowerExistingCap = handlers.before_provider_request({
   payload: { model: "spark", max_tokens: 256 }
 });
 const withNoExistingCap = handlers.before_provider_request({
   payload: { model: "spark" }
 });
-process.stdout.write(JSON.stringify({ withCompletionCap, withLowerExistingCap, withNoExistingCap }));
+const withGpt5Mini = handlers.before_provider_request({
+  payload: { model: "gpt-5-mini" }
+});
+process.stdout.write(JSON.stringify({ withCompletionCap, withBothCapsLowerMax, withLowerExistingCap, withNoExistingCap, withGpt5Mini }));
 `
 	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script)
 	out, err := cmd.CombinedOutput()
@@ -181,8 +201,10 @@ process.stdout.write(JSON.stringify({ withCompletionCap, withLowerExistingCap, w
 	}
 	var res struct {
 		WithCompletionCap    map[string]any `json:"withCompletionCap"`
+		WithBothCapsLowerMax map[string]any `json:"withBothCapsLowerMax"`
 		WithLowerExistingCap map[string]any `json:"withLowerExistingCap"`
 		WithNoExistingCap    map[string]any `json:"withNoExistingCap"`
+		WithGpt5Mini         map[string]any `json:"withGpt5Mini"`
 	}
 	if err := json.Unmarshal(out, &res); err != nil {
 		t.Fatalf("unmarshal node output: %v (%s)", err, string(out))
@@ -196,6 +218,14 @@ process.stdout.write(JSON.stringify({ withCompletionCap, withLowerExistingCap, w
 	if _, hasEffort := res.WithCompletionCap["reasoning_effort"]; hasEffort {
 		t.Fatalf("disable_thinking must delete conflicting reasoning_effort: %+v", res.WithCompletionCap)
 	}
+	// P2-3: When payload carries both max_tokens=128 and max_completion_tokens=8192 with cap=512,
+	// minimum across all three positive ceilings (128) must win without raising 128 to 512.
+	if res.WithBothCapsLowerMax["max_completion_tokens"] != float64(128) {
+		t.Fatalf("both-caps max_completion_tokens = %v, want 128", res.WithBothCapsLowerMax["max_completion_tokens"])
+	}
+	if _, hasMaxTokens := res.WithBothCapsLowerMax["max_tokens"]; hasMaxTokens {
+		t.Fatalf("both-caps payload must emit single cap field: %+v", res.WithBothCapsLowerMax)
+	}
 	if res.WithLowerExistingCap["max_tokens"] != float64(256) {
 		t.Fatalf("existing lower max_tokens=256 must not be raised: %+v", res.WithLowerExistingCap)
 	}
@@ -204,5 +234,9 @@ process.stdout.write(JSON.stringify({ withCompletionCap, withLowerExistingCap, w
 	}
 	if res.WithNoExistingCap["max_tokens"] != float64(512) {
 		t.Fatalf("default max_tokens = %v, want 512", res.WithNoExistingCap["max_tokens"])
+	}
+	// P1-2: Fixed-temperature GPT-5 family omits temperature even at provider payload layer.
+	if _, hasTemp := res.WithGpt5Mini["temperature"]; hasTemp {
+		t.Fatalf("gpt-5-mini payload must omit temperature: %+v", res.WithGpt5Mini)
 	}
 }

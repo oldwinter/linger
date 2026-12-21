@@ -1,4 +1,4 @@
-import { isLocalModelTarget } from "@linger/service-kit/local-model-sampling";
+import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import {
   managedPiModelSource,
   normalizeLocalPiModel,
@@ -65,6 +65,7 @@ export interface BackgroundBreakerEntry {
 
 export interface StandbyRuntimeModelInfo {
   readonly id: string;
+  readonly label?: string;
   readonly runtimeModel?: string;
   readonly contextWindow?: number;
   readonly isDefault?: boolean;
@@ -341,6 +342,9 @@ export function inferModelFamily(
 }
 
 export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
+  if (model.link === "subscription") {
+    return false;
+  }
   const idSource = managedPiModelSource(model.id?.trim().toLowerCase());
   const runtimeSource = managedPiModelSource(
     model.runtimeModel?.trim().toLowerCase(),
@@ -352,9 +356,27 @@ export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
     return true;
   }
   return (
-    isLocalModelTarget("pi", model.id) ||
-    isLocalModelTarget("pi", model.runtimeModel)
+    isTrustedLocalModelTarget("pi", model.id, model.link) ||
+    isTrustedLocalModelTarget("pi", model.runtimeModel, model.link)
   );
+}
+
+/**
+ * Verifies that a concrete final execution target has trusted local Pi
+ * provenance (never a cloud runtime, BYOK proxy, subscription link, or
+ * untrusted model name carrying `-FP16` / `-Q4` suffixes).
+ */
+export function isTrustedLocalFinalTarget(
+  runtimeType: LocalRuntimeType,
+  model: StandbyRuntimeModelInfo | undefined,
+  wireModel: string | undefined,
+  placementModel: string | undefined,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  if (model) {
+    return isLocalPiModel(model);
+  }
+  return isTrustedLocalModelTarget("pi", wireModel ?? placementModel);
 }
 
 export function isAddressableLocalPiModel(

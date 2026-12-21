@@ -276,10 +276,12 @@ export class RunnerOperations {
             { ...target, priority },
             reservation.connection,
           );
-          if (
-            slotAttempt < maxSlotReacquires - 1 &&
-            !sameModelEndpoint(planned.endpoint, endpoint)
-          ) {
+          if (!sameModelEndpoint(planned.endpoint, endpoint)) {
+            if (slotAttempt + 1 >= maxSlotReacquires) {
+              throw new RunnerGatewayError(
+                "Operation target model changed repeatedly while waiting for a queue slot",
+              );
+            }
             lease.release({ outcome: "not_sent" });
             endpoint = planned.endpoint;
             continue;
@@ -632,6 +634,11 @@ export class RunnerOperations {
       throw new RunnerGatewayError(
         "Operation reservation was released before admission",
       );
+    if (!sameModelEndpoint(planned.endpoint, leaseEndpoint)) {
+      throw new RunnerGatewayError(
+        "Operation queue slot does not match resolved target endpoint",
+      );
+    }
     const targetForDaemon = filterOperationTargetForDaemon(
       resolvedTarget,
       connection.hello.daemon_version,

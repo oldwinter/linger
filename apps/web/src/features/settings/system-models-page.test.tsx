@@ -1748,4 +1748,258 @@ describe("SystemModelsPage", () => {
     // Voice remains custom!
     expect(within(voiceCard).getByText("Custom route")).toBeVisible();
   });
+
+  it("omits temperature for gpt-5-mini/nano and unknown cloud models, supports ollama colon tags, and preserves concurrent voice updates across preset merges", async () => {
+    const computersWithAllowlistModels: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "ollama/qwen3:4b",
+                  is_default: true,
+                  label: "Ollama Qwen3:4B",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/gpt-5-mini",
+                  label: "GPT-5 Mini (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/gpt-5-nano",
+                  label: "GPT-5 Nano (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/unknown-cloud-v1",
+                  label: "Unknown Cloud v1 (BYOK)",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+            {
+              models: [
+                {
+                  id: "claude-sonnet-4-6",
+                  is_default: true,
+                  label: "Claude Sonnet 4.6",
+                },
+              ],
+              status: "ready",
+              type: "claude",
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseRoutes = allTenRoutesFixture();
+    const initialRoutes: TeamHubSystemModelRouteList = {
+      ...baseRoutes,
+      items: baseRoutes.items.map((item) => {
+        if (item.workload_kind === "triage") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-5-mini",
+              runtime_temperature: 0.27,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-5-mini",
+              runtime_temperature: 0.27,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "approval") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-5-nano",
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/gpt-5-nano",
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "agent_memory") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/unknown-cloud-v1",
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/unknown-cloud-v1",
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        return item;
+      }),
+    };
+
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
+        configured:
+          body.mode === "custom"
+            ? {
+                computer_id: body.computer_id!,
+                local_runtime_type: body.local_runtime_type!,
+                ...(body.runtime_model
+                  ? { runtime_model: body.runtime_model }
+                  : {}),
+              }
+            : undefined,
+        effective: {
+          computer_id: body.computer_id ?? "comp_studio",
+          computer_name: "Mac Studio",
+          local_runtime_type: body.local_runtime_type ?? "antigravity",
+          ...(body.runtime_model ? { runtime_model: body.runtime_model } : {}),
+          source: body.mode === "custom" ? "custom" : "another_me",
+        },
+        mode: body.mode,
+        updated_at: "2026-12-22T06:10:00Z",
+        workload_kind: workloadKind,
+      }),
+    );
+
+    let resolvePreset!: () => void;
+    const presetSpy = vi.fn(
+      async (body: TeamHubApplySystemModelRoutePresetRequest) => {
+        await new Promise<void>((resolve) => {
+          resolvePreset = resolve;
+        });
+        const affected = new Set(body.workloads ?? []);
+        // Server snapshot returned by preset deliberately carries an older
+        // follow_another_me voice row to prove client cache merge preserves
+        // only affected background rows and never clobbers a newer voice PUT.
+        return {
+          preset: body.preset,
+          routes: {
+            ...initialRoutes,
+            items: initialRoutes.items.map((item) => {
+              if (!affected.has(item.workload_kind)) return item;
+              return {
+                configured: {
+                  computer_id: body.computer_id!,
+                  local_runtime_type: body.local_runtime_type!,
+                  runtime_model: body.runtime_model,
+                },
+                effective: {
+                  computer_id: body.computer_id!,
+                  computer_name: "Mac Studio",
+                  local_runtime_type: body.local_runtime_type!,
+                  runtime_model: body.runtime_model,
+                  source: "custom" as const,
+                },
+                mode: "custom" as const,
+                updated_at: "2026-12-22T06:05:00Z",
+                workload_kind: item.workload_kind,
+              };
+            }),
+          },
+          updated_workloads: body.workloads ?? [],
+        };
+      },
+    );
+
+    renderSystemModelsPage(putSpy, {
+      computers: computersWithAllowlistModels,
+      onPreset: presetSpy,
+      routes: initialRoutes,
+    });
+
+    const presetCard = await screen.findByRole("region", {
+      name: "Token-saving preset",
+    });
+
+    // P2-4: Colon-delimited Ollama tag ollama/qwen3:4b parses as 4B Compact + Qwen3 Temp 0.4.
+    expect(within(presetCard).getByText("4B · Compact (<=6B)")).toBeVisible();
+    expect(
+      within(presetCard).getByText("Temp 0.4 (Qwen3 / Qwen4 recommended)"),
+    ).toBeVisible();
+
+    // P1-2: gpt-5-mini, gpt-5-nano, and unknown-cloud-v1 all disable temperature controls.
+    const workloadsRegion = screen.getByRole("region", {
+      name: "System & background workers",
+    });
+    for (const kind of ["triage", "approval", "agent_memory"]) {
+      const card = workloadsRegion.querySelector(
+        `[data-workload-kind="${kind}"]`,
+      ) as HTMLElement;
+      expect(
+        within(card).getByTestId("workload-temperature-panel"),
+      ).toHaveAttribute("data-temperature-supported", "false");
+      expect(
+        within(card).getByTestId("workload-temperature-input"),
+      ).toBeDisabled();
+    }
+
+    // Saving gpt-5-mini omits stale runtime_temperature.
+    const triageCard = workloadsRegion.querySelector(
+      '[data-workload-kind="triage"]',
+    ) as HTMLElement;
+    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    expect(putSpy.mock.calls[0]![1]).not.toHaveProperty("runtime_temperature");
+
+    // P2-6: Start a background preset request, concurrently save a custom voice route
+    // while the preset is in flight, then resolve the preset returning a stale voice row.
+    // The cached voice route MUST stay custom!
+    fireEvent.click(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    );
+    await waitFor(() => expect(presetSpy).toHaveBeenCalledTimes(1));
+
+    const voiceCard = workloadsRegion.querySelector(
+      '[data-workload-kind="voice"]',
+    ) as HTMLElement;
+    await selectOption(
+      "Routing mode for Voice & meeting notes",
+      "Custom Runtime & model",
+    );
+    fireEvent.click(within(voiceCard).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(putSpy).toHaveBeenCalledWith(
+        "voice",
+        expect.objectContaining({ mode: "custom" }),
+      ),
+    );
+    await waitFor(() =>
+      expect(within(voiceCard).getByText("Custom route")).toBeVisible(),
+    );
+
+    resolvePreset();
+    await waitFor(() =>
+      expect(
+        within(presetCard).getByText(/Applied smart tiered preset/u),
+      ).toBeVisible(),
+    );
+    // Voice row was NOT clobbered back to Follow Another Me by the stale preset payload!
+    expect(within(voiceCard).getByText("Custom route")).toBeVisible();
+  });
 });

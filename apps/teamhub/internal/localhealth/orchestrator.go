@@ -1035,6 +1035,20 @@ func (o *Orchestrator) executeTeamHubStep(
 		}
 		before, hadBefore := currentRoutes[workloadKind]
 		target := parseSystemRouteFromStep(workloadKind, computer.ComputerID, step)
+		// Effort-only tuning on the same custom route must never wipe an
+		// existing custom sampling temperature when the step payload omitted
+		// runtime_temperature.
+		_, hasExplicitTemp := step.Payload["runtime_temperature"]
+		if !hasExplicitTemp &&
+			hadBefore &&
+			before.Mode == string(httpapi.SystemModelRouteModeCustom) &&
+			target.Mode == string(httpapi.SystemModelRouteModeCustom) &&
+			before.LocalRuntimeType == target.LocalRuntimeType &&
+			before.RuntimeModel == target.RuntimeModel &&
+			before.RuntimeTemperature != nil {
+			tempCopy := *before.RuntimeTemperature
+			target.RuntimeTemperature = &tempCopy
+		}
 		updated, err := o.routes.UpdateSystemRoute(ctx, viewer.AccountID, viewer.TenantID, target)
 		if err != nil {
 			return appliedTeamHubCompensation{}, "", err

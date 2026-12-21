@@ -78,18 +78,41 @@ func TestLoopbackAPIKeyCacheInvalidatesOnMtimeChange(t *testing.T) {
 
 func TestLoopbackAPIKeyCacheReadsRuntimeIndexAndNormalizesV1Suffix(t *testing.T) {
 	stateDir := t.TempDir()
-	keyPath := filepath.Join(stateDir, "deploy-key")
-	if err := os.WriteFile(keyPath, []byte("runtime-index-key\n"), 0o600); err != nil {
+	keyPathA := filepath.Join(stateDir, "deploy-key-a")
+	keyPathB := filepath.Join(stateDir, "deploy-key-b")
+	if err := os.WriteFile(keyPathA, []byte("runtime-index-key-a\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	indexJSON := fmt.Sprintf(`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-x2.6-4b:Q4_K_M","base_url":"http://127.0.0.1:18100/v1","api_key_file":%q}]}`, keyPath)
+	if err := os.WriteFile(keyPathB, []byte("runtime-index-key-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	indexJSON := fmt.Sprintf(
+		`{"schema":"linger.local-models-runtime-index/v1","models":[{"id":"spark-x2.6-4b:Q4_K_M","pi_model":"localmodels-lib-spark/Spark-X2.6-4B","base_url":"http://127.0.0.1:18100/v1","api_key_file":%q},{"id":"qwen3-4b:Q4_K_M","gateway_model":"qwen3-4b-gw","base_url":"http://127.0.0.1:18100/v1","api_key_file":%q}]}`,
+		keyPathA,
+		keyPathB,
+	)
 	if err := os.WriteFile(filepath.Join(stateDir, "runtime-index.json"), []byte(indexJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	cache := newLoopbackAPIKeyCache()
-	if got := cache.lookup(stateDir, "different-id", "http://127.0.0.1:18100"); got != "runtime-index-key" {
-		t.Fatalf("runtime-index lookup (without /v1) = %q, want runtime-index-key", got)
+	// Exact model ID and known aliases (pi_model / gateway_model) resolve their own key
+	// even when multiple records share the same normalized loopback endpoint.
+	if got := cache.lookup(stateDir, "spark-x2.6-4b:Q4_K_M", "http://127.0.0.1:18100"); got != "runtime-index-key-a" {
+		t.Fatalf("model A lookup (without /v1) = %q, want runtime-index-key-a", got)
+	}
+	if got := cache.lookup(stateDir, "localmodels-lib-spark/Spark-X2.6-4B", "http://127.0.0.1:18100/v1"); got != "runtime-index-key-a" {
+		t.Fatalf("model A pi_model alias lookup = %q, want runtime-index-key-a", got)
+	}
+	if got := cache.lookup(stateDir, "qwen3-4b:Q4_K_M", "http://127.0.0.1:18100"); got != "runtime-index-key-b" {
+		t.Fatalf("model B lookup on shared endpoint = %q, want runtime-index-key-b", got)
+	}
+	if got := cache.lookup(stateDir, "qwen3-4b-gw", "http://127.0.0.1:18100/v1"); got != "runtime-index-key-b" {
+		t.Fatalf("model B gateway_model alias lookup = %q, want runtime-index-key-b", got)
+	}
+	// Unknown model ID on the same endpoint must NOT grab another model's key.
+	if got := cache.lookup(stateDir, "different-id", "http://127.0.0.1:18100"); got != "" {
+		t.Fatalf("unrelated model on same endpoint = %q, want empty", got)
 	}
 	// Same model ID redeployed on a different port must NOT hand out the new
 	// port's API key to a stale caller querying the old port.

@@ -171,7 +171,10 @@ const LOCAL_PROVIDER_PREFIXES: readonly string[] = [
 ];
 
 const FIXED_TEMPERATURE_REASONING_MODEL_PATTERN =
-  /(?:^|[/:])(?:o1|o3|o4-mini)(?:[-_.\s]|$)/iu;
+  /(?:^|[/:])(?:o1|o3|o4|gpt-5)(?:[-_.\s:]|$)/iu;
+
+const KNOWN_CLOUD_TEMPERATURE_CAPABLE_PATTERN =
+  /(?:^|[/:])(?:gpt-4o?|gpt-3\.5|claude|gemini|deepseek|qwen|qwq|llama|meta-llama|mistral|mixtral|codestral|devstral|ministral|gemma|glm|chatglm|grok|kimi|moonshot|spark)(?:[-_.\s:\d]|$)/iu;
 
 /** Hard output token ceilings for local Pi background calls so small local
  * models cannot spin to 16K runaway completions. */
@@ -205,7 +208,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "spark",
     familyLabel: "Spark-X2.6",
-    pattern: /(?:^|[^a-z0-9])spark(?:[-_.\s]?x?\d|$)/iu,
+    pattern: /(?:^|[^a-z0-9])spark(?:[-_.\s:]?x?\d|$)/iu,
     chatDefaultTemperature: 1.0,
     backgroundStructuredTemperature: 0.2,
     backgroundSynthesisTemperature: 0.3,
@@ -217,7 +220,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "deepseek_r1",
     familyLabel: "DeepSeek-R1",
-    pattern: /(?:^|[^a-z0-9])deepseek[-_.\s]?r1(?:[-_.\s]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])deepseek[-_.\s]?r1(?:[-_.\s:]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.5,
     backgroundSynthesisTemperature: 0.6,
@@ -230,7 +233,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
     familyId: "deepseek_instruct",
     familyLabel: "DeepSeek",
     pattern:
-      /(?:^|[^a-z0-9])deepseek[-_.\s]?(?:coder|v\d|chat|lite|prover)(?:[-_.\s]|$)/iu,
+      /(?:^|[^a-z0-9])deepseek[-_.\s]?(?:coder|v\d|chat|lite|prover)(?:[-_.\s:]|$)/iu,
     chatDefaultTemperature: 0.7,
     backgroundStructuredTemperature: 0.2,
     backgroundSynthesisTemperature: 0.3,
@@ -242,7 +245,8 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "qwen_thinking",
     familyLabel: "Qwen3 / Qwen4",
-    pattern: /(?:^|[^a-z0-9])(?:qwen[-_.\s]?[34](?:\.\d+)?|qwq)(?:[-_.\s]|$)/iu,
+    pattern:
+      /(?:^|[^a-z0-9])(?:qwen[-_.\s]?[34](?:\.\d+)?|qwq)(?:[-_.\s:]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.4,
     backgroundSynthesisTemperature: 0.5,
@@ -254,7 +258,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "gemma",
     familyLabel: "Gemma",
-    pattern: /(?:^|[^a-z0-9])gemma(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])gemma(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 1.0,
     backgroundStructuredTemperature: 0.2,
     backgroundSynthesisTemperature: 0.3,
@@ -266,7 +270,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "lfm",
     familyLabel: "LFM",
-    pattern: /(?:^|[^a-z0-9])lfm(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])lfm(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.1,
     backgroundStructuredTemperature: 0.1,
     backgroundSynthesisTemperature: 0.2,
@@ -278,7 +282,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "llama",
     familyLabel: "Llama",
-    pattern: /(?:^|[^a-z0-9])(?:meta-llama|llama)(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])(?:meta-llama|llama)(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.7,
     backgroundStructuredTemperature: 0.15,
     backgroundSynthesisTemperature: 0.3,
@@ -291,7 +295,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
     familyId: "mistral",
     familyLabel: "Mistral",
     pattern:
-      /(?:^|[^a-z0-9])(?:mistral|mixtral|codestral|devstral|ministral)(?:[-_.\s\d]|$)/iu,
+      /(?:^|[^a-z0-9])(?:mistral|mixtral|codestral|devstral|ministral)(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.7,
     backgroundStructuredTemperature: 0.15,
     backgroundSynthesisTemperature: 0.3,
@@ -303,7 +307,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "minicpm",
     familyLabel: "MiniCPM",
-    pattern: /(?:^|[^a-z0-9])minicpm(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])minicpm(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 1.0,
     backgroundStructuredTemperature: 0.2,
     backgroundSynthesisTemperature: 0.3,
@@ -315,7 +319,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "ling",
     familyLabel: "Ling",
-    pattern: /(?:^|[^a-z0-9])ling(?:[-_.\s]\d|$)/iu,
+    pattern: /(?:^|[^a-z0-9])ling(?:[-_.\s:]\d|$)/iu,
     chatDefaultTemperature: 1.0,
     backgroundStructuredTemperature: 0.3,
     backgroundSynthesisTemperature: 0.4,
@@ -327,7 +331,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "inkling",
     familyLabel: "Inkling",
-    pattern: /(?:^|[^a-z0-9])inkling(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])inkling(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.3,
     backgroundSynthesisTemperature: 0.4,
@@ -339,7 +343,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "nanbeige",
     familyLabel: "Nanbeige",
-    pattern: /(?:^|[^a-z0-9])nanbeige(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])nanbeige(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.3,
     backgroundSynthesisTemperature: 0.4,
@@ -351,7 +355,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "glm",
     familyLabel: "GLM",
-    pattern: /(?:^|[^a-z0-9])(?:glm|chatglm)(?:[-_.\s\d]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])(?:glm|chatglm)(?:[-_.\s:\d]|$)/iu,
     chatDefaultTemperature: 0.7,
     backgroundStructuredTemperature: 0.3,
     backgroundSynthesisTemperature: 0.4,
@@ -513,12 +517,13 @@ export function classifyModelParameterTier(
 }
 
 /**
- * Unified local-model target classifier shared between Web Settings UI and
- * Node Services background model execution so both layers agree on local Pi
- * engines (managed localmodels library, oMLX, Ollama, LM Studio, local GGUF)
- * versus cloud/BYOK endpoints.
+ * Trusted local-model provenance check shared across Web Settings UI and Node
+ * Services execution. Relies strictly on explicit managed local providers or
+ * local engine prefixes (`localmodels-*`, `ollama/`, `lmstudio/`, `omlx/`,
+ * `local/`) plus non-subscription link provenance; NEVER guesses locality from
+ * model-name suffixes such as `-FP16`, `-Q4`, or `gguf`.
  */
-export function isLocalModelTarget(
+export function isTrustedLocalModelTarget(
   runtimeType: string | undefined,
   modelId: string | undefined,
   modelLink?: string,
@@ -531,23 +536,31 @@ export function isLocalModelTarget(
   if (source === "byok") return false;
   if (source === "local") return true;
   const lower = trimmed.toLowerCase();
-  if (CLOUD_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+  if (
+    lower.startsWith("subscription/") ||
+    CLOUD_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
     return false;
   }
-  if (LOCAL_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
-    return true;
-  }
-  return (
-    /(?:^|[-_/.])(?:omlx|ollama|lmstudio|gguf)(?:$|[-_/.])/iu.test(lower) ||
-    /(?:^|[-_/.])(?:q[2-8]_[0-9a-z_]+|iq[1-4]_[a-z0-9_]+|mxfp4|fp16)(?:$|[-_/.])/iu.test(
-      lower,
-    )
-  );
+  return LOCAL_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
 /**
- * Returns true for OpenAI fixed-temperature reasoning models (`o1`, `o3`,
- * `o4-mini`) that reject arbitrary sampling temperature overrides.
+ * Unified local-model target classifier shared between Web Settings UI and
+ * Node Services background model execution so both layers agree on trusted
+ * local Pi engines versus cloud/BYOK/subscription endpoints.
+ */
+export function isLocalModelTarget(
+  runtimeType: string | undefined,
+  modelId: string | undefined,
+  modelLink?: string,
+): boolean {
+  return isTrustedLocalModelTarget(runtimeType, modelId, modelLink);
+}
+
+/**
+ * Returns true for fixed-temperature reasoning / GPT-5 models (`o1`, `o3`,
+ * `o4*`, `gpt-5*`) that reject arbitrary sampling temperature overrides.
  */
 export function isFixedTemperatureReasoningModel(
   modelId?: string,
@@ -555,6 +568,26 @@ export function isFixedTemperatureReasoningModel(
 ): boolean {
   for (const candidate of modelNameCandidates(modelId, modelLabel)) {
     if (FIXED_TEMPERATURE_REASONING_MODEL_PATTERN.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Allowlist of known non-local (cloud/BYOK) model families that reliably accept
+ * custom sampling `temperature` overrides. Unknown cloud models and fixed-temp
+ * reasoning models (`gpt-5*`, `o1`, `o3`, `o4*`) are rejected by default.
+ */
+export function isKnownTemperatureCapableCloudModel(
+  modelId?: string,
+  modelLabel?: string,
+): boolean {
+  if (isFixedTemperatureReasoningModel(modelId, modelLabel)) {
+    return false;
+  }
+  for (const candidate of modelNameCandidates(modelId, modelLabel)) {
+    if (KNOWN_CLOUD_TEMPERATURE_CAPABLE_PATTERN.test(candidate)) {
       return true;
     }
   }
@@ -651,7 +684,7 @@ export function resolveModelSamplingCapabilities(options: {
     options.modelLabel,
   );
 
-  let supportsTemperature = true;
+  let supportsTemperature: boolean;
   let temperatureUnsupportedReason: TemperatureUnsupportedReason | undefined;
   if (options.workloadKind === "look_around") {
     supportsTemperature = false;
@@ -660,6 +693,14 @@ export function resolveModelSamplingCapabilities(options: {
     supportsTemperature = false;
     temperatureUnsupportedReason = "runtime_fixed_temperature";
   } else if (fixedTempModel) {
+    supportsTemperature = false;
+    temperatureUnsupportedReason = "model_fixed_temperature";
+  } else if (
+    isLocalModel ||
+    isKnownTemperatureCapableCloudModel(options.modelId, options.modelLabel)
+  ) {
+    supportsTemperature = true;
+  } else {
     supportsTemperature = false;
     temperatureUnsupportedReason = "model_fixed_temperature";
   }

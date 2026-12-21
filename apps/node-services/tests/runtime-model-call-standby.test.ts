@@ -1253,4 +1253,195 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       timeoutModelCall.close();
     }
   });
+
+  it("blocks localOnly=true on removed local overrides (BYOK o3 default) and subscription -FP16 models across single and chain calls, omits temperature on gpt-5-mini/nano/unknown cloud, and aligns alias label & ollama:tag temps", async () => {
+    // 1. P1-1: wiki_lint custom route points to a removed local model while Pi
+    //    default is BYOK o3 -> BOTH single and chain calls MUST reject BEFORE
+    //    acquiring any queue slot or calling BYOK o3.
+    const removedOverrideHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            isDefault: true,
+            link: "api",
+          },
+          {
+            id: "subscription/customcloud/reasoning-FP16",
+            runtimeModel: "subscription/customcloud/reasoning-FP16",
+            link: "subscription",
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            link: "subscription",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    const removedOverridePlacement: ModelPlacement = {
+      ...piPlacement,
+      model: "localmodels-byok/o3",
+      workloadOverrides: {
+        wiki_lint: {
+          computerId: "computer-1",
+          runtimeType: "pi",
+          model: "localmodels-lib-removed/old-model",
+        },
+      },
+    };
+    try {
+      await expect(
+        removedOverrideHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:removed-override-single",
+          placement: removedOverridePlacement,
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      await expect(
+        removedOverrideHarness.modelCall.chain(
+          {
+            kind: "wiki",
+            workloadKind: "wiki_lint",
+            key: "wiki:lint:removed-override-chain",
+            placement: removedOverridePlacement,
+            preferHeterogeneousFrom: { localOnly: true },
+          },
+          async (chain) => chain.text({ step: "s1", input: "Private chain" }),
+        ),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      // Subscription model carrying `-FP16` suffix must NEVER pass localOnly!
+      await expect(
+        removedOverrideHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:sub-fp16",
+          placement: {
+            ...piPlacement,
+            model: "subscription/customcloud/reasoning-FP16",
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "runtime_unavailable",
+      });
+      expect(removedOverrideHarness.acquiredEndpoints).toEqual([]);
+      expect(removedOverrideHarness.invokeModel).not.toHaveBeenCalled();
+    } finally {
+      removedOverrideHarness.modelCall.close();
+    }
+
+    // 2. P1-2: Pi BYOK gpt-5-mini, gpt-5-nano, and unknown cloud models omit
+    //    custom temperature by default (allowlist only).
+    const cloudAllowlistHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/gpt-5-mini",
+            runtimeModel: "localmodels-byok/gpt-5-mini",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/gpt-5-nano",
+            runtimeModel: "localmodels-byok/gpt-5-nano",
+            link: "api",
+          },
+          {
+            id: "localmodels-byok/unknown-cloud-v1",
+            runtimeModel: "localmodels-byok/unknown-cloud-v1",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      for (const modelId of [
+        "localmodels-byok/gpt-5-mini",
+        "localmodels-byok/gpt-5-nano",
+        "localmodels-byok/unknown-cloud-v1",
+      ]) {
+        await cloudAllowlistHarness.modelCall.text({
+          kind: "memory",
+          key: `memory:temp-omit:${modelId}`,
+          placement: {
+            ...piPlacement,
+            model: modelId,
+            temperature: 0.27,
+          },
+          input: "Summarize",
+        });
+        const sentReq = cloudAllowlistHarness.invokeModel.mock.calls.at(-1)![1];
+        expect(sentReq.temperature).toBeUndefined();
+      }
+    } finally {
+      cloudAllowlistHarness.modelCall.close();
+    }
+
+    // 3. P2-4 & P2-5: ollama/qwen3:4b gets 0.4, and catalog alias
+    //    localmodels-lib-alias/chat with label "Spark-X2.6-4B" gets 0.2.
+    const aliasAndColonHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "ollama/qwen3:4b",
+            runtimeModel: "ollama/qwen3:4b",
+            link: "api",
+          },
+          {
+            id: "localmodels-lib-alias/chat",
+            label: "Spark-X2.6-4B",
+            runtimeModel: "localmodels-lib-alias/chat",
+            link: "api",
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await aliasAndColonHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:ollama-colon",
+        placement: { ...piPlacement, model: "ollama/qwen3:4b" },
+        input: "Triage",
+      });
+      expect(
+        aliasAndColonHarness.invokeModel.mock.calls[0]![1].temperature,
+      ).toBe(0.4);
+      expect(aliasAndColonHarness.invokeModel.mock.calls[0]![1].maxTokens).toBe(
+        512,
+      );
+
+      await aliasAndColonHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:alias-label",
+        placement: { ...piPlacement, model: "localmodels-lib-alias/chat" },
+        input: "Triage",
+      });
+      expect(
+        aliasAndColonHarness.invokeModel.mock.calls[1]![1].temperature,
+      ).toBe(0.2);
+    } finally {
+      aliasAndColonHarness.modelCall.close();
+    }
+  });
 });
