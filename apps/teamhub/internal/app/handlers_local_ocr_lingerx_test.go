@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -354,9 +355,51 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 }
 
 func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
-	localACalls := 0
+	var (
+		stateMu              sync.Mutex
+		localACalls          int
+		localAMode           = "not_installed"
+		runnerTargetComputer string
+		runnerMode           string
+	)
+	setRunnerMode := func(m string) {
+		stateMu.Lock()
+		runnerMode = m
+		stateMu.Unlock()
+	}
+	setLocalAMode := func(m string) {
+		stateMu.Lock()
+		localAMode = m
+		stateMu.Unlock()
+	}
+	getLocalACalls := func() int {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return localACalls
+	}
+	getRunnerTarget := func() string {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return runnerTargetComputer
+	}
+
 	localADaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stateMu.Lock()
 		localACalls++
+		mode := localAMode
+		stateMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if mode == "airgap" {
+			// Deliberately unrelated prose (no "airgap" keyword) to verify structured code propagation.
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "AIRGAP_BLOCKED",
+					"message": "Request declined by host policy.",
+				},
+			})
+			return
+		}
 		// Simulate local computer A lacking PP-OCRv6 weights (503).
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -368,24 +411,24 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 	}))
 	defer localADaemon.Close()
 
-	var (
-		runnerTargetComputer string
-		runnerMode           string
-	)
 	runnerGateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Path: /v1/tenants/{t}/owners/{o}/local-computers/{computerId}/local-ai-control
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		stateMu.Lock()
 		if len(parts) >= 7 {
 			runnerTargetComputer = parts[6]
 		}
+		mode := runnerMode
+		stateMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		switch runnerMode {
+		switch mode {
 		case "airgap":
+			// Deliberately unrelated prose (no "airgap" keyword) to verify structured code propagation.
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error": map[string]any{
 					"code":    "AIRGAP_BLOCKED",
-					"message": "Air-gapped mode blocks missing PP-OCRv6 weights on remote computer.",
+					"message": "Policy refused operation on remote computer.",
 				},
 			})
 			return
@@ -404,6 +447,40 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 				"error": map[string]any{
 					"code":    "LOCAL_MEDIA_TIMEOUT",
 					"message": "OCR timed out on computer B.",
+				},
+			})
+			return
+		case "control_timeout":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "LOCAL_AI_CONTROL_TIMEOUT",
+					"message": "Runner control request timed out.",
+				},
+			})
+			return
+		case "generic_504":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "UPSTREAM_TIMEOUT",
+					"message": "Upstream timed out.",
+				},
+			})
+			return
+		case "slow_120ms":
+			select {
+			case <-time.After(120 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"text":       "Slow Remote OCR",
+					"lines":      []any{},
+					"latency_ms": 120.0,
+					"provider":   "CPUExecutionProvider",
+					"model":      localmedia.DefaultOCRModel,
 				},
 			})
 			return
@@ -466,11 +543,11 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("remote B status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if localACalls != 0 {
-		t.Fatalf("local computer A MUST NOT be called for target computer B, calls=%d", localACalls)
+	if getLocalACalls() != 0 {
+		t.Fatalf("local computer A MUST NOT be called for target computer B, calls=%d", getLocalACalls())
 	}
-	if runnerTargetComputer != "comp_remote_B" {
-		t.Fatalf("runnerTargetComputer=%q want comp_remote_B", runnerTargetComputer)
+	if getRunnerTarget() != "comp_remote_B" {
+		t.Fatalf("runnerTargetComputer=%q want comp_remote_B", getRunnerTarget())
 	}
 	var out localmedia.OCRResult
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Text != "Remote Computer B OCR" {
@@ -491,20 +568,25 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("remote B oversized status=%d want 413 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if localACalls != 0 {
-		t.Fatalf("local computer A MUST NOT be called for oversized remote B request, calls=%d", localACalls)
+	if getLocalACalls() != 0 {
+		t.Fatalf("local computer A MUST NOT be called for oversized remote B request, calls=%d", getLocalACalls())
 	}
 
-	// 3. Structured status code preservation over Runner Gateway: AIRGAP_BLOCKED=409, NOT_INSTALLED=503, TIMEOUT=504.
+	// 3. Structured status code & details.reason preservation over Runner Gateway:
+	//    AIRGAP_BLOCKED=409 (+ details.reason="AIRGAP_BLOCKED"), NOT_INSTALLED=503,
+	//    LOCAL_MEDIA_TIMEOUT/LOCAL_AI_CONTROL_TIMEOUT/generic 504 = 504.
 	for _, tc := range []struct {
 		mode       string
 		wantStatus int
+		wantReason string
 	}{
-		{"airgap", http.StatusConflict},
-		{"not_installed", http.StatusServiceUnavailable},
-		{"timeout", http.StatusGatewayTimeout},
+		{"airgap", http.StatusConflict, "AIRGAP_BLOCKED"},
+		{"not_installed", http.StatusServiceUnavailable, ""},
+		{"timeout", http.StatusGatewayTimeout, ""},
+		{"control_timeout", http.StatusGatewayTimeout, ""},
+		{"generic_504", http.StatusGatewayTimeout, ""},
 	} {
-		runnerMode = tc.mode
+		setRunnerMode(tc.mode)
 		rec = httptest.NewRecorder()
 		req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
 		req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
@@ -513,18 +595,73 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 		if rec.Code != tc.wantStatus {
 			t.Fatalf("runner mode %s status=%d want %d (body=%s)", tc.mode, rec.Code, tc.wantStatus, rec.Body.String())
 		}
+		if tc.wantReason != "" {
+			var errEnv struct {
+				Error struct {
+					Code    string `json:"code"`
+					Details *struct {
+						Reason string `json:"reason"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errEnv); err != nil {
+				t.Fatalf("runner mode %s decode error body: %v (body=%s)", tc.mode, err, rec.Body.String())
+			}
+			if errEnv.Error.Code != "operation_forbidden" || errEnv.Error.Details == nil || errEnv.Error.Details.Reason != tc.wantReason {
+				t.Fatalf("runner mode %s expected operation_forbidden + details.reason=%q, got %+v (body=%s)", tc.mode, tc.wantReason, errEnv, rec.Body.String())
+			}
+		}
+	}
+
+	// 3b. Short client deadline (30ms) against slow 120ms Runner upstream MUST return HTTP 504 (not 503).
+	setRunnerMode("slow_120ms")
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer shortCancel()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON)).WithContext(shortCtx)
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("short deadline against slow runner status=%d want 504 (body=%s)", rec.Code, rec.Body.String())
 	}
 
 	// 4. Target computer A hits local computer A directly and surfaces A's 503 LOCAL_MEDIA_NOT_INSTALLED (without misrouting).
 	placedComputer = "comp_local_A"
-	runnerMode = ""
+	setRunnerMode("")
+	setLocalAMode("not_installed")
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
 	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
 	req.Header.Set("Content-Type", "application/json")
 	engine.ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable || localACalls != 1 {
-		t.Fatalf("local A missing weights status=%d calls=%d, want (503, 1) (body=%s)", rec.Code, localACalls, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable || getLocalACalls() != 1 {
+		t.Fatalf("local A missing weights status=%d calls=%d, want (503, 1) (body=%s)", rec.Code, getLocalACalls(), rec.Body.String())
+	}
+
+	// 5. Direct loopback path on computer A returning AIRGAP_BLOCKED with unrelated prose preserves 409 + details.reason="AIRGAP_BLOCKED".
+	setLocalAMode("airgap")
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("direct local A airgap status=%d want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var directErrEnv struct {
+		Error struct {
+			Code    string `json:"code"`
+			Details *struct {
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &directErrEnv); err != nil {
+		t.Fatalf("direct local A airgap decode error body: %v", err)
+	}
+	if directErrEnv.Error.Code != "operation_forbidden" || directErrEnv.Error.Details == nil || directErrEnv.Error.Details.Reason != "AIRGAP_BLOCKED" {
+		t.Fatalf("direct local A airgap expected operation_forbidden + details.reason=AIRGAP_BLOCKED, got %+v (body=%s)", directErrEnv, rec.Body.String())
 	}
 }
 

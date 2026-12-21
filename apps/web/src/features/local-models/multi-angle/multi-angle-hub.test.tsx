@@ -1078,6 +1078,189 @@ describe("Local Models Multi-Angle Hub", () => {
     }
   });
 
+  it("clears previous image immediately while reading a replacement image so image A can never submit under image B sequence", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const computerId = "comp_ocr_read_race";
+    const seenPayloads: string[] = [];
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr",
+      async ({ request }) => {
+        const body = (await request.json()) as { image_base64: string };
+        seenPayloads.push(body.image_base64);
+        return {
+          latency_ms: 15,
+          lines: [
+            {
+              box: [
+                [0, 0],
+                [10, 0],
+                [10, 10],
+                [0, 10],
+              ],
+              confidence: 0.99,
+              text:
+                body.image_base64 === "QkJC" ? "Image B OK" : "Image A LEAK",
+            },
+          ],
+          model: "pp-ocrv6-medium",
+          provider: "CoreMLExecutionProvider",
+          text: body.image_base64 === "QkJC" ? "Image B OK" : "Image A LEAK",
+        };
+      },
+    );
+
+    const readyStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "onnx-runtime",
+          installed: true,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "managed",
+          running: true,
+          state: "installed",
+          supported: true,
+          supported_platforms: ["darwin/arm64", "linux/x86_64"],
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          artifact_repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          artifacts_count: 2,
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 145_000_000,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 146_800_640,
+          estimated_peak_bytes: 671_088_640,
+          id: "pp-ocrv6-medium",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "ocr",
+          name: "PP-OCRv6 Medium (ONNX)",
+          origin: "managed",
+          quantization: "FP32 ONNX",
+          repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "ocr",
+          state: "installed",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id:
+            "PaddlePaddle/PP-OCRv6_medium_det_onnx + PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: true,
+        installed: true,
+        model: "pp-ocrv6-medium",
+        model_installed: true,
+        running: true,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const OriginalFileReader = globalThis.FileReader;
+    let releaseFileBRead: (() => void) | null = null;
+    class ControlledFileReader {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(blob: Blob) {
+        const name = blob instanceof File ? blob.name : "";
+        if (name === "b.png") {
+          releaseFileBRead = () => {
+            this.result = "data:image/png;base64,QkJC";
+            this.onload?.();
+          };
+          return;
+        }
+        this.result = "data:image/png;base64,QUFB";
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("FileReader", ControlledFileReader);
+
+    try {
+      const { container } = render(
+        <MemoryRouter>
+          <QueryClientProvider client={createQueryClient()}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <OcrAnglePanel
+                computerId={computerId}
+                liveStatus={readyStatus}
+                offline={false}
+                onOpenVisionModels={() => undefined}
+                readOnly={false}
+                tenantId={tenantId}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      const fileInput = container.querySelector<HTMLInputElement>(
+        "[data-ocr-file-input]",
+      )!;
+      const dropzone = container.querySelector("[data-ocr-dropzone]")!;
+      const fileA = new File(
+        [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x01])],
+        "a.png",
+        { type: "image/png" },
+      );
+      const fileB = new File(
+        [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x02])],
+        "b.png",
+        { type: "image/png" },
+      );
+
+      // Select valid PNG A -> A is displayed and Recognize button is available.
+      fireEvent.change(fileInput, { target: { files: [fileA] } });
+      await screen.findByText("a.png");
+      expect(
+        screen.getByRole("button", { name: "Recognize text" }),
+      ).toBeEnabled();
+
+      // Drop PNG B while B's FileReader is suspended -> old A and Recognize button MUST disappear immediately.
+      fireEvent.drop(dropzone, { dataTransfer: { files: [fileB] } });
+      await waitFor(() => {
+        expect(screen.queryByText("a.png")).toBeNull();
+      });
+      expect(
+        screen.queryByRole("button", { name: "Recognize text" }),
+      ).toBeNull();
+      expect(seenPayloads).toHaveLength(0);
+      expect(releaseFileBRead).not.toBeNull();
+
+      // Now finish reading B -> b.png renders and Recognize submits ONLY B's bytes, never A's.
+      const finishB = releaseFileBRead as (() => void) | null;
+      finishB?.();
+      await screen.findByText("b.png");
+      fireEvent.click(screen.getByRole("button", { name: "Recognize text" }));
+      await waitFor(() => {
+        expect(
+          container.querySelector("[data-ocr-result-text]")?.textContent,
+        ).toBe("Image B OK");
+      });
+      expect(seenPayloads).toEqual(["QkJC"]);
+      expect(screen.queryByText("Image A LEAK")).toBeNull();
+    } finally {
+      vi.stubGlobal("FileReader", OriginalFileReader);
+    }
+  });
+
   it("disables unsupported OCR setup button with reason and keeps retrieval accel badge honest", async () => {
     const status: LocalMultimodalStatusView = {
       available: true,

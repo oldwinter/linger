@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -333,10 +334,17 @@ func (a *App) writeAgentLocalOcrMediaError(c *gin.Context, err error) {
 	}
 	switch {
 	case errors.Is(err, localmedia.ErrAirgapBlocked):
-		a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, msg)
+		reason := agentapi.AgentApiErrorDetailsReasonAirgapBlocked
+		a.writeAgentAPIErrorWithDetails(
+			c,
+			http.StatusConflict,
+			agentapi.AgentApiErrorCodeOperationForbidden,
+			msg,
+			&agentapi.AgentApiErrorDetails{Reason: &reason},
+		)
 	case errors.Is(err, localmedia.ErrPayloadTooLarge):
 		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, agentapi.AgentApiErrorCodeInvalidInput, msg)
-	case errors.Is(err, localmedia.ErrTimeout):
+	case errors.Is(err, localmedia.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
 		a.writeAgentAPIError(c, http.StatusGatewayTimeout, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
 	default:
 		a.writeLocalMediaError(c, err)
@@ -353,7 +361,14 @@ func (a *App) writeAgentLocalOcrGatewayError(c *gin.Context, err error) {
 			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, agentapi.AgentApiErrorCodeInvalidInput, upErr.Message)
 		case http.StatusConflict:
 			if upErr.Code == "AIRGAP_BLOCKED" {
-				a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, upErr.Message)
+				reason := agentapi.AgentApiErrorDetailsReasonAirgapBlocked
+				a.writeAgentAPIErrorWithDetails(
+					c,
+					http.StatusConflict,
+					agentapi.AgentApiErrorCodeOperationForbidden,
+					upErr.Message,
+					&agentapi.AgentApiErrorDetails{Reason: &reason},
+				)
 				return
 			}
 			a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
@@ -364,6 +379,10 @@ func (a *App) writeAgentLocalOcrGatewayError(c *gin.Context, err error) {
 		default:
 			a.writeAgentAPIError(c, http.StatusBadGateway, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
 		}
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		a.writeAgentAPIError(c, http.StatusGatewayTimeout, agentapi.AgentApiErrorCodeDependencyUnavailable, "Local OCR request timed out")
 		return
 	}
 	a.writeAgentAPIError(c, http.StatusBadGateway, agentapi.AgentApiErrorCodeDependencyUnavailable, "Local OCR execution failed")

@@ -829,11 +829,13 @@ class ONNXInferenceRuntime:
         """Run an ONNX session and gracefully fall back to CPUExecutionProvider
         if an accelerated EP (CoreML/DirectML/CUDA) fails at execution time
         (e.g. dynamic zero-length KV-cache tensors rejected by CoreML)."""
-        sess = bundle["sess"]
+        with self._lock:
+            sess = bundle["sess"]
+            used_provider = str(bundle.get("provider") or "CPUExecutionProvider")
         try:
             return list(sess.run(list(output_names), feed))
         except Exception:
-            if bundle.get("provider") == "CPUExecutionProvider":
+            if used_provider == "CPUExecutionProvider":
                 raise
             onnx_path = bundle.get("onnx_path")
             trusted_root = bundle.get("trusted_root")
@@ -845,8 +847,8 @@ class ONNXInferenceRuntime:
                     bundle["sess"] = cpu_sess
                     bundle["provider"] = "CPUExecutionProvider"
                     self._active_provider = "CPUExecutionProvider"
-                sess = bundle["sess"]
-            return list(sess.run(list(output_names), feed))
+                cpu_sess_ready = bundle["sess"]
+            return list(cpu_sess_ready.run(list(output_names), feed))
 
     def _run_ocr_stage_with_cpu_fallback(
         self,
@@ -855,18 +857,26 @@ class ONNXInferenceRuntime:
         tensor: Any,
     ) -> List[Any]:
         """Run one PP-OCRv6 stage (det or rec) and fall back ONLY that stage to
-        CPUExecutionProvider + retry once if an accelerated EP throws at runtime."""
+        CPUExecutionProvider + retry once if an accelerated EP throws at runtime.
+
+        Snapshots (session, input_name, used_provider) together under self._lock
+        so concurrent callers still holding a pre-fallback accelerated session
+        always observe used_provider != CPUExecutionProvider and retry once on
+        the shared CPU session rather than skipping fallback and returning 500.
+        """
         sess_key = f"{stage}_sess"
         input_key = f"{stage}_input"
         provider_key = f"{stage}_provider"
         path_key = f"{stage}_onnx_path"
 
-        sess = bundle[sess_key]
-        input_name = bundle[input_key]
+        with self._lock:
+            sess = bundle[sess_key]
+            input_name = bundle[input_key]
+            used_provider = str(bundle.get(provider_key) or "CPUExecutionProvider")
         try:
             return list(sess.run(None, {input_name: tensor}))
         except Exception:
-            if bundle.get(provider_key) == "CPUExecutionProvider":
+            if used_provider == "CPUExecutionProvider":
                 raise
             onnx_path = bundle.get(path_key)
             trusted_root = bundle.get("trusted_root")
@@ -884,9 +894,9 @@ class ONNXInferenceRuntime:
                     rec_p = bundle.get("rec_provider", "CPUExecutionProvider")
                     bundle["provider"] = det_p if det_p == rec_p else "CPUExecutionProvider"
                     self._active_provider = bundle["provider"]
-                sess = bundle[sess_key]
-                input_name = bundle[input_key]
-            return list(sess.run(None, {input_name: tensor}))
+                cpu_sess_ready = bundle[sess_key]
+                cpu_input_name = bundle[input_key]
+            return list(cpu_sess_ready.run(None, {cpu_input_name: tensor}))
 
     def embed(
         self,

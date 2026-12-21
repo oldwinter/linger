@@ -412,14 +412,17 @@ func (e AgentApiErrorDetailsOrigin) Valid() bool {
 
 // Defines values for AgentApiErrorDetailsReason.
 const (
-	AgentApiErrorDetailsReasonFreeLimit AgentApiErrorDetailsReason = "free_limit"
-	AgentApiErrorDetailsReasonMissing   AgentApiErrorDetailsReason = "missing"
-	AgentApiErrorDetailsReasonRejected  AgentApiErrorDetailsReason = "rejected"
+	AgentApiErrorDetailsReasonAirgapBlocked AgentApiErrorDetailsReason = "AIRGAP_BLOCKED"
+	AgentApiErrorDetailsReasonFreeLimit     AgentApiErrorDetailsReason = "free_limit"
+	AgentApiErrorDetailsReasonMissing       AgentApiErrorDetailsReason = "missing"
+	AgentApiErrorDetailsReasonRejected      AgentApiErrorDetailsReason = "rejected"
 )
 
 // Valid indicates whether the value is a known member of the AgentApiErrorDetailsReason enum.
 func (e AgentApiErrorDetailsReason) Valid() bool {
 	switch e {
+	case AgentApiErrorDetailsReasonAirgapBlocked:
+		return true
 	case AgentApiErrorDetailsReasonFreeLimit:
 		return true
 	case AgentApiErrorDetailsReasonMissing:

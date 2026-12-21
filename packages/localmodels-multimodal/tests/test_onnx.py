@@ -317,6 +317,93 @@ class TestONNXWorkerHelpers(unittest.TestCase):
                 rt2._run_ocr_stage_with_cpu_fallback(bundle3, "det", "tensor_det")
             self.assertEqual(cpu_calls[0], 1)
 
+    def test_concurrent_ocr_stage_acceleration_failures_both_retry_and_rebuild_cpu_once(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            det_path = root / "det.onnx"
+            rec_path = root / "rec.onnx"
+            det_path.write_bytes(b"det")
+            rec_path.write_bytes(b"rec")
+
+            for stage, model_path in (("det", det_path), ("rec", rec_path)):
+                with self.subTest(stage=stage):
+                    rt = onnx_server.ONNXInferenceRuntime(
+                        models_root=root, hardware_accel_mode="gpu"
+                    )
+                    both_entered = threading.Barrier(2, timeout=5)
+                    first_rebuilt_cpu = threading.Event()
+                    t1_entered = threading.Event()
+                    cpu_build_count = [0]
+                    cpu_run_count = [0]
+                    cpu_lock = threading.Lock()
+                    errors: list[BaseException] = []
+                    results: list[object] = []
+
+                    class _ConcurrentFailingCoreMLSess:
+                        def run(self, _outputs: object, feed: dict[str, object]) -> list[object]:
+                            both_entered.wait()
+                            if feed.get(f"{stage}_in") == "req-1":
+                                t1_entered.set()
+                                raise RuntimeError(f"{stage} CoreML failure req-1")
+                            assert first_rebuilt_cpu.wait(timeout=5), "req-1 did not rebuild CPU in time"
+                            raise RuntimeError(f"{stage} CoreML failure req-2")
+
+                    class _SharedCPUSess:
+                        def get_inputs(self) -> list[object]:
+                            return [type("_In", (), {"name": f"{stage}_cpu_in"})()]
+
+                        def run(self, _outputs: object, feed: dict[str, object]) -> list[object]:
+                            with cpu_lock:
+                                cpu_run_count[0] += 1
+                            return [f"{stage}_cpu_ok:{feed[f'{stage}_cpu_in']}"]
+
+                    def _fake_create_cpu(_p: Path, _r: Path) -> object:
+                        cpu_build_count[0] += 1
+                        first_rebuilt_cpu.set()
+                        return _SharedCPUSess()
+
+                    rt._create_cpu_session = _fake_create_cpu  # type: ignore[method-assign]
+                    bundle: dict[str, object] = {
+                        "det_sess": _ConcurrentFailingCoreMLSess() if stage == "det" else object(),
+                        "det_input": "det_in",
+                        "det_onnx_path": det_path,
+                        "det_provider": "CoreMLExecutionProvider",
+                        "rec_sess": _ConcurrentFailingCoreMLSess() if stage == "rec" else object(),
+                        "rec_input": "rec_in",
+                        "rec_onnx_path": rec_path,
+                        "rec_provider": "CoreMLExecutionProvider",
+                        "trusted_root": root,
+                        "provider": "CoreMLExecutionProvider",
+                    }
+
+                    def _worker(tag: str) -> None:
+                        try:
+                            out = rt._run_ocr_stage_with_cpu_fallback(bundle, stage, tag)
+                            with cpu_lock:
+                                results.append(out)
+                        except BaseException as exc:  # pragma: no cover
+                            with cpu_lock:
+                                errors.append(exc)
+
+                    t1 = threading.Thread(target=_worker, args=("req-1",))
+                    t2 = threading.Thread(target=_worker, args=("req-2",))
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=5)
+                    t2.join(timeout=5)
+
+                    self.assertEqual(errors, [])
+                    self.assertEqual(cpu_build_count[0], 1)
+                    self.assertEqual(cpu_run_count[0], 2)
+                    self.assertEqual(
+                        sorted(str(item[0]) for item in results if isinstance(item, list)),
+                        [f"{stage}_cpu_ok:req-1", f"{stage}_cpu_ok:req-2"],
+                    )
+                    self.assertEqual(bundle[f"{stage}_provider"], "CPUExecutionProvider")
+                    self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+
 
 class TestONNXServerSecurityBoundary(unittest.TestCase):
     def setUp(self) -> None:

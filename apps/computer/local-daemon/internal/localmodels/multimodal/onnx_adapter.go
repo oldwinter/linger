@@ -284,16 +284,28 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 	}
 	if modelID == ONNXModelOCRID {
 		// Enforce parity with Python's v2 composite manifest verification when
-		// .complete.json is present: reject single-repo or partial manifests.
+		// .complete.json is present: reject single-repo, partial, wrong-revision,
+		// or missing-sha256 manifests.
 		if !verifyCompositeManifestIfPresent(a.baseDir, candidate, []expectedCompositeArtifact{
-			{RepoID: "PaddlePaddle/PP-OCRv6_medium_det_onnx", Subdir: "det"},
-			{RepoID: "PaddlePaddle/PP-OCRv6_medium_rec_onnx", Subdir: "rec"},
+			{
+				RepoID:   "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				Subdir:   "det",
+				Revision: "main",
+				Files:    []string{"inference.onnx", "inference.yml"},
+			},
+			{
+				RepoID:   "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				Subdir:   "rec",
+				Revision: "main",
+				Files:    []string{"inference.onnx", "inference.yml"},
+			},
 		}) {
 			return false
 		}
-		// Composite PP-OCRv6 pack must have both det and rec ONNX weights + rec vocab.
+		// Composite PP-OCRv6 pack must have both det and rec ONNX weights + configs.
 		for _, rel := range []string{
 			filepath.Join("det", "inference.onnx"),
+			filepath.Join("det", "inference.yml"),
 			filepath.Join("rec", "inference.onnx"),
 			filepath.Join("rec", "inference.yml"),
 		} {
@@ -311,14 +323,32 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 }
 
 type expectedCompositeArtifact struct {
-	RepoID string
-	Subdir string
+	RepoID   string
+	Subdir   string
+	Revision string
+	Files    []string
+}
+
+func isValidSHA256Hex(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyCompositeManifestIfPresent enforces that if a multi-repo model directory
 // has a .complete.json manifest, it must be a valid v2 manifest whose artifacts
-// array covers every expected (repo_id, subdir) component with non-empty verified
-// files (matching packages/localmodels-multimodal/models.py:_manifest_covers_artifacts).
+// array covers every expected (repo_id, subdir, revision, required files) component
+// with valid 64-hex sha256 digests and non-empty verified files (matching
+// packages/localmodels-multimodal/models.py:_manifest_covers_artifacts).
 func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []expectedCompositeArtifact) bool {
 	if len(expected) == 0 {
 		return true
@@ -343,8 +373,9 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 			Subdir   string `json:"subdir"`
 			Revision string `json:"revision"`
 			Files    []struct {
-				Path string `json:"path"`
-				Size int64  `json:"size"`
+				Path   string `json:"path"`
+				Size   int64  `json:"size"`
+				SHA256 string `json:"sha256"`
 			} `json:"files"`
 		} `json:"artifacts"`
 	}
@@ -358,28 +389,53 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 		repoID string
 		subdir string
 	}
+	expectedByKey := make(map[artKey]expectedCompositeArtifact, len(expected))
+	for _, exp := range expected {
+		expectedByKey[artKey{repoID: exp.RepoID, subdir: exp.Subdir}] = exp
+	}
 	found := make(map[artKey]bool, len(manifest.Artifacts))
 	for _, art := range manifest.Artifacts {
 		repo := strings.TrimSpace(art.RepoID)
 		sub := strings.TrimSpace(art.Subdir)
-		if repo == "" || strings.TrimSpace(art.Revision) == "" || len(art.Files) == 0 {
+		rev := strings.TrimSpace(art.Revision)
+		if repo == "" || rev == "" || len(art.Files) == 0 {
 			return false
 		}
 		if sub != "" && !isSafeRelModelPath(sub) {
 			return false
 		}
 		k := artKey{repoID: repo, subdir: sub}
-		if found[k] {
+		exp, ok := expectedByKey[k]
+		if !ok || found[k] {
+			return false
+		}
+		expRev := strings.TrimSpace(exp.Revision)
+		if expRev == "" {
+			expRev = "main"
+		}
+		if rev != expRev {
 			return false
 		}
 		hasWeight := false
+		listedPaths := make(map[string]bool, len(art.Files))
 		for _, f := range art.Files {
-			if !isSafeRelModelPath(f.Path) {
+			relPath := strings.TrimSpace(f.Path)
+			if !isSafeRelModelPath(relPath) {
 				return false
 			}
-			full := filepath.Join(cleanCandidate, filepath.FromSlash(f.Path))
+			lowerRel := strings.ToLower(relPath)
+			if strings.HasSuffix(lowerRel, ".part") || strings.HasSuffix(lowerRel, ".part.meta.json") {
+				return false
+			}
+			if listedPaths[relPath] {
+				return false
+			}
+			if !isValidSHA256Hex(f.SHA256) {
+				return false
+			}
+			full := filepath.Join(cleanCandidate, filepath.FromSlash(relPath))
 			if sub != "" {
-				full = filepath.Join(cleanCandidate, filepath.FromSlash(sub), filepath.FromSlash(f.Path))
+				full = filepath.Join(cleanCandidate, filepath.FromSlash(sub), filepath.FromSlash(relPath))
 			}
 			if ensureNoSymlinkPath(cleanCandidate, full) != nil {
 				return false
@@ -388,16 +444,23 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 			if fErr != nil || fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() || fInfo.Size() <= 0 {
 				return false
 			}
-			if f.Size > 0 && fInfo.Size() != f.Size {
+			if f.Size < 0 || (f.Size > 0 && fInfo.Size() != f.Size) {
 				return false
 			}
-			ext := strings.ToLower(filepath.Ext(f.Path))
+			ext := strings.ToLower(filepath.Ext(relPath))
 			if ext == ".onnx" || ext == ".ort" || ext == ".safetensors" || ext == ".gguf" || ext == ".bin" {
 				hasWeight = true
 			}
+			listedPaths[relPath] = true
 		}
 		if !hasWeight {
 			return false
+		}
+		for _, reqFile := range exp.Files {
+			reqClean := strings.TrimSpace(reqFile)
+			if reqClean != "" && !listedPaths[reqClean] {
+				return false
+			}
 		}
 		found[k] = true
 	}

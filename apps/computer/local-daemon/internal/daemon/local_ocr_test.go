@@ -117,6 +117,7 @@ finally:
 	}
 	for _, f := range []string{
 		filepath.Join(detDir, "inference.onnx"),
+		filepath.Join(detDir, "inference.yml"),
 		filepath.Join(recDir, "inference.onnx"),
 		filepath.Join(recDir, "inference.yml"),
 	} {

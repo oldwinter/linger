@@ -161,6 +161,9 @@ finally:
 		if err := os.WriteFile(filepath.Join(detDir, "inference.onnx"), []byte("det-weights"), 0o600); err != nil {
 			t.Fatalf("write det: %v", err)
 		}
+		if err := os.WriteFile(filepath.Join(detDir, "inference.yml"), []byte("Global:\n  model_name: PP-OCRv6_medium_det\n"), 0o600); err != nil {
+			t.Fatalf("write det yml: %v", err)
+		}
 		if err := os.WriteFile(filepath.Join(recDir, "inference.onnx"), []byte("rec-weights"), 0o600); err != nil {
 			t.Fatalf("write rec: %v", err)
 		}
@@ -348,6 +351,10 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat det: %v", err)
 	}
+	detYmlInfo, err := os.Stat(filepath.Join(ocrDir, "det", "inference.yml"))
+	if err != nil {
+		t.Fatalf("stat det yml: %v", err)
+	}
 	recInfo, err := os.Stat(filepath.Join(ocrDir, "rec", "inference.onnx"))
 	if err != nil {
 		t.Fatalf("stat rec: %v", err)
@@ -356,10 +363,19 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat rec yml: %v", err)
 	}
+	validSHA := strings.Repeat("a", 64)
+
+	writeManifest := func(doc map[string]any) {
+		t.Helper()
+		raw, _ := json.Marshal(doc)
+		if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), raw, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+	}
 
 	// 1. A single-repo partial v2 manifest covering only det MUST be rejected as NOT installed,
 	// even though rec files happen to exist on disk.
-	partialManifest := map[string]any{
+	writeManifest(map[string]any{
 		"schema_version": 2,
 		"artifacts": []map[string]any{
 			{
@@ -367,21 +383,18 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size()},
+					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
 				},
 			},
 		},
-	}
-	rawPartial, _ := json.Marshal(partialManifest)
-	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), rawPartial, 0o600); err != nil {
-		t.Fatalf("write partial manifest: %v", err)
-	}
+	})
 	if adapter.ModelInstalled(ONNXModelOCRID) {
 		t.Fatal("partial single-repo .complete.json for pp-ocrv6-medium must NOT be treated as installed")
 	}
 
-	// 2. A full v2 composite manifest covering BOTH det and rec repos MUST pass.
-	fullManifest := map[string]any{
+	// 2. Missing required det/inference.yml in manifest MUST be rejected.
+	writeManifest(map[string]any{
 		"schema_version": 2,
 		"artifacts": []map[string]any{
 			{
@@ -389,7 +402,7 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size()},
+					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
 				},
 			},
 			{
@@ -397,16 +410,96 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "rec",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": recInfo.Size()},
-					{"path": "inference.yml", "size": recYmlInfo.Size()},
+					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
 				},
 			},
 		},
+	})
+	if adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("v2 manifest omitting required det/inference.yml MUST be rejected")
 	}
-	rawFull, _ := json.Marshal(fullManifest)
-	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), rawFull, 0o600); err != nil {
-		t.Fatalf("write full manifest: %v", err)
+
+	// 3. Wrong artifact revision (not matching expected "main") MUST be rejected.
+	writeManifest(map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "legacy-v0",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":   "rec",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+		},
+	})
+	if adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("v2 manifest with mismatched revision MUST be rejected")
 	}
+
+	// 4. Missing or invalid sha256 digest on a listed file MUST be rejected.
+	writeManifest(map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detInfo.Size()},
+					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":   "rec",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+		},
+	})
+	if adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("v2 manifest missing 64-hex sha256 MUST be rejected")
+	}
+
+	// 5. A full v2 composite manifest covering BOTH det (onnx+yml) and rec (onnx+yml) with valid revision & sha256 MUST pass.
+	writeManifest(map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":   "rec",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
+					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+				},
+			},
+		},
+	})
 	if !adapter.ModelInstalled(ONNXModelOCRID) {
 		t.Fatal("complete v2 det+rec manifest for pp-ocrv6-medium must be recognized as installed")
 	}

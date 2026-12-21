@@ -188,7 +188,7 @@ func SyncONNXRetrievalFallbackDescriptor(opts ONNXRetrievalFallbackOptions) (wri
 	ownerID := strings.TrimSpace(opts.OwnerID)
 
 	if baseURL == "" || (embModel == "" && rerankModel == "") {
-		if exists && existingOwnedByONNX && (ownerID == "" || existingOwnerID == "" || existingOwnerID == ownerID) {
+		if exists && existingOwnedByONNX && ownerID != "" && existingOwnerID != "" && existingOwnerID == ownerID {
 			_ = os.Remove(descPath)
 			_ = os.Remove(keyPath)
 		}
@@ -228,9 +228,10 @@ func SyncONNXRetrievalFallbackDescriptor(opts ONNXRetrievalFallbackOptions) (wri
 }
 
 // RevokeONNXRetrievalFallbackDescriptor removes an ONNX-owned omlx-runtime.json
-// and its onnx-retrieval-api-key file on shutdown. When ownerID is non-empty,
-// it only removes descriptors matching that owner (or legacy ONNX descriptors
-// without owner_id). It never touches an oMLX-owned descriptor.
+// and its onnx-retrieval-api-key file on shutdown strictly when ownerID is
+// non-empty and matches the descriptor's non-empty owner_id. It never removes
+// legacy ownerless descriptors, other instances' descriptors, or oMLX-owned
+// descriptors.
 func RevokeONNXRetrievalFallbackDescriptor(stateDir, ownerID string) error {
 	cleanState := filepath.Clean(strings.TrimSpace(stateDir))
 	if cleanState == "" || cleanState == "." {
@@ -239,6 +240,9 @@ func RevokeONNXRetrievalFallbackDescriptor(stateDir, ownerID string) error {
 	descPath := filepath.Join(cleanState, omlxRuntimeDescriptorFilename)
 	keyPath := filepath.Join(cleanState, onnxRetrievalAPIKeyFilename)
 	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return nil
+	}
 
 	mu := runtimeDescriptorLock(cleanState)
 	mu.Lock()
@@ -251,7 +255,7 @@ func RevokeONNXRetrievalFallbackDescriptor(stateDir, ownerID string) error {
 	if !exists || !ownedByONNX {
 		return nil
 	}
-	if ownerID != "" && existingOwnerID != "" && existingOwnerID != ownerID {
+	if existingOwnerID == "" || existingOwnerID != ownerID {
 		return nil
 	}
 	var errs []error

@@ -79,6 +79,13 @@ func (a *App) dispatchLocalGatewayControlWithTimeout(
 	client := newLocalAiHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return nil, &localGatewayUpstreamError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "LOCAL_AI_CONTROL_TIMEOUT",
+				Message: "Local computer request timed out.",
+			}
+		}
 		return nil, &localGatewayUpstreamError{
 			Status:  http.StatusServiceUnavailable,
 			Code:    "SERVICE_UNAVAILABLE",
@@ -88,6 +95,13 @@ func (a *App) dispatchLocalGatewayControlWithTimeout(
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return nil, &localGatewayUpstreamError{
+				Status:  http.StatusGatewayTimeout,
+				Code:    "LOCAL_AI_CONTROL_TIMEOUT",
+				Message: "Local computer response timed out.",
+			}
+		}
 		return nil, &localGatewayUpstreamError{
 			Status:  http.StatusBadGateway,
 			Code:    "BAD_GATEWAY",
@@ -162,7 +176,7 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 		"LOCAL_BENCHMARK_MEMORY_PRESSURE", "LOCAL_BENCHMARK_NOT_RUNNING",
 		"HUB_SEARCH_AIRGAP_BLOCKED", "AIRGAP_BLOCKED":
 		return http.StatusConflict
-	case "LOCAL_MEDIA_TIMEOUT":
+	case "LOCAL_MEDIA_TIMEOUT", "LOCAL_AI_CONTROL_TIMEOUT":
 		return http.StatusGatewayTimeout
 	case "LOCAL_MEDIA_NOT_INSTALLED", "LOCAL_AI_CONTROL_UNSUPPORTED", "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE", "HUB_SEARCH_TIMEOUT":
 		return http.StatusServiceUnavailable
@@ -176,7 +190,10 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 	if upstreamStatus == http.StatusConflict {
 		return http.StatusConflict
 	}
-	if upstreamStatus == http.StatusServiceUnavailable || upstreamStatus == http.StatusGatewayTimeout {
+	if upstreamStatus == http.StatusGatewayTimeout {
+		return http.StatusGatewayTimeout
+	}
+	if upstreamStatus == http.StatusServiceUnavailable {
 		return http.StatusServiceUnavailable
 	}
 	if upstreamStatus >= 400 && upstreamStatus < 500 {

@@ -135,12 +135,13 @@ components:
             suggested when it named none and TeamHub picked one.
         reason:
           type: string
-          enum: [missing, rejected, free_limit]
+          enum: [missing, rejected, free_limit, AIRGAP_BLOCKED]
           x-enum-varnames:
             [
               AgentApiErrorDetailsReasonMissing,
               AgentApiErrorDetailsReasonRejected,
               AgentApiErrorDetailsReasonFreeLimit,
+              AgentApiErrorDetailsReasonAirgapBlocked,
             ]
         room_id:
           type: string

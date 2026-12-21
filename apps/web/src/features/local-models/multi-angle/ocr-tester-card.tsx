@@ -47,6 +47,7 @@ interface SelectedImageFile {
   readonly mimeType: string;
   readonly name: string;
   readonly previewUrl: string;
+  readonly selectionSeq: number;
   readonly sizeBytes: number;
 }
 
@@ -168,6 +169,7 @@ export function OcrTesterCard({
   const [selectedFile, setSelectedFile] = useState<SelectedImageFile | null>(
     null,
   );
+  const [readingFile, setReadingFile] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
@@ -220,6 +222,9 @@ export function OcrTesterCard({
     selectionSeqRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
+    setSelectedFile(null);
+    setResult(null);
+    setReadingFile(false);
     setRecognizing(false);
     setRunError(null);
     setCopyError(null);
@@ -228,8 +233,9 @@ export function OcrTesterCard({
   }
 
   async function handleRunOcr() {
-    if (!selectedFile || offline || readOnly) return;
-    const seq = selectionSeqRef.current;
+    if (!selectedFile || readingFile || offline || readOnly) return;
+    if (selectedFile.selectionSeq !== selectionSeqRef.current) return;
+    const seq = selectedFile.selectionSeq;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -287,7 +293,6 @@ export function OcrTesterCard({
     if (!file) return;
     const seq = invalidateSelectionAndAbort();
     setFileError(null);
-    setResult(null);
     if (!isAllowedImageFile(file)) {
       setFileError(t(m.ocrTesterUnsupportedType));
       return;
@@ -300,21 +305,25 @@ export function OcrTesterCard({
       setFileError(t(m.ocrTesterFileTooLarge));
       return;
     }
+    setReadingFile(true);
     try {
       const dataUrl = await readFileAsDataUrl(file);
       if (seq !== selectionSeqRef.current) return;
       const mimeType = inferMimeType(file);
       const base64 = extractBase64Payload(dataUrl);
+      setReadingFile(false);
       setSelectedFile({
         base64,
         mimeType,
         name: file.name || "clipboard-image.png",
         previewUrl: dataUrl,
+        selectionSeq: seq,
         sizeBytes: file.size,
       });
       setResult(null);
     } catch {
       if (seq !== selectionSeqRef.current) return;
+      setReadingFile(false);
       setFileError(t(m.ocrTesterReadFailed));
     }
   }
@@ -546,7 +555,13 @@ export function OcrTesterCard({
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <Button
-                  disabled={offline || readOnly || recognizing}
+                  disabled={
+                    offline ||
+                    readOnly ||
+                    recognizing ||
+                    readingFile ||
+                    selectedFile.selectionSeq !== selectionSeqRef.current
+                  }
                   loading={recognizing}
                   onClick={() => void handleRunOcr()}
                   size="compact"

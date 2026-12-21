@@ -4597,7 +4597,7 @@ export interface components {
        */
       origin?: "requested" | "suggested";
       /** @enum {string} */
-      reason?: "missing" | "rejected" | "free_limit";
+      reason?: "missing" | "rejected" | "free_limit" | "AIRGAP_BLOCKED";
       room_id?: string;
       message_id?: string;
       /** @description Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send. */

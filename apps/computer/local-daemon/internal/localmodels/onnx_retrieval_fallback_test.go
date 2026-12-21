@@ -23,6 +23,7 @@ func TestSyncONNXRetrievalFallbackDescriptorLifecycleAndOMLXPrecedence(t *testin
 		APIKey:         "onnx-secret-token-1",
 		EmbeddingModel: "qwen3-embedding-0.6b-onnx",
 		RerankModel:    "qwen3-reranker-0.6b-onnx",
+		OwnerID:        "inst-lifecycle",
 		OMLXActive:     false,
 	})
 	if err != nil || !written {
@@ -62,9 +63,10 @@ func TestSyncONNXRetrievalFallbackDescriptorLifecycleAndOMLXPrecedence(t *testin
 		}
 	}
 
-	// 2. Removing ONNX models cleans up the ONNX-owned descriptor and key file.
+	// 2. Removing ONNX models cleans up the ONNX-owned descriptor and key file for the matching owner.
 	written, err = SyncONNXRetrievalFallbackDescriptor(ONNXRetrievalFallbackOptions{
 		StateDirectory: stateDir,
+		OwnerID:        "inst-lifecycle",
 		OMLXActive:     false,
 	})
 	if err != nil || written {
@@ -212,5 +214,51 @@ func TestSyncONNXRetrievalFallbackNeverOverwritesConcurrentOMLXPublish(t *testin
 	doc = nil
 	if err := json.Unmarshal(raw, &doc); err != nil || doc["base_url"] != "http://127.0.0.1:8000" {
 		t.Fatalf("corrupted or wrong final descriptor: err=%v doc=%+v", err, doc)
+	}
+}
+
+func TestRevokeONNXRetrievalFallbackRequiresExactNonEmptyOwnerID(t *testing.T) {
+	stateDir := t.TempDir()
+	descPath := filepath.Join(stateDir, omlxRuntimeDescriptorFilename)
+	keyPath := filepath.Join(stateDir, onnxRetrievalAPIKeyFilename)
+
+	// Legacy ONNX descriptor without owner_id MUST stay untouched when current instance closes or syncs empty.
+	legacyDoc := `{"version":1,"provider":"onnx-runtime","base_url":"http://127.0.0.1:41234","api_key_file":"` + keyPath + `","embedding_model":"qwen3-embedding-0.6b-onnx"}`
+	if err := os.WriteFile(descPath, []byte(legacyDoc), 0o600); err != nil {
+		t.Fatalf("write legacy descriptor: %v", err)
+	}
+	if err := os.WriteFile(keyPath, []byte("legacy-token\n"), 0o600); err != nil {
+		t.Fatalf("write legacy key: %v", err)
+	}
+
+	if err := RevokeONNXRetrievalFallbackDescriptor(stateDir, "inst-current"); err != nil {
+		t.Fatalf("RevokeONNXRetrievalFallbackDescriptor: %v", err)
+	}
+	if _, err := os.Stat(descPath); err != nil {
+		t.Fatalf("legacy ownerless descriptor MUST NOT be deleted by current instance revoke: %v", err)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		t.Fatalf("legacy key file MUST NOT be deleted by current instance revoke: %v", err)
+	}
+
+	// Empty caller ownerID MUST NOT revoke anything either.
+	if err := RevokeONNXRetrievalFallbackDescriptor(stateDir, ""); err != nil {
+		t.Fatalf("RevokeONNXRetrievalFallbackDescriptor empty owner: %v", err)
+	}
+	if _, err := os.Stat(descPath); err != nil {
+		t.Fatalf("empty caller ownerID MUST NOT delete legacy descriptor: %v", err)
+	}
+
+	// Sync cleanup with non-matching / legacy owner MUST also leave legacy descriptor untouched.
+	written, err := SyncONNXRetrievalFallbackDescriptor(ONNXRetrievalFallbackOptions{
+		StateDirectory: stateDir,
+		OwnerID:        "inst-current",
+		OMLXActive:     false,
+	})
+	if err != nil || written {
+		t.Fatalf("SyncONNXRetrievalFallbackDescriptor cleanup: written=%v err=%v", written, err)
+	}
+	if _, err := os.Stat(descPath); err != nil {
+		t.Fatalf("legacy ownerless descriptor MUST NOT be deleted by current instance sync cleanup: %v", err)
 	}
 }
