@@ -4945,6 +4945,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/storage/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Summarize accessible active Library Document storage, Trash reclaimable footprint, Top 20 largest Documents, and per-owner attribution in one Tenant. */
+    get: operations["getTenantStorageSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/shared-documents/{documentId}": {
     parameters: {
       query?: never;
@@ -21255,6 +21274,62 @@ export interface components {
       freed_bytes: number;
       skipped_documents: number;
     };
+    TenantStorageScopeBreakdown: {
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /** @enum {string} */
+    StorageDocumentScope: "owned" | "shared";
+    StorageLargeDocumentCapabilities: {
+      delete: boolean;
+      can_restore: boolean;
+    };
+    StorageLargeDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["UnifiedDocumentActor"];
+      scope: components["schemas"]["StorageDocumentScope"];
+      capabilities: components["schemas"]["StorageLargeDocumentCapabilities"];
+    };
+    StorageOwnerBreakdown: {
+      owner: components["schemas"]["UnifiedDocumentActor"];
+      scope: components["schemas"]["StorageDocumentScope"];
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    TenantStorageSummary: {
+      active_documents_count: number;
+      /** Format: int64 */
+      active_logical_bytes: number;
+      /** Format: int64 */
+      active_unique_bytes: number;
+      owned: components["schemas"]["TenantStorageScopeBreakdown"];
+      shared: components["schemas"]["TenantStorageScopeBreakdown"];
+      trash_documents_count: number;
+      /** Format: int64 */
+      trash_reclaimable_bytes: number;
+      /** Format: int64 */
+      trash_logical_bytes: number;
+      trash_snapshot_token: string;
+      top_large_documents: components["schemas"]["StorageLargeDocument"][];
+      by_owner: components["schemas"]["StorageOwnerBreakdown"][];
+      /**
+       * Format: int64
+       * @description Optional managed PostgreSQL database size in bytes on local installations; null when unavailable or on remote deployments.
+       */
+      database_size_bytes: number | null;
+    };
     SharedDocumentMoveRequest: {
       parent_id?: components["schemas"]["Id"];
       /** @constant */
@@ -37220,6 +37295,31 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getTenantStorageSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant storage summary scoped to Documents the current Human can read. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantStorageSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   moveMySharedDocument: {

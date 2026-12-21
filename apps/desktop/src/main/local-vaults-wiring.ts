@@ -37,6 +37,7 @@ import {
   ResourceManagerBridge,
   type ElectronProcessMetricLike,
 } from "./resource-manager.js";
+import { StorageManagerBridge } from "./storage-manager.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 export interface DeepLinkAppLike {
@@ -373,6 +374,15 @@ export function createDesktopLocalVaultsHost(options: {
   });
   resourceDeps.tray?.setResourceManager?.(resourceManager);
 
+  const storageManager = new StorageManagerBridge({
+    requestDaemon,
+    userDataDir: options.userData,
+    homeDir: electronApp.getPath("home"),
+    lingerHomeDir: options.home,
+    resolveDaemonStateDir,
+    openPath: (dir) => shell.openPath(dir),
+  });
+
   const unifiedGateway = new UnifiedGatewayBridge({
     requestDaemon,
   });
@@ -383,6 +393,7 @@ export function createDesktopLocalVaultsHost(options: {
     deepLinkRouter,
     openKitchen,
     resourceManager,
+    storageManager,
     unifiedGateway,
     recheckRuntimeHealth:
       async (): Promise<DesktopRuntimeHealthRecheckResult> => {

@@ -2352,6 +2352,101 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         total_size_bytes: totalSizeBytes,
       };
     })
+    .on("GET", "/v0/tenants/{tenantId}/storage/summary", ({ params }) => {
+      const actor = seed.identity.actors.find(
+        (candidate) => candidate.tenant_id === params.tenantId,
+      );
+      const active = [...seed.documents.values()].filter(
+        (document) =>
+          document.tenant_id === params.tenantId &&
+          document.status === "active" &&
+          document.capabilities.read,
+      );
+      const trashed = [...seed.documents.values()].filter(
+        (document) =>
+          document.tenant_id === params.tenantId &&
+          document.status === "trashed",
+      );
+      const owned = active.filter((doc) => doc.owner.id === actor?.id);
+      const shared = active.filter((doc) => doc.owner.id !== actor?.id);
+      const sumSize = (list: typeof active) =>
+        list.reduce((sum, doc) => sum + (doc.size_bytes ?? 0), 0);
+      const trashBytes = sumSize(trashed);
+      const snapshotToken = `trash_test_${trashed.length}_${
+        trashed
+          .map((doc) => doc.id)
+          .join("_")
+          .slice(0, 64) || "empty"
+      }`;
+      const ownerMap = new Map<
+        string,
+        {
+          owner: (typeof active)[number]["owner"];
+          scope: "owned" | "shared";
+          documents_count: number;
+          logical_bytes: number;
+          unique_bytes: number;
+        }
+      >();
+      for (const doc of active) {
+        const existing = ownerMap.get(doc.owner.id);
+        const sz = doc.size_bytes ?? 0;
+        if (existing) {
+          existing.documents_count += 1;
+          existing.logical_bytes += sz;
+          existing.unique_bytes += sz;
+        } else {
+          ownerMap.set(doc.owner.id, {
+            owner: doc.owner,
+            scope: doc.owner.id === actor?.id ? "owned" : "shared",
+            documents_count: 1,
+            logical_bytes: sz,
+            unique_bytes: sz,
+          });
+        }
+      }
+      return {
+        active_documents_count: active.length,
+        active_logical_bytes: sumSize(active),
+        active_unique_bytes: sumSize(active),
+        owned: {
+          documents_count: owned.length,
+          logical_bytes: sumSize(owned),
+          unique_bytes: sumSize(owned),
+        },
+        shared: {
+          documents_count: shared.length,
+          logical_bytes: sumSize(shared),
+          unique_bytes: sumSize(shared),
+        },
+        trash_documents_count: trashed.length,
+        trash_reclaimable_bytes: trashBytes,
+        trash_logical_bytes: trashBytes,
+        trash_snapshot_token: snapshotToken,
+        top_large_documents: [...active]
+          .sort((a, b) => (b.size_bytes ?? 0) - (a.size_bytes ?? 0))
+          .slice(0, 20)
+          .map((doc) => ({
+            id: doc.id,
+            title: doc.title,
+            format: doc.format,
+            representation_format: doc.representation_format,
+            size_bytes: doc.size_bytes ?? 0,
+            updated_at: doc.updated_at,
+            owner: doc.owner,
+            scope: doc.owner.id === actor?.id ? "owned" : "shared",
+            capabilities: {
+              delete: doc.capabilities.delete,
+              can_restore:
+                doc.capabilities.can_restore ?? doc.owner.id === actor?.id,
+            },
+          })),
+        by_owner: [...ownerMap.values()].sort(
+          (a, b) => b.unique_bytes - a.unique_bytes,
+        ),
+        database_size_bytes: null,
+      };
+    })
     .on(
       "GET",
       "/v0/tenants/{tenantId}/me/shared-document-tree",

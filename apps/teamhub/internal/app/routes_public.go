@@ -390,6 +390,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/shared-documents/:documentId", nil, session, a.moveMySharedDocument),
 		route(http.MethodGet, "/v0/tenants/:tenantId/library/trash", httpapi.ListLibraryTrashDocumentsParams{}, session, a.listLibraryTrashDocuments),
 		route(http.MethodPost, "/v0/tenants/:tenantId/library/trash/purge", nil, session, a.purgeLibraryTrashDocuments),
+		route(http.MethodGet, "/v0/tenants/:tenantId/storage/summary", nil, session, a.getTenantStorageSummary),
 		route(http.MethodGet, "/v0/tenants/:tenantId/memory", httpapi.ListPersonalMemoryEntriesParams{}, session, a.listPersonalMemoryEntries),
 		route(http.MethodPost, "/v0/tenants/:tenantId/memory/forget", nil, session, a.forgetTenantMemory),
 		route(http.MethodGet, "/v0/tenants/:tenantId/memory/:entryId", nil, session, a.getPersonalMemoryEntry),

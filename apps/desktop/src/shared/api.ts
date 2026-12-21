@@ -33,14 +33,23 @@ import {
   type DesktopResourcesApi,
 } from "./resource-manager-api.js";
 import {
+  STORAGE_MANAGER_IPC,
+  type DesktopStorageManagerApi,
+} from "./storage-manager-api.js";
+import {
   UNIFIED_GATEWAY_IPC,
   type DesktopUnifiedGatewayApi,
 } from "./unified-gateway-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
 export type * from "./resource-manager-api.js";
+export type * from "./storage-manager-api.js";
 export type * from "./unified-gateway-api.js";
 export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
+export {
+  ALLOWED_STORAGE_FOLDER_TARGETS,
+  STORAGE_CLEANUP_CATEGORIES,
+} from "./storage-manager-api.js";
 export type * from "./update-state-types.js";
 import type {
   DeferredBackgroundUpgradeState,
@@ -1071,6 +1080,7 @@ export interface LingerDesktopApi {
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
   readonly resources?: DesktopResourcesApi;
+  readonly storageManager?: DesktopStorageManagerApi;
   readonly unifiedGateway?: DesktopUnifiedGatewayApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
@@ -1511,6 +1521,7 @@ export const IPC = {
   credentialVaultClearAll: "credential-vault.clear-all",
   credentialVaultSubmitSecureForm: "credential-vault.submit-secure-form",
   ...RESOURCE_MANAGER_IPC,
+  ...STORAGE_MANAGER_IPC,
   ...UNIFIED_GATEWAY_IPC,
   ...DEVELOPER_MODE_IPC,
 } as const;

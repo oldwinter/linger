@@ -940,81 +940,14 @@ func (s *Service) ListTrash(ctx context.Context, input ListTrashInput) (TrashPag
 	}
 	var page TrashPage
 	page.Items = make([]TrashDocument, 0)
-	if err := tx.QueryRow(ctx, `
-		WITH principal AS (
-			SELECT $1::text AS id, $2::text AS tenant_id
-		), trashed_docs AS (
-			SELECT document.id, document.tenant_id,
-			       COALESCE(document.trashed_at, document.updated_at) AS trashed_at,
-			       `+trashDocumentSizeBytesExprSQL+` AS logical_size_bytes
-			FROM documents document
-			CROSS JOIN principal
-			WHERE document.tenant_id=principal.tenant_id
-			  AND document.status='trashed' AND document.purged_at IS NULL
-			  AND `+effectiveDocumentOwnerSQL+`
-		), reclaimable_docs AS (
-			SELECT d.id, d.tenant_id
-			FROM trashed_docs d
-			WHERE `+documentPurgeEligiblePredicateSQL+`
-		), trash_objects AS (
-			SELECT key, MAX(size_bytes)::bigint AS size_bytes
-			FROM (
-				SELECT v.content_object_id AS key, v.size_bytes
-				FROM document_versions v
-				JOIN reclaimable_docs td ON td.id=v.document_id AND td.tenant_id=v.tenant_id
-				UNION ALL
-				SELECT a.content_object_id AS key, a.size_bytes
-				FROM document_assets a
-				JOIN reclaimable_docs td ON td.id=a.document_id AND td.tenant_id=a.tenant_id
-				WHERE a.status IN ('stored', 'available')
-				UNION ALL
-				SELECT p.content_object_id AS key, p.size_bytes
-				FROM document_latest_projections p
-				JOIN reclaimable_docs td ON td.id=p.document_id AND td.tenant_id=p.tenant_id
-			) raw_obj
-			WHERE key <> ''
-			GROUP BY key
-		), reclaimable_objects AS (
-			SELECT o.size_bytes
-			FROM trash_objects o
-			WHERE NOT EXISTS (
-				SELECT 1 FROM document_versions v
-				WHERE v.content_object_id=o.key
-				  AND NOT EXISTS (SELECT 1 FROM reclaimable_docs td WHERE td.id=v.document_id AND td.tenant_id=v.tenant_id)
-			)
-			  AND NOT EXISTS (
-				SELECT 1 FROM document_assets a
-				WHERE a.content_object_id=o.key
-				  AND NOT EXISTS (SELECT 1 FROM reclaimable_docs td WHERE td.id=a.document_id AND td.tenant_id=a.tenant_id)
-			)
-			  AND NOT EXISTS (
-				SELECT 1 FROM document_latest_projections p
-				WHERE p.content_object_id=o.key
-				  AND NOT EXISTS (SELECT 1 FROM reclaimable_docs td WHERE td.id=p.document_id AND td.tenant_id=p.tenant_id)
-			)
-			  AND NOT EXISTS (SELECT 1 FROM capture_media_outputs m WHERE m.object_key=o.key)
-			  AND NOT EXISTS (SELECT 1 FROM voice_media_epochs e WHERE e.playlist_object_key=o.key)
-			  AND NOT EXISTS (
-				SELECT 1 FROM skill_manifests sm, jsonb_array_elements(sm.files) AS f
-				WHERE f->>'object_key'=o.key
-			)
-		)
-		SELECT (SELECT COUNT(*)::int FROM trashed_docs),
-		       COALESCE((SELECT SUM(size_bytes)::bigint FROM reclaimable_objects), 0)
-		         + COALESCE((SELECT SUM(octet_length(b.state)::bigint)
-		                     FROM document_bodies b
-		                     JOIN reclaimable_docs td ON td.id=b.document_id), 0),
-		       COALESCE((SELECT SUM(logical_size_bytes)::bigint FROM trashed_docs), 0),
-		       'trash_' || encode(
-		           sha256(convert_to(
-		               COALESCE((SELECT string_agg(id || '@' || to_char(trashed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS'), ',' ORDER BY id ASC) FROM trashed_docs), ''),
-		               'UTF8'
-		           )),
-		           'hex'
-		       )
-	`, actorID, tenantID).Scan(&page.TotalCount, &page.TotalSizeBytes, &page.LogicalSizeBytes, &page.SnapshotToken); err != nil {
+	trashSummary, err := queryTrashSummaryTx(ctx, tx, actorID, tenantID)
+	if err != nil {
 		return TrashPage{}, err
 	}
+	page.TotalCount = trashSummary.TotalCount
+	page.TotalSizeBytes = trashSummary.ReclaimableBytes
+	page.LogicalSizeBytes = trashSummary.LogicalBytes
+	page.SnapshotToken = trashSummary.SnapshotToken
 	var cursorTrashed any
 	var cursorID any
 	if cursor != nil {
