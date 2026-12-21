@@ -262,7 +262,7 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 	contexts = append(contexts, wtContexts...)
 
 	// 5. operation-tmp
-	opTmpStat, _ := scanOperationTmp(scanCtx, filepath.Join(stateDir, "operation-tmp"), active)
+	opTmpStat := scanOperationTmp(scanCtx, filepath.Join(stateDir, "operation-tmp"), active)
 	categories = append(categories, opTmpStat)
 
 	// 6. local-models, local-speech, local-tts (read-only accounting; never cleaned here)
@@ -399,13 +399,13 @@ func (s *Service) cleanupOperationTmpStale(ctx context.Context, stateDir string)
 		return res
 	}
 	_, _, active := s.activeSnapshot()
-	beforeStat, _ := scanOperationTmp(ctx, root, active)
+	beforeStat := scanOperationTmp(ctx, root, active)
 	removed, _, err := workspace.PruneOperationTemps(root, s.deps.Logger)
 	if err != nil {
 		res.Errors = append(res.Errors, err.Error())
 	}
 	after := scanTreeSafe(ctx, root, treeScanOptions{})
-	afterStat, _ := scanOperationTmp(ctx, root, active)
+	afterStat := scanOperationTmp(ctx, root, active)
 	res.AfterBytes = after.Bytes
 	if diff := before.Bytes - after.Bytes; diff > 0 {
 		res.FreedBytes = diff
