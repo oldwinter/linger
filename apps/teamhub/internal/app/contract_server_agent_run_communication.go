@@ -30,8 +30,11 @@ func (a *App) communicateAgentRun(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
-	service := runcommunication.Service{Pool: a.pool, Auth: a.agentAuth, Messages: a.agentSendMessages, Cards: a.typedCards}
-	confirmed, err := service.Execute(c.Request.Context(), token, req)
+	if a.runCommunication == nil {
+		a.writeAgentAuthError(c, "Run communication", agentauth.ErrForbidden)
+		return
+	}
+	confirmed, err := a.runCommunication.Execute(c.Request.Context(), token, req)
 	switch {
 	case err == nil:
 		state := "unknown"
