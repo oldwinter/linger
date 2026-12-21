@@ -12,6 +12,8 @@
     "summaryTransientGeneric": "上次运行时，外部服务暂时不可用。建议稍后重试，暂无需重新授权。",
     "summaryTransientWithSource": "上次运行时，{source} 外部服务暂时不可用。建议稍后重试，暂无需重新授权。",
     "summaryUnknownGeneric": "上次运行读取数据源失败。可展开查看技术详情或稍后重试。",
-    "summaryUnknownWithSource": "上次运行读取 {source} 失败。可展开查看技术详情或稍后重试。"
+    "summaryUnknownGenericNoDetails": "上次运行读取数据源失败。建议稍后重试，或检查连接状态。",
+    "summaryUnknownWithSource": "上次运行读取 {source} 失败。可展开查看技术详情或稍后重试。",
+    "summaryUnknownWithSourceNoDetails": "上次运行读取 {source} 失败。建议稍后重试，或检查连接状态。"
   }
 }

@@ -23,6 +23,10 @@ export const automationSourceDiagnosticsMessages = defineMessages(
       "Last run could not read {source}. Expand technical details or try again later.",
     summaryUnknownGeneric:
       "Last run could not read this data source. Expand technical details or try again later.",
+    summaryUnknownWithSourceNoDetails:
+      "Last run could not read {source}. Try again later or check the connection.",
+    summaryUnknownGenericNoDetails:
+      "Last run could not read this data source. Try again later or check the connection.",
     showDetails: "View details",
     hideDetails: "Hide details",
     detailsHeading: "Last run diagnostic (redacted)",

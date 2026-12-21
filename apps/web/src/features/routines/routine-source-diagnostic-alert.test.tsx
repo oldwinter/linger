@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -24,6 +24,7 @@ import zhDiagnosticShard from "@/i18n/locales/lingerx/automation-source-diagnost
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { RoutinesPage } from "./routines-page";
+import * as diagnosticModel from "./source-diagnostic-model";
 
 const zhDiag = zhDiagnosticShard.automationSourceDiagnostics;
 
@@ -373,11 +374,10 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
     );
   });
 
-  it("handles missing or empty last_fire_detail cleanly without showing a broken details toggle", async () => {
-    await setLanguage("zh-CN");
-    renderGlobalAutomationsPage([
+  it("renders dedicated no-details guidance (without mentioning expanding details) in both zh-CN and English", async () => {
+    const emptyRoutines: TeamHubRoutine[] = [
       {
-        id: "rt-empty-detail",
+        id: "rt-empty-generic",
         room_id: ROOM_ID,
         created_by_actor_id: "actor-human",
         name: "Silent Source Check",
@@ -390,17 +390,217 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-22T01:40:00Z",
       },
-    ]);
+      {
+        id: "rt-empty-with-source",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Gmail Inbox Listener",
+        instruction: "Watch Gmail inbox",
+        listener: { app: "gmail" },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:42:00Z",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:42:00Z",
+      },
+    ];
 
-    const alert = await screen.findByTestId(
-      "global-routine-missing-source-rt-empty-detail",
+    await setLanguage("zh-CN");
+    const zhView = renderGlobalAutomationsPage(emptyRoutines);
+
+    const zhGeneric = await screen.findByTestId(
+      "global-routine-missing-source-rt-empty-generic",
     );
-    expect(alert).toHaveAttribute("data-diagnostic-kind", "unknown");
-    expect(alert.textContent).toContain(zhDiag.summaryUnknownGeneric);
+    expect(zhGeneric).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(zhGeneric.textContent).toContain(
+      zhDiag.summaryUnknownGenericNoDetails,
+    );
+    expect(zhGeneric.textContent).not.toContain(zhDiag.summaryUnknownGeneric);
+    expect(zhGeneric.textContent).not.toContain(zhDiag.showDetails);
     expect(
       screen.queryByTestId(
-        "global-routine-missing-source-toggle-rt-empty-detail",
+        "global-routine-missing-source-toggle-rt-empty-generic",
       ),
     ).toBeNull();
+
+    const zhWithSource = screen.getByTestId(
+      "global-routine-missing-source-rt-empty-with-source",
+    );
+    expect(zhWithSource).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(zhWithSource.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "Gmail"),
+    );
+    expect(zhWithSource.textContent).toContain(
+      zhDiag.summaryUnknownWithSourceNoDetails.replace("{source}", "Gmail"),
+    );
+    expect(zhWithSource.textContent).not.toContain(zhDiag.showDetails);
+    zhView.unmount();
+
+    await setLanguage("en");
+    renderGlobalAutomationsPage(emptyRoutines);
+
+    const enGeneric = await screen.findByTestId(
+      "global-routine-missing-source-rt-empty-generic",
+    );
+    expect(enGeneric.textContent).toContain(
+      "Last run could not read this data source. Try again later or check the connection.",
+    );
+    expect(enGeneric.textContent).not.toContain("Expand technical details");
+
+    const enWithSource = screen.getByTestId(
+      "global-routine-missing-source-rt-empty-with-source",
+    );
+    expect(enWithSource.textContent).toContain("Source: Gmail");
+    expect(enWithSource.textContent).toContain(
+      "Last run could not read Gmail. Try again later or check the connection.",
+    );
+    expect(enWithSource.textContent).not.toContain("Expand technical details");
+  });
+
+  it("keeps prose counter-examples and delimiterless source names honestly classified as unknown in UI", async () => {
+    await setLanguage("zh-CN");
+    renderGlobalAutomationsPage([
+      {
+        id: "rt-count-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Analytics Query",
+        instruction: "Check query count",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:45:00Z",
+        last_fire_detail: "query returned 401 records",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:45:00Z",
+      },
+      {
+        id: "rt-delimiterless-timeout",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Timeout Feed Watch",
+        instruction: "Watch feed",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:46:00Z",
+        last_fire_detail: 'source "timeout" failed',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:46:00Z",
+      },
+      {
+        id: "rt-status-code-503",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Status Code 503 Watch",
+        instruction: "Watch upstream",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:47:00Z",
+        last_fire_detail: 'source "GitHub" failed: status_code=503',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:47:00Z",
+      },
+    ]);
+
+    const countAlert = await screen.findByTestId(
+      "global-routine-missing-source-rt-count-401",
+    );
+    expect(countAlert).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(countAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(countAlert.textContent).not.toContain(zhDiag.categoryAuth);
+
+    const timeoutNameAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-delimiterless-timeout",
+    );
+    expect(timeoutNameAlert).toHaveAttribute("data-diagnostic-kind", "unknown");
+    expect(timeoutNameAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "timeout"),
+    );
+    expect(timeoutNameAlert.textContent).not.toContain(
+      zhDiag.categoryTransient,
+    );
+
+    const statusCode503Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-status-code-503",
+    );
+    expect(statusCode503Alert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(statusCode503Alert.textContent).toContain(zhDiag.categoryTransient);
+  });
+
+  it("skips sanitization on collapsed healthy rows and parses missing-source diagnostics only once per row", async () => {
+    const parseSpy = vi.spyOn(
+      diagnosticModel,
+      "parseAutomationSourceDiagnostic",
+    );
+    const sanitizeSpy = vi.spyOn(
+      diagnosticModel,
+      "sanitizeSourceDiagnosticDetail",
+    );
+
+    try {
+      await setLanguage("zh-CN");
+      renderGlobalAutomationsPage([
+        {
+          id: "rt-healthy-with-detail",
+          room_id: ROOM_ID,
+          created_by_actor_id: "actor-human",
+          name: "Healthy Checked Row",
+          instruction: "Run daily report",
+          cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+          last_fire_status: "fired",
+          last_fire_at: "2026-12-22T01:00:00Z",
+          last_fire_detail: "Completed 12 checks cleanly",
+          enabled: true,
+          revision: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-22T01:00:00Z",
+        },
+        {
+          id: "rt-single-parse-missing",
+          room_id: ROOM_ID,
+          created_by_actor_id: "actor-human",
+          name: "Single Parse Disconnected Row",
+          instruction: "Check PRs",
+          cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+          last_fire_status: "failed_missing_source",
+          last_fire_at: "2026-12-22T01:10:00Z",
+          last_fire_detail:
+            'source "GitHub" failed: HTTP 401 Unauthorized (Authorization: Bearer ghp_secretExampleToken123456)',
+          enabled: true,
+          revision: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-22T01:10:00Z",
+        },
+      ]);
+
+      await screen.findByTestId("global-routine-row-rt-healthy-with-detail");
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(sanitizeSpy).toHaveBeenCalledTimes(0);
+
+      // Expanding the missing-source row reuses the already-parsed sanitizedDetail.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Single Parse Disconnected Row" }),
+      );
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(sanitizeSpy).toHaveBeenCalledTimes(0);
+
+      // Expanding the healthy row sanitizes its detail lazily on demand.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Healthy Checked Row" }),
+      );
+      expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+      sanitizeSpy.mockRestore();
+    }
   });
 });

@@ -19,38 +19,32 @@ export interface AutomationSourceDiagnostic {
 const REDACTED_SECRET = "[REDACTED]";
 const REDACTED_PATH = "[redacted-path]";
 
+// All redaction regexes are strictly flat (zero nested quantifiers) so
+// client-side sanitization runs in linear time even on long single-line inputs.
 const HOST_PATH_PATTERNS: readonly RegExp[] = [
-  /\bfile:\/\/\/?(?:[^\s"'`<>|;,)\]}\\/]+(?: [^\s"'`<>|;,)\]}\\/~:]+){0,12}\/)*[^\s"'`<>|;,)\]}\\/]+\/?/giu,
-  /[A-Za-z]:[/\\]+Users[/\\]+(?:[^\s"'`<>|;,)\]}\\/]+(?: [^\s"'`<>|;,)\]}\\/~:]+){0,12}[/\\]+)*[^\s"'`<>|;,)\]}\\/]+[/\\]*/giu,
-  /(?:\/Users|\/home|\/private|\/var\/folders)\/(?:[^\s"'`<>|;,)\]}\\/]+(?: [^\s"'`<>|;,)\]}\\/~:]+){0,12}\/)*[^\s"'`<>|;,)\]}\\/]+\/?/giu,
+  /\bfile:\/\/\/?[^\s"'`<>|;,)\]}]+/giu,
+  /\b[A-Za-z]:[/\\]+Users[/\\]+[^\s"'`<>|;,)\]}]+/giu,
+  /(?:\/Users|\/home|\/private|\/var\/folders)\/(?:[^/\s"'`<>|;,)\]}]+\/Library\/Application Support(?:\/[^\s"'`<>|;,)\]}]+)?|[^\s"'`<>|;,)\]}]+)/giu,
   /(?:%2f(?:Users|home|private|var%2ffolders)%2f|[A-Za-z](?:%3a|:)(?:%5c|%2f)+Users(?:%5c|%2f)+)(?:[A-Za-z0-9._~+-]|%[0-9a-f]{2})+/giu,
 ];
 
 const HOME_RELATIVE_PATH_RE =
-  /(^|[\s"'`<>|;,([{=:])(?:~\/|~[A-Za-z_][A-Za-z0-9._-]*\/)(?:[^\s"'`<>|;,)\]}\\/]+(?: [^\s"'`<>|;,)\]}\\/~:]+){0,12}\/)*[^\s"'`<>|;,)\]}\\/]+\/?/giu;
+  /(^|[\s"'`<>|;,([{=:])~(?:[A-Za-z_][A-Za-z0-9._-]{0,63})?\/[^\s"'`<>|;,)\]}]+/giu;
 
 const WINDOWS_UNC_PATH_RE =
-  /(^|[\s"'`<>|;,([{=:])\\{2,4}[A-Za-z0-9._-]+\\+(?:[^\s"'`<>|;,)\]}\\/]+(?: [^\s"'`<>|;,)\]}\\/~:]+){0,12}[/\\]+)*[^\s"'`<>|;,)\]}\\/]+[/\\]*/gu;
+  /(^|[\s"'`<>|;,([{=:])\\{2,4}[A-Za-z0-9._-]{1,128}\\[^\s"'`<>|;,)\]}]+/gu;
 
-function stripControlChars(value: string): string {
-  let out = "";
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (
-      code === 0x09 ||
-      code === 0x0a ||
-      code === 0x0d ||
-      (code >= 0x20 && code !== 0x7f)
-    ) {
-      out += value[i];
-    }
-  }
-  return out;
-}
+const PEM_BEGIN_PREFIX = "-----begin ";
+const PEM_END_PREFIX = "-----end ";
+const PEM_PRIVATE_KEY_HEADER_RE =
+  /^-----begin [a-z0-9 -]{0,40}private key(?: block)?-----/u;
+const PEM_PRIVATE_KEY_END_RE =
+  /^-----end [a-z0-9 -]{0,40}private key(?: block)?-----/u;
+const PEM_END_LINE_RE =
+  /^[ \t]*-----end [a-z0-9 -]{0,40}private key(?: block)?-----[ \t]*\r?$/u;
+const PEM_BASE64_LINE_RE = /^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?$/u;
 
 const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
-  /-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----|$)/giu,
-  /(?:[A-Za-z0-9+/=_-]{16,}[ \t]*\r?\n)*(?:^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?\n)*[ \t]*-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----/gimu,
   /\/(?:hooks\/v1|ingest)\/[^\s"'<>)}\],;]+/giu,
   /\bwhsec_[A-Za-z0-9+/=_-]{6,}/giu,
   /\bwh_[A-Za-z0-9_-]{8,}\b/giu,
@@ -68,7 +62,7 @@ const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
   /\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b/gu,
 ];
 
-const URL_USERINFO_RE = /(https?:\/\/)([^/\s:@]+:[^/\s@]+)@/giu;
+const URL_USERINFO_RE = /(https?:\/\/)([^/\s:@]{1,128}:[^/\s@]{1,256})@/giu;
 const SCHEME_AUTH_TOKEN_RE =
   /\b(Bearer|Token|Basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})/giu;
 const HEADER_SECRET_RE =
@@ -97,9 +91,6 @@ const NON_SECRET_STATUS_WORDS = new Set([
   "[redacted]",
 ]);
 
-const SOURCE_PREFIX_RE =
-  /^source\s+"((?:\\.|[^"\\])+)"\s+(?:failed|unavailable)(?:\s*[:—-]\s*|\s+)([\s\S]*)$/iu;
-
 const EXTRA_SOURCE_NAMES: Readonly<Record<string, string>> = {
   calendar: "Calendar",
   feishu: "Feishu",
@@ -108,31 +99,258 @@ const EXTRA_SOURCE_NAMES: Readonly<Record<string, string>> = {
   wechat: "WeChat",
 };
 
+// Space-normalized negation guard: blocks negated prose such as "no timeout occurred",
+// "without timeout", "not unauthorized", and "non-timeout" without touching genuine
+// positive fault signals.
+const NEGATION_GUARD =
+  "(?<!\\b(?:no|not|without|never|neither|nor|zero) )(?<!\\b(?:was|were|did|is|are|has|have)n't )(?<!\\bnon-)";
+
+const NON_STATUS_UNIT_GUARD =
+  "(?! *(?:ms|s|sec|secs|seconds|minutes|min|bytes|kb|mb|gb|records?|rows?|items?|results?|entries|lines?|pages?|files?|users?|issues?|prs?|commits?|events?|messages?|errors?|warnings?|failures?|retries|attempts?)\\b)";
+
+const NON_HTTP_RETURNED_SUBJECT_GUARD =
+  "(?<!\\b(?:query|search|sql|select|db|count|latency|duration) )";
+
+const RETURNED_CLAUSE_END_GUARD = "(?= *(?:$|[.,;:!?)\\]\\u2014(\\[]))";
+
 const AUTH_CREDENTIAL_PATTERNS: readonly RegExp[] = [
-  /\bhttp(?:\/\d(?:\.\d)?)?\s*(?:status(?:\s*code)?\s*)?[:=]?\s*(?:401|403)\b/iu,
-  /\b(?:status(?:\s*code)?|http_status|error_code|returned)\s*[:=]?\s*(?:401|403)\b/iu,
-  /\b(?:401\s+unauthorized|403\s+forbidden)\b/iu,
-  /\b(?:auth_expired|auth_failed|authentication_required|authentication_failed|reauth_required|reauthorization_required|needs_reauth|unauthorized|unauthenticated|invalid_token|token_expired|expired_token|revoked_token|token_revoked|invalid_grant|invalid_credentials|bad_credentials|invalid_api_key|missing_api_key|expired_api_key|access_denied|permission_denied|insufficient_scope|insufficient_permissions|oauth_expired|oauth_revoked|credential_revoked|credential_expired|credentials_expired|connection_expired|connection_revoked)\b/iu,
-  /\b(?:oauth|access|refresh|api|auth(?:entication)?|bearer)?\s*(?:token|credential|credentials|api[\s_-]+key|authorization|auth)(?:\s*[:=]\s*|\s+)(?:has\s+)?(?:expired|revoked|invalid|missing|rejected|denied)\b/iu,
-  /\b(?:expired|revoked|invalid|missing)\s+(?:oauth|access|refresh|api|auth(?:entication)?|bearer)?\s*(?:token|credential|credentials|api\s+key|authorization|auth)\b/iu,
-  /\bbad\s+credentials\b/iu,
-  /\bnot\s+(?:authorized|authenticated)\b/iu,
-  /\brequires?\s+(?:re-?auth(?:orization|entication)?|authentication)\b/iu,
-  /\b(?:connection|channel)\s+status\s+is\s+(?:expired|revoked|unauthorized|needs_reauth)\b/iu,
+  new RegExp(
+    `${NEGATION_GUARD}\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *(?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *(?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:http )?status(?: code)? (?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}${NON_HTTP_RETURNED_SUBJECT_GUARD}\\breturned (?:401|403)${RETURNED_CLAUSE_END_GUARD}`,
+    "iu",
+  ),
+  new RegExp(`${NEGATION_GUARD}\\b(?:401 unauthorized|403 forbidden)\\b`, "iu"),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:auth_expired|auth_failed|authentication_required|authentication_failed|reauth_required|reauthorization_required|needs_reauth|unauthorized|unauthenticated|invalid_token|token_expired|expired_token|revoked_token|token_revoked|invalid_grant|invalid_credentials|bad_credentials|invalid_api_key|missing_api_key|expired_api_key|access_denied|permission_denied|insufficient_scope|insufficient_permissions|oauth_expired|oauth_revoked|credential_revoked|credential_expired|credentials_expired|connection_expired|connection_revoked)\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)(?: *[:=] *| )(?:has )?(?:expired|revoked|invalid|missing|rejected|denied)\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:expired|revoked|invalid|missing) (?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)\\b`,
+    "iu",
+  ),
+  new RegExp(`${NEGATION_GUARD}\\bbad credentials\\b`, "iu"),
+  /(?<!\bnot )\bnot (?:authorized|authenticated)\b/iu,
+  new RegExp(
+    `${NEGATION_GUARD}\\brequires? (?:re-?auth(?:orization|entication)?|authentication)\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:connection|channel) status is (?:expired|revoked|unauthorized|needs_reauth)\\b`,
+    "iu",
+  ),
 ];
 
 const TRANSIENT_SERVICE_PATTERNS: readonly RegExp[] = [
-  /\bhttp(?:\/\d(?:\.\d)?)?\s*(?:status(?:\s*code)?\s*)?[:=]?\s*(?:408|429|500|502|503|504|520|521|522|523|524)\b/iu,
-  /\b(?:status(?:\s*code)?|http_status|error_code|returned)\s*[:=]?\s*(?:408|429|500|502|503|504)\b/iu,
-  /\b(?:408\s+request\s+time-?out|429\s+too\s+many\s+requests|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+time-?out)\b/iu,
-  /\b(?:http\s+5xx|5xx\s+(?:error|errors|response|responses|status))\b/iu,
-  /\b(?:outbound_circuit_open|circuit_open|circuit_breaker_open|service_unavailable|temporarily_unavailable|upstream_unavailable|provider_unavailable|bad_gateway|gateway_timeout|internal_server_error|upstream_error|upstream_5xx|rate_limit|rate_limited|rate_limit_exceeded|too_many_requests|request_timeout|deadline_exceeded|network_error|connection_reset|connection_refused|connection_closed|dns_error|timed_out)\b/iu,
-  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ERR_NETWORK|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT)\b/u,
-  /\b(?:circuit\s+(?:breaker\s+)?(?:is\s+)?open|temporarily\s+unavailable|service\s+unavailable|bad\s+gateway|gateway\s+time-?out|internal\s+server\s+error|too\s+many\s+requests|rate\s+limit(?:\s+exceeded)?|timed\s+out|time-?out|context\s+deadline\s+exceeded|network\s+error|connection\s+(?:reset|refused|closed|aborted)|dns\s+lookup\s+failed|temporary\s+failure\s+in\s+name\s+resolution|tls\s+handshake\s+timeout|unexpected\s+eof|socket\s+hang\s+up)\b/iu,
+  new RegExp(
+    `${NEGATION_GUARD}\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *(?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *(?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:http )?status(?: code)? (?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}${NON_HTTP_RETURNED_SUBJECT_GUARD}\\breturned (?:408|429|500|502|503|504)${RETURNED_CLAUSE_END_GUARD}`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:408 request time-?out|429 too many requests|500 internal server error|502 bad gateway|503 service unavailable|504 gateway time-?out)\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:http 5xx|5xx (?:error|errors|response|responses|status))\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:outbound_circuit_open|circuit_open|circuit_breaker_open|service_unavailable|temporarily_unavailable|upstream_unavailable|provider_unavailable|bad_gateway|gateway_timeout|internal_server_error|upstream_error|upstream_5xx|rate_limit|rate_limited|rate_limit_exceeded|too_many_requests|request_timeout|deadline_exceeded|network_error|connection_reset|connection_refused|connection_closed|dns_error|timed_out)\\b`,
+    "iu",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ERR_NETWORK|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT)\\b`,
+    "u",
+  ),
+  new RegExp(
+    `${NEGATION_GUARD}\\b(?:circuit (?:breaker )?(?:is )?open|temporarily unavailable|service unavailable|bad gateway|gateway time-?out|internal server error|too many requests|rate limit(?: exceeded)?|timed out|(?:request|connect|connection|read|write|upstream|socket|operation|tls handshake) time-?out|time-?out (?:exceeded|reached|waiting|after|error)|(?:error|failed): ?time-?out|context deadline exceeded|network error|connection (?:reset|refused|closed|aborted)|dns lookup failed|temporary failure in name resolution|unexpected eof|socket hang up)\\b`,
+    "iu",
+  ),
+  /^time-?out$/iu,
+  /\( ?time-?out ?\)/iu,
 ];
 
-function unescapeGoQuotedString(raw: string): string {
-  return raw.replace(/\\(["\\])/gu, "$1");
+function stripControlChars(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      (code >= 0x20 && code !== 0x7f)
+    ) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+/**
+ * Redacts full, tail-truncated, and head-truncated PEM private key blocks in
+ * guaranteed O(n) linear time without nested regex quantifiers.
+ */
+function redactPemPrivateKeys(input: string): string {
+  const lower = input.toLowerCase();
+  let intermediate = input;
+
+  if (lower.includes(PEM_BEGIN_PREFIX)) {
+    const chunks: string[] = [];
+    let cursor = 0;
+    while (cursor < input.length) {
+      const beginIdx = lower.indexOf(PEM_BEGIN_PREFIX, cursor);
+      if (beginIdx === -1) {
+        chunks.push(input.slice(cursor));
+        break;
+      }
+      const headerWindow = lower.slice(beginIdx, beginIdx + 80);
+      const beginMatch = PEM_PRIVATE_KEY_HEADER_RE.exec(headerWindow);
+      if (!beginMatch) {
+        chunks.push(input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length));
+        cursor = beginIdx + PEM_BEGIN_PREFIX.length;
+        continue;
+      }
+      chunks.push(input.slice(cursor, beginIdx), REDACTED_SECRET);
+      const afterHeader = beginIdx + beginMatch[0].length;
+      let searchPos = afterHeader;
+      let endAfter = -1;
+      while (searchPos < input.length) {
+        const endIdx = lower.indexOf(PEM_END_PREFIX, searchPos);
+        if (endIdx === -1) break;
+        const endWindow = lower.slice(endIdx, endIdx + 80);
+        const endMatch = PEM_PRIVATE_KEY_END_RE.exec(endWindow);
+        if (endMatch) {
+          endAfter = endIdx + endMatch[0].length;
+          break;
+        }
+        searchPos = endIdx + PEM_END_PREFIX.length;
+      }
+      if (endAfter === -1) {
+        break;
+      }
+      cursor = endAfter;
+    }
+    intermediate = chunks.join("");
+  }
+
+  const intermediateLower = intermediate.toLowerCase();
+  if (!intermediateLower.includes(PEM_END_PREFIX)) {
+    return intermediate;
+  }
+
+  const lines = intermediate.split("\n");
+  const keep: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (PEM_END_LINE_RE.test(line.toLowerCase())) {
+      while (keep.length > 0 && PEM_BASE64_LINE_RE.test(keep.at(-1)!)) {
+        keep.pop();
+      }
+      keep.push(REDACTED_SECRET);
+    } else {
+      keep.push(line);
+    }
+  }
+  return keep.join("\n");
+}
+
+function isHorizontalSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t";
+}
+
+function isWhitespace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+}
+
+/**
+ * Parses `source "<label>" failed|unavailable[:|—|-| ]<reason>` in linear time,
+ * supporting both delimiterless endings (`source "timeout" failed`) and
+ * Go-escaped quoted source labels without misclassifying the label as reason text.
+ */
+function extractSourcePrefix(
+  input: string,
+): { readonly rawSource: string; readonly reasonBody: string } | null {
+  const lower = input.toLowerCase();
+  if (!lower.startsWith("source")) return null;
+  let idx = 6;
+  if (!isHorizontalSpace(input[idx])) return null;
+  while (idx < input.length && isHorizontalSpace(input[idx])) idx += 1;
+  if (input[idx] !== '"') return null;
+  idx += 1;
+
+  let rawSource = "";
+  let closed = false;
+  while (idx < input.length) {
+    const ch = input[idx]!;
+    if (ch === "\\") {
+      if (idx + 1 >= input.length) return null;
+      const next = input[idx + 1]!;
+      rawSource += next === '"' || next === "\\" ? next : `\\${next}`;
+      idx += 2;
+      continue;
+    }
+    if (ch === '"') {
+      closed = true;
+      idx += 1;
+      break;
+    }
+    rawSource += ch;
+    idx += 1;
+  }
+  if (!closed) return null;
+
+  if (!isHorizontalSpace(input[idx])) return null;
+  while (idx < input.length && isHorizontalSpace(input[idx])) idx += 1;
+
+  if (lower.startsWith("failed", idx)) {
+    idx += 6;
+  } else if (lower.startsWith("unavailable", idx)) {
+    idx += 11;
+  } else {
+    return null;
+  }
+
+  if (idx === input.length) {
+    return { rawSource, reasonBody: "" };
+  }
+
+  const sawWhitespace = isWhitespace(input[idx]);
+  while (idx < input.length && isHorizontalSpace(input[idx])) idx += 1;
+  const sep = input[idx];
+  if (sep === ":" || sep === "-" || sep === "\u2014") {
+    idx += 1;
+    return { rawSource, reasonBody: input.slice(idx).trim() };
+  }
+  if (sawWhitespace) {
+    return { rawSource, reasonBody: input.slice(idx).trim() };
+  }
+  return null;
 }
 
 function normalizeSourceName(raw: string): string | null {
@@ -195,7 +413,7 @@ export function sanitizeSourceDiagnosticDetail(
   raw: string | null | undefined,
 ): string {
   if (typeof raw !== "string" || !raw) return "";
-  let cleaned = stripControlChars(raw);
+  let cleaned = redactPemPrivateKeys(stripControlChars(raw));
 
   for (const pattern of HOST_PATH_PATTERNS) {
     cleaned = cleaned.replace(pattern, REDACTED_PATH);
@@ -264,20 +482,20 @@ export function sanitizeSourceDiagnosticDetail(
 
 /**
  * Classifies the diagnostic reason strictly from explicit structured signals.
- * Falls back to `"unknown"` when evidence is absent or conflicting so the UI
- * never guesses root cause or misleads users into unnecessary reauthorization.
+ * Falls back to `"unknown"` when evidence is absent, negated, or conflicting so
+ * the UI never guesses root cause or misleads users into unnecessary reauth.
  */
 export function classifySourceDiagnosticReason(
   reason: string,
 ): AutomationSourceDiagnosticKind {
-  const trimmed = reason.trim();
-  if (!trimmed) return "unknown";
+  const normalized = reason.trim().replace(/[ \t]+/gu, " ");
+  if (!normalized) return "unknown";
 
   const hasAuthSignal = AUTH_CREDENTIAL_PATTERNS.some((pattern) =>
-    pattern.test(trimmed),
+    pattern.test(normalized),
   );
   const hasTransientSignal = TRANSIENT_SERVICE_PATTERNS.some((pattern) =>
-    pattern.test(trimmed),
+    pattern.test(normalized),
   );
 
   if (hasAuthSignal && hasTransientSignal) {
@@ -309,11 +527,11 @@ export function parseAutomationSourceDiagnostic(
     };
   }
 
-  const prefixMatch = SOURCE_PREFIX_RE.exec(sanitizedDetail);
-  const extractedSource = prefixMatch?.[1]
-    ? normalizeSourceName(unescapeGoQuotedString(prefixMatch[1]))
+  const parsedPrefix = extractSourcePrefix(sanitizedDetail);
+  const extractedSource = parsedPrefix
+    ? normalizeSourceName(parsedPrefix.rawSource)
     : null;
-  const reasonBody = prefixMatch?.[2]?.trim() ?? sanitizedDetail;
+  const reasonBody = parsedPrefix ? parsedPrefix.reasonBody : sanitizedDetail;
   const sourceName = extractedSource ?? deriveStructuredSourceName(routine);
 
   return {

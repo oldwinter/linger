@@ -13,8 +13,13 @@ describe("source-diagnostic-model", () => {
     it.each([
       "HTTP 401 Unauthorized: Bad credentials",
       "HTTP/2 401",
+      "status=401",
+      "status_code=401",
+      "statusCode: 403",
+      "http_status: 401",
       "status=403 Forbidden: Resource not accessible by integration",
       "request returned 401 (invalid_token)",
+      "returned 401",
       "auth_expired",
       "reauth_required",
       "authentication_required",
@@ -24,6 +29,7 @@ describe("source-diagnostic-model", () => {
       "X-Api-Key: missing",
       "connection status is revoked",
       "insufficient_scope for repository read",
+      "not authorized to read repository",
     ])("classifies explicit auth/credential failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("auth_credential");
     });
@@ -35,12 +41,18 @@ describe("source-diagnostic-model", () => {
       "HTTP/1.1 503 Service Unavailable",
       "HTTP 504 Gateway Timeout",
       "HTTP 429 Too Many Requests (rate_limited)",
+      "status_code=503",
+      "statusCode: 502",
+      "http_status: 500",
+      "status=504",
+      "returned 500: outbound_circuit_open",
+      "upstream returned 500",
       "request timed out after 30s (ETIMEDOUT)",
       "connect ECONNREFUSED 127.0.0.1:443",
       "network error: socket hang up",
       "context deadline exceeded",
-      "status_code=503 temporarily unavailable",
-      "upstream returned 500",
+      "gateway timeout",
+      "timeout",
     ])("classifies explicit transient service failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("transient_service");
     });
@@ -53,14 +65,29 @@ describe("source-diagnostic-model", () => {
       "PR #401 could not be parsed",
       "issue ENG-403 missing required field",
       "took 502ms to evaluate rule",
+      // Codex Round 1 counter-examples: non-HTTP counts, durations, and negated prose.
+      "query returned 401 records",
+      "returned 401 ms",
+      "returned 500 rows",
+      "returned 503 items",
+      "query returned 401",
+      "no timeout occurred",
+      "no   timeout occurred",
+      "without timeout",
+      "not unauthorized",
+      "no rate limit hit",
+      "not temporarily unavailable",
+      "non-timeout parser failure",
+      "client timeout=30s, unexpected response schema",
       "webhook endpoint is disabled",
       "connected source was removed or disconnected",
       "connection status is error",
       // Conflicting signals must fall back honestly to unknown.
       "HTTP 401 Unauthorized after HTTP 503 Service Unavailable",
       "HTTP 403 API rate limit exceeded",
+      "status_code=401 and outbound_circuit_open",
     ])(
-      "falls back honestly to unknown on insufficient, free-text, or conflicting evidence: %s",
+      "falls back honestly to unknown on insufficient, negated, non-HTTP count, or conflicting evidence: %s",
       (reason) => {
         expect(classifySourceDiagnosticReason(reason)).toBe("unknown");
       },
@@ -79,6 +106,7 @@ describe("source-diagnostic-model", () => {
         "slack=xoxb-1234567890-abcdef123456",
         "openai=sk-proj-abc1234567890xyz",
         "path=/Users/alice/Documents/secret-repo/config.json",
+        "appSupport=/Users/alice/Library/Application Support/LingerX/state.db",
         "win=C:\\Users\\alice\\AppData\\token.json",
         "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----",
       ].join("\n");
@@ -102,9 +130,22 @@ describe("source-diagnostic-model", () => {
       expect(sanitized).not.toContain("xoxb-1234567890-abcdef123456");
       expect(sanitized).not.toContain("sk-proj-abc1234567890xyz");
       expect(sanitized).not.toContain("/Users/alice/");
+      expect(sanitized).not.toContain("state.db");
       expect(sanitized).not.toContain("C:\\Users\\alice");
       expect(sanitized).not.toContain("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw");
       expect(sanitized).not.toContain("]]");
+    });
+
+    it("redacts both head-truncated and tail-truncated PEM blocks", () => {
+      const tailTruncated =
+        "error: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+      expect(sanitizeSourceDiagnosticDetail(tailTruncated)).toBe(
+        "error: [REDACTED]",
+      );
+
+      const headTruncated =
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nABCD12345678\n-----END RSA PRIVATE KEY-----";
+      expect(sanitizeSourceDiagnosticDetail(headTruncated)).toBe("[REDACTED]");
     });
 
     it("preserves non-secret diagnostic prose and error status words", () => {
@@ -126,6 +167,28 @@ describe("source-diagnostic-model", () => {
         "HTTP 401",
       );
     });
+
+    it("sanitizes and parses 20 KB pathological single-line and multi-line inputs in linear time", () => {
+      const pathologicalInputs = [
+        `source "GitHub" failed: ${"a b ".repeat(5_000)}`,
+        `/Users/${"segment ".repeat(2_500)}`,
+        `https://${"a:b".repeat(7_000)}`,
+        `-----BEGIN ${"A".repeat(20_000)}`,
+        "-----BEGIN ".repeat(2_000),
+        `${"A".repeat(64)}\n`.repeat(320),
+        `source "${"x".repeat(20_000)}`,
+      ];
+
+      const startMs = performance.now();
+      for (const sample of pathologicalInputs) {
+        const sanitized = sanitizeSourceDiagnosticDetail(sample);
+        expect(sanitized.length).toBeGreaterThan(0);
+        const parsed = parseAutomationSourceDiagnostic(sample);
+        expect(parsed.kind).toBe("unknown");
+      }
+      const elapsedMs = performance.now() - startMs;
+      expect(elapsedMs).toBeLessThan(250);
+    });
   });
 
   describe("parseAutomationSourceDiagnostic", () => {
@@ -140,6 +203,15 @@ describe("source-diagnostic-model", () => {
           'source "github" failed: HTTP 401 Unauthorized: Bad credentials',
       });
 
+      const returnedAuth = parseAutomationSourceDiagnostic(
+        'source "github" failed: returned 401',
+      );
+      expect(returnedAuth).toEqual({
+        kind: "auth_credential",
+        sourceName: "GitHub",
+        sanitizedDetail: 'source "github" failed: returned 401',
+      });
+
       const transient = parseAutomationSourceDiagnostic(
         'source "GitHub" failed: HTTP 500 Internal Server Error (outbound_circuit_open)',
       );
@@ -148,6 +220,16 @@ describe("source-diagnostic-model", () => {
         sourceName: "GitHub",
         sanitizedDetail:
           'source "GitHub" failed: HTTP 500 Internal Server Error (outbound_circuit_open)',
+      });
+
+      const returnedTransient = parseAutomationSourceDiagnostic(
+        'source "github" failed: returned 500: outbound_circuit_open',
+      );
+      expect(returnedTransient).toEqual({
+        kind: "transient_service",
+        sourceName: "GitHub",
+        sanitizedDetail:
+          'source "github" failed: returned 500: outbound_circuit_open',
       });
 
       // Custom source names keep original casing and do not trigger false
@@ -160,6 +242,35 @@ describe("source-diagnostic-model", () => {
         sourceName: "Auth-Gateway",
         sanitizedDetail:
           'source "Auth-Gateway" failed: unexpected payload shape',
+      });
+    });
+
+    it("preserves source badge and classifies as unknown for delimiterless source prefix without leaking label tokens into classification", () => {
+      const reportSource = parseAutomationSourceDiagnostic(
+        'source "500-report" failed',
+      );
+      expect(reportSource).toEqual({
+        kind: "unknown",
+        sourceName: "500-report",
+        sanitizedDetail: 'source "500-report" failed',
+      });
+
+      const timeoutSource = parseAutomationSourceDiagnostic(
+        'source "timeout" failed',
+      );
+      expect(timeoutSource).toEqual({
+        kind: "unknown",
+        sourceName: "timeout",
+        sanitizedDetail: 'source "timeout" failed',
+      });
+
+      const unavailableSource = parseAutomationSourceDiagnostic(
+        'source "github" unavailable',
+      );
+      expect(unavailableSource).toEqual({
+        kind: "unknown",
+        sourceName: "GitHub",
+        sanitizedDetail: 'source "github" unavailable',
       });
     });
 

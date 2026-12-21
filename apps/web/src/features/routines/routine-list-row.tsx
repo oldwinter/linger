@@ -11,7 +11,7 @@ import {
   Plug01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -72,7 +72,10 @@ import {
   RoutineSwitchTrack,
   routinesMessages as rm,
 } from "./routines-shared";
-import { sanitizeSourceDiagnosticDetail } from "./source-diagnostic-model";
+import {
+  parseAutomationSourceDiagnostic,
+  sanitizeSourceDiagnosticDetail,
+} from "./source-diagnostic-model";
 
 function fireStatusTone(
   status: NonNullable<TeamHubRoutine["last_fire_status"]>,
@@ -389,9 +392,30 @@ export function RoutineListRow({
     ? formatQuietCheckTime(routine.last_quiet_run_at, locale, nowMs)
     : "";
   const isMissingSource = routine.last_fire_status === "failed_missing_source";
-  const sanitizedLastFireDetail = sanitizeSourceDiagnosticDetail(
-    routine.last_fire_detail,
+  const missingSourceDiagnostic = useMemo(
+    () =>
+      isMissingSource
+        ? parseAutomationSourceDiagnostic(routine.last_fire_detail, {
+            cadence: routine.cadence,
+            listener: routine.listener,
+            watch_pr: routine.watch_pr,
+          })
+        : null,
+    [
+      isMissingSource,
+      routine.cadence,
+      routine.last_fire_detail,
+      routine.listener,
+      routine.watch_pr,
+    ],
   );
+  const sanitizedExpandedLastFireDetail = useMemo(() => {
+    if (!expanded) return "";
+    if (missingSourceDiagnostic) {
+      return missingSourceDiagnostic.sanitizedDetail ?? "";
+    }
+    return sanitizeSourceDiagnosticDetail(routine.last_fire_detail);
+  }, [expanded, missingSourceDiagnostic, routine.last_fire_detail]);
   const appsSettingsHref = `/t/${encodeURIComponent(tenantId)}/settings/apps`;
   const lastFireLabel =
     typeof routine.last_fire_status === "string" && routine.last_fire_status
@@ -874,10 +898,11 @@ export function RoutineListRow({
         </div>
       </div>
 
-      {isMissingSource ? (
+      {missingSourceDiagnostic ? (
         <RoutineSourceDiagnosticAlert
           appsSettingsHref={appsSettingsHref}
-          routine={routine}
+          diagnostic={missingSourceDiagnostic}
+          routineId={routine.id}
         />
       ) : null}
 
@@ -1197,8 +1222,8 @@ export function RoutineListRow({
                   {lastFireAtFormatted
                     ? `${lastFireLabel ? " · " : ""}${lastFireAtFormatted}`
                     : null}
-                  {sanitizedLastFireDetail
-                    ? ` — ${sanitizedLastFireDetail}`
+                  {sanitizedExpandedLastFireDetail
+                    ? ` — ${sanitizedExpandedLastFireDetail}`
                     : null}
                 </dd>
               </>
