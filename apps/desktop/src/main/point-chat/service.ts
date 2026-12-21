@@ -138,54 +138,79 @@ function isSecurityErrorCode(code: unknown): boolean {
   );
 }
 
-function isAirgapOrSecurityError(error: unknown): boolean {
+const MAX_ERROR_CAUSE_DEPTH = 8;
+
+function inspectErrorSecurityChain(error: unknown): {
+  readonly securityBlocked: boolean;
+  readonly truncated: boolean;
+} {
   const visited = new Set<unknown>();
   const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
     { value: error, depth: 0 },
   ];
+  let truncated = false;
   while (stack.length > 0) {
     const current = stack.pop()!;
     const val = current.value;
-    if (val === null || val === undefined || current.depth > 8) continue;
+    if (val === null || val === undefined) continue;
+    if (current.depth > MAX_ERROR_CAUSE_DEPTH) {
+      truncated = true;
+      continue;
+    }
     if (typeof val === "object") {
       if (visited.has(val)) continue;
       visited.add(val);
     }
-    if (val instanceof AirgapBlockedError) return true;
+    if (val instanceof AirgapBlockedError) {
+      return { securityBlocked: true, truncated };
+    }
     if (val instanceof Error && val.name === "AirgapBlockedError") {
-      return true;
+      return { securityBlocked: true, truncated };
     }
     if (typeof val === "object") {
-      const rec = val as Record<string, unknown>;
-      if (isSecurityErrorCode(rec.code)) return true;
-      if (
-        typeof rec.error === "object" &&
-        rec.error !== null &&
-        isSecurityErrorCode((rec.error as Record<string, unknown>).code)
-      ) {
-        return true;
-      }
-      if ("cause" in rec && rec.cause !== undefined) {
-        stack.push({ value: rec.cause, depth: current.depth + 1 });
-      }
-      if (Array.isArray(rec.errors)) {
-        for (const child of rec.errors) {
-          stack.push({ value: child, depth: current.depth + 1 });
+      try {
+        const rec = val as Record<string, unknown>;
+        if (isSecurityErrorCode(rec.code)) {
+          return { securityBlocked: true, truncated };
         }
+        if (
+          typeof rec.error === "object" &&
+          rec.error !== null &&
+          isSecurityErrorCode((rec.error as Record<string, unknown>).code)
+        ) {
+          return { securityBlocked: true, truncated };
+        }
+        if ("cause" in rec && rec.cause !== undefined) {
+          stack.push({ value: rec.cause, depth: current.depth + 1 });
+        }
+        if (Array.isArray(rec.errors)) {
+          for (const child of rec.errors) {
+            stack.push({ value: child, depth: current.depth + 1 });
+          }
+        }
+      } catch {
+        truncated = true;
       }
     }
   }
-  return false;
+  return { securityBlocked: false, truncated };
+}
+
+function isAirgapOrSecurityError(error: unknown): boolean {
+  return inspectErrorSecurityChain(error).securityBlocked;
 }
 
 function isSoftDegradableUploadTransportError(error: unknown): boolean {
-  if (isAirgapOrSecurityError(error)) return false;
+  const chain = inspectErrorSecurityChain(error);
+  // Fail-closed whenever any node in the cause chain is a security/Air-Gap
+  // error OR traversal hits the depth cap before reaching the end of the chain.
+  if (chain.securityBlocked || chain.truncated) return false;
   if (typeof error === "object" && error !== null && "code" in error) {
     const code = (error as { code?: unknown }).code;
     if (typeof code === "string" && code.length > 0) return false;
   }
   // Whitelist ONLY standard Fetch API network TypeErrors and timeout/abort errors
-  // with zero nested security/Air-Gap cause.
+  // with a completely verified non-security cause chain.
   if (error instanceof TypeError) return true;
   if (
     error instanceof Error &&
@@ -917,11 +942,13 @@ export class PointChatService {
       };
     }
 
-    // Phase 2: All pre-upload checks passed. Default to abortTurn: true; ONLY
-    // explicitly whitelisted non-auth/non-Air-Gap upload HTTP statuses or
-    // standard fetch network/timeout errors may softly degrade to text-only.
+    // Phase 2a: Prepare local multipart body OUTSIDE the soft-degrade fetch
+    // catch so any local error (e.g. detached ArrayBuffer TypeError) hard-aborts.
+    let formData: FormData;
+    let idempotencyKey: string;
+    let timeoutSignal: AbortSignal;
     try {
-      const formData = new FormData();
+      formData = new FormData();
       formData.set("filename", attachment.filename);
       formData.set("media_type", attachment.mediaType);
       const copied = new Uint8Array(attachment.bytes.byteLength);
@@ -931,52 +958,37 @@ export class PointChatService {
         new Blob([copied], { type: attachment.mediaType }),
         attachment.filename,
       );
+      idempotencyKey = this.#uuid();
+      timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    } catch (error) {
+      this.#options.log?.warn("point_chat.attachment_prepare_threw", {
+        sideChatId,
+        error: String(error),
+      });
+      return {
+        ok: false,
+        code: "ATTACHMENT_PREPARE_FAILED",
+        error: "Could not prepare screenshot attachment.",
+        abortTurn: true,
+      };
+    }
 
-      const res = await this.#fetch(uploadUrl, {
+    // Phase 2b: Narrow soft-degrade catch strictly around the actual fetch call.
+    // Default to abortTurn: true; ONLY whitelisted fetch transport errors with a
+    // fully verified non-security cause chain may softly degrade to text-only.
+    let res: Response;
+    try {
+      res = await this.#fetch(uploadUrl, {
         method: "POST",
         headers: {
           accept: "application/json",
           cookie: auth.cookie,
-          "idempotency-key": this.#uuid(),
+          "idempotency-key": idempotencyKey,
         },
         redirect: "error",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: timeoutSignal,
         body: formData,
       });
-      if (!res.ok) {
-        const inspected = await inspectNonOkUploadResponse(res);
-        return {
-          ok: false,
-          code: inspected.code,
-          error: inspected.error,
-          abortTurn: inspected.abortTurn,
-        };
-      }
-      let uploaded: Partial<MessageAttachmentUpload>;
-      try {
-        uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
-      } catch (readErr) {
-        const airgapBlocked = isAirgapOrSecurityError(readErr);
-        return {
-          ok: false,
-          code: airgapBlocked
-            ? "AIRGAP_CLOUD_BLOCKED"
-            : "ATTACHMENT_UPLOAD_INVALID",
-          error: airgapBlocked
-            ? "Blocked by Air-Gapped Mode."
-            : "Screenshot upload returned an unreadable response.",
-          abortTurn: true,
-        };
-      }
-      if (typeof uploaded?.id !== "string" || !uploaded.id.trim()) {
-        return {
-          ok: false,
-          code: "ATTACHMENT_UPLOAD_INVALID",
-          error: "Screenshot upload response lacked an upload ID.",
-          abortTurn: true,
-        };
-      }
-      return { ok: true, uploadId: uploaded.id.trim() };
     } catch (error) {
       this.#options.log?.warn("point_chat.attachment_upload_threw", {
         sideChatId,
@@ -1005,6 +1017,41 @@ export class PointChatService {
         abortTurn: true,
       };
     }
+
+    if (!res.ok) {
+      const inspected = await inspectNonOkUploadResponse(res);
+      return {
+        ok: false,
+        code: inspected.code,
+        error: inspected.error,
+        abortTurn: inspected.abortTurn,
+      };
+    }
+    let uploaded: Partial<MessageAttachmentUpload>;
+    try {
+      uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
+    } catch (readErr) {
+      const airgapBlocked = isAirgapOrSecurityError(readErr);
+      return {
+        ok: false,
+        code: airgapBlocked
+          ? "AIRGAP_CLOUD_BLOCKED"
+          : "ATTACHMENT_UPLOAD_INVALID",
+        error: airgapBlocked
+          ? "Blocked by Air-Gapped Mode."
+          : "Screenshot upload returned an unreadable response.",
+        abortTurn: true,
+      };
+    }
+    if (typeof uploaded?.id !== "string" || !uploaded.id.trim()) {
+      return {
+        ok: false,
+        code: "ATTACHMENT_UPLOAD_INVALID",
+        error: "Screenshot upload response lacked an upload ID.",
+        abortTurn: true,
+      };
+    }
+    return { ok: true, uploadId: uploaded.id.trim() };
   }
 
   async startSideChatTurn(input: {

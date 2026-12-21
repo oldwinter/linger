@@ -2109,4 +2109,154 @@ describe("PointChatService", () => {
     expect(resBOutage.error?.code).toBe("AGENTS_LOAD_FAILED");
     expect(resBOutage.agents).toEqual([]);
   });
+
+  it("Round 8 closure: 9-level TypeError cause wrapping AirgapBlockedError and detached ArrayBuffer local prepare TypeError both hard-abort start & follow-up with 0 /messages", async () => {
+    let throwDeepCause = false;
+    const postUrls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if ((init?.method ?? "GET") === "POST") postUrls.push(url);
+        if (url.endsWith("/another-me")) {
+          return jsonResponse({
+            agent_actor_id: "actor_a",
+            room_id: "room_a",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          return jsonResponse({
+            items: [
+              {
+                actor: { id: "actor_a", display_name: "Agent A" },
+                runtime: {
+                  model: "qwen3-8b",
+                  placement: { runtime_type: "pi", computer_id: "comp_1" },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [{ computer_id: "comp_1", status: "online", runtimes: [] }],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [{ agent_id: "actor_a", name: "Agent A" }],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_r8" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          if (throwDeepCause) {
+            let err: unknown = new AirgapBlockedError();
+            for (let i = 0; i < 9; i += 1) {
+              err = new TypeError(`fetch wrapper ${i}`, { cause: err });
+            }
+            throw err;
+          }
+          return jsonResponse({ id: "upl_r8" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_r8" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_r8",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => false,
+      fetcher,
+    });
+
+    const validAttachment = {
+      bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      filename: "cap.png",
+      mediaType: "image/png" as const,
+    };
+
+    // 1. 9-level TypeError wrapping AirgapBlockedError exceeds depth cap -> Fail-Closed abortTurn=true (0 /messages!)
+    throwDeepCause = true;
+    postUrls.length = 0;
+    const deepStart = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "9-deep cause start",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: validAttachment,
+    });
+    expect(deepStart.ok).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const deepFollow = await service.sendFollowUpTurn({
+      sideChatId: "sc_r8",
+      actorId: "actor_a",
+      prompt: "9-deep cause follow-up",
+      attachment: validAttachment,
+    });
+    expect(deepFollow.ok).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+    throwDeepCause = false;
+
+    // 2. Detached ArrayBuffer throws TypeError during local Uint8Array copy -> hard-aborts start & follow-up (0 upload & 0 /messages!)
+    const rawBuf = new ArrayBuffer(8);
+    const detachedView = new Uint8Array(rawBuf);
+    structuredClone(rawBuf, { transfer: [rawBuf] });
+    const detachedAttachment = {
+      bytes: detachedView,
+      filename: "detached.png",
+      mediaType: "image/png" as const,
+    };
+
+    postUrls.length = 0;
+    const detachedStart = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Detached buffer start",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: detachedAttachment,
+    });
+    expect(detachedStart).toMatchObject({
+      ok: false,
+      code: "ATTACHMENT_PREPARE_FAILED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const detachedFollow = await service.sendFollowUpTurn({
+      sideChatId: "sc_r8",
+      actorId: "actor_a",
+      prompt: "Detached buffer follow-up",
+      attachment: detachedAttachment,
+    });
+    expect(detachedFollow).toMatchObject({
+      ok: false,
+      code: "ATTACHMENT_PREPARE_FAILED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+  });
 });
