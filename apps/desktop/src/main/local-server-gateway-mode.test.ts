@@ -8,7 +8,11 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import { NODE_RUNTIME_VERSION } from "../../../../scripts/local-computer-node-distributions.mjs";
+import { CredentialStore } from "./computer-credential.js";
+import { ComputerDaemonModule } from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
+import { EnrollmentModule } from "./enrollment.js";
+import { GatewayModeController } from "./gateway-mode-controller.js";
 import { LocalServerModule } from "./local-server.js";
 import { EventBus, ModuleHost } from "./modules.js";
 import { fixtureNode, stubModule, tempDirectory } from "./test-support.js";
@@ -299,6 +303,117 @@ describe("LocalServerModule Gateway Mode fail-closed stop & resume", () => {
       ).rejects.toThrow(/missing/i);
     } finally {
       await missingRecord.host.stop("quit");
+    }
+  });
+
+  it("preserves managed ownership without resetting/unenrolling on Gateway Mode cold boot with missing record and surfaces unknown service state (P1-4)", async () => {
+    const root = tempDirectory();
+    const home = path.join(root, "home");
+    const installerDirectory = path.join(root, "installer");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(installerDirectory, { recursive: true });
+
+    const bus = new EventBus();
+    let setupOpenCount = 0;
+    bus.on("setup.open", () => {
+      setupOpenCount += 1;
+    });
+
+    const config = new ConfigStore(path.join(root, "config.json"), {
+      serverUrl: "http://localhost:3000",
+      localServer: true,
+      computerId: "cmp_1",
+      appMode: "gateway",
+    });
+    const credentials = new CredentialStore(path.join(root, "cred.json"));
+    const enrollment = new EnrollmentModule({
+      sessionCookie: async () => undefined,
+      defaultDisplayName: "Desk",
+      credentials,
+    });
+    const unenrollSpy = vi.spyOn(enrollment, "unenroll");
+
+    const daemon = new ComputerDaemonModule({
+      spawn: () => {
+        throw new Error("should not spawn");
+      },
+      credentials,
+      directory: path.join(root, "daemon"),
+      platform: process.platform,
+    });
+
+    const localServer = new LocalServerModule({
+      home,
+      version: "0.16.20",
+      installerDirectory,
+      platform: process.platform,
+      arch: process.arch,
+      pollMs: 10,
+      skipAutoResume: () => config.get().appMode === "gateway",
+      signIn: async () => {},
+      fetch: async () => {
+        throw new Error("offline");
+      },
+    });
+
+    const gatewayModeController = new GatewayModeController({
+      now: () => "2026-12-22T00:00:00.000Z",
+    });
+
+    const host = new ModuleHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("WorkspaceGrants"),
+          list: () => [],
+          onChanged: () => () => {},
+        } as never,
+        enrollment,
+        daemon,
+        {
+          ...stubModule("WindowManager"),
+          showGatewayConsole: vi.fn(),
+          exitGatewayConsole: vi.fn(),
+          hasVoiceWindow: () => false,
+          show: vi.fn(),
+          hide: vi.fn(),
+          loadServer: vi.fn(),
+          showStartFailed: vi.fn(),
+          showStarting: vi.fn(),
+          showUpdating: vi.fn(),
+        } as never,
+        localServer,
+        {
+          ...stubModule("CoreModulesController"),
+          setGatewayModeSuspended: vi.fn(async () => {}),
+        } as never,
+        gatewayModeController,
+      ],
+      {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      },
+    );
+
+    await host.start();
+    try {
+      // Gateway Mode cold boot MUST NOT reset/unenroll managed local ownership!
+      expect(unenrollSpy).not.toHaveBeenCalled();
+      expect(setupOpenCount).toBe(0);
+      expect(config.get().serverUrl).toBe("http://localhost:3000");
+      expect(config.get().localServer).toBe(true);
+
+      // Controller MUST surface the missing-record reconciliation failure
+      // honestly instead of claiming 6 stopped services / 720 MiB saved!
+      const state = gatewayModeController.getState();
+      expect(state.phase).toBe("gateway");
+      expect(state.stoppedServicesCount).toBe(0);
+      expect(state.stoppedServices).toEqual([]);
+      expect(state.estimatedSavedBytes).toBe(0);
+      expect(state.lastError).toMatch(/missing/i);
+    } finally {
+      await host.stop("quit");
     }
   });
 });

@@ -114,6 +114,8 @@ export interface NativeServiceMetric {
   readonly id: (typeof NATIVE_SERVICES)[number];
   readonly pid?: number;
   readonly running: boolean;
+  readonly status?: "running" | "stopped" | "unknown";
+  readonly inspectionError?: string;
   readonly memoryBytes?: number;
   readonly cpuPct?: number;
 }
@@ -148,22 +150,75 @@ export interface ResourceManagerBridgeOptions {
 async function defaultInspectLocalServices(
   home: string,
 ): Promise<readonly NativeServiceMetric[]> {
-  const instance = await loadInstance({ name: LOCAL_INSTANCE, home }).catch(
-    () => undefined,
-  );
-  if (!instance?.root) return [];
-  const states = await inspectNativeProcesses(
-    instance.root,
-    NATIVE_SERVICES,
-  ).catch(() => []);
-  return NATIVE_SERVICES.map((id, idx) => {
-    const state = states[idx];
-    return {
+  let instance: Awaited<ReturnType<typeof loadInstance>>;
+  try {
+    instance = await loadInstance({ name: LOCAL_INSTANCE, home });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return NATIVE_SERVICES.map((id) => ({
       id,
-      running: Boolean(state?.running),
-      ...(typeof state?.pid === "number" ? { pid: state.pid } : {}),
-    };
-  });
+      running: false,
+      status: "unknown",
+      inspectionError: message,
+    }));
+  }
+  if (!instance?.root) return [];
+  try {
+    const states = await inspectNativeProcesses(instance.root, NATIVE_SERVICES);
+    if (states.length === NATIVE_SERVICES.length) {
+      return NATIVE_SERVICES.map((id, idx) => {
+        const state = states[idx];
+        if (!state) {
+          return {
+            id,
+            running: false,
+            status: "unknown",
+            inspectionError: "Missing native process inspection state.",
+          };
+        }
+        return {
+          id,
+          running: Boolean(state.running),
+          status: state.running ? "running" : "stopped",
+          ...(typeof state.pid === "number" ? { pid: state.pid } : {}),
+        };
+      });
+    }
+  } catch {
+    // Fall back to per-service inspection so a corrupt process record (such as
+    // malformed teamhub.json) is reported as status="unknown" instead of being
+    // collapsed into empty results and falsely synthesized as running=false.
+  }
+  const root = instance.root;
+  return Promise.all(
+    NATIVE_SERVICES.map(async (id): Promise<NativeServiceMetric> => {
+      try {
+        const [state] = await inspectNativeProcesses(root, [id]);
+        if (!state) {
+          return {
+            id,
+            running: false,
+            status: "unknown",
+            inspectionError: "Missing native process inspection state.",
+          };
+        }
+        return {
+          id,
+          running: Boolean(state.running),
+          status: state.running ? "running" : "stopped",
+          ...(typeof state.pid === "number" ? { pid: state.pid } : {}),
+        };
+      } catch (error) {
+        return {
+          id,
+          running: false,
+          status: "unknown",
+          inspectionError:
+            error instanceof Error ? error.message : String(error),
+        };
+      }
+    }),
+  );
 }
 
 export function isAllowlistedRestartService(
@@ -345,7 +400,17 @@ export class ResourceManagerBridge {
     if (!home) return [];
     const inspector =
       this.#options.inspectLocalServices ?? defaultInspectLocalServices;
-    return inspector(home).catch(() => []);
+    try {
+      return await inspector(home);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return NATIVE_SERVICES.map((id) => ({
+        id,
+        running: false,
+        status: "unknown",
+        inspectionError: message,
+      }));
+    }
   }
 
   #buildLocalServicesFromMetrics(
@@ -416,6 +481,8 @@ export class ResourceManagerBridge {
         totalBytes += memBytes;
       }
 
+      const status = item.status ?? (item.running ? "running" : "stopped");
+      const effectiveRunning = status === "running";
       const restartable = RESTARTABLE_LOCAL_SERVICES.has(item.id);
       const meta = NATIVE_SERVICE_META[item.id] ?? {
         binaryName: item.id,
@@ -428,15 +495,19 @@ export class ResourceManagerBridge {
         labelKey: meta.labelKey,
         source: "local-server",
         ...(pid !== undefined ? { pid } : {}),
-        memoryBytes: memBytes,
-        cpuPct,
-        running: item.running,
+        memoryBytes: effectiveRunning ? memBytes : null,
+        cpuPct: effectiveRunning ? cpuPct : null,
+        running: effectiveRunning,
+        status,
+        ...(item.inspectionError
+          ? { inspectionError: item.inspectionError }
+          : {}),
         canRestart: restartable,
         ...(restartable
           ? { restartServiceId: item.id as DesktopCoreServiceRestartId }
           : {}),
       });
-      if (item.running && pid !== undefined) {
+      if (effectiveRunning && pid !== undefined) {
         const hasMetrics = memBytes !== null;
         nodes.push({
           pid,

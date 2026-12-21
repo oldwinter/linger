@@ -593,6 +593,93 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(
       collectText(coldBootFailed.byId.get("stopped-services-grid")!),
     ).not.toContain("Stopped · 0 MB");
+
+    // 5. Corrupt native process inspection (e.g. invalid teamhub.json -> status="unknown"
+    // with inspectionError) MUST NOT be counted as stopped or render "6 services stopped".
+    const corruptSingle = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          { id: "postgres", running: false, status: "stopped", memoryBytes: 0 },
+          {
+            id: "teamhub",
+            running: false,
+            status: "unknown",
+            inspectionError: "Unexpected token in teamhub.json",
+            memoryBytes: null,
+          },
+          {
+            id: "node-services",
+            running: false,
+            status: "stopped",
+            memoryBytes: 0,
+          },
+          { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "livekit", running: false, status: "stopped", memoryBytes: 0 },
+          { id: "rustxng", running: false, status: "stopped", memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(corruptSingle.byId.get("res-stopped-sub")!.textContent).toBe(
+      "5 / 6 services stopped (1 unknown)",
+    );
+    expect(corruptSingle.byId.get("res-stopped-sub")!.textContent).not.toBe(
+      "6 services stopped",
+    );
+    const corruptTeamhubTile = corruptSingle.byId
+      .get("stopped-services-grid")!
+      .children.find((el) => collectText(el).includes("TeamHub API"));
+    expect(collectText(corruptTeamhubTile!)).toContain("Status unknown");
+    expect(collectText(corruptTeamhubTile!)).not.toContain("Stopped · 0 MB");
+
+    // 6. All-6 unknown inspection failure -> "Service status unavailable" & zero stopped tiles.
+    const allUnknown = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.6],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 300 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ].map((id) => ({
+          id,
+          running: false,
+          status: "unknown",
+          inspectionError: "corrupt instance",
+          memoryBytes: null,
+        })),
+        processes: [],
+      }),
+    });
+    expect(allUnknown.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(allUnknown.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
   });
 
   it("re-enables the Return to Full LingerX button and shows a danger toast when exit() throws", async () => {
@@ -635,6 +722,61 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           sent: 2048,
           received: 1024,
           state: "complete",
+        },
+        {
+          id: "ev-zh-2",
+          at: 1700000001000,
+          source: "unified_gateway",
+          kind: "prompt",
+          target: "qwen3-8b:q4",
+          boundary: "local",
+          sent: 512,
+          received: 1024,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-3",
+          at: 1700000002000,
+          source: "unified_gateway",
+          kind: "metadata",
+          target: "models",
+          boundary: "lan",
+          sent: 256,
+          received: 64,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-4",
+          at: 1700000003000,
+          source: "unified_gateway",
+          kind: "audio_transcription",
+          target: "sensevoice-small",
+          boundary: "local",
+          sent: 128,
+          received: 4096,
+          state: "complete",
+        },
+        {
+          id: "ev-zh-5",
+          at: 1700000004000,
+          source: "unified_gateway",
+          kind: "audio_speech",
+          target: "kokoro-v1.0",
+          boundary: "blocked",
+          sent: 0,
+          received: 0,
+          state: "blocked",
+        },
+        {
+          id: "ev-zh-6",
+          at: 1700000005000,
+          source: "model",
+          kind: "count_tokens",
+          target: "qwen3-8b:q4",
+          boundary: "local",
+          sent: 64,
+          received: 64,
+          state: "receiving",
         },
       ],
       resourcesSnapshot: async () => ({
@@ -693,11 +835,24 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
     const networkText = collectText(zhMounted.byId.get("network-tbody")!);
     expect(networkText).toContain(zhCN.gatewayConsole.networkBoundaryInternet);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkBoundaryBlocked);
     expect(networkText).toContain(zhCN.gatewayConsole.networkStateComplete);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateBlocked);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateReceiving);
     expect(networkText).toContain(zhCN.gatewayConsole.networkSourceDaemon);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceGateway);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceModel);
     expect(networkText).toContain(zhCN.gatewayConsole.networkKindHttp);
-    expect(networkText).not.toMatch(/\binternet\b/i);
-    expect(networkText).not.toMatch(/\bcomplete\b/i);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindPrompt);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindMetadata);
+    expect(networkText).toContain(
+      zhCN.gatewayConsole.networkKindTranscriptions,
+    );
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindSpeech);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindCountTokens);
+    expect(networkText).not.toMatch(
+      /\b(internet|complete|prompt|metadata|audio_transcription|audio_speech|count_tokens|blocked|receiving)\b/i,
+    );
 
     const procText = collectText(zhMounted.byId.get("resources-tbody")!);
     expect(procText).toContain(zhCN.gatewayConsole.processRoleCore);

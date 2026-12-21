@@ -1439,4 +1439,67 @@ describe("ResourceManagerBridge", () => {
         .pressureStaggerEnabled,
     ).toBe(true);
   });
+
+  it("reports status='unknown' with inspectionError instead of synthesizing running=false when a native process record is corrupt (P1-4)", async () => {
+    const home = await mkdtemp(
+      path.join(os.tmpdir(), "linger-rm-corrupt-native-"),
+    );
+    try {
+      const instRoot = instanceRoot({ name: "desktop", home });
+      const processesDir = path.join(instRoot, "native", "processes");
+      await mkdir(processesDir, { recursive: true, mode: 0o700 });
+      await writeFile(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      await writeFile(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+      // Write a corrupt teamhub.json process record so inspectNativeProcesses throws.
+      await writeFile(
+        path.join(processesDir, "teamhub.json"),
+        "{not valid json",
+        { mode: 0o600 },
+      );
+
+      const bridge = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () => SAMPLE_ELECTRON_METRICS,
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const snapshot = await bridge.getSnapshot();
+      const teamhub = snapshot.coreServices.find((s) => s.id === "teamhub");
+      expect(teamhub).toBeDefined();
+      expect(teamhub?.status).toBe("unknown");
+      expect(teamhub?.running).toBe(false);
+      expect(teamhub?.inspectionError).toBeTruthy();
+
+      for (const healthyId of [
+        "postgres",
+        "node-services",
+        "web",
+        "livekit",
+        "rustxng",
+      ]) {
+        const svc = snapshot.coreServices.find((s) => s.id === healthyId);
+        expect(svc).toBeDefined();
+        expect(svc?.status).toBe("stopped");
+        expect(svc?.running).toBe(false);
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

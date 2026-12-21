@@ -38,6 +38,12 @@ export interface GatewayModeTargets {
       readonly mode?: string;
       readonly running?: number;
       readonly modelInvokes?: number;
+      readonly errorCode?:
+        | "DAEMON_NOT_RUNNING"
+        | "NOT_SENT"
+        | "ACK_TIMEOUT"
+        | "ACK_LOST"
+        | "REJECTED";
       readonly error?: string;
     }>;
     getDaemonMode?(): Promise<"full" | "gateway_only" | undefined>;
@@ -354,11 +360,39 @@ export class GatewayModeController implements Module {
   ): Promise<{
     readonly ok: boolean;
     readonly actualMode?: "full" | "gateway_only";
+    readonly notSent?: boolean;
     readonly error?: string;
   }> {
     if (!targets.daemon) return { ok: true, actualMode: desired };
     const res = await targets.daemon.setDaemonMode(desired);
     if (res.ok) return { ok: true, actualMode: desired };
+    // Never mask a command that was never transmitted (no active daemon child
+    // or failed bridge write) by reading back an external control socket.
+    if (
+      res.errorCode === "DAEMON_NOT_RUNNING" ||
+      res.errorCode === "NOT_SENT"
+    ) {
+      return {
+        ok: false,
+        notSent: true,
+        error:
+          res.error ??
+          `Local Computer Daemon is not running; could not switch to ${desired} mode.`,
+      };
+    }
+    if (res.errorCode === "REJECTED") {
+      const reportedMode =
+        res.mode === "full" || res.mode === "gateway_only"
+          ? res.mode
+          : undefined;
+      return {
+        ok: false,
+        ...(reportedMode ? { actualMode: reportedMode } : {}),
+        error:
+          res.error ??
+          `Local Computer Daemon rejected switching to ${desired} mode.`,
+      };
+    }
     // ACK may have been lost over the bridge even though the daemon applied the
     // transition; read back the authoritative daemon mode before deciding
     // whether to proceed or compensate.
@@ -471,7 +505,11 @@ export class GatewayModeController implements Module {
           "gateway_only",
         );
         if (!modeRes.ok) {
-          daemonConfirmedFull = modeRes.actualMode === "full";
+          if (modeRes.notSent) {
+            attemptedDaemonSlim = false;
+          } else {
+            daemonConfirmedFull = modeRes.actualMode === "full";
+          }
           throw new Error(
             modeRes.error ??
               "Failed to switch Local Computer Daemon to gateway_only mode.",
@@ -529,43 +567,23 @@ export class GatewayModeController implements Module {
       // Strict reverse-order compensation for every attempted step so LingerX
       // never strands the user or diverges config.json from live runtime state.
       const compensationErrors: string[] = [];
-      let servicesResumedOnRollback = false;
-      let actualDaemonMode: "full" | "gateway_only" | undefined;
+      let confirmedDaemonMode: "full" | "gateway_only" | undefined;
 
-      if (recoveryHeld) {
-        this.#releaseRecoveryHold?.();
-        this.#releaseRecoveryHold = undefined;
-      }
-      if (attemptedStopServices && targets.localServer) {
-        try {
-          const resumed =
-            await targets.localServer.resumeLocalServicesFromGatewayMode();
-          if (resumed) {
-            servicesResumedOnRollback = true;
-          } else {
-            compensationErrors.push(
-              "Local backend services did not resume during rollback.",
-            );
-          }
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to resume local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
-        }
-      }
       if (attemptedDaemonSlim && !daemonConfirmedFull && targets.daemon) {
         const preRollback = daemonSlimmed
           ? { mode: "gateway_only" as const }
           : await this.#readActualDaemonMode(targets);
         if (preRollback.mode === "full") {
-          actualDaemonMode = "full";
+          confirmedDaemonMode = "full";
         } else {
           try {
             const restoreRes = await this.#setDaemonModeWithReadback(
               targets,
               "full",
             );
-            actualDaemonMode = restoreRes.actualMode ?? preRollback.mode;
+            // Trust ONLY confirmed mode from ACK or readback — never guess
+            // "gateway_only" when readback is unknown.
+            confirmedDaemonMode = restoreRes.actualMode;
             if (!restoreRes.ok) {
               compensationErrors.push(
                 restoreRes.error ??
@@ -573,7 +591,6 @@ export class GatewayModeController implements Module {
               );
             }
           } catch (rollbackErr) {
-            actualDaemonMode = preRollback.mode;
             compensationErrors.push(
               `Failed to restore Local Computer Daemon to full mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
             );
@@ -581,9 +598,28 @@ export class GatewayModeController implements Module {
         }
       }
 
-      const daemonStuckInGatewayOnly = actualDaemonMode === "gateway_only";
+      const daemonStuckInGatewayOnly = confirmedDaemonMode === "gateway_only";
 
       if (!daemonStuckInGatewayOnly) {
+        if (recoveryHeld) {
+          this.#releaseRecoveryHold?.();
+          this.#releaseRecoveryHold = undefined;
+        }
+        if (attemptedStopServices && targets.localServer) {
+          try {
+            const resumed =
+              await targets.localServer.resumeLocalServicesFromGatewayMode();
+            if (!resumed) {
+              compensationErrors.push(
+                "Local backend services did not resume during rollback.",
+              );
+            }
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to resume local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
         if (attemptedModulesSuspend && targets.coreModules) {
           try {
             await targets.coreModules.setGatewayModeSuspended(false);
@@ -606,9 +642,9 @@ export class GatewayModeController implements Module {
           targets.windows?.exitGatewayConsole();
         }
       } else {
-        // Daemon remained in gateway_only after failed rollback: keep Gateway
-        // Console visible with the error banner and keep config aligned with
-        // the live daemon mode rather than writing a contradictory "full" mode.
+        // Daemon was explicitly confirmed still in gateway_only after failed
+        // rollback: keep recovery hold, modules suspended, Gateway Console
+        // visible with the error banner, and config aligned with gateway_only.
         try {
           if (ctx.config.get().appMode !== "gateway") {
             ctx.config.update({ appMode: "gateway" });
@@ -627,23 +663,21 @@ export class GatewayModeController implements Module {
       if (compensationErrors.length > 0) {
         ctx.log.error("gateway_mode.enter_rollback_incomplete", {
           error: finalMessage,
-          ...(actualDaemonMode ? { actual_daemon_mode: actualDaemonMode } : {}),
+          ...(confirmedDaemonMode
+            ? { actual_daemon_mode: confirmedDaemonMode }
+            : {}),
         });
       }
 
       if (daemonStuckInGatewayOnly) {
-        const servicesStillStopped =
-          servicesStopped && !servicesResumedOnRollback;
         this.#setState({
           appMode: "gateway",
           phase: "gateway",
-          stoppedServicesCount: servicesStillStopped
+          stoppedServicesCount: servicesStopped
             ? GATEWAY_STOPPED_SERVICES.length
             : 0,
-          stoppedServices: servicesStillStopped
-            ? [...GATEWAY_STOPPED_SERVICES]
-            : [],
-          estimatedSavedBytes: servicesStillStopped ? baseline.savedBytes : 0,
+          stoppedServices: servicesStopped ? [...GATEWAY_STOPPED_SERVICES] : [],
+          estimatedSavedBytes: servicesStopped ? baseline.savedBytes : 0,
           lastError: finalMessage,
           updatedAt: this.#now(),
         });
@@ -692,6 +726,7 @@ export class GatewayModeController implements Module {
     const previousState = this.#state;
     let recoveryReleased = false;
     let attemptedResumeServices = false;
+    let servicesResumed = false;
     let attemptedDaemonResume = false;
     let daemonResumed = false;
     let daemonConfirmedGatewayOnly = false;
@@ -722,6 +757,7 @@ export class GatewayModeController implements Module {
             "Local backend services could not be resumed from Gateway Mode.",
           );
         }
+        servicesResumed = true;
       }
 
       this.#setState({
@@ -734,7 +770,11 @@ export class GatewayModeController implements Module {
         attemptedDaemonResume = true;
         const modeRes = await this.#setDaemonModeWithReadback(targets, "full");
         if (!modeRes.ok) {
-          daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
+          if (modeRes.notSent) {
+            attemptedDaemonResume = false;
+          } else {
+            daemonConfirmedGatewayOnly = modeRes.actualMode === "gateway_only";
+          }
           throw new Error(
             modeRes.error ??
               "Failed to resume Local Computer Daemon into full mode.",
@@ -790,20 +830,12 @@ export class GatewayModeController implements Module {
       const message = error instanceof Error ? error.message : String(error);
       ctx.log.error("gateway_mode.exit_failed", { error: message });
 
-      // Strict reverse-order compensation back to Gateway Mode.
+      // Strict reverse-order compensation back to Gateway Mode unless the
+      // daemon is explicitly confirmed stuck in "full" while services are running.
       const compensationErrors: string[] = [];
-      let actualDaemonMode: "full" | "gateway_only" | undefined;
+      let confirmedDaemonMode: "full" | "gateway_only" | undefined;
       let servicesReStopped = false;
 
-      if (attemptedModulesRestore && targets.coreModules) {
-        try {
-          await targets.coreModules.setGatewayModeSuspended(true);
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
-        }
-      }
       if (
         attemptedDaemonResume &&
         !daemonConfirmedGatewayOnly &&
@@ -813,14 +845,15 @@ export class GatewayModeController implements Module {
           ? { mode: "full" as const }
           : await this.#readActualDaemonMode(targets);
         if (preRollback.mode === "gateway_only") {
-          actualDaemonMode = "gateway_only";
+          confirmedDaemonMode = "gateway_only";
         } else {
           try {
             const restoreRes = await this.#setDaemonModeWithReadback(
               targets,
               "gateway_only",
             );
-            actualDaemonMode = restoreRes.actualMode ?? preRollback.mode;
+            // Trust ONLY confirmed mode from ACK or readback!
+            confirmedDaemonMode = restoreRes.actualMode;
             if (!restoreRes.ok) {
               compensationErrors.push(
                 restoreRes.error ??
@@ -828,48 +861,89 @@ export class GatewayModeController implements Module {
               );
             }
           } catch (rollbackErr) {
-            actualDaemonMode = preRollback.mode;
             compensationErrors.push(
               `Failed to restore Local Computer Daemon to gateway_only mode: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
             );
           }
         }
       }
-      if (targets.localServer && !this.#releaseRecoveryHold) {
-        if (attemptedResumeServices || recoveryReleased) {
+
+      const daemonConfirmedStuckInFull =
+        confirmedDaemonMode === "full" &&
+        (!targets.localServer || servicesResumed);
+
+      if (daemonConfirmedStuckInFull) {
+        // Daemon is explicitly confirmed running in "full" AND local backend
+        // services are already running: DO NOT re-stop services or re-acquire
+        // recovery hold (which would split daemon=full from stopped services).
+        // Converge window and persisted config to "full" while surfacing the
+        // explicit degraded/incomplete-rollback error.
+        if (!windowRestored) {
           try {
-            this.#releaseRecoveryHold =
-              await targets.localServer.suspendRecovery("gateway_mode");
+            targets.windows?.exitGatewayConsole(
+              options?.preferredInterfaceMode
+                ? { preferredInterfaceMode: options.preferredInterfaceMode }
+                : undefined,
+            );
           } catch (rollbackErr) {
             compensationErrors.push(
-              `Failed to re-acquire recovery hold: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              `Failed to open full workspace window: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
             );
           }
         }
-      }
-      if (attemptedResumeServices && targets.localServer) {
         try {
-          await targets.localServer.stopLocalServicesForGatewayMode();
-          servicesReStopped = true;
+          if (ctx.config.get().appMode !== "full") {
+            ctx.config.update({ appMode: "full" });
+          }
         } catch (rollbackErr) {
           compensationErrors.push(
-            `Failed to re-stop local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            `Failed to align appMode config with full daemon: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
           );
         }
-      }
-
-      const daemonStuckInFull = actualDaemonMode === "full";
-      if (configCommitted && !daemonStuckInFull) {
-        try {
-          ctx.config.update({ appMode: "gateway" });
-        } catch (rollbackErr) {
-          compensationErrors.push(
-            `Failed to revert appMode config to gateway: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-          );
+      } else {
+        if (attemptedModulesRestore && targets.coreModules) {
+          try {
+            await targets.coreModules.setGatewayModeSuspended(true);
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to re-suspend desktop core modules: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
         }
-      }
-      if (windowRestored) {
-        targets.windows?.showGatewayConsole();
+        if (targets.localServer && !this.#releaseRecoveryHold) {
+          if (attemptedResumeServices || recoveryReleased) {
+            try {
+              this.#releaseRecoveryHold =
+                await targets.localServer.suspendRecovery("gateway_mode");
+            } catch (rollbackErr) {
+              compensationErrors.push(
+                `Failed to re-acquire recovery hold: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+              );
+            }
+          }
+        }
+        if (attemptedResumeServices && targets.localServer) {
+          try {
+            await targets.localServer.stopLocalServicesForGatewayMode();
+            servicesReStopped = true;
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to re-stop local backend services: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (configCommitted) {
+          try {
+            ctx.config.update({ appMode: "gateway" });
+          } catch (rollbackErr) {
+            compensationErrors.push(
+              `Failed to revert appMode config to gateway: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+            );
+          }
+        }
+        if (windowRestored) {
+          targets.windows?.showGatewayConsole();
+        }
       }
 
       const finalMessage =
@@ -879,29 +953,43 @@ export class GatewayModeController implements Module {
       if (compensationErrors.length > 0) {
         ctx.log.error("gateway_mode.exit_rollback_incomplete", {
           error: finalMessage,
-          ...(actualDaemonMode ? { actual_daemon_mode: actualDaemonMode } : {}),
+          ...(confirmedDaemonMode
+            ? { actual_daemon_mode: confirmedDaemonMode }
+            : {}),
         });
       }
 
-      const servicesVerifiedStopped =
-        !attemptedResumeServices || servicesReStopped;
-      this.#setState({
-        ...previousState,
-        appMode: daemonStuckInFull && configCommitted ? "full" : "gateway",
-        phase: "gateway",
-        step: undefined,
-        stoppedServicesCount: servicesVerifiedStopped
-          ? previousState.stoppedServicesCount
-          : 0,
-        stoppedServices: servicesVerifiedStopped
-          ? previousState.stoppedServices
-          : [],
-        estimatedSavedBytes: servicesVerifiedStopped
-          ? previousState.estimatedSavedBytes
-          : 0,
-        lastError: finalMessage,
-        updatedAt: this.#now(),
-      });
+      if (daemonConfirmedStuckInFull) {
+        this.#setState({
+          appMode: "full",
+          phase: "full",
+          stoppedServicesCount: 0,
+          stoppedServices: [],
+          estimatedSavedBytes: 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      } else {
+        const servicesVerifiedStopped =
+          !attemptedResumeServices || servicesReStopped;
+        this.#setState({
+          ...previousState,
+          appMode: "gateway",
+          phase: "gateway",
+          step: undefined,
+          stoppedServicesCount: servicesVerifiedStopped
+            ? previousState.stoppedServicesCount
+            : 0,
+          stoppedServices: servicesVerifiedStopped
+            ? previousState.stoppedServices
+            : [],
+          estimatedSavedBytes: servicesVerifiedStopped
+            ? previousState.estimatedSavedBytes
+            : 0,
+          lastError: finalMessage,
+          updatedAt: this.#now(),
+        });
+      }
       return {
         ok: false,
         code: "TRANSITION_FAILED",

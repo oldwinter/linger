@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CredentialStore } from "./computer-credential.js";
+import { ComputerDaemonModule } from "./computer-daemon.js";
 import { ConfigStore } from "./config.js";
 import { CoreModulesController } from "./core-modules-controller.js";
 import {
@@ -602,9 +604,10 @@ describe("GatewayModeController", () => {
     expect(fake2.events).not.toContain("win:full:keep");
 
     // 4. Exit rollback where daemon switches to "full", coreModules throws, and
-    // rollback back to "gateway_only" fails while daemon remains in "full" ->
-    // MUST surface rollback error in both return value and controller state!
-    const { ctx: ctx3 } = createTestContext("gateway");
+    // rollback back to "gateway_only" fails while GET /v1/daemon-mode confirms
+    // daemon is STILL "full" and services are running -> MUST NOT re-stop
+    // services or split-brain UI/config away from the confirmed "full" daemon!
+    const { ctx: ctx3, config: config3 } = createTestContext("gateway");
     let daemon3Mode: "full" | "gateway_only" = "gateway_only";
     const bridge3 = new UnifiedGatewayBridge({
       requestDaemon: async (method, reqPath) => {
@@ -637,7 +640,11 @@ describe("GatewayModeController", () => {
           if (daemon3Mode === "gateway_only") {
             return { ok: true, mode };
           }
-          return { ok: false, error: "daemon stuck in full" };
+          return {
+            ok: false,
+            errorCode: "ACK_TIMEOUT" as const,
+            error: "daemon stuck in full",
+          };
         }),
       },
     };
@@ -646,6 +653,7 @@ describe("GatewayModeController", () => {
       resolveTargets: () => targets3,
     });
     await ctrl3.start(ctx3);
+    fake3.events.length = 0;
 
     const exitRollbackFailed = await ctrl3.exit();
     expect(exitRollbackFailed.ok).toBe(false);
@@ -654,8 +662,121 @@ describe("GatewayModeController", () => {
       expect(exitRollbackFailed.message).toContain("Rollback incomplete");
       expect(exitRollbackFailed.message).toContain("daemon stuck in full");
     }
+    // Zero split-brain: services stay running, recovery hold stays released,
+    // full window & config align with confirmed "full" daemon!
+    expect(fake3.events).not.toContain("stop-services");
+    expect(fake3.events).not.toContain("suspend:gateway_mode");
+    expect(fake3.getRecoveryHeld()).toBe(0);
+    expect(fake3.events).toContain("win:full:keep");
+    expect(config3.get().appMode).toBe("full");
+    expect(ctrl3.getState().phase).toBe("full");
+    expect(ctrl3.getState().appMode).toBe("full");
     expect(ctrl3.getState().lastError).toContain("Rollback incomplete");
     expect(ctrl3.getState().lastError).toContain("daemon stuck in full");
+  });
+
+  it("refuses to treat DAEMON_NOT_RUNNING as lost ACK even if an external socket returns gateway_only (P1-6a)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const daemonDir = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-nochild-test-"),
+    );
+    tempDirs.push(daemonDir);
+    const realDaemonNoChild = new ComputerDaemonModule({
+      spawn: () => {
+        throw new Error("should not spawn");
+      },
+      credentials: new CredentialStore(path.join(daemonDir, "cred.json")),
+      directory: daemonDir,
+      platform: process.platform,
+    });
+
+    let externalSocketReads = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          externalSocketReads += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: realDaemonNoChild,
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe("TRANSITION_FAILED");
+      expect(res.message).toContain("not running");
+    }
+    // Must NEVER probe external socket when daemon_mode.set was not sent!
+    expect(externalSocketReads).toBe(0);
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(fake.events).toContain("modules:restore");
+    expect(fake.events).toContain("win:full:keep");
+  });
+
+  it("never overwrites config.json to gateway on enter() rollback when daemon readback is unknown while services resume (P1-6b)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          throw new Error("control.sock timeout during rollback");
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake = createFakeTargets();
+    fake.setStopServicesErr(new Error("installer exited non-zero"));
+
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => ({
+        ...fake.targets,
+        daemon: {
+          running: () => 0,
+          modelInvokes: () => 0,
+          setDaemonMode: vi.fn(async (mode) => {
+            fake.events.push(`daemon:${mode}`);
+            if (mode === "gateway_only") return { ok: true, mode };
+            // Daemon switched back to full, ACK was lost, AND GET readback fails -> unknown!
+            return {
+              ok: false,
+              errorCode: "ACK_TIMEOUT" as const,
+              error: "rollback ACK timed out",
+            };
+          }),
+        },
+      }),
+    });
+    await ctrl.start(ctx);
+
+    const res = await ctrl.enter();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.message).toContain("Rollback incomplete");
+      expect(res.message).toContain("rollback ACK timed out");
+    }
+    // Config MUST remain "full", services resumed, recovery hold released, full UI restored!
+    expect(config.get().appMode).toBe("full");
+    expect(ctrl.getState().appMode).toBe("full");
+    expect(ctrl.getState().phase).toBe("full");
+    expect(ctrl.getState().lastError).toContain("Rollback incomplete");
+    expect(fake.getRecoveryHeld()).toBe(0);
+    expect(fake.events).toContain("resume-services");
+    expect(fake.events).toContain("modules:restore");
+    expect(fake.events).toContain("win:full:keep");
   });
 
   it("re-suspends partially restored modules on HerdrCore listen failure and retries cleanly on next exit (P1-B)", async () => {

@@ -108,6 +108,8 @@ export interface DesktopResourceCoreService {
   readonly memoryBytes: number | null;
   readonly cpuPct: number | null;
   readonly running: boolean;
+  readonly status?: "running" | "stopped" | "unknown";
+  readonly inspectionError?: string;
   readonly canRestart: boolean;
   readonly restartServiceId?: DesktopCoreServiceRestartId;
 }

@@ -4015,6 +4015,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       });
       const res = await daemon.setDaemonMode("gateway_only");
       expect(res.ok).toBe(false);
+      expect(res.errorCode).toBe("DAEMON_NOT_RUNNING");
       expect(res.error).toContain("not running");
     } finally {
       rmSync(directory, { recursive: true, force: true });

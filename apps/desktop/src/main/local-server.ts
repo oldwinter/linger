@@ -1013,7 +1013,10 @@ export class LocalServerModule implements Module {
       config.serverUrl !== undefined &&
       sameOrigin(config.serverUrl, record.origin) &&
       !!config.computerId;
+    const gatewayColdBoot =
+      this.#options.skipAutoResume?.() === true || config.appMode === "gateway";
     if (
+      !gatewayColdBoot &&
       !record &&
       !migrationFailure &&
       (await this.#isOrphanedLocalServer(config))

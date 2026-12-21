@@ -482,6 +482,12 @@ export class ComputerDaemonModule implements Module {
       readonly mode?: string;
       readonly running?: number;
       readonly modelInvokes?: number;
+      readonly errorCode?:
+        | "DAEMON_NOT_RUNNING"
+        | "NOT_SENT"
+        | "ACK_TIMEOUT"
+        | "ACK_LOST"
+        | "REJECTED";
       readonly error?: string;
     }) => void
   >();
@@ -1373,11 +1379,18 @@ export class ComputerDaemonModule implements Module {
     readonly mode?: string;
     readonly running?: number;
     readonly modelInvokes?: number;
+    readonly errorCode?:
+      | "DAEMON_NOT_RUNNING"
+      | "NOT_SENT"
+      | "ACK_TIMEOUT"
+      | "ACK_LOST"
+      | "REJECTED";
     readonly error?: string;
   }> {
     if (!this.#child) {
       return {
         ok: false,
+        errorCode: "DAEMON_NOT_RUNNING",
         error: "Local Computer Daemon is not running.",
       };
     }
@@ -1387,6 +1400,7 @@ export class ComputerDaemonModule implements Module {
         this.#pendingDaemonModeAcks.delete(id);
         resolve({
           ok: false,
+          errorCode: "ACK_TIMEOUT",
           error: "Timed out waiting for Local Computer Daemon mode ack.",
         });
       }, timeoutMs);
@@ -1405,6 +1419,7 @@ export class ComputerDaemonModule implements Module {
         this.#pendingDaemonModeAcks.delete(id);
         resolve({
           ok: false,
+          errorCode: "NOT_SENT",
           error: "Failed to write daemon_mode.set over desktop bridge.",
         });
       }
@@ -2115,6 +2130,7 @@ export class ComputerDaemonModule implements Module {
         this.#pendingDaemonModeAcks.delete(status.id);
         resolve({
           ok: status.ok === true,
+          ...(status.ok !== true ? { errorCode: "REJECTED" as const } : {}),
           ...(typeof status.mode === "string" ? { mode: status.mode } : {}),
           ...(typeof status.running === "number"
             ? { running: status.running }

@@ -1978,21 +1978,31 @@
               return t("networkBoundaryProxy");
             case "internet":
               return t("networkBoundaryInternet");
+            case "blocked":
+              return t("networkBoundaryBlocked");
             default:
               return t("networkBoundaryUnknown");
           }
         }
 
         function formatNetworkState(val) {
-          switch (val) {
+          switch (String(val || "").toLowerCase()) {
             case "complete":
+            case "ok":
+            case "done":
               return t("networkStateComplete");
             case "failed":
+            case "error":
               return t("networkStateFailed");
             case "blocked":
               return t("networkStateBlocked");
             case "cancelled":
+            case "canceled":
               return t("networkStateCancelled");
+            case "receiving":
+              return t("networkStateReceiving");
+            case "sent":
+              return t("networkStateSent");
             case "started":
             case "pending":
             case "active":
@@ -2003,19 +2013,43 @@
         }
 
         function formatNetworkSource(val) {
-          switch (val) {
+          switch (String(val || "").toLowerCase()) {
             case "daemon":
               return t("networkSourceDaemon");
             case "unified_gateway":
             case "gateway":
               return t("networkSourceGateway");
+            case "model":
+              return t("networkSourceModel");
+            case "search":
+              return t("networkSourceSearch");
+            case "sync":
+              return t("networkSourceSync");
+            case "relay":
+              return t("networkSourceRelay");
+            case "garden":
+              return t("networkSourceGarden");
+            case "world_radio":
+              return t("networkSourceWorldRadio");
+            case "atlas_video":
+              return t("networkSourceAtlasVideo");
+            case "citation_favicon":
+              return t("networkSourceCitationFavicon");
+            case "trust_a2a":
+              return t("networkSourceTrustA2a");
+            case "browser":
+              return t("networkSourceBrowser");
             default:
               return String(val || "—");
           }
         }
 
         function formatNetworkKind(val) {
-          switch (val) {
+          switch (String(val || "").toLowerCase()) {
+            case "prompt":
+              return t("networkKindPrompt");
+            case "metadata":
+              return t("networkKindMetadata");
             case "chat":
             case "chat_completions":
               return t("networkKindChat");
@@ -2024,18 +2058,31 @@
             case "anthropic":
             case "messages":
               return t("networkKindAnthropic");
+            case "count_tokens":
+              return t("networkKindCountTokens");
             case "embeddings":
               return t("networkKindEmbeddings");
-            case "transcriptions":
+            case "audio_transcription":
             case "audio_transcriptions":
+            case "transcriptions":
               return t("networkKindTranscriptions");
-            case "speech":
             case "audio_speech":
+            case "speech":
               return t("networkKindSpeech");
+            case "audio":
+              return t("networkKindAudio");
+            case "text":
+              return t("networkKindText");
             case "models":
               return t("networkKindModels");
             case "http":
               return t("networkKindHttp");
+            case "websocket":
+            case "ws":
+              return t("networkKindWebsocket");
+            case "sse":
+            case "stream":
+              return t("networkKindStream");
             default:
               return String(val || "—");
           }
@@ -2090,20 +2137,27 @@
           const perService = new Map();
           for (const svc of FULL_MODE_SERVICES) {
             const live = coreMap.get(svc.id);
-            if (!live) {
-              // Missing row in process inspection MUST remain unknown rather
-              // than being treated as stopped.
+            if (
+              !live ||
+              live.status === "unknown" ||
+              Boolean(live.inspectionError)
+            ) {
+              // Missing row or failed process inspection MUST remain unknown
+              // rather than being treated as stopped.
               unknownCount += 1;
               perService.set(svc.id, { status: "unknown", memoryBytes: 0 });
-            } else if (live.running) {
+            } else if (live.running || live.status === "running") {
               runningCount += 1;
               perService.set(svc.id, {
                 status: "running",
                 memoryBytes: live.memoryBytes ?? 0,
               });
-            } else {
+            } else if (live.running === false) {
               stoppedCount += 1;
               perService.set(svc.id, { status: "stopped", memoryBytes: 0 });
+            } else {
+              unknownCount += 1;
+              perService.set(svc.id, { status: "unknown", memoryBytes: 0 });
             }
           }
           const known = stoppedCount + runningCount > 0;
