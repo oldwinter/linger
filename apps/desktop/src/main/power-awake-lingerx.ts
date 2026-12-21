@@ -453,6 +453,7 @@ export class PowerAwakeLingerxModule implements Module {
   #batteryProbeInFlight: Promise<void> | undefined;
   #batteryProbeEpoch = -1;
   #externalProbeInFlight: Promise<void> | undefined;
+  #probeEpoch = 0;
   #lastEmitted: PowerAwakeStateSnapshot | undefined;
 
   // Tracks whether the connected daemon actively pushes extended fields so
@@ -519,6 +520,7 @@ export class PowerAwakeLingerxModule implements Module {
     this.#daemonReportsExecuting = false;
     this.#daemonReportsGatewayActivity = false;
     this.#daemonReportsLocalModelBusy = false;
+    this.#probeEpoch += 1;
     this.#legacyPocketKey = "";
     this.#legacyPocketObservedAtMs = undefined;
     this.#runsBySource.clear();
@@ -565,7 +567,7 @@ export class PowerAwakeLingerxModule implements Module {
           syntheticCountIds("daemon:model", frame.modelInvokes),
         );
         if (frame.gatewayActiveRequests !== undefined) {
-          this.#daemonReportsGatewayActivity = true;
+          this.#markDaemonGatewayCapable();
           this.#setSourceRuns(
             "gateway:requests",
             syntheticCountIds("gateway:req", frame.gatewayActiveRequests),
@@ -574,7 +576,7 @@ export class PowerAwakeLingerxModule implements Module {
           this.#setSourceRuns("gateway:requests", []);
         }
         if (frame.localModelBusyIds !== undefined) {
-          this.#daemonReportsLocalModelBusy = true;
+          this.#markDaemonLocalModelCapable();
           this.#setSourceRuns("renderer:local-models", []);
           this.#setSourceRuns(
             "gateway:models",
@@ -611,14 +613,14 @@ export class PowerAwakeLingerxModule implements Module {
         );
       }),
       ctx.bus.on("runtime.gateway_activity", (activeRequests) => {
-        this.#daemonReportsGatewayActivity = true;
+        this.#markDaemonGatewayCapable();
         this.reconcileSource(
           "gateway:requests",
           syntheticCountIds("gateway:req", activeRequests),
         );
       }),
       ctx.bus.on("runtime.local_model_activity", (busyModelIds) => {
-        this.#daemonReportsLocalModelBusy = true;
+        this.#markDaemonLocalModelCapable();
         this.#setSourceRuns("renderer:local-models", []);
         this.reconcileSource(
           "gateway:models",
@@ -630,6 +632,7 @@ export class PowerAwakeLingerxModule implements Module {
           this.#daemonReportsExecuting = false;
           this.#daemonReportsGatewayActivity = false;
           this.#daemonReportsLocalModelBusy = false;
+          this.#probeEpoch += 1;
           this.#syncDaemonSources(daemon);
           this.#evaluate();
         }
@@ -747,6 +750,7 @@ export class PowerAwakeLingerxModule implements Module {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#started = false;
+    this.#probeEpoch += 1;
     this.#clearTimers();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#runsBySource.clear();
@@ -775,6 +779,7 @@ export class PowerAwakeLingerxModule implements Module {
    */
   forceRelease(reason = "prepare_quit"): void {
     this.#quitting = true;
+    this.#probeEpoch += 1;
     this.#clearTimers();
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#runsBySource.clear();
@@ -861,6 +866,9 @@ export class PowerAwakeLingerxModule implements Module {
         pauseOnLowBattery: nextPause,
       },
     });
+    if (nextMode === "off") {
+      this.#probeEpoch += 1;
+    }
     // Mode change to "off" or enabling low-battery protection takes effect immediately.
     this.#evaluate({ immediateRelease: nextMode === "off" });
     if (currentMode === "off" && nextMode !== "off") {
@@ -989,6 +997,19 @@ export class PowerAwakeLingerxModule implements Module {
       }
       if (!removed) return;
     }
+    this.#evaluate();
+  }
+
+  /**
+   * Atomically clears both general renderer runs and legacy-daemon local model
+   * download leases (e.g. on renderer crash, main-frame navigation, or IPC
+   * teardown) before evaluating once.
+   */
+  clearRendererActiveRuns(): void {
+    if (this.#stopped || this.#quitting) return;
+    const deletedRuns = this.#runsBySource.delete("renderer:runs");
+    const deletedModels = this.#runsBySource.delete("renderer:local-models");
+    if (!deletedRuns && !deletedModels) return;
     this.#evaluate();
   }
 
@@ -1193,7 +1214,7 @@ export class PowerAwakeLingerxModule implements Module {
     );
     const gwReqs = daemon.gatewayActiveRequests?.();
     if (typeof gwReqs === "number") {
-      this.#daemonReportsGatewayActivity = true;
+      this.#markDaemonGatewayCapable();
       this.#setSourceRuns(
         "gateway:requests",
         syntheticCountIds("gateway:req", gwReqs),
@@ -1201,12 +1222,26 @@ export class PowerAwakeLingerxModule implements Module {
     }
     const busyModels = daemon.localModelBusyIds?.();
     if (Array.isArray(busyModels)) {
-      this.#daemonReportsLocalModelBusy = true;
+      this.#markDaemonLocalModelCapable();
       this.#setSourceRuns("renderer:local-models", []);
       this.#setSourceRuns(
         "gateway:models",
         busyModels.map((id) => `gateway:model:${id}`),
       );
+    }
+  }
+
+  #markDaemonGatewayCapable(): void {
+    if (!this.#daemonReportsGatewayActivity) {
+      this.#daemonReportsGatewayActivity = true;
+      this.#probeEpoch += 1;
+    }
+  }
+
+  #markDaemonLocalModelCapable(): void {
+    if (!this.#daemonReportsLocalModelBusy) {
+      this.#daemonReportsLocalModelBusy = true;
+      this.#probeEpoch += 1;
     }
   }
 
@@ -1332,11 +1367,18 @@ export class PowerAwakeLingerxModule implements Module {
       }
     }
     if (this.#externalProbeInFlight) return this.#externalProbeInFlight;
+    const probeEpoch = this.#probeEpoch;
+    const isStaleProbe = (): boolean =>
+      !this.#started ||
+      this.#stopped ||
+      this.#quitting ||
+      probeEpoch !== this.#probeEpoch ||
+      (!this.#probeExternal && this.#configuredMode() === "off");
     const run = Promise.resolve().then(async () => {
       try {
         if (this.#probeExternal) {
           const result = await this.#probeExternal();
-          if (this.#stopped || this.#quitting || !result) return;
+          if (isStaleProbe() || !result) return;
           if (result.gatewayRequestCount !== undefined) {
             this.#setSourceRuns(
               "gateway:requests",
@@ -1387,7 +1429,7 @@ export class PowerAwakeLingerxModule implements Module {
               )
               .catch(() => ({ ok: false as const }));
           }
-          if (this.#stopped || this.#quitting) return;
+          if (isStaleProbe()) return;
 
           // Only mutate gateway:requests on a confirmed healthy daemon response;
           // a single transient probe failure leaves existing bounded leases
@@ -1426,7 +1468,10 @@ export class PowerAwakeLingerxModule implements Module {
                   .then((models) => ({ ok: true as const, models }))
                   .catch(() => ({ ok: false as const }));
               }
-              if (this.#stopped || this.#quitting) return;
+              // Re-check epoch and modern daemon capability AFTER await so a
+              // late startup probeModels response never overwrites authoritative
+              // daemon local_model_busy_ids or resets paused_manual.
+              if (isStaleProbe() || this.#daemonReportsLocalModelBusy) return;
               if (probedModels.ok) {
                 const busyModels = probedModels.models
                   .filter(
@@ -1443,6 +1488,7 @@ export class PowerAwakeLingerxModule implements Module {
             }
           }
 
+          if (isStaleProbe()) return;
           // Merge in-memory optional pack downloads in the same atomic batch.
           this.#syncOptionalPackSources();
 
@@ -1452,6 +1498,7 @@ export class PowerAwakeLingerxModule implements Module {
           return;
         }
 
+        if (isStaleProbe()) return;
         this.#syncOptionalPackSources();
         if (!options?.deferEvaluate) {
           this.#evaluate();

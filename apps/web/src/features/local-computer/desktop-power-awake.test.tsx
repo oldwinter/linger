@@ -15,7 +15,10 @@ import type {
   DesktopPowerAwakeStateSnapshot,
 } from "@/app/desktop-shell";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
-import { tenantRoomActivityQueryKey } from "@/features/rooms/room-queries";
+import {
+  roomBackgroundTasksQueryKey,
+  tenantRoomActivityQueryKey,
+} from "@/features/rooms/room-queries";
 import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
@@ -458,12 +461,21 @@ describe("DesktopPowerAwakeSync", () => {
         },
       ],
     });
-    // P1-D: Room-level running_room_ids alone (e.g. human question or queued run) MUST NOT emit active runs.
+    // P1-D & R3 P1-2: Coarse room-activity (running_room_ids + unverified running_tasks
+    // which conflate queued/pending with running) MUST NOT emit active runs from Web.
     queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
-      running_room_ids: ["room-question-only"],
+      running_room_ids: ["room-question-only", "room-queued"],
       failed_room_ids: [],
       failed_rooms: [],
-      running_tasks: [],
+      running_tasks: [
+        {
+          task_id: "queued-example",
+          title: "Queued task reported as running by coarse room-activity",
+          status: "running",
+          origin_room_id: "room-queued",
+          assignee_room_id: "room-queued",
+        },
+      ],
     });
 
     const { unmount } = render(
@@ -484,59 +496,97 @@ describe("DesktopPowerAwakeSync", () => {
     // Zero network requests made!
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // P1-D: Same room with 1 waiting_for_approval + 1 running + 1 queued -> emits ONLY running task ID!
+    // R3 P1-2: Verified room background-tasks cache emits ONLY live "running" /
+    // "loading_local_model" tasks, strictly excluding pending, queued, yielded,
+    // waiting_background, waiting_for_approval, and malformed statusless entries.
     await act(async () => {
-      queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
-        running_room_ids: ["room-shared", "room-question-only"],
-        failed_room_ids: [],
-        failed_rooms: [],
-        running_tasks: [
-          {
-            task_id: "t-wait",
-            title: "Waiting task in same room",
-            status: "waiting_for_approval",
-            origin_room_id: "room-shared",
-            assignee_room_id: "room-shared",
-          },
-          {
-            task_id: "t-run",
-            title: "Running task in same room",
-            status: "running",
-            origin_room_id: "room-shared",
-            assignee_room_id: "room-shared",
-          },
-          {
-            task_id: "t-queued",
-            title: "Queued task",
-            status: "queued" as never,
-            origin_room_id: "room-shared",
-            assignee_room_id: "room-shared",
-          },
-        ],
-      });
+      queryClient.setQueryData(
+        roomBackgroundTasksQueryKey(tenantId, "room-shared"),
+        {
+          items: [
+            {
+              id: "t-queued",
+              title: "Queued task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "queued",
+              queue_ahead: 1,
+            },
+            {
+              id: "t-pending",
+              title: "Pending task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "pending",
+            },
+            {
+              id: "t-wait",
+              title: "Waiting task in same room",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "waiting_for_approval",
+            },
+            {
+              id: "t-wait-bg",
+              title: "Background wait task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "waiting_background",
+            },
+            {
+              id: "t-malformed",
+              title: "Missing status",
+              requirement: "",
+              created_at: new Date().toISOString(),
+            },
+            {
+              id: "t-run",
+              title: "Actually running task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "running",
+            },
+            {
+              id: "t-load",
+              title: "Loading local model task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "loading_local_model",
+            },
+          ],
+        },
+      );
     });
 
     expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([
       "local-model-download:qwen3-8b",
+      "task:t-load",
       "task:t-run",
     ]);
 
-    // When t-run finishes while t-wait and running_room_ids remain -> drops task:t-run immediately!
+    // When running/loading tasks finish while queued/waiting tasks remain -> drops task IDs immediately!
     await act(async () => {
-      queryClient.setQueryData(tenantRoomActivityQueryKey(tenantId), {
-        running_room_ids: ["room-shared"],
-        failed_room_ids: [],
-        failed_rooms: [],
-        running_tasks: [
-          {
-            task_id: "t-wait",
-            title: "Waiting task in same room",
-            status: "waiting_for_approval",
-            origin_room_id: "room-shared",
-            assignee_room_id: "room-shared",
-          },
-        ],
-      });
+      queryClient.setQueryData(
+        roomBackgroundTasksQueryKey(tenantId, "room-shared"),
+        {
+          items: [
+            {
+              id: "t-queued",
+              title: "Queued task",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "queued",
+            },
+            {
+              id: "t-wait",
+              title: "Waiting task in same room",
+              requirement: "",
+              created_at: new Date().toISOString(),
+              status: "waiting_for_approval",
+            },
+          ],
+        },
+      );
     });
 
     expect(mock.syncActiveRuns).toHaveBeenLastCalledWith([

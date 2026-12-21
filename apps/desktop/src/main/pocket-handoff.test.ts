@@ -999,6 +999,19 @@ describe("PocketHandoffModule", () => {
               ? input.toString()
               : input.url;
         if (url.includes("/inbox/needs-you")) return jsonResponse(inbox);
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
+        }
         return jsonResponse({});
       },
     });
@@ -1243,6 +1256,19 @@ describe("PocketHandoffModule", () => {
             ],
           });
         }
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
+        }
         return jsonResponse({});
       },
     });
@@ -1343,6 +1369,19 @@ describe("PocketHandoffModule", () => {
           return await new Promise<Response>((resolve) => {
             resolveFresh = resolve;
           });
+        }
+        if (url.includes("/background-tasks")) {
+          if (url.includes("/rooms/room-1/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-old", status: "running" }],
+            });
+          }
+          if (url.includes("/rooms/room-fresh/background-tasks")) {
+            return jsonResponse({
+              items: [{ id: "task-fresh", status: "running" }],
+            });
+          }
+          return jsonResponse({ items: [] });
         }
         return jsonResponse({});
       },

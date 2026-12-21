@@ -6,15 +6,18 @@ import {
   localModelsQueryKey,
   type LocalModelsView,
 } from "@/features/local-models/local-models-queries";
-import { tenantRoomActivityQueryKey } from "@/features/rooms/room-queries";
-import type { TenantRunningTask } from "@/features/rooms/use-room-activity";
+import { roomBackgroundTasksQueryKey } from "@/features/rooms/room-queries";
+import type { TeamHubRoomBackgroundTask } from "@/features/teamhub/teamhub-types";
 
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const CACHE_FRESHNESS_MS = 60_000;
+const ACTIVE_BACKGROUND_TASK_LIVE_STATUSES = new Set([
+  "running",
+  "loading_local_model",
+]);
 
-interface CachedRoomActivity {
-  readonly running_room_ids?: readonly string[];
-  readonly running_tasks?: readonly TenantRunningTask[];
+interface CachedRoomBackgroundTasks {
+  readonly items?: readonly TeamHubRoomBackgroundTask[];
 }
 
 function isQueryFresh(query: Query | undefined, nowMs: number): boolean {
@@ -26,34 +29,48 @@ function isQueryFresh(query: Query | undefined, nowMs: number): boolean {
 }
 
 /**
- * Passively reads the current tenant's cached `room-activity` snapshot without
- * initiating any network fetch or polling timer. Emits only explicitly running
- * task IDs (`status === "running"`), excluding waiting-for-approval / queued /
- * non-running tasks and never inferring active execution from coarse room-level
- * lamps (`running_room_ids`).
+ * Passively reads the current tenant's cached `room/{roomId}/background-tasks`
+ * snapshots without initiating any network fetch or polling timer. Emits only
+ * tasks whose live status is explicitly `"running"` or `"loading_local_model"`,
+ * strictly excluding `pending`, `queued`, `yielded`, `waiting_background`,
+ * `waiting_for_approval`, malformed statusless entries, and coarse room-level
+ * activity lamps (`room-activity`).
  */
-function readCachedRoomActivityIds(
+function readCachedExecutingBackgroundTaskIds(
   queryClient: ReturnType<typeof useQueryClient>,
   tenantId: string,
   nowMs: number,
 ): readonly string[] {
-  const query = queryClient
-    .getQueryCache()
-    .find({ queryKey: tenantRoomActivityQueryKey(tenantId), exact: true });
-  if (!isQueryFresh(query, nowMs)) return [];
-  const data = query?.state.data as CachedRoomActivity | undefined;
-  if (!data || typeof data !== "object") return [];
-
-  const runningTasks = Array.isArray(data.running_tasks)
-    ? data.running_tasks
-    : [];
+  const sampleKey = roomBackgroundTasksQueryKey(tenantId, "__room__");
+  const roomIndex = sampleKey.length - 2;
+  const prefix = sampleKey.slice(0, roomIndex);
+  const tail = sampleKey[sampleKey.length - 1];
+  const queries = queryClient.getQueryCache().findAll({ queryKey: prefix });
 
   const ids = new Set<string>();
-  for (const task of runningTasks) {
-    if (!task || typeof task !== "object") continue;
-    if (task.status !== "running") continue;
-    if (typeof task.task_id === "string" && task.task_id.trim()) {
-      ids.add(`task:${task.task_id.trim()}`);
+  for (const query of queries) {
+    if (
+      query.queryKey.length !== sampleKey.length ||
+      query.queryKey[sampleKey.length - 1] !== tail
+    ) {
+      continue;
+    }
+    if (!isQueryFresh(query, nowMs)) continue;
+    const data = query.state.data as CachedRoomBackgroundTasks | undefined;
+    if (!data || typeof data !== "object" || !Array.isArray(data.items)) {
+      continue;
+    }
+    for (const item of data.items) {
+      if (!item || typeof item !== "object") continue;
+      if (
+        typeof item.status !== "string" ||
+        !ACTIVE_BACKGROUND_TASK_LIVE_STATUSES.has(item.status)
+      ) {
+        continue;
+      }
+      if (typeof item.id === "string" && item.id.trim()) {
+        ids.add(`task:${item.id.trim()}`);
+      }
     }
   }
 
@@ -119,7 +136,7 @@ function readPassiveActiveRunIds(
 ): readonly string[] {
   if (!tenantId) return [];
   const unique = new Set<string>([
-    ...readCachedRoomActivityIds(queryClient, tenantId, nowMs),
+    ...readCachedExecutingBackgroundTaskIds(queryClient, tenantId, nowMs),
     ...readCachedLocalModelDownloadIds(
       queryClient,
       tenantId,

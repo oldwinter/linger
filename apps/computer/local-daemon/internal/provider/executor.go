@@ -145,6 +145,7 @@ type ExternalGatewayBinding struct {
 	GeminiBaseURL    string
 	AttributionKey   string
 	AirlockActive    bool
+	VaultSessionID   string
 	// SkipNativeOAuth suppresses copying host native credentials into an isolated
 	// BYOR runtime home (e.g. Gemini oauth_creds.json, OpenCode auth.json) and
 	// purges stale copies so explicit gateway authentication wins.

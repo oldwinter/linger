@@ -26,6 +26,7 @@ func TestMediaSnapshotsAndBusyModelIDsConcurrentRace(t *testing.T) {
 			},
 		},
 	}
+	isCloneTrue := true
 	ttsLib := &TtsLibrary{
 		current: &wire.LocalTtsSnapshot{
 			Available: true,
@@ -33,7 +34,14 @@ func TestMediaSnapshotsAndBusyModelIDsConcurrentRace(t *testing.T) {
 				State: "idle",
 			},
 			Models: []wire.LocalTtsModel{
-				{ID: "kokoro-v1.0-int8", State: "idle", Languages: []string{"en"}},
+				{
+					ID:        "kokoro-v1.0-int8",
+					State:     "idle",
+					Languages: []string{"en"},
+					Voices: []wire.LocalTtsVoice{
+						{ID: "voice-clone", Name: "Cloned Voice", IsClone: &isCloneTrue},
+					},
+				},
 				{ID: "qwen3-tts-0.6b", State: "loaded", Active: true, Languages: []string{"zh"}},
 			},
 		},
@@ -133,5 +141,20 @@ func TestMediaSnapshotsAndBusyModelIDsConcurrentRace(t *testing.T) {
 	}
 	if got := ttsLib.BusyModelIDs(); len(got) != 1 || got[0] != "kokoro-v1.0-int8" {
 		t.Fatalf("ttsLib.BusyModelIDs() = %v, want [kokoro-v1.0-int8]", got)
+	}
+
+	// R3 P2-1: Mutating *IsClone on a returned TTS Snapshot() MUST NOT pollute
+	// internal state or subsequent Snapshot() calls.
+	snap1 := ttsLib.Snapshot()
+	if snap1 == nil || len(snap1.Models) == 0 || len(snap1.Models[0].Voices) == 0 || snap1.Models[0].Voices[0].IsClone == nil {
+		t.Fatalf("expected cloned voice with IsClone pointer, got %+v", snap1)
+	}
+	if !*snap1.Models[0].Voices[0].IsClone {
+		t.Fatalf("snap1 IsClone = false, want true")
+	}
+	*snap1.Models[0].Voices[0].IsClone = false
+	snap2 := ttsLib.Snapshot()
+	if snap2 == nil || snap2.Models[0].Voices[0].IsClone == nil || !*snap2.Models[0].Voices[0].IsClone {
+		t.Fatalf("mutating snap1 *IsClone polluted snap2: %+v", snap2)
 	}
 }

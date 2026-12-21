@@ -46,6 +46,18 @@ func cloneSpeechSnapshotLocked(src *wire.LocalSpeechSnapshot) *wire.LocalSpeechS
 	return &copied
 }
 
+func cloneTtsVoices(src []wire.LocalTtsVoice) []wire.LocalTtsVoice {
+	if src == nil {
+		return nil
+	}
+	out := make([]wire.LocalTtsVoice, len(src))
+	for i, v := range src {
+		v.IsClone = cloneBoolPtr(v.IsClone)
+		out[i] = v
+	}
+	return out
+}
+
 func cloneTtsSnapshotLocked(src *wire.LocalTtsSnapshot) *wire.LocalTtsSnapshot {
 	if src == nil {
 		return nil
@@ -73,7 +85,7 @@ func cloneTtsSnapshotLocked(src *wire.LocalTtsSnapshot) *wire.LocalTtsSnapshot {
 			m.SampleRate = cloneUint64Ptr(m.SampleRate)
 			m.SupportsClone = cloneBoolPtr(m.SupportsClone)
 			m.VoiceCount = cloneUint64Ptr(m.VoiceCount)
-			m.Voices = slices.Clone(m.Voices)
+			m.Voices = cloneTtsVoices(m.Voices)
 			m.Download = cloneSpeechDownloadProgress(m.Download)
 			m.Error = cloneSpeechError(m.Error)
 			models[i] = m

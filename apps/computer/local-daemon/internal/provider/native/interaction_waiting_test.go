@@ -49,7 +49,9 @@ func TestHumanInteractionBridgeClassifiesMachineVsHumanWait(t *testing.T) {
 		t.Fatal("bridge still reported pending state after stop_hook completed")
 	}
 
-	// 2. Machine permission_review vs escalated human approval (false -> true):
+	// 2. Machine permission_review (automated LLM judge round-trip):
+	// keeps bridge.Waiting() true for silence timeout suspension, but MUST NOT
+	// classify as WaitingForHuman() (needs_approval is a terminal response).
 	reviewer := &permission.Reviewer{
 		Requester:   bridge,
 		Timeout:     5 * time.Second,
@@ -81,17 +83,6 @@ func TestHumanInteractionBridgeClassifiesMachineVsHumanWait(t *testing.T) {
 	}
 	if !bridge.HasActiveMachineRequest() {
 		t.Fatal("bridge.HasActiveMachineRequest() = false during machine permission_review, want true")
-	}
-
-	// Escalate the pending review into human-waiting stage: transitions false -> true.
-	if !bridge.MarkWaitingForHuman(reviewReq.InvocationID) {
-		t.Fatal("MarkWaitingForHuman() = false for pending permission_review, want true")
-	}
-	if !bridge.WaitingForHuman() {
-		t.Fatal("bridge.WaitingForHuman() = false after human escalation, want true")
-	}
-	if bridge.HasActiveMachineRequest() {
-		t.Fatal("bridge.HasActiveMachineRequest() = true after human escalation, want false")
 	}
 	if err := bridge.Respond(reviewReq.InvocationID, json.RawMessage(`{"decision":"allow"}`)); err != nil {
 		t.Fatalf("Respond(permission_review) error = %v", err)

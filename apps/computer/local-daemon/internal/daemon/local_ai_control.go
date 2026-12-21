@@ -155,6 +155,8 @@ type LocalAiController struct {
 	pending               map[string]LocalAiPendingDecision
 	pendingOrder          []string
 	pendingWaiters        map[string]chan privacy.DecisionChoice
+	humanWaitersBySession map[string]int
+	onHumanWaitChange     func()
 	decisionsLog          map[string]string
 	decisionsOrder        []string
 	overrides             []approvedDecisionOverride
@@ -349,6 +351,42 @@ func (c *LocalAiController) SetHasActiveOperation(fn func() bool) {
 	c.mu.Unlock()
 }
 
+// SetOnHumanWaitChange registers an optional notification hook fired (outside
+// c.mu) whenever a synchronous Privacy Airlock human approval waiter begins or
+// finishes blocking.
+func (c *LocalAiController) SetOnHumanWaitChange(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onHumanWaitChange = fn
+	c.mu.Unlock()
+}
+
+// WaitingHumanDecisionSessions returns a snapshot map of active synchronous
+// Privacy Airlock human-approval waiter counts keyed by session ID, or nil when
+// no decision is currently blocking on a human.
+func (c *LocalAiController) WaitingHumanDecisionSessions() map[string]int {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.humanWaitersBySession) == 0 {
+		return nil
+	}
+	copied := make(map[string]int, len(c.humanWaitersBySession))
+	for k, v := range c.humanWaitersBySession {
+		if v > 0 {
+			copied[k] = v
+		}
+	}
+	if len(copied) == 0 {
+		return nil
+	}
+	return copied
+}
+
 // SetStateDir binds a private state directory for persisting non-secret Privacy
 // Airlock policy and glossary configuration across Daemon restarts. Raw vault
 // mappings remain strictly volatile in RAM and are never written to disk.
@@ -519,13 +557,21 @@ func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionI
 	waitTimeout = c.decisionWaitTimeout
 	shouldWait := waitTimeout > 0 && activeOp
 
-	var waitCh chan privacy.DecisionChoice
+	var (
+		waitCh           chan privacy.DecisionChoice
+		notifyWaitChange func()
+	)
 	if shouldWait {
 		waitCh = make(chan privacy.DecisionChoice, 1)
 		if c.pendingWaiters == nil {
 			c.pendingWaiters = map[string]chan privacy.DecisionChoice{}
 		}
 		c.pendingWaiters[decisionID] = waitCh
+		if c.humanWaitersBySession == nil {
+			c.humanWaitersBySession = map[string]int{}
+		}
+		c.humanWaitersBySession[sessionID]++
+		notifyWaitChange = c.onHumanWaitChange
 	}
 
 	c.pending[decisionID] = LocalAiPendingDecision{
@@ -545,6 +591,23 @@ func (c *LocalAiController) resolveBlockedDecision(ctx context.Context, sessionI
 	if !shouldWait {
 		return ""
 	}
+
+	if notifyWaitChange != nil {
+		notifyWaitChange()
+	}
+	defer func() {
+		c.mu.Lock()
+		if n := c.humanWaitersBySession[sessionID]; n <= 1 {
+			delete(c.humanWaitersBySession, sessionID)
+		} else {
+			c.humanWaitersBySession[sessionID] = n - 1
+		}
+		notify := c.onHumanWaitChange
+		c.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
+	}()
 
 	timer := time.NewTimer(waitTimeout)
 	defer timer.Stop()

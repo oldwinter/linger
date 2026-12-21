@@ -1,14 +1,19 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -226,4 +231,213 @@ func TestActiveExecutingOperationCountRealExecutorRaceWithPermissionReview(t *te
 	<-execution.Result
 	close(stopSampling)
 	samplerWG.Wait()
+}
+
+// TestActiveExecutingOperationCountPrivacyAirlockBlockingAnswerCancelAndTimeout
+// verifies R3 P1-1 under `go test -race` using a real LocalAiController +
+// privacy.NewAirlockRoundTripper blocking on human approval:
+//   - sole op blocked (bound lease or unbound direct session) -> executing=0
+//   - concurrent 1 blocked + 1 actively executing -> executing=1
+//   - answer (submit_decision), ctx cancellation, and timeout all cleanly
+//     restore executing count via defer with zero leaked waiters.
+func TestActiveExecutingOperationCountPrivacyAirlockBlockingAnswerCancelAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer upstream.Close()
+
+	ctrl := NewLocalAiController("comp-airlock-awake")
+	ctrl.SetDecisionWaitTimeout(3 * time.Second)
+	d := &Daemon{
+		activeOperations: make(map[string]*activeOperation),
+		localAiControl:   ctrl,
+	}
+	ctrl.SetHasActiveOperation(func() bool {
+		return d.ActiveOperationCount() > 0
+	})
+	var notifyCount atomic.Int32
+	d.SetHumanWaitChangeHook(func() {
+		notifyCount.Add(1)
+	})
+
+	rt := privacy.NewAirlockRoundTripper(upstream.Client().Transport, *ctrl.AirlockConfig())
+	client := &http.Client{Transport: rt}
+
+	pemBody := "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END " + "PRIVATE KEY-----"
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": pemBody}},
+	})
+
+	waitForPending := func(t *testing.T) string {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			status, err := ctrl.Execute("airlock_status", nil)
+			if err != nil {
+				t.Fatalf("airlock_status: %v", err)
+			}
+			pending := status["pending_decisions"].([]LocalAiPendingDecision)
+			for i := len(pending) - 1; i >= 0; i-- {
+				if pending[i].InFlight {
+					return pending[i].DecisionID
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for in-flight Privacy Airlock pending decision")
+		return ""
+	}
+
+	// Start concurrent race samplers hammering ActiveExecutingOperationCount().
+	stopSampling := make(chan struct{})
+	var samplerWG sync.WaitGroup
+	for range 4 {
+		samplerWG.Add(1)
+		go func() {
+			defer samplerWG.Done()
+			for {
+				select {
+				case <-stopSampling:
+					return
+				default:
+					_ = d.ActiveExecutingOperationCount()
+					_ = ctrl.WaitingHumanDecisionSessions()
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stopSampling)
+		samplerWG.Wait()
+	}()
+
+	// 1. Sole registered operation bound to lease session blocks on Privacy Airlock -> executing=0.
+	d.activeMu.Lock()
+	d.activeOperations["op-airlock"] = &activeOperation{airlockSessionID: "extgw-op-lease-1"}
+	d.activeMu.Unlock()
+
+	if got := d.ActiveExecutingOperationCount(); got != 1 {
+		t.Fatalf("before block: ActiveExecutingOperationCount() = %d, want 1", got)
+	}
+
+	ansDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(privacy.HeaderSessionID, "extgw-op-lease-1")
+		resp, err := client.Do(req)
+		if err != nil {
+			ansDone <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		ansDone <- resp.StatusCode
+	}()
+
+	decisionID := waitForPending(t)
+	if got := d.ActiveOperationCount(); got != 1 {
+		t.Fatalf("during block: ActiveOperationCount() = %d, want 1", got)
+	}
+	if got := d.ActiveExecutingOperationCount(); got != 0 {
+		t.Fatalf("during block (sole op): ActiveExecutingOperationCount() = %d, want 0", got)
+	}
+	if notifyCount.Load() == 0 {
+		t.Fatal("expected human wait change hook to fire when Airlock waiter blocked")
+	}
+
+	// 2. Concurrent 1 blocked + 1 actively executing -> executing=1.
+	d.activeMu.Lock()
+	d.activeOperations["op-parallel"] = &activeOperation{}
+	d.activeMu.Unlock()
+	if got := d.ActiveOperationCount(); got != 2 {
+		t.Fatalf("with parallel op: ActiveOperationCount() = %d, want 2", got)
+	}
+	if got := d.ActiveExecutingOperationCount(); got != 1 {
+		t.Fatalf("with parallel op + 1 Airlock block: ActiveExecutingOperationCount() = %d, want 1", got)
+	}
+
+	// 3. Owner submits decision -> request resumes and executing count recovers to 2.
+	submitPayload, _ := json.Marshal(map[string]any{
+		"decision_id": decisionID,
+		"choice":      string(privacy.DecisionPseudonymizeAndSend),
+	})
+	if _, err := ctrl.Execute("submit_decision", submitPayload); err != nil {
+		t.Fatalf("submit_decision error = %v", err)
+	}
+	if code := <-ansDone; code != http.StatusOK {
+		t.Fatalf("resumed request status = %d, want 200", code)
+	}
+	if got := d.ActiveExecutingOperationCount(); got != 2 {
+		t.Fatalf("after approval answer: ActiveExecutingOperationCount() = %d, want 2", got)
+	}
+
+	// Remove parallel op; leave sole op without airlockSessionID to test unbound direct Airlock session.
+	d.activeMu.Lock()
+	delete(d.activeOperations, "op-parallel")
+	d.activeOperations["op-airlock"].airlockSessionID = ""
+	d.activeMu.Unlock()
+
+	// 4. Context cancellation path -> executing drops to 0 while blocked, recovers to 1 on cancel.
+	cancelCtx, cancelReq := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(privacy.HeaderSessionID, "direct-unbound-session")
+		resp, err := client.Do(req)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		cancelDone <- err
+	}()
+
+	_ = waitForPending(t)
+	if got := d.ActiveExecutingOperationCount(); got != 0 {
+		t.Fatalf("during unbound Airlock block: ActiveExecutingOperationCount() = %d, want 0", got)
+	}
+	cancelReq()
+	<-cancelDone
+	if got := d.ActiveExecutingOperationCount(); got != 1 {
+		t.Fatalf("after cancel: ActiveExecutingOperationCount() = %d, want 1", got)
+	}
+	if waiters := ctrl.WaitingHumanDecisionSessions(); len(waiters) != 0 {
+		t.Fatalf("leaked waiters after cancel: %+v", waiters)
+	}
+
+	// 5. Timeout path -> executing drops to 0 while blocked, recovers to 1 after timeout.
+	ctrl.SetDecisionWaitTimeout(120 * time.Millisecond)
+	timeoutDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(privacy.HeaderSessionID, "timeout-session")
+		resp, err := client.Do(req)
+		if err != nil {
+			timeoutDone <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		timeoutDone <- resp.StatusCode
+	}()
+
+	_ = waitForPending(t)
+	if got := d.ActiveExecutingOperationCount(); got != 0 {
+		t.Fatalf("during timeout Airlock block: ActiveExecutingOperationCount() = %d, want 0", got)
+	}
+	if code := <-timeoutDone; code != http.StatusForbidden {
+		t.Fatalf("timed-out Airlock request status = %d, want 403", code)
+	}
+	if got := d.ActiveExecutingOperationCount(); got != 1 {
+		t.Fatalf("after timeout: ActiveExecutingOperationCount() = %d, want 1", got)
+	}
+	if waiters := ctrl.WaitingHumanDecisionSessions(); len(waiters) != 0 {
+		t.Fatalf("leaked waiters after timeout: %+v", waiters)
+	}
 }

@@ -159,6 +159,7 @@ export interface LiveRunningTaskPreview {
   readonly status: "running" | "waiting_for_approval";
   readonly rawStatus?: string;
   readonly roomId: string;
+  readonly originRoomId?: string;
   readonly workItemId?: string;
 }
 
@@ -384,6 +385,7 @@ export function parseRoomActivitySnapshot(
       status,
       ...(typeof typed.status === "string" ? { rawStatus: typed.status } : {}),
       roomId: assigneeRoomId || originRoomId,
+      ...(originRoomId ? { originRoomId } : {}),
       ...(typeof typed.work_item_id === "string" && typed.work_item_id
         ? { workItemId: typed.work_item_id }
         : {}),

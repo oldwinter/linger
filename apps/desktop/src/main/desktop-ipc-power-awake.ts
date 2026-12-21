@@ -105,7 +105,7 @@ export function registerPowerAwakeIpc(
     // Ignore stale destroyed/gone callbacks from an already-replaced WebContents
     // so a previous window closing never clobbers the active window's leases.
     if (token !== activeToken) return;
-    powerAwake?.clearSource("renderer:runs");
+    powerAwake?.clearRendererActiveRuns();
   };
 
   const observeRendererLifecycle = (): void => {
@@ -215,7 +215,7 @@ export function registerPowerAwakeIpc(
   return () => {
     activeToken += 1;
     detachCurrentObserver();
-    powerAwake?.clearSource("renderer:runs");
+    powerAwake?.clearRendererActiveRuns();
     offBus();
   };
 }

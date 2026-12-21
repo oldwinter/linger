@@ -92,25 +92,6 @@ func (b *HumanInteractionBridge) Request(id string, request map[string]any, resp
 	return nil
 }
 
-// MarkWaitingForHuman transitions an already-pending request (for example a
-// permission review escalated from automated machine judgment to human
-// approval) into the waiting-for-human stage. Returns false if id is not
-// currently pending.
-func (b *HumanInteractionBridge) MarkWaitingForHuman(id string) bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	entry, ok := b.pending[id]
-	if !ok {
-		return false
-	}
-	entry.waitingForHuman = true
-	b.pending[id] = entry
-	return true
-}
-
 // Respond delivers TeamHub's reply. The entry is removed before its callback
 // runs, so an id is answered at most once.
 func (b *HumanInteractionBridge) Respond(id string, payload json.RawMessage) error {

@@ -1406,6 +1406,14 @@ describe("registerPowerAwakeIpc", () => {
             { status: 200 },
           );
         }
+        if (url.includes("/rooms/room-run-9/background-tasks")) {
+          return new Response(
+            JSON.stringify({
+              items: [{ id: "run-9", status: "running" }],
+            }),
+            { status: 200 },
+          );
+        }
         return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
       },
     });
@@ -1485,6 +1493,18 @@ describe("registerPowerAwakeIpc", () => {
           return new Response(JSON.stringify(roomActivityPayload), {
             status: 200,
           });
+        }
+        if (url.includes("/rooms/room-shared/background-tasks")) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                { id: "t-wait", status: "waiting_for_approval" },
+                { id: "t-exec", status: "running" },
+                { id: "t-queued", status: "queued" },
+              ],
+            }),
+            { status: 200 },
+          );
         }
         return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
       },
@@ -1886,5 +1906,420 @@ describe("registerPowerAwakeIpc", () => {
     ]);
     expect(guardLegacy.snapshot().blocking).toBe(true);
     await hostLegacy.stop("quit");
+  });
+
+  it("R3 P1-2 & R3 P2-3: excludes queued/pending/yielded/waiting_background tasks reported as running by room-activity and rejects malformed statusless payloads", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    let backgroundTasksByRoom: Record<
+      string,
+      { readonly status: number; readonly body: unknown }
+    > = {
+      "room-q": {
+        status: 200,
+        body: {
+          items: [
+            { id: "queued-example", status: "queued", queue_ahead: 1 },
+            { id: "pending-example", status: "pending" },
+            { id: "yielded-example", status: "yielded", queue_ahead: 2 },
+            { id: "bg-wait-example", status: "waiting_background" },
+          ],
+        },
+      },
+    };
+    let roomActivityPayload: Record<string, unknown> = {
+      running_room_ids: ["room-q"],
+      running_tasks: [
+        // Exact TeamHub room_control.go projection: queued/pending tasks carry status="running" here.
+        {
+          task_id: "queued-example",
+          title: "Queued task",
+          status: "running",
+          origin_room_id: "room-q",
+        },
+        {
+          task_id: "pending-example",
+          title: "Pending task",
+          status: "running",
+          origin_room_id: "room-q",
+        },
+        {
+          task_id: "yielded-example",
+          title: "Yielded task",
+          status: "running",
+          origin_room_id: "room-q",
+        },
+        {
+          task_id: "bg-wait-example",
+          title: "Waiting background task",
+          status: "running",
+          origin_room_id: "room-q",
+        },
+      ],
+      failed_rooms: [],
+    };
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          return new Response(JSON.stringify(roomActivityPayload), {
+            status: 200,
+          });
+        }
+        const bgMatch = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(url);
+        if (bgMatch) {
+          const roomId = decodeURIComponent(bgMatch[1]!);
+          const entry = backgroundTasksByRoom[roomId];
+          if (entry) {
+            return new Response(JSON.stringify(entry.body), {
+              status: entry.status,
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+
+    // 1. Queued / pending / yielded / waiting_background tasks MUST NOT hold a sleep lock!
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    // 2. Real executing task ("running") alongside queued task -> holds lock ONLY for the running task!
+    nowMs += 5_000;
+    roomActivityPayload = {
+      running_room_ids: ["room-q", "room-e"],
+      running_tasks: [
+        {
+          task_id: "queued-example",
+          title: "Queued task",
+          status: "running",
+          origin_room_id: "room-q",
+        },
+        {
+          task_id: "exec-example",
+          title: "Executing task",
+          status: "running",
+          origin_room_id: "room-e",
+          assignee_room_id: "room-dm-agent",
+        },
+      ],
+      failed_rooms: [],
+    };
+    backgroundTasksByRoom = {
+      ...backgroundTasksByRoom,
+      "room-e": {
+        status: 200,
+        body: { items: [{ id: "exec-example", status: "running" }] },
+      },
+    };
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(guard.activeRunIds()).toEqual(["task:exec-example"]);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    // 3. R3 P2-3: Malformed payloads missing status or with non-string status MUST NOT lock
+    // even when /background-tasks returns 404 (legacy server fallback).
+    nowMs += 5_000;
+    roomActivityPayload = {
+      running_room_ids: ["room-malformed"],
+      running_tasks: [
+        {
+          task_id: "malformed-missing-status",
+          origin_room_id: "room-malformed",
+        },
+        {
+          task_id: "malformed-number-status",
+          origin_room_id: "room-malformed",
+          status: 123,
+        },
+      ],
+      failed_rooms: [],
+    };
+    backgroundTasksByRoom = {};
+    await pocket.refreshNow();
+    await guard.reconcileNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("R3 P1-3: discards stale startup in-flight probeModels response after modern daemon takes over so paused_manual is never reset or re-locked", async () => {
+    const dir = tempDirectory();
+    const credentials = new CredentialStore(path.join(dir, "credential.json"));
+    credentials.write({
+      computerId: "cmp-1",
+      gatewayUrl: "wss://linger.example/v1/runner-gateway",
+      token: "sr1.test-credential-0123456789abcdefghij",
+    });
+
+    const lines: ((line: string) => void)[] = [];
+    const exits: ((code: number | null, reason?: string) => void)[] = [];
+    const fakeChild: DaemonChild = {
+      mode: "stdio",
+      onExit(cb) {
+        exits.push(cb);
+      },
+      onLine(cb) {
+        lines.push(cb);
+      },
+      write() {},
+      stop() {
+        for (const cb of exits.splice(0)) cb(0);
+      },
+      kill() {},
+    };
+    const emitStatusFrame = (extra: Record<string, unknown>) => {
+      const payload = JSON.stringify({
+        type: "status",
+        gateway_state: "connected",
+        active_operations: 0,
+        executing_operations: 0,
+        active_model_invokes: 0,
+        active_gateway_requests: 0,
+        local_model_busy_ids: [],
+        ...extra,
+      });
+      for (const cb of lines) cb(payload);
+    };
+
+    let resolveStartupModels!: (value: {
+      readonly ok: true;
+      readonly models: readonly [];
+    }) => void;
+    let probeModelsStarted = false;
+    const fakeGateway = {
+      probeStatus: async () => ({
+        ok: true as const,
+        status: {
+          running: false,
+          daemonReachable: true,
+          activeRequests: 0,
+        },
+      }),
+      getStatus: async () => ({
+        running: false,
+        daemonReachable: true,
+        activeRequests: 0,
+      }),
+      probeModels: () => {
+        probeModelsStarted = true;
+        return new Promise<{ readonly ok: true; readonly models: readonly [] }>(
+          (resolve) => {
+            resolveStartupModels = resolve;
+          },
+        );
+      },
+      listModels: async () => [],
+    };
+
+    const daemon = new ComputerDaemonModule({
+      spawn: () => fakeChild,
+      credentials,
+      directory: path.join(dir, "computer"),
+      env: { HOME: dir },
+      stopGraceMs: 50,
+      killFallbackMs: 50,
+    });
+    const blocker = createFakeBlocker();
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      gatewayPollIntervalMs: 0,
+      unifiedGateway: fakeGateway as never,
+    });
+    const host = testHost(
+      [stubModule("Config"), stubModule("WorkspaceGrants"), daemon, guard],
+      {
+        computerId: "cmp-1",
+        tenantId: "tenant-1",
+        displayName: "Demo Mac",
+        workspaceGrants: [
+          {
+            grantId: "g-1",
+            path: dir,
+            label: "Work",
+            access: "read_write",
+            createdAt: "2026-12-01T00:00:00Z",
+          },
+        ],
+      },
+    );
+
+    await host.start();
+    await vi.waitFor(() => expect(probeModelsStarted).toBe(true));
+
+    // While startup probeModels is still in-flight:
+    // 1. Real ComputerDaemonModule reports gateway activity -> locks once (start count = 1).
+    emitStatusFrame({ active_gateway_requests: 1, local_model_busy_ids: [] });
+    expect(guard.snapshot().effectiveState).toBe("blocking");
+    expect(blocker.startedHistory).toHaveLength(1);
+
+    // 2. User manually pauses stay-awake -> paused_manual.
+    guard.setTemporaryPause(true);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+
+    // 3. Same-frame handoff from gateway request -> speech:x model busy -> still paused_manual.
+    emitStatusFrame({
+      active_gateway_requests: 0,
+      local_model_busy_ids: ["speech:x"],
+    });
+    expect(guard.activeRunIds()).toEqual(["gateway:model:speech:x"]);
+    expect(guard.snapshot().effectiveState).toBe("paused_manual");
+
+    // 4. Stale startup probeModels resolves with empty [] -> MUST be discarded!
+    resolveStartupModels({ ok: true, models: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(guard.activeRunIds()).toEqual(["gateway:model:speech:x"]);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+    expect(blocker.startedHistory).toHaveLength(1);
+
+    // 5. Subsequent reconcileNow() MUST keep paused_manual and NEVER re-lock (start count stays 1).
+    await guard.reconcileNow();
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "paused_manual",
+      temporarilyPaused: true,
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+    expect(blocker.startedHistory).toHaveLength(1);
+
+    await host.stop("quit");
+  });
+
+  it("R3 P2-2: clears legacy-daemon renderer:local-models leases on renderer crash, navigation, and IPC teardown", async () => {
+    const h = await createHarness({ releaseDebounceMs: 0 });
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+    const fakeContents = {
+      on(event: string, fn: (...args: unknown[]) => void) {
+        let set = listeners.get(event);
+        if (!set) {
+          set = new Set();
+          listeners.set(event, set);
+        }
+        set.add(fn);
+      },
+      off(event: string, fn: (...args: unknown[]) => void) {
+        listeners.get(event)?.delete(fn);
+      },
+      emit(event: string, ...args: unknown[]) {
+        for (const fn of [...(listeners.get(event) ?? [])]) fn(...args);
+      },
+    };
+
+    const off = registerPowerAwakeIpc({
+      ctx: h.host.ctx,
+      powerAwake: h.guard,
+      handleMainFrame: (ch, fn) => handlers.set(ch, fn),
+      handleMainOrGateway: (ch, fn) => handlers.set(ch, fn),
+      sendToWindowAndGateway: () => {},
+      rejectForbiddenKeys,
+      getMainWebContents: () => fakeContents,
+    });
+
+    // Legacy daemon accepts renderer:local-models lease.
+    handlers.get(POWER_AWAKE_IPC.powerAwakeSyncActiveRuns)!([
+      "local-model-download:m",
+    ]);
+    expect(h.guard.activeRunIds()).toEqual(["local-model-download:m"]);
+    expect(h.guard.snapshot().blocking).toBe(true);
+
+    // 1. Renderer crash clears renderer:local-models immediately!
+    fakeContents.emit("render-process-gone");
+    expect(h.guard.activeRunIds()).toEqual([]);
+    expect(h.guard.snapshot().blocking).toBe(false);
+
+    // 2. Main-frame navigation clears renderer:local-models immediately!
+    handlers.get(POWER_AWAKE_IPC.powerAwakeSyncActiveRuns)!([
+      "local-model-download:m",
+    ]);
+    expect(h.guard.snapshot().blocking).toBe(true);
+    fakeContents.emit(
+      "did-start-navigation",
+      {},
+      "http://127.0.0.1/",
+      false,
+      true,
+    );
+    expect(h.guard.activeRunIds()).toEqual([]);
+    expect(h.guard.snapshot().blocking).toBe(false);
+
+    // 3. IPC teardown unregister clears renderer:local-models immediately!
+    handlers.get(POWER_AWAKE_IPC.powerAwakeSyncActiveRuns)!([
+      "local-model-download:m",
+    ]);
+    expect(h.guard.snapshot().blocking).toBe(true);
+    off();
+    expect(h.guard.activeRunIds()).toEqual([]);
+    expect(h.guard.snapshot().blocking).toBe(false);
+
+    await h.host.stop("quit");
   });
 });

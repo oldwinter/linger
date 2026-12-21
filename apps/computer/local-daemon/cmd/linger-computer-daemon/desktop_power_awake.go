@@ -39,6 +39,9 @@ func newDaemonDesktopStatusSource(
 		localTts:       tts,
 		notifyCh:       make(chan struct{}, 1),
 	}
+	if d != nil {
+		d.SetHumanWaitChangeHook(src.Notify)
+	}
 	if gw != nil {
 		gw.SetActivityHook(src.Notify)
 	}
