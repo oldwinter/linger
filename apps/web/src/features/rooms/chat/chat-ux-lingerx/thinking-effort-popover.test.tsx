@@ -1,5 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -9,11 +11,14 @@ import {
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import type {
+  TeamHubLocalRuntimeType,
   TeamHubTenantAgent,
   TeamHubTenantAgentUpdateInput,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteHandler } from "@/test/teamhub-test-server";
 
@@ -66,20 +71,40 @@ function renderSwitcher({
   allowedEfforts = ["off", "low", "medium", "high"],
   busy = false,
   defaultEffort = "medium",
+  inventoryModelId = "qwen3-14b",
+  inventoryModelIsDefault = false,
+  inventoryModelLabel = "Qwen3 14B",
   registration = createAgent(),
   roomId = "room-1",
+  runtimeType = "pi",
   updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
     ...registration,
     configuration_revision: registration.configuration_revision + 1,
     runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
   })),
+  workspaceGrants = [
+    {
+      grant_id: "grant-1",
+      label: "Workspace",
+      mode: "workspace-write" as const,
+    },
+  ],
 }: {
   allowedEfforts?: string[];
   busy?: boolean;
   defaultEffort?: string;
+  inventoryModelId?: string;
+  inventoryModelIsDefault?: boolean;
+  inventoryModelLabel?: string;
   registration?: TeamHubTenantAgent;
   roomId?: string;
+  runtimeType?: TeamHubLocalRuntimeType;
   updateTenantAgent?: TestRouteHandler;
+  workspaceGrants?: ReadonlyArray<{
+    readonly grant_id: string;
+    readonly label: string;
+    readonly mode: "workspace-write" | "read-only";
+  }>;
 } = {}) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on(
@@ -101,22 +126,17 @@ function renderSwitcher({
                 ...(defaultEffort
                   ? { default_reasoning_effort: defaultEffort }
                   : {}),
-                id: "qwen3-14b",
-                label: "Qwen3 14B",
+                ...(inventoryModelIsDefault ? { is_default: true } : {}),
+                id: inventoryModelId,
+                label: inventoryModelLabel,
               },
             ],
             status: "ready",
-            type: "pi",
+            type: runtimeType,
           },
         ],
         status: "online",
-        workspace_grants: [
-          {
-            grant_id: "grant-1",
-            label: "Workspace",
-            mode: "workspace-write",
-          },
-        ],
+        workspace_grants: workspaceGrants,
       },
     ],
   }));
@@ -140,12 +160,15 @@ function renderSwitcher({
     </MemoryRouter>,
   );
 
-  return { ...rendered, queryClient, updateTenantAgent };
+  return { ...rendered, queryClient, runtime, updateTenantAgent };
 }
 
 describe("ThinkingEffortPopover", () => {
   afterEach(() => {
+    cleanup();
+    clearToasts();
     resetLanguageForTest();
+    vi.restoreAllMocks();
   });
 
   it("switches reasoning effort in one click using only model-allowed enums without opening the full dialog", async () => {
@@ -210,24 +233,116 @@ describe("ThinkingEffortPopover", () => {
       }),
     );
 
-    resolvePatch(undefined);
+    await act(async () => {
+      resolvePatch(undefined);
+      await Promise.resolve();
+    });
     await waitFor(() =>
       expect(trigger).not.toHaveAttribute("aria-busy", "true"),
     );
   });
 
-  it("rolls back optimistic effort and shows an error alert when the update fails", async () => {
-    const updateTenantAgent = vi.fn(() => {
-      return new Response(
-        JSON.stringify({
-          error: { code: "conflict", message: "Configuration revision stale" },
-        }),
-        {
-          headers: { "content-type": "application/json" },
-          status: 409,
-        },
-      );
+  it("preserves logical default model IDs (e.g. codex-default) verbatim when switching effort", async () => {
+    const agent = createAgent({
+      model: "codex-default",
+      placement: {
+        computer_id: "computer-1",
+        runtime_type: "codex",
+        type: "local",
+        workspace_grant_id: "grant-1",
+      },
+      reasoning_effort: "medium",
     });
+    const updateTenantAgent = vi.fn(({ body }: { body: unknown }) => ({
+      ...agent,
+      configuration_revision: 5,
+      runtime: (body as TeamHubTenantAgentUpdateInput).runtime!,
+    }));
+
+    renderSwitcher({
+      allowedEfforts: ["low", "medium", "high"],
+      inventoryModelId: "gpt-5.4",
+      inventoryModelIsDefault: true,
+      inventoryModelLabel: "GPT-5.4",
+      registration: agent,
+      runtimeType: "codex",
+      updateTenantAgent,
+    });
+
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    fireEvent.click(
+      within(popover).getByRole("menuitemradio", { name: "High" }),
+    );
+
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+    expect(updateTenantAgent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.objectContaining({
+          runtime: expect.objectContaining({
+            model: "codex-default",
+            reasoning_effort: "high",
+          }),
+        }),
+      }),
+    );
+  });
+
+  it("disables quick switching and never silently falls back to another workspace grant when the bound grant is invalid", async () => {
+    const agent = createAgent({
+      placement: {
+        computer_id: "computer-1",
+        runtime_type: "pi",
+        type: "local",
+        workspace_grant_id: "grant-expired",
+      },
+    });
+    const updateTenantAgent = vi.fn();
+
+    renderSwitcher({
+      registration: agent,
+      updateTenantAgent,
+      workspaceGrants: [
+        {
+          grant_id: "grant-unrelated",
+          label: "Unrelated Workspace",
+          mode: "workspace-write",
+        },
+      ],
+    });
+
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+
+    for (const option of within(popover).getAllByRole("menuitemradio")) {
+      expect(option).toBeDisabled();
+    }
+    expect(within(popover).getByRole("status")).toHaveTextContent(
+      /Re-authorize in full settings/i,
+    );
+
+    fireEvent.click(
+      within(popover).getByRole("menuitemradio", { name: "High" }),
+    );
+    expect(updateTenantAgent).not.toHaveBeenCalled();
+
+    // Full settings shortcut stays usable so the user can re-authorize.
+    fireEvent.click(screen.getByTestId("thinking-effort-open-settings"));
+    expect(
+      await screen.findByRole("dialog", { name: "Runtime settings" }),
+    ).toBeVisible();
+  });
+
+  it("rolls back optimistic effort even if the full settings dialog is opened while PATCH is in flight", async () => {
+    let resolvePatch!: (value: Response) => void;
+    const updateTenantAgent = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        }),
+    );
 
     renderSwitcher({ updateTenantAgent });
 
@@ -235,13 +350,134 @@ describe("ThinkingEffortPopover", () => {
     fireEvent.click(trigger);
     const popover = await screen.findByTestId("thinking-effort-popover");
     fireEvent.click(
-      within(popover).getByRole("menuitemradio", { name: "Off" }),
+      within(popover).getByRole("menuitemradio", { name: "High" }),
+    );
+    expect(trigger).toHaveAttribute("data-effort", "high");
+    await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+
+    // User clicks the model trigger to open the full runtime dialog while PATCH is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: /Qwen3 14B/i }));
+    expect(
+      await screen.findByRole("dialog", { name: "Runtime settings" }),
+    ).toBeVisible();
+
+    // Delayed PATCH failure MUST still roll back trigger from optimistic "high" to "medium".
+    await act(async () => {
+      resolvePatch(
+        new Response(
+          JSON.stringify({
+            error: { code: "conflict", message: "Revision conflict" },
+          }),
+          { headers: { "content-type": "application/json" }, status: 409 },
+        ),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(trigger).toHaveAttribute("data-effort", "medium"),
+    );
+    expect(trigger).toHaveTextContent("Medium");
+    expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+      true,
+    );
+  });
+
+  it("rolls back on delayed failure via toast + inline alert without reopening popover or stealing search focus", async () => {
+    let resolvePatch!: (value: Response) => void;
+    const updateTenantAgent = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvePatch = resolve;
+        }),
     );
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Configuration revision stale");
-    expect(trigger).toHaveTextContent("Medium");
-    expect(trigger).toHaveAttribute("data-effort", "medium");
+    const searchInput = document.createElement("input");
+    searchInput.setAttribute("aria-label", "Room search");
+    document.body.appendChild(searchInput);
+
+    try {
+      renderSwitcher({ updateTenantAgent });
+
+      const trigger = await screen.findByTestId("thinking-effort-trigger");
+      fireEvent.click(trigger);
+      const popover = await screen.findByTestId("thinking-effort-popover");
+      fireEvent.click(
+        within(popover).getByRole("menuitemradio", { name: "Off" }),
+      );
+      expect(trigger).toHaveAttribute("data-effort", "off");
+      await waitFor(() => expect(updateTenantAgent).toHaveBeenCalledTimes(1));
+
+      // While request is in flight, user moves focus into an external search field.
+      searchInput.focus();
+      expect(document.activeElement).toBe(searchInput);
+
+      await act(async () => {
+        resolvePatch(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "conflict",
+                message: "Configuration revision stale",
+              },
+            }),
+            { headers: { "content-type": "application/json" }, status: 409 },
+          ),
+        );
+        await Promise.resolve();
+      });
+
+      await waitFor(() =>
+        expect(trigger).toHaveAttribute("data-effort", "medium"),
+      );
+      // Popover must NOT reopen and must NOT steal focus from searchInput!
+      expect(screen.queryByTestId("thinking-effort-popover")).toBeNull();
+      expect(document.activeElement).toBe(searchInput);
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.tone === "danger" &&
+            toast.message.includes("Configuration revision stale"),
+        ),
+      ).toBe(true);
+
+      // Re-opening manually still shows the inline error alert clearly.
+      fireEvent.click(trigger);
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("Configuration revision stale");
+    } finally {
+      searchInput.remove();
+    }
+  });
+
+  it("flips downward in a portal with bounded scrollable maxHeight on short viewports", async () => {
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 640,
+    });
+    defineGlobalProperty(window, "innerHeight", {
+      configurable: true,
+      value: 340,
+    });
+
+    renderSwitcher();
+    const trigger = await screen.findByTestId("thinking-effort-trigger");
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(80, 48, 72, 28),
+    );
+
+    fireEvent.click(trigger);
+    const popover = await screen.findByTestId("thinking-effort-popover");
+    expect(popover.parentElement).toBe(document.body);
+    expect(popover).toHaveAttribute("data-placement", "below");
+    expect(popover.style.top).toBe("82px");
+    expect(Number.parseInt(popover.style.maxHeight, 10)).toBeGreaterThanOrEqual(
+      120,
+    );
+    expect(Number.parseInt(popover.style.maxHeight, 10)).toBeLessThanOrEqual(
+      260,
+    );
+    expect(popover.className).toContain("overflow-y-auto");
   });
 
   it("hides the quick switcher when the model has fewer than two allowed efforts", async () => {

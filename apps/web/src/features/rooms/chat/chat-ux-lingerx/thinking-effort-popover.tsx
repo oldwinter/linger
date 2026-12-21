@@ -5,9 +5,10 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type KeyboardEvent,
+  type MutableRefObject,
   type RefObject,
   useEffect,
   useId,
@@ -16,9 +17,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { tenantLocalModelsQueryKey } from "@/features/local-models/local-models-queries";
+import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubAgentReasoningEffort,
@@ -30,26 +35,32 @@ import { cn } from "@/lib/cn";
 
 import {
   agentRuntimeUpdate,
-  findWritableGrant,
+  type LocalComputer,
 } from "../../members/agent-move-target";
-import type { AgentRuntimeUpdateInput } from "../../members/edit-agent-runtime-dialog";
 import { reasoningEffortLabel } from "../../members/use-agent-model-selection";
+import {
+  anotherMeQueryKey,
+  tenantAgentAvailabilityQueryKey,
+  tenantAgentsQueryKey,
+} from "../../room-queries";
 import { chatUxMessages as m } from "./chat-ux-lingerx.messages";
+
+const POPOVER_MAX_WIDTH_PX = 240;
+const POPOVER_ESTIMATED_HEIGHT_PX = 232;
+const VIEWPORT_MARGIN_PX = 12;
+const POPOVER_GAP_PX = 6;
+const MIN_POPOVER_MAX_HEIGHT_PX = 120;
 
 export interface ThinkingEffortPopoverProps {
   readonly busy?: boolean;
   readonly client: TeamHubClient;
-  readonly isPending: boolean;
+  readonly externalPending?: boolean;
   readonly onOpenFullSettings: () => void;
-  readonly onSelectRuntime: (
-    input: AgentRuntimeUpdateInput,
-    callbacks: {
-      readonly onError: (message: string) => void;
-      readonly onSuccess: () => void;
-    },
-  ) => void;
+  readonly onPendingChange?: (pending: boolean) => void;
   readonly registration: TeamHubTenantAgent;
+  readonly roomId?: string;
   readonly tenantId: string;
+  readonly updateInFlightRef: MutableRefObject<boolean>;
 }
 
 interface ResolvedEffortModel {
@@ -57,16 +68,179 @@ interface ResolvedEffortModel {
   readonly computerId: string;
   readonly currentEffort: TeamHubAgentReasoningEffort;
   readonly defaultEffort: TeamHubAgentReasoningEffort | undefined;
-  readonly modelId: string;
+  /** Preserves the registration's configured model verbatim (including logical defaults like `codex-default`). */
+  readonly patchModel: string;
   readonly runtimeType: TeamHubLocalRuntimeType;
-  readonly workspaceGrantId: string;
+  /** Strictly bound writable workspace grant, or `null` if expired/invalid (never silently substituted). */
+  readonly workspaceGrantId: string | null;
+}
+
+interface PopoverCoords {
+  readonly bottom?: number;
+  readonly left: number;
+  readonly maxHeight: number;
+  readonly placement: "above" | "below";
+  readonly top?: number;
+}
+
+interface PendingOverrideState {
+  readonly confirmedRevision?: number;
+  readonly effort: TeamHubAgentReasoningEffort;
+  readonly revisionKey: string;
+  readonly seq: number;
+}
+
+interface ErrorState {
+  readonly message: string;
+  readonly revisionKey: string;
+}
+
+function computePopoverCoords(triggerRect: DOMRect): PopoverCoords {
+  const vw =
+    typeof window !== "undefined" && window.innerWidth > 0
+      ? window.innerWidth
+      : 1024;
+  const vh =
+    typeof window !== "undefined" && window.innerHeight > 0
+      ? window.innerHeight
+      : 768;
+  const width = Math.min(
+    POPOVER_MAX_WIDTH_PX,
+    Math.max(184, vw - VIEWPORT_MARGIN_PX * 2),
+  );
+  const left = Math.max(
+    VIEWPORT_MARGIN_PX,
+    Math.min(triggerRect.left, vw - width - VIEWPORT_MARGIN_PX),
+  );
+  const spaceAbove = Math.max(0, triggerRect.top - VIEWPORT_MARGIN_PX);
+  const spaceBelow = Math.max(0, vh - triggerRect.bottom - VIEWPORT_MARGIN_PX);
+  const openAbove =
+    spaceAbove >= POPOVER_ESTIMATED_HEIGHT_PX || spaceAbove >= spaceBelow;
+
+  if (openAbove) {
+    return {
+      bottom: Math.max(
+        VIEWPORT_MARGIN_PX,
+        vh - triggerRect.top + POPOVER_GAP_PX,
+      ),
+      left,
+      maxHeight: Math.max(
+        MIN_POPOVER_MAX_HEIGHT_PX,
+        Math.floor(spaceAbove - POPOVER_GAP_PX),
+      ),
+      placement: "above",
+    };
+  }
+
+  return {
+    left,
+    maxHeight: Math.max(
+      MIN_POPOVER_MAX_HEIGHT_PX,
+      Math.floor(spaceBelow - POPOVER_GAP_PX),
+    ),
+    placement: "below",
+    top: Math.max(VIEWPORT_MARGIN_PX, triggerRect.bottom + POPOVER_GAP_PX),
+  };
+}
+
+function resolveEffortModel(
+  registration: TeamHubTenantAgent,
+  computers: readonly LocalComputer[] | undefined,
+): ResolvedEffortModel | null {
+  const placement = registration.runtime?.placement;
+  const computerId =
+    placement?.type === "local" ? placement.computer_id : undefined;
+  const runtimeType =
+    placement?.type === "local" ? placement.runtime_type : undefined;
+  const configuredModel = registration.runtime?.model?.trim();
+  if (!computerId || !runtimeType || !configuredModel) {
+    return null;
+  }
+  const items = Array.isArray(computers) ? computers : [];
+  const computer = items.find((item) => item.computer_id === computerId);
+  if (!computer || computer.upgrade_required) return null;
+
+  const runtimes: readonly LocalComputer["runtimes"][number][] = Array.isArray(
+    computer.runtimes,
+  )
+    ? computer.runtimes
+    : [];
+  const runtime = runtimes.find((item) => item.type === runtimeType);
+  const runtimeModels: readonly LocalComputer["runtimes"][number]["models"][number][] =
+    runtime?.status === "ready" && Array.isArray(runtime.models)
+      ? runtime.models
+      : [];
+  if (runtimeModels.length === 0) {
+    return null;
+  }
+  const selectedModel = findRuntimeModelMatch(
+    runtimeModels,
+    runtimeType,
+    configuredModel,
+  );
+  if (!selectedModel) return null;
+
+  const rawAllowed = Array.isArray(selectedModel.allowed_reasoning_effort)
+    ? selectedModel.allowed_reasoning_effort
+    : [];
+  const seenAllowed = new Set<TeamHubAgentReasoningEffort>();
+  const allowed: TeamHubAgentReasoningEffort[] = [];
+  for (const entry of rawAllowed) {
+    if (typeof entry === "string" && entry.trim() && !seenAllowed.has(entry)) {
+      seenAllowed.add(entry);
+      allowed.push(entry);
+    }
+  }
+  if (allowed.length < 2) return null;
+
+  // Strictly require the agent's original bound workspace grant to remain
+  // writable; never silently fall back to an unrelated workspace grant.
+  const grants: readonly LocalComputer["workspace_grants"][number][] =
+    Array.isArray(computer.workspace_grants) ? computer.workspace_grants : [];
+  const boundGrant = placement?.workspace_grant_id
+    ? grants.find(
+        (item) =>
+          item.grant_id === placement.workspace_grant_id &&
+          item.mode === "workspace-write",
+      )
+    : undefined;
+
+  const defaultEffort =
+    selectedModel.default_reasoning_effort &&
+    seenAllowed.has(selectedModel.default_reasoning_effort)
+      ? selectedModel.default_reasoning_effort
+      : undefined;
+  const savedRaw = registration.runtime.reasoning_effort;
+  const currentEffort =
+    savedRaw && seenAllowed.has(savedRaw)
+      ? savedRaw
+      : (defaultEffort ?? allowed[0]!);
+
+  return {
+    allowed,
+    computerId: computer.computer_id,
+    currentEffort,
+    defaultEffort,
+    patchModel: configuredModel,
+    runtimeType,
+    workspaceGrantId: boundGrant?.grant_id ?? null,
+  };
+}
+
+function isFocusInsideNodes(
+  nodes: readonly (HTMLElement | null | undefined)[],
+): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (!active) return false;
+  return nodes.some((node) => Boolean(node && node.contains(active)));
 }
 
 interface ThinkingEffortMenuProps {
   readonly activeEffort: TeamHubAgentReasoningEffort;
-  readonly alignRight: boolean;
   readonly allowed: readonly TeamHubAgentReasoningEffort[];
   readonly busy: boolean;
+  readonly coords: PopoverCoords;
   readonly defaultEffort: TeamHubAgentReasoningEffort | undefined;
   readonly errorMessage: string | null;
   readonly isPending: boolean;
@@ -74,13 +248,15 @@ interface ThinkingEffortMenuProps {
   readonly menuRef: RefObject<HTMLDivElement | null>;
   readonly onChooseEffort: (effort: TeamHubAgentReasoningEffort) => void;
   readonly onOpenFullSettings: () => void;
+  readonly triggerRef: RefObject<HTMLButtonElement | null>;
+  readonly workspaceGrantInvalid: boolean;
 }
 
 function ThinkingEffortMenu({
   activeEffort,
-  alignRight,
   allowed,
   busy,
+  coords,
   defaultEffort,
   errorMessage,
   isPending,
@@ -88,6 +264,8 @@ function ThinkingEffortMenu({
   menuRef,
   onChooseEffort,
   onOpenFullSettings,
+  triggerRef,
+  workspaceGrantInvalid,
 }: ThinkingEffortMenuProps) {
   const t = useT();
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -95,10 +273,25 @@ function ThinkingEffortMenu({
   const initialFocusIndex = foundIndex >= 0 ? foundIndex : 0;
   const initialFocusIndexRef = useRef(initialFocusIndex);
 
-  // Focus the initially selected effort option once when the popover opens.
+  // Move focus into the menu on mount only if focus still belongs to the
+  // trigger/body/menu — never steal focus from another input or search field.
   useEffect(() => {
-    itemRefs.current[initialFocusIndexRef.current]?.focus();
-  }, []);
+    const active = document.activeElement;
+    const focusOwnedByTriggerOrBody =
+      !active ||
+      active === document.body ||
+      active === document.documentElement ||
+      isFocusInsideNodes([triggerRef.current, menuRef.current]);
+    if (!focusOwnedByTriggerOrBody) return;
+    const target =
+      itemRefs.current[initialFocusIndexRef.current] ??
+      itemRefs.current[allowed.length];
+    if (target && !target.disabled) {
+      target.focus({ preventScroll: true });
+    } else {
+      menuRef.current?.focus({ preventScroll: true });
+    }
+  }, [allowed.length, menuRef, triggerRef]);
 
   function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const focusable = itemRefs.current.filter(
@@ -123,21 +316,29 @@ function ThinkingEffortMenu({
     }
     if (nextIndex === undefined) return;
     event.preventDefault();
-    focusable[nextIndex]?.focus();
+    focusable[nextIndex]?.focus({ preventScroll: true });
   }
 
-  return (
+  const optionsDisabled = busy || isPending || workspaceGrantInvalid;
+
+  const content = (
     <div
       aria-label={t(m.thinkingPopoverHeading)}
-      className={cn(
-        "app-floating-enter absolute bottom-[calc(100%+6px)] z-40 min-w-[11.5rem] max-w-[min(15rem,calc(100vw-2rem))] rounded-xl border border-border bg-popover p-1 text-foreground shadow-lg",
-        alignRight ? "right-0" : "left-0",
-      )}
+      className="app-floating-enter fixed z-50 min-w-[11.5rem] max-w-[min(15rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-border bg-popover p-1 text-foreground shadow-lg"
+      data-composer-ux-popover="open"
+      data-placement={coords.placement}
       data-testid="thinking-effort-popover"
       id={menuId}
       onKeyDown={handleMenuKeyDown}
       ref={menuRef}
       role="menu"
+      style={{
+        ...(coords.placement === "above"
+          ? { bottom: coords.bottom }
+          : { top: coords.top }),
+        left: coords.left,
+        maxHeight: coords.maxHeight,
+      }}
       tabIndex={-1}
     >
       <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
@@ -169,17 +370,17 @@ function ThinkingEffortMenu({
                 selected
                   ? "bg-accent/70 font-medium text-foreground"
                   : "text-foreground/90 hover:bg-accent",
-                (busy || isPending) && "cursor-not-allowed opacity-55",
+                optionsDisabled && "cursor-not-allowed opacity-55",
               )}
               data-effort-option={effort}
-              disabled={busy || isPending}
+              disabled={optionsDisabled}
               key={effort}
               onClick={() => onChooseEffort(effort)}
               ref={(node) => {
                 itemRefs.current[index] = node;
               }}
               role="menuitemradio"
-              tabIndex={selected ? 0 : -1}
+              tabIndex={selected && !optionsDisabled ? 0 : -1}
               type="button"
             >
               <span className="flex min-w-0 items-center gap-1.5">
@@ -205,7 +406,16 @@ function ThinkingEffortMenu({
         })}
       </div>
 
-      {busy ? (
+      {workspaceGrantInvalid ? (
+        <p
+          className="mt-1 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1.5 text-[11px] leading-snug text-(--app-status-danger-text)"
+          role="status"
+        >
+          {t(m.thinkingWorkspaceGrantInvalidHint)}
+        </p>
+      ) : null}
+
+      {busy && !workspaceGrantInvalid ? (
         <p
           className="px-2.5 pt-1.5 pb-1 text-[11px] leading-snug text-muted-foreground"
           role="status"
@@ -233,7 +443,7 @@ function ThinkingEffortMenu({
           itemRefs.current[allowed.length] = node;
         }}
         role="menuitem"
-        tabIndex={-1}
+        tabIndex={optionsDisabled ? 0 : -1}
         type="button"
       >
         <Icon
@@ -246,147 +456,191 @@ function ThinkingEffortMenu({
       </button>
     </div>
   );
+
+  if (typeof document === "undefined") return content;
+  return createPortal(content, document.body);
+}
+
+interface UpdateEffortInput {
+  readonly computerId: string;
+  readonly expectedRevision: number;
+  readonly model: string;
+  readonly nextEffort: TeamHubAgentReasoningEffort;
+  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly workspaceGrantId: string;
+}
+
+function useThinkingEffortMutation({
+  actorId,
+  client,
+  roomId,
+  tenantId,
+}: {
+  readonly actorId: string;
+  readonly client: TeamHubClient;
+  readonly roomId?: string;
+  readonly tenantId: string;
+}) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: UpdateEffortInput) =>
+      teamHubData(
+        client.api.PATCH("/v0/tenants/{tenantId}/agents/{agentId}", {
+          params: { path: { agentId: actorId, tenantId } },
+          body: {
+            expected_configuration_revision: input.expectedRevision,
+            runtime: agentRuntimeUpdate({
+              computerId: input.computerId,
+              model: input.model,
+              reasoningEffort: input.nextEffort,
+              runtimeType: input.runtimeType,
+              workspaceGrantId: input.workspaceGrantId,
+            }),
+            ...(roomId ? { source_room_id: roomId } : {}),
+          },
+        }),
+      ),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(
+        tenantAgentsQueryKey(tenantId),
+        (current: { items: TeamHubTenantAgent[] } | undefined) =>
+          current
+            ? {
+                ...current,
+                items: current.items.map((item) =>
+                  item.actor.id === updated.actor.id
+                    ? { ...item, ...updated }
+                    : item,
+                ),
+              }
+            : current,
+      );
+      void Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentsQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentAvailabilityQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: anotherMeQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantLocalModelsQueryKey(tenantId),
+        }),
+      ]);
+      if (roomId) {
+        void teamHubDone(
+          client.api.POST("/v0/rooms/{roomId}/presence", {
+            params: { path: { roomId } },
+          }),
+        ).catch(() => {});
+      }
+    },
+  });
 }
 
 /**
- * Compact one-click reasoning effort pill and upward popover placed next to
- * `DirectAgentModelSwitch`. Renders only when the current model on a ready
- * local runtime advertises at least two valid `allowed_reasoning_effort` values,
- * preventing invalid enum submissions.
+ * Compact one-click reasoning effort pill and portal-positioned popover placed
+ * next to `DirectAgentModelSwitch`. Preserves the agent's original configured
+ * model and bound workspace grant verbatim, and owns an independent mutation so
+ * opening the full runtime dialog can never drop an in-flight failure rollback.
  */
 export function ThinkingEffortPopover({
   busy = false,
   client,
-  isPending,
+  externalPending = false,
   onOpenFullSettings,
-  onSelectRuntime,
+  onPendingChange,
   registration,
+  roomId,
   tenantId,
+  updateInFlightRef,
 }: ThinkingEffortPopoverProps) {
   const t = useT();
   const menuId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const requestSeqRef = useRef(0);
 
   const actorId = registration.actor.id;
+  const serverRevision = registration.configuration_revision;
+  const revisionKey = `${actorId}:${serverRevision}`;
+  const latestRevisionKeyRef = useRef(revisionKey);
+  useLayoutEffect(() => {
+    latestRevisionKeyRef.current = revisionKey;
+  }, [revisionKey]);
+
   const [open, setOpen] = useState(false);
-  const [alignRight, setAlignRight] = useState(false);
-  const [pendingOverride, setPendingOverride] = useState<{
-    readonly actorId: string;
-    readonly effort: TeamHubAgentReasoningEffort;
-  } | null>(null);
-  const [errorState, setErrorState] = useState<{
-    readonly actorId: string;
-    readonly message: string;
-  } | null>(null);
+  const [coords, setCoords] = useState<PopoverCoords | null>(null);
+  const [pendingOverride, setPendingOverride] =
+    useState<PendingOverrideState | null>(null);
+  const [errorState, setErrorState] = useState<ErrorState | null>(null);
 
   const placement = registration.runtime?.placement;
   const computerId =
     placement?.type === "local" ? placement.computer_id : undefined;
-  const runtimeType =
-    placement?.type === "local" ? placement.runtime_type : undefined;
 
   const computers = useQuery({
     ...localComputersQueryOptions(client, tenantId),
     enabled: Boolean(computerId),
   });
 
-  const resolved = useMemo<ResolvedEffortModel | null>(() => {
-    if (!computerId || !runtimeType || !registration.runtime?.model) {
-      return null;
-    }
-    const items = Array.isArray(computers.data?.items)
-      ? computers.data.items
-      : [];
-    const computer = items.find((item) => item.computer_id === computerId);
-    if (!computer || computer.upgrade_required) return null;
+  const resolved = useMemo<ResolvedEffortModel | null>(
+    () => resolveEffortModel(registration, computers.data?.items),
+    [computers.data?.items, registration],
+  );
 
-    const grants = Array.isArray(computer.workspace_grants)
-      ? computer.workspace_grants
-      : [];
-    const grant =
-      grants.find(
-        (item) =>
-          item.grant_id === placement?.workspace_grant_id &&
-          item.mode === "workspace-write",
-      ) ?? findWritableGrant(computer);
-    if (!grant) return null;
+  const updateEffort = useThinkingEffortMutation({
+    actorId,
+    client,
+    roomId,
+    tenantId,
+  });
 
-    const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
-    const runtime = runtimes.find((item) => item.type === runtimeType);
-    if (runtime?.status !== "ready" || !Array.isArray(runtime.models)) {
-      return null;
-    }
-    const selectedModel = findRuntimeModelMatch(
-      runtime.models,
-      runtimeType,
-      registration.runtime.model,
-    );
-    if (!selectedModel) return null;
-
-    const rawAllowed = Array.isArray(selectedModel.allowed_reasoning_effort)
-      ? selectedModel.allowed_reasoning_effort
-      : [];
-    const seenAllowed = new Set<TeamHubAgentReasoningEffort>();
-    const allowed: TeamHubAgentReasoningEffort[] = [];
-    for (const entry of rawAllowed) {
-      if (
-        typeof entry === "string" &&
-        entry.trim() &&
-        !seenAllowed.has(entry)
-      ) {
-        seenAllowed.add(entry);
-        allowed.push(entry);
-      }
-    }
-    if (allowed.length < 2) return null;
-
-    const defaultEffort =
-      selectedModel.default_reasoning_effort &&
-      seenAllowed.has(selectedModel.default_reasoning_effort)
-        ? selectedModel.default_reasoning_effort
-        : undefined;
-    const savedRaw = registration.runtime.reasoning_effort;
-    const currentEffort =
-      savedRaw && seenAllowed.has(savedRaw)
-        ? savedRaw
-        : (defaultEffort ?? allowed[0]!);
-
-    return {
-      allowed,
-      computerId: computer.computer_id,
-      currentEffort,
-      defaultEffort,
-      modelId: selectedModel.id,
-      runtimeType,
-      workspaceGrantId: grant.grant_id,
+  // Sync portal coordinates on open, window resize, and ancestor scroll.
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const syncCoords = () => {
+      if (!triggerRef.current) return;
+      setCoords(
+        computePopoverCoords(triggerRef.current.getBoundingClientRect()),
+      );
     };
-  }, [
-    computerId,
-    computers.data?.items,
-    placement?.workspace_grant_id,
-    registration.runtime?.model,
-    registration.runtime?.reasoning_effort,
-    runtimeType,
-  ]);
+    syncCoords();
+    window.addEventListener("resize", syncCoords);
+    window.addEventListener("scroll", syncCoords, true);
+    return () => {
+      window.removeEventListener("resize", syncCoords);
+      window.removeEventListener("scroll", syncCoords, true);
+    };
+  }, [open]);
 
-  // Close on outside click or Escape key.
+  // Close on outside click or Escape key without stealing unrelated focus.
   useEffect(() => {
     if (!open) return;
     const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
       if (
-        containerRef.current &&
-        !containerRef.current.contains(event.target as Node)
+        (containerRef.current && containerRef.current.contains(target)) ||
+        (menuRef.current && menuRef.current.contains(target))
       ) {
-        setOpen(false);
+        return;
       }
+      setOpen(false);
     };
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        const shouldRestoreTrigger = isFocusInsideNodes([
+          containerRef.current,
+          menuRef.current,
+        ]);
         setOpen(false);
-        triggerRef.current?.focus();
+        if (shouldRestoreTrigger) {
+          triggerRef.current?.focus({ preventScroll: true });
+        }
       }
     };
     document.addEventListener("pointerdown", handlePointerDown);
@@ -397,26 +651,15 @@ export function ThinkingEffortPopover({
     };
   }, [open]);
 
-  // Flip horizontal alignment when left-aligned menu would exceed viewport edge.
-  useLayoutEffect(() => {
-    if (!open) return;
-    const menu = menuRef.current;
-    const trigger = triggerRef.current;
-    if (!menu || !trigger || typeof window === "undefined") return;
-    const triggerRect = trigger.getBoundingClientRect();
-    const menuWidth = menu.offsetWidth || 200;
-    const wouldOverflowRight =
-      triggerRect.left + menuWidth > window.innerWidth - 12;
-    const hasSpaceLeft = triggerRect.right - menuWidth >= 12;
-    setAlignRight(wouldOverflowRight && hasSpaceLeft);
-  }, [open]);
-
   if (!resolved) return null;
 
+  const isPending = updateEffort.isPending || externalPending;
   const optimisticEffort =
-    pendingOverride?.actorId === actorId ? pendingOverride.effort : null;
+    pendingOverride?.revisionKey === revisionKey
+      ? pendingOverride.effort
+      : null;
   const errorMessage =
-    errorState?.actorId === actorId ? errorState.message : null;
+    errorState?.revisionKey === revisionKey ? errorState.message : null;
   const activeEffort = optimisticEffort ?? resolved.currentEffort;
   const activeEffortLabel = reasoningEffortLabel(activeEffort, t);
   const triggerAriaLabel = t(m.thinkingQuickTriggerAria, {
@@ -425,42 +668,112 @@ export function ThinkingEffortPopover({
   const triggerTooltip = t(m.thinkingQuickTriggerTooltip, {
     effort: activeEffortLabel,
   });
+  const workspaceGrantInvalid = resolved.workspaceGrantId === null;
 
-  function handleChooseEffort(nextEffort: TeamHubAgentReasoningEffort) {
-    if (!resolved || busy || isPending) return;
-    setErrorState(null);
-    if (nextEffort === resolved.currentEffort) {
-      setOpen(false);
-      triggerRef.current?.focus();
+  async function handleChooseEffort(nextEffort: TeamHubAgentReasoningEffort) {
+    if (
+      !resolved ||
+      !resolved.workspaceGrantId ||
+      busy ||
+      isPending ||
+      updateInFlightRef.current
+    ) {
       return;
     }
-    setPendingOverride({ actorId, effort: nextEffort });
+    setErrorState(null);
+    if (nextEffort === activeEffort) {
+      const shouldRestoreTrigger = isFocusInsideNodes([
+        containerRef.current,
+        menuRef.current,
+      ]);
+      setOpen(false);
+      if (shouldRestoreTrigger) {
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    const previousConfirmedEffort = activeEffort;
+    const previousConfirmedRevision =
+      pendingOverride?.revisionKey === revisionKey &&
+      typeof pendingOverride.confirmedRevision === "number"
+        ? pendingOverride.confirmedRevision
+        : serverRevision;
+    const seq = requestSeqRef.current + 1;
+    requestSeqRef.current = seq;
+    const capturedRevisionKey = revisionKey;
+
+    updateInFlightRef.current = true;
+    onPendingChange?.(true);
+    setPendingOverride({
+      confirmedRevision: previousConfirmedRevision,
+      effort: nextEffort,
+      revisionKey: capturedRevisionKey,
+      seq,
+    });
+    const shouldRestoreTrigger = isFocusInsideNodes([
+      containerRef.current,
+      menuRef.current,
+    ]);
     setOpen(false);
-    onSelectRuntime(
-      {
-        runtime: agentRuntimeUpdate({
-          computerId: resolved.computerId,
-          model: resolved.modelId,
-          reasoningEffort: nextEffort,
-          runtimeType: resolved.runtimeType,
-          workspaceGrantId: resolved.workspaceGrantId,
-        }),
-      },
-      {
-        onSuccess: () => {
-          setPendingOverride(null);
-          setErrorState(null);
-        },
-        onError: (message) => {
-          setPendingOverride(null);
-          setErrorState({
-            actorId,
-            message: message.trim() || t(m.thinkingSaveFailed),
+    if (shouldRestoreTrigger) {
+      triggerRef.current?.focus({ preventScroll: true });
+    }
+
+    try {
+      const updated = await updateEffort.mutateAsync({
+        computerId: resolved.computerId,
+        expectedRevision: previousConfirmedRevision,
+        model: resolved.patchModel,
+        nextEffort,
+        runtimeType: resolved.runtimeType,
+        workspaceGrantId: resolved.workspaceGrantId,
+      });
+
+      if (
+        requestSeqRef.current === seq &&
+        latestRevisionKeyRef.current === capturedRevisionKey
+      ) {
+        const confirmedEffort = updated.runtime?.reasoning_effort ?? nextEffort;
+        setPendingOverride({
+          confirmedRevision: updated.configuration_revision,
+          effort: confirmedEffort,
+          revisionKey: capturedRevisionKey,
+          seq,
+        });
+        setErrorState(null);
+      }
+    } catch (err) {
+      if (
+        requestSeqRef.current === seq &&
+        latestRevisionKeyRef.current === capturedRevisionKey
+      ) {
+        if (previousConfirmedRevision !== serverRevision) {
+          setPendingOverride({
+            confirmedRevision: previousConfirmedRevision,
+            effort: previousConfirmedEffort,
+            revisionKey: capturedRevisionKey,
+            seq,
           });
-          setOpen(true);
-        },
-      },
-    );
+        } else {
+          setPendingOverride(null);
+        }
+        const restoredLabel = reasoningEffortLabel(previousConfirmedEffort, t);
+        const rawMessage = err instanceof Error ? err.message.trim() : "";
+        const message =
+          rawMessage ||
+          t(m.thinkingUpdateFailedRestored, { effort: restoredLabel });
+        setErrorState({ message, revisionKey: capturedRevisionKey });
+        // Surface failure non-intrusively via toast and inline popover alert;
+        // never auto-reopen the popover or steal focus from the user's current control.
+        showToast({ message, tone: "danger" });
+      }
+    } finally {
+      if (requestSeqRef.current === seq) {
+        updateInFlightRef.current = false;
+        onPendingChange?.(false);
+      }
+    }
   }
 
   return (
@@ -478,12 +791,11 @@ export function ThinkingEffortPopover({
         className={cn(
           "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[9px] bg-[var(--composer-action-surface)] px-2 text-[12px] font-medium leading-none text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-ink active:scale-[0.97] motion-reduce:transition-none",
           open && "bg-[var(--composer-action-hover)] text-app-ink",
-          errorMessage && "text-app-danger",
+          (errorMessage || workspaceGrantInvalid) && "text-app-danger",
         )}
         data-effort={activeEffort}
         data-testid="thinking-effort-trigger"
         onClick={() => {
-          setErrorState(null);
           setOpen((current) => !current);
         }}
         ref={triggerRef}
@@ -502,22 +814,26 @@ export function ThinkingEffortPopover({
         <span className="whitespace-nowrap">{activeEffortLabel}</span>
       </button>
 
-      {open ? (
+      {open && coords ? (
         <ThinkingEffortMenu
           activeEffort={activeEffort}
-          alignRight={alignRight}
           allowed={resolved.allowed}
           busy={busy}
+          coords={coords}
           defaultEffort={resolved.defaultEffort}
           errorMessage={errorMessage}
           isPending={isPending}
           menuId={menuId}
           menuRef={menuRef}
-          onChooseEffort={handleChooseEffort}
+          onChooseEffort={(effort) => {
+            void handleChooseEffort(effort);
+          }}
           onOpenFullSettings={() => {
             setOpen(false);
             onOpenFullSettings();
           }}
+          triggerRef={triggerRef}
+          workspaceGrantInvalid={workspaceGrantInvalid}
         />
       ) : null}
     </div>

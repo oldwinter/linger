@@ -1,10 +1,26 @@
+export type ComposerFocusRestoreReason = "post_send" | "reply_finished";
+
+export interface ComposerFocusRestoreOptions {
+  /**
+   * Distinguishes post-send recovery (where focus may transition from the
+   * composer's own send button as it disables) from reply completion (which
+   * never steals focus from any interactive element, including inside the
+   * composer such as the resize separator handle).
+   */
+  readonly reason?: ComposerFocusRestoreReason;
+}
+
+const MOBILE_VIEWPORT_BREAKPOINT_PX = 768;
+
 const BLOCKING_OVERLAY_SELECTOR = [
   "dialog[open]",
-  '[role="dialog"][aria-modal="true"]',
-  '[role="alertdialog"][aria-modal="true"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
   '[aria-modal="true"]',
   '[role="menu"]',
   '[role="listbox"]',
+  "[data-radix-popper-content-wrapper]",
+  '[data-composer-ux-popover="open"]',
   '[data-slot="drawer"][data-state="open"]',
 ].join(", ");
 
@@ -26,8 +42,10 @@ const NON_COMPOSER_CHROME_SELECTOR = [
   "header",
   '[role="navigation"]',
   '[role="complementary"]',
+  '[role="search"]',
   "[data-sidebar]",
   "[data-panel]",
+  '[data-testid="shell-topbar"]',
 ].join(", ");
 
 const INTERACTIVE_ELEMENT_SELECTOR = [
@@ -48,21 +66,52 @@ const INTERACTIVE_ELEMENT_SELECTOR = [
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="option"]',
+  '[role="separator"]',
+  '[role="slider"]',
+  '[role="spinbutton"]',
+  '[role="textbox"]',
+  '[role="searchbox"]',
+  '[role="combobox"]',
   '[contenteditable="true"]',
   '[contenteditable=""]',
 ].join(", ");
 
+function isVisiblyActiveElement(element: Element): boolean {
+  if (!element.isConnected) return false;
+  if (element.hasAttribute("hidden")) return false;
+  if (element.getAttribute("aria-hidden") === "true") return false;
+  if (element.closest('[hidden], [aria-hidden="true"]')) return false;
+  if (element instanceof HTMLElement) {
+    if (
+      element.style.display === "none" ||
+      element.style.visibility === "hidden"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isMobileOrCoarsePointer(): boolean {
-  if (
-    typeof window === "undefined" ||
-    typeof window.matchMedia !== "function"
-  ) {
+  if (typeof window === "undefined") {
     return false;
   }
-  return (
-    window.matchMedia("(pointer: coarse)").matches ||
-    window.matchMedia("(max-width: 767px)").matches
-  );
+  if (typeof window.matchMedia === "function") {
+    if (
+      window.matchMedia("(pointer: coarse)").matches ||
+      window.matchMedia("(max-width: 767px)").matches
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof window.innerWidth === "number" &&
+    window.innerWidth > 0 &&
+    window.innerWidth < MOBILE_VIEWPORT_BREAKPOINT_PX
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function hasActiveTextSelection(): boolean {
@@ -79,25 +128,39 @@ function hasActiveTextSelection(): boolean {
 
 function hasBlockingOverlayOpen(): boolean {
   if (typeof document === "undefined") return false;
-  return document.querySelector(BLOCKING_OVERLAY_SELECTOR) !== null;
+  for (const overlay of document.querySelectorAll(BLOCKING_OVERLAY_SELECTOR)) {
+    if (isVisiblyActiveElement(overlay)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Checks whether gently returning focus to the chat composer textarea is safe
  * and non-intrusive. Never steals focus from modals, drawers, sidebars, search
  * fields, settings forms, active text selections, keyboard/AT-focused controls
- * outside the composer, or touch/mobile viewports where focusing would pop open
- * the soft keyboard.
+ * (including the composer's own resize separator handle on `reply_finished`),
+ * or touch/mobile viewports where focusing would pop open the soft keyboard.
  */
 export function canSafelyRestoreComposerFocus(
   textarea: HTMLTextAreaElement | null,
+  options?: ComposerFocusRestoreOptions,
 ): boolean {
+  const reason: ComposerFocusRestoreReason =
+    options?.reason ?? "reply_finished";
+
   if (typeof document === "undefined" || !textarea) return false;
   if (!textarea.isConnected || textarea.disabled || textarea.readOnly) {
     return false;
   }
-  if (textarea.closest("[inert]")) return false;
-  if (document.visibilityState === "hidden") return false;
+  if (textarea.closest("[inert]") || !isVisiblyActiveElement(textarea)) {
+    return false;
+  }
+  if (document.hidden || document.visibilityState === "hidden") return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) {
+    return false;
+  }
   if (isMobileOrCoarsePointer()) return false;
   if (hasBlockingOverlayOpen()) return false;
   if (hasActiveTextSelection()) return false;
@@ -116,13 +179,17 @@ export function canSafelyRestoreComposerFocus(
     return false;
   }
 
-  const composerBox = textarea.closest(".message-composer-box");
-  if (composerBox?.contains(active)) {
-    // Respect an open popover/menu trigger inside the composer toolbar.
-    if (active.getAttribute("aria-expanded") === "true") {
-      return false;
+  // Right after clicking Send, the composer's send button becomes disabled as
+  // the draft clears; moving focus smoothly back to its paired textarea is safe.
+  // Never steal from any other composer control (e.g. resize separator, menus).
+  if (reason === "post_send") {
+    const composerBox = textarea.closest(".message-composer-box");
+    if (
+      composerBox?.contains(active) &&
+      active.closest('[data-testid="composer-send-button"]') !== null
+    ) {
+      return true;
     }
-    return true;
   }
 
   // Never steal focus from another editable field, sidebar, nav, or header.
@@ -134,9 +201,12 @@ export function canSafelyRestoreComposerFocus(
     return false;
   }
 
-  // Never steal keyboard/accessibility focus from interactive controls outside
-  // the composer (e.g. message actions, approval cards, links, tabs).
-  if (active.matches(INTERACTIVE_ELEMENT_SELECTOR)) {
+  // Never steal keyboard/accessibility focus from interactive controls
+  // (including composer toolbar controls and the `role="separator"` drag handle).
+  if (
+    active.matches(INTERACTIVE_ELEMENT_SELECTOR) ||
+    active.closest(INTERACTIVE_ELEMENT_SELECTOR) !== null
+  ) {
     return false;
   }
 
@@ -150,8 +220,9 @@ export function canSafelyRestoreComposerFocus(
  */
 export function restoreComposerFocusIfSafe(
   textarea: HTMLTextAreaElement | null,
+  options?: ComposerFocusRestoreOptions,
 ): boolean {
-  if (!canSafelyRestoreComposerFocus(textarea) || !textarea) {
+  if (!canSafelyRestoreComposerFocus(textarea, options) || !textarea) {
     return false;
   }
   if (document.activeElement !== textarea) {

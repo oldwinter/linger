@@ -16,6 +16,13 @@ describe("math-detection currency and code safety", () => {
     "Inline code `$E = mc^2$` stays literal",
     "```tex\n$$\\int_0^\\infty e^{-x^2}\\,dx$$\n```",
     "~~~\n$a + b = c$\n~~~",
+    "    echo $$ && echo $$\n    echo $HOME",
+    "\techo $$ && echo $$\n\techo $USER",
+    "> ```sh\n> echo $$ && echo $$\n> echo $HOME\n> ```",
+    "> > ~~~bash\n> > echo $a + $b = $$\n> > ~~~",
+    ">     echo $$ && echo $$\n>     echo $HOME",
+    "- Item\n\n  ```sh\n  echo $$ && echo $$\n  ```",
+    "- ```sh\n  echo $$ && echo $$\n  ```",
     "Escaped \\$x\\$ stays literal",
     "Unclosed $$\\int_0^\\infty",
     "Empty $$$$ and $   $",
@@ -30,6 +37,7 @@ describe("math-detection currency and code safety", () => {
     "Block math:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$",
     "Single-line display $$a^2 + b^2 = c^2$$",
     "Mixed currency $5 and $10 with formula $E = mc^2$.",
+    "1. First item\n\n    $E = mc^2$",
   ])("detects genuine math in: %s", (input) => {
     expect(containsMathSyntax(input)).toBe(true);
   });
@@ -43,30 +51,75 @@ describe("math-detection currency and code safety", () => {
       "Plan costs \\$5 and \\$10 (USD \\$20), while $E = mc^2$ holds.",
     );
   });
+
+  it("never rewrites or escapes dollars inside 4-space indented or blockquote-fenced code blocks when mixed with real math", () => {
+    const body = [
+      "Formula $E = mc^2$ and price $5:",
+      "",
+      "    echo $HOME && echo $$",
+      "    echo $USER",
+      "",
+      "> ```sh",
+      "> echo $HOME && echo $$",
+      "> ```",
+    ].join("\n");
+
+    const result = analyzeMathMarkdown(body);
+    expect(result.hasMath).toBe(true);
+    expect(result.preparedMarkdown).toContain(
+      "Formula $E = mc^2$ and price \\$5:",
+    );
+    expect(result.preparedMarkdown).toContain("    echo $HOME && echo $$");
+    expect(result.preparedMarkdown).toContain("    echo $USER");
+    expect(result.preparedMarkdown).toContain("> echo $HOME && echo $$");
+    expect(result.preparedMarkdown).not.toContain("\\$HOME");
+    expect(result.preparedMarkdown).not.toContain("\\$USER");
+  });
+
+  it("normalizes standalone single-line $$...$$ into block display math while leaving mid-sentence $$...$$ inline", () => {
+    const standalone = analyzeMathMarkdown(
+      "Intro:\n$$\\mathcal{L}(\\theta) = \\sum_{i=1}^N y_i$$\nAfter",
+    );
+    expect(standalone.hasMath).toBe(true);
+    expect(standalone.preparedMarkdown).toBe(
+      "Intro:\n$$\n\\mathcal{L}(\\theta) = \\sum_{i=1}^N y_i\n$$\nAfter",
+    );
+
+    const quotedStandalone = analyzeMathMarkdown("> $$a^2 + b^2 = c^2$$");
+    expect(quotedStandalone.preparedMarkdown).toBe(
+      "> $$\n> a^2 + b^2 = c^2\n> $$",
+    );
+
+    const midSentence = analyzeMathMarkdown("Inline $$a + b$$ here.");
+    expect(midSentence.preparedMarkdown).toBe("Inline $$a + b$$ here.");
+  });
 });
 
 describe("MessageMarkdown offline lazy KaTeX rendering", () => {
-  it("does not mount the lazy KaTeX renderer for plain text or currency-only messages", () => {
-    const { container } = render(
-      <MessageMarkdown
-        authorKind="agent"
-        body="Starter plan is $5 and Pro plan is $10 (USD $20)."
-      />,
-    );
-
-    expect(container.querySelector('[data-math-rendered="true"]')).toBeNull();
-    expect(container.querySelector(".katex")).toBeNull();
-    expect(container).toHaveTextContent(
+  it("does not mount the lazy KaTeX renderer for plain text, currency-only, indented code, or blockquote fenced code", () => {
+    const samples = [
       "Starter plan is $5 and Pro plan is $10 (USD $20).",
-    );
+      "    echo $$ && echo $$\n    echo $HOME",
+      "> ```sh\n> echo $$ && echo $$\n> echo $HOME\n> ```",
+    ];
+    for (const body of samples) {
+      const { container, unmount } = render(
+        <MessageMarkdown authorKind="agent" body={body} />,
+      );
+      expect(container.querySelector('[data-math-rendered="true"]')).toBeNull();
+      expect(container.querySelector(".katex")).toBeNull();
+      unmount();
+    }
   });
 
-  it("renders inline and block LaTeX equations with KaTeX while preserving nearby currency amounts", async () => {
+  it("renders inline and block LaTeX equations with KaTeX while preserving nearby currency amounts and verbatim indented code", async () => {
     const { container } = render(
       <MessageMarkdown
         authorKind="agent"
         body={[
           "Energy is $E = mc^2$, and tickets cost $5 and $10.",
+          "",
+          "    echo $HOME && echo $$",
           "",
           "$$",
           "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
@@ -84,13 +137,39 @@ describe("MessageMarkdown offline lazy KaTeX rendering", () => {
     const scope = container.querySelector('[data-math-rendered="true"]');
     expect(scope?.className).toContain("[&_.katex-display]:overflow-x-auto");
     expect(container).toHaveTextContent("and tickets cost $5 and $10.");
+    const codeText = container.querySelector("pre code")?.textContent ?? "";
+    expect(codeText).toContain("echo $HOME && echo $$");
+    expect(codeText).not.toContain("\\$HOME");
   });
 
-  it("degrades invalid LaTeX gracefully without crashing", async () => {
+  it("renders standalone single-line $$...$$ inside a horizontally scrollable .katex-display container", async () => {
     const { container } = render(
       <MessageMarkdown
         authorKind="agent"
-        body={"Broken inline $\\nonexistentmacro{x}$ and block $$\\frac{1}{$$"}
+        body={[
+          "Loss function:",
+          "$$\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} y_i \\log \\hat{y}_i(\\theta) + (1-y_i)\\log(1-\\hat{y}_i(\\theta))$$",
+          "End.",
+        ].join("\n")}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelector(".katex-display")).not.toBeNull(),
+    );
+    const scope = container.querySelector('[data-math-rendered="true"]');
+    expect(scope?.className).toContain("[&_.katex-display]:overflow-x-auto");
+  });
+
+  it("degrades invalid LaTeX and macro-expansion DoS bombs gracefully without crashing", async () => {
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="agent"
+        body={[
+          "Broken inline $\\nonexistentmacro{x}$ and block $$\\frac{1}{$$",
+          "",
+          "Macro bomb: $\\def\\x{\\x\\x}\\x$",
+        ].join("\n")}
       />,
     );
 

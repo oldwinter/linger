@@ -556,7 +556,9 @@ function useMessageComposer(
     if (draft.submitting || !restoreFocusAfterSendRef.current) return;
     restoreFocusAfterSendRef.current = false;
     if (chatComposer && !disabled && !voice.voiceMode.entered && !submitLabel) {
-      restoreComposerFocusIfSafe(draft.textareaRef.current);
+      restoreComposerFocusIfSafe(draft.textareaRef.current, {
+        reason: "post_send",
+      });
     }
   }, [
     chatComposer,
@@ -566,12 +568,22 @@ function useMessageComposer(
     submitLabel,
     voice.voiceMode.entered,
   ]);
-  const prevAgentWorkingRef = useRef(agentWorking);
+  const focusScopeKey = historyScope
+    ? `${historyScope.accountId}:${historyScope.tenantId}:${historyScope.roomId}:${historyScope.threadId ?? ""}`
+    : "";
+  const prevReplyFocusStateRef = useRef({
+    scopeKey: focusScopeKey,
+    working: agentWorking,
+  });
   useEffect(() => {
-    const wasWorking = prevAgentWorkingRef.current;
-    prevAgentWorkingRef.current = agentWorking;
+    const prev = prevReplyFocusStateRef.current;
+    prevReplyFocusStateRef.current = {
+      scopeKey: focusScopeKey,
+      working: agentWorking,
+    };
     if (
-      wasWorking &&
+      prev.scopeKey === focusScopeKey &&
+      prev.working &&
       !agentWorking &&
       chatComposer &&
       !disabled &&
@@ -579,7 +591,9 @@ function useMessageComposer(
       !voice.voiceMode.entered &&
       !submitLabel
     ) {
-      restoreComposerFocusIfSafe(draft.textareaRef.current);
+      restoreComposerFocusIfSafe(draft.textareaRef.current, {
+        reason: "reply_finished",
+      });
     }
   }, [
     agentWorking,
@@ -587,6 +601,7 @@ function useMessageComposer(
     disabled,
     draft.submitting,
     draft.textareaRef,
+    focusScopeKey,
     submitLabel,
     voice.voiceMode.entered,
   ]);
@@ -852,7 +867,7 @@ function MessageComposerView({
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
-        {controller.resizeEnabled ? (
+        {controller.resize.canResize ? (
           <ComposerResizeHandle resize={controller.resize} />
         ) : null}
         {voiceModeTarget && voiceMaterialRows ? (

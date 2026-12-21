@@ -6,17 +6,49 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import { MessageComposer } from "../message-composer";
 import {
   clearChatUxPreferences,
   MIN_COMPOSER_RESIZE_HEIGHT,
   readComposerCustomHeight,
+  writeComposerCustomHeight,
 } from "./chat-ux-preferences";
 import { canSafelyRestoreComposerFocus } from "./composer-focus-guard";
 
+function mockDesktopEnvironment() {
+  defineGlobalProperty(window, "innerWidth", {
+    configurable: true,
+    value: 1280,
+  });
+  defineGlobalProperty(window, "innerHeight", {
+    configurable: true,
+    value: 900,
+  });
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  defineGlobalProperty(window, "matchMedia", {
+    configurable: true,
+    value: vi.fn(() => ({
+      addEventListener: vi.fn(),
+      addListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      matches: false,
+      media: "",
+      onchange: null,
+      removeEventListener: vi.fn(),
+      removeListener: vi.fn(),
+    })),
+  });
+}
+
 describe("composer non-intrusive focus retention and top drag resize", () => {
+  beforeEach(() => {
+    mockDesktopEnvironment();
+  });
+
   afterEach(() => {
     cleanup();
     clearChatUxPreferences();
@@ -24,7 +56,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     vi.restoreAllMocks();
   });
 
-  it("gently restores focus after sending and after an active reply completes when focus is on body or composer", async () => {
+  it("gently restores focus after sending and after an active reply completes when focus is on body or send button", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     const view = render(
       <MessageComposer
@@ -49,6 +81,98 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     view.rerender(<MessageComposer agentWorking onSend={onSend} />);
     view.rerender(<MessageComposer agentWorking={false} onSend={onSend} />);
     await waitFor(() => expect(document.activeElement).toBe(textarea));
+  });
+
+  it("never steals focus from the keyboard resize separator handle or composer buttons when a reply finishes", () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const view = render(
+      <MessageComposer
+        agentWorking
+        onSend={onSend}
+        toolbarAddon={
+          <button data-testid="toolbar-helper-btn" type="button">
+            Helper
+          </button>
+        }
+      />,
+    );
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    const handle = screen.getByTestId("composer-resize-handle");
+    const toolbarBtn = screen.getByTestId("toolbar-helper-btn");
+
+    // 1. Keyboard focus on role="separator" resize handle stays untouched on reply_finished.
+    handle.focus();
+    expect(document.activeElement).toBe(handle);
+    expect(
+      canSafelyRestoreComposerFocus(textarea, { reason: "reply_finished" }),
+    ).toBe(false);
+    expect(
+      canSafelyRestoreComposerFocus(textarea, { reason: "post_send" }),
+    ).toBe(false);
+
+    view.rerender(
+      <MessageComposer
+        agentWorking={false}
+        onSend={onSend}
+        toolbarAddon={
+          <button data-testid="toolbar-helper-btn" type="button">
+            Helper
+          </button>
+        }
+      />,
+    );
+    expect(document.activeElement).toBe(handle);
+
+    // 2. Focus on another composer toolbar button is also preserved when reply finishes.
+    view.rerender(
+      <MessageComposer
+        agentWorking
+        onSend={onSend}
+        toolbarAddon={
+          <button data-testid="toolbar-helper-btn" type="button">
+            Helper
+          </button>
+        }
+      />,
+    );
+    toolbarBtn.focus();
+    view.rerender(
+      <MessageComposer
+        agentWorking={false}
+        onSend={onSend}
+        toolbarAddon={
+          <button data-testid="toolbar-helper-btn" type="button">
+            Helper
+          </button>
+        }
+      />,
+    );
+    expect(document.activeElement).toBe(toolbarBtn);
+  });
+
+  it("never steals focus on room switch even if the previous room was working", () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    const scopeA = { accountId: "a1", roomId: "room-a", tenantId: "t1" };
+    const scopeB = { accountId: "a1", roomId: "room-b", tenantId: "t1" };
+    const view = render(
+      <MessageComposer agentWorking historyScope={scopeA} onSend={onSend} />,
+    );
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    textarea.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    view.rerender(
+      <MessageComposer
+        agentWorking={false}
+        historyScope={scopeB}
+        onSend={onSend}
+      />,
+    );
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("never steals focus when a modal dialog, external input, text selection, or coarse mobile pointer is active", () => {
@@ -99,6 +223,11 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
     vi.restoreAllMocks();
 
+    // 3b. Unfocused browser window blocks focus restoration.
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+
     // 4. Coarse pointer / mobile viewport blocks soft keyboard pop-up.
     vi.spyOn(window, "matchMedia").mockImplementation(
       (query) =>
@@ -116,8 +245,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(canSafelyRestoreComposerFocus(textarea)).toBe(false);
   });
 
-  it("supports top-edge pointer drag resize, persistence, keyboard adjustment, and double-click auto reset", () => {
-    vi.spyOn(window, "innerHeight", "get").mockReturnValue(900);
+  it("supports top-edge pointer drag resize, lostpointercapture cleanup, persistence, keyboard adjustment, and double-click auto reset", () => {
     render(<MessageComposer onSend={vi.fn()} />);
 
     const textarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
@@ -136,6 +264,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
         button: 0,
         clientY: 500,
         pointerId: 1,
+        pointerType: "mouse",
       });
       fireEvent.pointerMove(handle, {
         clientY: 360,
@@ -151,10 +280,36 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(textarea.style.height).toBe("220px");
     expect(handle).toHaveAttribute("data-custom-height", "true");
 
-    // Keyboard ArrowUp increases by 24px (220 -> 244).
+    // lostpointercapture mid-drag cleanly clears dragging state and restores transition.
+    act(() => {
+      fireEvent.pointerDown(handle, {
+        button: 0,
+        clientY: 500,
+        pointerId: 9,
+        pointerType: "mouse",
+      });
+      fireEvent.pointerMove(handle, {
+        clientY: 420,
+        pointerId: 9,
+      });
+    });
+    expect(handle).toHaveAttribute("data-dragging", "true");
+    expect(textarea.style.transition).toBe("none");
+
+    // W3C Pointer Events spec: `lostpointercapture` bubbles.
+    act(() => {
+      const evt = new Event("lostpointercapture", { bubbles: true });
+      Object.defineProperty(evt, "pointerId", { value: 9 });
+      fireEvent(handle, evt);
+    });
+    expect(handle).not.toHaveAttribute("data-dragging");
+    expect(textarea.style.transition).toBe("");
+    expect(readComposerCustomHeight()).toBe(160);
+
+    // Keyboard ArrowUp increases by 24px (160 -> 184).
     fireEvent.keyDown(handle, { key: "ArrowUp" });
-    expect(readComposerCustomHeight()).toBe(244);
-    expect(textarea.style.height).toBe("244px");
+    expect(readComposerCustomHeight()).toBe(184);
+    expect(textarea.style.height).toBe("184px");
 
     // Clamps to 55% of viewport (495px) when dragged far upward.
     act(() => {
@@ -162,6 +317,7 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
         button: 0,
         clientY: 500,
         pointerId: 2,
+        pointerType: "mouse",
       });
       fireEvent.pointerMove(handle, {
         clientY: -300,
@@ -185,6 +341,55 @@ describe("composer non-intrusive focus retention and top drag resize", () => {
     expect(readComposerCustomHeight()).toBe(MIN_COMPOSER_RESIZE_HEIGHT);
     fireEvent.keyDown(handle, { key: "Home" });
     expect(readComposerCustomHeight()).toBeNull();
+  });
+
+  it("does not mount the drag resize handle or apply desktop custom height on coarse touch or narrow mobile viewports", () => {
+    writeComposerCustomHeight(260);
+
+    // 1. Coarse pointer device (e.g. tablet/phone).
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches: query.includes("pointer: coarse"),
+        media: query,
+        onchange: null,
+        removeEventListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    });
+    const first = render(<MessageComposer onSend={vi.fn()} />);
+    expect(screen.queryByTestId("composer-resize-handle")).toBeNull();
+    const firstTextarea = screen.getByRole<HTMLTextAreaElement>("textbox", {
+      name: "Message Room",
+    });
+    expect(firstTextarea.style.height).toBe("");
+    first.unmount();
+
+    // 2. Narrow mobile viewport (375px) even with fine pointer.
+    defineGlobalProperty(window, "innerWidth", {
+      configurable: true,
+      value: 375,
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        addEventListener: vi.fn(),
+        addListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+        matches: query.includes("max-width: 767px"),
+        media: query,
+        onchange: null,
+        removeEventListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    });
+    render(<MessageComposer onSend={vi.fn()} />);
+    expect(screen.queryByTestId("composer-resize-handle")).toBeNull();
   });
 
   it("omits the resize handle on custom inline/confirm composers", () => {

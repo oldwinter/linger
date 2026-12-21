@@ -18,6 +18,28 @@ import {
 
 const KEYBOARD_STEP_PX = 24;
 const DRAG_COMMIT_THRESHOLD_PX = 3;
+const NARROW_VIEWPORT_MAX_WIDTH_PX = 767;
+
+function isTouchOrNarrowViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") {
+    if (
+      window.matchMedia("(pointer: coarse)").matches ||
+      window.matchMedia(`(max-width: ${NARROW_VIEWPORT_MAX_WIDTH_PX}px)`)
+        .matches
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof window.innerWidth === "number" &&
+    window.innerWidth > 0 &&
+    window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export interface UseComposerResizeInput {
   readonly enabled: boolean;
@@ -26,6 +48,8 @@ export interface UseComposerResizeInput {
 }
 
 export interface ComposerResizeState {
+  /** False on touch/coarse-pointer or narrow mobile viewports so no drag intercept zone mounts. */
+  readonly canResize: boolean;
   readonly customHeight: number | null;
   readonly isDragging: boolean;
   readonly maxHeight: number;
@@ -41,6 +65,9 @@ export interface ComposerResizeState {
     readonly "data-testid": "composer-resize-handle";
     readonly onDoubleClick: () => void;
     readonly onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+    readonly onLostPointerCapture: (
+      event: PointerEvent<HTMLDivElement>,
+    ) => void;
     readonly onPointerCancel: (event: PointerEvent<HTMLDivElement>) => void;
     readonly onPointerDown: (event: PointerEvent<HTMLDivElement>) => void;
     readonly onPointerMove: (event: PointerEvent<HTMLDivElement>) => void;
@@ -51,8 +78,9 @@ export interface ComposerResizeState {
 }
 
 /**
- * Manages pointer drag, keyboard adjustments, double-click reset, and browser
- * persistence for the chat composer's top-edge height handle.
+ * Manages pointer drag (with `lostpointercapture` cleanup), keyboard stepping,
+ * double-click reset, and browser persistence for the chat composer's top-edge
+ * height handle. Automatically disables itself on touch / narrow viewports.
  */
 export function useComposerResize({
   enabled,
@@ -60,11 +88,14 @@ export function useComposerResize({
   textareaRef,
 }: UseComposerResizeInput): ComposerResizeState {
   const storedHeight = useComposerCustomHeight();
+  const [touchOrNarrow, setTouchOrNarrow] = useState(isTouchOrNarrowViewport);
   const [viewportMaxHeight, setViewportMaxHeight] = useState(() =>
     computeMaxComposerHeight(),
   );
   const [dragHeight, setDragHeight] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  const canResize = enabled && !touchOrNarrow;
 
   const dragSessionRef = useRef<{
     latestHeight: number;
@@ -76,14 +107,47 @@ export function useComposerResize({
 
   useEffect(() => {
     if (!enabled || typeof window === "undefined") return;
-    const handleResize = () => {
+    const syncViewport = () => {
+      setTouchOrNarrow(isTouchOrNarrowViewport());
       setViewportMaxHeight(computeMaxComposerHeight());
     };
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    const coarseQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(pointer: coarse)")
+        : null;
+    const narrowQuery =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(`(max-width: ${NARROW_VIEWPORT_MAX_WIDTH_PX}px)`)
+        : null;
+    coarseQuery?.addEventListener?.("change", syncViewport);
+    narrowQuery?.addEventListener?.("change", syncViewport);
+    return () => {
+      window.removeEventListener("resize", syncViewport);
+      coarseQuery?.removeEventListener?.("change", syncViewport);
+      narrowQuery?.removeEventListener?.("change", syncViewport);
+    };
   }, [enabled]);
 
-  const effectiveCustomHeight = !enabled
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (!canResize) {
+      dragSessionRef.current = null;
+      if (textarea) {
+        textarea.style.transition = "";
+      }
+    }
+    return () => {
+      dragSessionRef.current = null;
+      if (textarea) {
+        textarea.style.transition = "";
+      }
+    };
+  }, [canResize, textareaRef]);
+
+  const activeDragging = canResize && isDragging;
+  const effectiveCustomHeight = !canResize
     ? null
     : dragHeight !== null
       ? clampComposerCustomHeight(dragHeight)
@@ -107,8 +171,12 @@ export function useComposerResize({
       const session = dragSessionRef.current;
       if (!session || session.pointerId !== event.pointerId) return;
       dragSessionRef.current = null;
-      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
+      try {
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore browsers or test environments without active pointer capture.
       }
       const textarea = textareaRef.current;
       if (textarea) {
@@ -127,7 +195,8 @@ export function useComposerResize({
 
   const onPointerDown = useCallback(
     (event: PointerEvent<HTMLDivElement>) => {
-      if (!enabled || event.button !== 0) return;
+      if (!canResize || event.pointerType === "touch") return;
+      if (event.pointerType !== "pen" && event.button !== 0) return;
       const textarea = textareaRef.current;
       if (!textarea) return;
       event.preventDefault();
@@ -146,11 +215,15 @@ export function useComposerResize({
         startHeight,
         startY: event.clientY,
       };
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore environments without Pointer Capture support.
+      }
       textarea.style.transition = "none";
       setIsDragging(true);
     },
-    [enabled, textareaRef],
+    [canResize, textareaRef],
   );
 
   const onPointerMove = useCallback(
@@ -193,9 +266,16 @@ export function useComposerResize({
     [finishDrag],
   );
 
+  const onLostPointerCapture = useCallback(
+    (event: PointerEvent<HTMLDivElement>) => {
+      finishDrag(event, true);
+    },
+    [finishDrag],
+  );
+
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
-      if (!enabled) return;
+      if (!canResize) return;
       const textarea = textareaRef.current;
       const current =
         effectiveCustomHeight ??
@@ -227,10 +307,11 @@ export function useComposerResize({
         resetHeight();
       }
     },
-    [effectiveCustomHeight, enabled, resetHeight, textareaRef],
+    [canResize, effectiveCustomHeight, resetHeight, textareaRef],
   );
 
   return {
+    canResize,
     customHeight: effectiveCustomHeight,
     handleProps: {
       "aria-orientation": "horizontal",
@@ -240,10 +321,11 @@ export function useComposerResize({
       ...(effectiveCustomHeight !== null
         ? { "data-custom-height": "true" as const }
         : {}),
-      ...(isDragging ? { "data-dragging": "true" as const } : {}),
+      ...(activeDragging ? { "data-dragging": "true" as const } : {}),
       "data-testid": "composer-resize-handle",
       onDoubleClick: resetHeight,
       onKeyDown,
+      onLostPointerCapture,
       onPointerCancel,
       onPointerDown,
       onPointerMove,
@@ -251,7 +333,7 @@ export function useComposerResize({
       role: "separator",
       tabIndex: 0,
     },
-    isDragging,
+    isDragging: activeDragging,
     maxHeight: viewportMaxHeight,
     minHeight: MIN_COMPOSER_RESIZE_HEIGHT,
     resetHeight,

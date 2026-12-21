@@ -64,6 +64,7 @@ function RuntimeSettingsEntry({
   const t = useT();
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [quickEffortPending, setQuickEffortPending] = useState(false);
   const effort = registration.runtime?.reasoning_effort;
   const { engineBadge, label, tooltip } = useResolvedAgentModelDisplay(
     client,
@@ -207,26 +208,17 @@ function RuntimeSettingsEntry({
       <ThinkingEffortPopover
         busy={busy}
         client={client}
-        isPending={update.isPending}
+        externalPending={update.isPending}
         onOpenFullSettings={() => {
           update.reset();
           preloadDialog();
           setOpen(true);
         }}
-        onSelectRuntime={(input, callbacks) => {
-          if (updateInFlightRef.current) return;
-          updateInFlightRef.current = true;
-          update.mutate(input, {
-            onError: (err) => {
-              callbacks.onError(err instanceof Error ? err.message : "");
-            },
-            onSuccess: () => {
-              callbacks.onSuccess();
-            },
-          });
-        }}
+        onPendingChange={setQuickEffortPending}
         registration={registration}
+        roomId={roomId}
         tenantId={tenantId}
+        updateInFlightRef={updateInFlightRef}
       />
       {registration.runtime?.placement?.type === "local" ? (
         <Suspense fallback={null}>
@@ -244,7 +236,7 @@ function RuntimeSettingsEntry({
             registration={registration}
             tenantId={tenantId}
             busy={busy}
-            isPending={update.isPending}
+            isPending={update.isPending || quickEffortPending}
             error={update.error?.message}
             onClose={() => {
               if (!update.isPending) setOpen(false);

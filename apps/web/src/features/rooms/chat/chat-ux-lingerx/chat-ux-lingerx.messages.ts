@@ -13,7 +13,11 @@ export const chatUxMessages = defineMessages("chatUxLingerx", {
   thinkingDefaultBadge: "Default",
   thinkingSaving: "Updating thinking depth…",
   thinkingSaveFailed: "Could not update thinking depth.",
+  thinkingUpdateFailedRestored:
+    "Could not update thinking depth. Restored to {effort}.",
   thinkingBusyHint: "Wait for this Agent to finish before changing depth.",
+  thinkingWorkspaceGrantInvalidHint:
+    "Workspace access expired or changed. Re-authorize in full settings before changing thinking depth.",
   thinkingOpenFullSettings: "All runtime settings…",
 
   // Streaming scroll preference
@@ -22,6 +26,13 @@ export const chatUxMessages = defineMessages("chatUxLingerx", {
     "Choose whether streaming replies pull to the bottom or keep your sent message at the top.",
   streamingScrollFollowBottom: "Follow bottom",
   streamingScrollStayAtPrompt: "Stay at prompt",
+  streamingScrollFollowBottomShort: "Follow",
+  streamingScrollStayAtPromptShort: "Stay at top",
+  streamingScrollToggleAria:
+    "Streaming reply scroll: {current}. Click to switch to {next}.",
+  streamingScrollToggleTooltip:
+    "Streaming reply scroll: {current} (click to switch to {next})",
+  streamingScrollSwitchedToast: "Switched streaming reply scroll to {mode}.",
 
   // Composer top-edge resize handle
   resizeComposerAria: "Resize message input height",

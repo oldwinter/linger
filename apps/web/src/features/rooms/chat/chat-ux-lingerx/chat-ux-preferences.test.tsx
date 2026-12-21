@@ -2,7 +2,9 @@ import { QueryClient } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { clearLocalAuthenticatedState } from "@/features/auth/local-authenticated-state";
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import { useRoomTimelineScroll } from "../use-room-timeline-scroll";
 import {
@@ -16,10 +18,12 @@ import {
   writeStreamingScrollMode,
 } from "./chat-ux-preferences";
 import { ChatUxSettingsRow } from "./chat-ux-settings-row";
+import { StreamingScrollToggle } from "./streaming-scroll-toggle";
 
 describe("chat-ux-preferences and streaming scroll mode", () => {
   afterEach(() => {
     cleanup();
+    clearToasts();
     clearChatUxPreferences();
     localStorage.clear();
     vi.restoreAllMocks();
@@ -58,34 +62,56 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
     expect(readComposerCustomHeight()).toBeNull();
   });
 
-  it("switches streaming scroll mode via ChatUxSettingsRow", async () => {
-    render(<ChatUxSettingsRow />);
+  it("switches streaming scroll mode via ChatUxSettingsRow and in-chat StreamingScrollToggle", async () => {
+    defineGlobalProperty(window, "matchMedia", {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        matches: query.includes("pointer: coarse"),
+      })),
+    });
+
+    render(
+      <div>
+        <ChatUxSettingsRow />
+        <StreamingScrollToggle />
+      </div>,
+    );
     const select = screen.getByRole("combobox", {
       name: "Streaming reply scroll",
     });
+    const toggle = screen.getByTestId("streaming-scroll-mode-toggle");
     expect(select).toHaveTextContent("Follow bottom");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
     fireEvent.click(select);
     fireEvent.click(
       await screen.findByRole("option", { name: "Stay at prompt" }),
     );
     expect(readStreamingScrollMode()).toBe("stay_at_prompt");
     expect(select).toHaveTextContent("Stay at prompt");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).toHaveAttribute("data-scroll-mode", "stay_at_prompt");
 
-    fireEvent.click(select);
-    fireEvent.click(
-      await screen.findByRole("option", { name: "Follow bottom" }),
-    );
+    // In-chat toggle switches back to follow_bottom and syncs Settings.
+    fireEvent.click(toggle);
     expect(readStreamingScrollMode()).toBe("follow_bottom");
     expect(select).toHaveTextContent("Follow bottom");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(
+      getToastsSnapshot().some((toast) =>
+        toast.message.includes("Follow bottom"),
+      ),
+    ).toBe(true);
   });
 
-  it("keeps the sent prompt anchored at the top during streaming in stay_at_prompt mode while Jump to latest works normally", () => {
+  it("anchors only the newly sent prompt ID, disarms on history jump during streaming, and resumes follow when switching back to follow_bottom", () => {
     writeStreamingScrollMode("stay_at_prompt");
 
     const layout = {
       clientHeight: 400,
-      promptTop: 800,
-      scrollHeight: 1000,
+      oldOwnTop: 120,
+      promptTop: 900,
+      scrollHeight: 1100,
     };
     vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(
       () => layout.clientHeight,
@@ -98,26 +124,42 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
         if (this.getAttribute("data-testid") === "timeline") {
           return new DOMRect(0, 0, 700, layout.clientHeight);
         }
-        if (this.getAttribute("data-current-actor") === "true") {
-          const timeline = this.closest('[data-testid="timeline"]');
-          const scrollTop = timeline?.scrollTop ?? 0;
+        const id = this.getAttribute("data-message-id");
+        const timeline = this.closest('[data-testid="timeline"]');
+        const scrollTop = timeline?.scrollTop ?? 0;
+        if (id === "m-old-own") {
+          return new DOMRect(0, layout.oldOwnTop - scrollTop, 600, 60);
+        }
+        if (id === "m-prompt" || id === "m-prompt-2") {
           return new DOMRect(0, layout.promptTop - scrollTop, 600, 60);
         }
         return new DOMRect(0, 0, 600, 60);
       },
     );
+    const scrollIntoViewMock = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement) {
+        const timeline = this.closest('[data-testid="timeline"]');
+        if (timeline && this.getAttribute("data-message-id") === "m-old-own") {
+          timeline.scrollTop = 100;
+        }
+      });
 
     function Harness({
       hasNewPrompt,
+      hasSecondPrompt = false,
+      linkedMessageId = null,
       progressVersion,
     }: {
       hasNewPrompt: boolean;
+      hasSecondPrompt?: boolean;
+      linkedMessageId?: string | null;
       progressVersion: string;
     }) {
       const scroll = useRoomTimelineScroll({
-        firstMessageId: "m-0",
-        linkedMessageId: null,
-        messageCount: hasNewPrompt ? 5 : 4,
+        firstMessageId: "m-old-own",
+        linkedMessageId,
+        messageCount: hasSecondPrompt ? 6 : hasNewPrompt ? 5 : 4,
         pendingMessageCount: progressVersion ? 1 : 0,
         progressVersion,
       });
@@ -138,10 +180,17 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
             }
             ref={scroll.timelineRef}
           >
-            <div data-message-id="m-0">Old</div>
+            <div data-current-actor="true" data-message-id="m-old-own">
+              Earlier own prompt
+            </div>
             {hasNewPrompt ? (
               <div data-current-actor="true" data-message-id="m-prompt">
-                Prompt
+                New prompt
+              </div>
+            ) : null}
+            {hasSecondPrompt ? (
+              <div data-current-actor="true" data-message-id="m-prompt-2">
+                Second prompt
               </div>
             ) : null}
             {progressVersion ? (
@@ -156,31 +205,75 @@ describe("chat-ux-preferences and streaming scroll mode", () => {
 
     const view = render(<Harness hasNewPrompt={false} progressVersion="" />);
     const timeline = screen.getByTestId("timeline");
+    const scrollBeforeSend = timeline.scrollTop;
 
-    // User sends a prompt and streaming starts expanding below it.
+    // 1) Clicking Send before the new prompt row mounts must NOT snap back to m-old-own!
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    layout.scrollHeight = 1060;
-    view.rerender(<Harness hasNewPrompt progressVersion="chunk-1" />);
-    // Not enough content below prompt yet: maxScrollTop = 660 < promptTop - 16 (784).
-    expect(timeline.scrollTop).toBe(660);
+    expect(timeline.scrollTop).toBe(scrollBeforeSend);
 
-    // Reply grows much longer (scrollHeight = 2000, maxScrollTop = 1600):
-    // scrollTop stops cleanly at promptTop - 16 = 784 instead of pulling to 1600!
+    // Once the newly sent prompt mounts and reply grows, it anchors specifically to m-prompt (900 - 24 = 876).
+    layout.scrollHeight = 1160;
+    view.rerender(<Harness hasNewPrompt progressVersion="chunk-1" />);
+    expect(timeline.scrollTop).toBe(760);
+
     layout.scrollHeight = 2000;
     view.rerender(<Harness hasNewPrompt progressVersion="chunk-2" />);
-    expect(timeline.scrollTop).toBe(784);
+    expect(timeline.scrollTop).toBe(876);
     expect(
       screen.getByRole("button", { name: "Jump to latest" }),
     ).toBeVisible();
 
-    // More streaming chunks arrive -> stays parked at 784.
-    layout.scrollHeight = 2600;
-    view.rerender(<Harness hasNewPrompt progressVersion="chunk-3" />);
-    expect(timeline.scrollTop).toBe(784);
+    // 2) Explicitly jumping to history mid-stream disarms the prompt anchor;
+    //    subsequent streaming chunks must NOT yank the viewport back to 876!
+    view.rerender(
+      <Harness
+        hasNewPrompt
+        linkedMessageId="m-old-own"
+        progressVersion="chunk-2"
+      />,
+    );
+    expect(scrollIntoViewMock).toHaveBeenCalled();
+    expect(timeline.scrollTop).toBe(100);
 
-    // Explicit Jump to latest still works and jumps to the bottom.
-    fireEvent.click(screen.getByRole("button", { name: "Jump to latest" }));
-    expect(timeline.scrollTop).toBe(2600);
+    layout.scrollHeight = 2600;
+    view.rerender(
+      <Harness
+        hasNewPrompt
+        linkedMessageId="m-old-own"
+        progressVersion="chunk-3"
+      />,
+    );
+    expect(timeline.scrollTop).toBe(100);
+
+    // 3) Clear history link, anchor a fresh prompt send, then switch preference
+    //    back to follow_bottom mid-stream -> must immediately resume bottom auto-follow!
+    view.rerender(
+      <Harness hasNewPrompt linkedMessageId={null} progressVersion="chunk-3" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    layout.promptTop = 2100;
+    layout.scrollHeight = 2900;
+    view.rerender(
+      <Harness
+        hasNewPrompt
+        hasSecondPrompt
+        linkedMessageId={null}
+        progressVersion="chunk-4"
+      />,
+    );
+    expect(timeline.scrollTop).toBeLessThan(2900);
+
+    writeStreamingScrollMode("follow_bottom");
+    layout.scrollHeight = 3100;
+    view.rerender(
+      <Harness
+        hasNewPrompt
+        hasSecondPrompt
+        linkedMessageId={null}
+        progressVersion="chunk-5"
+      />,
+    );
+    expect(timeline.scrollTop).toBe(3100);
     expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
   });
 });

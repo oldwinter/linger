@@ -22,6 +22,8 @@ const rehypeKatexPlugin: NonNullable<
   rehypeKatex,
   {
     errorColor: "var(--app-danger)",
+    maxExpand: 1000,
+    maxSize: 10,
     strict: false,
     throwOnError: false,
     trust: false,
