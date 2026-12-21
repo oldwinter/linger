@@ -19,6 +19,7 @@ from ..catalog_audio import (
     MODEL_ID_KOKORO_V11,
     resolve_kokoro_v11_speaker,
 )
+from ..state import assert_no_symlink_in_tree
 from ._audio_http import (
     LoopbackAudioServer,
     decode_wav_to_mono_float32,
@@ -72,7 +73,9 @@ class SherpaAudioBackend:
         self._funasr_dir = funasr_dir
         self._use_gpu = bool(use_gpu)
         self._num_threads = num_threads if num_threads > 0 else max(1, min(4, os.cpu_count() or 2))
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._asr_lock = threading.RLock()
+        self._tts_lock = threading.RLock()
         self._asr_recognizer: Any = None
         self._asr_provider = "cpu"
         self._asr_fallback_reason = ""
@@ -82,7 +85,7 @@ class SherpaAudioBackend:
         self._active_model = ""
 
     def health(self) -> Dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             loaded_models: List[str] = []
             if self._asr_recognizer is not None:
                 loaded_models.append(MODEL_ID_FUNASR_NANO)
@@ -100,11 +103,54 @@ class SherpaAudioBackend:
                 "pid": os.getpid(),
             }
 
-    def unload(self) -> None:
-        with self._lock:
-            self._asr_recognizer = None
-            self._tts_engine = None
-            self._active_model = ""
+    def load_model(self, model: str) -> Dict[str, Any]:
+        target = (model or "").strip()
+        if target == MODEL_ID_FUNASR_NANO:
+            with self._asr_lock:
+                _, prov, fallback_reason = self._ensure_funasr()
+            return {
+                "ok": True,
+                "model": MODEL_ID_FUNASR_NANO,
+                "provider": prov,
+                "effective_device": _provider_to_effective_device(prov),
+                "fallback_reason": fallback_reason,
+            }
+        if target == MODEL_ID_KOKORO_V11:
+            with self._tts_lock:
+                _, prov, fallback_reason = self._ensure_kokoro()
+            return {
+                "ok": True,
+                "model": MODEL_ID_KOKORO_V11,
+                "provider": prov,
+                "effective_device": _provider_to_effective_device(prov),
+                "fallback_reason": fallback_reason,
+            }
+        raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
+
+    def unload(self, model: str = "") -> None:
+        target = (model or "").strip()
+        if target == MODEL_ID_FUNASR_NANO:
+            with self._asr_lock:
+                with self._state_lock:
+                    self._asr_recognizer = None
+                    if self._active_model == MODEL_ID_FUNASR_NANO:
+                        self._active_model = MODEL_ID_KOKORO_V11 if self._tts_engine is not None else ""
+            return
+        if target == MODEL_ID_KOKORO_V11:
+            with self._tts_lock:
+                with self._state_lock:
+                    self._tts_engine = None
+                    if self._active_model == MODEL_ID_KOKORO_V11:
+                        self._active_model = MODEL_ID_FUNASR_NANO if self._asr_recognizer is not None else ""
+            return
+        if target:
+            raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
+        with self._asr_lock:
+            with self._tts_lock:
+                with self._state_lock:
+                    self._asr_recognizer = None
+                    self._tts_engine = None
+                    self._active_model = ""
 
     def list_voices(self, model: str = "") -> Dict[str, Any]:
         if model and model != MODEL_ID_KOKORO_V11:
@@ -123,11 +169,16 @@ class SherpaAudioBackend:
         return {"model": MODEL_ID_KOKORO_V11, "voices": voices}
 
     def _ensure_funasr(self) -> Tuple[Any, str, str]:
-        with self._lock:
-            if self._asr_recognizer is not None:
-                return self._asr_recognizer, self._asr_provider, self._asr_fallback_reason
+        with self._asr_lock:
+            with self._state_lock:
+                if self._asr_recognizer is not None:
+                    return self._asr_recognizer, self._asr_provider, self._asr_fallback_reason
             if self._funasr_dir is None or not self._funasr_dir.is_dir():
                 raise FileNotFoundError(f"FunASR Nano model directory not found: {self._funasr_dir}")
+            try:
+                assert_no_symlink_in_tree(self._funasr_dir, self._funasr_dir.parent)
+            except ValueError as exc:
+                raise FileNotFoundError(f"Unsafe FunASR Nano model path: {exc}") from exc
             encoder = self._funasr_dir / "encoder_adaptor.int8.onnx"
             llm = self._funasr_dir / "llm.int8.onnx"
             embedding = self._funasr_dir / "embedding.int8.onnx"
@@ -154,24 +205,30 @@ class SherpaAudioBackend:
                         provider=prov,
                         itn=True,
                     )
-                    self._asr_recognizer = rec
-                    self._asr_provider = prov
-                    self._asr_fallback_reason = fallback_reason if idx > 0 else (
-                        "cpu_optimal_for_int8" if (self._use_gpu and prov == "cpu") else ""
-                    )
-                    self._active_model = MODEL_ID_FUNASR_NANO
-                    return rec, self._asr_provider, self._asr_fallback_reason
+                    with self._state_lock:
+                        self._asr_recognizer = rec
+                        self._asr_provider = prov
+                        self._asr_fallback_reason = fallback_reason if idx > 0 else (
+                            "cpu_optimal_for_int8" if (self._use_gpu and prov == "cpu") else ""
+                        )
+                        self._active_model = MODEL_ID_FUNASR_NANO
+                        return rec, self._asr_provider, self._asr_fallback_reason
                 except Exception as exc:
                     last_err = exc
                     fallback_reason = "gpu_init_failed"
             raise RuntimeError(f"Failed to initialize FunASR Nano recognizer: {last_err}")
 
     def _ensure_kokoro(self) -> Tuple[Any, str, str]:
-        with self._lock:
-            if self._tts_engine is not None:
-                return self._tts_engine, self._tts_provider, self._tts_fallback_reason
+        with self._tts_lock:
+            with self._state_lock:
+                if self._tts_engine is not None:
+                    return self._tts_engine, self._tts_provider, self._tts_fallback_reason
             if self._kokoro_dir is None or not self._kokoro_dir.is_dir():
                 raise FileNotFoundError(f"Kokoro v1.1 model directory not found: {self._kokoro_dir}")
+            try:
+                assert_no_symlink_in_tree(self._kokoro_dir, self._kokoro_dir.parent)
+            except ValueError as exc:
+                raise FileNotFoundError(f"Unsafe Kokoro v1.1 model path: {exc}") from exc
 
             model_onnx = self._kokoro_dir / "model.onnx"
             voices_bin = self._kokoro_dir / "voices.bin"
@@ -219,11 +276,12 @@ class SherpaAudioBackend:
                         max_num_sentences=1,
                     )
                     engine = sherpa_onnx.OfflineTts(tts_cfg)
-                    self._tts_engine = engine
-                    self._tts_provider = prov
-                    self._tts_fallback_reason = fallback_reason if idx > 0 else ""
-                    self._active_model = MODEL_ID_KOKORO_V11
-                    return engine, self._tts_provider, self._tts_fallback_reason
+                    with self._state_lock:
+                        self._tts_engine = engine
+                        self._tts_provider = prov
+                        self._tts_fallback_reason = fallback_reason if idx > 0 else ""
+                        self._active_model = MODEL_ID_KOKORO_V11
+                        return engine, self._tts_provider, self._tts_fallback_reason
                 except Exception as exc:
                     last_err = exc
                     fallback_reason = "gpu_init_failed"
@@ -242,7 +300,7 @@ class SherpaAudioBackend:
 
         started = time.monotonic()
         samples, sample_rate, duration_s = decode_wav_to_mono_float32(wav_bytes, target_sample_rate=16000)
-        with self._lock:
+        with self._asr_lock:
             rec, prov, fallback_reason = self._ensure_funasr()
             stream = rec.create_stream()
             stream.accept_waveform(sample_rate, samples)
@@ -289,7 +347,7 @@ class SherpaAudioBackend:
                 first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
             return 1
 
-        with self._lock:
+        with self._tts_lock:
             engine, prov, fallback_reason = self._ensure_kokoro()
             audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
         sample_rate = int(getattr(audio, "sample_rate", 24000) or 24000)
@@ -325,10 +383,19 @@ class SherpaAudioBackend:
         canonical_voice, sid = resolve_kokoro_v11_speaker(voice)
 
         started = time.monotonic()
-        chunk_queue: "queue.Queue[Optional[Tuple[Optional[Exception], bytes]]]" = queue.Queue()
+        chunk_queue: "queue.Queue[Optional[Tuple[Optional[Exception], bytes]]]" = queue.Queue(maxsize=16)
         stop_flag = threading.Event()
 
-        with self._lock:
+        def _put_or_stop(item: Optional[Tuple[Optional[Exception], bytes]]) -> bool:
+            while not stop_flag.is_set():
+                try:
+                    chunk_queue.put(item, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        with self._tts_lock:
             engine, prov, fallback_reason = self._ensure_kokoro()
             sample_rate = int(getattr(engine, "sample_rate", 24000) or 24000)
 
@@ -342,20 +409,24 @@ class SherpaAudioBackend:
                 pcm = float32_to_pcm16_bytes(samples)
                 if pcm:
                     emitted_any = True
-                    chunk_queue.put((None, pcm))
+                    if not _put_or_stop((None, pcm)):
+                        return 0
                 return 1
 
             try:
-                with self._lock:
+                with self._tts_lock:
                     audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
-                if not emitted_any:
+                if not emitted_any and not stop_flag.is_set():
                     pcm = float32_to_pcm16_bytes(getattr(audio, "samples", ()))
                     if pcm:
-                        chunk_queue.put((None, pcm))
+                        _put_or_stop((None, pcm))
             except Exception as exc:
-                chunk_queue.put((exc, b""))
+                _put_or_stop((exc, b""))
             finally:
-                chunk_queue.put(None)
+                try:
+                    chunk_queue.put(None, timeout=0.2)
+                except queue.Full:
+                    pass
 
         worker = threading.Thread(target=_producer, name="sherpa-tts-stream", daemon=True)
         worker.start()
@@ -383,6 +454,11 @@ class SherpaAudioBackend:
                 yield meta, pcm
         finally:
             stop_flag.set()
+            while True:
+                try:
+                    chunk_queue.get_nowait()
+                except queue.Empty:
+                    break
             worker.join(timeout=5.0)
 
 

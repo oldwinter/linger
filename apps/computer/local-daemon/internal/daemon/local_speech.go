@@ -15,7 +15,7 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory string, lib LocalModelLibrary) *multimodal.AudioProvider {
+func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirectory string, lib LocalModelLibrary, sharedArbiter *multimodal.MemoryArbiter) *multimodal.AudioProvider {
 	if explicit != nil {
 		return explicit
 	}
@@ -23,34 +23,37 @@ func resolveDefaultAudioProvider(explicit *multimodal.AudioProvider, stateDirect
 	if trimmed == "" {
 		return nil
 	}
-	hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
-	var llmCtrl multimodal.LLMController
-	if lib != nil {
-		if snapReader, ok := lib.(localModelSnapshotReader); ok {
-			llmCtrl = multimodal.NewSnapshotLLMController(
-				snapReader.Snapshot,
-				func(ctx context.Context, modelID string) error {
-					refusal, answered := lib.Act(ctx, localmodels.Action{
-						Name:  localmodels.ActionUnload,
-						Model: modelID,
-					}, time.Now().Add(multimodal.DefaultUnloadTimeout))
-					if !answered {
-						return errors.New("unload local LLM timed out")
-					}
-					if refusal != nil {
-						return errors.New(refusal.Code)
-					}
-					return nil
-				},
-			)
+	arbiter := sharedArbiter
+	if arbiter == nil {
+		hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+		var llmCtrl multimodal.LLMController
+		if lib != nil {
+			if snapReader, ok := lib.(localModelSnapshotReader); ok {
+				llmCtrl = multimodal.NewSnapshotLLMController(
+					snapReader.Snapshot,
+					func(ctx context.Context, modelID string) error {
+						refusal, answered := lib.Act(ctx, localmodels.Action{
+							Name:  localmodels.ActionUnload,
+							Model: modelID,
+						}, time.Now().Add(multimodal.DefaultUnloadTimeout))
+						if !answered {
+							return errors.New("unload local LLM timed out")
+						}
+						if refusal != nil {
+							return errors.New(refusal.Code)
+						}
+						return nil
+					},
+				)
+			}
 		}
+		arbiter = multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes:     hostTotal,
+			HostMetalWorkingSetBytes: hostMetal,
+			PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
+			LLM:                      llmCtrl,
+		})
 	}
-	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
-		HostTotalMemoryBytes:     hostTotal,
-		HostMetalWorkingSetBytes: hostMetal,
-		PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
-		LLM:                      llmCtrl,
-	})
 	var pyResolver func() string
 	if lib != nil {
 		if pp, ok := lib.(localModelPythonProvider); ok {
@@ -236,14 +239,25 @@ func (d *Daemon) handleLocalSpeechActionCommand(ctx context.Context, stream tran
 		}
 	default:
 		slog.Info("local_speech.command_received", "action", action.Name, "model", action.Model)
-		if d.audioProvider != nil && (action.Name == localmodels.SpeechActionRefresh || action.Name == localmodels.SpeechActionUnload || action.Name == localmodels.SpeechActionConfigure) {
-			_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
-		}
 		var answered bool
 		refusal, answered = d.localSpeech.Act(ctx, action, expiresAt)
 		if !answered {
 			slog.Info("local_speech.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
+		}
+		if d.audioProvider != nil && refusal == nil {
+			switch action.Name {
+			case localmodels.SpeechActionRefresh:
+				_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+			case localmodels.SpeechActionConfigure:
+				_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+			case localmodels.SpeechActionUnload:
+				// Only unload lx-* ASR models on a global speech unload (empty target);
+				// targeting a specific upstream model never touches lx-* workers.
+				if strings.TrimSpace(action.Model) == "" {
+					_, _ = d.audioProvider.ActSpeech(ctx, action, expiresAt)
+				}
+			}
 		}
 	}
 	route := protocol.EventCapabilityLocalSpeechActionAccepted

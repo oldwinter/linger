@@ -28,6 +28,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -303,11 +304,43 @@ type managedAudioWorker struct {
 	bearerToken     string
 	tokenFile       string
 	useGPU          bool
+	hwAccelGen      uint64
+	stale           bool
 	effectiveDevice string
-	activeModel     string
+	loadedModels    map[string]bool
+	inFlightTotal   int
+	inFlightByModel map[string]int
 	cmd             *exec.Cmd
 	done            chan struct{}
 	stopFn          func()
+}
+
+type audioDownloadTracker struct {
+	gen           uint64
+	engine        string
+	engineStarted bool
+	active        bool
+	failed        bool
+	errCode       string
+	errMsg        string
+	cancel        context.CancelFunc
+}
+
+func (w *managedAudioWorker) markModelLoaded(modelID string) {
+	if w == nil || strings.TrimSpace(modelID) == "" {
+		return
+	}
+	if w.loadedModels == nil {
+		w.loadedModels = make(map[string]bool)
+	}
+	w.loadedModels[modelID] = true
+}
+
+func (w *managedAudioWorker) unmarkModelLoaded(modelID string) {
+	if w == nil || w.loadedModels == nil {
+		return
+	}
+	delete(w.loadedModels, modelID)
 }
 
 func (w *managedAudioWorker) alive() bool {
@@ -353,28 +386,32 @@ func (w *managedAudioWorker) stop() {
 // voice workers, model downloads, MemoryArbiter coordination, and snapshot
 // projection into LocalSpeechSnapshot and LocalTtsSnapshot.
 type AudioProvider struct {
-	manager       *Manager
-	stateDir      string
-	arbiter       *MemoryArbiter
-	httpClient    *http.Client
-	idleSeconds   int64
-	hostGOOS      string
-	hostGOARCH    string
-	now           func() time.Time
-	workerStarter func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error)
+	manager           *Manager
+	stateDir          string
+	arbiter           *MemoryArbiter
+	unregisterArbiter func()
+	httpClient        *http.Client
+	idleSeconds       int64
+	hostGOOS          string
+	hostGOARCH        string
+	now               func() time.Time
+	workerStarter     func(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error)
 
 	cbMu            sync.RWMutex
 	onSpeechChanged func()
 	onTtsChanged    func()
 
+	engineStartMu map[string]*sync.Mutex
+
 	mu            sync.Mutex
 	closed        bool
 	cfg           AudioVoiceConfig
+	hwAccelGen    uint64
+	downloadGen   uint64
 	workers       map[string]*managedAudioWorker
-	engineSetup   map[string]bool
+	downloads     map[string]*audioDownloadTracker
 	lastSpeechDev string
 	lastTtsDev    string
-	pollStop      map[string]context.CancelFunc
 	wg            sync.WaitGroup
 }
 
@@ -451,6 +488,10 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 		workerStarter:   opts.WorkerStarter,
 		onSpeechChanged: opts.OnSpeechChanged,
 		onTtsChanged:    opts.OnTtsChanged,
+		engineStartMu: map[string]*sync.Mutex{
+			EngineSherpaONNX: {},
+			EngineMLXAudio:   {},
+		},
 		cfg: AudioVoiceConfig{
 			SpeechLanguage:       "auto",
 			SpeechKeepLoadedSecs: 900,
@@ -458,11 +499,17 @@ func NewAudioProvider(opts AudioProviderConfig) (*AudioProvider, error) {
 			TtsLanguage:          "auto",
 			TtsKeepLoadedSecs:    600,
 		},
-		workers:     make(map[string]*managedAudioWorker),
-		engineSetup: make(map[string]bool),
-		pollStop:    make(map[string]context.CancelFunc),
+		workers:   make(map[string]*managedAudioWorker),
+		downloads: make(map[string]*audioDownloadTracker),
 	}
 	p.loadConfig()
+	if p.arbiter != nil {
+		p.unregisterArbiter = p.arbiter.RegisterResidentProvider("audio_provider_mlx", ResidentProvider{
+			Modality:    ModalityAudio,
+			MemoryBytes: p.residentMLXMemoryBytes,
+			Evict:       p.evictResidentMLX,
+		})
+	}
 	return p, nil
 }
 
@@ -529,29 +576,78 @@ func (p *AudioProvider) effectiveHardwareAccelEnabled() bool {
 	return accel.Enabled
 }
 
-// ReloadHardwareAccel restarts Sherpa-ONNX when hardware acceleration preference
-// changes so the worker re-initializes ONNX Runtime with CoreML/CUDA or CPU.
-// MLX Audio remains pinned on Apple Silicon Metal.
+func (p *AudioProvider) residentMLXMemoryBytes() (string, uint64) {
+	if p == nil {
+		return "", 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w := p.workers[EngineMLXAudio]
+	if w == nil || !w.alive() || len(w.loadedModels) == 0 {
+		return "", 0
+	}
+	var maxBytes uint64
+	var topModel string
+	for id, loaded := range w.loadedModels {
+		if !loaded {
+			continue
+		}
+		if entry, ok := lookupAudioCatalog(id); ok && entry.RamEstimateBytes >= maxBytes {
+			maxBytes = entry.RamEstimateBytes
+			topModel = id
+		}
+	}
+	if maxBytes == 0 {
+		return "", 0
+	}
+	return topModel, maxBytes
+}
+
+func (p *AudioProvider) evictResidentMLX(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.UnloadEngine(ctx, EngineMLXAudio)
+	return nil
+}
+
+// ReloadHardwareAccel advances hwAccelGen synchronously and invalidates any
+// Sherpa-ONNX worker whose execution mode disagrees with enabled so concurrent
+// cold starts can never register a stale worker. MLX Audio stays on Metal.
 func (p *AudioProvider) ReloadHardwareAccel(enabled bool) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
+	p.hwAccelGen++
 	val := enabled
 	p.cfg.UseGPU = &val
-	w := p.workers[EngineSherpaONNX]
-	if w != nil && w.useGPU != enabled {
+	p.lastSpeechDev = ""
+	p.lastTtsDev = ""
+	var toStop *managedAudioWorker
+	if w := p.workers[EngineSherpaONNX]; w != nil && w.useGPU != enabled {
 		delete(p.workers, EngineSherpaONNX)
-	} else {
-		w = nil
+		if w.inFlightTotal == 0 {
+			toStop = w
+		} else {
+			w.stale = true
+		}
 	}
 	p.saveConfigLocked()
 	p.mu.Unlock()
-	if w != nil {
-		w.stop()
+	if toStop != nil {
+		toStop.stop()
 	}
 	p.notifySpeechChanged()
 	p.notifyTtsChanged()
+}
+
+// Arbiter returns the MemoryArbiter coordinating unified memory for MLX Audio.
+func (p *AudioProvider) Arbiter() *MemoryArbiter {
+	if p == nil {
+		return nil
+	}
+	return p.arbiter
 }
 
 // ActiveSpeechModelID returns the configured lx-* ASR model ID if one is selected.
@@ -686,9 +782,19 @@ func (p *AudioProvider) probeStatus(ctx context.Context) (ManagerStatus, bool) {
 	return status, true
 }
 
-func mapManagedStateToSpeechState(ms ManagedModelStatus, engineSettingUp, workerLoaded bool) string {
-	if engineSettingUp {
+type audioDownloadView struct {
+	active  bool
+	failed  bool
+	errCode string
+	errMsg  string
+}
+
+func mapManagedStateToSpeechState(ms ManagedModelStatus, dl audioDownloadView, workerLoaded bool) string {
+	if dl.active {
 		return "downloading"
+	}
+	if dl.failed {
+		return "failed"
 	}
 	switch ms.State {
 	case "downloading":
@@ -735,7 +841,8 @@ func buildWireDownloadProgress(job *ManagerJobInfo) *wire.LocalSpeechDownloadPro
 }
 
 // MergeSpeechSnapshot injects the Phase 3 lx-* ASR models into an upstream
-// LocalSpeechSnapshot without mutating the caller's slice.
+// LocalSpeechSnapshot without mutating the caller's slice and enforces at most
+// one authoritative active model across upstream and lx-* rows.
 func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.LocalSpeechSnapshot) wire.LocalSpeechSnapshot {
 	if p == nil {
 		return base
@@ -757,23 +864,49 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 	lang := p.cfg.SpeechLanguage
 	keepSecs := p.cfg.SpeechKeepLoadedSecs
 	useGPU := p.effectiveHardwareAccelEnabled()
-	setupMap := make(map[string]bool, len(p.engineSetup))
-	for k, v := range p.engineSetup {
-		setupMap[k] = v
+	dlViews := make(map[string]audioDownloadView, len(p.downloads))
+	for k, tr := range p.downloads {
+		if tr != nil {
+			dlViews[k] = audioDownloadView{
+				active:  tr.active,
+				failed:  tr.failed,
+				errCode: tr.errCode,
+				errMsg:  tr.errMsg,
+			}
+		}
 	}
-	loadedMap := make(map[string]string, len(p.workers))
-	for eng, w := range p.workers {
+	loadedModels := make(map[string]bool)
+	for _, w := range p.workers {
 		if w != nil && w.alive() {
-			loadedMap[eng] = w.activeModel
+			for mid, ok := range w.loadedModels {
+				if ok {
+					loadedModels[mid] = true
+				}
+			}
 		}
 	}
 	lastDev := p.lastSpeechDev
 	p.mu.Unlock()
 
+	authoritativeActiveID := activeCfgID
+	if authoritativeActiveID == "" {
+		if base.Config != nil && strings.TrimSpace(base.Config.ModelID) != "" && !IsAudioSpeechModelID(base.Config.ModelID) {
+			authoritativeActiveID = strings.TrimSpace(base.Config.ModelID)
+		} else {
+			for _, m := range base.Models {
+				if m.Active {
+					authoritativeActiveID = m.ID
+					break
+				}
+			}
+		}
+	}
+
 	existing := make(map[string]struct{}, len(base.Models))
 	merged := make([]wire.LocalSpeechModel, 0, len(base.Models)+2)
 	for _, m := range base.Models {
 		existing[m.ID] = struct{}{}
+		m.Active = authoritativeActiveID != "" && m.ID == authoritativeActiveID
 		merged = append(merged, m)
 	}
 
@@ -788,9 +921,12 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 		}
 		ms := modelsByID[entry.ID]
 		engStatus := enginesByID[entry.Engine]
-		engSettingUp := setupMap[entry.ID] || (engStatus.State == "installing" && ms.State == "downloading")
-		workerLoaded := loadedMap[entry.Engine] == entry.ID
-		state := mapManagedStateToSpeechState(ms, engSettingUp, workerLoaded)
+		dl := dlViews[entry.ID]
+		if !dl.active && engStatus.State == "installing" && ms.State == "downloading" {
+			dl.active = true
+		}
+		workerLoaded := loadedModels[entry.ID]
+		state := mapManagedStateToSpeechState(ms, dl, workerLoaded)
 		diskBytes := entry.DiskSizeBytes
 		if ms.Installed && ms.DiskBytes > 0 {
 			diskBytes = uint64(ms.DiskBytes)
@@ -799,7 +935,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 		if !p.isModelSupportedOnHost(entry) && entry.PlatformHint != "" {
 			notice = entry.UpstreamRepoID + " — " + entry.PlatformHint
 		}
-		active := activeCfgID == entry.ID
+		active := authoritativeActiveID != "" && entry.ID == authoritativeActiveID
 		if active {
 			activeWorkerEngine = entry.Engine
 			activeWorkerLoaded = workerLoaded
@@ -822,7 +958,9 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			Active:            active,
 			Download:          buildWireDownloadProgress(ms.Job),
 		}
-		if ms.Error != nil && ms.Error.Code != "" {
+		if dl.failed && dl.errCode != "" {
+			row.Error = &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
+		} else if ms.Error != nil && ms.Error.Code != "" {
 			row.Error = &wire.LocalSpeechError{Code: ms.Error.Code, Message: ms.Error.Message}
 		}
 		merged = append(merged, row)
@@ -849,10 +987,16 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			reqDev = "gpu"
 		}
 		effDev := lastDev
+		fallbackReason := ""
 		if activeWorkerEngine == EngineMLXAudio {
 			effDev = "metal"
 		} else if effDev == "" {
-			if useGPU && p.isAppleSiliconHost() {
+			if activeCfgID == ModelIDFunASRNano && p.isAppleSiliconHost() {
+				effDev = "cpu"
+				if useGPU {
+					fallbackReason = "cpu_optimal_for_int8"
+				}
+			} else if useGPU && p.isAppleSiliconHost() {
 				effDev = "metal"
 			} else {
 				effDev = "cpu"
@@ -869,6 +1013,7 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 			Engine:            activeWorkerEngine,
 			RequestedDevice:   reqDev,
 			EffectiveDevice:   effDev,
+			FallbackReason:    fallbackReason,
 			KeepLoadedSeconds: keepSecs,
 		}
 	}
@@ -876,7 +1021,8 @@ func (p *AudioProvider) MergeSpeechSnapshot(ctx context.Context, base wire.Local
 }
 
 // MergeTtsSnapshot injects the Phase 3 lx-* TTS models into an upstream
-// LocalTtsSnapshot without mutating the caller's slice.
+// LocalTtsSnapshot without mutating the caller's slice and enforces at most
+// one authoritative active model across upstream and lx-* rows.
 func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTtsSnapshot) wire.LocalTtsSnapshot {
 	if p == nil {
 		return base
@@ -900,23 +1046,49 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 	lang := p.cfg.TtsLanguage
 	keepSecs := p.cfg.TtsKeepLoadedSecs
 	useGPU := p.effectiveHardwareAccelEnabled()
-	setupMap := make(map[string]bool, len(p.engineSetup))
-	for k, v := range p.engineSetup {
-		setupMap[k] = v
+	dlViews := make(map[string]audioDownloadView, len(p.downloads))
+	for k, tr := range p.downloads {
+		if tr != nil {
+			dlViews[k] = audioDownloadView{
+				active:  tr.active,
+				failed:  tr.failed,
+				errCode: tr.errCode,
+				errMsg:  tr.errMsg,
+			}
+		}
 	}
-	loadedMap := make(map[string]string, len(p.workers))
-	for eng, w := range p.workers {
+	loadedModels := make(map[string]bool)
+	for _, w := range p.workers {
 		if w != nil && w.alive() {
-			loadedMap[eng] = w.activeModel
+			for mid, ok := range w.loadedModels {
+				if ok {
+					loadedModels[mid] = true
+				}
+			}
 		}
 	}
 	lastDev := p.lastTtsDev
 	p.mu.Unlock()
 
+	authoritativeActiveID := activeCfgID
+	if authoritativeActiveID == "" {
+		if base.Config != nil && strings.TrimSpace(base.Config.ModelID) != "" && !IsAudioTtsModelID(base.Config.ModelID) {
+			authoritativeActiveID = strings.TrimSpace(base.Config.ModelID)
+		} else {
+			for _, m := range base.Models {
+				if m.Active {
+					authoritativeActiveID = m.ID
+					break
+				}
+			}
+		}
+	}
+
 	existing := make(map[string]struct{}, len(base.Models))
 	merged := make([]wire.LocalTtsModel, 0, len(base.Models)+2)
 	for _, m := range base.Models {
 		existing[m.ID] = struct{}{}
+		m.Active = authoritativeActiveID != "" && m.ID == authoritativeActiveID
 		merged = append(merged, m)
 	}
 
@@ -931,9 +1103,12 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 		}
 		ms := modelsByID[entry.ID]
 		engStatus := enginesByID[entry.Engine]
-		engSettingUp := setupMap[entry.ID] || (engStatus.State == "installing" && ms.State == "downloading")
-		workerLoaded := loadedMap[entry.Engine] == entry.ID
-		state := mapManagedStateToSpeechState(ms, engSettingUp, workerLoaded)
+		dl := dlViews[entry.ID]
+		if !dl.active && engStatus.State == "installing" && ms.State == "downloading" {
+			dl.active = true
+		}
+		workerLoaded := loadedModels[entry.ID]
+		state := mapManagedStateToSpeechState(ms, dl, workerLoaded)
 		diskBytes := entry.DiskSizeBytes
 		if ms.Installed && ms.DiskBytes > 0 {
 			diskBytes = uint64(ms.DiskBytes)
@@ -942,7 +1117,7 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 		if !p.isModelSupportedOnHost(entry) && entry.PlatformHint != "" {
 			notice = entry.UpstreamRepoID + " — " + entry.PlatformHint
 		}
-		active := activeCfgID == entry.ID
+		active := authoritativeActiveID != "" && entry.ID == authoritativeActiveID
 		if active {
 			activeWorkerEngine = entry.Engine
 			activeWorkerLoaded = workerLoaded
@@ -972,7 +1147,9 @@ func (p *AudioProvider) MergeTtsSnapshot(ctx context.Context, base wire.LocalTts
 			Active:            active,
 			Download:          buildWireDownloadProgress(ms.Job),
 		}
-		if ms.Error != nil && ms.Error.Code != "" {
+		if dl.failed && dl.errCode != "" {
+			row.Error = &wire.LocalSpeechError{Code: dl.errCode, Message: dl.errMsg}
+		} else if ms.Error != nil && ms.Error.Code != "" {
 			row.Error = &wire.LocalSpeechError{Code: ms.Error.Code, Message: ms.Error.Message}
 		}
 		merged = append(merged, row)
@@ -1061,13 +1238,29 @@ func normalizeSpeechRefusalCode(code string) string {
 	switch strings.ToUpper(strings.TrimSpace(code)) {
 	case "MODEL_UNKNOWN", "INVALID_STATE", "JOB_RUNNING", "DISK_INSUFFICIENT",
 		"MEMORY_INSUFFICIENT", "PLATFORM_UNSUPPORTED", "DOWNLOAD_FAILED",
-		"CHECKSUM_MISMATCH", "NETWORK_UNAVAILABLE", "CANCELLED", "VOICE_UNKNOWN":
+		"CHECKSUM_MISMATCH", "NETWORK_UNAVAILABLE", "CANCELLED", "VOICE_UNKNOWN",
+		"MODEL_FILES_MISSING", "ENGINE_START_FAILED", "TOOL_NOT_INSTALLED":
 		return strings.ToUpper(strings.TrimSpace(code))
+	case "ENGINE_NOT_INSTALLED":
+		return "TOOL_NOT_INSTALLED"
 	case airgap.ErrorCodeBlocked:
 		return "NETWORK_UNAVAILABLE"
 	default:
 		return "TOOL_FAILED"
 	}
+}
+
+func isVoiceValidForEntry(entry audioModelCatalogEntry, voice string) bool {
+	trimmed := strings.TrimSpace(voice)
+	if trimmed == "" {
+		return false
+	}
+	for _, v := range entry.Voices {
+		if strings.EqualFold(v.ID, trimmed) {
+			return true
+		}
+	}
+	return false
 }
 
 // ActSpeech handles local_speech_action commands targeting lx-* ASR models
@@ -1089,22 +1282,43 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 		return nil, true
 
 	case localmodels.SpeechActionUnload:
-		p.UnloadAll()
+		target := strings.TrimSpace(action.Model)
+		if target != "" {
+			if !IsAudioSpeechModelID(target) {
+				// Upstream model unload must never touch lx-* workers.
+				return nil, true
+			}
+			p.UnloadModel(runCtx, target)
+		} else {
+			p.UnloadSpeech(runCtx)
+		}
 		p.notifySpeechChanged()
 		return nil, true
 
 	case localmodels.SpeechActionConfigure:
+		if IsAudioSpeechModelID(action.Model) {
+			entry, ok := lookupAudioCatalog(action.Model)
+			if !ok || entry.Role != "asr" {
+				return &wire.LocalSpeechActionRefusal{Code: "MODEL_UNKNOWN"}, true
+			}
+			if !p.isModelSupportedOnHost(entry) {
+				return &wire.LocalSpeechActionRefusal{
+					Code:   "PLATFORM_UNSUPPORTED",
+					Detail: entry.PlatformHint,
+				}, true
+			}
+		}
 		p.mu.Lock()
 		if IsAudioSpeechModelID(action.Model) {
 			p.cfg.SpeechModelID = action.Model
 		} else if action.Model != "" {
-			// User selected a non-lx upstream model; clear our active lx selection.
+			// Caller verified upstream model configure succeeded; clear our lx-* selection.
 			p.cfg.SpeechModelID = ""
 		}
 		if action.Language != "" {
 			p.cfg.SpeechLanguage = action.Language
 		}
-		if action.KeepLoadedSeconds != nil {
+		if action.KeepLoadedSeconds != nil && *action.KeepLoadedSeconds >= 0 {
 			p.cfg.SpeechKeepLoadedSecs = *action.KeepLoadedSeconds
 		}
 		if action.UseGPU != nil {
@@ -1128,6 +1342,7 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 			}, true
 		}
 		if err := p.startModelDownloadWithEngine(runCtx, entry, true); err != nil {
+			p.notifySpeechChanged()
 			return mapManagerErrToSpeechRefusal(err), true
 		}
 		p.notifySpeechChanged()
@@ -1138,8 +1353,9 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 		if !ok || entry.Role != "asr" {
 			return &wire.LocalSpeechActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		p.stopProgressPoll(entry.ID)
-		_, _ = p.manager.Act(runCtx, ManagerActionRequest{TargetType: "model", TargetID: entry.ID, Action: "cancel"})
+		if err := p.cancelModelDownloadWithEngine(runCtx, entry); err != nil {
+			return mapManagerErrToSpeechRefusal(err), true
+		}
 		p.notifySpeechChanged()
 		return nil, true
 
@@ -1148,11 +1364,15 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 		if !ok || entry.Role != "asr" {
 			return &wire.LocalSpeechActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		p.stopWorkerForEngine(entry.Engine)
+		if err := p.validateRemovable(runCtx, entry); err != nil {
+			return mapManagerErrToSpeechRefusal(err), true
+		}
+		p.UnloadModel(runCtx, entry.ID)
 		if _, err := p.manager.Act(runCtx, ManagerActionRequest{TargetType: "model", TargetID: entry.ID, Action: "remove"}); err != nil {
 			return mapManagerErrToSpeechRefusal(err), true
 		}
 		p.mu.Lock()
+		delete(p.downloads, entry.ID)
 		if p.cfg.SpeechModelID == entry.ID {
 			p.cfg.SpeechModelID = ""
 			p.saveConfigLocked()
@@ -1166,10 +1386,7 @@ func (p *AudioProvider) ActSpeech(ctx context.Context, action localmodels.Speech
 		if !ok || entry.Role != "asr" {
 			return &wire.LocalSpeechActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		if !p.isModelSupportedOnHost(entry) {
-			return &wire.LocalSpeechActionRefusal{Code: "PLATFORM_UNSUPPORTED", Detail: entry.PlatformHint}, true
-		}
-		if _, err := p.ensureWorker(runCtx, entry); err != nil {
+		if err := p.loadModelForAction(runCtx, entry); err != nil {
 			return mapManagerErrToSpeechRefusal(err), true
 		}
 		p.mu.Lock()
@@ -1203,15 +1420,43 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 		return nil, true
 
 	case localmodels.TtsActionUnload:
-		p.UnloadAll()
+		target := strings.TrimSpace(action.Model)
+		if target != "" {
+			if !IsAudioTtsModelID(target) {
+				// Upstream model unload must never touch lx-* workers.
+				return nil, true
+			}
+			p.UnloadModel(runCtx, target)
+		} else {
+			p.UnloadTts(runCtx)
+		}
 		p.notifyTtsChanged()
 		return nil, true
 
 	case localmodels.TtsActionConfigure:
+		if IsAudioTtsModelID(action.Model) {
+			entry, ok := lookupAudioCatalog(action.Model)
+			if !ok || entry.Role != "tts" {
+				return &wire.LocalTtsActionRefusal{Code: "MODEL_UNKNOWN"}, true
+			}
+			if !p.isModelSupportedOnHost(entry) {
+				return &wire.LocalTtsActionRefusal{
+					Code:   "PLATFORM_UNSUPPORTED",
+					Detail: entry.PlatformHint,
+				}, true
+			}
+			if action.Voice != "" && !isVoiceValidForEntry(entry, action.Voice) {
+				return &wire.LocalTtsActionRefusal{
+					Code:   "VOICE_UNKNOWN",
+					Detail: fmt.Sprintf("Voice %q is not supported by %s.", action.Voice, entry.ID),
+				}, true
+			}
+		}
 		p.mu.Lock()
 		if IsAudioTtsModelID(action.Model) {
 			p.cfg.TtsModelID = action.Model
 		} else if action.Model != "" {
+			// Caller verified upstream model configure succeeded; clear our lx-* selection.
 			p.cfg.TtsModelID = ""
 		}
 		if action.Voice != "" {
@@ -1223,7 +1468,7 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 		if action.Language != "" {
 			p.cfg.TtsLanguage = action.Language
 		}
-		if action.KeepLoadedSeconds != nil {
+		if action.KeepLoadedSeconds != nil && *action.KeepLoadedSeconds >= 0 {
 			p.cfg.TtsKeepLoadedSecs = *action.KeepLoadedSeconds
 		}
 		if action.UseGPU != nil {
@@ -1247,6 +1492,7 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 			}, true
 		}
 		if err := p.startModelDownloadWithEngine(runCtx, entry, false); err != nil {
+			p.notifyTtsChanged()
 			return mapManagerErrToTtsRefusal(err), true
 		}
 		p.notifyTtsChanged()
@@ -1257,8 +1503,9 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 		if !ok || entry.Role != "tts" {
 			return &wire.LocalTtsActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		p.stopProgressPoll(entry.ID)
-		_, _ = p.manager.Act(runCtx, ManagerActionRequest{TargetType: "model", TargetID: entry.ID, Action: "cancel"})
+		if err := p.cancelModelDownloadWithEngine(runCtx, entry); err != nil {
+			return mapManagerErrToTtsRefusal(err), true
+		}
 		p.notifyTtsChanged()
 		return nil, true
 
@@ -1267,11 +1514,15 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 		if !ok || entry.Role != "tts" {
 			return &wire.LocalTtsActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		p.stopWorkerForEngine(entry.Engine)
+		if err := p.validateRemovable(runCtx, entry); err != nil {
+			return mapManagerErrToTtsRefusal(err), true
+		}
+		p.UnloadModel(runCtx, entry.ID)
 		if _, err := p.manager.Act(runCtx, ManagerActionRequest{TargetType: "model", TargetID: entry.ID, Action: "remove"}); err != nil {
 			return mapManagerErrToTtsRefusal(err), true
 		}
 		p.mu.Lock()
+		delete(p.downloads, entry.ID)
 		if p.cfg.TtsModelID == entry.ID {
 			p.cfg.TtsModelID = ""
 			p.cfg.TtsVoice = ""
@@ -1286,10 +1537,7 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 		if !ok || entry.Role != "tts" {
 			return &wire.LocalTtsActionRefusal{Code: "MODEL_UNKNOWN"}, true
 		}
-		if !p.isModelSupportedOnHost(entry) {
-			return &wire.LocalTtsActionRefusal{Code: "PLATFORM_UNSUPPORTED", Detail: entry.PlatformHint}, true
-		}
-		if _, err := p.ensureWorker(runCtx, entry); err != nil {
+		if err := p.loadModelForAction(runCtx, entry); err != nil {
 			return mapManagerErrToTtsRefusal(err), true
 		}
 		p.mu.Lock()
@@ -1304,74 +1552,257 @@ func (p *AudioProvider) ActTts(ctx context.Context, action localmodels.TtsAction
 	}
 }
 
+func (p *AudioProvider) validateRemovable(ctx context.Context, entry audioModelCatalogEntry) error {
+	p.mu.Lock()
+	if w := p.workers[entry.Engine]; w != nil && w.inFlightByModel[entry.ID] > 0 {
+		p.mu.Unlock()
+		return &ManagerActionError{
+			Code:    "INVALID_STATE",
+			Message: fmt.Sprintf("Model %s is currently handling an active request.", entry.ID),
+		}
+	}
+	if tr := p.downloads[entry.ID]; tr != nil && tr.active {
+		p.mu.Unlock()
+		return &ManagerActionError{
+			Code:    "JOB_RUNNING",
+			Message: fmt.Sprintf("Model %s is currently downloading.", entry.ID),
+		}
+	}
+	p.mu.Unlock()
+
+	if st, ok := p.probeStatus(ctx); ok {
+		for _, m := range st.Models {
+			if m.ID != entry.ID {
+				continue
+			}
+			if m.State == "downloading" || m.State == "removing" {
+				return &ManagerActionError{
+					Code:    "JOB_RUNNING",
+					Message: fmt.Sprintf("Model %s has an active job in progress.", entry.ID),
+				}
+			}
+			if !m.Installed {
+				return &ManagerActionError{
+					Code:    "INVALID_STATE",
+					Message: fmt.Sprintf("Model %s is not installed.", entry.ID),
+				}
+			}
+			if !m.CanRemove {
+				return &ManagerActionError{
+					Code:    "INVALID_STATE",
+					Message: fmt.Sprintf("Model %s is externally managed and cannot be removed here.", entry.ID),
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func (p *AudioProvider) hasOtherActiveDownloadOnEngineLocked(engine, excludeModelID string) bool {
+	for mid, tr := range p.downloads {
+		if mid != excludeModelID && tr != nil && tr.active && tr.engine == engine {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *AudioProvider) startModelDownloadWithEngine(ctx context.Context, entry audioModelCatalogEntry, isSpeech bool) error {
 	if airgap.Enabled() {
+		req := ManagerActionRequest{TargetType: "model", TargetID: entry.ID, Action: "download"}
+		kind, host := p.manager.outboundTargetForAction(req)
+		airgap.RecordBlocked(p.manager.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, kind, host)
 		return &ManagerActionError{
 			Code:    airgap.ErrorCodeBlocked,
 			Message: "Air-Gapped Mode is active: downloading local voice engines or models is blocked.",
 		}
 	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
+	}
+	if prev := p.downloads[entry.ID]; prev != nil && prev.cancel != nil {
+		prev.cancel()
+	}
+	p.downloadGen++
+	gen := p.downloadGen
+	tracker := &audioDownloadTracker{
+		gen:    gen,
+		engine: entry.Engine,
+		active: true,
+	}
+	p.downloads[entry.ID] = tracker
+	p.mu.Unlock()
+
+	markFailed := func(err error) {
+		code := "DOWNLOAD_FAILED"
+		msg := err.Error()
+		var actErr *ManagerActionError
+		if errors.As(err, &actErr) {
+			code = normalizeSpeechRefusalCode(actErr.Code)
+			if strings.TrimSpace(actErr.Message) != "" {
+				msg = actErr.Message
+			}
+		}
+		p.mu.Lock()
+		if cur := p.downloads[entry.ID]; cur != nil && cur.gen == gen {
+			cur.active = false
+			cur.failed = true
+			cur.errCode = code
+			cur.errMsg = msg
+			cur.cancel = nil
+		}
+		p.mu.Unlock()
+	}
+
 	// Ensure isolated engine venv is triggered asynchronously if absent while
 	// starting the model download so the user only clicks Download once.
+	engineStarted := false
 	if st, ok := p.probeStatus(ctx); ok {
 		for _, eng := range st.Engines {
-			if eng.ID == entry.Engine && !eng.Installed && eng.CanInstall {
-				p.mu.Lock()
-				p.engineSetup[entry.ID] = true
-				p.mu.Unlock()
-				if _, engErr := p.manager.Act(ctx, ManagerActionRequest{
-					TargetType: "engine",
-					TargetID:   entry.Engine,
-					Action:     "install",
-				}); engErr != nil {
-					p.mu.Lock()
-					delete(p.engineSetup, entry.ID)
-					p.mu.Unlock()
-					var actErr *ManagerActionError
-					if !errors.As(engErr, &actErr) || actErr.Code != "JOB_RUNNING" {
-						return engErr
+			if eng.ID == entry.Engine && !eng.Installed {
+				if eng.State == "installing" {
+					engineStarted = true
+					break
+				}
+				if eng.CanInstall {
+					if _, engErr := p.manager.Act(ctx, ManagerActionRequest{
+						TargetType: "engine",
+						TargetID:   entry.Engine,
+						Action:     "install",
+					}); engErr != nil {
+						var actErr *ManagerActionError
+						if errors.As(engErr, &actErr) && actErr.Code == "JOB_RUNNING" {
+							engineStarted = true
+						} else {
+							markFailed(engErr)
+							return engErr
+						}
+					} else {
+						engineStarted = true
 					}
 				}
 				break
 			}
 		}
 	}
+
+	p.mu.Lock()
+	if cur := p.downloads[entry.ID]; cur != nil && cur.gen == gen {
+		cur.engineStarted = engineStarted
+	}
+	p.mu.Unlock()
+
 	if _, err := p.manager.Act(ctx, ManagerActionRequest{
 		TargetType: "model",
 		TargetID:   entry.ID,
 		Action:     "download",
 	}); err != nil {
-		p.mu.Lock()
-		delete(p.engineSetup, entry.ID)
-		p.mu.Unlock()
-		return err
+		var actErr *ManagerActionError
+		if !errors.As(err, &actErr) || actErr.Code != "JOB_RUNNING" {
+			if engineStarted {
+				p.mu.Lock()
+				otherUsing := p.hasOtherActiveDownloadOnEngineLocked(entry.Engine, entry.ID)
+				p.mu.Unlock()
+				if !otherUsing {
+					_, _ = p.manager.Act(ctx, ManagerActionRequest{
+						TargetType: "engine",
+						TargetID:   entry.Engine,
+						Action:     "cancel",
+					})
+				}
+			}
+			markFailed(err)
+			return err
+		}
 	}
-	p.startProgressPoll(entry.ID, isSpeech)
+
+	p.startProgressPoll(entry.ID, entry.Engine, gen, isSpeech)
 	return nil
 }
 
-func (p *AudioProvider) startProgressPoll(modelID string, isSpeech bool) {
+func (p *AudioProvider) cancelModelDownloadWithEngine(ctx context.Context, entry audioModelCatalogEntry) error {
+	p.mu.Lock()
+	tr := p.downloads[entry.ID]
+	var prevCancel context.CancelFunc
+	hadTracker := tr != nil && tr.active
+	engineStarted := tr != nil && tr.engineStarted
+	if tr != nil {
+		prevCancel = tr.cancel
+		tr.active = false
+		tr.cancel = nil
+	}
+	otherUsingEngine := p.hasOtherActiveDownloadOnEngineLocked(entry.Engine, entry.ID)
+	p.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	_, modelCancelErr := p.manager.Act(ctx, ManagerActionRequest{
+		TargetType: "model",
+		TargetID:   entry.ID,
+		Action:     "cancel",
+	})
+
+	var engineCancelErr error
+	engineCancelled := false
+	if hadTracker && engineStarted && !otherUsingEngine {
+		if _, err := p.manager.Act(ctx, ManagerActionRequest{
+			TargetType: "engine",
+			TargetID:   entry.Engine,
+			Action:     "cancel",
+		}); err == nil {
+			engineCancelled = true
+		} else {
+			engineCancelErr = err
+		}
+	}
+
+	p.mu.Lock()
+	if cur := p.downloads[entry.ID]; cur != nil && !cur.active {
+		delete(p.downloads, entry.ID)
+	}
+	p.mu.Unlock()
+
+	if modelCancelErr != nil && !engineCancelled {
+		if engineCancelErr != nil && !hadTracker {
+			return modelCancelErr
+		}
+		return modelCancelErr
+	}
+	return nil
+}
+
+func (p *AudioProvider) startProgressPoll(modelID, engineID string, gen uint64, isSpeech bool) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
-	if prev, ok := p.pollStop[modelID]; ok && prev != nil {
-		prev()
+	cur := p.downloads[modelID]
+	if cur == nil || cur.gen != gen {
+		p.mu.Unlock()
+		return
 	}
 	pollCtx, cancel := context.WithCancel(context.Background())
-	p.pollStop[modelID] = cancel
+	cur.cancel = cancel
 	p.mu.Unlock()
+
+	notify := func() {
+		if isSpeech {
+			p.notifySpeechChanged()
+		} else {
+			p.notifyTtsChanged()
+		}
+	}
 
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		defer func() {
-			p.mu.Lock()
-			delete(p.engineSetup, modelID)
-			delete(p.pollStop, modelID)
-			p.mu.Unlock()
-		}()
 		ticker := time.NewTicker(audioPollProgressInterval)
 		defer ticker.Stop()
 		for {
@@ -1379,51 +1810,229 @@ func (p *AudioProvider) startProgressPoll(modelID string, isSpeech bool) {
 			case <-pollCtx.Done():
 				return
 			case <-ticker.C:
-				if isSpeech {
-					p.notifySpeechChanged()
-				} else {
-					p.notifyTtsChanged()
-				}
 				st, ok := p.probeStatus(pollCtx)
 				if !ok {
+					notify()
 					continue
 				}
-				stillBusy := false
+				var ms ManagedModelStatus
+				var hasModel bool
 				for _, m := range st.Models {
-					if m.ID == modelID && (m.State == "downloading" || m.State == "removing") {
-						stillBusy = true
+					if m.ID == modelID {
+						ms = m
+						hasModel = true
 						break
 					}
 				}
-				if !stillBusy {
-					return
+				var es ManagedEngineStatus
+				var hasEngine bool
+				for _, e := range st.Engines {
+					if e.ID == engineID {
+						es = e
+						hasEngine = true
+						break
+					}
 				}
+
+				modelBusy := hasModel && (ms.State == "downloading" || ms.State == "removing")
+				engineBusy := hasEngine && es.State == "installing"
+				if modelBusy || engineBusy {
+					notify()
+					continue
+				}
+
+				// Both engine install and model download have settled. Commit the
+				// terminal state BEFORE emitting the final notification so listeners
+				// always observe the settled ready/failed/cancelled snapshot.
+				p.mu.Lock()
+				tracker := p.downloads[modelID]
+				if tracker != nil && tracker.gen == gen {
+					tracker.active = false
+					tracker.cancel = nil
+					switch {
+					case hasModel && (ms.State == "failed" || (ms.Error != nil && ms.Error.Code != "")):
+						tracker.failed = true
+						if ms.Error != nil && ms.Error.Code != "" {
+							tracker.errCode = normalizeSpeechRefusalCode(ms.Error.Code)
+							tracker.errMsg = ms.Error.Message
+						} else {
+							tracker.errCode = "DOWNLOAD_FAILED"
+							tracker.errMsg = fmt.Sprintf("Failed to download %s.", modelID)
+						}
+					case hasEngine && !es.Installed && (es.State == "failed" || (es.Error != nil && es.Error.Code != "") || tracker.engineStarted):
+						tracker.failed = true
+						if es.Error != nil && es.Error.Code != "" {
+							tracker.errCode = normalizeSpeechRefusalCode(es.Error.Code)
+							tracker.errMsg = es.Error.Message
+						} else {
+							tracker.errCode = "TOOL_FAILED"
+							tracker.errMsg = fmt.Sprintf("Voice engine %s installation failed.", engineID)
+						}
+					default:
+						delete(p.downloads, modelID)
+					}
+				}
+				p.mu.Unlock()
+
+				notify()
+				return
 			}
 		}
 	}()
 }
 
-func (p *AudioProvider) stopProgressPoll(modelID string) {
-	p.mu.Lock()
-	cancel := p.pollStop[modelID]
-	delete(p.pollStop, modelID)
-	delete(p.engineSetup, modelID)
-	p.mu.Unlock()
-	if cancel != nil {
-		cancel()
+func (p *AudioProvider) engineVenvBinDir(engineID string) string {
+	venvDir := filepath.Join(p.manager.ToolsDirectory(), "multimodal", engineID, "venv")
+	if runtime.GOOS == "windows" {
+		return filepath.Join(venvDir, "Scripts")
 	}
+	return filepath.Join(venvDir, "bin")
 }
 
 func (p *AudioProvider) engineVenvPython(engineID string) string {
-	venvDir := filepath.Join(p.manager.ToolsDirectory(), "multimodal", engineID, "venv")
+	binDir := p.engineVenvBinDir(engineID)
 	if runtime.GOOS == "windows" {
-		return filepath.Join(venvDir, "Scripts", "python.exe")
+		return filepath.Join(binDir, "python.exe")
 	}
-	return filepath.Join(venvDir, "bin", "python")
+	return filepath.Join(binDir, "python")
+}
+
+func audioEngineExecutables(engineID string) []string {
+	switch engineID {
+	case EngineSherpaONNX:
+		return []string{"sherpa-onnx-cli"}
+	case EngineMLXAudio:
+		return []string{"mlx_audio.stt.generate", "mlx_audio.tts.generate"}
+	default:
+		return nil
+	}
+}
+
+// verifyManagedAudioEngine confirms that engineID's isolated venv contains both
+// a real non-symlink Python interpreter AND an installed engine executable
+// (not just a bare python binary).
+func (p *AudioProvider) verifyManagedAudioEngine(engineID string) bool {
+	if p == nil || p.manager == nil {
+		return false
+	}
+	toolsDir := p.manager.ToolsDirectory()
+	binDir := p.engineVenvBinDir(engineID)
+	if ensureNoSymlinkPath(toolsDir, binDir) != nil {
+		return false
+	}
+	venvPy := p.engineVenvPython(engineID)
+	if !isExecutableFile(venvPy) {
+		return false
+	}
+	exes := audioEngineExecutables(engineID)
+	if len(exes) == 0 {
+		return false
+	}
+	for _, name := range exes {
+		candidates := []string{name}
+		if runtime.GOOS == "windows" {
+			candidates = []string{name + ".exe", name + ".cmd", name}
+		}
+		for _, cand := range candidates {
+			full := filepath.Join(binDir, cand)
+			if ensureNoSymlinkPath(toolsDir, full) == nil && isExecutableFile(full) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func requiredAudioModelFiles(modelID string) []string {
+	switch modelID {
+	case ModelIDKokoroV11:
+		return []string{"model.onnx", "voices.bin", "tokens.txt"}
+	case ModelIDFunASRNano:
+		return []string{
+			"encoder_adaptor.int8.onnx",
+			"llm.int8.onnx",
+			"embedding.int8.onnx",
+			"Qwen3-0.6B/tokenizer.json",
+		}
+	case ModelIDQwen3ASR8Bit, ModelIDQwen3TTSCustomVoice:
+		return []string{"config.json"}
+	default:
+		return nil
+	}
+}
+
+// verifyAudioModelDir checks that entry's managed weights directory passes
+// verifyLocalModelWeightsDir (non-symlink tree, valid manifest if present, no
+// .part files, non-empty weight file) and contains every required file.
+func (p *AudioProvider) verifyAudioModelDir(entry audioModelCatalogEntry) bool {
+	if p == nil || p.manager == nil {
+		return false
+	}
+	baseDir := p.manager.BaseDirectory()
+	modelDir := p.modelInstallDir(entry)
+	if !verifyLocalModelWeightsDir(baseDir, modelDir) {
+		return false
+	}
+	for _, rel := range requiredAudioModelFiles(entry.ID) {
+		full := filepath.Join(modelDir, filepath.FromSlash(rel))
+		if ensureNoSymlinkPath(modelDir, full) != nil {
+			return false
+		}
+		info, err := os.Lstat(full)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// preflightReady validates platform support, managed engine readiness, and
+// local weight integrity BEFORE acquiring MemoryArbiter (evicting LLMs),
+// spawning any worker subprocess, or persisting user selection.
+func (p *AudioProvider) preflightReady(entry audioModelCatalogEntry) error {
+	if !p.isModelSupportedOnHost(entry) {
+		return &ManagerActionError{Code: "PLATFORM_UNSUPPORTED", Message: entry.PlatformHint}
+	}
+	if p.workerStarter != nil {
+		return nil
+	}
+	if !p.verifyManagedAudioEngine(entry.Engine) {
+		return &ManagerActionError{
+			Code:    "ENGINE_NOT_INSTALLED",
+			Message: fmt.Sprintf("Voice engine %s is not installed locally.", entry.Engine),
+		}
+	}
+	if !p.verifyAudioModelDir(entry) {
+		return &ManagerActionError{
+			Code:    "MODEL_FILES_MISSING",
+			Message: fmt.Sprintf("Model weights for %s are missing or incomplete.", entry.ID),
+		}
+	}
+	return nil
 }
 
 func (p *AudioProvider) modelInstallDir(entry audioModelCatalogEntry) string {
 	return filepath.Join(p.manager.BaseDirectory(), "multimodal", entry.Engine, entry.DirName)
+}
+
+func (p *AudioProvider) effectiveIdleSecondsLocked(engine string) int64 {
+	idle := p.idleSeconds
+	switch engine {
+	case EngineSherpaONNX, EngineMLXAudio:
+		if p.cfg.SpeechKeepLoadedSecs > 0 || p.cfg.TtsKeepLoadedSecs > 0 {
+			best := p.cfg.SpeechKeepLoadedSecs
+			if p.cfg.TtsKeepLoadedSecs > best {
+				best = p.cfg.TtsKeepLoadedSecs
+			}
+			if best > 0 && p.idleSeconds == audioDefaultIdleSeconds {
+				idle = best
+			}
+		}
+	}
+	if idle <= 0 {
+		idle = audioDefaultIdleSeconds
+	}
+	return idle
 }
 
 func (p *AudioProvider) writeWorkerTokenFile(engine string) (token, tokenPath string, err error) {
@@ -1451,69 +2060,158 @@ func (p *AudioProvider) writeWorkerTokenFile(engine string) (token, tokenPath st
 	return token, tokenPath, nil
 }
 
-func (p *AudioProvider) ensureWorker(ctx context.Context, entry audioModelCatalogEntry) (*managedAudioWorker, error) {
-	if !p.isModelSupportedOnHost(entry) {
-		return nil, &ManagerActionError{Code: "PLATFORM_UNSUPPORTED", Message: entry.PlatformHint}
+func (p *AudioProvider) engineLock(engine string) *sync.Mutex {
+	if mu, ok := p.engineStartMu[engine]; ok && mu != nil {
+		return mu
 	}
-	useGPU := p.effectiveHardwareAccelEnabled()
-	if entry.Engine == EngineMLXAudio {
-		useGPU = true
-	}
-
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
+	defer p.mu.Unlock()
+	if p.engineStartMu == nil {
+		p.engineStartMu = make(map[string]*sync.Mutex)
 	}
-	if existing := p.workers[entry.Engine]; existing != nil && existing.alive() {
-		if entry.Engine != EngineSherpaONNX || existing.useGPU == useGPU {
-			p.mu.Unlock()
-			return existing, nil
-		}
-		delete(p.workers, entry.Engine)
-		p.mu.Unlock()
-		existing.stop()
-	} else {
-		p.mu.Unlock()
+	if mu, ok := p.engineStartMu[engine]; ok && mu != nil {
+		return mu
 	}
-
-	var (
-		worker *managedAudioWorker
-		err    error
-	)
-	if p.workerStarter != nil {
-		worker, err = p.workerStarter(ctx, entry.Engine, useGPU)
-	} else {
-		worker, err = p.spawnWorker(ctx, entry.Engine, useGPU)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		worker.stop()
-		return nil, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
-	}
-	if prev := p.workers[entry.Engine]; prev != nil && prev.alive() {
-		p.mu.Unlock()
-		worker.stop()
-		return prev, nil
-	}
-	p.workers[entry.Engine] = worker
-	p.mu.Unlock()
-	return worker, nil
+	mu := &sync.Mutex{}
+	p.engineStartMu[engine] = mu
+	return mu
 }
 
-func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU bool) (*managedAudioWorker, error) {
-	venvPy := p.engineVenvPython(engine)
-	if !isExecutableFile(venvPy) {
+func (p *AudioProvider) beginWorkerUse(w *managedAudioWorker, modelID string) {
+	p.mu.Lock()
+	w.inFlightTotal++
+	if w.inFlightByModel == nil {
+		w.inFlightByModel = make(map[string]int)
+	}
+	w.inFlightByModel[modelID]++
+	p.mu.Unlock()
+}
+
+func (p *AudioProvider) endWorkerUse(w *managedAudioWorker, modelID string, opSucceeded *bool, freshlySpawned bool) {
+	var toStop *managedAudioWorker
+	p.mu.Lock()
+	if w.inFlightTotal > 0 {
+		w.inFlightTotal--
+	}
+	if w.inFlightByModel != nil {
+		if w.inFlightByModel[modelID] > 1 {
+			w.inFlightByModel[modelID]--
+		} else {
+			delete(w.inFlightByModel, modelID)
+		}
+	}
+	failedCold := opSucceeded != nil && !*opSucceeded && freshlySpawned && len(w.loadedModels) == 0 && w.inFlightTotal == 0
+	drainingDone := w.stale && w.inFlightTotal == 0
+	if failedCold || drainingDone {
+		if p.workers[w.engine] == w {
+			delete(p.workers, w.engine)
+		}
+		toStop = w
+	}
+	p.mu.Unlock()
+	if toStop != nil {
+		toStop.stop()
+	}
+}
+
+func (p *AudioProvider) ensureWorker(ctx context.Context, entry audioModelCatalogEntry) (*managedAudioWorker, bool, error) {
+	if err := p.preflightReady(entry); err != nil {
+		return nil, false, err
+	}
+
+	startMu := p.engineLock(entry.Engine)
+	startMu.Lock()
+	defer startMu.Unlock()
+
+	for attempt := 0; attempt < 3; attempt++ {
+		useGPU := p.effectiveHardwareAccelEnabled()
+		if entry.Engine == EngineMLXAudio {
+			useGPU = true
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
+		}
+		startGen := p.hwAccelGen
+		idleSecs := p.effectiveIdleSecondsLocked(entry.Engine)
+		var staleToStop *managedAudioWorker
+		if existing := p.workers[entry.Engine]; existing != nil && existing.alive() && !existing.stale {
+			if entry.Engine != EngineSherpaONNX || (existing.hwAccelGen == startGen && existing.useGPU == useGPU) {
+				p.mu.Unlock()
+				return existing, false, nil
+			}
+			delete(p.workers, entry.Engine)
+			if existing.inFlightTotal == 0 {
+				staleToStop = existing
+			} else {
+				existing.stale = true
+			}
+		}
+		p.mu.Unlock()
+
+		if staleToStop != nil {
+			staleToStop.stop()
+		}
+
+		var (
+			worker *managedAudioWorker
+			err    error
+		)
+		if p.workerStarter != nil {
+			worker, err = p.workerStarter(ctx, entry.Engine, useGPU)
+		} else {
+			worker, err = p.spawnWorker(ctx, entry.Engine, useGPU, idleSecs)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if worker.loadedModels == nil {
+			worker.loadedModels = make(map[string]bool)
+		}
+		if worker.inFlightByModel == nil {
+			worker.inFlightByModel = make(map[string]int)
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			worker.stop()
+			return nil, false, &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Audio provider is closed."}
+		}
+		// Recheck hardware acceleration generation inside lock before registration so
+		// a concurrent toggle during cold start never registers a stale worker.
+		if entry.Engine == EngineSherpaONNX && p.hwAccelGen != startGen {
+			p.mu.Unlock()
+			worker.stop()
+			continue
+		}
+		if prev := p.workers[entry.Engine]; prev != nil && prev.alive() && !prev.stale {
+			p.mu.Unlock()
+			worker.stop()
+			return prev, false, nil
+		}
+		worker.hwAccelGen = startGen
+		p.workers[entry.Engine] = worker
+		p.mu.Unlock()
+		return worker, true, nil
+	}
+
+	return nil, false, &ManagerActionError{
+		Code:    "ENGINE_START_FAILED",
+		Message: "Hardware acceleration configuration changed repeatedly during audio worker startup.",
+	}
+}
+
+func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU bool, idleSecs int64) (*managedAudioWorker, error) {
+	if !p.verifyManagedAudioEngine(engine) {
 		return nil, &ManagerActionError{
 			Code:    "ENGINE_NOT_INSTALLED",
 			Message: fmt.Sprintf("Voice engine %s is not installed locally.", engine),
 		}
 	}
+	venvPy := p.engineVenvPython(engine)
 	modDir, err := p.manager.resolveModuleDir()
 	if err != nil {
 		return nil, &ManagerActionError{Code: "TOOL_FAILED", Message: err.Error()}
@@ -1521,6 +2219,9 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 	token, tokenPath, err := p.writeWorkerTokenFile(engine)
 	if err != nil {
 		return nil, &ManagerActionError{Code: "TOOL_FAILED", Message: err.Error()}
+	}
+	if idleSecs <= 0 {
+		idleSecs = audioDefaultIdleSeconds
 	}
 
 	var argv []string
@@ -1535,7 +2236,7 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 			"--funasr-dir", p.modelInstallDir(funasrEntry),
 			"--state-dir", p.stateDir,
 			"--use-gpu", strconv.FormatBool(useGPU),
-			"--idle-seconds", strconv.FormatInt(p.idleSeconds, 10),
+			"--idle-seconds", strconv.FormatInt(idleSecs, 10),
 		}
 	case EngineMLXAudio:
 		asrEntry, _ := lookupAudioCatalog(ModelIDQwen3ASR8Bit)
@@ -1545,7 +2246,7 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 			"--token-file", tokenPath,
 			"--asr-dir", p.modelInstallDir(asrEntry),
 			"--tts-dir", p.modelInstallDir(ttsEntry),
-			"--idle-seconds", strconv.FormatInt(p.idleSeconds, 10),
+			"--idle-seconds", strconv.FormatInt(idleSecs, 10),
 		}
 	default:
 		_ = os.Remove(tokenPath)
@@ -1562,6 +2263,7 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 		"HF_HUB_OFFLINE=1",
 		"TRANSFORMERS_OFFLINE=1",
 		"DIFFUSERS_OFFLINE=1",
+		"HF_DATASETS_OFFLINE=1",
 		"HF_HUB_DISABLE_TELEMETRY=1",
 		"NO_PROXY=127.0.0.1,localhost",
 		"no_proxy=127.0.0.1,localhost",
@@ -1679,6 +2381,80 @@ func (p *AudioProvider) spawnWorker(ctx context.Context, engine string, useGPU b
 	}
 }
 
+func (p *AudioProvider) loadModelForAction(ctx context.Context, entry audioModelCatalogEntry) error {
+	if err := p.preflightReady(entry); err != nil {
+		return err
+	}
+	return p.withArbiterIfNeeded(ctx, entry, func(leaseCtx context.Context) error {
+		worker, freshlySpawned, wErr := p.ensureWorker(leaseCtx, entry)
+		if wErr != nil {
+			return wErr
+		}
+		opOK := false
+		p.beginWorkerUse(worker, entry.ID)
+		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+
+		reqBody, _ := json.Marshal(map[string]any{"model": entry.ID})
+		httpReq, reqErr := http.NewRequestWithContext(leaseCtx, http.MethodPost, worker.baseURL+"/v1/load", bytes.NewReader(reqBody))
+		if reqErr != nil {
+			return &ManagerActionError{Code: "ENGINE_START_FAILED", Message: reqErr.Error()}
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+worker.bearerToken)
+		httpReq.Header.Set("Content-Type", "application/json")
+
+		resp, doErr := p.httpClient.Do(httpReq)
+		if doErr != nil {
+			return &ManagerActionError{Code: "ENGINE_START_FAILED", Message: doErr.Error()}
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		if resp.StatusCode != http.StatusOK {
+			var errPayload struct {
+				Code  string `json:"code"`
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(body, &errPayload)
+			code := strings.TrimSpace(errPayload.Code)
+			if code == "" {
+				code = "ENGINE_START_FAILED"
+			}
+			msg := strings.TrimSpace(errPayload.Error)
+			if msg == "" {
+				msg = fmt.Sprintf("audio worker load HTTP %d", resp.StatusCode)
+			}
+			return &ManagerActionError{Code: code, Message: msg}
+		}
+		var payload struct {
+			EffectiveDevice string `json:"effective_device"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		effDev := strings.TrimSpace(payload.EffectiveDevice)
+		if effDev == "" {
+			if entry.Engine == EngineMLXAudio {
+				effDev = "metal"
+			} else {
+				effDev = "cpu"
+			}
+		}
+		p.mu.Lock()
+		if entry.Engine == EngineMLXAudio {
+			// MLX Audio is single-resident; loading one evicts the sibling.
+			worker.loadedModels = map[string]bool{entry.ID: true}
+		} else {
+			worker.markModelLoaded(entry.ID)
+		}
+		worker.effectiveDevice = effDev
+		if entry.Role == "asr" {
+			p.lastSpeechDev = effDev
+		} else {
+			p.lastTtsDev = effDev
+		}
+		p.mu.Unlock()
+		opOK = true
+		return nil
+	})
+}
+
 func (p *AudioProvider) withArbiterIfNeeded(ctx context.Context, entry audioModelCatalogEntry, fn func(context.Context) error) error {
 	if p.arbiter == nil || entry.Engine != EngineMLXAudio {
 		return fn(ctx)
@@ -1721,17 +2497,43 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			Retryable: false,
 		}
 	}
+	if preErr := p.preflightReady(entry); preErr != nil {
+		var actErr *ManagerActionError
+		if errors.As(preErr, &actErr) {
+			return localmodels.SpeechTranscribeResult{}, &localmodels.SpeechTranscribeError{
+				Code:      actErr.Code,
+				Message:   actErr.Message,
+				Retryable: false,
+			}
+		}
+		return localmodels.SpeechTranscribeResult{}, &localmodels.SpeechTranscribeError{
+			Code:      "TRANSCRIBE_FAILED",
+			Message:   preErr.Error(),
+			Retryable: false,
+		}
+	}
+
+	lang := strings.TrimSpace(req.Language)
+	if lang == "" {
+		p.mu.Lock()
+		lang = p.cfg.SpeechLanguage
+		p.mu.Unlock()
+	}
 
 	var out localmodels.SpeechTranscribeResult
 	runErr := p.withArbiterIfNeeded(ctx, entry, func(leaseCtx context.Context) error {
-		worker, wErr := p.ensureWorker(leaseCtx, entry)
+		worker, freshlySpawned, wErr := p.ensureWorker(leaseCtx, entry)
 		if wErr != nil {
 			return wErr
 		}
+		opOK := false
+		p.beginWorkerUse(worker, entry.ID)
+		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+
 		q := url.Values{}
 		q.Set("model", entry.ID)
-		if strings.TrimSpace(req.Language) != "" {
-			q.Set("language", strings.TrimSpace(req.Language))
+		if lang != "" {
+			q.Set("language", lang)
 		}
 		endpoint := worker.baseURL + "/v1/asr/transcribe?" + q.Encode()
 		httpReq, reqErr := http.NewRequestWithContext(leaseCtx, http.MethodPost, endpoint, bytes.NewReader(wavBytes))
@@ -1788,10 +2590,15 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			effDev = "cpu"
 		}
 		p.mu.Lock()
-		worker.activeModel = entry.ID
+		if entry.Engine == EngineMLXAudio {
+			worker.loadedModels = map[string]bool{entry.ID: true}
+		} else {
+			worker.markModelLoaded(entry.ID)
+		}
 		worker.effectiveDevice = effDev
 		p.lastSpeechDev = effDev
 		p.mu.Unlock()
+		opOK = true
 
 		out = localmodels.SpeechTranscribeResult{
 			Text:            payload.Text,
@@ -1826,6 +2633,29 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 	return out, nil
 }
 
+func (p *AudioProvider) resolveTtsDefaults(entry audioModelCatalogEntry, reqVoice string, reqSpeed *float64) (voice string, speed float64) {
+	p.mu.Lock()
+	savedVoice := p.cfg.TtsVoice
+	savedSpeed := p.cfg.TtsSpeed
+	p.mu.Unlock()
+
+	voice = strings.TrimSpace(reqVoice)
+	if voice == "" {
+		if isVoiceValidForEntry(entry, savedVoice) {
+			voice = savedVoice
+		} else {
+			voice = entry.DefaultVoice
+		}
+	}
+	speed = 1.0
+	if reqSpeed != nil && *reqSpeed >= 0.5 && *reqSpeed <= 2.0 {
+		speed = *reqSpeed
+	} else if savedSpeed >= 0.5 && savedSpeed <= 2.0 {
+		speed = savedSpeed
+	}
+	return voice, speed
+}
+
 // Synthesize runs batch WAV synthesis on an lx-* TTS model via its loopback worker.
 func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynthesizeRequest) (localmodels.TtsSynthesizeResult, error) {
 	if p == nil {
@@ -1847,21 +2677,33 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			Retryable: false,
 		}
 	}
-	speed := 1.0
-	if req.Speed != nil && *req.Speed >= 0.5 && *req.Speed <= 2.0 {
-		speed = *req.Speed
+	if preErr := p.preflightReady(entry); preErr != nil {
+		var actErr *ManagerActionError
+		if errors.As(preErr, &actErr) {
+			return localmodels.TtsSynthesizeResult{}, &localmodels.TtsSynthesizeError{
+				Code:      actErr.Code,
+				Message:   actErr.Message,
+				Retryable: false,
+			}
+		}
+		return localmodels.TtsSynthesizeResult{}, &localmodels.TtsSynthesizeError{
+			Code:      "SYNTHESIZE_FAILED",
+			Message:   preErr.Error(),
+			Retryable: false,
+		}
 	}
-	voice := strings.TrimSpace(req.Voice)
-	if voice == "" {
-		voice = entry.DefaultVoice
-	}
+	voice, speed := p.resolveTtsDefaults(entry, req.Voice, req.Speed)
 
 	var out localmodels.TtsSynthesizeResult
 	runErr := p.withArbiterIfNeeded(ctx, entry, func(leaseCtx context.Context) error {
-		worker, wErr := p.ensureWorker(leaseCtx, entry)
+		worker, freshlySpawned, wErr := p.ensureWorker(leaseCtx, entry)
 		if wErr != nil {
 			return wErr
 		}
+		opOK := false
+		p.beginWorkerUse(worker, entry.ID)
+		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+
 		reqBody, _ := json.Marshal(map[string]any{
 			"model":    entry.ID,
 			"text":     req.Input,
@@ -1937,10 +2779,15 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			reqDev = "gpu"
 		}
 		p.mu.Lock()
-		worker.activeModel = entry.ID
+		if entry.Engine == EngineMLXAudio {
+			worker.loadedModels = map[string]bool{entry.ID: true}
+		} else {
+			worker.markModelLoaded(entry.ID)
+		}
 		worker.effectiveDevice = effDev
 		p.lastTtsDev = effDev
 		p.mu.Unlock()
+		opOK = true
 
 		out = localmodels.TtsSynthesizeResult{
 			AudioWavBase64:  base64.StdEncoding.EncodeToString(wavBytes),
@@ -2002,21 +2849,33 @@ func (p *AudioProvider) SynthesizeStream(
 			Retryable: false,
 		}
 	}
-	speed := 1.0
-	if req.Speed != nil && *req.Speed >= 0.5 && *req.Speed <= 2.0 {
-		speed = *req.Speed
+	if preErr := p.preflightReady(entry); preErr != nil {
+		var actErr *ManagerActionError
+		if errors.As(preErr, &actErr) {
+			return localmodels.TtsStreamResult{}, &localmodels.TtsSynthesizeError{
+				Code:      actErr.Code,
+				Message:   actErr.Message,
+				Retryable: false,
+			}
+		}
+		return localmodels.TtsStreamResult{}, &localmodels.TtsSynthesizeError{
+			Code:      "SYNTHESIZE_FAILED",
+			Message:   preErr.Error(),
+			Retryable: false,
+		}
 	}
-	voice := strings.TrimSpace(req.Voice)
-	if voice == "" {
-		voice = entry.DefaultVoice
-	}
+	voice, speed := p.resolveTtsDefaults(entry, req.Voice, req.Speed)
 
 	var out localmodels.TtsStreamResult
 	runErr := p.withArbiterIfNeeded(ctx, entry, func(leaseCtx context.Context) error {
-		worker, wErr := p.ensureWorker(leaseCtx, entry)
+		worker, freshlySpawned, wErr := p.ensureWorker(leaseCtx, entry)
 		if wErr != nil {
 			return wErr
 		}
+		opOK := false
+		p.beginWorkerUse(worker, entry.ID)
+		defer p.endWorkerUse(worker, entry.ID, &opOK, freshlySpawned)
+
 		reqBody, _ := json.Marshal(map[string]any{
 			"model":    entry.ID,
 			"text":     req.Input,
@@ -2123,10 +2982,15 @@ func (p *AudioProvider) SynthesizeStream(
 		}
 
 		p.mu.Lock()
-		worker.activeModel = entry.ID
+		if entry.Engine == EngineMLXAudio {
+			worker.loadedModels = map[string]bool{entry.ID: true}
+		} else {
+			worker.markModelLoaded(entry.ID)
+		}
 		worker.effectiveDevice = effDev
 		p.lastTtsDev = effDev
 		p.mu.Unlock()
+		opOK = true
 
 		durSec := float64(totalBytes/2) / float64(sampleRate)
 		out = localmodels.TtsStreamResult{
@@ -2167,16 +3031,114 @@ func (p *AudioProvider) SynthesizeStream(
 	return out, nil
 }
 
-func (p *AudioProvider) stopWorkerForEngine(engine string) {
+func (p *AudioProvider) sendWorkerUnloadRPC(ctx context.Context, w *managedAudioWorker, modelID string) {
+	if p == nil || w == nil || !w.alive() || strings.TrimSpace(w.baseURL) == "" {
+		return
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	endpoint := w.baseURL + "/v1/unload"
+	if strings.TrimSpace(modelID) != "" {
+		endpoint += "?model=" + url.QueryEscape(strings.TrimSpace(modelID))
+	}
+	req, err := http.NewRequestWithContext(rpcCtx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+w.bearerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
+// UnloadModel unloads a single lx-* model without disrupting sibling models or
+// in-flight requests sharing the same worker process.
+func (p *AudioProvider) UnloadModel(ctx context.Context, modelID string) {
+	if p == nil {
+		return
+	}
+	entry, ok := lookupAudioCatalog(modelID)
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	w := p.workers[entry.Engine]
+	p.mu.Unlock()
+	if w == nil {
+		return
+	}
+	p.sendWorkerUnloadRPC(ctx, w, entry.ID)
+
+	var toStop *managedAudioWorker
+	p.mu.Lock()
+	w.unmarkModelLoaded(entry.ID)
+	if len(w.loadedModels) == 0 && w.inFlightTotal == 0 {
+		if p.workers[entry.Engine] == w {
+			delete(p.workers, entry.Engine)
+			toStop = w
+		}
+	}
+	p.mu.Unlock()
+	if toStop != nil {
+		toStop.stop()
+	}
+}
+
+// UnloadSpeech unloads only lx-* ASR models without disturbing active TTS synthesis.
+func (p *AudioProvider) UnloadSpeech(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	for _, entry := range audioModelCatalog {
+		if entry.Role == "asr" {
+			p.UnloadModel(ctx, entry.ID)
+		}
+	}
+}
+
+// UnloadTts unloads only lx-* TTS models without disturbing active ASR transcription.
+func (p *AudioProvider) UnloadTts(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	for _, entry := range audioModelCatalog {
+		if entry.Role == "tts" {
+			p.UnloadModel(ctx, entry.ID)
+		}
+	}
+}
+
+// UnloadEngine unloads all models on a single engine (used by MemoryArbiter
+// before exclusive video leases).
+func (p *AudioProvider) UnloadEngine(ctx context.Context, engine string) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	w := p.workers[engine]
-	delete(p.workers, engine)
 	p.mu.Unlock()
-	if w != nil {
-		w.stop()
+	if w == nil {
+		return
+	}
+	p.sendWorkerUnloadRPC(ctx, w, "")
+	var toStop *managedAudioWorker
+	p.mu.Lock()
+	w.loadedModels = make(map[string]bool)
+	if w.inFlightTotal == 0 {
+		if p.workers[engine] == w {
+			delete(p.workers, engine)
+			toStop = w
+		}
+	} else {
+		w.stale = true
+	}
+	p.mu.Unlock()
+	if toStop != nil {
+		toStop.stop()
 	}
 }
 
@@ -2204,18 +3166,21 @@ func (p *AudioProvider) Close(ctx context.Context) error {
 	if p == nil {
 		return nil
 	}
+	if p.unregisterArbiter != nil {
+		p.unregisterArbiter()
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
-	cancels := make([]context.CancelFunc, 0, len(p.pollStop))
-	for id, fn := range p.pollStop {
-		if fn != nil {
-			cancels = append(cancels, fn)
+	cancels := make([]context.CancelFunc, 0, len(p.downloads))
+	for id, tr := range p.downloads {
+		if tr != nil && tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
 		}
-		delete(p.pollStop, id)
+		delete(p.downloads, id)
 	}
 	workers := make([]*managedAudioWorker, 0, len(p.workers))
 	for eng, w := range p.workers {

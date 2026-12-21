@@ -16,6 +16,10 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { VoiceModelsUnifiedSection } from "./multi-angle-sections";
 import { localModelsVoiceEnginesMessages } from "./voice-engines.messages";
+import {
+  isHostAppleSilicon,
+  isPhase3VoiceModelSupportedOnHost,
+} from "./voice-models-enhanced";
 
 const tenantId = "tenant-northstar";
 const computerId = "computer-jenny-mac";
@@ -130,10 +134,10 @@ describe("Phase 3 Voice Engines UI", () => {
     expect(screen.getByText("MLX Audio 8-bit")).toBeVisible();
     expect(
       screen.getByText(
-        "Repo: csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30",
+        "Source: csukuangfj/sherpa-onnx-funasr-nano-int8-2025-12-30",
       ),
     ).toBeVisible();
-    expect(screen.getByText("Repo: Qwen/Qwen3-ASR-1.7B-hf")).toBeVisible();
+    expect(screen.getByText("Source: Qwen/Qwen3-ASR-1.7B-hf")).toBeVisible();
 
     // Honest cross-platform warning on Windows + Download disabled for MLX ASR
     expect(
@@ -299,10 +303,10 @@ describe("Phase 3 Voice Engines UI", () => {
     ).toBeVisible();
     expect(screen.getByText("Qwen3-TTS CustomVoice (8-bit)")).toBeVisible();
     expect(
-      screen.getByText("Repo: csukuangfj/kokoro-multi-lang-v1_1"),
+      screen.getByText("Source: csukuangfj/kokoro-multi-lang-v1_1"),
     ).toBeVisible();
     expect(
-      screen.getByText("Repo: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
+      screen.getByText("Source: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
     ).toBeVisible();
 
     const previewButton = screen.getByRole("button", {
@@ -317,6 +321,20 @@ describe("Phase 3 Voice Engines UI", () => {
     expect(synthCalls[0]?.model_id).toBe("lx-kokoro-v1.1-multi");
     expect(synthCalls[0]?.voice).toBe("lx_kokoro_zf_001");
     expect(synthCalls[0]?.input).toContain("LingerX");
+    expect(synthCalls[0]?.input).toContain("\u4f60\u597d");
+  });
+
+  it("does not optimistically assume Apple Silicon when host platform is unknown", () => {
+    expect(isHostAppleSilicon(undefined)).toBe(false);
+    expect(isHostAppleSilicon({})).toBe(false);
+    expect(isHostAppleSilicon({ os: "darwin", arch: "" })).toBe(false);
+    expect(isHostAppleSilicon({ os: "darwin", arch: "arm64" })).toBe(true);
+    expect(
+      isPhase3VoiceModelSupportedOnHost("lx-qwen3-asr-1.7b-8bit", undefined),
+    ).toBe(false);
+    expect(
+      isPhase3VoiceModelSupportedOnHost("lx-funasr-nano-int8", undefined),
+    ).toBe(true);
   });
 
   it("keeps zh-CN voice engines shard in exact parity with EN messages", async () => {

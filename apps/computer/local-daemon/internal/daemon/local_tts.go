@@ -159,14 +159,25 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 		}
 	default:
 		slog.Info("local_tts.command_received", "action", action.Name, "model", action.Model)
-		if d.audioProvider != nil && (action.Name == localmodels.TtsActionRefresh || action.Name == localmodels.TtsActionUnload || action.Name == localmodels.TtsActionConfigure) {
-			_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
-		}
 		var answered bool
 		refusal, answered = d.localTts.Act(ctx, action, expiresAt)
 		if !answered {
 			slog.Info("local_tts.answer_missed_deadline", "action", action.Name, "model", action.Model)
 			return nil
+		}
+		if d.audioProvider != nil && refusal == nil {
+			switch action.Name {
+			case localmodels.TtsActionRefresh:
+				_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
+			case localmodels.TtsActionConfigure:
+				_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
+			case localmodels.TtsActionUnload:
+				// Only unload lx-* TTS models on a global TTS unload (empty target);
+				// targeting a specific upstream model never touches lx-* workers.
+				if strings.TrimSpace(action.Model) == "" {
+					_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
+				}
+			}
 		}
 	}
 	route := protocol.EventCapabilityLocalTtsActionAccepted

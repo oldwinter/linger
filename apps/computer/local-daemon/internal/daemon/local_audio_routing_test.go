@@ -170,3 +170,183 @@ func TestDaemonAudioProviderMergesSnapshotsAndRoutesLxModels(t *testing.T) {
 		t.Fatalf("expected upstream ASR to handle sensevoice-small, got %+v", upstreamSpeech.lastTranscribe)
 	}
 }
+
+func TestP1_3_DaemonSharesSingleMemoryArbiterBetweenLocalMediaAndAudioProvider(t *testing.T) {
+	stateDir := t.TempDir()
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "comp_shared_arb",
+		StateDirectory:    stateDir,
+		ControlPlane:      fakeControlPlane{},
+		IdentityStore:     fakeStore{},
+		OperationResolver: fakeOperationResolver{},
+	})
+	if err != nil {
+		t.Fatalf("newTestDaemon: %v", err)
+	}
+	defer func() {
+		if d.audioProvider != nil {
+			_ = d.audioProvider.Close(context.Background())
+		}
+		if d.localMedia != nil {
+			_ = d.localMedia.Close(context.Background())
+		}
+	}()
+	if d.localMedia == nil || d.localMedia.arbiter == nil {
+		t.Fatal("expected daemon to initialize localMedia with an arbiter")
+	}
+	if d.audioProvider == nil {
+		t.Fatal("expected daemon to initialize audioProvider")
+	}
+	if d.audioProvider.Arbiter() != d.localMedia.arbiter {
+		t.Fatalf("expected daemon to share one MemoryArbiter instance between localMedia (%p) and audioProvider (%p)", d.localMedia.arbiter, d.audioProvider.Arbiter())
+	}
+	// Verify that acquiring a video ExclusiveLease on localMedia's arbiter is
+	// visible on the exact same arbiter instance held by audioProvider.
+	lease, err := d.localMedia.arbiter.AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityVideo,
+		ModelID:            "wan2.1-t2v-1.3b",
+		EstimatedPeakBytes: 10 << 30,
+	})
+	if err != nil {
+		t.Fatalf("AcquireExclusive on localMedia.arbiter: %v", err)
+	}
+	defer lease.Release()
+
+	// Verify localMedia's ArbiterStatus reflects the active exclusive lease.
+	st, ok := d.localMedia.ArbiterStatus()
+	if !ok || !st.ExclusiveActive {
+		t.Fatalf("expected ExclusiveActive=true on shared arbiter, got ok=%v status=%+v", ok, st)
+	}
+}
+
+func TestP1_4_UpstreamConfigureRefusalPreservesLxSelectionAndSnapshotNeverDualActive(t *testing.T) {
+	stateDir := t.TempDir()
+	audioProv, err := multimodal.NewAudioProvider(multimodal.AudioProviderConfig{
+		StateDirectory: stateDir,
+		HostGOOS:       "darwin",
+		HostGOARCH:     "arm64",
+	})
+	if err != nil {
+		t.Fatalf("NewAudioProvider: %v", err)
+	}
+	defer func() { _ = audioProv.Close(context.Background()) }()
+
+	ttsStream := &captureEventStream{}
+	upstreamTts := &fakeLocalTtsLibrary{
+		actAnswered: true,
+		actRefusal:  &wire.LocalTtsActionRefusal{Code: "INVALID_STATE", Detail: "upstream moss not installed"},
+	}
+
+	d := &Daemon{
+		protocolVersion: protocol.Version,
+		computerID:      "comp_1",
+		owners:          []ComputerOwner{{TenantID: "ten_1", OwnerActorID: "act_1"}},
+		localTts:        upstreamTts,
+		audioProvider:   audioProv,
+		localTtsStream:  ttsStream,
+	}
+
+	// 1. Select lx-kokoro-v1.1-multi first.
+	lxCfg, _ := json.Marshal(wire.CapabilityLocalTtsActionExecute{
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindLocalTtsAction,
+		ProtocolVersion: protocol.Version,
+		CommandID:       "cmd_lx_tts_select",
+		RunnerID:        "comp_1",
+		TenantID:        "ten_1",
+		OwnerActorID:    "act_1",
+		ConnectionEpoch: 1,
+		ExpiresAt:       time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano),
+		Action:          localmodels.TtsActionConfigure,
+		ModelID:         multimodal.ModelIDKokoroV11,
+		Voice:           "lx_kokoro_zf_001",
+	})
+	if err := d.handleLocalTtsActionCommand(context.Background(), ttsStream, protocol.Command{
+		Type: protocol.CommandCapabilityLocalTtsAction, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_lx_tts_select", RunnerID: "comp_1", ConnectionEpoch: 1, Payload: lxCfg,
+	}); err != nil {
+		t.Fatalf("select lx-kokoro: %v", err)
+	}
+	if audioProv.ActiveTtsModelID() != multimodal.ModelIDKokoroV11 {
+		t.Fatalf("expected lx-kokoro selected, got %q", audioProv.ActiveTtsModelID())
+	}
+
+	// 2. Attempt switching back to upstream moss while upstream refuses INVALID_STATE -> MUST preserve lx-kokoro!
+	upCfg, _ := json.Marshal(wire.CapabilityLocalTtsActionExecute{
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindLocalTtsAction,
+		ProtocolVersion: protocol.Version,
+		CommandID:       "cmd_up_tts_refused",
+		RunnerID:        "comp_1",
+		TenantID:        "ten_1",
+		OwnerActorID:    "act_1",
+		ConnectionEpoch: 1,
+		ExpiresAt:       time.Now().UTC().Add(30 * time.Second).Format(time.RFC3339Nano),
+		Action:          localmodels.TtsActionConfigure,
+		ModelID:         "moss-tts-nano-100m",
+	})
+	if err := d.handleLocalTtsActionCommand(context.Background(), ttsStream, protocol.Command{
+		Type: protocol.CommandCapabilityLocalTtsAction, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_up_tts_refused", RunnerID: "comp_1", ConnectionEpoch: 1, Payload: upCfg,
+	}); err != nil {
+		t.Fatalf("upstream refused configure: %v", err)
+	}
+	if audioProv.ActiveTtsModelID() != multimodal.ModelIDKokoroV11 {
+		t.Fatalf("expected lx-kokoro preserved after upstream refusal, got %q", audioProv.ActiveTtsModelID())
+	}
+
+	// 3. Merging a snapshot where upstream base ALSO reports moss Active=true MUST emit at most 1 active row (lx-kokoro).
+	d.PublishLocalTts(wire.LocalTtsSnapshot{
+		Available:  true,
+		ObservedAt: "2026-12-21T00:00:00Z",
+		Config:     &wire.LocalTtsConfig{ModelID: "moss-tts-nano-100m"},
+		Models: []wire.LocalTtsModel{
+			{ID: "moss-tts-nano-100m", Name: "MOSS", Engine: "onnxruntime", State: "idle", Active: true, Languages: []string{"zh", "en"}},
+		},
+	})
+	var snapFrame wire.RunnerLocalTts
+	if err := json.Unmarshal(ttsStream.events[len(ttsStream.events)-1].Payload, &snapFrame); err != nil {
+		t.Fatal(err)
+	}
+	activeIDs := []string{}
+	for _, m := range snapFrame.LocalTts.Models {
+		if m.Active {
+			activeIDs = append(activeIDs, m.ID)
+		}
+	}
+	if len(activeIDs) != 1 || activeIDs[0] != multimodal.ModelIDKokoroV11 {
+		t.Fatalf("expected single authoritative active model [%s], got %v", multimodal.ModelIDKokoroV11, activeIDs)
+	}
+
+	// 4. When upstream configure succeeds, lx-kokoro selection clears and ONLY moss is active.
+	upstreamTts.actRefusal = nil
+	if err := d.handleLocalTtsActionCommand(context.Background(), ttsStream, protocol.Command{
+		Type: protocol.CommandCapabilityLocalTtsAction, ProtocolVersion: protocol.Version,
+		CommandID: "cmd_up_tts_ok", RunnerID: "comp_1", ConnectionEpoch: 1, Payload: upCfg,
+	}); err != nil {
+		t.Fatalf("upstream ok configure: %v", err)
+	}
+	if audioProv.ActiveTtsModelID() != "" {
+		t.Fatalf("expected lx-kokoro cleared after upstream configure succeeded, got %q", audioProv.ActiveTtsModelID())
+	}
+	d.PublishLocalTts(wire.LocalTtsSnapshot{
+		Available:  true,
+		ObservedAt: "2026-12-21T00:00:00Z",
+		Config:     &wire.LocalTtsConfig{ModelID: "moss-tts-nano-100m"},
+		Models: []wire.LocalTtsModel{
+			{ID: "moss-tts-nano-100m", Name: "MOSS", Engine: "onnxruntime", State: "idle", Active: true, Languages: []string{"zh", "en"}},
+		},
+	})
+	if err := json.Unmarshal(ttsStream.events[len(ttsStream.events)-1].Payload, &snapFrame); err != nil {
+		t.Fatal(err)
+	}
+	activeIDs = nil
+	for _, m := range snapFrame.LocalTts.Models {
+		if m.Active {
+			activeIDs = append(activeIDs, m.ID)
+		}
+	}
+	if len(activeIDs) != 1 || activeIDs[0] != "moss-tts-nano-100m" {
+		t.Fatalf("expected single active upstream model [moss-tts-nano-100m], got %v", activeIDs)
+	}
+}

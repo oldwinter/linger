@@ -31,6 +31,7 @@ def enforce_offline_env() -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["DIFFUSERS_OFFLINE"] = "1"
+    os.environ["HF_DATASETS_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     os.environ["DO_NOT_TRACK"] = "1"
@@ -351,6 +352,27 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         # Never log user speech transcripts, prompts, or bearer tokens.
         return
 
+    def _valid_loopback_host(self) -> bool:
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        if raw_host.startswith("["):
+            end = raw_host.find("]")
+            if end < 0:
+                return False
+            hostname = raw_host[1:end]
+            rest = raw_host[end + 1 :]
+            if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+                return False
+            return hostname == "::1"
+        if ":" in raw_host:
+            hostname, port = raw_host.rsplit(":", 1)
+            if not port.isdigit():
+                return False
+        else:
+            hostname = raw_host
+        return hostname in ("127.0.0.1", "localhost")
+
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
@@ -385,6 +407,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
+        if not self._valid_loopback_host():
+            self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
+            return
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
             return
@@ -409,6 +434,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
+        if not self._valid_loopback_host():
+            self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
+            return
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
             return
@@ -417,9 +445,44 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlparse(self.path)
             qs = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
 
+            if parsed.path == "/v1/load":
+                raw_body = self._read_bounded_body(65536)
+                model = qs.get("model", "").strip()
+                if raw_body:
+                    try:
+                        obj = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ValueError(f"invalid JSON body: {exc}") from exc
+                    if not isinstance(obj, dict):
+                        raise ValueError("JSON body must be an object")
+                    model = str(obj.get("model") or model).strip()
+                if not model:
+                    raise ValueError("model is required")
+                load_fn = getattr(srv.backend, "load_model", None)
+                if load_fn is None:
+                    raise ValueError("backend does not support explicit load")
+                res = load_fn(model)
+                self._send_json(200, res)
+                return
+
             if parsed.path == "/v1/unload":
-                srv.backend.unload()
-                self._send_json(200, {"ok": True})
+                raw_body = self._read_bounded_body(65536)
+                model = qs.get("model", "").strip()
+                if raw_body:
+                    try:
+                        obj = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(obj, dict) and obj.get("model"):
+                            model = str(obj.get("model")).strip()
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        pass
+                if model:
+                    try:
+                        srv.backend.unload(model=model)
+                    except TypeError:
+                        srv.backend.unload()
+                else:
+                    srv.backend.unload()
+                self._send_json(200, {"ok": True, "model": model})
                 return
 
             if parsed.path == "/v1/asr/transcribe":
@@ -528,10 +591,22 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 self._send_json(500, {"error": "TTS synthesis produced empty audio", "code": "EMPTY_AUDIO"})
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
             return
-        except ConnectionResetError:
-            return
+        except Exception:
+            if headers_sent:
+                # Never write an error JSON body after HTTP 200 chunked headers are on the wire.
+                self.close_connection = True
+                return
+            raise
+        finally:
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 def emit_ready_line(payload: Dict[str, Any]) -> None:

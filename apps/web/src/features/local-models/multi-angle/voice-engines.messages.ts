@@ -14,18 +14,17 @@ export const localModelsVoiceEnginesMessages = defineMessages(
     engineBadgeMlxAudio8Bit: "MLX Audio 8-bit",
 
     // Platform labels & cross-platform honest guidance
-    platformCrossPlatform: "Cross-platform",
+    platformCrossPlatform: "macOS / Linux / Windows (x64)",
     platformAppleSilicon: "Apple Silicon",
     platformUnsupportedAsrHint:
       "Requires Apple Silicon Mac (M-series). Use FunASR Nano on this computer.",
     platformUnsupportedTtsHint:
       "Requires Apple Silicon Mac (M-series). Use Kokoro v1.1 (ZH/EN Bilingual) on this computer.",
-    repoSourcePrefix: "Repo: {repo}",
+    repoSourcePrefix: "Source: {repo}",
 
     // Bilingual mixed-read TTS preview
     bilingualPreviewAction: "Preview ZH/EN",
-    bilingualPreviewSample:
-      "Hello LingerX, switching smoothly between Chinese and English speech.",
+    bilingualPreviewSample: "\u4f60\u597d LingerX, today is a great day.",
     bilingualPreviewHint: "Sample: {sample}",
 
     // Curated voice display names (Kokoro v1.1 & Qwen3-TTS CustomVoice)

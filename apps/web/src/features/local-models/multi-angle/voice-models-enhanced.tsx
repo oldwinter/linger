@@ -122,10 +122,10 @@ export function phase3VoiceModelDisplayName(
 export function isHostAppleSilicon(
   host: VoiceHostPlatform | null | undefined,
 ): boolean {
-  if (!host) return true;
+  if (!host) return false;
   const os = (host.os ?? "").trim().toLowerCase();
   const arch = (host.arch ?? "").trim().toLowerCase();
-  if (!os && !arch) return true;
+  if (!os || !arch) return false;
   return os === "darwin" && (arch === "arm64" || arch === "aarch64");
 }
 

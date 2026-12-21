@@ -18,6 +18,7 @@ from ..catalog_audio import (
     QWEN3_TTS_CUSTOM_VOICES,
     resolve_qwen3_tts_speaker,
 )
+from ..state import assert_no_symlink_in_tree
 from ._audio_http import (
     LoopbackAudioServer,
     decode_wav_to_mono_float32,
@@ -168,8 +169,45 @@ class MlxAudioBackend:
                 out.update(_mlx_memory_stats())
             return out
 
-    def unload(self) -> None:
+    def load_model(self, model: str) -> Dict[str, Any]:
+        target = (model or "").strip()
+        if target == MODEL_ID_QWEN3_ASR_8BIT:
+            self._ensure_asr()
+            return {
+                "ok": True,
+                "model": MODEL_ID_QWEN3_ASR_8BIT,
+                "provider": "metal",
+                "effective_device": "metal",
+                "fallback_reason": "",
+            }
+        if target == MODEL_ID_QWEN3_TTS_CUSTOMVOICE:
+            self._ensure_tts()
+            return {
+                "ok": True,
+                "model": MODEL_ID_QWEN3_TTS_CUSTOMVOICE,
+                "provider": "metal",
+                "effective_device": "metal",
+                "fallback_reason": "",
+            }
+        raise ValueError(f"Unsupported MLX Audio model: {model}")
+
+    def unload(self, model: str = "") -> None:
+        target = (model or "").strip()
         with self._lock:
+            if target == MODEL_ID_QWEN3_ASR_8BIT:
+                self._asr_model = None
+                if self._active_model == MODEL_ID_QWEN3_ASR_8BIT:
+                    self._active_model = MODEL_ID_QWEN3_TTS_CUSTOMVOICE if self._tts_model is not None else ""
+                _clear_mlx_cache()
+                return
+            if target == MODEL_ID_QWEN3_TTS_CUSTOMVOICE:
+                self._tts_model = None
+                if self._active_model == MODEL_ID_QWEN3_TTS_CUSTOMVOICE:
+                    self._active_model = MODEL_ID_QWEN3_ASR_8BIT if self._asr_model is not None else ""
+                _clear_mlx_cache()
+                return
+            if target:
+                raise ValueError(f"Unsupported MLX Audio model: {model}")
             self._asr_model = None
             self._tts_model = None
             self._active_model = ""
@@ -196,9 +234,15 @@ class MlxAudioBackend:
                 return self._asr_model
             if self._asr_dir is None or not self._asr_dir.is_dir():
                 raise FileNotFoundError(f"Qwen3-ASR 1.7B model directory not found: {self._asr_dir}")
+            try:
+                assert_no_symlink_in_tree(self._asr_dir, self._asr_dir.parent)
+            except ValueError as exc:
+                raise FileNotFoundError(f"Unsafe Qwen3-ASR model path: {exc}") from exc
             # Release TTS weights before loading 1.7B ASR on constrained 24 GiB Macs.
             if self._tts_model is not None:
                 self._tts_model = None
+                if self._active_model == MODEL_ID_QWEN3_TTS_CUSTOMVOICE:
+                    self._active_model = ""
                 _clear_mlx_cache()
             from mlx_audio.stt import load as stt_load
 
@@ -212,9 +256,15 @@ class MlxAudioBackend:
                 return self._tts_model
             if self._tts_dir is None or not self._tts_dir.is_dir():
                 raise FileNotFoundError(f"Qwen3-TTS CustomVoice model directory not found: {self._tts_dir}")
+            try:
+                assert_no_symlink_in_tree(self._tts_dir, self._tts_dir.parent)
+            except ValueError as exc:
+                raise FileNotFoundError(f"Unsafe Qwen3-TTS model path: {exc}") from exc
             # Release 1.7B ASR weights before loading TTS on constrained 24 GiB Macs.
             if self._asr_model is not None:
                 self._asr_model = None
+                if self._active_model == MODEL_ID_QWEN3_ASR_8BIT:
+                    self._active_model = ""
                 _clear_mlx_cache()
             from mlx_audio.tts import load as tts_load
 

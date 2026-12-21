@@ -1446,7 +1446,7 @@ func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[strin
 		return nil, err
 	}
 	if onChange != nil {
-		go onChange(status.Enabled)
+		onChange(status.Enabled)
 	}
 	return hardwareAccelStatusMap(status), nil
 }

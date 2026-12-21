@@ -681,6 +681,12 @@ func New(options Options) (*Daemon, error) {
 		enabled := *options.WindowsGitBash
 		windowsGitBash = &enabled
 	}
+	localMedia := resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels)
+	var sharedArbiter *multimodal.MemoryArbiter
+	if localMedia != nil {
+		sharedArbiter = localMedia.arbiter
+	}
+	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels, sharedArbiter)
 	d := &Daemon{
 		controlPlane:                   options.ControlPlane,
 		identityStore:                  options.IdentityStore,
@@ -709,8 +715,8 @@ func New(options Options) (*Daemon, error) {
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,
 		localTts:                       options.LocalTts,
-		audioProvider:                  resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels),
-		localMedia:                     resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
+		audioProvider:                  audioProvider,
+		localMedia:                     localMedia,
 		ttsStreams:                     make(map[string]*ttsStreamEntry),
 		modelSource:                    options.ModelSource,
 		downloadSourceFile:             options.DownloadSourceFile,

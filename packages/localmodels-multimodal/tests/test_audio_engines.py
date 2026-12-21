@@ -60,6 +60,8 @@ class _StubAudioBackend:
         self.engine = engine
         self.device = device
         self.unloaded = False
+        self.unloaded_models: List[str] = []
+        self.loaded_models: List[str] = []
         self.last_transcribe: Dict[str, Any] = {}
         self.last_tts: Dict[str, Any] = {}
 
@@ -69,11 +71,27 @@ class _StubAudioBackend:
             "engine": self.engine,
             "provider": self.device,
             "effective_device": self.device,
-            "loaded_models": [],
+            "loaded_models": list(self.loaded_models),
         }
 
-    def unload(self) -> None:
+    def load_model(self, model: str) -> Dict[str, Any]:
+        if model not in self.loaded_models:
+            self.loaded_models.append(model)
+        return {
+            "ok": True,
+            "model": model,
+            "provider": self.device,
+            "effective_device": self.device,
+            "fallback_reason": "",
+        }
+
+    def unload(self, model: str = "") -> None:
         self.unloaded = True
+        if model:
+            self.unloaded_models.append(model)
+            self.loaded_models = [m for m in self.loaded_models if m != model]
+        else:
+            self.loaded_models.clear()
 
     def list_voices(self, model: str = "") -> Dict[str, Any]:
         if self.engine == "mlx-audio":
@@ -352,16 +370,57 @@ class LoopbackAudioServerTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertGreaterEqual(len(json.loads(raw)["voices"]), 8)
 
-        # Unload endpoint
+        # Explicit /v1/load endpoint
+        st, _, raw = self._request(
+            "POST",
+            "/v1/load",
+            body=json.dumps({"model": MODEL_ID_KOKORO_V11}).encode("utf-8"),
+            token=self.token,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw)["model"], MODEL_ID_KOKORO_V11)
+        self.assertIn(MODEL_ID_KOKORO_V11, self.backend.loaded_models)
+
+        # Targeted /v1/unload?model=... unloads only that model
+        st, _, _ = self._request(
+            "POST",
+            f"/v1/unload?model={MODEL_ID_FUNASR_NANO}",
+            body=b"{}",
+            token=self.token,
+        )
+        self.assertEqual(st, 200)
+        self.assertIn(MODEL_ID_FUNASR_NANO, self.backend.unloaded_models)
+        self.assertIn(MODEL_ID_KOKORO_V11, self.backend.loaded_models)
+
+        # Full unload endpoint
         st, _, _ = self._request("POST", "/v1/unload", body=b"{}", token=self.token)
         self.assertEqual(st, 200)
         self.assertTrue(self.backend.unloaded)
+        self.assertEqual(self.backend.loaded_models, [])
+
+    def test_host_header_rejects_non_loopback_dns_rebinding(self) -> None:
+        import http.client
+
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request(
+                "GET",
+                "/health",
+                headers={"Host": "evil.example.com:8080", "Authorization": f"Bearer {self.token}"},
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 403)
+            resp.read()
+        finally:
+            conn.close()
 
     def test_token_file_rejects_symlink_and_offline_env_enforced(self) -> None:
         enforce_offline_env()
         self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
         self.assertEqual(os.environ.get("TRANSFORMERS_OFFLINE"), "1")
         self.assertEqual(os.environ.get("DIFFUSERS_OFFLINE"), "1")
+        self.assertEqual(os.environ.get("HF_DATASETS_OFFLINE"), "1")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -398,6 +457,48 @@ class LoopbackAudioServerTests(unittest.TestCase):
             sherpa_backend.transcribe(_make_sine_wav(), model=MODEL_ID_FUNASR_NANO)
         with self.assertRaises(FileNotFoundError):
             sherpa_backend.synthesize_wav(text="hello", model=MODEL_ID_KOKORO_V11)
+
+    def test_backends_reject_symlink_model_trees_and_mlx_eviction_clears_active_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            (real_dir / "model.onnx").write_bytes(b"data")
+            link_dir = root / "link_model"
+            link_dir.symlink_to(real_dir)
+
+            sherpa_b = SherpaAudioBackend(kokoro_dir=link_dir, funasr_dir=link_dir, use_gpu=False)
+            with self.assertRaises(FileNotFoundError):
+                sherpa_b.load_model(MODEL_ID_KOKORO_V11)
+            with self.assertRaises(FileNotFoundError):
+                sherpa_b.load_model(MODEL_ID_FUNASR_NANO)
+
+            mlx_b = MlxAudioBackend(asr_dir=link_dir, tts_dir=link_dir)
+            with self.assertRaises(FileNotFoundError):
+                mlx_b.load_model(MODEL_ID_QWEN3_ASR_8BIT)
+
+            # Verify MLX eviction clears active_model even if loading the new model fails.
+            ok_asr_dir = root / "asr_dir"
+            ok_asr_dir.mkdir()
+            mlx_evict = MlxAudioBackend(asr_dir=ok_asr_dir, tts_dir=root / "tts_dir")
+            (root / "tts_dir").mkdir()
+            mlx_evict._tts_model = object()
+            mlx_evict._active_model = MODEL_ID_QWEN3_TTS_CUSTOMVOICE
+            with self.assertRaises(Exception):
+                mlx_evict._ensure_asr()
+            self.assertIsNone(mlx_evict._tts_model)
+            self.assertEqual(mlx_evict.health()["active_model"], "")
+            self.assertEqual(mlx_evict.health()["loaded_models"], [])
+
+    def test_sherpa_per_model_unload_preserves_other_model(self) -> None:
+        sherpa_b = SherpaAudioBackend(use_gpu=False)
+        sherpa_b._asr_recognizer = object()
+        sherpa_b._tts_engine = object()
+        sherpa_b._active_model = MODEL_ID_FUNASR_NANO
+        sherpa_b.unload(MODEL_ID_FUNASR_NANO)
+        self.assertIsNone(sherpa_b._asr_recognizer)
+        self.assertIsNotNone(sherpa_b._tts_engine)
+        self.assertEqual(sherpa_b.health()["loaded_models"], [MODEL_ID_KOKORO_V11])
 
     def test_worker_modules_import_cleanly_in_fresh_subprocess(self) -> None:
         import subprocess
