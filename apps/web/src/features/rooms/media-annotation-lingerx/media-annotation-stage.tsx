@@ -10,12 +10,23 @@ import {
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
+import {
+  ANNOTATION_MARKER_FILL,
+  ANNOTATION_MARKER_FILL_SOFT,
+  ANNOTATION_MARKER_RING,
+  resolveBoxPlacement,
+  resolvePinPlacements,
+  resolveTimestampBadgePlacement,
+  type ResolvedBoxPlacement,
+  type ResolvedPinPlacement,
+  type TimestampCorner,
+} from "./media-annotation-geometry";
 import {
   MIN_BOX_DRAG_PX,
   MIN_BOX_SIZE_NORMALIZED,
   clampBoxRect,
-  clampNormalized,
   pixelToNormalizedPoint,
   type AnnotationHistorySnapshot,
   type NormalizedBoxRect,
@@ -30,33 +41,41 @@ import type {
 
 export interface MediaAnnotationStageProps {
   readonly annotations: readonly MediaAnnotationItem[];
+  readonly disabled?: boolean;
   readonly editingId: string | null;
+  readonly editingNoteDraft: string;
   readonly filename: string;
   readonly imageSrc: string;
   readonly naturalHeight: number;
   readonly naturalWidth: number;
   readonly onAddBox: (rect: NormalizedBoxRect) => void;
   readonly onAddPin: (x: number, y: number) => void;
+  readonly onCancelEditor: () => void;
   readonly onCaptureHistorySnapshot: () => AnnotationHistorySnapshot;
-  readonly onCloseEditor: () => void;
+  readonly onChangeNoteDraft: (id: string, note: string) => void;
   readonly onCommitDragHistory: (snapshot: AnnotationHistorySnapshot) => void;
+  readonly onCommitNoteDraft: () => void;
   readonly onDeleteAnnotation: (id: string) => void;
   readonly onImageError?: () => void;
   readonly onImageLoaded?: (width: number, height: number) => void;
+  readonly onImeEscapeGuard?: () => void;
   readonly onMovePin: (id: string, x: number, y: number) => void;
   readonly onSelectAnnotation: (
     id: string | null,
     openEditor?: boolean,
   ) => void;
-  readonly onSubmitShortcut: (pendingNote?: {
-    readonly id: string;
-    readonly note: string;
-  }) => void;
+  readonly onSubmitShortcut: () => void;
   readonly onUpdateBox: (id: string, rect: NormalizedBoxRect) => void;
-  readonly onUpdateNote: (id: string, note: string) => void;
   readonly selectedId: string | null;
   readonly timestampLabel?: string;
   readonly tool: AnnotationTool;
+}
+
+interface StageLayout {
+  readonly stageHeight: number;
+  readonly stageWidth: number;
+  readonly viewportHeight: number;
+  readonly viewportWidth: number;
 }
 
 interface DraftBoxState {
@@ -100,32 +119,45 @@ type DragInteraction =
     };
 
 const DRAG_CLICK_THRESHOLD_PX = 4;
+const POPOVER_TARGET_WIDTH_PX = 272;
+const POPOVER_EDGE_MARGIN_PX = 12;
+
+const TIMESTAMP_CORNER_CLASS: Readonly<Record<TimestampCorner, string>> = {
+  "bottom-left": "bottom-3 left-3",
+  "bottom-right": "bottom-3 right-3",
+  "top-left": "top-3 left-3",
+  "top-right": "top-3 right-3",
+};
 
 /**
  * Interactive Pin & Box annotation stage. Keeps the interactive overlay locked
- * to the rendered media dimensions so normalized `[0, 1]` coordinates align
- * identically between live preview and offscreen PNG export.
+ * to the rendered media dimensions and shares exact anchor/callout/collision
+ * geometry with the offscreen PNG exporter.
  */
 export function MediaAnnotationStage({
   annotations,
+  disabled = false,
   editingId,
+  editingNoteDraft,
   filename,
   imageSrc,
   naturalHeight,
   naturalWidth,
   onAddBox,
   onAddPin,
+  onCancelEditor,
   onCaptureHistorySnapshot,
-  onCloseEditor,
+  onChangeNoteDraft,
   onCommitDragHistory,
+  onCommitNoteDraft,
   onDeleteAnnotation,
   onImageError,
   onImageLoaded,
+  onImeEscapeGuard,
   onMovePin,
   onSelectAnnotation,
   onSubmitShortcut,
   onUpdateBox,
-  onUpdateNote,
   selectedId,
   timestampLabel,
   tool,
@@ -133,33 +165,41 @@ export function MediaAnnotationStage({
   const t = useT();
   const viewportRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
-  const [stageSize, setStageSize] = useState<{
-    readonly width: number;
-    readonly height: number;
-  } | null>(null);
+  const [layout, setLayout] = useState<StageLayout | null>(null);
   const [draftBox, setDraftBox] = useState<DraftBoxState | null>(null);
   const [boxPointerId, setBoxPointerId] = useState<number | null>(null);
   const dragRef = useRef<DragInteraction | null>(null);
-  const pendingNoteCommitRef = useRef<(() => void) | null>(null);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || naturalWidth <= 0 || naturalHeight <= 0) {
-      setStageSize(null);
+    if (!viewport) {
+      setLayout(null);
       return;
     }
 
     const measure = () => {
       const rect = viewport.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       const pad = rect.width < 520 ? 16 : 36;
       const availW = Math.max(0, rect.width - pad);
       const availH = Math.max(0, rect.height - pad);
       if (availW <= 0 || availH <= 0) return;
-      const scale = Math.min(availW / naturalWidth, availH / naturalHeight);
-      setStageSize({
-        width: Math.max(1, Math.round(naturalWidth * scale)),
-        height: Math.max(1, Math.round(naturalHeight * scale)),
-      });
+      if (naturalWidth > 0 && naturalHeight > 0) {
+        const scale = Math.min(availW / naturalWidth, availH / naturalHeight);
+        setLayout({
+          stageHeight: Math.max(1, Math.round(naturalHeight * scale)),
+          stageWidth: Math.max(1, Math.round(naturalWidth * scale)),
+          viewportHeight: Math.round(rect.height),
+          viewportWidth: Math.round(rect.width),
+        });
+      } else {
+        setLayout({
+          stageHeight: 0,
+          stageWidth: 0,
+          viewportHeight: Math.round(rect.height),
+          viewportWidth: Math.round(rect.width),
+        });
+      }
     };
 
     measure();
@@ -186,8 +226,20 @@ export function MediaAnnotationStage({
     };
   }
 
+  function handleViewportPointerDown(event: PointerEvent<HTMLDivElement>) {
+    if (disabled || event.button !== 0 || !editingId) return;
+    if (
+      event.target instanceof Element &&
+      (event.target.closest("[data-annotation-interactive='true']") ||
+        event.target.closest("[data-annotation-stage='true']"))
+    ) {
+      return;
+    }
+    onCommitNoteDraft();
+  }
+
   function handleSurfacePointerDown(event: PointerEvent<HTMLDivElement>) {
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     // Ignore pointer downs originating inside markers or the floating note popover.
     if (
       event.target instanceof Element &&
@@ -197,9 +249,6 @@ export function MediaAnnotationStage({
     }
     const coords = getSurfaceCoords(event.clientX, event.clientY);
     if (!coords) return;
-
-    // Commit any in-progress note text before dropping the next marker.
-    pendingNoteCommitRef.current?.();
 
     if (tool === "pin") {
       event.preventDefault();
@@ -223,6 +272,7 @@ export function MediaAnnotationStage({
   }
 
   function handleSurfacePointerMove(event: PointerEvent<HTMLDivElement>) {
+    if (disabled) return;
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
       const coords = getSurfaceCoords(event.clientX, event.clientY);
@@ -292,6 +342,10 @@ export function MediaAnnotationStage({
   }
 
   function handleSurfacePointerUp(event: PointerEvent<HTMLDivElement>) {
+    if (disabled) {
+      dragRef.current = null;
+      return;
+    }
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
       dragRef.current = null;
@@ -335,7 +389,7 @@ export function MediaAnnotationStage({
     pin: PinAnnotation,
     event: PointerEvent<HTMLButtonElement>,
   ) {
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     event.stopPropagation();
     event.preventDefault();
     surfaceRef.current?.setPointerCapture?.(event.pointerId);
@@ -355,7 +409,7 @@ export function MediaAnnotationStage({
     box: BoxAnnotation,
     event: PointerEvent<HTMLButtonElement>,
   ) {
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     event.stopPropagation();
     event.preventDefault();
     surfaceRef.current?.setPointerCapture?.(event.pointerId);
@@ -381,7 +435,7 @@ export function MediaAnnotationStage({
     box: BoxAnnotation,
     event: PointerEvent<HTMLButtonElement>,
   ) {
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     event.stopPropagation();
     event.preventDefault();
     surfaceRef.current?.setPointerCapture?.(event.pointerId);
@@ -401,27 +455,83 @@ export function MediaAnnotationStage({
     };
   }
 
+  const renderStageSize = (() => {
+    if (layout && layout.stageWidth > 0 && layout.stageHeight > 0) {
+      return { height: layout.stageHeight, width: layout.stageWidth };
+    }
+    if (naturalWidth > 0 && naturalHeight > 0) {
+      const scale = Math.min(640 / naturalWidth, 480 / naturalHeight);
+      return {
+        height: Math.max(1, Math.round(naturalHeight * scale)),
+        width: Math.max(1, Math.round(naturalWidth * scale)),
+      };
+    }
+    return { height: 480, width: 640 };
+  })();
+
+  const pinItems = annotations.filter(
+    (item): item is PinAnnotation => item.kind === "pin",
+  );
+  const boxItems = annotations.filter(
+    (item): item is BoxAnnotation => item.kind === "box",
+  );
+  const pinPlacements = resolvePinPlacements(
+    pinItems,
+    renderStageSize.width,
+    renderStageSize.height,
+  );
+  const pinPlacementById = new Map<string, ResolvedPinPlacement>(
+    pinPlacements.map((placement) => [placement.id, placement]),
+  );
+  const boxPlacementById = new Map<string, ResolvedBoxPlacement>(
+    boxItems.map((box) => [
+      box.id,
+      resolveBoxPlacement(box, renderStageSize.width, renderStageSize.height),
+    ]),
+  );
+  const calloutPins = pinPlacements.filter((placement) => placement.hasCallout);
+
+  const timestampPlacement = timestampLabel
+    ? resolveTimestampBadgePlacement({
+        annotations,
+        height: renderStageSize.height,
+        label: timestampLabel,
+        width: renderStageSize.width,
+      })
+    : null;
+
   const editingItem = editingId
     ? (annotations.find((item) => item.id === editingId) ?? null)
     : null;
 
-  const draftPreviewRect = draftBox
+  const activeDraftBox = disabled ? null : draftBox;
+  const draftPreviewRect = activeDraftBox
     ? {
-        left: `${Math.min(draftBox.startX, draftBox.currentX) * 100}%`,
-        top: `${Math.min(draftBox.startY, draftBox.currentY) * 100}%`,
-        width: `${Math.abs(draftBox.currentX - draftBox.startX) * 100}%`,
-        height: `${Math.abs(draftBox.currentY - draftBox.startY) * 100}%`,
+        left: `${Math.min(activeDraftBox.startX, activeDraftBox.currentX) * 100}%`,
+        top: `${Math.min(activeDraftBox.startY, activeDraftBox.currentY) * 100}%`,
+        width: `${Math.abs(activeDraftBox.currentX - activeDraftBox.startX) * 100}%`,
+        height: `${Math.abs(activeDraftBox.currentY - activeDraftBox.startY) * 100}%`,
       }
     : null;
+
+  const hasMeasuredStage = Boolean(
+    layout && layout.stageWidth > 0 && layout.stageHeight > 0,
+  );
 
   return (
     <div
       className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-app-canvas p-2 sm:p-4"
+      data-testid="media-annotation-viewport"
+      onPointerDown={handleViewportPointerDown}
       ref={viewportRef}
     >
       <div
         className={`relative select-none rounded-xl bg-app-surface shadow-xl ring-1 ring-app-border ${
-          tool === "box" ? "cursor-crosshair" : "cursor-cell"
+          disabled
+            ? "cursor-wait"
+            : tool === "box"
+              ? "cursor-crosshair"
+              : "cursor-cell"
         }`}
         data-annotation-stage="true"
         data-testid="media-annotation-stage"
@@ -435,10 +545,10 @@ export function MediaAnnotationStage({
         onPointerUp={handleSurfacePointerUp}
         ref={surfaceRef}
         style={
-          stageSize
+          hasMeasuredStage && layout
             ? {
-                width: `${stageSize.width}px`,
-                height: `${stageSize.height}px`,
+                width: `${layout.stageWidth}px`,
+                height: `${layout.stageHeight}px`,
                 touchAction: "none",
               }
             : {
@@ -462,71 +572,110 @@ export function MediaAnnotationStage({
           src={imageSrc}
         />
 
-        {timestampLabel ? (
+        {timestampLabel && timestampPlacement ? (
           <div
-            className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur-xs"
+            className={`pointer-events-none absolute z-10 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur-xs ${TIMESTAMP_CORNER_CLASS[timestampPlacement.corner]}`}
+            data-corner={timestampPlacement.corner}
             data-testid="media-annotation-stage-timestamp"
           >
-            <span className="size-2 rounded-full bg-app-voice-end" />
+            <span
+              className="size-2 rounded-full"
+              style={{ backgroundColor: ANNOTATION_MARKER_FILL }}
+            />
             <span>{timestampLabel}</span>
           </div>
         ) : null}
 
-        {annotations.map((item) =>
-          item.kind === "box" ? (
+        {calloutPins.length > 0 ? (
+          <svg
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-15 h-full w-full overflow-visible"
+            data-testid="media-annotation-callout-lines"
+            preserveAspectRatio="none"
+            viewBox={`0 0 ${renderStageSize.width} ${renderStageSize.height}`}
+          >
+            {calloutPins.map((placement) => (
+              <g key={placement.id}>
+                <line
+                  stroke="rgba(255, 255, 255, 0.92)"
+                  strokeLinecap="round"
+                  strokeWidth={3.5}
+                  x1={placement.badgeX}
+                  x2={placement.anchorX}
+                  y1={placement.badgeY}
+                  y2={placement.anchorY}
+                />
+                <line
+                  stroke={ANNOTATION_MARKER_FILL}
+                  strokeLinecap="round"
+                  strokeWidth={1.75}
+                  x1={placement.badgeX}
+                  x2={placement.anchorX}
+                  y1={placement.badgeY}
+                  y2={placement.anchorY}
+                />
+                <circle
+                  cx={placement.anchorX}
+                  cy={placement.anchorY}
+                  fill={ANNOTATION_MARKER_FILL}
+                  r={Math.max(2.5, Math.min(4, placement.radius * 0.28))}
+                  stroke={ANNOTATION_MARKER_RING}
+                  strokeWidth={1.25}
+                />
+              </g>
+            ))}
+          </svg>
+        ) : null}
+
+        {boxItems.map((item) => {
+          const placement = boxPlacementById.get(item.id);
+          if (!placement) return null;
+          return (
             <BoxMarker
               box={item}
+              disabled={disabled}
               key={item.id}
               onKeyOpen={() => onSelectAnnotation(item.id, true)}
               onPointerDownMove={(event) => startBoxMove(item, event)}
               onPointerDownResize={(event) => startBoxResize(item, event)}
+              placement={placement}
               selected={selectedId === item.id}
             />
-          ) : null,
-        )}
+          );
+        })}
 
-        {annotations.map((item) =>
-          item.kind === "pin" ? (
+        {pinItems.map((item) => {
+          const placement = pinPlacementById.get(item.id);
+          if (!placement) return null;
+          return (
             <PinMarker
+              disabled={disabled}
               key={item.id}
               onKeyOpen={() => onSelectAnnotation(item.id, true)}
               onPointerDown={(event) => startPinDrag(item, event)}
               pin={item}
+              placement={placement}
               selected={selectedId === item.id}
+              stageHeight={renderStageSize.height}
+              stageWidth={renderStageSize.width}
             />
-          ) : null,
-        )}
+          );
+        })}
 
         {draftPreviewRect ? (
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute z-20 rounded-lg border-2 border-app-voice-end bg-app-voice-end/15 shadow-sm ring-1 ring-white/80"
+            className="pointer-events-none absolute z-20 rounded-lg border-2 shadow-sm ring-1 ring-white/80"
             data-testid="media-annotation-draft-box"
-            style={draftPreviewRect}
+            style={{
+              ...draftPreviewRect,
+              backgroundColor: ANNOTATION_MARKER_FILL_SOFT,
+              borderColor: ANNOTATION_MARKER_FILL,
+            }}
           />
         ) : null}
 
-        {editingItem ? (
-          <InlineNotePopover
-            commitRef={pendingNoteCommitRef}
-            item={editingItem}
-            key={editingItem.id}
-            onClose={onCloseEditor}
-            onCommitAndSubmit={(nextNote) => {
-              onUpdateNote(editingItem.id, nextNote);
-              onCloseEditor();
-              onSubmitShortcut({ id: editingItem.id, note: nextNote });
-            }}
-            onCommitNote={(nextNote) => {
-              onUpdateNote(editingItem.id, nextNote);
-              onCloseEditor();
-            }}
-            onDelete={() => onDeleteAnnotation(editingItem.id)}
-            stageWidth={stageSize?.width ?? 0}
-          />
-        ) : null}
-
-        {annotations.length === 0 && !draftBox ? (
+        {annotations.length === 0 && !activeDraftBox ? (
           <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex justify-center">
             <span className="rounded-full border border-app-border bg-popover/95 px-3 py-1 text-xs font-medium text-app-muted shadow-md backdrop-blur-sm">
               {t(m.emptyStageHint)}
@@ -534,20 +683,49 @@ export function MediaAnnotationStage({
           </div>
         ) : null}
       </div>
+
+      {/* Render note editor in the outer viewport container so ultra-tall or
+          narrow stages (e.g. 800x8000 screenshots) never squeeze the input. */}
+      {editingItem ? (
+        <InlineNotePopover
+          disabled={disabled}
+          draftNote={editingNoteDraft}
+          item={editingItem}
+          key={editingItem.id}
+          layout={layout}
+          naturalHeight={naturalHeight}
+          naturalWidth={naturalWidth}
+          onCancel={onCancelEditor}
+          onChangeDraft={(next) => onChangeNoteDraft(editingItem.id, next)}
+          onCommit={onCommitNoteDraft}
+          onCommitAndSubmit={onSubmitShortcut}
+          onDelete={() => onDeleteAnnotation(editingItem.id)}
+          onImeEscapeGuard={onImeEscapeGuard}
+          renderStageWidth={renderStageSize.width}
+        />
+      ) : null}
     </div>
   );
 }
 
 function PinMarker({
+  disabled,
   onKeyOpen,
   onPointerDown,
   pin,
+  placement,
   selected,
+  stageHeight,
+  stageWidth,
 }: {
+  readonly disabled: boolean;
   readonly onKeyOpen: () => void;
   readonly onPointerDown: (event: PointerEvent<HTMLButtonElement>) => void;
   readonly pin: PinAnnotation;
+  readonly placement: ResolvedPinPlacement;
   readonly selected: boolean;
+  readonly stageHeight: number;
+  readonly stageWidth: number;
 }) {
   const t = useT();
   const label = pin.note.trim()
@@ -556,18 +734,28 @@ function PinMarker({
         summary: pin.note.trim(),
       })
     : t(m.editAnnotationUntitled, { number: pin.number });
+  const diameter = Math.max(12, Math.min(28, Math.round(placement.radius * 2)));
+  const fontSize = Math.max(9, Math.min(12, Math.round(diameter * 0.44)));
+
   return (
     <button
       aria-label={label}
-      className={`absolute z-20 flex size-7 -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-full border-2 border-white bg-app-voice-end text-xs font-bold tabular-nums text-white shadow-md transition-transform duration-150 motion-reduce:transition-none active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
+      className={`absolute z-20 flex -translate-x-1/2 -translate-y-1/2 cursor-grab items-center justify-center rounded-full border-2 border-white font-bold tabular-nums text-white shadow-md transition-transform duration-150 motion-reduce:transition-none active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait ${
         selected ? "scale-110 ring-2 ring-app-focus" : "hover:scale-105"
       }`}
       data-annotation-id={pin.id}
       data-annotation-interactive="true"
       data-annotation-kind="pin"
+      data-has-callout={placement.hasCallout ? "true" : undefined}
       data-testid={`annotation-pin-${pin.number}`}
+      disabled={disabled}
       onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
+        if (
+          (event.key === "Enter" || event.key === " ") &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.altKey
+        ) {
           event.preventDefault();
           event.stopPropagation();
           onKeyOpen();
@@ -575,8 +763,12 @@ function PinMarker({
       }}
       onPointerDown={onPointerDown}
       style={{
-        left: `${clampNormalized(pin.x) * 100}%`,
-        top: `${clampNormalized(pin.y) * 100}%`,
+        backgroundColor: ANNOTATION_MARKER_FILL,
+        fontSize: `${fontSize}px`,
+        height: `${diameter}px`,
+        left: `${(placement.badgeX / Math.max(1, stageWidth)) * 100}%`,
+        top: `${(placement.badgeY / Math.max(1, stageHeight)) * 100}%`,
+        width: `${diameter}px`,
       }}
       title={pin.note.trim() || undefined}
       type="button"
@@ -588,17 +780,21 @@ function PinMarker({
 
 function BoxMarker({
   box,
+  disabled,
   onKeyOpen,
   onPointerDownMove,
   onPointerDownResize,
+  placement,
   selected,
 }: {
   readonly box: BoxAnnotation;
+  readonly disabled: boolean;
   readonly onKeyOpen: () => void;
   readonly onPointerDownMove: (event: PointerEvent<HTMLButtonElement>) => void;
   readonly onPointerDownResize: (
     event: PointerEvent<HTMLButtonElement>,
   ) => void;
+  readonly placement: ResolvedBoxPlacement;
   readonly selected: boolean;
 }) {
   const t = useT();
@@ -608,6 +804,16 @@ function BoxMarker({
         summary: box.note.trim(),
       })
     : t(m.editAnnotationUntitled, { number: box.number });
+  const badgeDiameter = Math.max(
+    12,
+    Math.min(24, Math.round(placement.radius * 2)),
+  );
+  const badgeFontSize = Math.max(
+    9,
+    Math.min(11, Math.round(badgeDiameter * 0.46)),
+  );
+  const badgeOffsetX = placement.badgeX - placement.x;
+  const badgeOffsetY = placement.badgeY - placement.y;
 
   return (
     <div
@@ -625,29 +831,51 @@ function BoxMarker({
     >
       <button
         aria-label={label}
-        className={`h-full w-full cursor-move rounded-lg border-2 border-app-voice-end bg-app-voice-end/15 shadow-sm ring-1 ring-white/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
+        className={`h-full w-full cursor-move rounded-lg border-2 shadow-sm ring-1 ring-white/80 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait ${
           selected ? "ring-2 ring-app-focus" : ""
         }`}
+        disabled={disabled}
         onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (
+            (event.key === "Enter" || event.key === " ") &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey
+          ) {
             event.preventDefault();
             event.stopPropagation();
             onKeyOpen();
           }
         }}
         onPointerDown={onPointerDownMove}
+        style={{
+          backgroundColor: ANNOTATION_MARKER_FILL_SOFT,
+          borderColor: ANNOTATION_MARKER_FILL,
+        }}
         title={box.note.trim() || undefined}
         type="button"
       >
-        <span className="absolute -top-3 -left-3 flex size-6 items-center justify-center rounded-full border-2 border-white bg-app-voice-end text-[11px] font-bold tabular-nums text-white shadow-md">
+        <span
+          className="absolute flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white font-bold tabular-nums text-white shadow-md"
+          style={{
+            backgroundColor: ANNOTATION_MARKER_FILL,
+            fontSize: `${badgeFontSize}px`,
+            height: `${badgeDiameter}px`,
+            left: `${badgeOffsetX}px`,
+            top: `${badgeOffsetY}px`,
+            width: `${badgeDiameter}px`,
+          }}
+        >
           {box.number}
         </span>
       </button>
       <button
         aria-label={t(m.resizeBoxAria, { number: box.number })}
-        className="absolute -right-2 -bottom-2 size-4 cursor-nwse-resize rounded-full border-2 border-white bg-app-voice-end shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        className="absolute -right-2 -bottom-2 size-4 cursor-nwse-resize rounded-full border-2 border-white shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:cursor-wait"
         data-annotation-interactive="true"
+        disabled={disabled}
         onPointerDown={onPointerDownResize}
+        style={{ backgroundColor: ANNOTATION_MARKER_FILL }}
         type="button"
       />
     </div>
@@ -655,36 +883,36 @@ function BoxMarker({
 }
 
 function InlineNotePopover({
-  commitRef,
+  disabled,
+  draftNote,
   item,
-  onClose,
+  layout,
+  naturalHeight,
+  naturalWidth,
+  onCancel,
+  onChangeDraft,
+  onCommit,
   onCommitAndSubmit,
-  onCommitNote,
   onDelete,
-  stageWidth,
+  onImeEscapeGuard,
+  renderStageWidth,
 }: {
-  readonly commitRef: { current: (() => void) | null };
+  readonly disabled: boolean;
+  readonly draftNote: string;
   readonly item: MediaAnnotationItem;
-  readonly onClose: () => void;
-  readonly onCommitAndSubmit: (note: string) => void;
-  readonly onCommitNote: (note: string) => void;
+  readonly layout: StageLayout | null;
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+  readonly onCancel: () => void;
+  readonly onChangeDraft: (note: string) => void;
+  readonly onCommit: () => void;
+  readonly onCommitAndSubmit: () => void;
   readonly onDelete: () => void;
-  readonly stageWidth: number;
+  readonly onImeEscapeGuard?: () => void;
+  readonly renderStageWidth: number;
 }) {
   const t = useT();
-  const [draftNote, setDraftNote] = useState(item.note);
-  const draftNoteRef = useRef(draftNote);
-  draftNoteRef.current = draftNote;
   const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    commitRef.current = () => {
-      onCommitNote(draftNoteRef.current);
-    };
-    return () => {
-      commitRef.current = null;
-    };
-  }, [commitRef, onCommitNote]);
 
   useEffect(() => {
     const id = requestAnimationFrame(() => {
@@ -694,69 +922,122 @@ function InlineNotePopover({
     return () => cancelAnimationFrame(id);
   }, []);
 
-  // Clamp horizontal center against real measured stage width so the popover
-  // never clips off the edge on 375px mobile or near right/left borders.
-  const anchorX =
+  const isTallPortrait =
+    naturalWidth > 0 &&
+    naturalHeight > 0 &&
+    naturalHeight / naturalWidth >= 3.5;
+  const isDocked =
+    isTallPortrait ||
+    renderStageWidth < 220 ||
+    (layout !== null && layout.viewportWidth > 0 && layout.viewportWidth < 480);
+
+  const anchorXNorm =
     item.kind === "pin" ? item.x : item.x + Math.min(item.width / 2, 0.45);
-  const anchorY = item.kind === "pin" ? item.y : item.y + item.height;
-  const openAbove = anchorY > 0.64;
-  const popoverTargetPx = 256;
-  const edgeMarginPx = 8;
-  const leftStyle =
-    stageWidth > 0
-      ? stageWidth <= popoverTargetPx + edgeMarginPx * 2
-        ? "50%"
-        : `${Math.min(
-            stageWidth - popoverTargetPx / 2 - edgeMarginPx,
-            Math.max(popoverTargetPx / 2 + edgeMarginPx, anchorX * stageWidth),
-          )}px`
-      : `${Math.min(82, Math.max(18, anchorX * 100))}%`;
-  const topPercent = openAbove
-    ? Math.max(14, item.y * 100 - 4)
-    : Math.min(88, anchorY * 100 + 4);
+  const anchorYNorm = item.kind === "pin" ? item.y : item.y + item.height;
+
+  const floatingStyle = (() => {
+    if (isDocked) return undefined;
+    if (
+      layout &&
+      layout.viewportWidth > 0 &&
+      layout.viewportHeight > 0 &&
+      layout.stageWidth > 0 &&
+      layout.stageHeight > 0
+    ) {
+      const stageOffsetX = (layout.viewportWidth - layout.stageWidth) / 2;
+      const stageOffsetY = (layout.viewportHeight - layout.stageHeight) / 2;
+      const anchorX = stageOffsetX + anchorXNorm * layout.stageWidth;
+      const anchorY = stageOffsetY + anchorYNorm * layout.stageHeight;
+      const clampedLeft =
+        layout.viewportWidth <=
+        POPOVER_TARGET_WIDTH_PX + POPOVER_EDGE_MARGIN_PX * 2
+          ? layout.viewportWidth / 2
+          : Math.min(
+              layout.viewportWidth -
+                POPOVER_TARGET_WIDTH_PX / 2 -
+                POPOVER_EDGE_MARGIN_PX,
+              Math.max(
+                POPOVER_TARGET_WIDTH_PX / 2 + POPOVER_EDGE_MARGIN_PX,
+                anchorX,
+              ),
+            );
+      const openAbove = anchorY > layout.viewportHeight * 0.64;
+      const topPx = openAbove
+        ? Math.max(64, stageOffsetY + item.y * layout.stageHeight - 18)
+        : Math.min(layout.viewportHeight - 64, anchorY + 20);
+      return {
+        left: `${Math.round(clampedLeft)}px`,
+        top: `${Math.round(topPx)}px`,
+        transform: openAbove ? "translate(-50%, -100%)" : "translate(-50%, 0)",
+      };
+    }
+
+    const openAbove = anchorYNorm > 0.64;
+    return {
+      left: `${Math.min(78, Math.max(22, anchorXNorm * 100))}%`,
+      top: `${
+        openAbove
+          ? Math.max(16, item.y * 100 - 4)
+          : Math.min(86, anchorYNorm * 100 + 4)
+      }%`,
+      transform: openAbove ? "translate(-50%, -100%)" : "translate(-50%, 0)",
+    };
+  })();
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (isImeComposition(event)) {
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        onImeEscapeGuard?.();
+      }
+      return;
+    }
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
       event.stopPropagation();
-      onCommitAndSubmit(draftNote);
+      onCommitAndSubmit();
       return;
     }
-    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
-      onCommitNote(draftNote);
+      onCommit();
       return;
     }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      onCancel();
     }
   }
 
   return (
     <div
-      className="absolute z-30 w-64 max-w-[calc(100%-16px)] rounded-xl border border-app-border-strong bg-popover p-2 text-app-ink shadow-xl"
+      className={
+        isDocked
+          ? "absolute inset-x-3 bottom-3 z-30 mx-auto w-[min(26rem,calc(100%-24px))] rounded-xl border border-app-border-strong bg-popover p-2.5 text-app-ink shadow-xl"
+          : "absolute z-30 w-68 max-w-[calc(100%-24px)] rounded-xl border border-app-border-strong bg-popover p-2 text-app-ink shadow-xl"
+      }
       data-annotation-interactive="true"
+      data-popover-mode={isDocked ? "docked" : "floating"}
       data-testid="media-annotation-note-popover"
       onPointerDown={(event) => event.stopPropagation()}
-      style={{
-        left: leftStyle,
-        top: `${topPercent}%`,
-        transform: openAbove ? "translate(-50%, -100%)" : "translate(-50%, 0)",
-      }}
+      style={floatingStyle}
     >
       <div className="flex items-center gap-1.5">
-        <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-app-voice-end text-[11px] font-bold tabular-nums text-white">
+        <span
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold tabular-nums text-white"
+          style={{ backgroundColor: ANNOTATION_MARKER_FILL }}
+        >
           {item.number}
         </span>
         <input
           aria-label={t(m.noteInputLabel, { number: item.number })}
-          className="h-7 min-w-0 flex-1 rounded-md border border-app-border bg-app-surface px-2 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none"
+          className="h-7 min-w-0 flex-1 rounded-md border border-app-border bg-app-surface px-2 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:border-app-field-focus focus-visible:outline-none disabled:opacity-60"
           data-testid="media-annotation-note-input"
+          disabled={disabled}
           maxLength={240}
-          onChange={(event) => setDraftNote(event.target.value)}
+          onChange={(event) => onChangeDraft(event.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={t(m.notePlaceholder, { number: item.number })}
           ref={inputRef}
@@ -765,9 +1046,10 @@ function InlineNotePopover({
         />
         <button
           aria-label={t(m.saveNote)}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           data-testid="media-annotation-note-confirm"
-          onClick={() => onCommitNote(draftNote)}
+          disabled={disabled}
+          onClick={onCommit}
           title={t(m.saveNote)}
           type="button"
         >
@@ -775,9 +1057,10 @@ function InlineNotePopover({
         </button>
         <button
           aria-label={t(m.deleteAnnotation, { number: item.number })}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-status-danger-surface hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-status-danger-surface hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           data-testid="media-annotation-note-delete"
           data-voice-risk="never"
+          disabled={disabled}
           onClick={onDelete}
           title={t(m.deleteAnnotation, { number: item.number })}
           type="button"

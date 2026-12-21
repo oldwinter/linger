@@ -1,25 +1,32 @@
 import {
   MAX_EXPORT_EDGE_PX,
   computeScaledDimensions,
+  truncateTimestampTenths,
 } from "./media-annotation-model";
 import type { FrameCaptureResult } from "./media-annotation-types";
 
+const DOM_SECURITY_ERR_CODE = 18;
+
 /**
- * Detects browser cross-origin canvas taint errors (`SecurityError`) without
- * leaking uncaught exceptions into the console or crashing the UI.
+ * Classifies browser cross-origin canvas taint errors strictly via structured
+ * DOMException / error `name` or numeric `SECURITY_ERR` code (18) — never by
+ * parsing natural-language `error.message` substrings.
  */
 export function isCanvasSecurityError(error: unknown): boolean {
   if (typeof DOMException !== "undefined" && error instanceof DOMException) {
-    return error.name === "SecurityError" || error.code === 18;
-  }
-  if (error instanceof Error) {
     return (
-      error.name === "SecurityError" ||
-      /tainted|cross-origin|securityerror/iu.test(error.message)
+      error.name === "SecurityError" || error.code === DOM_SECURITY_ERR_CODE
     );
   }
-  if (typeof error === "object" && error !== null && "name" in error) {
-    return (error as { name?: unknown }).name === "SecurityError";
+  if (error instanceof Error) {
+    return error.name === "SecurityError";
+  }
+  if (typeof error === "object" && error !== null) {
+    const candidate = error as { name?: unknown; code?: unknown };
+    return (
+      candidate.name === "SecurityError" ||
+      candidate.code === DOM_SECURITY_ERR_CODE
+    );
   }
   return false;
 }
@@ -64,9 +71,7 @@ export function captureVideoElementFrame(
         dataUrl,
         naturalWidth,
         naturalHeight,
-        timestampSec: Number.isFinite(video.currentTime)
-          ? video.currentTime
-          : 0,
+        timestampSec: truncateTimestampTenths(video.currentTime),
       },
     };
   } catch (error) {

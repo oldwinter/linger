@@ -11,7 +11,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
-import { MAX_VIDEO_FRAMES, formatTimestamp } from "./media-annotation-model";
+import {
+  MAX_VIDEO_FRAMES,
+  formatTimestamp,
+  truncateTimestampTenths,
+} from "./media-annotation-model";
 import { mediaAnnotationMessages as m } from "./media-annotation.messages";
 import type {
   CapturedFrameData,
@@ -49,7 +53,9 @@ export function VideoMomentPicker({
   const t = useT();
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(initialTimestampSec);
+  const [currentTime, setCurrentTime] = useState(
+    truncateTimestampTenths(initialTimestampSec),
+  );
   const [resolvedDuration, setResolvedDuration] = useState(durationSec);
   const [videoReady, setVideoReady] = useState(false);
   const initializedRef = useRef(false);
@@ -79,7 +85,7 @@ export function VideoMomentPicker({
           // Some streams reject early seeks; user can still scrub once buffered.
         }
       }
-      setCurrentTime(target);
+      setCurrentTime(truncateTimestampTenths(target));
     }
   }
 
@@ -95,11 +101,12 @@ export function VideoMomentPicker({
 
   function handleSeek(nextSec: number) {
     const video = videoRef.current;
-    setCurrentTime(nextSec);
+    const clamped = truncateTimestampTenths(nextSec);
+    setCurrentTime(clamped);
     if (!video) return;
     video.pause();
     try {
-      video.currentTime = nextSec;
+      video.currentTime = clamped;
     } catch {
       // Ignore seek failures while stream is still initializing.
     }
@@ -143,7 +150,9 @@ export function VideoMomentPicker({
           onPause={() => setPlaying(false)}
           onPlay={() => setPlaying(true)}
           onTimeUpdate={(event) =>
-            setCurrentTime(event.currentTarget.currentTime)
+            setCurrentTime(
+              truncateTimestampTenths(event.currentTarget.currentTime),
+            )
           }
           playsInline
           preload="auto"
@@ -162,8 +171,11 @@ export function VideoMomentPicker({
           <Icon icon={playing ? PauseIcon : PlayIcon} size={15} />
         </Button>
 
-        <span className="min-w-[5.5rem] font-mono text-xs font-medium tabular-nums text-app-ink">
-          {formatTimestamp(currentTime)}
+        <span
+          className="min-w-[6.5rem] font-mono text-xs font-medium tabular-nums text-app-ink"
+          data-testid="media-annotation-video-picker-time"
+        >
+          {formatTimestamp(currentTime, { includeTenths: true })}
           {resolvedDuration > 0
             ? ` / ${formatTimestamp(resolvedDuration)}`
             : ""}
@@ -205,11 +217,13 @@ export function VideoMomentPicker({
 
 export interface VideoFilmstripProps {
   readonly activeFrameId: string;
+  readonly disabled?: boolean;
   readonly frames: readonly VideoAnnotatedFrame[];
   readonly onAddMoment: () => void;
   readonly onDeleteFrame: (frameId: string) => void;
   readonly onSelectFrame: (frameId: string) => void;
   readonly pickingMoment: boolean;
+  readonly timestampLabels: ReadonlyMap<string, string>;
 }
 
 /**
@@ -218,11 +232,13 @@ export interface VideoFilmstripProps {
  */
 export function VideoFilmstrip({
   activeFrameId,
+  disabled = false,
   frames,
   onAddMoment,
   onDeleteFrame,
   onSelectFrame,
   pickingMoment,
+  timestampLabels,
 }: VideoFilmstripProps) {
   const t = useT();
   const limitReached = frames.length >= MAX_VIDEO_FRAMES;
@@ -236,7 +252,8 @@ export function VideoFilmstrip({
     >
       {frames.map((frame) => {
         const selected = !pickingMoment && frame.id === activeFrameId;
-        const stamp = formatTimestamp(frame.timestampSec);
+        const stamp =
+          timestampLabels.get(frame.id) ?? formatTimestamp(frame.timestampSec);
         const count = frame.annotations.length;
         return (
           <div
@@ -252,8 +269,9 @@ export function VideoFilmstrip({
             <button
               aria-label={t(m.selectFrameAria, { time: stamp })}
               aria-pressed={selected}
-              className="relative flex items-center gap-2 rounded-lg p-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="relative flex items-center gap-2 rounded-lg p-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               data-testid={`filmstrip-frame-${stamp}`}
+              disabled={disabled}
               onClick={() => onSelectFrame(frame.id)}
               type="button"
             >
@@ -284,9 +302,10 @@ export function VideoFilmstrip({
             </button>
             <button
               aria-label={t(m.removeFrameAria, { time: stamp })}
-              className="absolute top-1 right-1 inline-flex size-5 items-center justify-center rounded-md text-app-muted opacity-80 transition-colors hover:bg-app-status-danger-surface hover:text-app-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="absolute top-1 right-1 inline-flex size-5 items-center justify-center rounded-md text-app-muted opacity-80 transition-colors hover:bg-app-status-danger-surface hover:text-app-danger focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
               data-testid={`filmstrip-remove-${stamp}`}
               data-voice-risk="never"
+              disabled={disabled}
               onClick={() => onDeleteFrame(frame.id)}
               title={t(m.removeFrameAria, { time: stamp })}
               type="button"
@@ -299,7 +318,7 @@ export function VideoFilmstrip({
 
       <Button
         data-testid="media-annotation-add-moment"
-        disabled={limitReached || pickingMoment}
+        disabled={disabled || limitReached || pickingMoment}
         onClick={onAddMoment}
         size="compact"
         title={

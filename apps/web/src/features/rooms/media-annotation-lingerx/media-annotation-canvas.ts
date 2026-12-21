@@ -1,8 +1,19 @@
 import {
+  ANNOTATION_MARKER_FILL,
+  ANNOTATION_MARKER_FILL_SOFT,
+  ANNOTATION_MARKER_RING,
+  ANNOTATION_MARKER_SHADOW,
+  computeMarkerMetrics,
+  resolveBoxPlacement,
+  resolvePinPlacements,
+  resolveTimestampBadgePlacement,
+  type ResolvedBoxPlacement,
+  type ResolvedPinPlacement,
+  type TimestampPillGeometry,
+} from "./media-annotation-geometry";
+import {
   MAX_EXPORT_EDGE_PX,
   computeScaledDimensions,
-  normalizedToPixelBox,
-  normalizedToPixelPoint,
 } from "./media-annotation-model";
 import type {
   BoxAnnotation,
@@ -33,11 +44,7 @@ export interface RenderAnnotatedImageInput {
   readonly timestampLabel?: string;
 }
 
-const MARKER_FILL = "#e52e3b";
-const MARKER_RING = "#ffffff";
-const MARKER_OUTER_SHADOW = "rgba(15, 17, 23, 0.42)";
-const BOX_FILL = "rgba(229, 46, 59, 0.13)";
-const TIMESTAMP_BG = "rgba(15, 17, 23, 0.84)";
+const TIMESTAMP_BG = "rgba(15, 17, 23, 0.86)";
 const TIMESTAMP_BORDER = "rgba(255, 255, 255, 0.24)";
 
 function drawRoundedRectPath(
@@ -70,24 +77,23 @@ function drawNumberBadge(
   label: string,
 ) {
   ctx.save();
-  // Subtle dark rim shadow keeps badges legible over pure white areas.
-  ctx.shadowColor = MARKER_OUTER_SHADOW;
-  ctx.shadowBlur = Math.max(4, radius * 0.45);
+  ctx.shadowColor = ANNOTATION_MARKER_SHADOW;
+  ctx.shadowBlur = Math.max(3, radius * 0.45);
   ctx.shadowOffsetX = 0;
   ctx.shadowOffsetY = Math.max(1, radius * 0.14);
 
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx.fillStyle = MARKER_FILL;
+  ctx.fillStyle = ANNOTATION_MARKER_FILL;
   ctx.fill();
 
   ctx.shadowColor = "transparent";
-  ctx.lineWidth = Math.max(2, radius * 0.16);
-  ctx.strokeStyle = MARKER_RING;
+  ctx.lineWidth = Math.max(1.5, radius * 0.16);
+  ctx.strokeStyle = ANNOTATION_MARKER_RING;
   ctx.stroke();
 
   ctx.fillStyle = "#ffffff";
-  ctx.font = `700 ${Math.round(radius * 1.05)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.font = `700 ${Math.max(8, Math.round(radius * 1.05))}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(label, cx, cy + radius * 0.04);
@@ -96,106 +102,118 @@ function drawNumberBadge(
 
 function drawBoxAnnotation(
   ctx: CanvasRenderingContext2D,
-  box: BoxAnnotation,
-  width: number,
-  height: number,
+  placement: ResolvedBoxPlacement,
+  strokeWidth: number,
   unit: number,
 ) {
-  const rect = normalizedToPixelBox(box, width, height);
-  const strokeWidth = Math.max(2.5, Math.round(unit * 3.4));
-  const cornerRadius = Math.max(6, Math.round(unit * 10));
-  const badgeRadius = Math.max(12, Math.round(unit * 15));
+  const cornerRadius = Math.max(4, Math.round(unit * 10));
 
   ctx.save();
   drawRoundedRectPath(
     ctx,
-    rect.x,
-    rect.y,
-    rect.width,
-    rect.height,
+    placement.x,
+    placement.y,
+    placement.width,
+    placement.height,
     cornerRadius,
   );
-  ctx.fillStyle = BOX_FILL;
+  ctx.fillStyle = ANNOTATION_MARKER_FILL_SOFT;
   ctx.fill();
 
-  // Outer contrast halo so the highlight frame reads cleanly on dark & light images.
-  ctx.lineWidth = strokeWidth + Math.max(2, unit * 2.2);
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+  ctx.lineWidth = strokeWidth + Math.max(1.5, unit * 2.2);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.88)";
   ctx.stroke();
 
   ctx.lineWidth = strokeWidth;
-  ctx.strokeStyle = MARKER_FILL;
+  ctx.strokeStyle = ANNOTATION_MARKER_FILL;
   ctx.stroke();
   ctx.restore();
 
-  const badgeX = Math.min(
-    width - badgeRadius - 4,
-    Math.max(badgeRadius + 4, rect.x),
+  drawNumberBadge(
+    ctx,
+    placement.badgeX,
+    placement.badgeY,
+    placement.radius,
+    String(placement.number),
   );
-  const badgeY = Math.min(
-    height - badgeRadius - 4,
-    Math.max(badgeRadius + 4, rect.y),
-  );
-  drawNumberBadge(ctx, badgeX, badgeY, badgeRadius, String(box.number));
 }
 
 function drawPinAnnotation(
   ctx: CanvasRenderingContext2D,
-  pin: PinAnnotation,
-  width: number,
-  height: number,
+  placement: ResolvedPinPlacement,
   unit: number,
 ) {
-  const point = normalizedToPixelPoint(pin, width, height);
-  const radius = Math.max(13, Math.round(unit * 16.5));
-  const cx = Math.min(width - radius - 4, Math.max(radius + 4, point.x));
-  const cy = Math.min(height - radius - 4, Math.max(radius + 4, point.y));
-  drawNumberBadge(ctx, cx, cy, radius, String(pin.number));
+  if (placement.hasCallout) {
+    // Draw a crisp leader line + anchor dot pointing to the exact original edge coordinate.
+    const dotRadius = Math.min(
+      Math.max(2, placement.radius * 0.28),
+      Math.max(2.5, unit * 3.5),
+    );
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(placement.badgeX, placement.badgeY);
+    ctx.lineTo(placement.anchorX, placement.anchorY);
+    ctx.lineWidth = Math.max(3, unit * 4);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    ctx.lineWidth = Math.max(1.5, unit * 2);
+    ctx.strokeStyle = ANNOTATION_MARKER_FILL;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(placement.anchorX, placement.anchorY, dotRadius, 0, Math.PI * 2);
+    ctx.fillStyle = ANNOTATION_MARKER_FILL;
+    ctx.fill();
+    ctx.lineWidth = Math.max(1.25, unit * 1.4);
+    ctx.strokeStyle = ANNOTATION_MARKER_RING;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  drawNumberBadge(
+    ctx,
+    placement.badgeX,
+    placement.badgeY,
+    placement.radius,
+    String(placement.number),
+  );
 }
 
 function drawTimestampBadge(
   ctx: CanvasRenderingContext2D,
+  pill: TimestampPillGeometry,
   label: string,
-  unit: number,
 ) {
-  const fontSize = Math.max(14, Math.round(unit * 19));
-  const padX = Math.max(12, Math.round(unit * 15));
-  const padY = Math.max(7, Math.round(unit * 9));
-  const dotRadius = Math.max(4, Math.round(unit * 5));
-  const dotGap = Math.max(8, Math.round(unit * 10));
-  const margin = Math.max(14, Math.round(unit * 18));
+  const radius = pill.height / 2;
 
   ctx.save();
-  ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
-  const textWidth = ctx.measureText(label).width;
-  const pillWidth = padX * 2 + dotRadius * 2 + dotGap + textWidth;
-  const pillHeight = fontSize + padY * 2;
-  const radius = pillHeight / 2;
-
   ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
-  ctx.shadowBlur = Math.max(8, Math.round(unit * 12));
-  ctx.shadowOffsetY = Math.max(2, Math.round(unit * 3));
+  ctx.shadowBlur = Math.max(4, Math.round(pill.height * 0.3));
+  ctx.shadowOffsetY = Math.max(1, Math.round(pill.height * 0.08));
 
-  drawRoundedRectPath(ctx, margin, margin, pillWidth, pillHeight, radius);
+  drawRoundedRectPath(ctx, pill.x, pill.y, pill.width, pill.height, radius);
   ctx.fillStyle = TIMESTAMP_BG;
   ctx.fill();
 
   ctx.shadowColor = "transparent";
-  ctx.lineWidth = Math.max(1.25, unit * 1.5);
+  ctx.lineWidth = 1.25;
   ctx.strokeStyle = TIMESTAMP_BORDER;
   ctx.stroke();
 
-  const dotX = margin + padX + dotRadius;
-  const centerY = margin + pillHeight / 2;
+  const dotX = pill.x + pill.padX + pill.dotRadius;
+  const centerY = pill.y + pill.height / 2;
   ctx.beginPath();
-  ctx.arc(dotX, centerY, dotRadius, 0, Math.PI * 2);
-  ctx.fillStyle = MARKER_FILL;
+  ctx.arc(dotX, centerY, pill.dotRadius, 0, Math.PI * 2);
+  ctx.fillStyle = ANNOTATION_MARKER_FILL;
   ctx.fill();
 
+  ctx.font = `600 ${pill.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(label, dotX + dotRadius + dotGap, centerY + 0.5);
+  ctx.fillText(label, dotX + pill.dotRadius + pill.dotGap, centerY + 0.5);
   ctx.restore();
 }
 
@@ -227,9 +245,9 @@ function dataUrlToBlob(dataUrl: string): Blob | null {
 }
 
 /**
- * Composites the base image/frame, optional timestamp pill, highlight boxes,
- * and numbered pins onto a local offscreen `<canvas>` capped at `<= 2048px`
- * along the longest edge, returning a PNG `File` ready for composer staging.
+ * Composites the base image/frame, optional collision-avoiding timestamp pill,
+ * highlight boxes, and numbered pins onto a local offscreen `<canvas>` capped
+ * at `<= 2048px` along the longest edge, returning a PNG `File`.
  */
 export async function renderAnnotatedImageFile({
   annotations,
@@ -258,21 +276,46 @@ export async function renderAnnotatedImageFile({
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(source, 0, 0, width, height);
 
-    const unit = Math.min(2.1, Math.max(0.75, Math.max(width, height) / 1000));
+    const metrics = computeMarkerMetrics(width, height);
+    const boxes = annotations.filter(
+      (item): item is BoxAnnotation => item.kind === "box",
+    );
+    const pins = annotations.filter(
+      (item): item is PinAnnotation => item.kind === "pin",
+    );
 
-    // Render boxes before pins so pins stay clickable and legible on top.
-    for (const item of annotations) {
-      if (item.kind === "box") {
-        drawBoxAnnotation(ctx, item, width, height, unit);
-      }
-    }
-    for (const item of annotations) {
-      if (item.kind === "pin") {
-        drawPinAnnotation(ctx, item, width, height, unit);
-      }
-    }
+    // Draw timestamp badge first in the cleanest unobstructed corner so markers
+    // stay visually prominent even when all four corners are busy.
     if (timestampLabel) {
-      drawTimestampBadge(ctx, timestampLabel, unit);
+      const prelim = resolveTimestampBadgePlacement({
+        annotations,
+        height,
+        label: timestampLabel,
+        width,
+      });
+      ctx.font = `600 ${prelim.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+      const measuredTextWidth = ctx.measureText(timestampLabel).width;
+      const finalPill = resolveTimestampBadgePlacement({
+        annotations,
+        height,
+        label: timestampLabel,
+        measuredTextWidth,
+        width,
+      });
+      drawTimestampBadge(ctx, finalPill, timestampLabel);
+    }
+
+    for (const box of boxes) {
+      drawBoxAnnotation(
+        ctx,
+        resolveBoxPlacement(box, width, height),
+        metrics.strokeWidth,
+        metrics.unit,
+      );
+    }
+    const pinPlacements = resolvePinPlacements(pins, width, height);
+    for (const pin of pinPlacements) {
+      drawPinAnnotation(ctx, pin, metrics.unit);
     }
 
     let blob: Blob | null = null;

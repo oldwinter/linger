@@ -9,7 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -23,36 +23,45 @@ import {
 } from "../../chat/message-composer";
 import { MessageFileAttachment } from "../../files/message-file-attachment";
 import * as canvasModule from "../media-annotation-canvas";
-import { MediaAnnotationHost } from "../media-annotation-context";
+import {
+  MediaAnnotationHost,
+  useOptionalMediaAnnotationHost,
+} from "../media-annotation-context";
 import { mediaAnnotationEntryMessages } from "../media-annotation-entry.messages";
 import { mediaAnnotationMessages } from "../media-annotation.messages";
 import { MediaAnnotationStudio } from "../media-annotation-studio";
 import * as videoCaptureModule from "../media-annotation-video-capture";
 
-function stubStageBounds() {
+function stubStageBounds(
+  stageRect: { width: number; height: number } = { width: 600, height: 400 },
+  viewportRect: { width: number; height: number } = {
+    width: 800,
+    height: 600,
+  },
+) {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
     function (this: HTMLElement) {
       if (this.dataset?.annotationStage === "true") {
         return {
-          bottom: 400,
-          height: 400,
+          bottom: stageRect.height,
+          height: stageRect.height,
           left: 0,
-          right: 600,
+          right: stageRect.width,
           toJSON: () => ({}),
           top: 0,
-          width: 600,
+          width: stageRect.width,
           x: 0,
           y: 0,
         };
       }
       return {
-        bottom: 600,
-        height: 600,
+        bottom: viewportRect.height,
+        height: viewportRect.height,
         left: 0,
-        right: 800,
+        right: viewportRect.width,
         toJSON: () => ({}),
         top: 0,
-        width: 800,
+        width: viewportRect.width,
         x: 0,
         y: 0,
       };
@@ -110,11 +119,11 @@ describe("MediaAnnotationStudio interactions", () => {
           kind: "image",
           src: "blob:dashboard",
         }}
+        sessionId={1}
       />,
     );
 
     const stage = screen.getByTestId("media-annotation-stage");
-    // Drop pin #1 at (120, 80) -> normalized (0.2, 0.2)
     fireEvent.pointerDown(stage, {
       button: 0,
       clientX: 120,
@@ -217,7 +226,7 @@ describe("MediaAnnotationStudio interactions", () => {
       expect(onSubmit).toHaveBeenCalledOnce();
     });
     expect(renderSpy).toHaveBeenCalledOnce();
-    expect(onSubmit).toHaveBeenCalledWith({
+    expect(onSubmit).toHaveBeenCalledWith(1, {
       files: [
         expect.objectContaining({
           name: "dashboard-annotated.png",
@@ -227,6 +236,264 @@ describe("MediaAnnotationStudio interactions", () => {
       replaceAttachmentClientId: undefined,
       text: "Annotations for this image:\n1. Increase title font size\n2. Lighten CTA border",
     });
+  });
+
+  it("ignores IME composition Enter, Cmd+Enter, and Escape when isComposing=false and keyCode=229", async () => {
+    stubStageBounds();
+    stubCanvasExportSuccess();
+    const onClose = vi.fn();
+    const onSubmit = vi.fn(() => ({ ok: true as const }));
+
+    render(
+      <MediaAnnotationStudio
+        onClose={onClose}
+        onSubmit={onSubmit}
+        request={{
+          filename: "ime.png",
+          kind: "image",
+          src: "blob:ime",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 150,
+      clientY: 120,
+      pointerId: 1,
+    });
+
+    const input = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(input, { target: { value: "ni" } });
+
+    // WebKit/CJK IME edge case: isComposing is false while keyCode is 229.
+    fireEvent.keyDown(input, {
+      isComposing: false,
+      key: "Enter",
+      keyCode: 229,
+    });
+    expect(
+      screen.getByTestId("media-annotation-note-popover"),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(input, {
+      isComposing: false,
+      key: "Enter",
+      keyCode: 229,
+      metaKey: true,
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, {
+      isComposing: false,
+      key: "Escape",
+      keyCode: 229,
+    });
+    expect(
+      screen.getByTestId("media-annotation-note-popover"),
+    ).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("flushes unconfirmed inline note text on direct submit click without requiring Enter first", async () => {
+    stubStageBounds();
+    stubCanvasExportSuccess();
+    const onSubmit = vi.fn(() => ({ ok: true as const }));
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={onSubmit}
+        request={{
+          filename: "unconfirmed.png",
+          kind: "image",
+          src: "blob:unconfirmed",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 180,
+      clientY: 140,
+      pointerId: 1,
+    });
+
+    const input = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(input, {
+      target: { value: "Keep this unconfirmed note" },
+    });
+
+    // Click "Put in composer" directly without pressing Enter first.
+    fireEvent.click(screen.getByTestId("media-annotation-submit"));
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledOnce();
+    });
+    expect(onSubmit).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        text: "Annotations for this image:\n1. Keep this unconfirmed note",
+      }),
+    );
+  });
+
+  it("keeps first picked video frame intact instead of entering a dead loading screen on immediate Undo", async () => {
+    stubStageBounds();
+    vi.spyOn(videoCaptureModule, "captureVideoElementFrame").mockReturnValue({
+      frame: {
+        dataUrl: "data:image/png;base64,FIRST_FRAME",
+        naturalHeight: 720,
+        naturalWidth: 1280,
+        timestampSec: 8.4,
+      },
+      ok: true,
+    });
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          durationSec: 30,
+          filename: "picker-start.mp4",
+          initialTimestampSec: 8.4,
+          kind: "video",
+          videoUrl: "blob:picker-start",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const picker = await screen.findByTestId("media-annotation-video-picker");
+    const pickerVideo = picker.querySelector("video")!;
+    vi.spyOn(pickerVideo, "pause").mockImplementation(() => {});
+    act(() => {
+      fireEvent.loadedData(pickerVideo);
+    });
+    fireEvent.click(screen.getByTestId("media-annotation-capture-moment"));
+
+    expect(await screen.findByTestId("media-annotation-stage")).toBeVisible();
+    // Immediate Undo is disabled because capturing frame 1 is the session baseline.
+    expect(screen.getByTestId("media-annotation-undo")).toBeDisabled();
+    fireEvent.keyDown(window, { ctrlKey: true, key: "z" });
+    expect(screen.getByTestId("media-annotation-stage")).toBeVisible();
+  });
+
+  it("docks the inline note popover inside the outer viewport for tall 800x8000 screenshots", async () => {
+    stubStageBounds({ height: 600, width: 60 }, { height: 640, width: 1000 });
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          filename: "long-page.png",
+          kind: "image",
+          src: "blob:long-page",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    const img = stage.querySelector("img")!;
+    Object.defineProperties(img, {
+      naturalHeight: { configurable: true, value: 8000 },
+      naturalWidth: { configurable: true, value: 800 },
+    });
+    fireEvent.load(img);
+
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 30,
+      clientY: 200,
+      pointerId: 1,
+    });
+
+    const popover = await screen.findByTestId("media-annotation-note-popover");
+    const viewport = screen.getByTestId("media-annotation-viewport");
+    expect(popover).toHaveAttribute("data-popover-mode", "docked");
+    expect(stage.contains(popover)).toBe(false);
+    expect(viewport.contains(popover)).toBe(true);
+  });
+
+  it("allows Cmd/Ctrl+Enter submit when an existing pin marker button has keyboard focus", async () => {
+    stubStageBounds();
+    stubCanvasExportSuccess();
+    const onSubmit = vi.fn(() => ({ ok: true as const }));
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={onSubmit}
+        request={{
+          filename: "focus-shortcut.png",
+          kind: "image",
+          src: "blob:focus",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 150,
+      clientY: 150,
+      pointerId: 1,
+    });
+    const input = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(input, { target: { value: "Check spacing" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    const pinButton = screen.getByTestId("annotation-pin-1");
+    pinButton.focus();
+    fireEvent.keyDown(pinButton, { ctrlKey: true, key: "Enter" });
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledOnce();
+    });
+  });
+
+  it("blocks Ctrl/Cmd+Alt+Arrow sidebar shortcuts while open so focus cannot switch tabs underneath", async () => {
+    stubStageBounds();
+    const outerSidebarShortcut = vi.fn();
+    window.addEventListener("keydown", outerSidebarShortcut);
+
+    try {
+      render(
+        <MediaAnnotationStudio
+          onClose={vi.fn()}
+          onSubmit={vi.fn(() => ({ ok: true as const }))}
+          request={{
+            filename: "sidebar-guard.png",
+            kind: "image",
+            src: "blob:sidebar-guard",
+          }}
+          sessionId={1}
+        />,
+      );
+
+      const pinTool = screen.getByTestId("media-annotation-tool-pin");
+      pinTool.focus();
+      fireEvent.keyDown(pinTool, {
+        altKey: true,
+        ctrlKey: true,
+        key: "ArrowRight",
+      });
+      fireEvent.keyDown(pinTool, {
+        altKey: true,
+        key: "ArrowLeft",
+        metaKey: true,
+      });
+      expect(outerSidebarShortcut).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", outerSidebarShortcut);
+    }
   });
 
   it("shows readable alert without crashing when a CORS-restricted video fails frame capture", () => {
@@ -243,6 +510,7 @@ describe("MediaAnnotationStudio interactions", () => {
           kind: "video",
           videoUrl: "https://external.example/video.mp4",
         }}
+        sessionId={1}
       />,
     );
 
@@ -252,11 +520,218 @@ describe("MediaAnnotationStudio interactions", () => {
     );
     expect(screen.getByTestId("media-annotation-submit")).toBeDisabled();
     fireEvent.click(screen.getByTestId("media-annotation-close"));
-    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClose).toHaveBeenCalledWith(1);
   });
 });
 
-describe("composer pending image replacement and chat media integration", () => {
+describe("async export cancellation, session isolation, and chat media integration", () => {
+  it("drops stale async PNG exports after discard/reopen and deduplicates rapid Cmd+Enter re-entry", async () => {
+    stubStageBounds();
+    stubObjectUrls();
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 800,
+      naturalWidth: 1200,
+    } as HTMLImageElement);
+
+    let resolveFirstExport:
+      | ((value: canvasModule.CanvasExportResult) => void)
+      | undefined;
+    const renderSpy = vi
+      .spyOn(canvasModule, "renderAnnotatedImageFile")
+      .mockImplementation(
+        () =>
+          new Promise<canvasModule.CanvasExportResult>((resolve) => {
+            resolveFirstExport = resolve;
+          }),
+      );
+
+    function PendingExportHarness() {
+      const composerRef = useRef<MessageComposerHandle>(null);
+      return (
+        <MediaAnnotationHost composerRef={composerRef} enabled>
+          <MessageComposer
+            attachmentEnabled
+            initialValue="Original draft"
+            onSend={vi.fn()}
+            ref={composerRef}
+          />
+        </MediaAnnotationHost>
+      );
+    }
+
+    render(<PendingExportHarness />);
+    const fileInput = screen.getByLabelText("Choose message attachments");
+    fireEvent.change(fileInput, {
+      target: {
+        files: [new File(["img"], "draft-ui.png", { type: "image/png" })],
+      },
+    });
+
+    fireEvent.click(
+      await screen.findByTestId("composer-pending-image-annotate"),
+    );
+    const stage = await screen.findByTestId("media-annotation-stage");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 150,
+      clientY: 120,
+      pointerId: 1,
+    });
+    const input = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(input, { target: { value: "Stale export note" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // Rapid repeated Ctrl+Enter triggers export only once due to synchronous re-entry lock.
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Enter" });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Enter" });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Enter" });
+    await waitFor(() => {
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Discard while PNG encoding is still in flight.
+    fireEvent.click(screen.getByTestId("media-annotation-close"));
+    fireEvent.click(
+      await screen.findByTestId("media-annotation-discard-confirm"),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("media-annotation-stage"),
+      ).not.toBeInTheDocument();
+    });
+
+    // Reopen a fresh session BEFORE the stale Promise settles.
+    fireEvent.click(screen.getByTestId("composer-pending-image-annotate"));
+    expect(await screen.findByTestId("media-annotation-stage")).toBeVisible();
+
+    // Now settle the stale PNG export from session 1.
+    await act(async () => {
+      resolveFirstExport?.({
+        file: new File(["stale"], "draft-ui-annotated.png", {
+          type: "image/png",
+        }),
+        height: 800,
+        ok: true,
+        width: 1200,
+      });
+      await Promise.resolve();
+    });
+
+    // Stale export must NOT replace the pending image, mutate draft text, or close session 2.
+    expect(screen.getByTestId("media-annotation-stage")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Preview draft-ui.png" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Preview draft-ui-annotated.png" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox")).toHaveValue("Original draft");
+  });
+
+  it("isolates main and thread annotation hosts and auto-dismisses when a keep-alive thread tab becomes hidden", async () => {
+    stubStageBounds();
+    stubCanvasExportSuccess();
+    stubObjectUrls();
+
+    function Trigger({ testId }: { readonly testId: string }) {
+      const host = useOptionalMediaAnnotationHost();
+      return (
+        <button
+          data-testid={testId}
+          onClick={() =>
+            host?.openImageAnnotation({
+              filename: `${testId}.png`,
+              src: `blob:${testId}`,
+            })
+          }
+          type="button"
+        >
+          Open
+        </button>
+      );
+    }
+
+    function DualComposerHarness() {
+      const mainRef = useRef<MessageComposerHandle>(null);
+      const threadRef = useRef<MessageComposerHandle>(null);
+      const [threadHidden, setThreadHidden] = useState(false);
+      return (
+        <div>
+          <button
+            data-testid="toggle-thread-hidden"
+            onClick={() => setThreadHidden((value) => !value)}
+            type="button"
+          >
+            Toggle thread
+          </button>
+          <div data-testid="main-pane">
+            <MediaAnnotationHost composerRef={mainRef} enabled>
+              <Trigger testId="open-main" />
+              <MessageComposer
+                attachmentEnabled
+                initialValue="Main draft"
+                onSend={vi.fn()}
+                ref={mainRef}
+              />
+            </MediaAnnotationHost>
+          </div>
+          <div
+            data-testid="thread-pane"
+            hidden={threadHidden || undefined}
+            inert={threadHidden || undefined}
+          >
+            <MediaAnnotationHost composerRef={threadRef} enabled>
+              <Trigger testId="open-thread" />
+              <MessageComposer
+                attachmentEnabled
+                initialValue="Thread draft"
+                onSend={vi.fn()}
+                ref={threadRef}
+              />
+            </MediaAnnotationHost>
+          </div>
+        </div>
+      );
+    }
+
+    render(<DualComposerHarness />);
+
+    // Open thread studio, annotate, and submit -> ONLY thread composer updates.
+    fireEvent.click(screen.getByTestId("open-thread"));
+    const stage = await screen.findByTestId("media-annotation-stage");
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 140,
+      clientY: 140,
+      pointerId: 1,
+    });
+    const input = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(input, { target: { value: "Thread note only" } });
+    fireEvent.click(screen.getByTestId("media-annotation-submit"));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("media-annotation-stage"),
+      ).not.toBeInTheDocument();
+    });
+
+    const textboxes = screen.getAllByRole("textbox");
+    expect(textboxes[0]).toHaveValue("Main draft");
+    expect(textboxes[1]).toHaveValue(
+      "Thread draft\n\nAnnotations for this image:\n1. Thread note only",
+    );
+
+    // Reopen thread studio, then hide the keep-alive thread pane -> studio auto-closes.
+    fireEvent.click(screen.getByTestId("open-thread"));
+    expect(await screen.findByTestId("media-annotation-stage")).toBeVisible();
+    fireEvent.click(screen.getByTestId("toggle-thread-hidden"));
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("media-annotation-stage"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it("replaces a pending composer image in place, keeps other attachments and draft text, and never auto-sends", async () => {
     stubStageBounds();
     stubCanvasExportSuccess();
@@ -311,7 +786,6 @@ describe("composer pending image replacement and chat media integration", () => 
       ).not.toBeInTheDocument();
     });
 
-    // Replaced image has the annotated filename, sibling file stays, and draft text appends cleanly.
     expect(
       screen.getByRole("button", { name: "Preview draft-ui-annotated.png" }),
     ).toBeVisible();
@@ -327,7 +801,7 @@ describe("composer pending image replacement and chat media integration", () => 
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("pauses a chat video, captures multi-frame annotations sorted by timestamp, and fills composer draft", async () => {
+  it("pauses a chat video, preserves unconfirmed note across frame switch, keeps same-second frames distinct, and fills composer draft", async () => {
     stubStageBounds();
     stubCanvasExportSuccess();
     stubObjectUrls();
@@ -345,20 +819,20 @@ describe("composer pending image replacement and chat media integration", () => 
         if (captureCall === 1) {
           return {
             frame: {
-              dataUrl: "data:image/png;base64,FRAME14",
+              dataUrl: "data:image/png;base64,FRAME14_1",
               naturalHeight: 720,
               naturalWidth: 1280,
-              timestampSec: 14,
+              timestampSec: 14.1,
             },
             ok: true,
           };
         }
         return {
           frame: {
-            dataUrl: "data:image/png;base64,FRAME28",
+            dataUrl: "data:image/png;base64,FRAME14_9",
             naturalHeight: 720,
             naturalWidth: 1280,
-            timestampSec: 28,
+            timestampSec: 14.9,
           },
           ok: true,
         };
@@ -391,7 +865,7 @@ describe("composer pending image replacement and chat media integration", () => 
     const videoEl = await screen.findByLabelText<HTMLVideoElement>("repro.mp4");
     const pauseSpy = vi.spyOn(videoEl, "pause").mockImplementation(() => {});
     Object.defineProperties(videoEl, {
-      currentTime: { configurable: true, value: 14 },
+      currentTime: { configurable: true, value: 14.1 },
       duration: { configurable: true, value: 40 },
     });
 
@@ -401,7 +875,6 @@ describe("composer pending image replacement and chat media integration", () => 
     fireEvent.click(annotateFrameBtn);
     expect(pauseSpy).toHaveBeenCalledOnce();
 
-    // Studio opens at 00:14 with filmstrip
     expect(
       await screen.findByTestId("media-annotation-header-timestamp"),
     ).toHaveTextContent("00:14");
@@ -412,11 +885,10 @@ describe("composer pending image replacement and chat media integration", () => 
       clientY: 60,
       pointerId: 1,
     });
+    // Leave note unconfirmed (do NOT press Enter) before clicking Add moment!
     const note1 = await screen.findByTestId("media-annotation-note-input");
     fireEvent.change(note1, { target: { value: "Top nav flickers" } });
-    fireEvent.keyDown(note1, { key: "Enter" });
 
-    // Add second moment at 00:28 via filmstrip -> picker
     fireEvent.click(screen.getByTestId("media-annotation-add-moment"));
     const picker = await screen.findByTestId("media-annotation-video-picker");
     const pickerVideo = picker.querySelector("video")!;
@@ -424,14 +896,14 @@ describe("composer pending image replacement and chat media integration", () => 
     act(() => {
       fireEvent.loadedData(pickerVideo);
     });
-    const captureBtn = screen.getByTestId("media-annotation-capture-moment");
-    fireEvent.click(captureBtn);
+    fireEvent.click(screen.getByTestId("media-annotation-capture-moment"));
 
+    // Both same-second frames automatically show tenths: 00:14.1 and 00:14.9.
     expect(
       await screen.findByTestId("media-annotation-header-timestamp"),
-    ).toHaveTextContent("00:28");
-    expect(screen.getByTestId("filmstrip-frame-00:14")).toBeVisible();
-    expect(screen.getByTestId("filmstrip-frame-00:28")).toBeVisible();
+    ).toHaveTextContent("00:14.9");
+    expect(screen.getByTestId("filmstrip-frame-00:14.1")).toBeVisible();
+    expect(screen.getByTestId("filmstrip-frame-00:14.9")).toBeVisible();
 
     const stage2 = screen.getByTestId("media-annotation-stage");
     fireEvent.pointerDown(stage2, {
@@ -444,7 +916,8 @@ describe("composer pending image replacement and chat media integration", () => 
     fireEvent.change(note2, {
       target: { value: "Button click gives no feedback" },
     });
-    fireEvent.keyDown(note2, { key: "Enter" });
+    // Switch frame without pressing Enter -> must still preserve note2!
+    fireEvent.click(screen.getByTestId("filmstrip-frame-00:14.1"));
 
     fireEvent.click(screen.getByTestId("media-annotation-submit"));
     await waitFor(() => {
@@ -454,13 +927,17 @@ describe("composer pending image replacement and chat media integration", () => 
     });
 
     expect(
-      screen.getByRole("button", { name: "Preview repro-00-14-annotated.png" }),
+      screen.getByRole("button", {
+        name: "Preview repro-00-14.1-annotated.png",
+      }),
     ).toBeVisible();
     expect(
-      screen.getByRole("button", { name: "Preview repro-00-28-annotated.png" }),
+      screen.getByRole("button", {
+        name: "Preview repro-00-14.9-annotated.png",
+      }),
     ).toBeVisible();
     expect(screen.getByRole("textbox")).toHaveValue(
-      "[00:14] #1 Top nav flickers\n[00:28] #1 Button click gives no feedback",
+      "[00:14.1] #1 Top nav flickers\n[00:14.9] #1 Button click gives no feedback",
     );
     expect(onSend).not.toHaveBeenCalled();
   });

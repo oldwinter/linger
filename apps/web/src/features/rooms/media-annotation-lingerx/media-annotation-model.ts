@@ -12,6 +12,10 @@ export const MIN_BOX_SIZE_NORMALIZED = 0.015;
 export const MIN_BOX_DRAG_PX = 12;
 export const MAX_VIDEO_FRAMES = 5;
 const MAX_HISTORY_ENTRIES = 50;
+/** Cap on distinct cached frame media entries retained for Undo recovery. */
+const MAX_RETAINED_MEDIA_ENTRIES = 10;
+/** Two captures within 0.05s belong to the same 0.1s video scrubber step. */
+const SAME_TENTH_EPSILON_SEC = 0.05;
 
 export interface ScaledDimensions {
   readonly width: number;
@@ -36,6 +40,10 @@ export interface NormalizedBoxRect {
   readonly y: number;
   readonly width: number;
   readonly height: number;
+}
+
+export interface FormatTimestampOptions {
+  readonly includeTenths?: boolean;
 }
 
 export function clampNormalized(value: number): number {
@@ -132,16 +140,59 @@ export function normalizedToPixelBox(
   };
 }
 
-/** Formats seconds into `MM:SS` under 1 hour or `H:MM:SS` at 1 hour and above. */
-export function formatTimestamp(seconds: number): string {
-  const totalSeconds =
-    Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const secs = totalSeconds % 60;
+/**
+ * Truncates (floors) seconds to 0.1s precision without ever carrying `14.98s`
+ * up into the next whole second (`15.0s`).
+ */
+export function truncateTimestampTenths(seconds: number): number {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+  return Math.floor((seconds + 1e-9) * 10) / 10;
+}
+
+/**
+ * Formats seconds into `MM:SS` under 1 hour or `H:MM:SS` at 1 hour and above.
+ * When `includeTenths` is set, appends `.d` truncated to 0.1s (`14.98 -> 00:14.9`).
+ */
+export function formatTimestamp(
+  seconds: number,
+  options?: FormatTimestampOptions,
+): string {
+  const truncated = truncateTimestampTenths(seconds);
+  const totalTenths = Math.round(truncated * 10);
+  const wholeSeconds = Math.floor(totalTenths / 10);
+  const tenths = totalTenths % 10;
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const secs = wholeSeconds % 60;
   const mm = String(minutes).padStart(2, "0");
   const ss = String(secs).padStart(2, "0");
-  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+  const base = hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+  return options?.includeTenths ? `${base}.${tenths}` : base;
+}
+
+/**
+ * Computes unambiguous display timestamps for a set of video frames. Frames
+ * that share the same whole second automatically show 0.1s precision
+ * (e.g., `00:14.1` and `00:14.9`) while distinct seconds stay compact (`00:28`).
+ */
+export function resolveFrameTimestampLabels(
+  frames: readonly Pick<VideoAnnotatedFrame, "id" | "timestampSec">[],
+): ReadonlyMap<string, string> {
+  const countsByWholeSecond = new Map<number, number>();
+  for (const frame of frames) {
+    const whole = Math.floor(truncateTimestampTenths(frame.timestampSec));
+    countsByWholeSecond.set(whole, (countsByWholeSecond.get(whole) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const frame of frames) {
+    const whole = Math.floor(truncateTimestampTenths(frame.timestampSec));
+    const includeTenths = (countsByWholeSecond.get(whole) ?? 0) > 1;
+    labels.set(
+      frame.id,
+      formatTimestamp(frame.timestampSec, { includeTenths }),
+    );
+  }
+  return labels;
 }
 
 export function renumberAnnotations(
@@ -160,7 +211,7 @@ export function sortVideoFramesAscending(
 
 export function buildAnnotatedFilename(
   originalFilename: string,
-  timestampSec?: number,
+  timestampLabel?: string,
 ): string {
   const trimmed = originalFilename.trim() || "media";
   const withoutExtension = trimmed.replace(/\.[^./\\]+$/u, "") || "media";
@@ -169,10 +220,10 @@ export function buildAnnotatedFilename(
     .replace(/^-+|-+$/gu, "")
     .slice(0, 64);
   const base = sanitized || "media";
-  if (timestampSec === undefined) {
+  if (!timestampLabel) {
     return `${base}-annotated.png`;
   }
-  const stamp = formatTimestamp(timestampSec).replaceAll(":", "-");
+  const stamp = timestampLabel.replaceAll(":", "-");
   return `${base}-${stamp}-annotated.png`;
 }
 
@@ -208,9 +259,10 @@ export function formatVideoAnnotationsText({
     (frame) => frame.annotations.length > 0,
   );
   if (sorted.length === 0) return "";
+  const labels = resolveFrameTimestampLabels(sorted);
   const lines: string[] = [];
   for (const frame of sorted) {
-    const stamp = formatTimestamp(frame.timestampSec);
+    const stamp = labels.get(frame.id) ?? formatTimestamp(frame.timestampSec);
     for (const item of frame.annotations) {
       const note = item.note.trim() || emptyNoteFallback;
       lines.push(`[${stamp}] #${item.number} ${note}`);
@@ -219,19 +271,29 @@ export function formatVideoAnnotationsText({
   return lines.join("\n");
 }
 
-export function mergeDraftWithAnnotationText(
-  existingDraft: string,
-  annotationText: string,
-): string {
-  const next = annotationText.trim();
-  if (!next) return existingDraft;
-  if (!existingDraft.trim()) return next;
-  return `${existingDraft}\n\n${next}`;
+interface FrameMediaRecord {
+  readonly dataUrl: string;
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+}
+
+/**
+ * Lightweight snapshot stored in the undo stack: holds only frame metadata,
+ * annotations, and `mediaKey` references rather than duplicating large PNG
+ * base64 strings across up to 50 history entries.
+ */
+export interface FrameHistoryEntry {
+  readonly annotations: readonly MediaAnnotationItem[];
+  readonly id: string;
+  readonly mediaKey: string;
+  readonly naturalHeight: number;
+  readonly naturalWidth: number;
+  readonly timestampSec: number;
 }
 
 export interface AnnotationHistorySnapshot {
-  readonly frames: readonly VideoAnnotatedFrame[];
   readonly activeFrameId: string;
+  readonly frames: readonly FrameHistoryEntry[];
 }
 
 export interface MediaAnnotationState {
@@ -242,6 +304,8 @@ export interface MediaAnnotationState {
   readonly selectedId: string | null;
   readonly editingId: string | null;
   readonly past: readonly AnnotationHistorySnapshot[];
+  readonly mediaPool: Readonly<Record<string, FrameMediaRecord>>;
+  readonly frameMediaKeys: Readonly<Record<string, string>>;
   readonly nextIdSeq: number;
 }
 
@@ -291,6 +355,9 @@ export function createInitialImageAnnotationState(input: {
   readonly naturalHeight?: number;
 }): MediaAnnotationState {
   const frameId = "image-frame";
+  const mediaKey = "media-1";
+  const naturalWidth = input.naturalWidth ?? 0;
+  const naturalHeight = input.naturalHeight ?? 0;
   return {
     mode: "image",
     tool: "pin",
@@ -299,8 +366,8 @@ export function createInitialImageAnnotationState(input: {
         id: frameId,
         timestampSec: 0,
         dataUrl: input.src,
-        naturalWidth: input.naturalWidth ?? 0,
-        naturalHeight: input.naturalHeight ?? 0,
+        naturalWidth,
+        naturalHeight,
         annotations: [],
       },
     ],
@@ -308,7 +375,11 @@ export function createInitialImageAnnotationState(input: {
     selectedId: null,
     editingId: null,
     past: [],
-    nextIdSeq: 1,
+    mediaPool: {
+      [mediaKey]: { dataUrl: input.src, naturalHeight, naturalWidth },
+    },
+    frameMediaKeys: { [frameId]: mediaKey },
+    nextIdSeq: 2,
   };
 }
 
@@ -324,17 +395,21 @@ export function createInitialVideoAnnotationState(
       selectedId: null,
       editingId: null,
       past: [],
+      mediaPool: {},
+      frameMediaKeys: {},
       nextIdSeq: 1,
     };
   }
   const frameId = "frame-1";
+  const mediaKey = "media-1";
+  const timestampSec = truncateTimestampTenths(initialFrame.timestampSec);
   return {
     mode: "video",
     tool: "pin",
     frames: [
       {
         id: frameId,
-        timestampSec: initialFrame.timestampSec,
+        timestampSec,
         dataUrl: initialFrame.dataUrl,
         naturalWidth: initialFrame.naturalWidth,
         naturalHeight: initialFrame.naturalHeight,
@@ -345,6 +420,14 @@ export function createInitialVideoAnnotationState(
     selectedId: null,
     editingId: null,
     past: [],
+    mediaPool: {
+      [mediaKey]: {
+        dataUrl: initialFrame.dataUrl,
+        naturalHeight: initialFrame.naturalHeight,
+        naturalWidth: initialFrame.naturalWidth,
+      },
+    },
+    frameMediaKeys: { [frameId]: mediaKey },
     nextIdSeq: 2,
   };
 }
@@ -370,19 +453,75 @@ export function createHistorySnapshot(
   state: MediaAnnotationState,
 ): AnnotationHistorySnapshot {
   return {
-    frames: state.frames,
     activeFrameId: state.activeFrameId,
+    frames: state.frames.map((frame) => ({
+      annotations: frame.annotations,
+      id: frame.id,
+      mediaKey: state.frameMediaKeys[frame.id] ?? frame.id,
+      naturalHeight: frame.naturalHeight,
+      naturalWidth: frame.naturalWidth,
+      timestampSec: frame.timestampSec,
+    })),
   };
 }
 
-function appendHistory(
+function pruneHistoryAndMedia(
+  frames: readonly VideoAnnotatedFrame[],
+  frameMediaKeys: Readonly<Record<string, string>>,
   past: readonly AnnotationHistorySnapshot[],
-  snapshot: AnnotationHistorySnapshot,
-): readonly AnnotationHistorySnapshot[] {
-  const next = [...past, snapshot];
-  return next.length > MAX_HISTORY_ENTRIES
-    ? next.slice(next.length - MAX_HISTORY_ENTRIES)
-    : next;
+  mediaPool: Readonly<Record<string, FrameMediaRecord>>,
+): {
+  readonly mediaPool: Readonly<Record<string, FrameMediaRecord>>;
+  readonly past: readonly AnnotationHistorySnapshot[];
+} {
+  let trimmedPast =
+    past.length > MAX_HISTORY_ENTRIES
+      ? past.slice(past.length - MAX_HISTORY_ENTRIES)
+      : past;
+
+  const activeKeys = new Set<string>();
+  for (const frame of frames) {
+    const key = frameMediaKeys[frame.id];
+    if (key) activeKeys.add(key);
+  }
+
+  // Drop oldest history entries if retaining deleted/replaced frame PNGs would
+  // exceed MAX_RETAINED_MEDIA_ENTRIES unique data URLs in memory.
+  while (trimmedPast.length > 0) {
+    const referenced = new Set<string>(activeKeys);
+    for (const snap of trimmedPast) {
+      for (const entry of snap.frames) referenced.add(entry.mediaKey);
+    }
+    if (referenced.size <= MAX_RETAINED_MEDIA_ENTRIES) break;
+    trimmedPast = trimmedPast.slice(1);
+  }
+
+  const keepKeys = new Set<string>(activeKeys);
+  for (const snap of trimmedPast) {
+    for (const entry of snap.frames) keepKeys.add(entry.mediaKey);
+  }
+
+  const nextPool: Record<string, FrameMediaRecord> = {};
+  for (const key of keepKeys) {
+    const record = mediaPool[key];
+    if (record) nextPool[key] = record;
+  }
+  return { mediaPool: nextPool, past: trimmedPast };
+}
+
+function appendHistory(
+  state: MediaAnnotationState,
+  nextFrames: readonly VideoAnnotatedFrame[],
+  nextFrameMediaKeys: Readonly<Record<string, string>>,
+  nextMediaPool: Readonly<Record<string, FrameMediaRecord>>,
+  snapshot: AnnotationHistorySnapshot = createHistorySnapshot(state),
+) {
+  return pruneHistoryAndMedia(
+    nextFrames,
+    nextFrameMediaKeys,
+    [...state.past, snapshot],
+    nextMediaPool,
+  );
 }
 
 function updateActiveFrame(
@@ -404,15 +543,30 @@ export function mediaAnnotationReducer(
         ? state
         : { ...state, tool: action.tool };
 
-    case "set_image_dimensions":
+    case "set_image_dimensions": {
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        naturalWidth: action.naturalWidth,
+        naturalHeight: action.naturalHeight,
+      }));
+      const activeKey = state.frameMediaKeys[state.activeFrameId];
+      const existingMedia = activeKey ? state.mediaPool[activeKey] : undefined;
       return {
         ...state,
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          naturalWidth: action.naturalWidth,
-          naturalHeight: action.naturalHeight,
-        })),
+        frames: nextFrames,
+        mediaPool:
+          activeKey && existingMedia
+            ? {
+                ...state.mediaPool,
+                [activeKey]: {
+                  ...existingMedia,
+                  naturalHeight: action.naturalHeight,
+                  naturalWidth: action.naturalWidth,
+                },
+              }
+            : state.mediaPool,
       };
+    }
 
     case "add_pin": {
       const active = getActiveFrame(state);
@@ -426,13 +580,20 @@ export function mediaAnnotationReducer(
         y: clampNormalized(action.y),
         note: "",
       };
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: [...frame.annotations, pin],
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: [...frame.annotations, pin],
-        })),
+        ...history,
+        frames: nextFrames,
         selectedId: id,
         editingId: id,
         nextIdSeq: state.nextIdSeq + 1,
@@ -454,13 +615,20 @@ export function mediaAnnotationReducer(
         height: clamped.height,
         note: "",
       };
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: [...frame.annotations, box],
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: [...frame.annotations, box],
-        })),
+        ...history,
+        frames: nextFrames,
         selectedId: id,
         editingId: id,
         nextIdSeq: state.nextIdSeq + 1,
@@ -484,15 +652,22 @@ export function mediaAnnotationReducer(
       );
       if (!existing) return state;
       if (existing.note === action.note) return state;
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: frame.annotations.map((item) =>
+          item.id === action.id ? { ...item, note: action.note } : item,
+        ),
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: frame.annotations.map((item) =>
-            item.id === action.id ? { ...item, note: action.note } : item,
-          ),
-        })),
+        ...history,
+        frames: nextFrames,
       };
     }
 
@@ -505,19 +680,26 @@ export function mediaAnnotationReducer(
       const nextX = clampNormalized(action.x);
       const nextY = clampNormalized(action.y);
       if (existing.x === nextX && existing.y === nextY) return state;
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: frame.annotations.map((item) =>
+          item.id === action.id && item.kind === "pin"
+            ? { ...item, x: nextX, y: nextY }
+            : item,
+        ),
+      }));
+      const history = action.recordHistory
+        ? appendHistory(
+            state,
+            nextFrames,
+            state.frameMediaKeys,
+            state.mediaPool,
+          )
+        : { mediaPool: state.mediaPool, past: state.past };
       return {
         ...state,
-        past: action.recordHistory
-          ? appendHistory(state.past, createHistorySnapshot(state))
-          : state.past,
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: frame.annotations.map((item) =>
-            item.id === action.id && item.kind === "pin"
-              ? { ...item, x: nextX, y: nextY }
-              : item,
-          ),
-        })),
+        ...history,
+        frames: nextFrames,
       };
     }
 
@@ -536,33 +718,48 @@ export function mediaAnnotationReducer(
       ) {
         return state;
       }
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: frame.annotations.map((item) =>
+          item.id === action.id && item.kind === "box"
+            ? {
+                ...item,
+                x: nextRect.x,
+                y: nextRect.y,
+                width: nextRect.width,
+                height: nextRect.height,
+              }
+            : item,
+        ),
+      }));
+      const history = action.recordHistory
+        ? appendHistory(
+            state,
+            nextFrames,
+            state.frameMediaKeys,
+            state.mediaPool,
+          )
+        : { mediaPool: state.mediaPool, past: state.past };
       return {
         ...state,
-        past: action.recordHistory
-          ? appendHistory(state.past, createHistorySnapshot(state))
-          : state.past,
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: frame.annotations.map((item) =>
-            item.id === action.id && item.kind === "box"
-              ? {
-                  ...item,
-                  x: nextRect.x,
-                  y: nextRect.y,
-                  width: nextRect.width,
-                  height: nextRect.height,
-                }
-              : item,
-          ),
-        })),
+        ...history,
+        frames: nextFrames,
       };
     }
 
-    case "push_history_snapshot":
+    case "push_history_snapshot": {
+      const history = appendHistory(
+        state,
+        state.frames,
+        state.frameMediaKeys,
+        state.mediaPool,
+        action.snapshot,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, action.snapshot),
+        ...history,
       };
+    }
 
     case "delete_annotation": {
       const active = getActiveFrame(state);
@@ -572,15 +769,22 @@ export function mediaAnnotationReducer(
       ) {
         return state;
       }
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: renumberAnnotations(
+          frame.annotations.filter((item) => item.id !== action.id),
+        ),
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: renumberAnnotations(
-            frame.annotations.filter((item) => item.id !== action.id),
-          ),
-        })),
+        ...history,
+        frames: nextFrames,
         selectedId: state.selectedId === action.id ? null : state.selectedId,
         editingId: state.editingId === action.id ? null : state.editingId,
       };
@@ -589,45 +793,39 @@ export function mediaAnnotationReducer(
     case "clear_active_frame": {
       const active = getActiveFrame(state);
       if (!active || active.annotations.length === 0) return state;
+      const nextFrames = updateActiveFrame(state, (frame) => ({
+        ...frame,
+        annotations: [],
+      }));
+      const history = appendHistory(
+        state,
+        nextFrames,
+        state.frameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
-        frames: updateActiveFrame(state, (frame) => ({
-          ...frame,
-          annotations: [],
-        })),
+        ...history,
+        frames: nextFrames,
         selectedId: null,
         editingId: null,
       };
     }
 
     case "add_video_frame": {
-      const normalizedSec =
-        Number.isFinite(action.frame.timestampSec) &&
-        action.frame.timestampSec >= 0
-          ? Math.round(action.frame.timestampSec * 10) / 10
-          : 0;
-      // Reuse existing frame slot if user captures the exact same second.
-      const existingSameSecond = state.frames.find(
+      const normalizedSec = truncateTimestampTenths(action.frame.timestampSec);
+      // Only treat captures within the same 0.1s step as the same moment —
+      // never merge distinct moments inside the same whole second (e.g. 14.1 vs 14.9).
+      const existingSameTenth = state.frames.find(
         (candidate) =>
-          Math.floor(candidate.timestampSec) === Math.floor(normalizedSec),
+          Math.abs(candidate.timestampSec - normalizedSec) <
+          SAME_TENTH_EPSILON_SEC,
       );
-      if (existingSameSecond) {
+      if (existingSameTenth) {
+        // Focus the already captured moment without overwriting or copying annotations.
         return {
           ...state,
-          past: appendHistory(state.past, createHistorySnapshot(state)),
-          frames: state.frames.map((candidate) =>
-            candidate.id === existingSameSecond.id
-              ? {
-                  ...candidate,
-                  dataUrl: action.frame.dataUrl,
-                  naturalWidth: action.frame.naturalWidth,
-                  naturalHeight: action.frame.naturalHeight,
-                  timestampSec: normalizedSec,
-                }
-              : candidate,
-          ),
-          activeFrameId: existingSameSecond.id,
+          activeFrameId: existingSameTenth.id,
           selectedId: null,
           editingId: null,
         };
@@ -635,7 +833,9 @@ export function mediaAnnotationReducer(
       if (state.frames.length >= MAX_VIDEO_FRAMES) {
         return state;
       }
+
       const id = `frame-${state.nextIdSeq}`;
+      const mediaKey = `media-${state.nextIdSeq}`;
       const added: VideoAnnotatedFrame = {
         id,
         timestampSec: normalizedSec,
@@ -645,10 +845,31 @@ export function mediaAnnotationReducer(
         annotations: [],
       };
       const sorted = sortVideoFramesAscending([...state.frames, added]);
+      const nextFrameMediaKeys = {
+        ...state.frameMediaKeys,
+        [id]: mediaKey,
+      };
+      const nextMediaPool = {
+        ...state.mediaPool,
+        [mediaKey]: {
+          dataUrl: action.frame.dataUrl,
+          naturalHeight: action.frame.naturalHeight,
+          naturalWidth: action.frame.naturalWidth,
+        },
+      };
+
+      // Establishing the very first video frame sets the initial baseline so
+      // an immediate Undo never empties the session into a dead loading screen.
+      const history =
+        state.frames.length === 0
+          ? { mediaPool: nextMediaPool, past: state.past }
+          : appendHistory(state, sorted, nextFrameMediaKeys, nextMediaPool);
+
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
+        ...history,
         frames: sorted,
+        frameMediaKeys: nextFrameMediaKeys,
         activeFrameId: id,
         selectedId: null,
         editingId: null,
@@ -682,10 +903,22 @@ export function mediaAnnotationReducer(
         state.activeFrameId === action.frameId
           ? (remaining[Math.min(index, remaining.length - 1)]?.id ?? "")
           : state.activeFrameId;
+      const nextFrameMediaKeys: Record<string, string> = {};
+      for (const frame of remaining) {
+        const key = state.frameMediaKeys[frame.id];
+        if (key) nextFrameMediaKeys[frame.id] = key;
+      }
+      const history = appendHistory(
+        state,
+        remaining,
+        nextFrameMediaKeys,
+        state.mediaPool,
+      );
       return {
         ...state,
-        past: appendHistory(state.past, createHistorySnapshot(state)),
+        ...history,
         frames: remaining,
+        frameMediaKeys: nextFrameMediaKeys,
         activeFrameId: nextActive,
         selectedId: null,
         editingId: null,
@@ -695,13 +928,40 @@ export function mediaAnnotationReducer(
     case "undo": {
       if (state.past.length === 0) return state;
       const previous = state.past[state.past.length - 1]!;
+      const restoredFrames: VideoAnnotatedFrame[] = [];
+      const restoredMediaKeys: Record<string, string> = {};
+      for (const entry of previous.frames) {
+        const media = state.mediaPool[entry.mediaKey];
+        if (!media) continue;
+        restoredFrames.push({
+          annotations: entry.annotations,
+          dataUrl: media.dataUrl,
+          id: entry.id,
+          naturalHeight: entry.naturalHeight || media.naturalHeight,
+          naturalWidth: entry.naturalWidth || media.naturalWidth,
+          timestampSec: entry.timestampSec,
+        });
+        restoredMediaKeys[entry.id] = entry.mediaKey;
+      }
+      const remainingPast = state.past.slice(0, -1);
+      const pruned = pruneHistoryAndMedia(
+        restoredFrames,
+        restoredMediaKeys,
+        remainingPast,
+        state.mediaPool,
+      );
       return {
         ...state,
-        frames: previous.frames,
-        activeFrameId: previous.activeFrameId,
+        ...pruned,
+        frames: restoredFrames,
+        frameMediaKeys: restoredMediaKeys,
+        activeFrameId: restoredFrames.some(
+          (frame) => frame.id === previous.activeFrameId,
+        )
+          ? previous.activeFrameId
+          : (restoredFrames[0]?.id ?? ""),
         selectedId: null,
         editingId: null,
-        past: state.past.slice(0, -1),
       };
     }
 

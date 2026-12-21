@@ -3,6 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { renderAnnotatedImageFile } from "../media-annotation-canvas";
 import {
+  ANNOTATION_MARKER_FILL,
+  computeMarkerMetrics,
+  resolveBoxPlacement,
+  resolvePinPlacements,
+  resolveTimestampBadgePlacement,
+} from "../media-annotation-geometry";
+import {
   MAX_EXPORT_EDGE_PX,
   MAX_VIDEO_FRAMES,
   MIN_BOX_SIZE_NORMALIZED,
@@ -19,10 +26,11 @@ import {
   getActiveFrame,
   getTotalAnnotationCount,
   mediaAnnotationReducer,
-  mergeDraftWithAnnotationText,
   normalizedToPixelBox,
   normalizedToPixelPoint,
   pixelToNormalizedPoint,
+  resolveFrameTimestampLabels,
+  truncateTimestampTenths,
 } from "../media-annotation-model";
 import {
   captureVideoElementFrame,
@@ -57,6 +65,7 @@ function createFake2dContext(
     font: "",
     imageSmoothingEnabled: true,
     imageSmoothingQuality: "high" as ImageSmoothingQuality,
+    lineCap: "butt" as CanvasLineCap,
     lineTo: vi.fn(),
     lineWidth: 1,
     measureText: vi.fn((text: string) => ({ width: text.length * 10 })),
@@ -74,6 +83,13 @@ function createFake2dContext(
     textBaseline: "alphabetic" as CanvasTextBaseline,
     ...overrides,
   } as unknown as CanvasRenderingContext2D;
+}
+
+function spyCanvas2dContext(fakeCtx: CanvasRenderingContext2D) {
+  return vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockImplementation(((contextId: string) =>
+      contextId === "2d" ? fakeCtx : null) as HTMLCanvasElement["getContext"]);
 }
 
 afterEach(() => {
@@ -143,25 +159,130 @@ describe("media-annotation coordinate math and scaling limits", () => {
     ).toBeLessThanOrEqual(MAX_EXPORT_EDGE_PX);
   });
 
-  it("formats video timestamps under and above 1 hour cleanly", () => {
+  it("truncates sub-second timestamps without carrying into the next second and formats cleanly", () => {
+    expect(truncateTimestampTenths(-5)).toBe(0);
+    expect(truncateTimestampTenths(14.98)).toBe(14.9);
+    expect(truncateTimestampTenths(14.12)).toBe(14.1);
+
     expect(formatTimestamp(-5)).toBe("00:00");
     expect(formatTimestamp(Number.NaN)).toBe("00:00");
-    expect(formatTimestamp(14.9)).toBe("00:14");
+    expect(formatTimestamp(14.98)).toBe("00:14");
+    expect(formatTimestamp(14.98, { includeTenths: true })).toBe("00:14.9");
     expect(formatTimestamp(65)).toBe("01:05");
     expect(formatTimestamp(3599)).toBe("59:59");
     expect(formatTimestamp(3734)).toBe("1:02:14");
   });
 
-  it("builds safe annotated PNG filenames for images and timestamped video frames", () => {
+  it("builds safe annotated PNG filenames for images and sub-second/whole-second video frames", () => {
     expect(buildAnnotatedFilename("hero screen.jpg")).toBe(
       "hero-screen-annotated.png",
     );
-    expect(buildAnnotatedFilename("bug-repro.mp4", 14)).toBe(
+    expect(buildAnnotatedFilename("bug-repro.mp4", "00:14")).toBe(
       "bug-repro-00-14-annotated.png",
     );
-    expect(buildAnnotatedFilename("long-recording.mov", 3734)).toBe(
+    expect(buildAnnotatedFilename("bug-repro.mp4", "00:14.9")).toBe(
+      "bug-repro-00-14.9-annotated.png",
+    );
+    expect(buildAnnotatedFilename("long-recording.mov", "1:02:14")).toBe(
       "long-recording-1-02-14-annotated.png",
     );
+  });
+});
+
+describe("shared marker geometry, edge callouts, ultra-flat bounds, and timestamp avoidance", () => {
+  it("separates edge-clamped pins at (0,0) and (1%,1%) with callout leader lines to exact raw anchors", () => {
+    const placements = resolvePinPlacements(
+      [
+        { id: "p1", kind: "pin", note: "Origin", number: 1, x: 0, y: 0 },
+        { id: "p2", kind: "pin", note: "Offset", number: 2, x: 0.01, y: 0.01 },
+      ],
+      2048,
+      1152,
+    );
+    const [p1, p2] = placements;
+    expect(p1).toBeDefined();
+    expect(p2).toBeDefined();
+    expect(p1!.hasCallout).toBe(true);
+    expect(p2!.hasCallout).toBe(true);
+    expect(p1!.anchorX).toBe(0);
+    expect(p1!.anchorY).toBe(0);
+    expect(p2!.anchorX).toBeCloseTo(20.48, 2);
+    expect(p2!.anchorY).toBeCloseTo(11.52, 2);
+
+    const badgeDistance = Math.hypot(
+      p2!.badgeX - p1!.badgeX,
+      p2!.badgeY - p1!.badgeY,
+    );
+    expect(badgeDistance).toBeGreaterThanOrEqual(p1!.radius * 2);
+
+    for (const pin of placements) {
+      expect(pin.badgeX - pin.radius).toBeGreaterThanOrEqual(0);
+      expect(pin.badgeY - pin.radius).toBeGreaterThanOrEqual(0);
+      expect(pin.badgeX + pin.radius).toBeLessThanOrEqual(2048);
+      expect(pin.badgeY + pin.radius).toBeLessThanOrEqual(1152);
+    }
+  });
+
+  it("clamps badge radii and coordinates strictly inside ultra-flat 2048x32 images", () => {
+    const metrics = computeMarkerMetrics(2048, 32);
+    expect(metrics.pinRadius * 2).toBeLessThanOrEqual(32);
+    expect(metrics.boxBadgeRadius * 2).toBeLessThanOrEqual(32);
+
+    const [pin] = resolvePinPlacements(
+      [{ id: "p1", kind: "pin", note: "Flat", number: 1, x: 0.5, y: 0 }],
+      2048,
+      32,
+    );
+    expect(pin!.badgeY - pin!.radius).toBeGreaterThanOrEqual(0);
+    expect(pin!.badgeY + pin!.radius).toBeLessThanOrEqual(32);
+
+    const box = resolveBoxPlacement(
+      {
+        height: 0.5,
+        id: "b1",
+        kind: "box",
+        note: "Flat box",
+        number: 1,
+        width: 0.2,
+        x: 0.1,
+        y: 0,
+      },
+      2048,
+      32,
+    );
+    expect(box.badgeY - box.radius).toBeGreaterThanOrEqual(0);
+    expect(box.badgeY + box.radius).toBeLessThanOrEqual(32);
+  });
+
+  it("moves the video timestamp pill away from top-left when a marker occupies that corner", () => {
+    const emptyCorner = resolveTimestampBadgePlacement({
+      annotations: [],
+      height: 720,
+      label: "00:14",
+      width: 1280,
+    });
+    expect(emptyCorner.corner).toBe("top-left");
+
+    const topLeftBusy = resolveTimestampBadgePlacement({
+      annotations: [
+        { id: "p1", kind: "pin", note: "Corner", number: 1, x: 0.02, y: 0.03 },
+      ],
+      height: 720,
+      label: "00:14",
+      width: 1280,
+    });
+    expect(topLeftBusy.corner).toBe("top-right");
+
+    const topRowBusy = resolveTimestampBadgePlacement({
+      annotations: [
+        { id: "p1", kind: "pin", note: "TL", number: 1, x: 0.02, y: 0.03 },
+        { id: "p2", kind: "pin", note: "TR", number: 2, x: 0.96, y: 0.03 },
+      ],
+      height: 720,
+      label: "00:14",
+      width: 1280,
+    });
+    expect(topRowBusy.corner).toBe("bottom-left");
   });
 });
 
@@ -246,6 +367,103 @@ describe("media-annotation reducer state machine", () => {
     expect(getTotalAnnotationCount(state)).toBe(2);
   });
 
+  it("keeps distinct sub-second moments inside the same whole second separate without cross-copying annotations", () => {
+    let state = createInitialVideoAnnotationState(makeFrame(14.1));
+    const firstFrameId = state.activeFrameId;
+    state = mediaAnnotationReducer(state, { type: "add_pin", x: 0.2, y: 0.2 });
+    state = mediaAnnotationReducer(state, {
+      id: getActiveFrame(state)!.annotations[0]!.id,
+      note: "Header opens",
+      type: "update_note",
+    });
+
+    // Capturing 14.98s truncates to 14.9s and stays separate from 14.1s
+    state = mediaAnnotationReducer(state, {
+      frame: makeFrame(14.98),
+      type: "add_video_frame",
+    });
+    const secondFrameId = state.activeFrameId;
+    expect(state.frames).toHaveLength(2);
+    expect(secondFrameId).not.toBe(firstFrameId);
+    expect(getActiveFrame(state)!.timestampSec).toBe(14.9);
+    expect(getActiveFrame(state)!.annotations).toEqual([]);
+
+    state = mediaAnnotationReducer(state, { type: "add_pin", x: 0.8, y: 0.7 });
+    state = mediaAnnotationReducer(state, {
+      id: getActiveFrame(state)!.annotations[0]!.id,
+      note: "Drawer clips",
+      type: "update_note",
+    });
+
+    // Distinct whole second stays compact (00:28) while 14.1/14.9 show tenths
+    state = mediaAnnotationReducer(state, {
+      frame: makeFrame(28.0),
+      type: "add_video_frame",
+    });
+    state = mediaAnnotationReducer(state, { type: "add_pin", x: 0.5, y: 0.5 });
+    state = mediaAnnotationReducer(state, {
+      id: getActiveFrame(state)!.annotations[0]!.id,
+      note: "Toast overlaps",
+      type: "update_note",
+    });
+
+    const labels = resolveFrameTimestampLabels(state.frames);
+    expect(labels.get(firstFrameId)).toBe("00:14.1");
+    expect(labels.get(secondFrameId)).toBe("00:14.9");
+    expect(labels.get(state.activeFrameId)).toBe("00:28");
+
+    expect(
+      formatVideoAnnotationsText({
+        emptyNoteFallback: "Marked area",
+        frames: state.frames,
+      }),
+    ).toBe(
+      "[00:14.1] #1 Header opens\n[00:14.9] #1 Drawer clips\n[00:28] #1 Toast overlaps",
+    );
+
+    // Re-capturing the exact same tenth focuses the existing frame without wiping notes
+    state = mediaAnnotationReducer(state, {
+      frame: makeFrame(14.12),
+      type: "add_video_frame",
+    });
+    expect(state.activeFrameId).toBe(firstFrameId);
+    expect(getActiveFrame(state)!.annotations[0]!.note).toBe("Header opens");
+  });
+
+  it("establishes the first picked video frame as baseline so immediate undo does not empty frames", () => {
+    let state = createInitialVideoAnnotationState();
+    expect(state.frames).toHaveLength(0);
+    state = mediaAnnotationReducer(state, {
+      frame: makeFrame(12.3),
+      type: "add_video_frame",
+    });
+    expect(state.frames).toHaveLength(1);
+    expect(state.past).toHaveLength(0);
+
+    const afterUndo = mediaAnnotationReducer(state, { type: "undo" });
+    expect(afterUndo.frames).toHaveLength(1);
+    expect(afterUndo.activeFrameId).toBe(state.activeFrameId);
+  });
+
+  it("caps retained media pool entries across repeated frame additions and deletions", () => {
+    let state = createInitialVideoAnnotationState(makeFrame(1));
+    for (let sec = 2; sec <= 20; sec += 1) {
+      state = mediaAnnotationReducer(state, {
+        frame: makeFrame(sec, {
+          dataUrl: `data:image/png;base64,UNIQUE_FRAME_${sec}`,
+        }),
+        type: "add_video_frame",
+      });
+      if (state.frames.length >= MAX_VIDEO_FRAMES) {
+        state = mediaAnnotationReducer(state, {
+          frameId: state.frames[0]!.id,
+          type: "delete_video_frame",
+        });
+      }
+    }
+    expect(Object.keys(state.mediaPool).length).toBeLessThanOrEqual(10);
+  });
+
   it("sorts multi-frame video annotations ascending by timestamp, enforces frame cap, and handles frame deletion", () => {
     let state = createInitialVideoAnnotationState(makeFrame(28));
     const frame28Id = state.activeFrameId;
@@ -256,7 +474,6 @@ describe("media-annotation reducer state machine", () => {
       type: "update_note",
     });
 
-    // Add an earlier frame at 14s and an even earlier frame at 4s
     state = mediaAnnotationReducer(state, {
       frame: makeFrame(14),
       type: "add_video_frame",
@@ -278,7 +495,6 @@ describe("media-annotation reducer state machine", () => {
       4, 14, 28,
     ]);
 
-    // Structured video text skips the unannotated 4s frame and orders 14s before 28s
     const summary = formatVideoAnnotationsText({
       emptyNoteFallback: "Marked area",
       frames: state.frames,
@@ -287,7 +503,6 @@ describe("media-annotation reducer state machine", () => {
       "[00:14] #1 Top navigation flickers\n[00:28] #1 Button click gives no feedback",
     );
 
-    // Enforce MAX_VIDEO_FRAMES cap
     for (let sec = 35; sec <= 75; sec += 10) {
       state = mediaAnnotationReducer(state, {
         frame: makeFrame(sec),
@@ -296,7 +511,6 @@ describe("media-annotation reducer state machine", () => {
     }
     expect(state.frames.length).toBe(MAX_VIDEO_FRAMES);
 
-    // Delete active frame moves selection safely to a remaining frame
     state = mediaAnnotationReducer(state, {
       frameId: frame14Id,
       type: "select_video_frame",
@@ -311,7 +525,7 @@ describe("media-annotation reducer state machine", () => {
   });
 });
 
-describe("structured text formatting and draft merging", () => {
+describe("structured text formatting", () => {
   it("formats single image annotations and falls back gracefully for empty notes", () => {
     const text = formatImageAnnotationsText({
       annotations: [
@@ -341,48 +555,23 @@ describe("structured text formatting and draft merging", () => {
       "Annotations for this image:\n1. Enlarge heading\n2. Marked area",
     );
   });
-
-  it("appends annotation text to existing composer drafts without overwriting them", () => {
-    expect(
-      mergeDraftWithAnnotationText(
-        "Please review this mockup",
-        "Annotations for this image:\n1. Align CTA",
-      ),
-    ).toBe(
-      "Please review this mockup\n\nAnnotations for this image:\n1. Align CTA",
-    );
-
-    expect(
-      mergeDraftWithAnnotationText(
-        "",
-        "Annotations for this image:\n1. Align CTA",
-      ),
-    ).toBe("Annotations for this image:\n1. Align CTA");
-  });
 });
 
-describe("canvas compositing export and CORS SecurityError degradation", () => {
-  it("exports an annotated PNG File capped to 2048px with pins, boxes, and timestamp badge", async () => {
+describe("canvas compositing export and structured SecurityError classification", () => {
+  it("exports an annotated PNG File capped to 2048px with WCAG AA accent, edge callouts, boxes, and timestamp badge", async () => {
     const fakeCtx = createFake2dContext();
-    let createdCanvas: HTMLCanvasElement | undefined;
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation(
-      (tagName: string) => {
-        const el = origCreateElement(tagName);
-        if (tagName.toLowerCase() === "canvas") {
-          createdCanvas = el as HTMLCanvasElement;
-          vi.spyOn(createdCanvas, "getContext").mockReturnValue(fakeCtx);
-          vi.spyOn(createdCanvas, "toBlob").mockImplementation((cb) => {
-            cb(new Blob(["png-data"], { type: "image/png" }));
-          });
-        }
-        return el;
+    let exportedCanvasSize: { height: number; width: number } | undefined;
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(
+      function (this: HTMLCanvasElement, cb) {
+        exportedCanvasSize = { height: this.height, width: this.width };
+        cb(new Blob(["png-data"], { type: "image/png" }));
       },
     );
 
     const result = await renderAnnotatedImageFile({
       annotations: [
-        { id: "p1", kind: "pin", note: "Header", number: 1, x: 0.2, y: 0.1 },
+        { id: "p1", kind: "pin", note: "Origin", number: 1, x: 0, y: 0 },
         {
           height: 0.25,
           id: "b2",
@@ -409,9 +598,10 @@ describe("canvas compositing export and CORS SecurityError degradation", () => {
       expect(result.file.type).toBe("image/png");
       expect(result.file.name).toBe("clip-00-14-annotated.png");
     }
-    expect(createdCanvas?.width).toBe(2048);
-    expect(createdCanvas?.height).toBe(1152);
+    expect(exportedCanvasSize).toEqual({ height: 1152, width: 2048 });
     expect(fakeCtx.drawImage).toHaveBeenCalledOnce();
+    // Edge pin at (0, 0) draws a leader line pointing to exact anchor (0, 0)
+    expect(fakeCtx.lineTo).toHaveBeenCalledWith(0, 0);
     expect(fakeCtx.fillText).toHaveBeenCalledWith(
       "1",
       expect.any(Number),
@@ -427,29 +617,33 @@ describe("canvas compositing export and CORS SecurityError degradation", () => {
       expect.any(Number),
       expect.any(Number),
     );
+    expect(ANNOTATION_MARKER_FILL).toBe("#c81e2c");
   });
 
-  it("degrades gracefully with cors_restricted when canvas export throws SecurityError", async () => {
-    const fakeCtx = createFake2dContext();
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation(
-      (tagName: string) => {
-        const el = origCreateElement(tagName);
-        if (tagName.toLowerCase() === "canvas") {
-          const canvas = el as HTMLCanvasElement;
-          vi.spyOn(canvas, "getContext").mockReturnValue(fakeCtx);
-          vi.spyOn(canvas, "toBlob").mockImplementation(() => {
-            throw new DOMException(
-              "The canvas has been tainted by cross-origin data.",
-              "SecurityError",
-            );
-          });
-        }
-        return el;
-      },
-    );
+  it("classifies CORS restrictions strictly via structured SecurityError/code rather than English message prose", async () => {
+    expect(
+      isCanvasSecurityError(new DOMException("Blocked", "SecurityError")),
+    ).toBe(true);
+    expect(isCanvasSecurityError({ code: 18 })).toBe(true);
+    // Plain Errors mentioning English CORS keywords must NOT be misclassified.
+    expect(
+      isCanvasSecurityError(new Error("cross-origin video decode failed")),
+    ).toBe(false);
+    expect(
+      isCanvasSecurityError(new Error("tainted canvas generic error")),
+    ).toBe(false);
+    expect(isCanvasSecurityError("SecurityError")).toBe(false);
 
-    const result = await renderAnnotatedImageFile({
+    const fakeCtx = createFake2dContext();
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation(() => {
+      throw new DOMException(
+        "The canvas has been tainted by cross-origin data.",
+        "SecurityError",
+      );
+    });
+
+    const restricted = await renderAnnotatedImageFile({
       annotations: [
         { id: "p1", kind: "pin", note: "Fix", number: 1, x: 0.5, y: 0.5 },
       ],
@@ -458,41 +652,32 @@ describe("canvas compositing export and CORS SecurityError degradation", () => {
       naturalWidth: 800,
       source: document.createElement("img"),
     });
-
-    expect(result).toEqual({ ok: false, reason: "cors_restricted" });
-    expect(
-      isCanvasSecurityError(new DOMException("Tainted", "SecurityError")),
-    ).toBe(true);
+    expect(restricted).toEqual({ ok: false, reason: "cors_restricted" });
   });
 
-  it("captures decoded video frames and catches SecurityError on CORS-restricted remote videos without throwing", () => {
+  it("captures decoded video frames and handles both SecurityError and non-CORS failures cleanly", () => {
     const fakeCtx = createFake2dContext();
-    const origCreateElement = document.createElement.bind(document);
-    let mode: "ok" | "cors" = "ok";
+    let mode: "ok" | "cors" | "generic_error" = "ok";
 
-    vi.spyOn(document, "createElement").mockImplementation(
-      (tagName: string) => {
-        const el = origCreateElement(tagName);
-        if (tagName.toLowerCase() === "canvas") {
-          const canvas = el as HTMLCanvasElement;
-          vi.spyOn(canvas, "getContext").mockReturnValue(fakeCtx);
-          vi.spyOn(canvas, "toDataURL").mockImplementation(() => {
-            if (mode === "cors") {
-              throw new DOMException(
-                "Tainted canvases may not be exported.",
-                "SecurityError",
-              );
-            }
-            return "data:image/png;base64,AAAA";
-          });
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockImplementation(
+      () => {
+        if (mode === "cors") {
+          throw new DOMException(
+            "Tainted canvases may not be exported.",
+            "SecurityError",
+          );
         }
-        return el;
+        if (mode === "generic_error") {
+          throw new Error("cross-origin metadata warning");
+        }
+        return "data:image/png;base64,AAAA";
       },
     );
 
-    const video = origCreateElement("video");
+    const video = document.createElement("video");
     Object.defineProperties(video, {
-      currentTime: { configurable: true, value: 14.4 },
+      currentTime: { configurable: true, value: 14.98 },
       readyState: { configurable: true, value: 0 },
       videoHeight: { configurable: true, value: 0 },
       videoWidth: { configurable: true, value: 0 },
@@ -513,13 +698,21 @@ describe("canvas compositing export and CORS SecurityError degradation", () => {
         dataUrl: "data:image/png;base64,AAAA",
         naturalHeight: 2160,
         naturalWidth: 3840,
-        timestampSec: 14.4,
+        timestampSec: 14.9,
       },
       ok: true,
     });
 
     mode = "cors";
-    const restricted = captureVideoElementFrame(video);
-    expect(restricted).toEqual({ ok: false, reason: "cors_restricted" });
+    expect(captureVideoElementFrame(video)).toEqual({
+      ok: false,
+      reason: "cors_restricted",
+    });
+
+    mode = "generic_error";
+    expect(captureVideoElementFrame(video)).toEqual({
+      ok: false,
+      reason: "capture_failed",
+    });
   });
 });

@@ -142,6 +142,8 @@ const ignoreProfile = () => undefined;
 
 interface ThreadPanelProps {
   accountId: string;
+  /** True while this keep-alive tab is hidden behind another task sidebar tab. */
+  hidden?: boolean;
   /** Monotonic nonce bumped on repeated explicit source jumps to the same reply. */
   linkedJumpNonce?: number | null;
   /** Keyword matched by global search to highlight in the linked reply. */
@@ -163,6 +165,7 @@ export function ThreadPanel(props: ThreadPanelProps) {
 
 function ThreadPanelContent({
   accountId,
+  hidden = false,
   linkedJumpNonce = null,
   linkedMessageHighlight = null,
   linkedMessageId = null,
@@ -687,7 +690,7 @@ function ThreadPanelContent({
   }
 
   const canAnnotateThreadMedia = Boolean(
-    threadRoomId && participating && !parentRoom.data?.archived_at,
+    !hidden && threadRoomId && participating && !parentRoom.data?.archived_at,
   );
 
   return (

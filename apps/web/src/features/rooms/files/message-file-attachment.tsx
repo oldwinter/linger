@@ -253,28 +253,38 @@ function MessageVideo({
       return;
     }
 
-    const { captureVideoElementFrame } =
-      await import("../media-annotation-lingerx/media-annotation-video-capture");
-    const captured = captureVideoElementFrame(videoEl);
-    if (captured.ok) {
+    try {
+      const { captureVideoElementFrame } =
+        await import("../media-annotation-lingerx/media-annotation-video-capture");
+      const captured = captureVideoElementFrame(videoEl);
+      if (captured.ok) {
+        mediaAnnotation.openVideoAnnotation({
+          durationSec: duration,
+          filename,
+          initialFrame: captured.frame,
+          initialTimestampSec: captured.frame.timestampSec,
+          videoUrl: url,
+        });
+        return;
+      }
       mediaAnnotation.openVideoAnnotation({
         durationSec: duration,
         filename,
-        initialFrame: captured.frame,
-        initialTimestampSec: captured.frame.timestampSec,
+        ...(captured.reason === "cors_restricted"
+          ? { initialError: "cors_restricted" as const }
+          : {}),
+        initialTimestampSec: currentTime,
         videoUrl: url,
       });
-      return;
+    } catch {
+      mediaAnnotation.openVideoAnnotation({
+        durationSec: duration,
+        filename,
+        initialError: "capture_failed",
+        initialTimestampSec: currentTime,
+        videoUrl: url,
+      });
     }
-    mediaAnnotation.openVideoAnnotation({
-      durationSec: duration,
-      filename,
-      ...(captured.reason === "cors_restricted"
-        ? { initialError: "cors_restricted" as const }
-        : {}),
-      initialTimestampSec: currentTime,
-      videoUrl: url,
-    });
   }
 
   if (failed) return fallback;

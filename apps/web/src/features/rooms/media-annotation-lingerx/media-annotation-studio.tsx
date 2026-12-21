@@ -7,18 +7,27 @@ import {
   Location01Icon,
   Undo02Icon,
 } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   loadImageElement,
   renderAnnotatedImageFile,
 } from "./media-annotation-canvas";
+import { ANNOTATION_MARKER_FILL } from "./media-annotation-geometry";
 import {
   MAX_VIDEO_FRAMES,
   buildAnnotatedFilename,
@@ -32,7 +41,9 @@ import {
   getAnnotatedFrameCount,
   getTotalAnnotationCount,
   mediaAnnotationReducer,
+  resolveFrameTimestampLabels,
   sortVideoFramesAscending,
+  type MediaAnnotationState,
 } from "./media-annotation-model";
 import { mediaAnnotationMessages as m } from "./media-annotation.messages";
 import { MediaAnnotationStage } from "./media-annotation-stage";
@@ -48,11 +59,18 @@ import {
 } from "./media-annotation-video-strip";
 
 export interface MediaAnnotationStudioProps {
-  readonly onClose: () => void;
+  readonly onClose: (sessionId: number) => void;
   readonly onSubmit: (
+    sessionId: number,
     payload: AnnotationSubmitPayload,
   ) => AnnotationSubmitResult;
   readonly request: MediaAnnotationRequest;
+  readonly sessionId: number;
+}
+
+interface EditingNoteDraft {
+  readonly id: string;
+  readonly note: string;
 }
 
 function isMacPlatform(): boolean {
@@ -60,6 +78,19 @@ function isMacPlatform(): boolean {
   return /mac|iphone|ipad|ipod/iu.test(
     navigator.platform || navigator.userAgent,
   );
+}
+
+function isSidebarTabShortcut(event: KeyboardEvent): boolean {
+  const mod = event.metaKey || event.ctrlKey;
+  if (!mod) return false;
+  if (
+    event.altKey &&
+    !event.shiftKey &&
+    (event.key === "ArrowLeft" || event.key === "ArrowRight")
+  ) {
+    return true;
+  }
+  return event.shiftKey && !event.altKey && event.key.toLowerCase() === "t";
 }
 
 /**
@@ -70,6 +101,7 @@ export function MediaAnnotationStudio({
   onClose,
   onSubmit,
   request,
+  sessionId,
 }: MediaAnnotationStudioProps) {
   const t = useT();
   const [state, dispatch] = useReducer(
@@ -85,6 +117,9 @@ export function MediaAnnotationStudio({
   );
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [editingDraft, setEditingDraft] = useState<EditingNoteDraft | null>(
+    null,
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(() => {
     if (
       request.kind === "video" &&
@@ -99,28 +134,131 @@ export function MediaAnnotationStudio({
   });
 
   const stateRef = useRef(state);
+  const editingDraftRef = useRef<EditingNoteDraft | null>(null);
+  const submittingRef = useRef(false);
+  const exportGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const imeEscapeGuardRef = useRef(false);
+
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
+
+  useEffect(() => {
+    editingDraftRef.current = editingDraft;
+  }, [editingDraft]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportGenerationRef.current += 1;
+      submittingRef.current = false;
+    };
+  }, []);
+
+  const showVideoPicker =
+    request.kind === "video" &&
+    !errorMessage &&
+    (pickingMoment || state.frames.length === 0);
 
   const activeFrame = getActiveFrame(state);
   const activeAnnotations = activeFrame?.annotations ?? [];
   const totalAnnotations = getTotalAnnotationCount(state);
   const annotatedFrameCount = getAnnotatedFrameCount(state);
   const canUndo = state.past.length > 0;
-  const canSubmit = totalAnnotations > 0 && !submitting && !pickingMoment;
+  const canSubmit = totalAnnotations > 0 && !submitting && !showVideoPicker;
+
+  const frameTimestampLabels = useMemo(
+    () => resolveFrameTimestampLabels(state.frames),
+    [state.frames],
+  );
+
+  const activeEditingItem = state.editingId
+    ? (activeAnnotations.find((item) => item.id === state.editingId) ?? null)
+    : null;
+  const currentNoteDraft =
+    activeEditingItem === null
+      ? ""
+      : editingDraft && editingDraft.id === activeEditingItem.id
+        ? editingDraft.note
+        : activeEditingItem.note;
 
   const isMac = isMacPlatform();
   const undoShortcut = isMac ? "⌘Z" : "Ctrl+Z";
   const submitShortcut = isMac ? "⌘↵" : "Ctrl+↵";
 
-  const handleRequestClose = useCallback(() => {
+  const clearEditingDraft = useCallback(() => {
+    editingDraftRef.current = null;
+    setEditingDraft(null);
+  }, []);
+
+  /**
+   * Synchronously commits any in-progress inline note text before submitting,
+   * switching frames, adding a moment, selecting another marker, or placing a
+   * new pin/box so users never lose unconfirmed typing.
+   */
+  const flushEditingDraft = useCallback((): MediaAnnotationState => {
     const current = stateRef.current;
-    if (current.editingId !== null) {
+    const draft = editingDraftRef.current;
+    if (!current.editingId) {
+      clearEditingDraft();
+      return current;
+    }
+
+    const active = getActiveFrame(current);
+    const existing = active?.annotations.find(
+      (item) => item.id === current.editingId,
+    );
+    let nextState = current;
+    if (
+      existing &&
+      draft &&
+      draft.id === existing.id &&
+      draft.note !== existing.note
+    ) {
+      setConfirmingDiscard(false);
+      dispatch({ type: "update_note", id: existing.id, note: draft.note });
+      nextState = mediaAnnotationReducer(nextState, {
+        type: "update_note",
+        id: existing.id,
+        note: draft.note,
+      });
+    }
+    dispatch({ type: "close_editor" });
+    nextState = mediaAnnotationReducer(nextState, { type: "close_editor" });
+    stateRef.current = nextState;
+    clearEditingDraft();
+    return nextState;
+  }, [clearEditingDraft]);
+
+  const invalidateAndClose = useCallback(() => {
+    exportGenerationRef.current += 1;
+    submittingRef.current = false;
+    clearEditingDraft();
+    setSubmitting(false);
+    onClose(sessionId);
+  }, [clearEditingDraft, onClose, sessionId]);
+
+  const markImeEscapeGuard = useCallback(() => {
+    imeEscapeGuardRef.current = true;
+    queueMicrotask(() => {
+      imeEscapeGuardRef.current = false;
+    });
+  }, []);
+
+  const handleRequestClose = useCallback(() => {
+    if (imeEscapeGuardRef.current) {
+      imeEscapeGuardRef.current = false;
+      return;
+    }
+    const current = stateRef.current;
+    if (current.editingId !== null && !submittingRef.current) {
+      clearEditingDraft();
       dispatch({ type: "close_editor" });
       return;
     }
-    if (pickingMoment && current.frames.length > 0) {
+    if (pickingMoment && current.frames.length > 0 && !submittingRef.current) {
       setPickingMoment(false);
       return;
     }
@@ -128,138 +266,169 @@ export function MediaAnnotationStudio({
       setConfirmingDiscard(true);
       return;
     }
-    onClose();
-  }, [confirmingDiscard, onClose, pickingMoment]);
+    invalidateAndClose();
+  }, [clearEditingDraft, confirmingDiscard, invalidateAndClose, pickingMoment]);
 
-  const handleSubmit = useCallback(
-    async (pendingNote?: { readonly id: string; readonly note: string }) => {
-      const baseState = stateRef.current;
-      const current = pendingNote
-        ? {
-            ...baseState,
-            frames: baseState.frames.map((frame) =>
-              frame.id === baseState.activeFrameId
-                ? {
-                    ...frame,
-                    annotations: frame.annotations.map((item) =>
-                      item.id === pendingNote.id
-                        ? { ...item, note: pendingNote.note }
-                        : item,
-                    ),
-                  }
-                : frame,
-            ),
-          }
-        : baseState;
-      if (getTotalAnnotationCount(current) === 0) return;
+  const handleSubmit = useCallback(async () => {
+    if (submittingRef.current || !mountedRef.current) return;
+    const current = flushEditingDraft();
+    if (getTotalAnnotationCount(current) === 0) return;
 
-      setSubmitting(true);
-      setErrorMessage(null);
-      setConfirmingDiscard(false);
+    const generation = exportGenerationRef.current + 1;
+    exportGenerationRef.current = generation;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setErrorMessage(null);
+    setConfirmingDiscard(false);
 
-      try {
-        if (request.kind === "image") {
-          const frame = getActiveFrame(current);
-          if (!frame) {
-            setErrorMessage(t(m.exportFailed));
-            return;
-          }
-          const img = await loadImageElement(request.src);
-          const exported = await renderAnnotatedImageFile({
-            annotations: frame.annotations,
-            filename: buildAnnotatedFilename(request.filename),
-            naturalHeight: img.naturalHeight || frame.naturalHeight,
-            naturalWidth: img.naturalWidth || frame.naturalWidth,
-            source: img,
-          });
-          if (!exported.ok) {
-            setErrorMessage(
-              t(
-                exported.reason === "cors_restricted"
-                  ? m.imageCorsRestricted
-                  : m.exportFailed,
-              ),
-            );
-            return;
-          }
-          const text = formatImageAnnotationsText({
-            annotations: frame.annotations,
-            emptyNoteFallback: t(m.emptyNoteFallback),
-            header: t(m.imageSummaryHeader),
-          });
-          const result = onSubmit({
-            files: [exported.file],
-            replaceAttachmentClientId: request.replaceAttachmentClientId,
-            text,
-          });
-          if (!result.ok) {
-            setErrorMessage(
-              result.error === "attachment_limit"
-                ? t(m.attachmentLimitReached, { limit: MAX_VIDEO_FRAMES })
-                : t(m.composerUnavailable),
-            );
-          }
+    const isStale = () =>
+      !mountedRef.current || exportGenerationRef.current !== generation;
+
+    try {
+      if (request.kind === "image") {
+        const frame = getActiveFrame(current);
+        if (!frame) {
+          if (!isStale()) setErrorMessage(t(m.exportFailed));
           return;
         }
-
-        const annotatedFrames = sortVideoFramesAscending(current.frames).filter(
-          (frame) => frame.annotations.length > 0,
-        );
-        const files: File[] = [];
-        for (const frame of annotatedFrames) {
-          const img = await loadImageElement(frame.dataUrl);
-          const stamp = formatTimestamp(frame.timestampSec);
-          const exported = await renderAnnotatedImageFile({
-            annotations: frame.annotations,
-            filename: buildAnnotatedFilename(
-              request.filename,
-              frame.timestampSec,
-            ),
-            naturalHeight: img.naturalHeight || frame.naturalHeight,
-            naturalWidth: img.naturalWidth || frame.naturalWidth,
-            source: img,
-            timestampLabel: stamp,
-          });
-          if (!exported.ok) {
-            setErrorMessage(
-              t(
-                exported.reason === "cors_restricted"
-                  ? m.videoCorsRestricted
-                  : m.exportFailed,
-              ),
-            );
-            return;
-          }
-          files.push(exported.file);
-        }
-
-        const text = formatVideoAnnotationsText({
-          emptyNoteFallback: t(m.emptyNoteFallback),
-          frames: annotatedFrames,
+        const img = await loadImageElement(request.src);
+        if (isStale()) return;
+        const exported = await renderAnnotatedImageFile({
+          annotations: frame.annotations,
+          filename: buildAnnotatedFilename(request.filename),
+          naturalHeight: img.naturalHeight || frame.naturalHeight,
+          naturalWidth: img.naturalWidth || frame.naturalWidth,
+          source: img,
         });
-        const result = onSubmit({ files, text });
-        if (!result.ok) {
+        if (isStale()) return;
+        if (!exported.ok) {
+          setErrorMessage(
+            t(
+              exported.reason === "cors_restricted"
+                ? m.imageCorsRestricted
+                : m.exportFailed,
+            ),
+          );
+          return;
+        }
+        const text = formatImageAnnotationsText({
+          annotations: frame.annotations,
+          emptyNoteFallback: t(m.emptyNoteFallback),
+          header: t(m.imageSummaryHeader),
+        });
+        if (isStale()) return;
+        const result = onSubmit(sessionId, {
+          files: [exported.file],
+          replaceAttachmentClientId: request.replaceAttachmentClientId,
+          text,
+        });
+        if (isStale()) return;
+        if (!result.ok && result.error !== "stale_session") {
           setErrorMessage(
             result.error === "attachment_limit"
               ? t(m.attachmentLimitReached, { limit: MAX_VIDEO_FRAMES })
               : t(m.composerUnavailable),
           );
         }
-      } catch {
+        return;
+      }
+
+      const annotatedFrames = sortVideoFramesAscending(current.frames).filter(
+        (frame) => frame.annotations.length > 0,
+      );
+      const exportLabels = resolveFrameTimestampLabels(annotatedFrames);
+      const files: File[] = [];
+      for (const frame of annotatedFrames) {
+        const img = await loadImageElement(frame.dataUrl);
+        if (isStale()) return;
+        const stamp =
+          exportLabels.get(frame.id) ?? formatTimestamp(frame.timestampSec);
+        const exported = await renderAnnotatedImageFile({
+          annotations: frame.annotations,
+          filename: buildAnnotatedFilename(request.filename, stamp),
+          naturalHeight: img.naturalHeight || frame.naturalHeight,
+          naturalWidth: img.naturalWidth || frame.naturalWidth,
+          source: img,
+          timestampLabel: stamp,
+        });
+        if (isStale()) return;
+        if (!exported.ok) {
+          setErrorMessage(
+            t(
+              exported.reason === "cors_restricted"
+                ? m.videoCorsRestricted
+                : m.exportFailed,
+            ),
+          );
+          return;
+        }
+        files.push(exported.file);
+      }
+
+      const text = formatVideoAnnotationsText({
+        emptyNoteFallback: t(m.emptyNoteFallback),
+        frames: annotatedFrames,
+      });
+      if (isStale()) return;
+      const result = onSubmit(sessionId, { files, text });
+      if (isStale()) return;
+      if (!result.ok && result.error !== "stale_session") {
+        setErrorMessage(
+          result.error === "attachment_limit"
+            ? t(m.attachmentLimitReached, { limit: MAX_VIDEO_FRAMES })
+            : t(m.composerUnavailable),
+        );
+      }
+    } catch {
+      if (!isStale()) {
         setErrorMessage(
           t(
             request.kind === "video" ? m.videoCaptureFailed : m.imageLoadFailed,
           ),
         );
-      } finally {
-        setSubmitting(false);
       }
-    },
-    [onSubmit, request, t],
-  );
+    } finally {
+      if (exportGenerationRef.current === generation) {
+        submittingRef.current = false;
+        if (mountedRef.current) {
+          setSubmitting(false);
+        }
+      }
+    }
+  }, [flushEditingDraft, onSubmit, request, sessionId, t]);
+
+  const handleUndo = useCallback(() => {
+    if (submittingRef.current || stateRef.current.past.length === 0) return;
+    setConfirmingDiscard(false);
+    clearEditingDraft();
+    dispatch({ type: "undo" });
+  }, [clearEditingDraft]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) {
+        if (event.key === "Escape") {
+          markImeEscapeGuard();
+        }
+        return;
+      }
+
+      // Prevent TaskSidebar shortcuts (Cmd/Ctrl+Alt+Arrow, Cmd/Ctrl+Shift+T)
+      // from switching tabs underneath an open annotation modal.
+      if (isSidebarTabShortcut(event)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+
+      if (submittingRef.current) {
+        if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+
       const target = event.target;
       const inEditableField =
         target instanceof HTMLInputElement ||
@@ -267,8 +436,9 @@ export function MediaAnnotationStudio({
         (target instanceof HTMLElement && target.isContentEditable);
 
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-        if (getTotalAnnotationCount(stateRef.current) > 0 && !pickingMoment) {
+        if (getTotalAnnotationCount(stateRef.current) > 0 && !showVideoPicker) {
           event.preventDefault();
+          event.stopPropagation();
           void handleSubmit();
         }
         return;
@@ -282,14 +452,14 @@ export function MediaAnnotationStudio({
       ) {
         if (stateRef.current.past.length > 0) {
           event.preventDefault();
-          setConfirmingDiscard(false);
-          dispatch({ type: "undo" });
+          handleUndo();
         }
         return;
       }
 
       if (
         !inEditableField &&
+        !showVideoPicker &&
         !event.metaKey &&
         !event.ctrlKey &&
         !event.altKey
@@ -304,18 +474,28 @@ export function MediaAnnotationStudio({
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleSubmit, pickingMoment]);
+    // Capture phase ensures modal shortcuts intercept before outer window
+    // bubble-phase listeners such as TaskSidebar's tab switcher.
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [handleSubmit, handleUndo, markImeEscapeGuard, showVideoPicker]);
+
+  const handleChangeNoteDraft = useCallback((id: string, note: string) => {
+    const next = { id, note };
+    editingDraftRef.current = next;
+    setEditingDraft(next);
+  }, []);
 
   const handleAddCapturedVideoFrame = useCallback(
     (frame: CapturedFrameData) => {
+      if (submittingRef.current) return;
       setErrorMessage(null);
       setConfirmingDiscard(false);
+      clearEditingDraft();
       dispatch({ type: "add_video_frame", frame });
       setPickingMoment(false);
     },
-    [],
+    [clearEditingDraft],
   );
 
   const handleVideoCaptureError = useCallback(
@@ -333,7 +513,8 @@ export function MediaAnnotationStudio({
 
   const activeTimestampLabel =
     request.kind === "video" && activeFrame
-      ? formatTimestamp(activeFrame.timestampSec)
+      ? (frameTimestampLabels.get(activeFrame.id) ??
+        formatTimestamp(activeFrame.timestampSec))
       : undefined;
 
   const dialogAriaLabel =
@@ -360,11 +541,9 @@ export function MediaAnnotationStudio({
               className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-app-ink"
               data-testid="media-annotation-header-timestamp"
             >
-              <Icon
-                className="text-app-voice-end"
-                icon={Film01Icon}
-                size={14}
-              />
+              <span style={{ color: ANNOTATION_MARKER_FILL }}>
+                <Icon icon={Film01Icon} size={14} />
+              </span>
               <span>
                 {activeTimestampLabel ??
                   formatTimestamp(request.initialTimestampSec)}
@@ -403,7 +582,7 @@ export function MediaAnnotationStudio({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="media-annotation-tool-pin"
-            disabled={pickingMoment}
+            disabled={showVideoPicker || submitting}
             onClick={() => dispatch({ type: "set_tool", tool: "pin" })}
             title={t(m.toolPinHint)}
             type="button"
@@ -419,7 +598,7 @@ export function MediaAnnotationStudio({
                 : "text-app-muted hover:text-app-ink"
             }`}
             data-testid="media-annotation-tool-box"
-            disabled={pickingMoment}
+            disabled={showVideoPicker || submitting}
             onClick={() => dispatch({ type: "set_tool", tool: "box" })}
             title={t(m.toolBoxHint)}
             type="button"
@@ -435,10 +614,7 @@ export function MediaAnnotationStudio({
             aria-label={t(m.undoShortcut, { shortcut: undoShortcut })}
             data-testid="media-annotation-undo"
             disabled={!canUndo || submitting}
-            onClick={() => {
-              setConfirmingDiscard(false);
-              dispatch({ type: "undo" });
-            }}
+            onClick={handleUndo}
             size="compact"
             title={t(m.undoShortcut, { shortcut: undoShortcut })}
             tone="ghost"
@@ -451,10 +627,12 @@ export function MediaAnnotationStudio({
             data-testid="media-annotation-clear"
             data-voice-risk="never"
             disabled={
-              activeAnnotations.length === 0 || submitting || pickingMoment
+              activeAnnotations.length === 0 || submitting || showVideoPicker
             }
             onClick={() => {
+              if (submittingRef.current) return;
               setConfirmingDiscard(false);
+              clearEditingDraft();
               dispatch({ type: "clear_active_frame" });
             }}
             size="compact"
@@ -515,7 +693,7 @@ export function MediaAnnotationStudio({
             <Button
               data-testid="media-annotation-discard-confirm"
               data-voice-risk="never"
-              onClick={onClose}
+              onClick={invalidateAndClose}
               size="compact"
               tone="danger"
             >
@@ -549,7 +727,7 @@ export function MediaAnnotationStudio({
       ) : null}
 
       {/* Main Content Area: Stage or Video Moment Picker */}
-      {request.kind === "video" && pickingMoment ? (
+      {showVideoPicker ? (
         <VideoMomentPicker
           canReturnToAnnotate={state.frames.length > 0}
           durationSec={request.durationSec}
@@ -565,28 +743,47 @@ export function MediaAnnotationStudio({
       ) : activeFrame ? (
         <MediaAnnotationStage
           annotations={activeFrame.annotations}
+          disabled={submitting}
           editingId={state.editingId}
+          editingNoteDraft={currentNoteDraft}
           filename={request.filename}
           imageSrc={activeFrame.dataUrl}
           naturalHeight={activeFrame.naturalHeight}
           naturalWidth={activeFrame.naturalWidth}
           onAddBox={(rect) => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
             setConfirmingDiscard(false);
             dispatch({ type: "add_box", rect });
           }}
           onAddPin={(x, y) => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
             setConfirmingDiscard(false);
             dispatch({ type: "add_pin", x, y });
+          }}
+          onCancelEditor={() => {
+            clearEditingDraft();
+            dispatch({ type: "close_editor" });
           }}
           onCaptureHistorySnapshot={() =>
             createHistorySnapshot(stateRef.current)
           }
-          onCloseEditor={() => dispatch({ type: "close_editor" })}
+          onChangeNoteDraft={handleChangeNoteDraft}
           onCommitDragHistory={(snapshot) => {
+            if (submittingRef.current) return;
             setConfirmingDiscard(false);
             dispatch({ type: "push_history_snapshot", snapshot });
           }}
+          onCommitNoteDraft={() => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
+          }}
           onDeleteAnnotation={(id) => {
+            if (submittingRef.current) return;
+            if (editingDraftRef.current?.id === id) {
+              clearEditingDraft();
+            }
             setConfirmingDiscard(false);
             dispatch({ type: "delete_annotation", id });
           }}
@@ -603,21 +800,27 @@ export function MediaAnnotationStudio({
               });
             }
           }}
-          onMovePin={(id, x, y) =>
-            dispatch({ type: "move_pin", id, x, y, recordHistory: false })
-          }
-          onSelectAnnotation={(id, openEditor) =>
-            dispatch({ type: "select_annotation", id, openEditor })
-          }
-          onSubmitShortcut={(pendingNote) => {
-            void handleSubmit(pendingNote);
+          onImeEscapeGuard={markImeEscapeGuard}
+          onMovePin={(id, x, y) => {
+            if (submittingRef.current) return;
+            dispatch({ type: "move_pin", id, x, y, recordHistory: false });
           }}
-          onUpdateBox={(id, rect) =>
-            dispatch({ type: "update_box", id, rect, recordHistory: false })
-          }
-          onUpdateNote={(id, note) => {
-            setConfirmingDiscard(false);
-            dispatch({ type: "update_note", id, note });
+          onSelectAnnotation={(id, openEditor) => {
+            if (submittingRef.current) return;
+            if (
+              stateRef.current.editingId !== null &&
+              (stateRef.current.editingId !== id || !openEditor)
+            ) {
+              flushEditingDraft();
+            }
+            dispatch({ type: "select_annotation", id, openEditor });
+          }}
+          onSubmitShortcut={() => {
+            void handleSubmit();
+          }}
+          onUpdateBox={(id, rect) => {
+            if (submittingRef.current) return;
+            dispatch({ type: "update_box", id, rect, recordHistory: false });
           }}
           selectedId={state.selectedId}
           timestampLabel={activeTimestampLabel}
@@ -633,7 +836,7 @@ export function MediaAnnotationStudio({
           </p>
           <Button
             data-voice-close
-            onClick={onClose}
+            onClick={invalidateAndClose}
             size="compact"
             tone="secondary"
           >
@@ -646,24 +849,36 @@ export function MediaAnnotationStudio({
       {request.kind === "video" && state.frames.length > 0 ? (
         <VideoFilmstrip
           activeFrameId={state.activeFrameId}
+          disabled={submitting}
           frames={state.frames}
           onAddMoment={() => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
             setConfirmingDiscard(false);
             setPickingMoment(true);
           }}
           onDeleteFrame={(frameId) => {
+            if (submittingRef.current) return;
+            if (frameId === stateRef.current.activeFrameId) {
+              clearEditingDraft();
+            } else {
+              flushEditingDraft();
+            }
             setConfirmingDiscard(false);
-            const remainingCount = state.frames.length - 1;
+            const remainingCount = stateRef.current.frames.length - 1;
             dispatch({ type: "delete_video_frame", frameId });
             if (remainingCount === 0) {
               setPickingMoment(true);
             }
           }}
           onSelectFrame={(frameId) => {
+            if (submittingRef.current) return;
+            flushEditingDraft();
             setPickingMoment(false);
             dispatch({ type: "select_video_frame", frameId });
           }}
-          pickingMoment={pickingMoment}
+          pickingMoment={showVideoPicker}
+          timestampLabels={frameTimestampLabels}
         />
       ) : null}
     </ModalDialog>

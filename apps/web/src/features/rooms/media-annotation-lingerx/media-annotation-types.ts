@@ -76,7 +76,10 @@ export type AnnotationSubmitResult =
   | { readonly ok: true }
   | {
       readonly ok: false;
-      readonly error: "attachment_limit" | "composer_unavailable";
+      readonly error:
+        | "attachment_limit"
+        | "composer_unavailable"
+        | "stale_session";
     };
 
 export type FrameCaptureResult =

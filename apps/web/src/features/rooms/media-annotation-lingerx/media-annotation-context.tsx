@@ -4,7 +4,9 @@ import {
   Suspense,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
   type RefObject,
@@ -49,41 +51,148 @@ export interface MediaAnnotationHostProps {
   readonly enabled: boolean;
 }
 
+interface ActiveAnnotationSession {
+  readonly request: MediaAnnotationRequest;
+  readonly sessionId: number;
+}
+
+function hasHiddenOrInertAncestor(element: HTMLElement | null): boolean {
+  let node = element?.parentElement ?? null;
+  while (node) {
+    if (node.hidden || node.hasAttribute("inert")) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /**
  * Lightweight Room/Thread boundary for media annotation. Keeps the heavy
  * canvas/modal studio behind `React.lazy()` so initial JS/CSS and Room Chat
  * static closures pay zero bundle overhead until a user clicks Annotate.
+ *
+ * Tracks monotonic session generations and host visibility so discarded,
+ * superseded, unmounted, or backgrounded keep-alive sessions can never mutate
+ * a composer or float over another tab.
  */
 export function MediaAnnotationHost({
   children,
   composerRef,
   enabled,
 }: MediaAnnotationHostProps) {
-  const [activeRequest, setActiveRequest] =
-    useState<MediaAnnotationRequest | null>(null);
+  const [activeSession, setActiveSession] =
+    useState<ActiveAnnotationSession | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const sessionCounterRef = useRef(0);
+  const activeSessionIdRef = useRef<number | null>(null);
+
+  const invalidateSession = useCallback(() => {
+    sessionCounterRef.current += 1;
+    activeSessionIdRef.current = null;
+    setActiveSession(null);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionCounterRef.current += 1;
+      activeSessionIdRef.current = null;
+    };
+  }, []);
+
+  const hasActiveSession = activeSession !== null;
+
+  // Close and invalidate any active studio if the host disables annotation
+  // (e.g. room archived, left, or keep-alive thread tab switched away).
+  useEffect(() => {
+    if (!enabled && activeSessionIdRef.current !== null) {
+      invalidateSession();
+    }
+  }, [enabled, invalidateSession]);
+
+  // Also observe ancestor `hidden`/`inert` mutations so a keep-alive host
+  // hidden by a parent container immediately dismisses its top-layer dialog.
+  useEffect(() => {
+    if (!hasActiveSession) return;
+    const hostEl = hostRef.current;
+    if (!hostEl) return;
+
+    if (hasHiddenOrInertAncestor(hostEl)) {
+      invalidateSession();
+      return;
+    }
+    if (typeof MutationObserver === "undefined") return;
+
+    const observer = new MutationObserver(() => {
+      if (hasHiddenOrInertAncestor(hostRef.current)) {
+        invalidateSession();
+      }
+    });
+    let ancestor = hostEl.parentElement;
+    while (ancestor && ancestor !== document.documentElement) {
+      observer.observe(ancestor, {
+        attributeFilter: ["hidden", "inert"],
+        attributes: true,
+      });
+      ancestor = ancestor.parentElement;
+    }
+    return () => observer.disconnect();
+  }, [hasActiveSession, invalidateSession]);
 
   const openImageAnnotation = useCallback(
     (input: Omit<ImageAnnotationRequest, "kind">) => {
-      if (!enabled) return;
-      setActiveRequest({ kind: "image", ...input });
+      if (!enabled || !mountedRef.current) return;
+      if (hasHiddenOrInertAncestor(hostRef.current)) return;
+      const nextSessionId = sessionCounterRef.current + 1;
+      sessionCounterRef.current = nextSessionId;
+      activeSessionIdRef.current = nextSessionId;
+      setActiveSession({
+        request: { kind: "image", ...input },
+        sessionId: nextSessionId,
+      });
     },
     [enabled],
   );
 
   const openVideoAnnotation = useCallback(
     (input: Omit<VideoAnnotationRequest, "kind">) => {
-      if (!enabled) return;
-      setActiveRequest({ kind: "video", ...input });
+      if (!enabled || !mountedRef.current) return;
+      if (hasHiddenOrInertAncestor(hostRef.current)) return;
+      const nextSessionId = sessionCounterRef.current + 1;
+      sessionCounterRef.current = nextSessionId;
+      activeSessionIdRef.current = nextSessionId;
+      setActiveSession({
+        request: { kind: "video", ...input },
+        sessionId: nextSessionId,
+      });
     },
     [enabled],
   );
 
-  const handleClose = useCallback(() => {
-    setActiveRequest(null);
+  const handleClose = useCallback((sessionId: number) => {
+    if (activeSessionIdRef.current !== sessionId) return;
+    sessionCounterRef.current += 1;
+    activeSessionIdRef.current = null;
+    setActiveSession(null);
   }, []);
 
   const handleSubmit = useCallback(
-    (payload: AnnotationSubmitPayload): AnnotationSubmitResult => {
+    (
+      sessionId: number,
+      payload: AnnotationSubmitPayload,
+    ): AnnotationSubmitResult => {
+      if (
+        !mountedRef.current ||
+        !enabled ||
+        activeSessionIdRef.current !== sessionId ||
+        hasHiddenOrInertAncestor(hostRef.current)
+      ) {
+        return { ok: false, error: "stale_session" };
+      }
+
       const composer = composerRef.current;
       if (!composer || !composer.canAcceptFiles()) {
         return { ok: false, error: "composer_unavailable" };
@@ -114,10 +223,14 @@ export function MediaAnnotationHost({
       if (payload.text.trim().length > 0) {
         composer.restoreDraft({ body: payload.text });
       }
-      setActiveRequest(null);
+      if (activeSessionIdRef.current === sessionId) {
+        sessionCounterRef.current += 1;
+        activeSessionIdRef.current = null;
+        setActiveSession(null);
+      }
       return { ok: true };
     },
-    [composerRef],
+    [composerRef, enabled],
   );
 
   const value = useMemo<MediaAnnotationHostValue>(
@@ -131,13 +244,17 @@ export function MediaAnnotationHost({
 
   return (
     <MediaAnnotationHostContext.Provider value={value}>
-      {children}
-      {activeRequest ? (
+      <div className="contents" ref={hostRef}>
+        {children}
+      </div>
+      {activeSession && enabled ? (
         <Suspense fallback={null}>
           <LazyMediaAnnotationStudio
+            key={activeSession.sessionId}
             onClose={handleClose}
             onSubmit={handleSubmit}
-            request={activeRequest}
+            request={activeSession.request}
+            sessionId={activeSession.sessionId}
           />
         </Suspense>
       ) : null}
