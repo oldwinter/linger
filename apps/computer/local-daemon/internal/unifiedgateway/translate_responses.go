@@ -227,6 +227,11 @@ func (s *Service) handleResponses(w http.ResponseWriter, r *http.Request, bounda
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		if strictErr := validateStrictUpstreamJSONObject(trimmedResp); strictErr != nil {
+			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "invalid_upstream_response", strictErr.Error())
+			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+			return
+		}
 		if uErr := extractUpstreamErrorFromPayload(trimmedResp); uErr != nil {
 			writeProtocolError(cw, protoOpenAIResponses, http.StatusBadGateway, "api_error", "upstream_error", uErr.Message)
 			s.recordRequestMetric(started, "responses", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")

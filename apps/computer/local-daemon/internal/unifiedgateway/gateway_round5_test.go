@@ -2,6 +2,7 @@ package unifiedgateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -604,6 +605,153 @@ func TestR7_DuplicateJSONKeysAndUsageDetailsCaseRejectedAcrossAllThreeProtocols(
 						t.Fatalf("%s/%s expected HTTP %d, got %d body=%s", tc.name, proto.name, tc.wantStatus, resp.StatusCode, string(raw))
 					}
 				})
+			}
+		}
+	})
+}
+
+// TestR8_StrictJSONPreDecodeOrderDepthAndUnicodeEqualFold covers Round 8:
+//  1. validateStrictUpstreamJSONObject runs BEFORE extractUpstreamErrorFromPayload
+//     so duplicate error.message or error+duplicate usage returns errUpstreamMalformedJSON.
+//  2. Exact 64-level nested object holding a scalar passes; 65th nested container fails.
+//  3. Unicode EqualFold equivalence is exact and O(N): "i" + "İ" (U+0130) passes,
+//     while "k" + "K" and "k" + "K" (Kelvin sign U+212A) are rejected as duplicates.
+func TestR8_StrictJSONPreDecodeOrderDepthAndUnicodeEqualFold(t *testing.T) {
+	t.Run("exact_64_depth_with_scalar_passes_and_65_container_fails", func(t *testing.T) {
+		buildNested := func(levels int) []byte {
+			var sb strings.Builder
+			for i := 0; i < levels; i++ {
+				sb.WriteString(`{"a":`)
+			}
+			sb.WriteString(`"leaf"`)
+			for i := 0; i < levels; i++ {
+				sb.WriteByte('}')
+			}
+			return []byte(sb.String())
+		}
+		if err := validateStrictUpstreamJSONObject(buildNested(maxJSONNestingDepth)); err != nil {
+			t.Fatalf("expected exactly %d nested containers with scalar leaf to pass, got %v", maxJSONNestingDepth, err)
+		}
+		if err := validateStrictUpstreamJSONObject(buildNested(maxJSONNestingDepth + 1)); !errors.Is(err, errUpstreamMalformedJSON) {
+			t.Fatalf("expected %d nested containers to fail with errUpstreamMalformedJSON, got %v", maxJSONNestingDepth+1, err)
+		}
+	})
+
+	t.Run("unicode_equal_fold_exact_equivalence", func(t *testing.T) {
+		// "i" and "İ" (U+0130) are NOT strings.EqualFold equivalent and must both be allowed.
+		if err := validateStrictUpstreamJSONObject([]byte(`{"i":1,"\u0130":2}`)); err != nil {
+			t.Fatalf("expected i and U+0130 to be distinct keys, got %v", err)
+		}
+		// "k" and "K", as well as "k" and Kelvin sign U+212A ("K"), ARE EqualFold equivalent.
+		for _, dupPayload := range []string{
+			`{"k":1,"K":2}`,
+			`{"k":1,"\u212a":2}`,
+			`{"s":1,"\u017f":2}`,
+		} {
+			if err := validateStrictUpstreamJSONObject([]byte(dupPayload)); !errors.Is(err, errUpstreamMalformedJSON) {
+				t.Fatalf("payload %s expected errUpstreamMalformedJSON, got %v", dupPayload, err)
+			}
+		}
+	})
+
+	t.Run("sse_strict_json_runs_before_error_extraction", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			stream string
+		}{
+			{
+				name:   "data_duplicate_error_message",
+				stream: "data: {\"error\":{\"message\":\"first\",\"message\":\"second\"}}\n\ndata: [DONE]\n\n",
+			},
+			{
+				name:   "data_error_with_duplicate_usage",
+				stream: "data: {\"error\":\"boom\",\"usage\":{\"prompt_tokens\":1},\"usage\":{\"prompt_tokens\":2}}\n\ndata: [DONE]\n\n",
+			},
+			{
+				name:   "event_error_with_duplicate_error_message",
+				stream: "event: error\ndata: {\"error\":{\"message\":\"first\",\"message\":\"second\"}}\n\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := readOpenAISSE(context.Background(), strings.NewReader(tc.stream), func([]byte) error {
+					t.Fatalf("onData must not be called for malformed frame")
+					return nil
+				})
+				if !errors.Is(err, errUpstreamMalformedJSON) {
+					t.Fatalf("%s expected errUpstreamMalformedJSON before extractUpstreamErrorFromPayload, got %v", tc.name, err)
+				}
+			})
+		}
+
+		// Empty-data `event: error` must still report upstreamStreamError cleanly.
+		emptyErr := readOpenAISSE(context.Background(), strings.NewReader("event: error\n\n"), func([]byte) error { return nil })
+		var uErr *upstreamStreamError
+		if !errors.As(emptyErr, &uErr) {
+			t.Fatalf("expected empty-data event: error to yield upstreamStreamError, got %v", emptyErr)
+		}
+	})
+
+	t.Run("non_stream_strict_json_runs_before_error_extraction", func(t *testing.T) {
+		var bodyText atomic.Value
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, bodyText.Load().(string))
+		}))
+		defer up.Close()
+
+		cat := &fakeCatalog{models: []ModelInfo{{
+			ID: "qwen", Name: "Qwen", PiModel: "qwen", State: "loaded",
+			BaseURL: up.URL + "/v1", ServedModel: "qwen", Installed: true, MaxConcurrency: 4,
+		}}}
+		svc, err := NewService(Options{
+			StateDirectory:     t.TempDir(),
+			Catalog:            cat,
+			LANRefreshInterval: -1,
+			AirgapEnabled:      func() bool { return false },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		defer svc.Close(context.Background())
+		_, _ = svc.UpdateConfig(context.Background(), ConfigPatch{Port: intPtr(freePort(t))})
+		st, err := svc.Start()
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		key, _ := svc.SecretAPIKey()
+
+		protocols := []struct {
+			name string
+			path string
+			body string
+		}{
+			{"chat", "/v1/chat/completions", `{"model":"qwen","messages":[{"role":"user","content":"hi"}]}`},
+			{"responses", "/v1/responses", `{"model":"qwen","input":"hi"}`},
+			{"messages", "/v1/messages", `{"model":"qwen","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`},
+		}
+		payloads := []string{
+			`{"error":{"message":"first","message":"second"}}`,
+			`{"error":"boom","usage":{"prompt_tokens":1},"usage":{"prompt_tokens":2}}`,
+		}
+		for _, payload := range payloads {
+			bodyText.Store(payload)
+			for _, proto := range protocols {
+				req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", st.BoundPort, proto.path), strings.NewReader(proto.body))
+				req.Header.Set("Authorization", "Bearer "+key)
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatalf("do: %v", err)
+				}
+				raw, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Fatalf("%s expected 502, got %d body=%s", proto.name, resp.StatusCode, string(raw))
+				}
+				if !strings.Contains(string(raw), errUpstreamMalformedJSON.Error()) {
+					t.Fatalf("%s expected malformed JSON error before error extraction, got %s", proto.name, string(raw))
+				}
 			}
 		}
 	})

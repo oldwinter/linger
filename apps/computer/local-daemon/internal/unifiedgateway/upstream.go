@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
@@ -521,21 +522,30 @@ func lookupJSONKeyFold(m map[string]any, target string) (any, bool) {
 
 const maxJSONNestingDepth = 64
 
-func isASCIIString(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
+// canonicalEqualFoldKey maps every rune to the smallest rune in its
+// unicode.SimpleFold equivalence cycle, producing a linear-time canonical key
+// mathematically equivalent to strings.EqualFold (so "i" != "İ" while
+// "k" == "K" == "\u212a" and "s" == "S" == "\u017f").
+func canonicalEqualFoldKey(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minR {
+				minR = f
+			}
 		}
+		sb.WriteRune(minR)
 	}
-	return true
+	return sb.String()
 }
 
 // validateStrictUpstreamJSONObject walks the raw JSON token stream before any
-// map/struct decoding and rejects duplicate keys (exact or case-folded,
-// including Unicode EqualFold matches such as 's' vs '\u017f') at every object
-// nesting level, plus excessive nesting depth and trailing garbage tokens.
-// This eliminates Go map-vs-struct parser differentials where map decoding keeps
-// only the last duplicate key while struct decoding merges all occurrences.
+// map/struct decoding and rejects duplicate keys (exact or strings.EqualFold
+// equivalent) at every object nesting level in O(N) time, enforces a 64-level
+// container nesting limit (scalars inside level 64 are permitted), and rejects
+// trailing tokens.
 func validateStrictUpstreamJSONObject(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	firstTok, err := dec.Token()
@@ -556,18 +566,17 @@ func validateStrictUpstreamJSONObject(raw []byte) error {
 }
 
 func validateStrictJSONValue(dec *json.Decoder, tok json.Token, depth int) error {
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		// Scalar values do not increase container nesting depth.
+		return nil
+	}
 	if depth > maxJSONNestingDepth {
 		return errUpstreamMalformedJSON
 	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
 	switch delim {
 	case '{':
-		seenLower := make(map[string]struct{})
-		var allKeys []string
-		hasNonASCII := false
+		seen := make(map[string]struct{})
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -577,23 +586,11 @@ func validateStrictJSONValue(dec *json.Decoder, tok json.Token, depth int) error
 			if !ok {
 				return errUpstreamMalformedJSON
 			}
-			lower := strings.ToLower(key)
-			if _, dup := seenLower[lower]; dup {
+			canon := canonicalEqualFoldKey(key)
+			if _, dup := seen[canon]; dup {
 				return errUpstreamMalformedJSON
 			}
-			keyASCII := isASCIIString(key)
-			if !keyASCII || hasNonASCII {
-				for _, prev := range allKeys {
-					if strings.EqualFold(prev, key) {
-						return errUpstreamMalformedJSON
-					}
-				}
-			}
-			if !keyASCII {
-				hasNonASCII = true
-			}
-			seenLower[lower] = struct{}{}
-			allKeys = append(allKeys, key)
+			seen[canon] = struct{}{}
 
 			valTok, err := dec.Token()
 			if err != nil {
@@ -1051,6 +1048,11 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		payload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
 		if strings.EqualFold(eventName, "error") {
 			if len(payload) > 0 {
+				if payload[0] == '{' {
+					if err := validateStrictUpstreamJSONObject(payload); err != nil {
+						return false, err
+					}
+				}
 				if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
 					return false, uErr
 				}
@@ -1071,6 +1073,9 @@ func readOpenAISSE(ctx context.Context, body io.Reader, onData func(data []byte)
 		}
 		if payload[0] != '{' {
 			return false, errUpstreamMalformedJSON
+		}
+		if err := validateStrictUpstreamJSONObject(payload); err != nil {
+			return false, err
 		}
 		if uErr := extractUpstreamErrorFromPayload(payload); uErr != nil {
 			return false, uErr
