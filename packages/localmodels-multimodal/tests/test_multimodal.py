@@ -2257,6 +2257,153 @@ class MultimodalManagerTests(unittest.TestCase):
                 finally:
                     srv.close()
 
+    def test_sigterm_replayed_after_swap_commit_preserves_external_legacy_backup(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        old_weights = b"OLD_SWAP_SIGTERM_WEIGHTS" * 64
+        new_weights = b"NEW_SWAP_SIGTERM_WEIGHTS" * 64
+        user_npz = b"UNIQUE_NPZ_MUST_SURVIVE_SIGTERM_REPLAY"
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+
+        for mode in ("legacy_manifest", "no_manifest"):
+            with self.subTest(mode=mode):
+                if model_dir.exists():
+                    import shutil
+
+                    shutil.rmtree(model_dir)
+                model_dir.mkdir(parents=True, exist_ok=True)
+                (model_dir / "model.safetensors").write_bytes(old_weights)
+                (model_dir / "keep.txt").write_text("user-keep", encoding="utf-8")
+                (model_dir / "notes").mkdir(parents=True, exist_ok=True)
+                (model_dir / "notes" / "test-run.npz").write_bytes(user_npz)
+
+                if mode == "legacy_manifest":
+                    atomic_write_json(
+                        self.paths.model_manifest(model_dir),
+                        {
+                            "model_id": spec.id,
+                            "repo_id": spec.repo_id,
+                            "engine": spec.engine,
+                            "source": "huggingface",
+                            "file_count": 1,
+                            "total_bytes": len(old_weights),
+                            "downloaded_at": "2026-11-15T08:00:00Z",
+                        },
+                    )
+
+                real_replace = os.replace
+                sigterm_sent = {"done": False}
+
+                def replace_and_send_sigterm(src: Any, dst: Any) -> None:
+                    real_replace(src, dst)
+                    if Path(dst) == model_dir and ".tmp-" in Path(src).name and not sigterm_sent["done"]:
+                        sigterm_sent["done"] = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                srv = MockHFServer({"new-model.safetensors": new_weights}, spec.repo_id)
+                try:
+                    with mock.patch("os.replace", side_effect=replace_and_send_sigterm):
+                        with self.assertRaises(MultimodalError) as ctx:
+                            download_model(
+                                spec.id,
+                                self.paths,
+                                self.platform_supported,
+                                lambda _e: None,
+                                hf_endpoint=srv.url,
+                            )
+                    self.assertEqual(ctx.exception.code, "CANCELLED")
+                    self.assertTrue(sigterm_sent["done"])
+
+                    # Swap committed new-model.safetensors; external legacy backup MUST survive SIGTERM replay.
+                    self.assertEqual((model_dir / "new-model.safetensors").read_bytes(), new_weights)
+                    self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "user-keep")
+                    committed_manifest = json.loads(self.paths.model_manifest(model_dir).read_text(encoding="utf-8"))
+                    backup_dir = Path(str(committed_manifest.get("preserved_legacy_backup_dir") or ""))
+                    self.assertTrue(backup_dir.is_dir(), "committed external backup must NOT be deleted on replayed SIGTERM")
+                    self.assertEqual((backup_dir / "notes" / "test-run.npz").read_bytes(), user_npz)
+                finally:
+                    srv.close()
+
+    def test_reused_job_id_failed_download_never_deletes_prior_committed_backup(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        old_weights = b"LEGACY_JOB_REUSE_WEIGHTS" * 64
+        new_weights = b"UPGRADED_JOB_REUSE_WEIGHTS" * 64
+        user_npz = b"PRIOR_COMMITTED_BACKUP_NPZ_BYTES"
+        fixed_job_id = "mdl_12345678"
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "model.safetensors").write_bytes(old_weights)
+        (model_dir / "keep.txt").write_text("keep-reuse", encoding="utf-8")
+        (model_dir / "notes").mkdir(parents=True, exist_ok=True)
+        (model_dir / "notes" / "test-run.npz").write_bytes(user_npz)
+        atomic_write_json(
+            self.paths.model_manifest(model_dir),
+            {
+                "model_id": spec.id,
+                "repo_id": spec.repo_id,
+                "engine": spec.engine,
+                "source": "huggingface",
+                "file_count": 1,
+                "total_bytes": len(old_weights),
+                "downloaded_at": "2026-11-15T08:00:00Z",
+            },
+        )
+
+        # 1. First upgrade with fixed job_id commits and creates an exclusive external backup.
+        srv_ok = MockHFServer({"new-model.safetensors": new_weights}, spec.repo_id)
+        try:
+            res = download_model(
+                spec.id,
+                self.paths,
+                self.platform_supported,
+                lambda _e: None,
+                hf_endpoint=srv_ok.url,
+                job_id=fixed_job_id,
+            )
+            self.assertEqual(res["state"], "installed")
+        finally:
+            srv_ok.close()
+
+        manifest_after = json.loads(self.paths.model_manifest(model_dir).read_text(encoding="utf-8"))
+        committed_backup_dir = Path(str(manifest_after.get("preserved_legacy_backup_dir") or ""))
+        self.assertTrue(committed_backup_dir.is_dir())
+        self.assertEqual((committed_backup_dir / "notes" / "test-run.npz").read_bytes(), user_npz)
+
+        # 2. Retry a failing download (only config.json, 0 swaps) using the EXACT SAME job_id.
+        # Prior committed backup MUST remain untouched.
+        srv_fail = MockHFServer({"config.json": b'{"broken":true}'}, spec.repo_id)
+        try:
+            with self.assertRaises(MultimodalError) as ctx:
+                download_model(
+                    spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    lambda _e: None,
+                    hf_endpoint=srv_fail.url,
+                    job_id=fixed_job_id,
+                )
+            self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+            self.assertTrue(committed_backup_dir.is_dir(), "reused job_id failure must never delete prior committed backup")
+            self.assertEqual((committed_backup_dir / "notes" / "test-run.npz").read_bytes(), user_npz)
+
+            # 3. Even if another legacy dir fails with the same job_id after allocating its own
+            # exclusive backup dir, only the new unactivated backup is removed; prior committed backup survives.
+            (model_dir / "extra.npz").write_bytes(b"SECOND_RUN_AMBIGUOUS")
+            self.paths.model_manifest(model_dir).unlink()
+            with self.assertRaises(MultimodalError) as ctx2:
+                download_model(
+                    spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    lambda _e: None,
+                    hf_endpoint=srv_fail.url,
+                    job_id=fixed_job_id,
+                )
+            self.assertEqual(ctx2.exception.code, "DOWNLOAD_FAILED")
+            self.assertTrue(committed_backup_dir.is_dir())
+            self.assertEqual((committed_backup_dir / "notes" / "test-run.npz").read_bytes(), user_npz)
+        finally:
+            srv_fail.close()
+
 
 if __name__ == "__main__":
     unittest.main()

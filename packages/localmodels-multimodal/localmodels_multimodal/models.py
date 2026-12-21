@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1463,6 +1464,33 @@ def _prior_managed_paths_and_legacy_flag(
     return prior_paths, False
 
 
+def _create_exclusive_backup_dir(backup_parent: Path, prefix: str, trusted_root: Path) -> Path:
+    """Exclusively allocate a new backup directory with a cryptographic random
+    suffix using os.mkdir (exist_ok=False) so no prior run's committed backup
+    can ever be reused, overwritten, or deleted."""
+    try:
+        ensure_private_dir(backup_parent, trusted_root=trusted_root)
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    for _ in range(16):
+        candidate = backup_parent / f"{prefix}-{secrets.token_hex(6)}"
+        try:
+            assert_no_symlink_in_tree(candidate, trusted_root)
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+        try:
+            os.mkdir(candidate, 0o700)
+        except FileExistsError:
+            continue
+        if os.name != "nt":
+            try:
+                os.chmod(candidate, 0o700)
+            except OSError:
+                pass
+        return candidate
+    raise MultimodalError("DOWNLOAD_FAILED", "Could not allocate exclusive legacy backup directory.")
+
+
 def _preserve_unmanaged_files(
     final_dir: Path,
     staging_dir: Path,
@@ -1470,8 +1498,10 @@ def _preserve_unmanaged_files(
     trusted_root: Path,
     paths: RuntimePaths,
     *,
-    backup_dir: Optional[Path] = None,
+    backup_parent: Optional[Path] = None,
+    backup_prefix: Optional[str] = None,
     backup_trusted_root: Optional[Path] = None,
+    on_backup_created: Optional[Callable[[Path], None]] = None,
 ) -> Optional[Path]:
     """Copy non-symlink, unmanaged user files (such as keep.txt) from an
     existing final_dir into staging_dir before atomic swap.
@@ -1481,8 +1511,8 @@ def _preserve_unmanaged_files(
       user data) stay in staging_dir -> final_dir.
     - With a legacy manifest (no files[]) or no manifest: regular non-weight
       user files stay in staging_dir -> final_dir, while ambiguous weight-suffix
-      files not in the new manifest are safely backed up outside final_dir under
-      backup_dir instead of being silently discarded.
+      files not in the new manifest are safely backed up into an exclusively
+      created random backup directory outside final_dir.
     - Any symlink traversal or filesystem I/O error (EIO) aborts immediately
       before atomic_swap_directory so final_dir remains untouched."""
     try:
@@ -1505,9 +1535,10 @@ def _preserve_unmanaged_files(
     )
     excluded_paths = managed_rel_paths | prior_managed_paths
 
-    resolved_backup_dir = backup_dir or (paths.base_dir / ".preserved-legacy" / f"{final_dir.name}-backup")
-    resolved_backup_root = backup_trusted_root or paths.trusted_root_for(resolved_backup_dir, paths.base_dir)
-    backed_up_any = False
+    resolved_backup_parent = backup_parent or (paths.base_dir / ".preserved-legacy")
+    resolved_backup_prefix = backup_prefix or f"{final_dir.name}-backup"
+    resolved_backup_root = backup_trusted_root or paths.trusted_root_for(resolved_backup_parent, paths.base_dir)
+    created_backup_dir: Optional[Path] = None
 
     def _raise_walk_error(exc: OSError) -> None:
         raise exc
@@ -1536,7 +1567,15 @@ def _preserve_unmanaged_files(
             ):
                 continue
             if backup_ambiguous_weights and lower_name.endswith(WEIGHT_FILE_SUFFIXES):
-                bdest = resolved_backup_dir / rel
+                if created_backup_dir is None:
+                    created_backup_dir = _create_exclusive_backup_dir(
+                        resolved_backup_parent,
+                        resolved_backup_prefix,
+                        resolved_backup_root,
+                    )
+                    if on_backup_created is not None:
+                        on_backup_created(created_backup_dir)
+                bdest = created_backup_dir / rel
                 try:
                     assert_no_symlink_in_tree(src, trusted_root)
                     assert_no_symlink_in_tree(bdest, resolved_backup_root)
@@ -1544,7 +1583,6 @@ def _preserve_unmanaged_files(
                 except ValueError as exc:
                     raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
                 shutil.copy2(src, bdest)
-                backed_up_any = True
                 continue
             dest = staging_dir / rel
             try:
@@ -1559,7 +1597,7 @@ def _preserve_unmanaged_files(
             except ValueError as exc:
                 raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
             shutil.copy2(src, dest)
-    return resolved_backup_dir if backed_up_any else None
+    return created_backup_dir
 
 
 def download_model(
@@ -1682,15 +1720,26 @@ def download_model(
         )
 
     cancelled = False
-    legacy_backup_dir = paths.base_dir / ".preserved-legacy" / f"{spec.engine}-{spec.dir_name}-{job_id}"
-    legacy_backup_trusted_root = paths.trusted_root_for(legacy_backup_dir, paths.base_dir)
-    activated_swap = False
+    legacy_backup_parent = paths.base_dir / ".preserved-legacy"
+    legacy_backup_prefix = f"{spec.engine}-{spec.dir_name}-{job_id}"
+    legacy_backup_trusted_root = paths.trusted_root_for(legacy_backup_parent, paths.base_dir)
+    created_backup_dir: Optional[Path] = None
+    entered_swap = False
+    swap_committed = False
+
+    def _record_created_backup(path: Path) -> None:
+        nonlocal created_backup_dir
+        created_backup_dir = path
+
+    def _mark_swap_committed() -> None:
+        nonlocal swap_committed
+        swap_committed = True
 
     def _cleanup_unactivated_legacy_backup() -> None:
-        if activated_swap:
+        if created_backup_dir is None or entered_swap or swap_committed:
             return
         try:
-            safe_rmtree(legacy_backup_dir, legacy_backup_trusted_root)
+            safe_rmtree(created_backup_dir, legacy_backup_trusted_root)
         except (OSError, ValueError):
             pass
 
@@ -1868,8 +1917,10 @@ def download_model(
             set(seen_targets.keys()),
             trusted_root,
             paths,
-            backup_dir=legacy_backup_dir,
+            backup_parent=legacy_backup_parent,
+            backup_prefix=legacy_backup_prefix,
             backup_trusted_root=legacy_backup_trusted_root,
+            on_backup_created=_record_created_backup,
         )
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
@@ -1900,8 +1951,14 @@ def download_model(
         if not _manifest_covers_artifacts(staging_dir, spec, manifest_payload, trusted_root, verify_hashes=True):
             raise MultimodalError("DOWNLOAD_FAILED", "Staged model manifest failed completeness verification.")
 
-        atomic_swap_directory(staging_dir, final_dir, trusted_root, f".{spec.dir_name}.bak-{job_id}")
-        activated_swap = True
+        entered_swap = True
+        atomic_swap_directory(
+            staging_dir,
+            final_dir,
+            trusted_root,
+            f".{spec.dir_name}.bak-{job_id}",
+            on_committed=_mark_swap_committed,
+        )
         clear_job_record(paths, "model", spec.id)
 
         transfers = tracker.snapshot("complete", estimated=False)

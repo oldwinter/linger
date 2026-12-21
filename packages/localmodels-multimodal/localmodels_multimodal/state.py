@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -258,6 +258,8 @@ def atomic_swap_directory(
     final_dir: Path,
     trusted_root: Path,
     backup_name: str,
+    *,
+    on_committed: Optional[Callable[[], None]] = None,
 ) -> None:
     """Signal-safe two-phase transactional directory swap that preserves final_dir
     if activation fails or is interrupted by KeyboardInterrupt / SIGTERM."""
@@ -295,6 +297,8 @@ def atomic_swap_directory(
             moved_to_backup = True
         os.replace(staging_dir, final_dir)
         activated = True
+        if on_committed is not None:
+            on_committed()
     except BaseException:
         propagating = True
         if moved_to_backup and backup_dir.exists() and not final_dir.exists():
