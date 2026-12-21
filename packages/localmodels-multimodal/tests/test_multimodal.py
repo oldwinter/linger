@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.server
 import json
@@ -1946,6 +1947,184 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertEqual(second_model["state"], "downloading")
         self.assertIsNotNone(second_model["job"])
         self.assertEqual(second_model["job"]["id"], "mdl-new")
+
+    def test_preserve_unmanaged_files_retires_old_managed_weights_and_requires_manifest_weight(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        v1_cfg = b'{"ver":1}'
+        v1_weights = b"OLD_WEIGHTS_V1" * 64
+        v2_cfg = b'{"ver":2}'
+        v2_weights = b"NEW_WEIGHTS_V2" * 64
+
+        srv1 = MockHFServer({"config.json": v1_cfg, "model.safetensors": v1_weights}, spec.repo_id)
+        try:
+            res1 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv1.url)
+            self.assertEqual(res1["state"], "installed")
+        finally:
+            srv1.close()
+
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        (model_dir / "keep.txt").write_text("user-owned-file", encoding="utf-8")
+
+        # 1. Remote refresh containing ONLY config.json (zero weight files):
+        # old model.safetensors MUST NOT be carried into staging as an unmanaged file,
+        # and download_model must reject activating a manifest without weight files.
+        srv_no_weights = MockHFServer({"config.json": v2_cfg}, spec.repo_id)
+        try:
+            with self.assertRaises(MultimodalError) as ctx:
+                download_model(
+                    spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    lambda _e: None,
+                    hf_endpoint=srv_no_weights.url,
+                )
+            self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+        finally:
+            srv_no_weights.close()
+
+        # Verify directly that _preserve_unmanaged_files retires old managed model.safetensors
+        # while preserving unmanaged keep.txt.
+        probe_staging = model_dir.parent / ".probe-staging"
+        probe_staging.mkdir(parents=True, exist_ok=True)
+        mm_models._preserve_unmanaged_files(
+            model_dir,
+            probe_staging,
+            {"config.json"},
+            self.paths.base_dir,
+            self.paths,
+        )
+        self.assertFalse((probe_staging / "model.safetensors").exists(), "old managed weight must not be preserved")
+        self.assertEqual((probe_staging / "keep.txt").read_text(encoding="utf-8"), "user-owned-file")
+
+        # Even if a weightless v2 manifest sits beside an untracked stray weight file on disk,
+        # probe_model must reject it (installed=False, can_download=True).
+        mm_state.clear_job_record(self.paths, "model", spec.id)
+        stray_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        weightless_cfg = stray_dir / "config.json"
+        weightless_cfg.write_bytes(v2_cfg)
+        atomic_write_json(
+            self.paths.model_manifest(stray_dir),
+            {
+                "schema_version": 2,
+                "model_id": spec.id,
+                "repo_id": spec.repo_id,
+                "file_count": 1,
+                "bytes_total": len(v2_cfg),
+                "total_bytes": len(v2_cfg),
+                "artifacts": [
+                    {
+                        "repo_id": spec.repo_id,
+                        "subdir": "",
+                        "revision": "main",
+                        "file_count": 1,
+                        "bytes_total": len(v2_cfg),
+                        "files": [
+                            {
+                                "path": "config.json",
+                                "size": len(v2_cfg),
+                                "sha256": hashlib.sha256(v2_cfg).hexdigest(),
+                                "mtime_ns": weightless_cfg.lstat().st_mtime_ns,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        probed_weightless = probe_model(spec, self.paths, self.platform_supported)
+        self.assertFalse(probed_weightless["installed"])
+        self.assertEqual(probed_weightless["state"], "absent")
+        self.assertTrue(probed_weightless["can_download"])
+
+        # Restore valid v1 before testing v2 upgrade with renamed weight file.
+        srv1_again = MockHFServer({"config.json": v1_cfg, "model.safetensors": v1_weights}, spec.repo_id)
+        try:
+            download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv1_again.url)
+        finally:
+            srv1_again.close()
+        self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "user-owned-file")
+
+        # 2. Remote refresh with config.json + model_v2.safetensors:
+        # old model.safetensors is retired, model_v2.safetensors is active, and keep.txt survives.
+        srv2 = MockHFServer({"config.json": v2_cfg, "model_v2.safetensors": v2_weights}, spec.repo_id)
+        try:
+            res2 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv2.url)
+            self.assertEqual(res2["state"], "installed")
+            self.assertFalse((model_dir / "model.safetensors").exists(), "retired v1 weight must be removed")
+            self.assertEqual((model_dir / "model_v2.safetensors").read_bytes(), v2_weights)
+            self.assertEqual((model_dir / "config.json").read_bytes(), v2_cfg)
+            self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "user-owned-file")
+        finally:
+            srv2.close()
+
+    def test_preserve_unmanaged_files_aborts_on_walk_or_lstat_eio_without_swap(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        v1_weights = b"V1_SAFE_WEIGHTS" * 64
+        v2_weights = b"V2_NEXT_WEIGHTS" * 64
+
+        srv1 = MockHFServer({"model.safetensors": v1_weights}, spec.repo_id)
+        try:
+            res1 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv1.url)
+            self.assertEqual(res1["state"], "installed")
+        finally:
+            srv1.close()
+
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        notes_dir = model_dir / "notes"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+        keep_path = notes_dir / "keep.txt"
+        keep_path.write_text("precious-user-data", encoding="utf-8")
+
+        srv2 = MockHFServer({"model.safetensors": v2_weights}, spec.repo_id)
+        try:
+            # 1. Inject EIO when os.walk scans the notes subdirectory.
+            real_scandir = os.scandir
+
+            def failing_scandir(path: Any = ".") -> Any:
+                if isinstance(path, (str, os.PathLike)) and Path(path) == notes_dir:
+                    raise OSError(errno.EIO, "i/o error scanning notes")
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=failing_scandir):
+                with mock.patch.object(mm_models, "atomic_swap_directory") as mock_swap:
+                    with self.assertRaises(MultimodalError) as ctx1:
+                        download_model(
+                            spec.id,
+                            self.paths,
+                            self.platform_supported,
+                            lambda _e: None,
+                            hf_endpoint=srv2.url,
+                        )
+                    self.assertEqual(ctx1.exception.code, "DOWNLOAD_FAILED")
+                    mock_swap.assert_not_called()
+
+            self.assertEqual((model_dir / "model.safetensors").read_bytes(), v1_weights)
+            self.assertEqual(keep_path.read_text(encoding="utf-8"), "precious-user-data")
+
+            # 2. Inject EIO when lstat is called on notes/keep.txt.
+            real_lstat = Path.lstat
+
+            def failing_lstat(path_self: Path) -> Any:
+                if path_self == keep_path:
+                    raise OSError(errno.EIO, "i/o error stating keep.txt")
+                return real_lstat(path_self)
+
+            with mock.patch.object(Path, "lstat", failing_lstat):
+                with mock.patch.object(mm_models, "atomic_swap_directory") as mock_swap:
+                    with self.assertRaises(MultimodalError) as ctx2:
+                        download_model(
+                            spec.id,
+                            self.paths,
+                            self.platform_supported,
+                            lambda _e: None,
+                            hf_endpoint=srv2.url,
+                        )
+                    self.assertEqual(ctx2.exception.code, "DOWNLOAD_FAILED")
+                    mock_swap.assert_not_called()
+
+            self.assertEqual((model_dir / "model.safetensors").read_bytes(), v1_weights)
+            self.assertEqual(keep_path.read_text(encoding="utf-8"), "precious-user-data")
+        finally:
+            srv2.close()
 
 
 if __name__ == "__main__":

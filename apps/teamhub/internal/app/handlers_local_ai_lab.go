@@ -538,7 +538,7 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 				a.hardwareAccelPendingSync.ClearIfGen(tenantID, computer.ComputerID, pendingGen)
 				view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, pendingEnabled)
 				daemonSynced = true
-				a.pushLocalSpeechHardwareAccelBestEffort(context.WithoutCancel(c.Request.Context()), tenantID, viewerID, computer.ComputerID, pendingEnabled)
+				a.pushLocalSpeechHardwareAccelBestEffort(context.WithoutCancel(c.Request.Context()), tenantID, viewerID, computer.ComputerID, view.Enabled)
 				if !hasVoice || voiceEnabled != view.Enabled {
 					voiceSynced = false
 					syncState = httpapi.LocalHardwareAccelSyncPartial
@@ -657,11 +657,30 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 			return
 		}
 
-		a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
-		a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
+		observedSeq := parseHardwareAccelRawSeq(raw)
+		a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, observedSeq)
 		view := projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
-		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
-		a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, enabled)
+		if observedSeq > writeSeq && view.Enabled != enabled {
+			// TeamHub restarted with a seq behind the daemon's persisted seq:
+			// catch up and re-apply the user's explicit PUT once so the newer
+			// preference takes effect cleanly.
+			retrySeq := a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
+			retryRaw, retryErr := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+				"enabled": enabled,
+				"seq":     retrySeq,
+			})
+			if retryErr != nil {
+				a.writeLocalGatewayError(c, retryErr)
+				return
+			}
+			a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(retryRaw))
+			view = projectLocalHardwareAccelView(computer.ComputerID, true, retryRaw, enabled)
+		}
+
+		a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
+		effectiveEnabled := view.Enabled
+		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, effectiveEnabled)
+		a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, effectiveEnabled)
 
 		daemonSynced := true
 		syncState := httpapi.LocalHardwareAccelSyncSynced

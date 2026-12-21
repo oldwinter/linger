@@ -671,6 +671,7 @@ def _manifest_covers_artifacts(
 
     total_listed_files = 0
     total_listed_bytes = 0
+    has_manifest_weight = False
     for expected in expected_artifacts:
         key = (expected.repo_id, expected.subdir)
         entry = by_key.get(key)
@@ -715,8 +716,10 @@ def _manifest_covers_artifacts(
                 return False
             if st.st_size != declared_size:
                 return False
-            if lower_rel.endswith(WEIGHT_FILE_SUFFIXES) and st.st_size <= 0:
-                return False
+            if lower_rel.endswith(WEIGHT_FILE_SUFFIXES):
+                if st.st_size <= 0:
+                    return False
+                has_manifest_weight = True
             declared_sha = str(fitem.get("sha256") or "").strip().lower()
             if not _is_sha256_hex(declared_sha):
                 return False
@@ -754,7 +757,7 @@ def _manifest_covers_artifacts(
             top_bt = manifest.get(bytes_key)
             if not isinstance(top_bt, int) or isinstance(top_bt, bool) or top_bt != total_listed_bytes:
                 return False
-    return _dir_has_weights(target)
+    return has_manifest_weight
 
 
 def _is_valid_legacy_single_repo_manifest(
@@ -1407,30 +1410,91 @@ def _prior_v2_revisions(
     return out
 
 
+def _prior_managed_paths_and_legacy_flag(
+    final_dir: Path,
+    paths: RuntimePaths,
+    trusted_root: Path,
+) -> Tuple[set[str], bool]:
+    """Return (prior_managed_rel_paths, exclude_weight_suffixes) for an existing
+    final_dir so prior model-managed files are retired on update rather than
+    carried forward as unmanaged user files."""
+    manifest_path = paths.model_manifest(final_dir)
+    if not os.path.lexists(str(manifest_path)):
+        return set(), True
+    manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
+    if not isinstance(manifest, dict):
+        return set(), True
+    raw_artifacts = manifest.get("artifacts")
+    if not isinstance(raw_artifacts, list):
+        return set(), True
+    prior_paths: set[str] = set()
+    for entry in raw_artifacts:
+        if not isinstance(entry, dict):
+            continue
+        subdir = str(entry.get("subdir") or "").strip()
+        subdir_obj = _safe_rel_path(subdir) if subdir else None
+        files = entry.get("files")
+        if not isinstance(files, list):
+            continue
+        for fitem in files:
+            if not isinstance(fitem, dict):
+                continue
+            rel_obj = _safe_rel_path(str(fitem.get("path") or "").strip())
+            if rel_obj is None:
+                continue
+            combined = ((subdir_obj / rel_obj) if subdir_obj is not None else rel_obj).as_posix()
+            prior_paths.add(combined)
+    if not prior_paths:
+        return set(), True
+    return prior_paths, False
+
+
 def _preserve_unmanaged_files(
     final_dir: Path,
     staging_dir: Path,
     managed_rel_paths: set[str],
     trusted_root: Path,
+    paths: RuntimePaths,
 ) -> None:
     """Copy non-symlink, unmanaged user files (such as keep.txt) from an
     existing final_dir into staging_dir before atomic swap so upgrades or
-    re-downloads never delete user-added files."""
-    if not final_dir.is_dir() or final_dir.is_symlink():
+    re-downloads never delete user-added files, while retiring prior managed
+    model files and aborting on any directory scan or I/O error."""
+    try:
+        final_st = final_dir.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(final_st.st_mode):
+        raise MultimodalError("SYMLINK_FORBIDDEN", f"refusing to traverse symlinked directory: {final_dir}")
+    if not stat.S_ISDIR(final_st.st_mode):
         return
     try:
         assert_no_symlink_in_tree(final_dir, trusted_root)
     except ValueError as exc:
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
-    for root, dirs, files in os.walk(final_dir, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+    prior_managed_paths, exclude_weight_suffixes = _prior_managed_paths_and_legacy_flag(
+        final_dir,
+        paths,
+        trusted_root,
+    )
+    excluded_paths = managed_rel_paths | prior_managed_paths
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for root, dirs, files in os.walk(final_dir, followlinks=False, onerror=_raise_walk_error):
+        root_path = Path(root)
+        kept_dirs: List[str] = []
+        for dname in dirs:
+            d_path = root_path / dname
+            d_st = d_path.lstat()
+            if not stat.S_ISLNK(d_st.st_mode):
+                kept_dirs.append(dname)
+        dirs[:] = kept_dirs
         for name in files:
-            src = Path(root) / name
-            try:
-                st = src.lstat()
-            except OSError:
-                continue
+            src = root_path / name
+            st = src.lstat()
             if not stat.S_ISREG(st.st_mode):
                 continue
             rel = src.relative_to(final_dir)
@@ -1438,8 +1502,9 @@ def _preserve_unmanaged_files(
             lower_name = name.lower()
             if (
                 rel_posix == ".complete.json"
-                or rel_posix in managed_rel_paths
+                or rel_posix in excluded_paths
                 or lower_name.endswith((".part", ".part.meta.json", ".reuse.tmp"))
+                or (exclude_weight_suffixes and lower_name.endswith(WEIGHT_FILE_SUFFIXES))
             ):
                 continue
             dest = staging_dir / rel
@@ -1746,7 +1811,7 @@ def download_model(
                 "Refusing to activate staging directory with leftover .part files or symlinks.",
             )
         managed_bytes = sum(int(f["size"]) for art in manifest_artifacts for f in art["files"])
-        _preserve_unmanaged_files(final_dir, staging_dir, set(seen_targets.keys()), trusted_root)
+        _preserve_unmanaged_files(final_dir, staging_dir, set(seen_targets.keys()), trusted_root, paths)
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
         manifest_payload = {

@@ -2885,6 +2885,208 @@ func TestLocalComputerHardwareAccelCancelledGetDoesNotReleaseLockOrOverwriteNewP
 	}
 }
 
+func TestLocalComputerHardwareAccelRestartedSeqCatchUpAndVoiceMatchesReceipt(t *testing.T) {
+	// Case 1: Freshly restarted TeamHub has seq 60s behind daemon's persisted seq.
+	// Explicit PUT false must observe daemon's higher seq, catch up, re-apply false,
+	// and keep daemon, VoiceSettings, PUT response, and subsequent GET all synced.
+	t.Run("restarted_teamhub_catches_up_behind_daemon_seq", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			daemonEnabled = true
+			daemonSeq     = time.Now().UTC().Add(60 * time.Second).UnixMicro()
+			voiceEnabled  = true
+			setCalls      []int64
+		)
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Action  string         `json:"action"`
+				Payload map[string]any `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+
+			mu.Lock()
+			if body.Action == "hardware_accel_set" {
+				val, _ := body.Payload["enabled"].(bool)
+				seq := parseHardwareAccelRawSeq(body.Payload)
+				setCalls = append(setCalls, seq)
+				if seq <= 0 || seq >= daemonSeq {
+					daemonEnabled = val
+					if seq > daemonSeq {
+						daemonSeq = seq
+					}
+				}
+			}
+			cur, curSeq := daemonEnabled, daemonSeq
+			mu.Unlock()
+
+			effective := "metal"
+			if !cur {
+				effective = "cpu"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"enabled":             cur,
+					"seq":                 curSeq,
+					"detected_backend":    "metal",
+					"effective_backend":   effective,
+					"available_providers": []string{"metal", "coreml", "cpu"},
+					"device_label":        "Apple Silicon · Metal / CoreML",
+				},
+			})
+		}))
+		defer upstream.Close()
+
+		prevRead := readHardwareAccelVoiceUseGPU
+		prevSync := syncHardwareAccelVoiceUseGPU
+		readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return voiceEnabled, true
+		}
+		syncHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string, enabled bool) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			voiceEnabled = enabled
+			return true
+		}
+		t.Cleanup(func() {
+			readHardwareAccelVoiceUseGPU = prevRead
+			syncHardwareAccelVoiceUseGPU = prevSync
+		})
+
+		application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+		now := time.Now().UTC()
+		stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+			"comp_restart": {
+				ComputerID: "comp_restart",
+				Status:     "online",
+				LastSeenAt: &now,
+				Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+			},
+		}, "account_alice")
+		params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_restart"}}
+
+		cPut, recPut := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_restart/local-models/hardware-accel", map[string]any{"enabled": false}, params)
+		application.setLocalComputerHardwareAccel(cPut)
+		if recPut.Code != http.StatusOK {
+			t.Fatalf("PUT false after restart status=%d body=%s", recPut.Code, recPut.Body.String())
+		}
+		var putView httpapi.LocalHardwareAccelView
+		if err := json.Unmarshal(recPut.Body.Bytes(), &putView); err != nil {
+			t.Fatalf("decode putView: %v", err)
+		}
+		if putView.Enabled || putView.SyncState == nil || *putView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+			t.Fatalf("expected PUT to catch up seq and return enabled=false synced, got %+v", putView)
+		}
+
+		mu.Lock()
+		gotDaemon, gotVoice := daemonEnabled, voiceEnabled
+		calls := append([]int64(nil), setCalls...)
+		mu.Unlock()
+		if len(calls) != 2 || calls[1] <= calls[0] {
+			t.Fatalf("expected initial behind-seq attempt plus higher-seq retry, got calls=%v", calls)
+		}
+		if gotDaemon || gotVoice {
+			t.Fatalf("expected daemon=false and voice=false after seq catch-up, got daemon=%v voice=%v", gotDaemon, gotVoice)
+		}
+
+		// Follow-up GET must also report enabled=false and synced (never partial).
+		cGet, recGet := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_restart/local-models/hardware-accel", nil, params)
+		application.getLocalComputerHardwareAccel(cGet)
+		if recGet.Code != http.StatusOK {
+			t.Fatalf("GET after restart catch-up status=%d body=%s", recGet.Code, recGet.Body.String())
+		}
+		var getView httpapi.LocalHardwareAccelView
+		if err := json.Unmarshal(recGet.Body.Bytes(), &getView); err != nil {
+			t.Fatalf("decode getView: %v", err)
+		}
+		if getView.Enabled || getView.SyncState == nil || *getView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+			t.Fatalf("expected follow-up GET enabled=false synced, got %+v", getView)
+		}
+	})
+
+	// Case 2: If daemon ultimately returns an effective value different from the
+	// requested value, VoiceSettings MUST sync to the daemon's receipt value
+	// instead of drifting out of sync.
+	t.Run("voice_settings_matches_daemon_receipt_when_daemon_returns_different_value", func(t *testing.T) {
+		var (
+			mu           sync.Mutex
+			voiceEnabled = false
+		)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{
+					"enabled":             true,
+					"detected_backend":    "metal",
+					"effective_backend":   "metal",
+					"available_providers": []string{"metal", "coreml", "cpu"},
+					"device_label":        "Apple Silicon · Metal / CoreML",
+				},
+			})
+		}))
+		defer upstream.Close()
+
+		prevRead := readHardwareAccelVoiceUseGPU
+		prevSync := syncHardwareAccelVoiceUseGPU
+		readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			return voiceEnabled, true
+		}
+		syncHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string, enabled bool) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			voiceEnabled = enabled
+			return true
+		}
+		t.Cleanup(func() {
+			readHardwareAccelVoiceUseGPU = prevRead
+			syncHardwareAccelVoiceUseGPU = prevSync
+		})
+
+		application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+		now := time.Now().UTC()
+		stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+			"comp_receipt": {
+				ComputerID: "comp_receipt",
+				Status:     "online",
+				LastSeenAt: &now,
+				Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+			},
+		}, "account_alice")
+		params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_receipt"}}
+
+		cPut, recPut := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_receipt/local-models/hardware-accel", map[string]any{"enabled": false}, params)
+		application.setLocalComputerHardwareAccel(cPut)
+		if recPut.Code != http.StatusOK {
+			t.Fatalf("PUT status=%d body=%s", recPut.Code, recPut.Body.String())
+		}
+		var putView httpapi.LocalHardwareAccelView
+		if err := json.Unmarshal(recPut.Body.Bytes(), &putView); err != nil {
+			t.Fatalf("decode putView: %v", err)
+		}
+		mu.Lock()
+		gotVoice := voiceEnabled
+		mu.Unlock()
+		if !putView.Enabled || !gotVoice || putView.SyncState == nil || *putView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+			t.Fatalf("expected VoiceSettings to match daemon receipt enabled=true without drift: voice=%v view=%+v", gotVoice, putView)
+		}
+
+		cGet, recGet := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_receipt/local-models/hardware-accel", nil, params)
+		application.getLocalComputerHardwareAccel(cGet)
+		var getView httpapi.LocalHardwareAccelView
+		if err := json.Unmarshal(recGet.Body.Bytes(), &getView); err != nil {
+			t.Fatalf("decode getView: %v", err)
+		}
+		if !getView.Enabled || getView.SyncState == nil || *getView.SyncState != httpapi.LocalHardwareAccelSyncSynced {
+			t.Fatalf("expected follow-up GET to remain synced with daemon receipt: %+v", getView)
+		}
+	})
+}
+
 func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T) {
 	t.Parallel()
 
