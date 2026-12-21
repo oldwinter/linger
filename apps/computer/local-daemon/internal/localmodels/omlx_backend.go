@@ -115,6 +115,19 @@ type PinnedModelBackend interface {
 	IsModelPinned(modelID string) bool
 }
 
+// OMLXEmbeddingModel describes one local embedding model discovered on an
+// oMLX instance so the Unified Gateway can expose it on /v1/models and serve
+// /v1/embeddings without altering the chat-only wire LocalModelsSnapshot.
+type OMLXEmbeddingModel struct {
+	ID          string
+	ServedModel string
+	BaseURL     string
+	APIKey      string
+	State       string
+	SizeBytes   uint64
+	VRAMBytes   uint64
+}
+
 // OMLXRuntimeDescriptor is the v1 runtime descriptor atomically persisted at
 // <stateDir>/local-models/omlx-runtime.json (0600) so sibling local services
 // (such as node-services retrieval/decision routing) share the active loopback
@@ -502,6 +515,7 @@ type OMLXBackend struct {
 	tunedA8Models         map[string]bool
 	lastDescriptor        OMLXRuntimeDescriptor
 	hasDescriptor         bool
+	embeddingModels       []OMLXEmbeddingModel
 	lastWrittenDescriptor OMLXRuntimeDescriptor
 	hasWrittenDescriptor  bool
 }
@@ -792,6 +806,17 @@ func (b *OMLXBackend) RuntimeDescriptor() (OMLXRuntimeDescriptor, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.lastDescriptor, b.hasDescriptor
+}
+
+// EmbeddingModels returns a snapshot of locally discovered oMLX embedding
+// models from the most recent Snapshot probe.
+func (b *OMLXBackend) EmbeddingModels() []OMLXEmbeddingModel {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.embeddingModels)
 }
 
 func (b *OMLXBackend) unloadPollInterval() time.Duration {
@@ -1617,6 +1642,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		loadedRerankModel    string
 		firstDecisionModel   string
 		loadedDecisionModel  string
+		embeddingModels      []OMLXEmbeddingModel
 	)
 	type pinCandidate struct {
 		servedID  string
@@ -1654,6 +1680,34 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				if entry.Loaded && loadedEmbeddingModel == "" {
 					loadedEmbeddingModel = servedID
 				}
+				embState := "loaded"
+				if hasLoadedFlag {
+					switch {
+					case entry.Loaded:
+						embState = "loaded"
+					case entry.IsLoading:
+						embState = "loading"
+					default:
+						embState = "idle"
+					}
+				}
+				embWireID := wireID
+				if embWireID == "" {
+					embWireID = servedID
+				}
+				var embVRAM uint64
+				if !hasLoadedFlag || entry.Loaded {
+					embVRAM = entry.effectiveMemoryBytes(true)
+				}
+				embeddingModels = append(embeddingModels, OMLXEmbeddingModel{
+					ID:          embWireID,
+					ServedModel: servedID,
+					BaseURL:     v1URL,
+					APIKey:      b.apiKey,
+					State:       embState,
+					SizeBytes:   entry.effectiveMemoryBytes(false),
+					VRAMBytes:   embVRAM,
+				})
 			case "reranker":
 				if firstRerankModel == "" {
 					firstRerankModel = servedID
@@ -1923,6 +1977,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	b.servedModels = servedByWireID
 	b.configModelTypes = configTypes
 	b.pinnedModels = pinnedByID
+	b.embeddingModels = embeddingModels
 	b.lastDescriptor = descriptor
 	b.hasDescriptor = true
 	if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {

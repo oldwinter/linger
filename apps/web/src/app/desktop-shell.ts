@@ -1054,6 +1054,9 @@ export interface DesktopUnifiedGatewayEndpoints {
   readonly openaiChat: string;
   readonly openaiResponses: string;
   readonly anthropicMessages: string;
+  readonly openaiEmbeddings?: string;
+  readonly audioTranscriptions?: string;
+  readonly audioSpeech?: string;
   readonly models: string;
 }
 
@@ -1103,6 +1106,12 @@ export interface DesktopUnifiedGatewayModelEntry {
   readonly piModel: string;
   readonly state: string;
   readonly engine?: string;
+  readonly kind?: "llm" | "embedding" | "asr" | "tts";
+  readonly capabilities?: readonly string[];
+  readonly sizeBytes?: number;
+  readonly vramBytes?: number;
+  readonly voices?: readonly string[];
+  readonly defaultVoice?: string;
   readonly contextTokens?: number;
   readonly vision: boolean;
   readonly reasoning: boolean;
@@ -1169,7 +1178,93 @@ export interface DesktopUnifiedGatewayApi {
     DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
   >;
   listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]>;
+  loadModel?(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  >;
+  unloadModel?(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  >;
   getMetrics(): Promise<DesktopUnifiedGatewayMetrics>;
+}
+
+export type DesktopAppMode = "full" | "gateway";
+
+export type GatewayModePhase =
+  | "full"
+  | "entering_gateway"
+  | "gateway"
+  | "exiting_gateway";
+
+export interface GatewayModeBusyDetails {
+  readonly busy: boolean;
+  readonly activeOperations: number;
+  readonly activeModelInvokes: number;
+  readonly voiceActive: boolean;
+  readonly updateTransitioning: boolean;
+}
+
+export interface DesktopGatewayModeState {
+  readonly appMode: DesktopAppMode;
+  readonly phase: GatewayModePhase;
+  readonly step?: string;
+  readonly stoppedServicesCount: number;
+  readonly stoppedServices: readonly string[];
+  readonly estimatedSavedBytes: number;
+  readonly memoryBaselineBytes?: number;
+  readonly lastError?: string;
+  readonly gatewayAutoStartError?: string;
+  readonly updatedAt: string;
+}
+
+export type DesktopGatewayModeResult =
+  | { readonly ok: true; readonly state: DesktopGatewayModeState }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "BUSY_TASKS"
+        | "TRANSITION_FAILED"
+        | "INVALID_REQUEST"
+        | "UNAVAILABLE";
+      readonly message: string;
+      readonly state: DesktopGatewayModeState;
+      readonly busyDetails?: GatewayModeBusyDetails;
+    };
+
+export interface DesktopGatewayModeApi {
+  getState(): Promise<DesktopGatewayModeState>;
+  checkBusy(): Promise<GatewayModeBusyDetails>;
+  enter(options?: {
+    readonly force?: boolean;
+  }): Promise<DesktopGatewayModeResult>;
+  exit(options?: {
+    readonly preferredInterfaceMode?: "simple" | "expert";
+  }): Promise<DesktopGatewayModeResult>;
+  onState(callback: (state: DesktopGatewayModeState) => void): () => void;
+}
+
+/**
+ * Machine-level Gateway Mode bridge exposed by LingerX Desktop.
+ * Absent in browser sessions or older desktop shells.
+ */
+export function desktopGatewayMode(): DesktopGatewayModeApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as {
+      lingerDesktop?: { gatewayMode?: DesktopGatewayModeApi };
+    }
+  ).lingerDesktop?.gatewayMode;
+  return typeof candidate?.getState === "function" &&
+    typeof candidate?.checkBusy === "function" &&
+    typeof candidate?.enter === "function" &&
+    typeof candidate?.exit === "function"
+    ? candidate
+    : undefined;
 }
 
 /**

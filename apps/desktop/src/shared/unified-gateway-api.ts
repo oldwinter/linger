@@ -6,6 +6,8 @@ export const UNIFIED_GATEWAY_IPC = {
   unifiedGatewayUpdateConfig: "unified-gateway.update-config",
   unifiedGatewayRotateKey: "unified-gateway.rotate-key",
   unifiedGatewayModels: "unified-gateway.models",
+  unifiedGatewayLoadModel: "unified-gateway.load-model",
+  unifiedGatewayUnloadModel: "unified-gateway.unload-model",
   unifiedGatewayMetrics: "unified-gateway.metrics",
 } as const;
 
@@ -14,6 +16,9 @@ export interface DesktopUnifiedGatewayEndpoints {
   readonly openaiChat: string;
   readonly openaiResponses: string;
   readonly anthropicMessages: string;
+  readonly openaiEmbeddings: string;
+  readonly audioTranscriptions: string;
+  readonly audioSpeech: string;
   readonly models: string;
 }
 
@@ -60,13 +65,19 @@ export interface DesktopUnifiedGatewaySecret {
 export interface DesktopUnifiedGatewayModelEntry {
   readonly id: string;
   readonly name: string;
+  readonly kind?: string;
+  readonly capabilities?: readonly string[];
   readonly piModel: string;
   readonly state: string;
   readonly engine?: string;
   readonly contextTokens?: number;
+  readonly sizeBytes?: number;
+  readonly vramBytes?: number;
   readonly vision: boolean;
   readonly reasoning: boolean;
   readonly efforts?: readonly string[];
+  readonly voices?: readonly string[];
+  readonly defaultVoice?: string;
   readonly maxConcurrency: number;
   readonly exposed: boolean;
   readonly activeRequests: number;
@@ -129,5 +140,17 @@ export interface DesktopUnifiedGatewayApi {
     DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
   >;
   listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]>;
+  loadModel(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  >;
+  unloadModel(modelId: string): Promise<
+    DesktopUnifiedGatewayResult<{
+      readonly models: readonly DesktopUnifiedGatewayModelEntry[];
+      readonly status: DesktopUnifiedGatewayStatus;
+    }>
+  >;
   getMetrics(): Promise<DesktopUnifiedGatewayMetrics>;
 }

@@ -20,9 +20,13 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   desktopDiagnostics,
+  desktopGatewayMode,
   desktopPlatform,
   useDesktopLocalWorkspaceState,
+  type GatewayModeBusyDetails,
 } from "@/app/desktop-shell";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { showToast } from "@/components/ui/toast-store";
 import { useLiveAtmosphere } from "@/app/live-atmosphere";
 import { liveAtmosphereMessages } from "@/app/live-atmosphere.messages";
 import { useTheme, type ThemePreference } from "@/app/theme";
@@ -204,6 +208,9 @@ export function AccountMenu({
     () => false,
   );
   const [diagnostics] = useState(desktopDiagnostics);
+  const [gatewayMode] = useState(desktopGatewayMode);
+  const [gatewayBusyCount, setGatewayBusyCount] = useState<number | null>(null);
+  const [enteringGatewayMode, setEnteringGatewayMode] = useState(false);
   const [savingDiagnostics, setSavingDiagnostics] = useState(false);
   const [diagnosticsFailed, setDiagnosticsFailed] = useState(false);
   const [menuCheckFeedback, setMenuCheckFeedback] = useState<
@@ -278,12 +285,54 @@ export function AccountMenu({
     },
   ];
 
+  const countBusy = (details?: GatewayModeBusyDetails): number => {
+    if (!details) return 1;
+    return Math.max(
+      1,
+      details.activeOperations +
+        details.activeModelInvokes +
+        (details.voiceActive ? 1 : 0) +
+        (details.updateTransitioning ? 1 : 0),
+    );
+  };
+
+  const enterGatewayMode = async (force = false): Promise<void> => {
+    if (!gatewayMode || enteringGatewayMode) return;
+    setEnteringGatewayMode(true);
+    try {
+      if (!force) {
+        const busy = await gatewayMode.checkBusy();
+        if (busy.busy) {
+          setGatewayBusyCount(countBusy(busy));
+          return;
+        }
+      }
+      const res = await gatewayMode.enter(force ? { force: true } : undefined);
+      if (!res.ok) {
+        if (res.code === "BUSY_TASKS") {
+          setGatewayBusyCount(countBusy(res.busyDetails));
+          return;
+        }
+        showToast({
+          message: res.message || t(modeMessages.gatewayEnterFailed),
+          tone: "danger",
+        });
+        return;
+      }
+      setGatewayBusyCount(null);
+    } catch {
+      showToast({
+        message: t(modeMessages.gatewayEnterFailed),
+        tone: "danger",
+      });
+    } finally {
+      setEnteringGatewayMode(false);
+    }
+  };
+
   if (interfaceMode) {
-    items.push({
-      id: "account-interface-mode",
-      label: t(modeMessages.mode),
-      icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
-      children: (["simple", "expert"] as const).map((key) => {
+    const modeChildren: ActionMenuItem[] = (["simple", "expert"] as const).map(
+      (key) => {
         const isSelectedDefault =
           (interfaceMode.simple || interfaceMode.preview) ===
           (key === "simple");
@@ -299,7 +348,25 @@ export function AccountMenu({
             <Icon icon={Tick02Icon} size={14} />
           ) : undefined,
         };
-      }),
+      },
+    );
+    if (gatewayMode) {
+      modeChildren.push({
+        checked: false,
+        id: "account-interface-mode:gateway",
+        label: t(modeMessages.gateway),
+        voiceRisk: "confirm",
+        onSelect: () => {
+          onNavigate();
+          void enterGatewayMode(false);
+        },
+      });
+    }
+    items.push({
+      id: "account-interface-mode",
+      label: t(modeMessages.mode),
+      icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
+      children: modeChildren,
     });
   }
 
@@ -716,6 +783,19 @@ export function AccountMenu({
         items={items}
       />
       <LogoutConfirmationDialog />
+      {gatewayBusyCount !== null ? (
+        <ConfirmDialog
+          confirmLabel={t(modeMessages.gatewayBusyConfirm)}
+          confirmTone="danger"
+          description={t(modeMessages.gatewayBusyDescription, {
+            count: gatewayBusyCount,
+          })}
+          onCancel={() => setGatewayBusyCount(null)}
+          onConfirm={() => void enterGatewayMode(true)}
+          pending={enteringGatewayMode}
+          title={t(modeMessages.gatewayBusyTitle)}
+        />
+      ) : null}
     </>
   );
 }

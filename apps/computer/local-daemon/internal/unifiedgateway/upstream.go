@@ -141,6 +141,23 @@ func chatCompletionsURL(baseURL string) (string, error) {
 	return clean + "/v1/chat/completions", nil
 }
 
+// embeddingsURL builds the authoritative loopback /embeddings target URI from
+// a model's baseURL. Both upstream forwarding and endpoint-drift locking share
+// this exact function so equal normalized keys guarantee byte-identical URIs.
+func embeddingsURL(baseURL string) (string, error) {
+	clean, err := validateLoopbackBaseURL(baseURL)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(clean, "/embeddings") {
+		return clean, nil
+	}
+	if strings.HasSuffix(clean, "/v1") {
+		return clean + "/embeddings", nil
+	}
+	return clean + "/v1/embeddings", nil
+}
+
 // validateAllowedImageMediaType enforces the strict unified image MIME
 // whitelist across all three protocols (OpenAI Chat, Responses, Anthropic).
 func validateAllowedImageMediaType(mediaType string) (string, error) {
@@ -1247,12 +1264,39 @@ func forwardUpstreamChatRequestWithTimeout(
 	if err != nil {
 		return nil, false, err
 	}
+	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, targetURL, model.APIKey, bodyBytes, headerTimeout)
+}
+
+func forwardUpstreamEmbeddingsRequestWithTimeout(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	client *http.Client,
+	model ModelInfo,
+	bodyBytes []byte,
+	headerTimeout time.Duration,
+) (*http.Response, bool, error) {
+	targetURL, err := embeddingsURL(model.BaseURL)
+	if err != nil {
+		return nil, false, err
+	}
+	return forwardUpstreamJSONRequestWithTimeout(ctx, cancel, client, targetURL, model.APIKey, bodyBytes, headerTimeout)
+}
+
+func forwardUpstreamJSONRequestWithTimeout(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	client *http.Client,
+	targetURL string,
+	apiKey string,
+	bodyBytes []byte,
+	headerTimeout time.Duration,
+) (*http.Response, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := strings.TrimSpace(model.APIKey); key != "" {
+	if key := strings.TrimSpace(apiKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	var timedOut atomic.Bool

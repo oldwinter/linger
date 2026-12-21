@@ -1,0 +1,2997 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; font-src app://shell; img-src 'self' app://shell data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title data-t="title">LingerX · Gateway Mode</title>
+    <style>
+      @font-face {
+        font-family: "Geist";
+        src: url("app://shell/geist.woff2") format("woff2");
+        font-weight: 100 900;
+        font-display: swap;
+      }
+
+      :root {
+        --bg: #f6f6f4;
+        --sidebar: #f0f0ec;
+        --surface: #ffffff;
+        --surface-2: #f4f4f1;
+        --surface-hover: #ecece7;
+        --border: #e4e4de;
+        --border-strong: #cfcfc7;
+        --ink: #161614;
+        --ink-2: #3f3f3a;
+        --muted: #6e6e66;
+        --accent: #161614;
+        --accent-hover: #2c2c28;
+        --accent-ink: #ffffff;
+        --ok: #15803d;
+        --ok-bg: rgba(21, 128, 61, 0.1);
+        --ok-border: rgba(21, 128, 61, 0.25);
+        --warn: #b45309;
+        --warn-bg: rgba(180, 83, 9, 0.1);
+        --warn-border: rgba(180, 83, 9, 0.26);
+        --danger: #b91c1c;
+        --danger-bg: rgba(185, 28, 28, 0.09);
+        --danger-border: rgba(185, 28, 28, 0.26);
+        --chip-bg: #efefeb;
+        --chip-ink: #383834;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+        --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.12);
+        --font-sans:
+          "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+          "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+        --font-mono:
+          ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+        color-scheme: light;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --bg: #0e1014;
+          --sidebar: #13151a;
+          --surface: #181b22;
+          --surface-2: #1f232c;
+          --surface-hover: #262b36;
+          --border: #272b35;
+          --border-strong: #3b4150;
+          --ink: #f3f4f6;
+          --ink-2: #cfd3dc;
+          --muted: #8f96a6;
+          --accent: #f3f4f6;
+          --accent-hover: #ffffff;
+          --accent-ink: #0e1014;
+          --ok: #34d399;
+          --ok-bg: rgba(52, 211, 153, 0.12);
+          --ok-border: rgba(52, 211, 153, 0.28);
+          --warn: #fbbf24;
+          --warn-bg: rgba(251, 191, 36, 0.12);
+          --warn-border: rgba(251, 191, 36, 0.28);
+          --danger: #f87171;
+          --danger-bg: rgba(248, 113, 113, 0.12);
+          --danger-border: rgba(248, 113, 113, 0.3);
+          --chip-bg: #232732;
+          --chip-ink: #d1d5de;
+          --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+          --shadow-md: 0 18px 40px rgba(0, 0, 0, 0.55);
+          color-scheme: dark;
+        }
+      }
+
+      html[data-theme="dark"] {
+        --bg: #0e1014;
+        --sidebar: #13151a;
+        --surface: #181b22;
+        --surface-2: #1f232c;
+        --surface-hover: #262b36;
+        --border: #272b35;
+        --border-strong: #3b4150;
+        --ink: #f3f4f6;
+        --ink-2: #cfd3dc;
+        --muted: #8f96a6;
+        --accent: #f3f4f6;
+        --accent-hover: #ffffff;
+        --accent-ink: #0e1014;
+        --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.12);
+        --ok-border: rgba(52, 211, 153, 0.28);
+        --warn: #fbbf24;
+        --warn-bg: rgba(251, 191, 36, 0.12);
+        --warn-border: rgba(251, 191, 36, 0.28);
+        --danger: #f87171;
+        --danger-bg: rgba(248, 113, 113, 0.12);
+        --danger-border: rgba(248, 113, 113, 0.3);
+        --chip-bg: #232732;
+        --chip-ink: #d1d5de;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+        --shadow-md: 0 18px 40px rgba(0, 0, 0, 0.55);
+        color-scheme: dark;
+      }
+
+      html[data-theme="black"] {
+        --bg: #000000;
+        --sidebar: #060708;
+        --surface: #0c0d10;
+        --surface-2: #14161b;
+        --surface-hover: #1b1e25;
+        --border: #1e2028;
+        --border-strong: #313542;
+        --ink: #fafafa;
+        --ink-2: #d4d7df;
+        --muted: #8a909e;
+        --accent: #fafafa;
+        --accent-hover: #ffffff;
+        --accent-ink: #000000;
+        --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.14);
+        --ok-border: rgba(52, 211, 153, 0.32);
+        --warn: #fbbf24;
+        --warn-bg: rgba(251, 191, 36, 0.14);
+        --warn-border: rgba(251, 191, 36, 0.32);
+        --danger: #f87171;
+        --danger-bg: rgba(248, 113, 113, 0.14);
+        --danger-border: rgba(248, 113, 113, 0.34);
+        --chip-bg: #16181f;
+        --chip-ink: #d4d7df;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.5);
+        --shadow-md: 0 20px 44px rgba(0, 0, 0, 0.78);
+        color-scheme: dark;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--ink);
+        font: 13.5px/1.5 var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+
+      .app-shell {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        width: 100vw;
+        overflow: hidden;
+      }
+
+      /* Topbar */
+      .topbar {
+        height: 52px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 0 16px 0 84px;
+        background: var(--sidebar);
+        border-bottom: 1px solid var(--border);
+        -webkit-app-region: drag;
+        user-select: none;
+      }
+
+      .platform-non-mac .topbar {
+        padding-left: 16px;
+      }
+
+      .topbar-left,
+      .topbar-right {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        -webkit-app-region: no-drag;
+      }
+
+      .brand-mark {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 600;
+        letter-spacing: -0.015em;
+        white-space: nowrap;
+      }
+
+      .brand-logo {
+        width: 20px;
+        height: 20px;
+        border-radius: 5px;
+      }
+
+      .mode-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        background: var(--ok-bg);
+        color: var(--ok);
+        border: 1px solid var(--ok-border);
+        white-space: nowrap;
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--muted);
+        flex-shrink: 0;
+      }
+
+      .dot.ok {
+        background: var(--ok);
+      }
+
+      .dot.warn {
+        background: var(--warn);
+      }
+
+      .dot.danger {
+        background: var(--danger);
+      }
+
+      .memory-capsule {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        font-size: 12px;
+        color: var(--ink-2);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        max-width: 340px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 6px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background 120ms ease,
+          border-color 120ms ease,
+          opacity 120ms ease;
+      }
+
+      .btn:hover:not(:disabled) {
+        background: var(--surface-hover);
+        border-color: var(--border-strong);
+      }
+
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        color: var(--accent-ink);
+        border-color: transparent;
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: transparent;
+      }
+
+      .btn-danger {
+        background: var(--danger-bg);
+        color: var(--danger);
+        border-color: var(--danger-border);
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        background: var(--danger-bg);
+        filter: brightness(0.96);
+      }
+
+      .btn-pill-active {
+        background: var(--warn-bg);
+        color: var(--warn);
+        border-color: var(--warn-border);
+      }
+
+      .btn-sm {
+        padding: 4px 9px;
+        font-size: 12px;
+        border-radius: 7px;
+      }
+
+      /* Main layout */
+      .body-layout {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      .sidebar {
+        width: 224px;
+        flex-shrink: 0;
+        background: var(--sidebar);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        padding: 14px 10px;
+        gap: 12px;
+      }
+
+      .nav-list {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .nav-item {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--ink-2);
+        font-size: 13px;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+        transition:
+          background 100ms ease,
+          color 100ms ease;
+      }
+
+      .nav-item:hover {
+        background: var(--surface-hover);
+        color: var(--ink);
+      }
+
+      .nav-item.active {
+        background: var(--surface);
+        color: var(--ink);
+        border-color: var(--border);
+        box-shadow: var(--shadow-sm);
+      }
+
+      .nav-item svg {
+        width: 15px;
+        height: 15px;
+        flex-shrink: 0;
+        opacity: 0.85;
+      }
+
+      .sidebar-foot {
+        padding: 10px;
+        border-radius: 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .sidebar-foot strong {
+        color: var(--ink);
+        font-size: 12px;
+      }
+
+      /* Content area */
+      .content {
+        flex: 1;
+        min-width: 0;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 22px 26px 40px;
+      }
+
+      .content-inner {
+        max-width: 920px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .section-panel {
+        display: none;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .section-panel.active {
+        display: flex;
+      }
+
+      .page-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+
+      .page-title {
+        margin: 0;
+        font-size: 19px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .page-desc {
+        margin: 4px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+        max-width: 640px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        box-shadow: var(--shadow-sm);
+        overflow: hidden;
+      }
+
+      .card-pad {
+        padding: 16px 18px;
+      }
+
+      .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 18px;
+        border-bottom: 1px solid var(--border);
+        flex-wrap: wrap;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 13.5px;
+        font-weight: 600;
+      }
+
+      .banner {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 14px;
+        border-radius: 10px;
+        font-size: 12.5px;
+        border: 1px solid var(--warn-border);
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .banner.danger {
+        border-color: var(--danger-border);
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+
+      .banner.ok {
+        border-color: var(--ok-border);
+        background: var(--ok-bg);
+        color: var(--ok);
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      /* KPI grid */
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .kpi-grid-3 {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+
+      .kpi {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px 14px;
+      }
+
+      .kpi-label {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .kpi-value {
+        margin-top: 4px;
+        font-size: 18px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        letter-spacing: -0.02em;
+      }
+
+      .kpi-sub {
+        margin-top: 2px;
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      /* Endpoint list */
+      .endpoint-list {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .endpoint-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 18px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .endpoint-row:last-child {
+        border-bottom: none;
+      }
+
+      .method-tag {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: var(--chip-bg);
+        color: var(--chip-ink);
+        width: 44px;
+        text-align: center;
+        flex-shrink: 0;
+      }
+
+      .endpoint-name {
+        width: 146px;
+        flex-shrink: 0;
+        font-size: 12.5px;
+        color: var(--ink-2);
+        font-weight: 500;
+      }
+
+      .endpoint-url {
+        flex: 1;
+        min-width: 0;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* Models & settings rows */
+      .row-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 18px;
+        border-bottom: 1px solid var(--border);
+        flex-wrap: wrap;
+      }
+
+      .row-item:last-child {
+        border-bottom: none;
+      }
+
+      .row-meta {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .row-title-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .mono-id {
+        font-family: var(--font-mono);
+        font-size: 12.5px;
+        font-weight: 600;
+        word-break: break-all;
+      }
+
+      .subtext {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .chips {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex-wrap: wrap;
+      }
+
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 500;
+        background: var(--chip-bg);
+        color: var(--chip-ink);
+      }
+
+      .chip.ok {
+        background: var(--ok-bg);
+        color: var(--ok);
+      }
+
+      .chip.warn {
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+
+      .chip.danger {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+
+      /* Toggle switch */
+      .switch {
+        position: relative;
+        width: 36px;
+        height: 20px;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-2);
+        cursor: pointer;
+        padding: 0;
+        flex-shrink: 0;
+        transition:
+          background 120ms ease,
+          border-color 120ms ease;
+      }
+
+      .switch[aria-checked="true"] {
+        background: var(--ok);
+        border-color: var(--ok);
+      }
+
+      .switch::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        background: #ffffff;
+        transition: transform 120ms ease;
+      }
+
+      .switch[aria-checked="true"]::after {
+        transform: translateX(16px);
+      }
+
+      .switch:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .input {
+        height: 32px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--ink);
+        font-size: 12.5px;
+        outline: none;
+      }
+
+      .input:focus {
+        border-color: var(--border-strong);
+      }
+
+      .input-mono {
+        font-family: var(--font-mono);
+      }
+
+      /* Collapsible details */
+      .collapsible-trigger {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 13px 18px;
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        font-size: 13.5px;
+        font-weight: 600;
+        text-align: left;
+      }
+
+      .collapsible-trigger:hover {
+        background: var(--surface-hover);
+      }
+
+      /* Services grid */
+      .service-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        padding: 14px 18px;
+      }
+
+      .service-tile {
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        border-radius: 10px;
+        padding: 10px 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .service-name {
+        font-size: 12.5px;
+        font-weight: 600;
+      }
+
+      /* Tables */
+      .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+
+      th {
+        text-align: left;
+        padding: 9px 14px;
+        color: var(--muted);
+        font-weight: 500;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-2);
+        white-space: nowrap;
+      }
+
+      td {
+        padding: 9px 14px;
+        border-bottom: 1px solid var(--border);
+        font-variant-numeric: tabular-nums;
+      }
+
+      tr:last-child td {
+        border-bottom: none;
+      }
+
+      /* Segmented control */
+      .segmented {
+        display: inline-flex;
+        padding: 3px;
+        border-radius: 9px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        gap: 2px;
+      }
+
+      .seg-btn {
+        padding: 5px 11px;
+        border-radius: 6px;
+        border: none;
+        background: transparent;
+        color: var(--ink-2);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .seg-btn.active {
+        background: var(--surface);
+        color: var(--ink);
+        box-shadow: var(--shadow-sm);
+      }
+
+      /* Modal */
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.52);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        z-index: 40;
+      }
+
+      .modal-panel {
+        width: 100%;
+        max-width: 720px;
+        max-height: 85vh;
+        background: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-radius: 14px;
+        box-shadow: var(--shadow-md);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+
+      .modal-body {
+        padding: 16px 18px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .code-block {
+        margin: 0;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.55;
+        overflow-x: auto;
+        white-space: pre;
+      }
+
+      .toast {
+        position: fixed;
+        bottom: 18px;
+        right: 20px;
+        padding: 9px 14px;
+        border-radius: 9px;
+        background: var(--accent);
+        color: var(--accent-ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        box-shadow: var(--shadow-md);
+        z-index: 60;
+      }
+
+      .toast.danger {
+        background: var(--danger);
+        color: #ffffff;
+      }
+
+      .empty-state {
+        padding: 28px 18px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      @media (max-width: 820px) {
+        .body-layout {
+          flex-direction: column;
+        }
+        .sidebar {
+          width: 100%;
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+          padding: 8px 12px;
+        }
+        .nav-list {
+          flex-direction: row;
+          overflow-x: auto;
+        }
+        .nav-item {
+          width: auto;
+          white-space: nowrap;
+        }
+        .sidebar-foot {
+          display: none;
+        }
+        .kpi-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .kpi-grid-3 {
+          grid-template-columns: repeat(1, minmax(0, 1fr));
+        }
+        .service-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .memory-capsule {
+          display: none;
+        }
+        .content {
+          padding: 16px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell" id="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand-mark">
+            <img class="brand-logo" src="app://shell/logo.png" alt="LingerX" />
+            <span>LingerX</span>
+          </div>
+          <span class="mode-pill" data-testid="gateway-mode-badge">
+            <span class="dot ok"></span>
+            <span data-t="brandBadge">Gateway Mode</span>
+          </span>
+        </div>
+        <div class="topbar-right">
+          <div
+            class="memory-capsule"
+            id="memory-capsule"
+            data-testid="memory-capsule"
+          >
+            <span class="dot ok"></span>
+            <span id="memory-capsule-text" data-t="memoryCapsuleLoading"
+              >Measuring memory…</span
+            >
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            id="btn-airgap-top"
+            data-testid="topbar-airgap-toggle"
+          >
+            <span data-t="airgapToggle">Air-Gapped</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            id="btn-return-full"
+            data-testid="return-full-button"
+          >
+            <span id="btn-return-full-label" data-t="returnToFull"
+              >Return to Full LingerX</span
+            >
+          </button>
+        </div>
+      </header>
+
+      <div class="body-layout">
+        <aside class="sidebar" aria-label="Gateway Navigation">
+          <nav class="nav-list" id="nav-list">
+            <button
+              type="button"
+              class="nav-item active"
+              data-tab="gateway"
+              data-testid="nav-gateway"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <rect x="3" y="4" width="18" height="6" rx="2" />
+                <rect x="3" y="14" width="18" height="6" rx="2" />
+                <circle cx="7.5" cy="7" r="1" fill="currentColor" />
+                <circle cx="7.5" cy="17" r="1" fill="currentColor" />
+              </svg>
+              <span data-t="navGateway">Unified Gateway</span>
+            </button>
+            <button
+              type="button"
+              class="nav-item"
+              data-tab="models"
+              data-testid="nav-models"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+                <path
+                  d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"
+                />
+              </svg>
+              <span data-t="navModels">Local Models</span>
+            </button>
+            <button
+              type="button"
+              class="nav-item"
+              data-tab="network"
+              data-testid="nav-network"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <path d="M3 12h4l3-7 4 14 3-7h4" />
+              </svg>
+              <span data-t="navNetwork">Network Activity</span>
+            </button>
+            <button
+              type="button"
+              class="nav-item"
+              data-tab="resources"
+              data-testid="nav-resources"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <path d="M4 19h16M7 15V9M12 15V5M17 15v-4" />
+              </svg>
+              <span data-t="navResources">Hardware &amp; Resources</span>
+            </button>
+            <button
+              type="button"
+              class="nav-item"
+              data-tab="settings"
+              data-testid="nav-settings"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+              >
+                <circle cx="12" cy="12" r="3" />
+                <path
+                  d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+                />
+              </svg>
+              <span data-t="navSettings">Quick Settings</span>
+            </button>
+          </nav>
+
+          <div class="sidebar-foot">
+            <strong id="sidebar-daemon-state">Daemon · Local Only</strong>
+            <span id="sidebar-version" data-t="brandSubtitle"
+              >Local model runtime &amp; unified API gateway</span
+            >
+          </div>
+        </aside>
+
+        <main class="content">
+          <div class="content-inner">
+            <div class="banner hidden" id="global-banner"></div>
+
+            <!-- 1. Unified Gateway -->
+            <section
+              class="section-panel active"
+              id="panel-gateway"
+              data-testid="panel-gateway"
+            >
+              <div class="page-header">
+                <div>
+                  <h1 class="page-title" data-t="gatewayHeroTitle">
+                    Unified Local API Gateway
+                  </h1>
+                  <p class="page-desc" data-t="gatewayHeroDesc">
+                    Expose installed local LLM, Embedding, Speech (ASR), and TTS
+                    models to external apps through one loopback or LAN
+                    endpoint.
+                  </p>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span
+                    class="chip"
+                    id="gw-status-badge"
+                    data-testid="gw-status-badge"
+                  >
+                    <span class="dot" id="gw-status-dot"></span>
+                    <span id="gw-status-label" data-t="statusStopped"
+                      >Stopped</span
+                    >
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    id="btn-gw-toggle"
+                    data-testid="gw-toggle-button"
+                  >
+                    <span data-t="actionStart">Start</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="banner danger hidden" id="gw-error-banner"></div>
+
+              <div class="kpi-grid">
+                <div class="kpi">
+                  <div class="kpi-label" data-t="metricRequests">Requests</div>
+                  <div class="kpi-value" id="kpi-requests">0</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label" data-t="metricActive">In-Flight</div>
+                  <div class="kpi-value" id="kpi-active">0</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label" data-t="metricModels">
+                    Exposed Models
+                  </div>
+                  <div class="kpi-value" id="kpi-exposed">0</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label" data-t="metricLoaded">Loaded Now</div>
+                  <div class="kpi-value" id="kpi-loaded">0</div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title" data-t="localAccessTitle">
+                    Local Endpoints
+                  </h2>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-open-docs"
+                    data-testid="open-docs-button"
+                  >
+                    <span data-t="apiDocsButton"
+                      >API Docs &amp; Client Presets</span
+                    >
+                  </button>
+                </div>
+                <div class="endpoint-list" id="endpoint-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title" id="gw-models-heading">
+                    Exposed Models (0)
+                  </h2>
+                  <input
+                    type="search"
+                    class="input"
+                    id="gw-model-search"
+                    style="width: 240px"
+                    data-t-placeholder="modelsSearchPlaceholder"
+                    placeholder="Search model ID, engine, or capability…"
+                  />
+                </div>
+                <div id="gw-models-list"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title" data-t="lanSectionTitle">
+                    LAN Sharing
+                  </h2>
+                </div>
+                <div class="row-item">
+                  <div class="row-meta">
+                    <div class="row-title-line">
+                      <strong data-t="lanToggleTitle"
+                        >Allow devices on your local network</strong
+                      >
+                    </div>
+                    <div class="subtext" data-t="lanToggleDesc">
+                      Off by default (127.0.0.1 only). Enabling LAN sharing
+                      enforces API key authentication and locks out passwordless
+                      access.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="switch"
+                    id="switch-lan"
+                    data-testid="switch-lan"
+                  ></button>
+                </div>
+                <div class="card-pad hidden" id="lan-airgap-notice">
+                  <div class="banner" data-t="lanAirgapNotice">
+                    LAN listeners are automatically paused while Air-Gapped Mode
+                    is enabled.
+                  </div>
+                </div>
+                <div class="card-pad hidden" id="lan-urls-box"></div>
+              </div>
+
+              <div class="card">
+                <button
+                  type="button"
+                  class="collapsible-trigger"
+                  id="btn-toggle-advanced"
+                  aria-expanded="false"
+                  data-testid="toggle-advanced"
+                >
+                  <span data-t="advancedTitle">Advanced Settings</span>
+                  <span id="advanced-caret">▸</span>
+                </button>
+                <div class="hidden" id="advanced-body">
+                  <div class="row-item">
+                    <div class="row-meta">
+                      <strong data-t="portLabel">Listening Port</strong>
+                      <div class="subtext" data-t="portHint">
+                        Default 23333 (1024–65535). Changing port drains active
+                        connections.
+                      </div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px">
+                      <input
+                        type="number"
+                        min="1024"
+                        max="65535"
+                        class="input input-mono"
+                        id="input-port"
+                        style="width: 104px"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        id="btn-save-port"
+                      >
+                        <span data-t="actionSave">Save</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="row-item">
+                    <div class="row-meta">
+                      <strong data-t="apiKeyLabel">API Key</strong>
+                      <div class="subtext" data-t="apiKeyHint">
+                        Auto-generated CSPRNG key stored with owner-only (0600)
+                        permissions.
+                      </div>
+                    </div>
+                    <div
+                      style="
+                        display: flex;
+                        align-items: center;
+                        gap: 6px;
+                        flex-wrap: wrap;
+                      "
+                    >
+                      <code class="mono-id" id="api-key-display"
+                        >sk-lx-••••••••</code
+                      >
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        id="btn-reveal-key"
+                      >
+                        <span data-t="actionReveal">Reveal</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        id="btn-copy-key"
+                      >
+                        <span data-t="actionCopy">Copy</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        id="btn-reset-key"
+                      >
+                        <span data-t="actionReset">Reset</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="row-item">
+                    <div class="row-meta">
+                      <div class="row-title-line">
+                        <strong data-t="allowLocalhostUnauthTitle"
+                          >Allow unauthenticated loopback (127.0.0.1)</strong
+                        >
+                        <span
+                          class="chip warn hidden"
+                          id="lan-locks-auth-chip"
+                          data-t="lanLocksAuthNotice"
+                          >Locked off while LAN sharing is enabled.</span
+                        >
+                      </div>
+                      <div class="subtext" data-t="allowLocalhostUnauthDesc">
+                        Optional convenience for local tools. Automatically
+                        locked off whenever LAN sharing is enabled.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked="false"
+                      class="switch"
+                      id="switch-loopback-unauth"
+                      data-testid="switch-loopback-unauth"
+                    ></button>
+                  </div>
+
+                  <div class="row-item">
+                    <div class="row-meta">
+                      <strong data-t="autoLoadIdleTitle"
+                        >Auto-load idle models on demand</strong
+                      >
+                      <div class="subtext" data-t="autoLoadIdleDesc">
+                        Cold-start an installed idle model automatically when an
+                        external API request targets it.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked="true"
+                      class="switch"
+                      id="switch-autoload"
+                    ></button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 2. Local Models -->
+            <section
+              class="section-panel"
+              id="panel-models"
+              data-testid="panel-models"
+            >
+              <div class="page-header">
+                <div>
+                  <h1 class="page-title" data-t="localModelsTitle">
+                    Local Models
+                  </h1>
+                  <p class="page-desc" data-t="localModelsDesc">
+                    Direct local-daemon model runtime control with zero TeamHub
+                    or database dependency.
+                  </p>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="chip" id="local-models-summary">0 loaded</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-refresh-models"
+                  >
+                    <span data-t="actionRefresh">Refresh</span>
+                  </button>
+                </div>
+              </div>
+              <div class="card" id="local-models-card"></div>
+            </section>
+
+            <!-- 3. Network Activity -->
+            <section
+              class="section-panel"
+              id="panel-network"
+              data-testid="panel-network"
+            >
+              <div class="page-header">
+                <div>
+                  <h1 class="page-title" data-t="networkTitle">
+                    Network Activity
+                  </h1>
+                  <p class="page-desc" data-t="networkDesc">
+                    Live metadata-only traffic observed by the local daemon.
+                  </p>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span
+                    class="chip ok"
+                    id="network-cloud-badge"
+                    data-testid="network-cloud-badge"
+                    data-t="networkZeroCloudBadge"
+                    >0 B Cloud Egress</span
+                  >
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-refresh-network"
+                  >
+                    <span data-t="actionRefresh">Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-clear-network"
+                  >
+                    <span data-t="actionClear">Clear</span>
+                  </button>
+                </div>
+              </div>
+              <div class="card">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th data-t="networkColTime">Time</th>
+                        <th data-t="networkColSource">Source</th>
+                        <th data-t="networkColKind">Kind</th>
+                        <th data-t="networkColTarget">Model / Target</th>
+                        <th data-t="networkColBoundary">Boundary</th>
+                        <th data-t="networkColBytes">In / Out</th>
+                        <th data-t="networkColState">State</th>
+                      </tr>
+                    </thead>
+                    <tbody id="network-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            <!-- 4. Hardware & Resources -->
+            <section
+              class="section-panel"
+              id="panel-resources"
+              data-testid="panel-resources"
+            >
+              <div class="page-header">
+                <div>
+                  <h1 class="page-title" data-t="resourcesTitle">
+                    Hardware &amp; Resources
+                  </h1>
+                  <p class="page-desc" data-t="resourcesDesc">
+                    Live host footprint in Gateway Mode. Non-model backend
+                    services stay stopped to maximize free memory for local
+                    models.
+                  </p>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-refresh-resources"
+                  >
+                    <span data-t="actionRefresh">Refresh</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    id="btn-export-resources"
+                  >
+                    <span data-t="resourcesExportDiag"
+                      >Export Resource Snapshot</span
+                    >
+                  </button>
+                </div>
+              </div>
+
+              <div class="kpi-grid kpi-grid-3">
+                <div class="kpi">
+                  <div class="kpi-label" data-t="resourcesHostRam">
+                    Host Memory
+                  </div>
+                  <div class="kpi-value" id="res-host-ram">—</div>
+                  <div class="kpi-sub" id="res-host-cpu">CPU —</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label" data-t="resourcesAppFootprint">
+                    LingerX Active RSS
+                  </div>
+                  <div class="kpi-value" id="res-app-rss">—</div>
+                  <div class="kpi-sub" id="res-proc-count">0 processes</div>
+                </div>
+                <div class="kpi">
+                  <div class="kpi-label" data-t="resourcesSavedEstimate">
+                    Estimated Saved vs Full
+                  </div>
+                  <div class="kpi-value" id="res-saved-mem">—</div>
+                  <div class="kpi-sub" id="res-stopped-sub">
+                    6 services stopped
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title" data-t="resourcesStoppedServicesTitle">
+                    Stopped Full-Mode Services (0 MB)
+                  </h2>
+                </div>
+                <div class="service-grid" id="stopped-services-grid"></div>
+              </div>
+
+              <div class="card">
+                <div class="card-header">
+                  <h2 class="card-title" data-t="resourcesProcessListTitle">
+                    Active LingerX Processes
+                  </h2>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th data-t="resourcesColProcess">Process</th>
+                        <th data-t="resourcesColRole">Role</th>
+                        <th data-t="resourcesColPid">PID</th>
+                        <th data-t="resourcesColMemory">Memory</th>
+                        <th data-t="resourcesColCpu">CPU</th>
+                      </tr>
+                    </thead>
+                    <tbody id="resources-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+
+            <!-- 5. Quick Settings -->
+            <section
+              class="section-panel"
+              id="panel-settings"
+              data-testid="panel-settings"
+            >
+              <div class="page-header">
+                <div>
+                  <h1 class="page-title" data-t="settingsTitle">
+                    Quick Settings
+                  </h1>
+                  <p class="page-desc" data-t="settingsDesc">
+                    Machine-level preferences stored locally for Gateway Mode
+                    without requiring a TeamHub session.
+                  </p>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsThemeLabel">Appearance</strong>
+                  </div>
+                  <div class="segmented" id="theme-segmented">
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-theme-val="system"
+                      data-t="settingsThemeSystem"
+                    >
+                      System
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-theme-val="light"
+                      data-t="settingsThemeLight"
+                    >
+                      Light
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-theme-val="dark"
+                      data-t="settingsThemeDark"
+                    >
+                      Dark
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-theme-val="black"
+                      data-t="settingsThemeBlack"
+                    >
+                      Pure Black
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsLanguageLabel">Language</strong>
+                  </div>
+                  <div class="segmented" id="lang-segmented">
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-lang-val="en"
+                      data-t="settingsLanguageEn"
+                    >
+                      English
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      data-lang-val="zh-CN"
+                      data-t="settingsLanguageZh"
+                    >
+                      Chinese (Simplified)
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsAirgapLabel"
+                      >Air-Gapped Mode</strong
+                    >
+                    <div class="subtext" data-t="settingsAirgapDesc">
+                      Hard-lock outbound network access to 127.0.0.1 loopback
+                      and pause LAN listeners.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="false"
+                    class="switch"
+                    id="switch-settings-airgap"
+                  ></button>
+                </div>
+
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsIdleTtlLabel"
+                      >Model Idle Auto-Unload</strong
+                    >
+                  </div>
+                  <select class="input" id="select-idle-ttl">
+                    <option value="0" data-t="settingsIdleTtlOff">
+                      Never (keep resident)
+                    </option>
+                    <option value="300" data-t="settingsIdleTtl5m">
+                      5 minutes
+                    </option>
+                    <option value="900" data-t="settingsIdleTtl15m">
+                      15 minutes
+                    </option>
+                    <option value="1800" data-t="settingsIdleTtl30m">
+                      30 minutes
+                    </option>
+                    <option value="3600" data-t="settingsIdleTtl60m">
+                      60 minutes
+                    </option>
+                  </select>
+                </div>
+
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsAutoStartLabel"
+                      >Auto-start Unified Gateway</strong
+                    >
+                    <div class="subtext" data-t="settingsAutoStartDesc">
+                      Automatically start the Unified Gateway HTTP server
+                      whenever entering Gateway Mode.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="switch"
+                    id="switch-auto-start"
+                  ></button>
+                </div>
+
+                <div class="row-item">
+                  <div class="row-meta">
+                    <strong data-t="settingsDiagnosticsLabel"
+                      >Redacted Diagnostics</strong
+                    >
+                    <div class="subtext" data-t="settingsDiagnosticsDesc">
+                      Save a sanitized local support bundle with API keys and
+                      credentials stripped.
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="btn-save-diag">
+                    <span data-t="settingsDiagnosticsButton"
+                      >Save Diagnostics…</span
+                    >
+                  </button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <!-- API Docs Modal -->
+    <div
+      class="modal-backdrop hidden"
+      id="docs-modal"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div class="modal-panel">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" data-t="docsModalTitle">
+              Unified Gateway API Docs &amp; Presets
+            </h2>
+            <div class="subtext" id="docs-modal-desc"></div>
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-close-docs">
+            <span data-t="docsClose">Close</span>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div
+            style="
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+              gap: 8px;
+              flex-wrap: wrap;
+            "
+          >
+            <div class="segmented" id="docs-tabs">
+              <button
+                type="button"
+                class="seg-btn active"
+                data-preset="claude-code"
+              >
+                Claude Code
+              </button>
+              <button type="button" class="seg-btn" data-preset="codex">
+                Codex
+              </button>
+              <button type="button" class="seg-btn" data-preset="cursor">
+                Cursor
+              </button>
+              <button type="button" class="seg-btn" data-preset="sdk">
+                SDK
+              </button>
+              <button type="button" class="seg-btn" data-preset="curl">
+                curl (All 7)
+              </button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px">
+              <button type="button" class="btn btn-sm" id="btn-docs-reveal-key">
+                <span data-t="docsRevealKey">Reveal Key in Snippets</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                id="btn-docs-copy"
+              >
+                <span data-t="actionCopy">Copy</span>
+              </button>
+            </div>
+          </div>
+          <div
+            class="subtext"
+            id="docs-key-note"
+            data-t="docsKeyHiddenNote"
+          ></div>
+          <pre class="code-block" id="docs-code"></pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm Reset Key Modal -->
+    <div
+      class="modal-backdrop hidden"
+      id="reset-key-modal"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div class="modal-panel" style="max-width: 440px">
+        <div class="card-header">
+          <h2 class="card-title" data-t="resetKeyTitle">
+            Rotate Unified Gateway API Key?
+          </h2>
+        </div>
+        <div class="modal-body">
+          <p class="subtext" style="margin: 0" data-t="resetKeyBody">
+            Existing clients using the current key will immediately receive 401
+            Unauthorized until updated.
+          </p>
+          <div style="display: flex; justify-content: flex-end; gap: 8px">
+            <button type="button" class="btn btn-sm" id="btn-cancel-reset-key">
+              <span data-t="actionCancel">Cancel</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-sm"
+              id="btn-confirm-reset-key"
+            >
+              <span data-t="actionConfirm">Confirm</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+    <script>
+      (() => {
+        const api = window.lingerGatewayConsole;
+        if (!api) return;
+
+        const PLACEHOLDER_KEY = "sk-lx-YOUR_API_KEY";
+        const FULL_MODE_SERVICES = [
+          { id: "postgres", label: "PostgreSQL 17" },
+          { id: "teamhub", label: "TeamHub API" },
+          { id: "node-services", label: "Node Services" },
+          { id: "web", label: "Web Static Host" },
+          { id: "livekit", label: "LiveKit Voice" },
+          { id: "rustxng", label: "RustXNG Search" },
+        ];
+
+        const state = {
+          tab: "gateway",
+          gatewayMode: null,
+          gwStatus: null,
+          models: [],
+          metrics: null,
+          networkEvents: [],
+          resources: null,
+          settings: null,
+          airgap: { enabled: false, blockedCount: 0 },
+          revealedKey: null,
+          docsRevealedKey: null,
+          docsPreset: "claude-code",
+          busyModelIds: new Set(),
+          togglingGateway: false,
+          exiting: false,
+          search: "",
+          toastTimer: null,
+        };
+
+        const $ = (id) => document.getElementById(id);
+
+        function showToast(message, isDanger = false) {
+          const el = $("toast");
+          el.textContent = message;
+          el.classList.toggle("danger", Boolean(isDanger));
+          el.classList.remove("hidden");
+          if (state.toastTimer) clearTimeout(state.toastTimer);
+          state.toastTimer = setTimeout(() => el.classList.add("hidden"), 2200);
+        }
+
+        function formatBytes(bytes) {
+          if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+          const units = ["B", "KB", "MB", "GB", "TB"];
+          let v = bytes;
+          let i = 0;
+          while (v >= 1024 && i < units.length - 1) {
+            v /= 1024;
+            i += 1;
+          }
+          return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+        }
+
+        function formatTime(ms) {
+          if (!Number.isFinite(ms) || ms <= 0) return "—";
+          try {
+            return new Date(ms).toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            });
+          } catch {
+            return "—";
+          }
+        }
+
+        async function copyText(text) {
+          try {
+            const ok = await api.clipboard.writeText(String(text));
+            if (ok) showToast(t("toastCopied"));
+            else showToast(t("toastCopyFailed"), true);
+          } catch {
+            showToast(t("toastCopyFailed"), true);
+          }
+        }
+
+        function applyTheme(theme) {
+          const root = document.documentElement;
+          if (theme === "light" || theme === "dark" || theme === "black") {
+            root.dataset.theme = theme;
+          } else {
+            delete root.dataset.theme;
+          }
+          for (const btn of document.querySelectorAll("[data-theme-val]")) {
+            btn.classList.toggle(
+              "active",
+              btn.getAttribute("data-theme-val") === (theme || "system"),
+            );
+          }
+        }
+
+        function capabilityLabel(cap) {
+          switch (cap) {
+            case "chat":
+              return t("capChat");
+            case "vision":
+              return t("capVision");
+            case "reasoning":
+              return t("capReasoning");
+            case "embedding":
+              return t("capEmbedding");
+            case "audio_transcription":
+              return t("capAsr");
+            case "audio_speech":
+              return t("capTts");
+            default:
+              return cap;
+          }
+        }
+
+        function setTab(nextTab) {
+          state.tab = nextTab;
+          for (const item of document.querySelectorAll(".nav-item")) {
+            item.classList.toggle(
+              "active",
+              item.getAttribute("data-tab") === nextTab,
+            );
+          }
+          for (const panel of document.querySelectorAll(".section-panel")) {
+            panel.classList.toggle("active", panel.id === `panel-${nextTab}`);
+          }
+          if (nextTab === "network") void refreshNetwork();
+          if (nextTab === "resources") void refreshResources();
+          if (nextTab === "models") void refreshGatewayData();
+        }
+
+        function renderTopBar() {
+          const gm = state.gatewayMode;
+          const res = state.resources;
+          const appRss = res?.summary?.totalLingerXMemoryBytes ?? 0;
+          const saved = gm?.estimatedSavedBytes ?? 720 * 1024 * 1024;
+          const stoppedCount = gm?.stoppedServicesCount ?? 6;
+          if (appRss > 0) {
+            $("memory-capsule-text").textContent = t("memoryCapsule", {
+              used: formatBytes(appRss),
+              saved: formatBytes(saved),
+              count: stoppedCount,
+            });
+          }
+          const airgapBtn = $("btn-airgap-top");
+          airgapBtn.classList.toggle(
+            "btn-pill-active",
+            Boolean(state.airgap.enabled),
+          );
+          airgapBtn.textContent = state.airgap.enabled
+            ? t("airgapActive")
+            : t("airgapToggle");
+
+          const exitBtn = $("btn-return-full");
+          const exitLabel = $("btn-return-full-label");
+          const isExiting = state.exiting || gm?.phase === "exiting_gateway";
+          exitBtn.disabled = isExiting;
+          if (isExiting) {
+            const stepKey =
+              gm?.step === "resuming_daemon"
+                ? "returnStepDaemon"
+                : gm?.step === "restoring_modules"
+                  ? "returnStepModules"
+                  : gm?.step === "restoring_window"
+                    ? "returnStepWindow"
+                    : "returningToFull";
+            exitLabel.textContent = t(stepKey);
+          } else {
+            exitLabel.textContent = t("returnToFull");
+          }
+
+          const banner = $("global-banner");
+          if (gm?.lastError) {
+            banner.className = "banner danger";
+            banner.textContent = t("exitErrorBanner", { error: gm.lastError });
+          } else if (gm?.gatewayAutoStartError && !state.gwStatus?.running) {
+            banner.className = "banner";
+            banner.textContent = t("gatewayAutoStartBanner", {
+              error: gm.gatewayAutoStartError,
+            });
+          } else {
+            banner.classList.add("hidden");
+          }
+        }
+
+        function renderGatewaySection() {
+          const s = state.gwStatus;
+          const m = state.metrics;
+          const running = Boolean(s?.running);
+          const reachable = s?.daemonReachable !== false;
+
+          const badge = $("gw-status-badge");
+          const dot = $("gw-status-dot");
+          const label = $("gw-status-label");
+          badge.className = running
+            ? "chip ok"
+            : reachable
+              ? "chip"
+              : "chip danger";
+          dot.className = running ? "dot ok" : reachable ? "dot" : "dot danger";
+          label.textContent = state.togglingGateway
+            ? running
+              ? t("statusStopping")
+              : t("statusStarting")
+            : !reachable
+              ? t("statusOffline")
+              : running
+                ? t("statusRunning")
+                : t("statusStopped");
+
+          const toggleBtn = $("btn-gw-toggle");
+          toggleBtn.disabled = state.togglingGateway || !reachable;
+          toggleBtn.className = running ? "btn btn-danger" : "btn btn-primary";
+          toggleBtn.textContent = running ? t("actionStop") : t("actionStart");
+
+          const errBanner = $("gw-error-banner");
+          if (s?.lastError) {
+            errBanner.textContent = s.lastError;
+            errBanner.classList.remove("hidden");
+          } else {
+            errBanner.classList.add("hidden");
+          }
+
+          $("kpi-requests").textContent = String(m?.totalRequests ?? 0);
+          $("kpi-active").textContent = String(s?.activeRequests ?? 0);
+          $("kpi-exposed").textContent = String(s?.exposedModelCount ?? 0);
+          $("kpi-loaded").textContent = String(s?.loadedModelCount ?? 0);
+
+          const base = s?.baseUrl ?? "http://127.0.0.1:23333/v1";
+          const ep = s?.endpoints ?? {
+            base,
+            openaiChat: `${base}/chat/completions`,
+            openaiResponses: `${base}/responses`,
+            anthropicMessages: `${base}/messages`,
+            openaiEmbeddings: `${base}/embeddings`,
+            audioTranscriptions: `${base}/audio/transcriptions`,
+            audioSpeech: `${base}/audio/speech`,
+            models: `${base}/models`,
+          };
+          const rows = [
+            { method: "BASE", name: t("endpointBase"), url: ep.base },
+            { method: "POST", name: t("endpointChat"), url: ep.openaiChat },
+            {
+              method: "POST",
+              name: t("endpointResponses"),
+              url: ep.openaiResponses,
+            },
+            {
+              method: "POST",
+              name: t("endpointAnthropic"),
+              url: ep.anthropicMessages,
+            },
+            {
+              method: "POST",
+              name: t("endpointEmbeddings"),
+              url: ep.openaiEmbeddings,
+            },
+            {
+              method: "POST",
+              name: t("endpointTranscriptions"),
+              url: ep.audioTranscriptions,
+            },
+            { method: "POST", name: t("endpointSpeech"), url: ep.audioSpeech },
+            { method: "GET", name: t("endpointModels"), url: ep.models },
+          ];
+          const epList = $("endpoint-list");
+          epList.replaceChildren();
+          for (const row of rows) {
+            const div = document.createElement("div");
+            div.className = "endpoint-row";
+            const mTag = document.createElement("span");
+            mTag.className = "method-tag";
+            mTag.textContent = row.method;
+            const nSpan = document.createElement("span");
+            nSpan.className = "endpoint-name";
+            nSpan.textContent = row.name;
+            const uSpan = document.createElement("span");
+            uSpan.className = "endpoint-url";
+            uSpan.textContent = row.url;
+            uSpan.title = row.url;
+            const cBtn = document.createElement("button");
+            cBtn.type = "button";
+            cBtn.className = "btn btn-sm";
+            cBtn.textContent = t("actionCopy");
+            cBtn.addEventListener("click", () => void copyText(row.url));
+            div.append(mTag, nSpan, uSpan, cBtn);
+            epList.appendChild(div);
+          }
+
+          renderGatewayModels();
+
+          // LAN section
+          const lanSwitch = $("switch-lan");
+          lanSwitch.setAttribute(
+            "aria-checked",
+            String(Boolean(s?.lanEnabled)),
+          );
+          const airgapNotice = $("lan-airgap-notice");
+          airgapNotice.classList.toggle("hidden", !s?.airgapLanSuspended);
+          const lanUrlsBox = $("lan-urls-box");
+          if (s?.lanEnabled && !s?.airgapLanSuspended) {
+            lanUrlsBox.classList.remove("hidden");
+            lanUrlsBox.replaceChildren();
+            const urls = s.lanBaseUrls ?? [];
+            if (urls.length === 0) {
+              const p = document.createElement("div");
+              p.className = "subtext";
+              p.textContent = t("lanNoInterfaces");
+              lanUrlsBox.appendChild(p);
+            } else {
+              const lbl = document.createElement("div");
+              lbl.className = "subtext";
+              lbl.style.marginBottom = "8px";
+              lbl.textContent = t("lanAddressesLabel");
+              lanUrlsBox.appendChild(lbl);
+              for (const url of urls) {
+                const line = document.createElement("div");
+                line.style.display = "flex";
+                line.style.alignItems = "center";
+                line.style.justifyContent = "space-between";
+                line.style.gap = "8px";
+                line.style.marginBottom = "6px";
+                const code = document.createElement("code");
+                code.className = "mono-id";
+                code.textContent = url;
+                const copyBtn = document.createElement("button");
+                copyBtn.type = "button";
+                copyBtn.className = "btn btn-sm";
+                copyBtn.textContent = t("actionCopy");
+                copyBtn.addEventListener("click", () => void copyText(url));
+                line.append(code, copyBtn);
+                lanUrlsBox.appendChild(line);
+              }
+            }
+          } else {
+            lanUrlsBox.classList.add("hidden");
+          }
+
+          // Advanced settings
+          const portInput = $("input-port");
+          if (document.activeElement !== portInput && s?.port) {
+            portInput.value = String(s.port);
+          }
+          $("api-key-display").textContent =
+            state.revealedKey ?? (s?.maskedApiKey || "sk-lx-••••••••");
+          $("btn-reveal-key").textContent = state.revealedKey
+            ? t("actionHide")
+            : t("actionReveal");
+
+          const unauthSwitch = $("switch-loopback-unauth");
+          const lanLocked = Boolean(s?.lanEnabled);
+          unauthSwitch.disabled = lanLocked;
+          unauthSwitch.setAttribute(
+            "aria-checked",
+            String(!lanLocked && Boolean(s?.allowUnauthenticatedLocalhost)),
+          );
+          $("lan-locks-auth-chip").classList.toggle("hidden", !lanLocked);
+
+          $("switch-autoload").setAttribute(
+            "aria-checked",
+            String(s?.autoLoadIdle !== false),
+          );
+        }
+
+        function renderGatewayModels() {
+          const all = state.models;
+          const q = state.search.trim().toLowerCase();
+          const filtered = q
+            ? all.filter((item) => {
+                const hay = [
+                  item.id,
+                  item.name,
+                  item.engine ?? "",
+                  ...(item.capabilities ?? []),
+                ]
+                  .join(" ")
+                  .toLowerCase();
+                return hay.includes(q);
+              })
+            : all;
+          $("gw-models-heading").textContent = t("modelsSectionTitle", {
+            count: filtered.length,
+          });
+          const container = $("gw-models-list");
+          container.replaceChildren();
+          if (all.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-state";
+            empty.textContent = t("modelsEmpty");
+            container.appendChild(empty);
+            return;
+          }
+          if (filtered.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-state";
+            empty.textContent = t("modelsNoMatch");
+            container.appendChild(empty);
+            return;
+          }
+          for (const model of filtered) {
+            const row = document.createElement("div");
+            row.className = "row-item";
+            const meta = document.createElement("div");
+            meta.className = "row-meta";
+            const top = document.createElement("div");
+            top.className = "row-title-line";
+            const idEl = document.createElement("span");
+            idEl.className = "mono-id";
+            idEl.textContent = model.id;
+            const stateChip = document.createElement("span");
+            stateChip.className =
+              model.state === "loaded"
+                ? "chip ok"
+                : model.state === "loading"
+                  ? "chip warn"
+                  : "chip";
+            stateChip.textContent =
+              model.state === "loaded"
+                ? t("modelStateLoaded")
+                : model.state === "loading"
+                  ? t("modelStateLoading")
+                  : t("modelStateIdle");
+            top.append(idEl, stateChip);
+            const caps = document.createElement("div");
+            caps.className = "chips";
+            for (const cap of model.capabilities ?? ["chat"]) {
+              const c = document.createElement("span");
+              c.className = "chip";
+              c.textContent = capabilityLabel(cap);
+              caps.appendChild(c);
+            }
+            if (model.engine) {
+              const eng = document.createElement("span");
+              eng.className = "subtext";
+              eng.textContent = model.engine;
+              caps.appendChild(eng);
+            }
+            meta.append(top, caps);
+
+            const controls = document.createElement("div");
+            controls.style.display = "flex";
+            controls.style.alignItems = "center";
+            controls.style.gap = "8px";
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "btn btn-sm";
+            copyBtn.textContent = t("actionCopy");
+            copyBtn.addEventListener("click", () => void copyText(model.id));
+            const expSwitch = document.createElement("button");
+            expSwitch.type = "button";
+            expSwitch.role = "switch";
+            expSwitch.className = "switch";
+            expSwitch.setAttribute(
+              "aria-checked",
+              String(Boolean(model.exposed)),
+            );
+            expSwitch.setAttribute(
+              "aria-label",
+              `${t("modelExposeLabel")} ${model.id}`,
+            );
+            expSwitch.addEventListener("click", async () => {
+              const next = !model.exposed;
+              const res = await api.unifiedGateway.updateConfig({
+                modelExposure: { [model.id]: next },
+              });
+              if (res.ok) {
+                state.gwStatus = res.data;
+                await refreshGatewayData();
+              } else {
+                showToast(res.message, true);
+              }
+            });
+            controls.append(copyBtn, expSwitch);
+            row.append(meta, controls);
+            container.appendChild(row);
+          }
+        }
+
+        function renderLocalModelsSection() {
+          const models = state.models;
+          const loadedCount = models.filter((m) => m.state === "loaded").length;
+          $("local-models-summary").textContent = t("localModelsCount", {
+            loaded: loadedCount,
+            total: models.length,
+          });
+          const card = $("local-models-card");
+          card.replaceChildren();
+          if (models.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-state";
+            empty.textContent = t("modelsEmpty");
+            card.appendChild(empty);
+            return;
+          }
+          for (const model of models) {
+            const row = document.createElement("div");
+            row.className = "row-item";
+            const meta = document.createElement("div");
+            meta.className = "row-meta";
+            const top = document.createElement("div");
+            top.className = "row-title-line";
+            const title = document.createElement("strong");
+            title.textContent = model.name || model.id;
+            const idCode = document.createElement("span");
+            idCode.className = "mono-id subtext";
+            idCode.textContent = model.id;
+            const stateChip = document.createElement("span");
+            stateChip.className =
+              model.state === "loaded"
+                ? "chip ok"
+                : model.state === "loading"
+                  ? "chip warn"
+                  : "chip";
+            stateChip.textContent =
+              model.state === "loaded"
+                ? t("modelStateLoaded")
+                : model.state === "loading"
+                  ? t("modelStateLoading")
+                  : t("modelStateIdle");
+            top.append(title, idCode, stateChip);
+
+            const details = document.createElement("div");
+            details.className = "chips";
+            for (const cap of model.capabilities ?? ["chat"]) {
+              const c = document.createElement("span");
+              c.className = "chip";
+              c.textContent = capabilityLabel(cap);
+              details.appendChild(c);
+            }
+            const infoParts = [];
+            if (model.engine) infoParts.push(model.engine);
+            if (model.sizeBytes)
+              infoParts.push(`Disk ${formatBytes(model.sizeBytes)}`);
+            if (model.vramBytes)
+              infoParts.push(`RAM/VRAM ${formatBytes(model.vramBytes)}`);
+            if (model.contextTokens)
+              infoParts.push(`${Math.round(model.contextTokens / 1024)}K ctx`);
+            if (infoParts.length > 0) {
+              const sub = document.createElement("span");
+              sub.className = "subtext";
+              sub.textContent = infoParts.join(" · ");
+              details.appendChild(sub);
+            }
+            meta.append(top, details);
+
+            const busy = state.busyModelIds.has(model.id);
+            const actionBtn = document.createElement("button");
+            actionBtn.type = "button";
+            actionBtn.disabled = busy;
+            if (model.state === "loaded") {
+              actionBtn.className = "btn btn-sm";
+              actionBtn.textContent = busy
+                ? t("actionUnloading")
+                : t("actionUnload");
+              actionBtn.addEventListener(
+                "click",
+                () => void runModelLifecycle(model.id, "unload"),
+              );
+            } else {
+              actionBtn.className = "btn btn-primary btn-sm";
+              actionBtn.textContent = busy
+                ? t("actionLoading")
+                : t("actionLoad");
+              actionBtn.addEventListener(
+                "click",
+                () => void runModelLifecycle(model.id, "load"),
+              );
+            }
+            row.append(meta, actionBtn);
+            card.appendChild(row);
+          }
+        }
+
+        async function runModelLifecycle(modelId, action) {
+          state.busyModelIds.add(modelId);
+          renderLocalModelsSection();
+          try {
+            const res =
+              action === "load"
+                ? await api.unifiedGateway.loadModel(modelId)
+                : await api.unifiedGateway.unloadModel(modelId);
+            if (res.ok) {
+              state.models = [...res.data.models];
+              state.gwStatus = res.data.status;
+            } else {
+              showToast(res.message, true);
+            }
+          } catch (err) {
+            showToast(String(err), true);
+          } finally {
+            state.busyModelIds.delete(modelId);
+            renderGatewaySection();
+            renderLocalModelsSection();
+          }
+        }
+
+        function renderNetworkSection() {
+          const events = state.networkEvents;
+          let cloudBytes = 0;
+          for (const ev of events) {
+            if (ev.boundary === "cloud" || ev.boundary === "external") {
+              cloudBytes += (ev.sent || 0) + (ev.received || 0);
+            }
+          }
+          const cloudBadge = $("network-cloud-badge");
+          if (cloudBytes === 0) {
+            cloudBadge.className = "chip ok";
+            cloudBadge.textContent = t("networkZeroCloudBadge");
+          } else {
+            cloudBadge.className = "chip warn";
+            cloudBadge.textContent = t("networkCloudWarning", {
+              bytes: formatBytes(cloudBytes),
+            });
+          }
+
+          const tbody = $("network-tbody");
+          tbody.replaceChildren();
+          if (events.length === 0) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-state";
+            td.textContent = t("networkEmpty");
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+          }
+          for (const ev of [...events].reverse().slice(0, 100)) {
+            const tr = document.createElement("tr");
+            const cells = [
+              formatTime(ev.at),
+              ev.source,
+              ev.kind,
+              ev.target,
+              ev.boundary,
+              `${formatBytes(ev.received)} / ${formatBytes(ev.sent)}`,
+              ev.state,
+            ];
+            for (const val of cells) {
+              const td = document.createElement("td");
+              td.textContent = String(val || "—");
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+        }
+
+        function renderResourcesSection() {
+          const snap = state.resources;
+          const gm = state.gatewayMode;
+          if (snap) {
+            $("res-host-ram").textContent = `${formatBytes(
+              snap.host.ramUsedBytes,
+            )} / ${formatBytes(snap.host.ramTotalBytes)}`;
+            const load1m = Array.isArray(snap.host.loadAvg)
+              ? Number(snap.host.loadAvg[0] || 0).toFixed(2)
+              : "0.00";
+            $("res-host-cpu").textContent = `Load ${load1m} · ${
+              snap.host.cpuCores || 0
+            } cores · ${snap.host.memoryPressure}`;
+            $("res-app-rss").textContent = formatBytes(
+              snap.summary.totalLingerXMemoryBytes,
+            );
+            $("res-proc-count").textContent =
+              `${snap.summary.totalProcessCount} processes`;
+          }
+          $("res-saved-mem").textContent = formatBytes(
+            gm?.estimatedSavedBytes ?? 720 * 1024 * 1024,
+          );
+          $("res-stopped-sub").textContent = `${
+            gm?.stoppedServicesCount ?? 6
+          } services stopped`;
+
+          const coreMap = new Map();
+          for (const svc of snap?.coreServices ?? []) {
+            coreMap.set(svc.id, svc);
+          }
+          const grid = $("stopped-services-grid");
+          grid.replaceChildren();
+          for (const svc of FULL_MODE_SERVICES) {
+            const live = coreMap.get(svc.id);
+            const running = Boolean(live?.running);
+            const tile = document.createElement("div");
+            tile.className = "service-tile";
+            const nameEl = document.createElement("span");
+            nameEl.className = "service-name";
+            nameEl.textContent = svc.label;
+            const chip = document.createElement("span");
+            chip.className = running ? "chip warn" : "chip ok";
+            chip.textContent = running
+              ? `${t("resourcesRunningBadge")} · ${formatBytes(live?.memoryBytes ?? 0)}`
+              : t("resourcesStoppedBadge");
+            tile.append(nameEl, chip);
+            grid.appendChild(tile);
+          }
+
+          const tbody = $("resources-tbody");
+          tbody.replaceChildren();
+          const procs = [];
+          const walk = (nodes) => {
+            for (const n of nodes || []) {
+              procs.push(n);
+              if (Array.isArray(n.children)) walk(n.children);
+            }
+          };
+          walk(snap?.processes);
+          procs.sort((a, b) => (b.memoryBytes || 0) - (a.memoryBytes || 0));
+          for (const proc of procs.slice(0, 40)) {
+            const tr = document.createElement("tr");
+            const vals = [
+              proc.name,
+              proc.role,
+              String(proc.pid),
+              formatBytes(proc.memoryBytes || 0),
+              `${(proc.cpuPct || 0).toFixed(1)}%`,
+            ];
+            for (const v of vals) {
+              const td = document.createElement("td");
+              td.textContent = v;
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+        }
+
+        function renderSettingsSection() {
+          const cfg = state.settings;
+          if (!cfg) return;
+          applyTheme(cfg.theme);
+          for (const btn of document.querySelectorAll("[data-lang-val]")) {
+            btn.classList.toggle(
+              "active",
+              btn.getAttribute("data-lang-val") === cfg.language,
+            );
+          }
+          $("switch-settings-airgap").setAttribute(
+            "aria-checked",
+            String(Boolean(state.airgap.enabled)),
+          );
+          $("switch-auto-start").setAttribute(
+            "aria-checked",
+            String(cfg.autoStartGateway !== false),
+          );
+          $("select-idle-ttl").value = String(cfg.idleUnloadTtlSec ?? 0);
+          $("sidebar-version").textContent =
+            `LingerX v${cfg.appVersion || "0.0.0"} · Gateway Mode`;
+          if (cfg.platform && cfg.platform !== "darwin") {
+            $("app-shell").classList.add("platform-non-mac");
+          }
+        }
+
+        function buildDocsSnippet() {
+          const port =
+            state.gwStatus?.boundPort ?? state.gwStatus?.port ?? 23333;
+          const base = `http://127.0.0.1:${port}/v1`;
+          const key = state.docsRevealedKey ?? PLACEHOLDER_KEY;
+          const chatModel =
+            state.models.find((m) =>
+              (m.capabilities ?? ["chat"]).includes("chat"),
+            )?.id ?? "local-model-id";
+          const embedModel =
+            state.models.find((m) =>
+              (m.capabilities ?? []).includes("embedding"),
+            )?.id ?? "qwen3-embedding-0.6b";
+          const asrModel =
+            state.models.find((m) =>
+              (m.capabilities ?? []).includes("audio_transcription"),
+            )?.id ?? "sensevoice-small";
+          const ttsModel =
+            state.models.find((m) =>
+              (m.capabilities ?? []).includes("audio_speech"),
+            )?.id ?? "kokoro-v1.0-int8";
+
+          switch (state.docsPreset) {
+            case "claude-code":
+              return `export ANTHROPIC_BASE_URL="http://127.0.0.1:${port}"\nexport ANTHROPIC_API_KEY="${key}"\nclaude --model "${chatModel}"`;
+            case "codex":
+              return `export OPENAI_BASE_URL="${base}"\nexport OPENAI_API_KEY="${key}"\ncodex -m "${chatModel}"`;
+            case "cursor":
+              return `OpenAI Base URL: ${base}\nAPI Key: ${key}\nModel Name: ${chatModel}`;
+            case "sdk":
+              return `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${base}", apiKey: "${key}" });\nconst res = await client.chat.completions.create({\n  model: "${chatModel}",\n  messages: [{ role: "user", content: "Hello from LingerX Gateway Mode" }],\n});`;
+            case "curl":
+            default:
+              return [
+                `# 1. List Models\ncurl -H "Authorization: Bearer ${key}" ${base}/models`,
+                `# 2. Chat Completions\ncurl -X POST ${base}/chat/completions -H "Authorization: Bearer ${key}" -H "Content-Type: application/json" -d '{"model":"${chatModel}","messages":[{"role":"user","content":"Hello"}]}'`,
+                `# 3. Responses API\ncurl -X POST ${base}/responses -H "Authorization: Bearer ${key}" -H "Content-Type: application/json" -d '{"model":"${chatModel}","input":"Hello"}'`,
+                `# 4. Anthropic Messages\ncurl -X POST http://127.0.0.1:${port}/v1/messages -H "x-api-key: ${key}" -H "anthropic-version: 2023-06-01" -H "Content-Type: application/json" -d '{"model":"${chatModel}","max_tokens":256,"messages":[{"role":"user","content":"Hello"}]}'`,
+                `# 5. Embeddings\ncurl -X POST ${base}/embeddings -H "Authorization: Bearer ${key}" -H "Content-Type: application/json" -d '{"model":"${embedModel}","input":["hello world"]}'`,
+                `# 6. Audio Transcriptions (ASR)\ncurl -X POST ${base}/audio/transcriptions -H "Authorization: Bearer ${key}" -F "model=${asrModel}" -F "file=@sample.wav"`,
+                `# 7. Audio Speech (TTS)\ncurl -X POST ${base}/audio/speech -H "Authorization: Bearer ${key}" -H "Content-Type: application/json" -d '{"model":"${ttsModel}","input":"Hello from LingerX","response_format":"wav"}' --output speech.wav`,
+              ].join("\n\n");
+          }
+        }
+
+        function renderDocsModal() {
+          const port =
+            state.gwStatus?.boundPort ?? state.gwStatus?.port ?? 23333;
+          $("docs-modal-desc").textContent = t("docsModalDesc", {
+            port: String(port),
+          });
+          $("docs-code").textContent = buildDocsSnippet();
+          $("btn-docs-reveal-key").textContent = state.docsRevealedKey
+            ? t("docsHideKey")
+            : t("docsRevealKey");
+          $("docs-key-note").classList.toggle(
+            "hidden",
+            Boolean(state.docsRevealedKey),
+          );
+          for (const btn of document.querySelectorAll("[data-preset]")) {
+            btn.classList.toggle(
+              "active",
+              btn.getAttribute("data-preset") === state.docsPreset,
+            );
+          }
+        }
+
+        async function refreshGatewayData() {
+          const [gwStatus, models, metrics] = await Promise.all([
+            api.unifiedGateway.getStatus(),
+            api.unifiedGateway.listModels(),
+            api.unifiedGateway.getMetrics(),
+          ]);
+          state.gwStatus = gwStatus;
+          state.models = [...models];
+          state.metrics = metrics;
+          renderTopBar();
+          renderGatewaySection();
+          renderLocalModelsSection();
+        }
+
+        async function refreshNetwork() {
+          state.networkEvents = [...(await api.networkActivity.getSnapshot())];
+          renderNetworkSection();
+        }
+
+        async function refreshResources() {
+          try {
+            state.resources = await api.resources.getSnapshot();
+          } catch {
+            // Keep prior snapshot when daemon is restarting.
+          }
+          renderTopBar();
+          renderResourcesSection();
+        }
+
+        async function bootstrap() {
+          const [gm, settings, airgap] = await Promise.all([
+            api.gatewayMode.getState(),
+            api.settings.get(),
+            api.airgap.getState(),
+          ]);
+          state.gatewayMode = gm;
+          state.settings = settings;
+          state.airgap = airgap;
+          renderSettingsSection();
+          renderTopBar();
+          await Promise.all([
+            refreshGatewayData(),
+            refreshResources(),
+            refreshNetwork(),
+          ]);
+        }
+
+        // Event wiring
+        for (const item of document.querySelectorAll(".nav-item")) {
+          item.addEventListener("click", () => {
+            const tab = item.getAttribute("data-tab");
+            if (tab) setTab(tab);
+          });
+        }
+
+        $("btn-gw-toggle").addEventListener("click", async () => {
+          state.togglingGateway = true;
+          renderGatewaySection();
+          try {
+            const res = state.gwStatus?.running
+              ? await api.unifiedGateway.stop()
+              : await api.unifiedGateway.start();
+            if (res.ok) {
+              state.gwStatus = res.data;
+            } else {
+              if (res.data) state.gwStatus = res.data;
+              showToast(res.message, true);
+            }
+          } finally {
+            state.togglingGateway = false;
+            await refreshGatewayData();
+          }
+        });
+
+        $("gw-model-search").addEventListener("input", (e) => {
+          state.search = e.target.value || "";
+          renderGatewayModels();
+        });
+
+        $("switch-lan").addEventListener("click", async () => {
+          const next = !state.gwStatus?.lanEnabled;
+          const res = await api.unifiedGateway.updateConfig({
+            lanEnabled: next,
+          });
+          if (res.ok) {
+            state.gwStatus = res.data;
+            renderGatewaySection();
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("btn-toggle-advanced").addEventListener("click", () => {
+          const body = $("advanced-body");
+          const open = body.classList.toggle("hidden") === false;
+          $("btn-toggle-advanced").setAttribute("aria-expanded", String(open));
+          $("advanced-caret").textContent = open ? "▾" : "▸";
+        });
+
+        $("btn-save-port").addEventListener("click", async () => {
+          const raw = Number($("input-port").value);
+          if (!Number.isInteger(raw) || raw < 1024 || raw > 65535) {
+            showToast(t("portValidationError"), true);
+            return;
+          }
+          const res = await api.unifiedGateway.updateConfig({ port: raw });
+          if (res.ok) {
+            state.gwStatus = res.data;
+            renderGatewaySection();
+            showToast(t("actionSave"));
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("btn-reveal-key").addEventListener("click", async () => {
+          if (state.revealedKey) {
+            state.revealedKey = null;
+            renderGatewaySection();
+            return;
+          }
+          const res = await api.unifiedGateway.getSecret();
+          if (res.ok) {
+            state.revealedKey = res.data.apiKey;
+            renderGatewaySection();
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("btn-copy-key").addEventListener("click", async () => {
+          if (state.revealedKey) {
+            await copyText(state.revealedKey);
+            return;
+          }
+          const res = await api.unifiedGateway.getSecret();
+          if (res.ok) {
+            await copyText(res.data.apiKey);
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("btn-reset-key").addEventListener("click", () => {
+          $("reset-key-modal").classList.remove("hidden");
+        });
+        $("btn-cancel-reset-key").addEventListener("click", () => {
+          $("reset-key-modal").classList.add("hidden");
+        });
+        $("btn-confirm-reset-key").addEventListener("click", async () => {
+          $("reset-key-modal").classList.add("hidden");
+          const res = await api.unifiedGateway.rotateKey();
+          if (res.ok) {
+            state.revealedKey = res.data.apiKey;
+            state.docsRevealedKey = null;
+            await refreshGatewayData();
+            showToast(t("toastCopied"));
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("switch-loopback-unauth").addEventListener("click", async () => {
+          if (state.gwStatus?.lanEnabled) return;
+          const next = !state.gwStatus?.allowUnauthenticatedLocalhost;
+          const res = await api.unifiedGateway.updateConfig({
+            allowUnauthenticatedLocalhost: next,
+          });
+          if (res.ok) {
+            state.gwStatus = res.data;
+            renderGatewaySection();
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        $("switch-autoload").addEventListener("click", async () => {
+          const next = state.gwStatus?.autoLoadIdle === false;
+          const res = await api.unifiedGateway.updateConfig({
+            autoLoadIdle: next,
+          });
+          if (res.ok) {
+            state.gwStatus = res.data;
+            renderGatewaySection();
+          } else {
+            showToast(res.message, true);
+          }
+        });
+
+        // Docs modal
+        $("btn-open-docs").addEventListener("click", () => {
+          state.docsRevealedKey = null;
+          renderDocsModal();
+          $("docs-modal").classList.remove("hidden");
+        });
+        $("btn-close-docs").addEventListener("click", () => {
+          state.docsRevealedKey = null;
+          $("docs-modal").classList.add("hidden");
+        });
+        for (const btn of document.querySelectorAll("[data-preset]")) {
+          btn.addEventListener("click", () => {
+            state.docsPreset = btn.getAttribute("data-preset") || "claude-code";
+            renderDocsModal();
+          });
+        }
+        $("btn-docs-reveal-key").addEventListener("click", async () => {
+          if (state.docsRevealedKey) {
+            state.docsRevealedKey = null;
+            renderDocsModal();
+            return;
+          }
+          const res = await api.unifiedGateway.getSecret();
+          if (res.ok) {
+            state.docsRevealedKey = res.data.apiKey;
+            renderDocsModal();
+          } else {
+            showToast(res.message, true);
+          }
+        });
+        $("btn-docs-copy").addEventListener("click", () => {
+          void copyText(buildDocsSnippet());
+        });
+
+        // Airgap toggles
+        const toggleAirgap = async () => {
+          const next = !state.airgap.enabled;
+          state.airgap = await api.airgap.setEnabled(next, "ui");
+          renderTopBar();
+          renderSettingsSection();
+          await refreshGatewayData();
+        };
+        $("btn-airgap-top").addEventListener(
+          "click",
+          () => void toggleAirgap(),
+        );
+        $("switch-settings-airgap").addEventListener(
+          "click",
+          () => void toggleAirgap(),
+        );
+
+        // Return to Full LingerX
+        $("btn-return-full").addEventListener("click", async () => {
+          state.exiting = true;
+          renderTopBar();
+          const res = await api.gatewayMode.exit();
+          if (!res.ok) {
+            state.exiting = false;
+            state.gatewayMode = res.state;
+            renderTopBar();
+            showToast(res.message, true);
+          }
+        });
+
+        // Refresh / clear / export handlers
+        $("btn-refresh-models").addEventListener(
+          "click",
+          () => void refreshGatewayData(),
+        );
+        $("btn-refresh-network").addEventListener(
+          "click",
+          () => void refreshNetwork(),
+        );
+        $("btn-clear-network").addEventListener("click", async () => {
+          await api.networkActivity.clear();
+          await refreshNetwork();
+        });
+        $("btn-refresh-resources").addEventListener(
+          "click",
+          () => void refreshResources(),
+        );
+        $("btn-export-resources").addEventListener("click", async () => {
+          const res = await api.resources.exportDiagnostics();
+          if (res.ok) showToast(t("settingsDiagnosticsSaved"));
+          else if (res.code !== "CANCELLED")
+            showToast(res.message || "Export failed", true);
+        });
+
+        // Quick Settings handlers
+        for (const btn of document.querySelectorAll("[data-theme-val]")) {
+          btn.addEventListener("click", async () => {
+            const theme = btn.getAttribute("data-theme-val");
+            if (!theme) return;
+            state.settings = await api.settings.update({ theme });
+            renderSettingsSection();
+          });
+        }
+        for (const btn of document.querySelectorAll("[data-lang-val]")) {
+          btn.addEventListener("click", async () => {
+            const language = btn.getAttribute("data-lang-val");
+            if (!language) return;
+            state.settings = await api.settings.update({ language });
+            window.location.reload();
+          });
+        }
+        $("select-idle-ttl").addEventListener("change", async (e) => {
+          const ttl = Number(e.target.value);
+          if (!Number.isFinite(ttl) || ttl < 0) return;
+          state.settings = await api.settings.update({ idleUnloadTtlSec: ttl });
+          await refreshGatewayData();
+        });
+        $("switch-auto-start").addEventListener("click", async () => {
+          const next = state.settings?.autoStartGateway === false;
+          state.settings = await api.settings.update({
+            autoStartGateway: next,
+          });
+          renderSettingsSection();
+        });
+        $("btn-save-diag").addEventListener("click", async () => {
+          try {
+            await api.settings.saveDiagnostics();
+            showToast(t("settingsDiagnosticsSaved"));
+          } catch (err) {
+            showToast(String(err), true);
+          }
+        });
+
+        // Live push subscriptions
+        api.gatewayMode.onState((next) => {
+          state.gatewayMode = next;
+          renderTopBar();
+          renderResourcesSection();
+        });
+        api.airgap.onState((next) => {
+          state.airgap = next;
+          renderTopBar();
+          renderSettingsSection();
+          void refreshGatewayData();
+        });
+
+        // Periodic lightweight poll (5s)
+        setInterval(() => {
+          if (document.visibilityState === "hidden") return;
+          void refreshGatewayData();
+          if (state.tab === "resources") void refreshResources();
+          if (state.tab === "network") void refreshNetwork();
+        }, 5000);
+
+        void bootstrap();
+      })();
+    </script>
+  </body>
+</html>

@@ -55,6 +55,7 @@ type desktopIdentity struct {
 type desktopStatus struct {
 	Type                  string                      `json:"type"`
 	GatewayState          string                      `json:"gateway_state"`
+	DaemonMode            string                      `json:"daemon_mode,omitempty"`
 	ActiveOperations      int                         `json:"active_operations"`
 	ActiveModelInvokes    int                         `json:"active_model_invokes"`
 	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
@@ -72,6 +73,10 @@ type desktopStatusSource interface {
 	ActiveOperationCount() int
 	ActiveModelInvokeCount() int
 	ActiveComputerUseApps() []localtools.ComputerUseApp
+}
+
+type daemonModeStatusSource interface {
+	DaemonMode() string
 }
 
 // desktopDrainAck acknowledges a `drain_enter` command with the atomic live
@@ -108,6 +113,7 @@ type desktopLine struct {
 	PID                   int                           `json:"pid"`
 	Enabled               *bool                         `json:"enabled,omitempty"`
 	Module                string                        `json:"module,omitempty"`
+	Mode                  string                        `json:"mode,omitempty"`
 	Source                string                        `json:"source,omitempty"`
 }
 
@@ -134,6 +140,7 @@ type desktopChannel struct {
 	onInterruptForUpdate     func(reason string)
 	onAirgapSet              func(enabled bool, source string) error
 	onModuleSet              func(module string, enabled bool) error
+	onDaemonModeSet          func(mode string) (string, int, int, error)
 	onSetWorldRadioAirGapped func(enabled bool)
 }
 
@@ -281,6 +288,10 @@ func (c *desktopChannel) receive(line desktopLine) {
 		cb := c.onModuleSet
 		c.mu.Unlock()
 		_ = c.encode(handleModuleLine(line, cb))
+	case "daemon_mode.set":
+		cb := c.onDaemonModeSet
+		c.mu.Unlock()
+		_ = c.encode(handleDaemonModeLine(line, cb))
 	default:
 		c.mu.Unlock()
 	}
@@ -401,9 +412,14 @@ func hashFileSHA256(path string) string {
 }
 
 func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) desktopStatus {
+	var mode string
+	if ms, ok := source.(daemonModeStatusSource); ok {
+		mode = ms.DaemonMode()
+	}
 	return desktopStatus{
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
+		DaemonMode:            mode,
 		ActiveOperations:      source.ActiveOperationCount(),
 		ActiveModelInvokes:    source.ActiveModelInvokeCount(),
 		ComputerUseApps:       source.ActiveComputerUseApps(),
@@ -464,6 +480,7 @@ func cloneComputerUseApps(apps []localtools.ComputerUseApp) []localtools.Compute
 func desktopStatusEqual(a, b desktopStatus) bool {
 	if a.Type != b.Type ||
 		a.GatewayState != b.GatewayState ||
+		a.DaemonMode != b.DaemonMode ||
 		a.ActiveOperations != b.ActiveOperations ||
 		a.ActiveModelInvokes != b.ActiveModelInvokes ||
 		a.PID != b.PID ||
@@ -577,6 +594,41 @@ func handleAirgapLine(line desktopLine, cb func(enabled bool, source string) err
 		OK:           err == nil,
 		Enabled:      state.Enabled,
 		BlockedCount: state.BlockedCount,
+		Error:        errText,
+	}
+}
+
+func handleDaemonModeLine(line desktopLine, cb func(mode string) (string, int, int, error)) any {
+	var (
+		mode         string
+		running      int
+		modelInvokes int
+		err          error
+	)
+	if cb != nil {
+		mode, running, modelInvokes, err = cb(line.Mode)
+	} else {
+		err = errors.New("daemon mode switching unavailable")
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	return struct {
+		Type         string `json:"type"`
+		ID           string `json:"id"`
+		OK           bool   `json:"ok"`
+		Mode         string `json:"mode,omitempty"`
+		Running      int    `json:"running"`
+		ModelInvokes int    `json:"model_invokes"`
+		Error        string `json:"error,omitempty"`
+	}{
+		Type:         "daemon_mode.ack",
+		ID:           line.ID,
+		OK:           err == nil,
+		Mode:         mode,
+		Running:      running,
+		ModelInvokes: modelInvokes,
 		Error:        errText,
 	}
 }

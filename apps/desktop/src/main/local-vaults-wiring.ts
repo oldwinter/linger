@@ -173,6 +173,7 @@ export interface DesktopLocalVaultsDeps {
   };
   readonly tray?: {
     setResourceManager?: (bridge: ResourceManagerBridge) => void;
+    setUnifiedGateway?: (bridge: UnifiedGatewayBridge) => void;
     refreshResourceHealth?: () => void;
   };
   readonly optionalPacks?: {
@@ -376,6 +377,7 @@ export function createDesktopLocalVaultsHost(options: {
   const unifiedGateway = new UnifiedGatewayBridge({
     requestDaemon,
   });
+  resourceDeps.tray?.setUnifiedGateway?.(unifiedGateway);
 
   return {
     fileOrganizer,

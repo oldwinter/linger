@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 
 import {
+  GATEWAY_MODE_IPC,
   IPC,
   framelessVoiceIslandInset,
   supportsFramelessVoiceIsland,
@@ -10,6 +11,7 @@ import {
   type DesktopCoreModulesState,
   type DesktopDeepLinkEvent,
   type DesktopDriverInstallState,
+  type DesktopGatewayModeState,
   type DesktopInterfaceMode,
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
@@ -618,7 +620,27 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.unifiedGatewayUpdateConfig, patch),
     rotateKey: () => ipcRenderer.invoke(IPC.unifiedGatewayRotateKey),
     listModels: () => ipcRenderer.invoke(IPC.unifiedGatewayModels),
+    loadModel: (modelId) =>
+      ipcRenderer.invoke(IPC.unifiedGatewayLoadModel, modelId),
+    unloadModel: (modelId) =>
+      ipcRenderer.invoke(IPC.unifiedGatewayUnloadModel, modelId),
     getMetrics: () => ipcRenderer.invoke(IPC.unifiedGatewayMetrics),
+  },
+  gatewayMode: {
+    getState: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.getState),
+    checkBusy: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.checkBusy),
+    enter: (options) => ipcRenderer.invoke(GATEWAY_MODE_IPC.enter, options),
+    exit: (options) => ipcRenderer.invoke(GATEWAY_MODE_IPC.exit, options),
+    onState: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopGatewayModeState,
+      ): void => callback(state);
+      ipcRenderer.on(GATEWAY_MODE_IPC.changedEvent, listener);
+      return () => {
+        ipcRenderer.off(GATEWAY_MODE_IPC.changedEvent, listener);
+      };
+    },
   },
   teachTask: {
     getState: () => ipcRenderer.invoke(TEACH_TASK_IPC.getState),

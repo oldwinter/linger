@@ -25,11 +25,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import {
+  desktopGatewayMode,
   desktopUnifiedGateway,
   type DesktopUnifiedGatewayConfigPatch,
   type DesktopUnifiedGatewayModelEntry,
   type DesktopUnifiedGatewayResult,
   type DesktopUnifiedGatewayStatus,
+  type GatewayModeBusyDetails,
 } from "@/app/desktop-shell";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -70,6 +72,7 @@ export function UnifiedGatewayPage() {
   const queryClient = useQueryClient();
   const airgap = useAirgap();
   const bridge = desktopUnifiedGateway();
+  const gatewayModeBridge = desktopGatewayMode();
 
   const statusQuery = useQuery({
     ...unifiedGatewayStatusQueryOptions(),
@@ -88,6 +91,8 @@ export function UnifiedGatewayPage() {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const [resetKeyOpen, setResetKeyOpen] = useState(false);
+  const [enteringGatewayMode, setEnteringGatewayMode] = useState(false);
+  const [busyConfirmCount, setBusyConfirmCount] = useState<number | null>(null);
   const [revealedSecretState, setRevealedSecretState] = useState<{
     readonly version: string;
     readonly value: string;
@@ -437,6 +442,53 @@ export function UnifiedGatewayPage() {
     configMutation.mutate({ port: parsed });
   }
 
+  function countBusyItems(details?: GatewayModeBusyDetails): number {
+    if (!details) return 1;
+    return Math.max(
+      1,
+      details.activeOperations +
+        details.activeModelInvokes +
+        (details.voiceActive ? 1 : 0) +
+        (details.updateTransitioning ? 1 : 0),
+    );
+  }
+
+  async function handleEnterGatewayMode(force = false) {
+    if (!gatewayModeBridge || enteringGatewayMode) return;
+    setEnteringGatewayMode(true);
+    try {
+      if (!force) {
+        const busy = await gatewayModeBridge.checkBusy();
+        if (!mountedRef.current) return;
+        if (busy.busy) {
+          setBusyConfirmCount(countBusyItems(busy));
+          return;
+        }
+      }
+      const res = await gatewayModeBridge.enter(
+        force ? { force: true } : undefined,
+      );
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        if (res.code === "BUSY_TASKS") {
+          setBusyConfirmCount(countBusyItems(res.busyDetails));
+          return;
+        }
+        setActionError(res.message || t(m.gatewayModeEnterError));
+        return;
+      }
+      setBusyConfirmCount(null);
+    } catch {
+      if (mountedRef.current) {
+        setActionError(t(m.gatewayModeEnterError));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setEnteringGatewayMode(false);
+      }
+    }
+  }
+
   function handleToggleModelExposure(
     model: DesktopUnifiedGatewayModelEntry,
     nextExposed: boolean,
@@ -508,8 +560,9 @@ export function UnifiedGatewayPage() {
   const portDirty =
     portDraft !== null && portDraft.trim() !== String(status.port);
 
+  const baseV1 = status.endpoints.base;
   const localEndpoints = [
-    { id: "base", label: t(m.endpointBaseLabel), url: status.endpoints.base },
+    { id: "base", label: t(m.endpointBaseLabel), url: baseV1 },
     {
       id: "openai",
       label: t(m.endpointOpenAILabel),
@@ -524,6 +577,23 @@ export function UnifiedGatewayPage() {
       id: "anthropic",
       label: t(m.endpointAnthropicLabel),
       url: status.endpoints.anthropicMessages,
+    },
+    {
+      id: "embeddings",
+      label: t(m.endpointEmbeddingsLabel),
+      url: status.endpoints.openaiEmbeddings ?? `${baseV1}/embeddings`,
+    },
+    {
+      id: "transcriptions",
+      label: t(m.endpointTranscriptionsLabel),
+      url:
+        status.endpoints.audioTranscriptions ??
+        `${baseV1}/audio/transcriptions`,
+    },
+    {
+      id: "speech",
+      label: t(m.endpointSpeechLabel),
+      url: status.endpoints.audioSpeech ?? `${baseV1}/audio/speech`,
     },
   ];
 
@@ -629,6 +699,36 @@ export function UnifiedGatewayPage() {
             <Icon className="mt-0.5 shrink-0" icon={Alert02Icon} size={15} />
             <span className="min-w-0 flex-1">{inlineError}</span>
           </div>
+        ) : null}
+
+        {gatewayModeBridge ? (
+          <SettingsCard data-testid="unified-gateway-mode-card" divided={false}>
+            <SettingRow
+              description={t(m.gatewayModeCardDescription)}
+              label={t(m.gatewayModeCardTitle)}
+              leading={
+                <span className="flex size-8 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
+                  <Icon icon={ApiGatewayIcon} size={16} />
+                </span>
+              }
+            >
+              <Button
+                data-testid="unified-gateway-enter-mode-btn"
+                data-voice-risk="confirm"
+                disabled={!status.daemonReachable || enteringGatewayMode}
+                loading={enteringGatewayMode}
+                onClick={() => void handleEnterGatewayMode(false)}
+                size="compact"
+                tone="secondary"
+              >
+                {t(
+                  enteringGatewayMode
+                    ? m.gatewayModeEnteringButton
+                    : m.gatewayModeEnterButton,
+                )}
+              </Button>
+            </SettingRow>
+          </SettingsCard>
         ) : null}
 
         <SettingsSection
@@ -1194,6 +1294,20 @@ export function UnifiedGatewayPage() {
           title={t(m.apiKeyResetDialogTitle)}
         />
       ) : null}
+
+      {busyConfirmCount !== null ? (
+        <ConfirmDialog
+          confirmLabel={t(m.gatewayModeBusyDialogConfirm)}
+          confirmTone="danger"
+          description={t(m.gatewayModeBusyDialogDescription, {
+            count: busyConfirmCount,
+          })}
+          onCancel={() => setBusyConfirmCount(null)}
+          onConfirm={() => void handleEnterGatewayMode(true)}
+          pending={enteringGatewayMode}
+          title={t(m.gatewayModeBusyDialogTitle)}
+        />
+      ) : null}
     </SettingsPage>
   );
 }
@@ -1266,19 +1380,40 @@ function GatewayModelRow({
               size={12}
             />
           </button>
-          <span className="rounded bg-muted/50 px-1.5 py-0.5">
-            {t(m.modelCapabilityChat)}
-          </span>
-          {model.vision ? (
-            <span className="rounded bg-muted/50 px-1.5 py-0.5">
-              {t(m.modelCapabilityVision)}
-            </span>
-          ) : null}
-          {model.reasoning ? (
-            <span className="rounded bg-muted/50 px-1.5 py-0.5">
-              {t(m.modelCapabilityReasoning)}
-            </span>
-          ) : null}
+          {(model.capabilities && model.capabilities.length > 0
+            ? model.capabilities
+            : model.kind === "embedding"
+              ? ["embedding"]
+              : model.kind === "asr"
+                ? ["audio_transcription"]
+                : model.kind === "tts"
+                  ? ["audio_speech"]
+                  : [
+                      "chat",
+                      ...(model.vision ? ["vision"] : []),
+                      ...(model.reasoning ? ["reasoning"] : []),
+                    ]
+          ).map((cap) => {
+            const label =
+              cap === "chat"
+                ? t(m.modelCapabilityChat)
+                : cap === "vision"
+                  ? t(m.modelCapabilityVision)
+                  : cap === "reasoning"
+                    ? t(m.modelCapabilityReasoning)
+                    : cap === "embedding"
+                      ? t(m.modelCapabilityEmbedding)
+                      : cap === "audio_transcription"
+                        ? t(m.modelCapabilityAsr)
+                        : cap === "audio_speech"
+                          ? t(m.modelCapabilityTts)
+                          : cap;
+            return (
+              <span className="rounded bg-muted/50 px-1.5 py-0.5" key={cap}>
+                {label}
+              </span>
+            );
+          })}
           {model.engine ? (
             <span className="rounded bg-muted/50 px-1.5 py-0.5 font-mono uppercase">
               {model.engine}

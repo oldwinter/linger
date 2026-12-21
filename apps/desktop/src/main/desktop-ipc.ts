@@ -3,6 +3,7 @@ import path from "node:path";
 
 import {
   app,
+  clipboard,
   dialog,
   ipcMain,
   safeStorage,
@@ -13,6 +14,7 @@ import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
 
 import {
+  GATEWAY_MODE_IPC,
   IPC,
   type ComputerStatus,
   type DesktopAboutInfo,
@@ -22,6 +24,8 @@ import {
   type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type DesktopVersionInfo,
+  type GatewayConsoleSettings,
+  type GatewayConsoleSettingsPatch,
   type LocalAccountSignIn,
   type WorkspaceGrantView,
 } from "../shared/api.js";
@@ -38,7 +42,10 @@ import {
 import {
   registerAirgapAndCoreModulesIpc,
   subscribeOptionalBusEvents,
+  type DesktopAirgapHost,
 } from "./desktop-ipc-airgap.js";
+import { registerGatewayModeIpcHandlers } from "./desktop-ipc-gateway-mode.js";
+import type { GatewayModeController } from "./gateway-mode-controller.js";
 import { registerWrappedIpc } from "./desktop-ipc-wrapped.js";
 import { registerPointChatDesktopIpc } from "./point-chat/ipc.js";
 import { registerTeachTaskIpc } from "./teach-task/ipc.js";
@@ -101,7 +108,7 @@ import {
   rejectForbiddenKeys,
   sanitizeErrorForRenderer,
 } from "./desktop-ipc-sanitizers.js";
-import { hasControlChars, sameOrigin } from "./navigation.js";
+import { hasControlChars, sameOrigin, SHELL_ORIGIN } from "./navigation.js";
 import { registerOnboardingLxDesktopIpc } from "./onboarding-lx/ipc.js";
 import {
   registerOptionalPacksIpc,
@@ -654,26 +661,75 @@ export class DesktopIpcModule implements Module {
         closedLid: power.closedLid,
       };
     };
+    const isFromMainSpa = (event: IpcMainInvokeEvent): boolean => {
+      const serverUrl = ctx.config.get().serverUrl;
+      const origin = event.senderFrame?.origin;
+      const contents = windows.webContents();
+      return Boolean(
+        serverUrl &&
+        origin &&
+        sameOrigin(origin, serverUrl) &&
+        contents &&
+        !contents.isDestroyed?.() &&
+        contents.mainFrame &&
+        event.sender === contents &&
+        event.senderFrame === contents.mainFrame &&
+        (typeof contents.getURL !== "function" ||
+          sameOrigin(contents.getURL(), serverUrl)),
+      );
+    };
+    const isFromGatewayConsole = (event: IpcMainInvokeEvent): boolean => {
+      const gwContents = windows.gatewayWebContents?.();
+      if (
+        !gwContents ||
+        gwContents.isDestroyed?.() ||
+        !gwContents.mainFrame ||
+        event.sender !== gwContents ||
+        event.senderFrame !== gwContents.mainFrame
+      ) {
+        return false;
+      }
+      const frameOrigin = event.senderFrame?.origin;
+      if (frameOrigin !== SHELL_ORIGIN) return false;
+      const url =
+        typeof gwContents.getURL === "function" ? gwContents.getURL() : "";
+      return (
+        url === `${SHELL_ORIGIN}/gateway.html` ||
+        url === `${SHELL_ORIGIN}/gateway`
+      );
+    };
     const handle = (
       channel: string,
       handler: (...args: unknown[]) => unknown,
     ): void => {
       ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
-        const serverUrl = ctx.config.get().serverUrl;
-        const origin = event.senderFrame?.origin;
-        const contents = windows.webContents();
-        if (
-          !serverUrl ||
-          !origin ||
-          !sameOrigin(origin, serverUrl) ||
-          !contents ||
-          contents.isDestroyed?.() ||
-          !contents.mainFrame ||
-          event.sender !== contents ||
-          event.senderFrame !== contents.mainFrame ||
-          (typeof contents.getURL === "function" &&
-            !sameOrigin(contents.getURL(), serverUrl))
-        ) {
+        if (!isFromMainSpa(event)) {
+          ctx.log.warn("ipc.rejected_origin", { channel });
+          throw new Error("Not allowed");
+        }
+        return handler(...args);
+      });
+      this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
+    };
+    const handleMainOrGateway = (
+      channel: string,
+      handler: (...args: unknown[]) => unknown,
+    ): void => {
+      ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
+        if (!isFromMainSpa(event) && !isFromGatewayConsole(event)) {
+          ctx.log.warn("ipc.rejected_origin", { channel });
+          throw new Error("Not allowed");
+        }
+        return handler(...args);
+      });
+      this.#unsubscribe.push(() => ipcMain.removeHandler(channel));
+    };
+    const handleGatewayOnly = (
+      channel: string,
+      handler: (...args: unknown[]) => unknown,
+    ): void => {
+      ipcMain.handle(channel, (event: IpcMainInvokeEvent, ...args) => {
+        if (!isFromGatewayConsole(event)) {
           ctx.log.warn("ipc.rejected_origin", { channel });
           throw new Error("Not allowed");
         }
@@ -1523,6 +1579,92 @@ export class DesktopIpcModule implements Module {
       return false;
     };
 
+    const sendToGatewayConsole = (
+      channel: string,
+      payload: unknown,
+    ): boolean => {
+      const gwContents = windows.gatewayWebContents?.();
+      if (!gwContents || gwContents.isDestroyed?.()) return false;
+      const url =
+        typeof gwContents.getURL === "function" ? gwContents.getURL() : "";
+      if (
+        url !== `${SHELL_ORIGIN}/gateway.html` &&
+        url !== `${SHELL_ORIGIN}/gateway`
+      ) {
+        return false;
+      }
+      try {
+        gwContents.send(channel, payload);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const sendToWindowAndGateway = (
+      channel: string,
+      payload: unknown,
+    ): boolean => {
+      const sentMain = sendToWindow(channel, payload);
+      const sentGw = sendToGatewayConsole(channel, payload);
+      return sentMain || sentGw;
+    };
+
+    const gatewayModeController = optionalModule<GatewayModeController>(
+      "GatewayModeController",
+    );
+    const airgapModule = optionalModule<DesktopAirgapHost>("AirgapController");
+    const getConsoleSettings = async (): Promise<GatewayConsoleSettings> => {
+      const cfg = ctx.config.get();
+      const current = await bundleStore?.readCurrent().catch(() => undefined);
+      const shellVersion =
+        this.#shellVersion ??
+        (typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0");
+      const airgapState = airgapModule?.getState();
+      const gwStatus = await this.#localVaultsHost?.unifiedGateway
+        ?.getStatus()
+        .catch(() => undefined);
+      const lang = language.current();
+      return {
+        theme: cfg.gatewayConsole?.theme ?? "system",
+        language: lang === "zh-CN" ? "zh-CN" : "en",
+        autoStartGateway: cfg.gatewayConsole?.autoStartGateway ?? true,
+        idleUnloadTtlSec: gwStatus?.idleUnloadTtlSec ?? 0,
+        airgapEnabled: airgapState?.enabled ?? false,
+        airgapBlockedCount: airgapState?.blockedCount ?? 0,
+        appVersion: current?.appVersion ?? shellVersion,
+        platform: process.platform,
+      };
+    };
+    const updateConsoleSettings = async (
+      patch: GatewayConsoleSettingsPatch,
+    ): Promise<GatewayConsoleSettings> => {
+      const prev = ctx.config.get().gatewayConsole ?? {
+        autoStartGateway: true,
+        theme: "system" as const,
+      };
+      if (patch.theme !== undefined || patch.autoStartGateway !== undefined) {
+        ctx.config.update({
+          gatewayConsole: {
+            autoStartGateway:
+              patch.autoStartGateway ?? prev.autoStartGateway ?? true,
+            theme: patch.theme ?? prev.theme ?? "system",
+          },
+        });
+      }
+      if (patch.theme !== undefined) {
+        applyShellTheme(patch.theme === "black" ? "dark" : patch.theme);
+      }
+      if (patch.language !== undefined) {
+        language.choose(patch.language);
+      }
+      if (patch.idleUnloadTtlSec !== undefined) {
+        await this.#localVaultsHost?.unifiedGateway?.updateConfig({
+          idleUnloadTtlSec: patch.idleUnloadTtlSec,
+        });
+      }
+      return getConsoleSettings();
+    };
+
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");
       handleMainFrame(IPC.imessageStatus, () => imessage.refresh());
@@ -1582,7 +1724,43 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
-      ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
+      ...registerAirgapAndCoreModulesIpc(
+        ctx,
+        handleMainFrame,
+        sendToWindow,
+        handleMainOrGateway,
+        sendToWindowAndGateway,
+      ),
+      registerGatewayModeIpcHandlers({
+        handleMainOrGateway,
+        handleGatewayOnly,
+        rejectForbiddenKeys,
+        controller: gatewayModeController,
+        unifiedGateway: this.#localVaultsHost?.unifiedGateway,
+        getConsoleSettings,
+        updateConsoleSettings,
+        copyClipboard: (text) => {
+          try {
+            void clipboard.writeText(text);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        saveDiagnostics: async () => {
+          await diagnostics.save();
+        },
+      }),
+      ...(gatewayModeController
+        ? [
+            ctx.bus.on("gateway-mode.changed", () =>
+              sendToWindowAndGateway(
+                GATEWAY_MODE_IPC.changedEvent,
+                gatewayModeController.getState(),
+              ),
+            ),
+          ]
+        : []),
       ...(() => {
         registerWrappedIpc(handleMainFrame, () => app.getPath("userData"));
         return [];
@@ -1635,6 +1813,7 @@ export class DesktopIpcModule implements Module {
         this.#localVaultsHost,
         () => windows.webContents(),
         () => safeStorage,
+        handleMainOrGateway,
       ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),

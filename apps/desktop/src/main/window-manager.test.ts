@@ -291,6 +291,9 @@ vi.mock("../shell/offline.html", () => ({
 vi.mock("../shell/titlebar.html", () => ({
   default: '<html lang="en"><script>/* titlebar */</script></html>',
 }));
+vi.mock("../shell/gateway.html", () => ({
+  default: '<html lang="en"><script>/* gateway */</script></html>',
+}));
 vi.mock("../shell/messages.html", () => ({
   default: "<script>/* messages */</script>",
 }));

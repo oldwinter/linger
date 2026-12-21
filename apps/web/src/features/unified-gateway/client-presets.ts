@@ -35,6 +35,9 @@ export interface GatewayPresetCopy {
   readonly curlChatComment: string;
   readonly curlResponsesComment: string;
   readonly curlAnthropicComment: string;
+  readonly curlEmbeddingsComment: string;
+  readonly curlTranscriptionsComment: string;
+  readonly curlSpeechComment: string;
 }
 
 export interface GatewayPresetParams {
@@ -66,6 +69,9 @@ const DEFAULT_COPY: GatewayPresetCopy = {
   curlChatComment: "OpenAI Chat Completions",
   curlResponsesComment: "OpenAI Responses",
   curlAnthropicComment: "Anthropic Messages",
+  curlEmbeddingsComment: "OpenAI Embeddings",
+  curlTranscriptionsComment: "Audio Transcriptions (ASR)",
+  curlSpeechComment: "Audio Speech (TTS)",
 };
 
 export function buildGatewayClientPresets(
@@ -202,6 +208,25 @@ export function buildGatewayClientPresets(
         `  -H "anthropic-version: 2023-06-01" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -d '{"model":"${model}","max_tokens":256,"messages":[{"role":"user","content":"Hi"}]}'`,
+        ``,
+        `# ${copy.curlEmbeddingsComment}`,
+        `curl -s "${baseV1}/embeddings" \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        `  -H "Content-Type: application/json" \\`,
+        `  -d '{"model":"your-embedding-model","input":["Hello from LingerX"]}'`,
+        ``,
+        `# ${copy.curlTranscriptionsComment}`,
+        `curl -s "${baseV1}/audio/transcriptions" \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        `  -F "model=your-asr-model" \\`,
+        `  -F "file=@sample.wav"`,
+        ``,
+        `# ${copy.curlSpeechComment}`,
+        `curl -s "${baseV1}/audio/speech" \\`,
+        `  -H "Authorization: Bearer ${key}" \\`,
+        `  -H "Content-Type: application/json" \\`,
+        `  -d '{"model":"your-tts-model","input":"Hello from LingerX","response_format":"wav"}' \\`,
+        `  --output speech.wav`,
       ].join("\n"),
     },
   ];

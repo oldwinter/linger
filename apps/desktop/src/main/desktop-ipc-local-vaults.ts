@@ -99,6 +99,10 @@ export function registerLocalVaultsIpcHandlers(
   host: DesktopLocalVaultsIpcHost | undefined,
   getWebContents?: () => unknown,
   getSafeStorage?: () => SafeStorageBackend,
+  handleMainOrGateway: (
+    channel: string,
+    handler: (...args: unknown[]) => unknown,
+  ) => void = handleMainFrame,
 ): () => void {
   if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;
@@ -217,12 +221,12 @@ export function registerLocalVaultsIpcHandlers(
     getWebContents,
   );
   const disposeResources = registerResourceManagerIpcHandlers(
-    handleMainFrame,
+    handleMainOrGateway,
     rejectForbiddenKeys,
     host.resourceManager,
   );
   const disposeUnifiedGateway = registerUnifiedGatewayIpcHandlers(
-    handleMainFrame,
+    handleMainOrGateway,
     rejectForbiddenKeys,
     host.unifiedGateway,
   );

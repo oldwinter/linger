@@ -19,6 +19,7 @@ import {
   DEFAULT_QUICK_NOTE_ACCELERATOR,
   DEFAULT_QUICK_PANEL_ACCELERATOR,
   IPC,
+  type DesktopAppMode,
   type DesktopInterfaceMode,
 } from "../shared/api.js";
 import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
@@ -40,6 +41,7 @@ import type { LanguageModule } from "./language.js";
 import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import type { AirgapController } from "./airgap-controller.js";
 import type { CoreModulesController } from "./core-modules-controller.js";
+import type { GatewayModeController } from "./gateway-mode-controller.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { PinnedCardsModule } from "./pinned-cards.js";
@@ -52,6 +54,7 @@ import type { PointChatController } from "./point-chat/controller.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { ResourceManagerBridge } from "./resource-manager.js";
+import type { UnifiedGatewayBridge } from "./unified-gateway.js";
 import type { SetupWindowModule } from "./setup-window.js";
 import type { StatusModule, StatusTone } from "./status.js";
 import {
@@ -208,6 +211,15 @@ export class TrayModule implements Module, DesktopTrayHost {
   readonly #menuIcons = new Map<string, NativeImage | null>();
   #computerUseBadge: NativeImage | undefined;
   #resourceManager: ResourceManagerBridge | undefined;
+  #unifiedGateway: UnifiedGatewayBridge | undefined;
+  #cachedGatewayStatus:
+    | {
+        readonly running: boolean;
+        readonly port: number;
+        readonly baseUrl: string;
+        readonly loadedModelCount: number;
+      }
+    | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: TrayOptions) {
@@ -216,6 +228,10 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   setResourceManager(bridge: ResourceManagerBridge): void {
     this.#resourceManager = bridge;
+  }
+
+  setUnifiedGateway(bridge: UnifiedGatewayBridge): void {
+    this.#unifiedGateway = bridge;
   }
 
   refreshResourceHealth(): void {
@@ -283,6 +299,9 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("airgap.changed", () => this.#refresh()),
       ctx.bus.on("core-modules.changed", () => this.#refresh()),
+      ctx.bus.on("gateway-mode.changed", () => {
+        void this.#refreshGatewayStatus().finally(() => this.#refresh());
+      }),
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("pocket-handoff.updated", () => this.#refresh()),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
@@ -400,6 +419,29 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#frame = 0;
   }
 
+  #appMode(): DesktopAppMode {
+    const controller = this.#optional<GatewayModeController>(
+      "GatewayModeController",
+    );
+    if (controller) return controller.getState().appMode;
+    return this.#ctx?.config.get().appMode ?? "full";
+  }
+
+  async #refreshGatewayStatus(): Promise<void> {
+    if (!this.#unifiedGateway) return;
+    try {
+      const s = await this.#unifiedGateway.getStatus();
+      this.#cachedGatewayStatus = {
+        running: s.running,
+        port: s.boundPort ?? s.port,
+        baseUrl: s.baseUrl,
+        loadedModelCount: s.loadedModelCount,
+      };
+    } catch {
+      // Best-effort status cache for tray rendering.
+    }
+  }
+
   // Shows the compact dual Needs You / Running count beside the macOS menu bar icon.
   #applyTitle(): void {
     const tray = this.#activeTray();
@@ -408,6 +450,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     const title = trayTitle({
       status: this.#status(),
       activity: this.#activity(),
+      appMode: this.#appMode(),
     });
     if (title === this.#lastTitle) return;
     this.#lastTitle = title;
@@ -427,6 +470,10 @@ export class TrayModule implements Module, DesktopTrayHost {
         activity: this.#activity(),
         computerUseApps: this.#computerUseApps(),
         unreadCount: this.#unreadCount,
+        appMode: this.#appMode(),
+        ...(this.#cachedGatewayStatus
+          ? { gatewayStatus: this.#cachedGatewayStatus }
+          : {}),
       },
       this.#t,
     );
@@ -677,6 +724,10 @@ export class TrayModule implements Module, DesktopTrayHost {
         ...(this.#resourceManager?.getCachedHealth()
           ? { resourceHealth: this.#resourceManager.getCachedHealth() }
           : {}),
+        appMode: this.#appMode(),
+        ...(this.#cachedGatewayStatus
+          ? { gatewayStatus: this.#cachedGatewayStatus }
+          : {}),
       },
       this.#t,
     );
@@ -692,6 +743,10 @@ export class TrayModule implements Module, DesktopTrayHost {
     const menu = Menu.buildFromTemplate(items.map((item) => this.#item(item)));
     if (typeof menu?.on === "function") {
       menu.on("menu-will-show", () => {
+        if (this.#appMode() === "gateway") {
+          void this.#refreshGatewayStatus().then(() => this.#refresh());
+          return;
+        }
         void this.#optional<PocketHandoffModule>("PocketHandoff")
           ?.refreshIfStale?.(MENU_SHOW_STALE_MS)
           .catch(() => undefined);
@@ -811,13 +866,60 @@ export class TrayModule implements Module, DesktopTrayHost {
   }
 
   #setInterfaceMode(mode: DesktopInterfaceMode | undefined): void {
-    if (!mode || this.#interfaceMode === null) return;
+    if (!mode) return;
+    if (this.#appMode() === "gateway") {
+      const controller = this.#optional<GatewayModeController>(
+        "GatewayModeController",
+      );
+      if (controller) {
+        void controller.exit({ preferredInterfaceMode: mode });
+      }
+      return;
+    }
+    if (this.#interfaceMode === null) return;
     const windows = this.#optional<WindowManagerModule>("WindowManager");
     const contents = windows?.webContents?.();
     if (!contents || contents.isDestroyed?.()) return;
     contents.send(IPC.interfaceModeSetEvent, mode);
     this.#interfaceMode = mode;
     this.#refresh();
+  }
+
+  async #enterGatewayModeFromTray(): Promise<void> {
+    const controller = this.#optional<GatewayModeController>(
+      "GatewayModeController",
+    );
+    if (!controller) return;
+    const busy = controller.checkBusy();
+    if (busy.busy) {
+      const count = Math.max(
+        1,
+        busy.activeOperations +
+          busy.activeModelInvokes +
+          (busy.voiceActive ? 1 : 0) +
+          (busy.updateTransitioning ? 1 : 0),
+      );
+      const win =
+        this.#optional<WindowManagerModule>("WindowManager")?.window();
+      const confirmOptions = {
+        type: "warning" as const,
+        buttons: [
+          this.#t(trayMessages.gatewayModeBusyConfirm),
+          this.#t(trayMessages.gatewayModeBusyCancel),
+        ],
+        defaultId: 1,
+        cancelId: 1,
+        message: this.#t(trayMessages.gatewayModeBusyTitle),
+        detail: this.#t(trayMessages.gatewayModeBusyDetail, { count }),
+      };
+      const { response } = await (win && !win.isDestroyed() && win.isVisible()
+        ? dialog.showMessageBox(win, confirmOptions)
+        : dialog.showMessageBox(confirmOptions));
+      if (response !== 0) return;
+      await controller.enter({ force: true });
+      return;
+    }
+    await controller.enter();
   }
 
   #notify(title: string, body: string): void {
@@ -983,6 +1085,46 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "set-interface-mode":
         this.#setInterfaceMode(item.interfaceMode);
         break;
+      case "enter-gateway-mode":
+        void this.#enterGatewayModeFromTray();
+        break;
+      case "exit-gateway-mode": {
+        const controller = this.#optional<GatewayModeController>(
+          "GatewayModeController",
+        );
+        if (controller) void controller.exit();
+        break;
+      }
+      case "open-gateway-console":
+        this.#optional<WindowManagerModule>(
+          "WindowManager",
+        )?.showGatewayConsole();
+        break;
+      case "start-unified-gateway":
+        void this.#unifiedGateway
+          ?.start()
+          .then(() => this.#refreshGatewayStatus())
+          .finally(() => this.#refresh());
+        break;
+      case "stop-unified-gateway":
+        void this.#unifiedGateway
+          ?.stop()
+          .then(() => this.#refreshGatewayStatus())
+          .finally(() => this.#refresh());
+        break;
+      case "copy-gateway-base-url": {
+        const url =
+          this.#cachedGatewayStatus?.baseUrl ?? "http://127.0.0.1:23333/v1";
+        const write =
+          this.#options.writeClipboard ??
+          ((value: string) => clipboard.writeText(value));
+        write(url);
+        this.#notify(
+          this.#t(trayMessages.gatewayBaseUrlCopiedTitle),
+          this.#t(trayMessages.gatewayBaseUrlCopiedBody, { url }),
+        );
+        break;
+      }
       case "stop-computer-use-app":
         if (item.app)
           ctx

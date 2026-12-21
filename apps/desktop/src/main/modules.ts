@@ -61,6 +61,7 @@ export interface BusEvents {
   "diagnostics.changed": [];
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];
+  "gateway-mode.changed": [];
   "grants.changed": [];
   "hud-island.changed": [];
   // Active account interface mode ("simple" | "expert") synced from the main window.

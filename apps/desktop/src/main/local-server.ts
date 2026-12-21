@@ -531,6 +531,10 @@ export interface LocalModelsDegradedStatus {
 }
 
 export interface LocalServerOptions extends DeferredSourceUpgradeOptions {
+  // When returning true at startup (for example machine-level Gateway Mode),
+  // skips automatic background service resume so PostgreSQL/TeamHub/Node/Web
+  // do not launch on cold boot.
+  readonly skipAutoResume?: () => boolean;
   // The default LINGER_HOME of the installer.
   // The desktop keeps its Node runtime and its record here wherever the
   // installation goes.
@@ -1002,6 +1006,7 @@ export class LocalServerModule implements Module {
     if (record) this.#home = record.home;
     const config = ctx.config.get();
     const resumes =
+      !this.#options.skipAutoResume?.() &&
       !!record &&
       config.serverUrl !== undefined &&
       sameOrigin(config.serverUrl, record.origin) &&
@@ -1347,6 +1352,45 @@ export class LocalServerModule implements Module {
         : {}),
       duration_ms: Date.now() - startedAt,
     });
+  }
+
+  // Stops local backend services (`web`, `node-services`, `teamhub`, `livekit`,
+  // `rustxng`, `postgres`) via the verified `--stop --skip-localmodels` path
+  // when entering Gateway Mode while preserving loaded local model engines and
+  // persisted installation records.
+  async stopLocalServicesForGatewayMode(options?: {
+    readonly timeoutMs?: number;
+  }): Promise<void> {
+    const startedAt = Date.now();
+    const totalWaitMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(0, Math.round(options.timeoutMs))
+        : 20_000;
+    const resumeWaitMs = Math.min(
+      RESUME_ABORT_WAIT_MS,
+      Math.floor(totalWaitMs / 4),
+    );
+    this.#cancelBackgroundReconcile();
+    void this.#cancelBackgroundLocalmodelsTool();
+    await this.#waitForInFlightResume(resumeWaitMs);
+    this.#failedQuitLocalModelsHomes.clear();
+    const serviceWaitMs = Math.max(
+      1_000,
+      totalWaitMs - (Date.now() - startedAt),
+    );
+    await this.#stopLocalServices(undefined, serviceWaitMs);
+    this.#origin = undefined;
+    this.#set("idle", "");
+  }
+
+  // Resumes the persisted local backend stack (`postgres` -> `teamhub` ->
+  // `node-services` -> `web`) when exiting Gateway Mode back to Full Mode
+  // without interrupting Unified Gateway or loaded local model engines.
+  async resumeLocalServicesFromGatewayMode(): Promise<boolean> {
+    const record = await this.#readRecord();
+    if (!record) return false;
+    await this.#resume(record, this.#abort.signal);
+    return true;
   }
 
   // Runs after `ModuleHost.stop("quit")` completes so ComputerDaemon and
