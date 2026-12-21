@@ -8,18 +8,21 @@ import {
   sanitizeSourceDiagnosticDetail,
 } from "./source-diagnostic-model";
 
+const ISTANBUL = "\u0130stanbul";
+
 describe("source-diagnostic-model", () => {
   describe("classifySourceDiagnosticReason", () => {
     it.each([
       "HTTP 401 Unauthorized: Bad credentials",
+      "HTTP 401 error",
       "HTTP/2 401",
       "status=401",
       "status_code=401",
       "statusCode: 403",
       "http_status: 401",
       "status=403 Forbidden: Resource not accessible by integration",
+      "returned status 401",
       "request returned 401 (invalid_token)",
-      "returned 401",
       "auth_expired",
       "reauth_required",
       "authentication_required",
@@ -30,12 +33,14 @@ describe("source-diagnostic-model", () => {
       "connection status is revoked",
       "insufficient_scope for repository read",
       "not authorized to read repository",
+      "no HTTP 503 error, bad credentials",
     ])("classifies explicit auth/credential failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("auth_credential");
     });
 
     it.each([
       "HTTP 500 Internal Server Error (outbound_circuit_open)",
+      "HTTP 503 error",
       "outbound_circuit_open: connector circuit open after consecutive upstream 5xx responses",
       "HTTP 502 Bad Gateway",
       "HTTP/1.1 503 Service Unavailable",
@@ -46,13 +51,19 @@ describe("source-diagnostic-model", () => {
       "http_status: 500",
       "status=504",
       "returned 500: outbound_circuit_open",
-      "upstream returned 500",
+      "upstream returned HTTP 500",
+      "dial tcp: i/o timeout",
+      "read tcp 10.0.0.1:443: i/o timeout",
+      "could not connect: dial tcp: i/o timeout",
+      "Client.Timeout exceeded while awaiting headers",
       "request timed out after 30s (ETIMEDOUT)",
       "connect ECONNREFUSED 127.0.0.1:443",
       "network error: socket hang up",
       "context deadline exceeded",
       "gateway timeout",
       "timeout",
+      "(no timeout occurred) HTTP 503 error",
+      "no HTTP 401.5 or 500,000 encountered. HTTP 503 error",
     ])("classifies explicit transient service failure: %s", (reason) => {
       expect(classifySourceDiagnosticReason(reason)).toBe("transient_service");
     });
@@ -65,29 +76,44 @@ describe("source-diagnostic-model", () => {
       "PR #401 could not be parsed",
       "issue ENG-403 missing required field",
       "took 502ms to evaluate rule",
-      // Codex Round 1 counter-examples: non-HTTP counts, durations, and negated prose.
+      // Codex Round 1 & Round 2 counter-examples: bare counts, decimals, thousands, and negated clauses.
       "query returned 401 records",
       "returned 401 ms",
+      "returned 401.5 ms",
       "returned 500 rows",
+      "returned 500,000 records",
       "returned 503 items",
       "query returned 401",
+      "HTTP 401.5",
+      "status=500,000",
+      "status=1401",
+      "status=4010",
+      "status=0.503",
+      "status=1,500",
+      "no HTTP 401 Unauthorized encountered",
+      "without HTTP 503 error",
       "no timeout occurred",
       "no   timeout occurred",
+      "no i/o timeout",
       "without timeout",
       "not unauthorized",
       "no rate limit hit",
       "not temporarily unavailable",
       "non-timeout parser failure",
+      "no (HTTP 401) error encountered",
       "client timeout=30s, unexpected response schema",
       "webhook endpoint is disabled",
       "connected source was removed or disconnected",
       "connection status is error",
       // Conflicting signals must fall back honestly to unknown.
+      "HTTP 500 error after HTTP 401",
+      "HTTP 503 error: bad credentials",
+      "HTTP 401 error, outbound_circuit_open",
       "HTTP 401 Unauthorized after HTTP 503 Service Unavailable",
       "HTTP 403 API rate limit exceeded",
       "status_code=401 and outbound_circuit_open",
     ])(
-      "falls back honestly to unknown on insufficient, negated, non-HTTP count, or conflicting evidence: %s",
+      "falls back honestly to unknown on insufficient, negated, decimal/count, or conflicting evidence: %s",
       (reason) => {
         expect(classifySourceDiagnosticReason(reason)).toBe("unknown");
       },
@@ -136,7 +162,7 @@ describe("source-diagnostic-model", () => {
       expect(sanitized).not.toContain("]]");
     });
 
-    it("redacts both head-truncated and tail-truncated PEM blocks", () => {
+    it("redacts head-truncated, tail-truncated, and Unicode-preceded PEM blocks without offset drift", () => {
       const tailTruncated =
         "error: -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
       expect(sanitizeSourceDiagnosticDetail(tailTruncated)).toBe(
@@ -146,6 +172,11 @@ describe("source-diagnostic-model", () => {
       const headTruncated =
         "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nABCD12345678\n-----END RSA PRIVATE KEY-----";
       expect(sanitizeSourceDiagnosticDetail(headTruncated)).toBe("[REDACTED]");
+
+      const unicodePrefixed = `source "${ISTANBUL}" failed: -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----`;
+      expect(sanitizeSourceDiagnosticDetail(unicodePrefixed)).toBe(
+        `source "${ISTANBUL}" failed: [REDACTED]`,
+      );
     });
 
     it("preserves non-secret diagnostic prose and error status words", () => {
@@ -177,6 +208,7 @@ describe("source-diagnostic-model", () => {
         "-----BEGIN ".repeat(2_000),
         `${"A".repeat(64)}\n`.repeat(320),
         `source "${"x".repeat(20_000)}`,
+        `no ${"word ".repeat(4_000)}`,
       ];
 
       const startMs = performance.now();
@@ -204,12 +236,12 @@ describe("source-diagnostic-model", () => {
       });
 
       const returnedAuth = parseAutomationSourceDiagnostic(
-        'source "github" failed: returned 401',
+        'source "github" failed: returned status 401',
       );
       expect(returnedAuth).toEqual({
         kind: "auth_credential",
         sourceName: "GitHub",
-        sanitizedDetail: 'source "github" failed: returned 401',
+        sanitizedDetail: 'source "github" failed: returned status 401',
       });
 
       const transient = parseAutomationSourceDiagnostic(
@@ -223,13 +255,13 @@ describe("source-diagnostic-model", () => {
       });
 
       const returnedTransient = parseAutomationSourceDiagnostic(
-        'source "github" failed: returned 500: outbound_circuit_open',
+        'source "github" failed: returned HTTP 500: outbound_circuit_open',
       );
       expect(returnedTransient).toEqual({
         kind: "transient_service",
         sourceName: "GitHub",
         sanitizedDetail:
-          'source "github" failed: returned 500: outbound_circuit_open',
+          'source "github" failed: returned HTTP 500: outbound_circuit_open',
       });
 
       // Custom source names keep original casing and do not trigger false
@@ -242,6 +274,26 @@ describe("source-diagnostic-model", () => {
         sourceName: "Auth-Gateway",
         sanitizedDetail:
           'source "Auth-Gateway" failed: unexpected payload shape',
+      });
+    });
+
+    it("preserves Unicode source labels whose lowercase form expands UTF-16 length", () => {
+      const istanbul = parseAutomationSourceDiagnostic(
+        `source "${ISTANBUL}" failed: HTTP 500`,
+      );
+      expect(istanbul).toEqual({
+        kind: "transient_service",
+        sourceName: ISTANBUL,
+        sanitizedDetail: `source "${ISTANBUL}" failed: HTTP 500`,
+      });
+
+      const istanbulDelimiterless = parseAutomationSourceDiagnostic(
+        `source "${ISTANBUL}" unavailable`,
+      );
+      expect(istanbulDelimiterless).toEqual({
+        kind: "unknown",
+        sourceName: ISTANBUL,
+        sanitizedDetail: `source "${ISTANBUL}" unavailable`,
       });
     });
 

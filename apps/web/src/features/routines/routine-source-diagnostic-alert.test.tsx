@@ -506,6 +506,96 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
         created_at: "2026-12-01T00:00:00Z",
         updated_at: "2026-12-22T01:47:00Z",
       },
+      {
+        id: "rt-conflict-503-creds",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Conflicting 503 Credentials",
+        instruction: "Watch upstream",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:48:00Z",
+        last_fire_detail: "HTTP 503 error: bad credentials",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:48:00Z",
+      },
+      {
+        id: "rt-conflict-401-circuit",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Conflicting 401 Circuit",
+        instruction: "Watch upstream",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:49:00Z",
+        last_fire_detail: "HTTP 401 error, outbound_circuit_open",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:49:00Z",
+      },
+      {
+        id: "rt-decimal-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Decimal Latency Check",
+        instruction: "Watch latency",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:50:00Z",
+        last_fire_detail: "returned 401.5 ms",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:50:00Z",
+      },
+      {
+        id: "rt-negated-401",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Negated 401 Check",
+        instruction: "Watch status",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:51:00Z",
+        last_fire_detail: "no HTTP 401 Unauthorized encountered",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:51:00Z",
+      },
+      {
+        id: "rt-io-timeout",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Socket Timeout Watch",
+        instruction: "Watch endpoint",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:52:00Z",
+        last_fire_detail: "dial tcp: i/o timeout",
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:52:00Z",
+      },
+      {
+        id: "rt-unicode-istanbul",
+        room_id: ROOM_ID,
+        created_by_actor_id: "actor-human",
+        name: "Unicode Source Watch",
+        instruction: "Watch regional endpoint",
+        cadence: { kind: "daily", timezone: "UTC", hour: 8, minute: 0 },
+        last_fire_status: "failed_missing_source",
+        last_fire_at: "2026-12-22T01:53:00Z",
+        last_fire_detail: 'source "\u0130stanbul" failed: HTTP 500',
+        enabled: true,
+        revision: 1,
+        created_at: "2026-12-01T00:00:00Z",
+        updated_at: "2026-12-22T01:53:00Z",
+      },
     ]);
 
     const countAlert = await screen.findByTestId(
@@ -534,6 +624,65 @@ describe("Global Automations source disconnect diagnostics (#1986)", () => {
       "transient_service",
     );
     expect(statusCode503Alert.textContent).toContain(zhDiag.categoryTransient);
+
+    const conflict503CredsAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-conflict-503-creds",
+    );
+    expect(conflict503CredsAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(conflict503CredsAlert.textContent).toContain(zhDiag.categoryUnknown);
+    expect(conflict503CredsAlert.textContent).not.toContain(
+      zhDiag.summaryAuthGeneric,
+    );
+
+    const conflict401CircuitAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-conflict-401-circuit",
+    );
+    expect(conflict401CircuitAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "unknown",
+    );
+    expect(conflict401CircuitAlert.textContent).toContain(
+      zhDiag.categoryUnknown,
+    );
+    expect(conflict401CircuitAlert.textContent).not.toContain(
+      zhDiag.summaryTransientGeneric,
+    );
+
+    const decimal401Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-decimal-401",
+    );
+    expect(decimal401Alert).toHaveAttribute("data-diagnostic-kind", "unknown");
+
+    const negated401Alert = screen.getByTestId(
+      "global-routine-missing-source-rt-negated-401",
+    );
+    expect(negated401Alert).toHaveAttribute("data-diagnostic-kind", "unknown");
+
+    const ioTimeoutAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-io-timeout",
+    );
+    expect(ioTimeoutAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(ioTimeoutAlert.textContent).toContain(zhDiag.categoryTransient);
+
+    const unicodeAlert = screen.getByTestId(
+      "global-routine-missing-source-rt-unicode-istanbul",
+    );
+    expect(unicodeAlert).toHaveAttribute(
+      "data-diagnostic-kind",
+      "transient_service",
+    );
+    expect(unicodeAlert.textContent).toContain(
+      zhDiag.sourceBadge.replace("{source}", "\u0130stanbul"),
+    );
+    expect(unicodeAlert.textContent).toContain(
+      zhDiag.summaryTransientWithSource.replace("{source}", "\u0130stanbul"),
+    );
   });
 
   it("skips sanitization on collapsed healthy rows and parses missing-source diagnostics only once per row", async () => {

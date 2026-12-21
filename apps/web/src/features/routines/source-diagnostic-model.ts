@@ -37,11 +37,11 @@ const WINDOWS_UNC_PATH_RE =
 const PEM_BEGIN_PREFIX = "-----begin ";
 const PEM_END_PREFIX = "-----end ";
 const PEM_PRIVATE_KEY_HEADER_RE =
-  /^-----begin [a-z0-9 -]{0,40}private key(?: block)?-----/u;
+  /^-----begin [a-z0-9 -]{0,40}private key(?: block)?-----/iu;
 const PEM_PRIVATE_KEY_END_RE =
-  /^-----end [a-z0-9 -]{0,40}private key(?: block)?-----/u;
+  /^-----end [a-z0-9 -]{0,40}private key(?: block)?-----/iu;
 const PEM_END_LINE_RE =
-  /^[ \t]*-----end [a-z0-9 -]{0,40}private key(?: block)?-----[ \t]*\r?$/u;
+  /^[ \t]*-----end [a-z0-9 -]{0,40}private key(?: block)?-----[ \t]*\r?$/iu;
 const PEM_BASE64_LINE_RE = /^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?$/u;
 
 const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
@@ -99,99 +99,60 @@ const EXTRA_SOURCE_NAMES: Readonly<Record<string, string>> = {
   wechat: "WeChat",
 };
 
-// Space-normalized negation guard: blocks negated prose such as "no timeout occurred",
-// "without timeout", "not unauthorized", and "non-timeout" without touching genuine
-// positive fault signals.
-const NEGATION_GUARD =
-  "(?<!\\b(?:no|not|without|never|neither|nor|zero) )(?<!\\b(?:was|were|did|is|are|has|have)n't )(?<!\\bnon-)";
+// Strict numeric boundaries prevent splitting decimals (401.5), thousands
+// separators (500,000), or larger numbers/identifiers (1401, 4010, 401ms).
+const STATUS_CODE_LEFT = "(?<![\\dA-Za-z_.,])";
+const STATUS_CODE_RIGHT = "(?![\\dA-Za-z_]|[.,]\\d)";
 
-const NON_STATUS_UNIT_GUARD =
-  "(?! *(?:ms|s|sec|secs|seconds|minutes|min|bytes|kb|mb|gb|records?|rows?|items?|results?|entries|lines?|pages?|files?|users?|issues?|prs?|commits?|events?|messages?|errors?|warnings?|failures?|retries|attempts?)\\b)";
-
-const NON_HTTP_RETURNED_SUBJECT_GUARD =
-  "(?<!\\b(?:query|search|sql|select|db|count|latency|duration) )";
-
-const RETURNED_CLAUSE_END_GUARD = "(?= *(?:$|[.,;:!?)\\]\\u2014(\\[]))";
+const HYPHENATED_NON_PREFIX_RE = /\bnon-[A-Za-z0-9_-]+\b/giu;
+const NEGATION_LEAD_RE =
+  /\b(?:no|not|without|never|neither|nor|zero|wasn't|weren't|didn't|isn't|aren't|haven't|hasn't)\b/giu;
+const POSITIVE_AUTH_NEGATION_FOLLOW_RE = /^ (?:authorized|authenticated)\b/iu;
 
 const AUTH_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   new RegExp(
-    `${NEGATION_GUARD}\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *(?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *${STATUS_CODE_LEFT}(?:401|403)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
   new RegExp(
-    `${NEGATION_GUARD}\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *(?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *${STATUS_CODE_LEFT}(?:401|403)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
   new RegExp(
-    `${NEGATION_GUARD}\\b(?:http )?status(?: code)? (?:401|403)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\b(?:http )?status(?: code)? ${STATUS_CODE_LEFT}(?:401|403)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
-  new RegExp(
-    `${NEGATION_GUARD}${NON_HTTP_RETURNED_SUBJECT_GUARD}\\breturned (?:401|403)${RETURNED_CLAUSE_END_GUARD}`,
-    "iu",
-  ),
-  new RegExp(`${NEGATION_GUARD}\\b(?:401 unauthorized|403 forbidden)\\b`, "iu"),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:auth_expired|auth_failed|authentication_required|authentication_failed|reauth_required|reauthorization_required|needs_reauth|unauthorized|unauthenticated|invalid_token|token_expired|expired_token|revoked_token|token_revoked|invalid_grant|invalid_credentials|bad_credentials|invalid_api_key|missing_api_key|expired_api_key|access_denied|permission_denied|insufficient_scope|insufficient_permissions|oauth_expired|oauth_revoked|credential_revoked|credential_expired|credentials_expired|connection_expired|connection_revoked)\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)(?: *[:=] *| )(?:has )?(?:expired|revoked|invalid|missing|rejected|denied)\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:expired|revoked|invalid|missing) (?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)\\b`,
-    "iu",
-  ),
-  new RegExp(`${NEGATION_GUARD}\\bbad credentials\\b`, "iu"),
-  /(?<!\bnot )\bnot (?:authorized|authenticated)\b/iu,
-  new RegExp(
-    `${NEGATION_GUARD}\\brequires? (?:re-?auth(?:orization|entication)?|authentication)\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:connection|channel) status is (?:expired|revoked|unauthorized|needs_reauth)\\b`,
-    "iu",
-  ),
+  new RegExp(`${STATUS_CODE_LEFT}(?:401 unauthorized|403 forbidden)\\b`, "iu"),
+  /\b(?:auth_expired|auth_failed|authentication_required|authentication_failed|reauth_required|reauthorization_required|needs_reauth|unauthorized|unauthenticated|invalid_token|token_expired|expired_token|revoked_token|token_revoked|invalid_grant|invalid_credentials|bad_credentials|invalid_api_key|missing_api_key|expired_api_key|access_denied|permission_denied|insufficient_scope|insufficient_permissions|oauth_expired|oauth_revoked|credential_revoked|credential_expired|credentials_expired|connection_expired|connection_revoked)\b/iu,
+  /\b(?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)(?: *[:=] *| )(?:has )?(?:expired|revoked|invalid|missing|rejected|denied)\b/iu,
+  /\b(?:expired|revoked|invalid|missing) (?:oauth|access|refresh|api|auth(?:entication)?|bearer)? ?(?:token|credential|credentials|api[ _-]+key|authorization|auth)\b/iu,
+  /\bbad credentials\b/iu,
+  /\bnot (?:authorized|authenticated)\b/iu,
+  /\brequires? (?:re-?auth(?:orization|entication)?|authentication)\b/iu,
+  /\b(?:connection|channel) status is (?:expired|revoked|unauthorized|needs_reauth)\b/iu,
 ];
 
 const TRANSIENT_SERVICE_PATTERNS: readonly RegExp[] = [
   new RegExp(
-    `${NEGATION_GUARD}\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *(?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\bhttp(?:/\\d(?:\\.\\d)?)? *(?:status(?:[ _-]?code)? *)?[:=]? *${STATUS_CODE_LEFT}(?:408|429|500|502|503|504|520|521|522|523|524)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
   new RegExp(
-    `${NEGATION_GUARD}\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *(?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\b(?:(?:http|response)[ _-]?)?(?:status(?:[ _-]?code)?|statusCode|httpStatus(?:Code)?|error_code) *[:=] *${STATUS_CODE_LEFT}(?:408|429|500|502|503|504|520|521|522|523|524)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
   new RegExp(
-    `${NEGATION_GUARD}\\b(?:http )?status(?: code)? (?:408|429|500|502|503|504|520|521|522|523|524)\\b${NON_STATUS_UNIT_GUARD}`,
+    `\\b(?:http )?status(?: code)? ${STATUS_CODE_LEFT}(?:408|429|500|502|503|504|520|521|522|523|524)${STATUS_CODE_RIGHT}`,
     "iu",
   ),
   new RegExp(
-    `${NEGATION_GUARD}${NON_HTTP_RETURNED_SUBJECT_GUARD}\\breturned (?:408|429|500|502|503|504)${RETURNED_CLAUSE_END_GUARD}`,
+    `${STATUS_CODE_LEFT}(?:408 request time-?out|429 too many requests|500 internal server error|502 bad gateway|503 service unavailable|504 gateway time-?out)\\b`,
     "iu",
   ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:408 request time-?out|429 too many requests|500 internal server error|502 bad gateway|503 service unavailable|504 gateway time-?out)\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:http 5xx|5xx (?:error|errors|response|responses|status))\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:outbound_circuit_open|circuit_open|circuit_breaker_open|service_unavailable|temporarily_unavailable|upstream_unavailable|provider_unavailable|bad_gateway|gateway_timeout|internal_server_error|upstream_error|upstream_5xx|rate_limit|rate_limited|rate_limit_exceeded|too_many_requests|request_timeout|deadline_exceeded|network_error|connection_reset|connection_refused|connection_closed|dns_error|timed_out)\\b`,
-    "iu",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ERR_NETWORK|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT)\\b`,
-    "u",
-  ),
-  new RegExp(
-    `${NEGATION_GUARD}\\b(?:circuit (?:breaker )?(?:is )?open|temporarily unavailable|service unavailable|bad gateway|gateway time-?out|internal server error|too many requests|rate limit(?: exceeded)?|timed out|(?:request|connect|connection|read|write|upstream|socket|operation|tls handshake) time-?out|time-?out (?:exceeded|reached|waiting|after|error)|(?:error|failed): ?time-?out|context deadline exceeded|network error|connection (?:reset|refused|closed|aborted)|dns lookup failed|temporary failure in name resolution|unexpected eof|socket hang up)\\b`,
-    "iu",
-  ),
+  /\b(?:http 5xx|5xx (?:error|errors|response|responses|status))\b/iu,
+  /\b(?:outbound_circuit_open|circuit_open|circuit_breaker_open|service_unavailable|temporarily_unavailable|upstream_unavailable|provider_unavailable|bad_gateway|gateway_timeout|internal_server_error|upstream_error|upstream_5xx|rate_limit|rate_limited|rate_limit_exceeded|too_many_requests|request_timeout|deadline_exceeded|network_error|connection_reset|connection_refused|connection_closed|dns_error|timed_out)\b/iu,
+  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|EPIPE|ERR_NETWORK|ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT)\b/u,
+  /\b(?:circuit (?:breaker )?(?:is )?open|temporarily unavailable|service unavailable|bad gateway|gateway time-?out|internal server error|too many requests|rate limit(?: exceeded)?|timed out|i\/o time-?out|client\.time-?out exceeded|(?:request|connect|connection|read|write|upstream|socket|operation|tls handshake) time-?out|time-?out (?:exceeded|reached|waiting|after|error)|(?:error|failed): ?time-?out|context deadline exceeded|network error|connection (?:reset|refused|closed|aborted)|dns lookup failed|temporary failure in name resolution|unexpected eof|socket hang up)\b/iu,
   /^time-?out$/iu,
   /\( ?time-?out ?\)/iu,
 ];
@@ -213,23 +174,55 @@ function stripControlChars(value: string): string {
 }
 
 /**
+ * Case-insensitive ASCII prefix match directly at a UTF-16 offset in `input`,
+ * avoiding `.toLowerCase()` length-expansion drift on Unicode characters like U+0130.
+ */
+function asciiEqualsAt(
+  input: string,
+  offset: number,
+  lowerAsciiNeedle: string,
+): boolean {
+  if (offset < 0 || offset + lowerAsciiNeedle.length > input.length) {
+    return false;
+  }
+  for (let i = 0; i < lowerAsciiNeedle.length; i += 1) {
+    let code = input.charCodeAt(offset + i);
+    if (code >= 0x41 && code <= 0x5a) code += 0x20;
+    if (code !== lowerAsciiNeedle.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function indexOfAsciiIgnoreCase(
+  input: string,
+  lowerAsciiNeedle: string,
+  fromIndex = 0,
+): number {
+  const limit = input.length - lowerAsciiNeedle.length;
+  for (let pos = Math.max(0, fromIndex); pos <= limit; pos += 1) {
+    if (asciiEqualsAt(input, pos, lowerAsciiNeedle)) return pos;
+  }
+  return -1;
+}
+
+/**
  * Redacts full, tail-truncated, and head-truncated PEM private key blocks in
- * guaranteed O(n) linear time without nested regex quantifiers.
+ * guaranteed O(n) linear time without nested regex quantifiers or Unicode
+ * case-folding index drift.
  */
 function redactPemPrivateKeys(input: string): string {
-  const lower = input.toLowerCase();
   let intermediate = input;
 
-  if (lower.includes(PEM_BEGIN_PREFIX)) {
+  if (indexOfAsciiIgnoreCase(input, PEM_BEGIN_PREFIX) !== -1) {
     const chunks: string[] = [];
     let cursor = 0;
     while (cursor < input.length) {
-      const beginIdx = lower.indexOf(PEM_BEGIN_PREFIX, cursor);
+      const beginIdx = indexOfAsciiIgnoreCase(input, PEM_BEGIN_PREFIX, cursor);
       if (beginIdx === -1) {
         chunks.push(input.slice(cursor));
         break;
       }
-      const headerWindow = lower.slice(beginIdx, beginIdx + 80);
+      const headerWindow = input.slice(beginIdx, beginIdx + 80);
       const beginMatch = PEM_PRIVATE_KEY_HEADER_RE.exec(headerWindow);
       if (!beginMatch) {
         chunks.push(input.slice(cursor, beginIdx + PEM_BEGIN_PREFIX.length));
@@ -241,9 +234,9 @@ function redactPemPrivateKeys(input: string): string {
       let searchPos = afterHeader;
       let endAfter = -1;
       while (searchPos < input.length) {
-        const endIdx = lower.indexOf(PEM_END_PREFIX, searchPos);
+        const endIdx = indexOfAsciiIgnoreCase(input, PEM_END_PREFIX, searchPos);
         if (endIdx === -1) break;
-        const endWindow = lower.slice(endIdx, endIdx + 80);
+        const endWindow = input.slice(endIdx, endIdx + 80);
         const endMatch = PEM_PRIVATE_KEY_END_RE.exec(endWindow);
         if (endMatch) {
           endAfter = endIdx + endMatch[0].length;
@@ -259,8 +252,7 @@ function redactPemPrivateKeys(input: string): string {
     intermediate = chunks.join("");
   }
 
-  const intermediateLower = intermediate.toLowerCase();
-  if (!intermediateLower.includes(PEM_END_PREFIX)) {
+  if (indexOfAsciiIgnoreCase(intermediate, PEM_END_PREFIX) === -1) {
     return intermediate;
   }
 
@@ -268,7 +260,7 @@ function redactPemPrivateKeys(input: string): string {
   const keep: string[] = [];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (PEM_END_LINE_RE.test(line.toLowerCase())) {
+    if (PEM_END_LINE_RE.test(line)) {
       while (keep.length > 0 && PEM_BASE64_LINE_RE.test(keep.at(-1)!)) {
         keep.pop();
       }
@@ -288,16 +280,116 @@ function isWhitespace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
 }
 
+function isAsciiDigit(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return code >= 0x30 && code <= 0x39;
+}
+
 /**
- * Parses `source "<label>" failed|unavailable[:|—|-| ]<reason>` in linear time,
- * supporting both delimiterless endings (`source "timeout" failed`) and
- * Go-escaped quoted source labels without misclassifying the label as reason text.
+ * Strips negated clauses (from a standalone negation lead-in word up to the
+ * next clause boundary) in one linear pass before running classification rules,
+ * preventing downstream patterns from matching inside negated statements such as
+ * `"no HTTP 401 Unauthorized encountered"` or `"no timeout occurred"`.
+ */
+function stripNegatedClauses(normalized: string): string {
+  const withoutNonPrefix = normalized.replace(HYPHENATED_NON_PREFIX_RE, " ");
+  NEGATION_LEAD_RE.lastIndex = 0;
+
+  const chunks: string[] = [];
+  let cursor = 0;
+
+  while (cursor < withoutNonPrefix.length) {
+    NEGATION_LEAD_RE.lastIndex = cursor;
+    const match = NEGATION_LEAD_RE.exec(withoutNonPrefix);
+    if (!match) {
+      chunks.push(withoutNonPrefix.slice(cursor));
+      break;
+    }
+
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    const word = match[0].toLowerCase();
+
+    // Preserve positive auth-failure predicates ("not authorized" / "not authenticated")
+    // and inability lead-ins ("could not connect: dial tcp: i/o timeout").
+    if (word === "not") {
+      const isPositiveAuth = POSITIVE_AUTH_NEGATION_FOLLOW_RE.test(
+        withoutNonPrefix.slice(matchEnd, matchEnd + 20),
+      );
+      const precededByCould =
+        matchStart >= 6 &&
+        asciiEqualsAt(withoutNonPrefix, matchStart - 6, "could ") &&
+        (matchStart === 6 ||
+          !/[A-Za-z0-9_]/u.test(withoutNonPrefix[matchStart - 7] ?? ""));
+      if (isPositiveAuth || precededByCould) {
+        chunks.push(withoutNonPrefix.slice(cursor, matchEnd));
+        cursor = matchEnd;
+        continue;
+      }
+    }
+
+    chunks.push(withoutNonPrefix.slice(cursor, matchStart), " ");
+
+    // Scan forward monotonically to the next clause boundary without treating
+    // decimal points (401.5) or thousands separators (500,000) as boundaries.
+    let idx = matchEnd;
+    let parenDepth = 0;
+    while (idx < withoutNonPrefix.length) {
+      const ch = withoutNonPrefix[idx]!;
+      if (ch === "(") {
+        parenDepth += 1;
+        idx += 1;
+        continue;
+      }
+      if (ch === ")") {
+        if (parenDepth === 0) break;
+        parenDepth -= 1;
+        idx += 1;
+        continue;
+      }
+      if (
+        ch === ";" ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === "\uff0c" ||
+        ch === "\uff1b"
+      ) {
+        break;
+      }
+      if (ch === ",") {
+        const prev = withoutNonPrefix[idx - 1];
+        const next = withoutNonPrefix[idx + 1];
+        if (!(isAsciiDigit(prev) && isAsciiDigit(next))) {
+          break;
+        }
+      }
+      if (ch === ".") {
+        const next = withoutNonPrefix[idx + 1];
+        if (next === undefined || isWhitespace(next)) {
+          break;
+        }
+      }
+      idx += 1;
+    }
+
+    cursor = idx;
+  }
+
+  return chunks.join("");
+}
+
+/**
+ * Parses `source "<label>" failed|unavailable[:|—|-| ]<reason>` directly on
+ * the original UTF-16 string in linear time, preserving Unicode labels with
+ * case-folding length expansion (such as U+0130) without offset drift and
+ * supporting delimiterless endings (`source "timeout" failed`) without
+ * classifying the label as reason text.
  */
 function extractSourcePrefix(
   input: string,
 ): { readonly rawSource: string; readonly reasonBody: string } | null {
-  const lower = input.toLowerCase();
-  if (!lower.startsWith("source")) return null;
+  if (!asciiEqualsAt(input, 0, "source")) return null;
   let idx = 6;
   if (!isHorizontalSpace(input[idx])) return null;
   while (idx < input.length && isHorizontalSpace(input[idx])) idx += 1;
@@ -328,9 +420,9 @@ function extractSourcePrefix(
   if (!isHorizontalSpace(input[idx])) return null;
   while (idx < input.length && isHorizontalSpace(input[idx])) idx += 1;
 
-  if (lower.startsWith("failed", idx)) {
+  if (asciiEqualsAt(input, idx, "failed")) {
     idx += 6;
-  } else if (lower.startsWith("unavailable", idx)) {
+  } else if (asciiEqualsAt(input, idx, "unavailable")) {
     idx += 11;
   } else {
     return null;
@@ -482,8 +574,9 @@ export function sanitizeSourceDiagnosticDetail(
 
 /**
  * Classifies the diagnostic reason strictly from explicit structured signals.
- * Falls back to `"unknown"` when evidence is absent, negated, or conflicting so
- * the UI never guesses root cause or misleads users into unnecessary reauth.
+ * Negated clauses are stripped upfront, numeric status codes enforce strict
+ * decimal/thousands boundaries, and conflicting or insufficient signals fall
+ * back honestly to `"unknown"`.
  */
 export function classifySourceDiagnosticReason(
   reason: string,
@@ -491,11 +584,14 @@ export function classifySourceDiagnosticReason(
   const normalized = reason.trim().replace(/[ \t]+/gu, " ");
   if (!normalized) return "unknown";
 
+  const candidate = stripNegatedClauses(normalized).trim();
+  if (!candidate) return "unknown";
+
   const hasAuthSignal = AUTH_CREDENTIAL_PATTERNS.some((pattern) =>
-    pattern.test(normalized),
+    pattern.test(candidate),
   );
   const hasTransientSignal = TRANSIENT_SERVICE_PATTERNS.some((pattern) =>
-    pattern.test(normalized),
+    pattern.test(candidate),
   );
 
   if (hasAuthSignal && hasTransientSignal) {
