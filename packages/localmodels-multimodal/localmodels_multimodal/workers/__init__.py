@@ -1,1 +1,1 @@
-"""Loopback inference worker servers for isolated local voice engines."""
+"""Local loopback inference workers for managed multimodal and audio engines."""

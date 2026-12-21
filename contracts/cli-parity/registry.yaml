@@ -2712,8 +2712,18 @@ operations:
       - download
     server_action: models_download
     notes:
-      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video) and weights from the
-      Models management surface.
+      Manages non-LLM local multimodal engines (oMLX, mflux, mlx-video, onnx-runtime) and weights
+      from the Models management surface.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr
+    operation_id: runLocalComputerOcr
+    domain: models
+    status: mapped
+    tier: A
+    mapped_cli:
+      - ocr
+    server_action: run_local_ocr
+    notes: Runs on-device PP-OCRv6 local text recognition; Agent CLI exposes `teamhub ocr <image>`.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/{modelId}/actions
     operation_id: actOnLocalComputerModel

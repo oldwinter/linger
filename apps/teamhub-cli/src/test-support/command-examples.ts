@@ -95,6 +95,7 @@ export const commandExamples: Record<string, string[]> = {
     "--replace",
     "block_card",
   ],
+  run_local_ocr: ["playground/card.png"],
   get_document_image: ["document_one", "block_card", "-o", "card-copy.png"],
   get_document_file: ["document_one", "block_file"],
   put_document_file: [
@@ -897,6 +898,26 @@ export async function optionalAgentDomainMockResponse(
   endpoint: string,
   request: Request,
 ): Promise<Response | undefined> {
+  if (endpoint === "/api/agent/v1/computer/local-ocr") {
+    return Response.json({
+      text: "Sample OCR Card",
+      lines: [
+        {
+          text: "Sample OCR Card",
+          confidence: 0.992,
+          box: [
+            [8, 10],
+            [180, 10],
+            [180, 34],
+            [8, 34],
+          ],
+        },
+      ],
+      latency_ms: 120.5,
+      provider: "CoreMLExecutionProvider",
+      model: "pp-ocrv6-medium",
+    });
+  }
   if (endpoint === "/api/agent/v1/memory/forget") {
     const body = (await request.json()) as {
       fact: string;

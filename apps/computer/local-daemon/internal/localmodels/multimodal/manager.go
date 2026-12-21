@@ -178,6 +178,7 @@ type ManagerConfig struct {
 	ActivityLedger           *networkactivity.Ledger
 	OnOMLXServiceControl     func(ctx context.Context, action string) error
 	OMLXRunningProbe         func() bool
+	OnAsyncActionSettled     func(req ManagerActionRequest, err error)
 }
 
 type activeChildJob struct {
@@ -222,22 +223,34 @@ func (j *activeChildJob) markReapedAndKillGroup(forceKill bool) {
 // Manager executes non-LLM multimodal engine and model management commands via
 // the companion `localmodels_multimodal` package.
 type Manager struct {
-	cfg                ManagerConfig
-	stateDir           string
-	baseDir            string
-	toolsDir           string
-	omlxModelDir       string
-	extraPathDirs      []string
-	pythonPath         string
-	configuredModDir   string
-	extractOnce        sync.Once
-	extractedModuleDir string
-	extractErr         error
-	mu                 sync.Mutex
-	closed             bool
-	airgapGen          uint64
-	activeJobs         map[*activeChildJob]struct{}
-	unsubAirgap        func()
+	cfg                  ManagerConfig
+	stateDir             string
+	baseDir              string
+	toolsDir             string
+	omlxModelDir         string
+	extraPathDirs        []string
+	pythonPath           string
+	configuredModDir     string
+	extractOnce          sync.Once
+	extractedModuleDir   string
+	extractErr           error
+	mu                   sync.Mutex
+	closed               bool
+	airgapGen            uint64
+	activeJobs           map[*activeChildJob]struct{}
+	unsubAirgap          func()
+	onAsyncActionSettled func(req ManagerActionRequest, err error)
+}
+
+// SetOnAsyncActionSettled registers a callback fired after any background
+// install or download action settles and its disk commit/cleanup finishes.
+func (m *Manager) SetOnAsyncActionSettled(fn func(req ManagerActionRequest, err error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onAsyncActionSettled = fn
+	m.mu.Unlock()
 }
 
 // NewManager constructs a multimodal package manager rooted under cfg.StateDirectory.
@@ -266,15 +279,16 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		omlxModelDir = filepath.Clean(omlxModelDir)
 	}
 	mgr := &Manager{
-		cfg:              cfg,
-		stateDir:         cleanState,
-		baseDir:          baseDir,
-		toolsDir:         toolsDir,
-		omlxModelDir:     omlxModelDir,
-		extraPathDirs:    dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
-		pythonPath:       strings.TrimSpace(cfg.PythonPath),
-		configuredModDir: strings.TrimSpace(cfg.ModuleDirectory),
-		activeJobs:       make(map[*activeChildJob]struct{}),
+		cfg:                  cfg,
+		stateDir:             cleanState,
+		baseDir:              baseDir,
+		toolsDir:             toolsDir,
+		omlxModelDir:         omlxModelDir,
+		extraPathDirs:        dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
+		pythonPath:           strings.TrimSpace(cfg.PythonPath),
+		configuredModDir:     strings.TrimSpace(cfg.ModuleDirectory),
+		activeJobs:           make(map[*activeChildJob]struct{}),
+		onAsyncActionSettled: cfg.OnAsyncActionSettled,
 	}
 	mgr.unsubAirgap = airgap.OnChange(mgr.handleAirgapChange)
 	return mgr, nil
@@ -359,6 +373,7 @@ func (m *Manager) ManagedBinDirs() []string {
 		filepath.Join(m.toolsDir, "multimodal", "omlx", "venv", binSubdir),
 		filepath.Join(m.toolsDir, "multimodal", "mflux", "venv", binSubdir),
 		filepath.Join(m.toolsDir, "multimodal", "mlx-video", "venv", binSubdir),
+		filepath.Join(m.toolsDir, "multimodal", ONNXEngineID, "venv", binSubdir),
 	}
 	return append(dirs, audioManagedBinDirs(m.toolsDir, binSubdir)...)
 }
@@ -657,7 +672,11 @@ func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, erro
 	switch norm.TargetType {
 	case "engine":
 		switch {
-		case norm.TargetID == "omlx" || norm.TargetID == "mflux" || norm.TargetID == "mlx-video" || IsAudioEngineID(norm.TargetID):
+		case norm.TargetID == "omlx" ||
+			norm.TargetID == "mflux" ||
+			norm.TargetID == "mlx-video" ||
+			norm.TargetID == ONNXEngineID ||
+			IsAudioEngineID(norm.TargetID):
 		default:
 			return ManagerActionRequest{}, &ManagerActionError{
 				Code:    "ENGINE_UNKNOWN",
@@ -681,7 +700,15 @@ func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, erro
 		}
 	case "model":
 		switch {
-		case norm.TargetID == "qwen3-embedding-0.6b" || norm.TargetID == "qwen3-reranker-0.6b" || norm.TargetID == "flux2-klein-4b" || norm.TargetID == "z-image-turbo" || norm.TargetID == "wan2.1-t2v-1.3b" || IsAudioModelID(norm.TargetID):
+		case norm.TargetID == "qwen3-embedding-0.6b" ||
+			norm.TargetID == "qwen3-reranker-0.6b" ||
+			norm.TargetID == "flux2-klein-4b" ||
+			norm.TargetID == "z-image-turbo" ||
+			norm.TargetID == "wan2.1-t2v-1.3b" ||
+			norm.TargetID == ONNXModelEmbeddingID ||
+			norm.TargetID == ONNXModelRerankerID ||
+			norm.TargetID == ONNXModelOCRID ||
+			IsAudioModelID(norm.TargetID):
 		default:
 			return ManagerActionRequest{}, &ManagerActionError{
 				Code:    "MODEL_UNKNOWN",
@@ -860,6 +887,18 @@ func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
 			parentDir = filepath.Join(m.baseDir, "multimodal", "mlx-video")
 			trustedRoot = m.baseDir
 			prefix = ".Wan2.1-T2V-1.3B.tmp-"
+		case ONNXModelEmbeddingID:
+			parentDir = filepath.Join(m.baseDir, "multimodal", ONNXEngineID)
+			trustedRoot = m.baseDir
+			prefix = "." + onnxModelEmbeddingDirName + ".tmp-"
+		case ONNXModelRerankerID:
+			parentDir = filepath.Join(m.baseDir, "multimodal", ONNXEngineID)
+			trustedRoot = m.baseDir
+			prefix = "." + onnxModelRerankerDirName + ".tmp-"
+		case ONNXModelOCRID:
+			parentDir = filepath.Join(m.baseDir, "multimodal", ONNXEngineID)
+			trustedRoot = m.baseDir
+			prefix = "." + onnxModelOCRDirName + ".tmp-"
 		default:
 			var ok bool
 			parentDir, trustedRoot, prefix, ok = audioModelStagingSpec(m.baseDir, req.TargetID)
@@ -1003,10 +1042,16 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 	ackCh := make(chan firstEvent, 1)
 
 	go func() {
+		var settledErr error
 		defer func() {
 			m.mu.Lock()
 			delete(m.activeJobs, job)
+			onSettled := m.onAsyncActionSettled
+			closed := m.closed
 			m.mu.Unlock()
+			if onSettled != nil && !closed {
+				onSettled(req, settledErr)
+			}
 			close(job.done)
 		}()
 		scanner := bufio.NewScanner(stdoutPipe)
@@ -1140,7 +1185,10 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 			)
 		}
 		if waitErr != nil {
+			settledErr = waitErr
 			slog.Debug("local_media.multimodal_job_exited", "target_type", req.TargetType, "target_id", req.TargetID, "action", req.Action, "error", waitErr)
+		} else if errorCode != "" {
+			settledErr = &ManagerActionError{Code: errorCode}
 		}
 	}()
 

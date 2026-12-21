@@ -25,16 +25,16 @@ const (
 	digestFilename  = ".digest"
 )
 
-func embeddedPythonPaths() ([]string, error) {
+func embeddedPythonFiles() ([]string, error) {
 	paths := make([]string, 0, 16)
-	err := fs.WalkDir(pythonFS, "localmodels_multimodal", func(path string, d fs.DirEntry, walkErr error) error {
+	err := fs.WalkDir(pythonFS, "localmodels_multimodal", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.IsDir() || !strings.HasSuffix(d.Name(), ".py") {
 			return nil
 		}
-		paths = append(paths, path)
+		paths = append(paths, rel)
 		return nil
 	})
 	if err != nil {
@@ -50,17 +50,17 @@ func embeddedPythonPaths() ([]string, error) {
 // ContentDigest returns a deterministic SHA-256 hex digest over all embedded
 // Python source files.
 func ContentDigest() (string, error) {
-	paths, err := embeddedPythonPaths()
+	paths, err := embeddedPythonFiles()
 	if err != nil {
 		return "", err
 	}
 	sum := sha256.New()
-	for _, relPath := range paths {
-		data, readErr := pythonFS.ReadFile(relPath)
+	for _, rel := range paths {
+		data, readErr := pythonFS.ReadFile(rel)
 		if readErr != nil {
-			return "", fmt.Errorf("read embedded %s: %w", relPath, readErr)
+			return "", fmt.Errorf("read embedded %s: %w", rel, readErr)
 		}
-		_, _ = sum.Write([]byte(relPath))
+		_, _ = sum.Write([]byte(rel))
 		_, _ = sum.Write([]byte{0})
 		_, _ = sum.Write(data)
 		_, _ = sum.Write([]byte{0})
@@ -104,21 +104,21 @@ func EnsureExtracted(stateDir string) (string, error) {
 		}
 	}()
 
-	paths, err := embeddedPythonPaths()
+	paths, err := embeddedPythonFiles()
 	if err != nil {
 		return "", err
 	}
-	for _, relPath := range paths {
-		data, readErr := pythonFS.ReadFile(relPath)
+	for _, rel := range paths {
+		data, readErr := pythonFS.ReadFile(rel)
 		if readErr != nil {
-			return "", fmt.Errorf("read embedded %s: %w", relPath, readErr)
+			return "", fmt.Errorf("read embedded %s: %w", rel, readErr)
 		}
-		dest := filepath.Join(staging, filepath.FromSlash(relPath))
+		dest := filepath.Join(staging, filepath.FromSlash(rel))
 		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o700); mkErr != nil {
-			return "", fmt.Errorf("create dir for %s: %w", relPath, mkErr)
+			return "", fmt.Errorf("create dir for %s: %w", rel, mkErr)
 		}
 		if writeErr := os.WriteFile(dest, data, 0o600); writeErr != nil {
-			return "", fmt.Errorf("write %s: %w", relPath, writeErr)
+			return "", fmt.Errorf("write %s: %w", rel, writeErr)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(staging, digestFilename), []byte(digest+"\n"), 0o600); err != nil {

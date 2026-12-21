@@ -1377,6 +1377,11 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.Manage(ctx, rawPayload)
+	case "local_ocr":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.OCR(ctx, rawPayload)
 	case "hardware_accel_get":
 		return c.hardwareAccelGet(), nil
 	case "hardware_accel_set":

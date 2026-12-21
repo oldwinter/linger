@@ -1116,6 +1116,7 @@ const (
 	LocalMediaModels            LocalAiControlRequestAction = "local_media_models"
 	LocalMediaStatus            LocalAiControlRequestAction = "local_media_status"
 	LocalModelsHubSearch        LocalAiControlRequestAction = "local_models_hub_search"
+	LocalOcr                    LocalAiControlRequestAction = "local_ocr"
 	LocalPerfRollup             LocalAiControlRequestAction = "local_perf_rollup"
 	LocalVaultList              LocalAiControlRequestAction = "local_vault_list"
 	LocalVaultReindex           LocalAiControlRequestAction = "local_vault_reindex"
@@ -1199,6 +1200,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalMediaStatus:
 		return true
 	case LocalModelsHubSearch:
+		return true
+	case LocalOcr:
 		return true
 	case LocalPerfRollup:
 		return true
