@@ -24,7 +24,9 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWebSearchBackendList } from "@/features/teamhub/teamhub-types";
 import {
+  normalizeWebSearchTenantKey,
   shownWebSearchBackends,
+  tenantKeyFromWebSearchBackendsQueryKey,
   webSearchBackendsQueryKey,
   webSearchBackendsQueryKeyPrefix,
   webSearchBackendsQueryOptions,
@@ -219,8 +221,19 @@ export function ToolWebSearchPanel() {
           body: { allow_provider_open: allowProviderOpen },
         }),
       ),
+    onMutate: async () => {
+      // Cancel any in-flight stale GETs across all tenants immediately so an
+      // earlier response cannot race in and overwrite the deployment-wide toggle.
+      await queryClient.cancelQueries({
+        queryKey: webSearchBackendsQueryKeyPrefix,
+      });
+    },
     onSuccess: async (updated, variables) => {
       const nextAllow = Boolean(updated.allow_provider_open);
+      // Cancel any GET started while PUT was in flight before syncing cache.
+      await queryClient.cancelQueries({
+        queryKey: webSearchBackendsQueryKeyPrefix,
+      });
       // allow_provider_open is deployment-wide: sync every cached tenant entry
       // immediately so switching workspaces within staleTime never displays stale state.
       queryClient.setQueriesData<TeamHubWebSearchBackendList>(
@@ -230,13 +243,17 @@ export function ToolWebSearchPanel() {
       if (variables.targetTenantId === tenantIdRef.current) {
         setPendingConfirmProviderOpen(false);
         setReadingRefreshFailed(false);
-        const activeKeySegment =
-          variables.targetTenantId && variables.targetTenantId.trim().length > 0
-            ? variables.targetTenantId.trim()
-            : "__default__";
+        const activeTenantKey = normalizeWebSearchTenantKey(
+          variables.targetTenantId,
+        );
         await queryClient.invalidateQueries({
           queryKey: webSearchBackendsQueryKeyPrefix,
-          predicate: (query) => query.queryKey[3] !== activeKeySegment,
+          predicate: (query) => {
+            const tenantKey = tenantKeyFromWebSearchBackendsQueryKey(
+              query.queryKey,
+            );
+            return tenantKey !== undefined && tenantKey !== activeTenantKey;
+          },
           refetchType: "none",
         });
         const refreshed = await webSearch.refetch();

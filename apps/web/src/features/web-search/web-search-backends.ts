@@ -18,11 +18,38 @@ export const webSearchBackendsQueryKeyPrefix = [
   "quota",
 ] as const;
 
+export const WEB_SEARCH_DEFAULT_TENANT_KEY = "__default__";
+
+export function normalizeWebSearchTenantKey(tenantId?: string): string {
+  return tenantId && tenantId.trim().length > 0
+    ? tenantId.trim()
+    : WEB_SEARCH_DEFAULT_TENANT_KEY;
+}
+
 export function webSearchBackendsQueryKey(tenantId?: string) {
   return [
     ...webSearchBackendsQueryKeyPrefix,
-    tenantId && tenantId.trim().length > 0 ? tenantId : "__default__",
+    normalizeWebSearchTenantKey(tenantId),
   ] as const;
+}
+
+/**
+ * Extracts the tenant cache segment from a `webSearchBackendsQueryKey` tuple,
+ * returning `undefined` for unrelated query keys without brittle index lookups.
+ */
+export function tenantKeyFromWebSearchBackendsQueryKey(
+  queryKey: readonly unknown[],
+): string | undefined {
+  if (
+    queryKey.length !== webSearchBackendsQueryKeyPrefix.length + 1 ||
+    !webSearchBackendsQueryKeyPrefix.every(
+      (part, index) => queryKey[index] === part,
+    )
+  ) {
+    return undefined;
+  }
+  const tenantPart = queryKey[webSearchBackendsQueryKeyPrefix.length];
+  return typeof tenantPart === "string" ? tenantPart : undefined;
 }
 
 /**
@@ -38,14 +65,14 @@ export function webSearchBackendsQueryOptions(
     tenantId && tenantId.trim().length > 0 ? tenantId.trim() : undefined;
   return queryOptions({
     queryKey: webSearchBackendsQueryKey(normalizedTenantId),
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       teamHubData(
-        client.api.GET(
-          "/v0/web-search/backends",
-          normalizedTenantId
+        client.api.GET("/v0/web-search/backends", {
+          ...(normalizedTenantId
             ? { params: { query: { tenant_id: normalizedTenantId } } }
-            : undefined,
-        ),
+            : {}),
+          signal,
+        }),
       ),
     retry: false,
     staleTime: 30_000,

@@ -149,16 +149,22 @@ export function hasSuspiciousSecretArgs(args: readonly string[]): boolean {
 }
 
 /**
- * Extracts a normalized URL origin (`scheme://host[:port]`) for detecting when
- * an edited endpoint changes origin so credentials from the previous origin are
- * never carried across servers.
+ * Extracts a normalized endpoint key (`origin + normalized pathname`, without
+ * userinfo, query string, or hash fragment) so editing a URL to a different
+ * host OR a different path on the same gateway (e.g. `/a/mcp` -> `/b/mcp`)
+ * clears previously entered credentials.
  */
-export function extractUrlOrigin(raw: string): string {
+export function extractNormalizedMcpEndpoint(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    return parsed.origin === "null" ? "" : parsed.origin.toLowerCase();
+    if (parsed.origin === "null") return "";
+    const normalizedPath =
+      parsed.pathname.length > 1
+        ? parsed.pathname.replace(/\/+$/u, "")
+        : parsed.pathname || "/";
+    return `${parsed.origin.toLowerCase()}${normalizedPath}`;
   } catch {
     return "";
   }

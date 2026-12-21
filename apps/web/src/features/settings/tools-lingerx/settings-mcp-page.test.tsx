@@ -668,12 +668,12 @@ describe("SettingsMcpPage", () => {
     renderMcpPage(runtime);
     fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
 
-    // 1. Fill URL A -> switch HTTP -> SSE -> fill Bearer for still-shown URL A -> paste URL B -> submit.
+    // 1. Fill URL A -> switch HTTP -> SSE -> fill Bearer for still-shown URL A -> paste same-origin different-path URL B -> submit.
     fireEvent.change(screen.getByLabelText("Server name"), {
       target: { value: "server-b" },
     });
     fireEvent.change(screen.getByLabelText("Server URL"), {
-      target: { value: "https://server-a.example/mcp" },
+      target: { value: "https://gw.test/a/mcp" },
     });
     fireEvent.click(screen.getByLabelText("Transport"));
     fireEvent.click(await screen.findByRole("option", { name: "SSE" }));
@@ -681,13 +681,13 @@ describe("SettingsMcpPage", () => {
       target: { value: "secret_token_a_after_sse" },
     });
     fireEvent.change(screen.getByLabelText("Server URL"), {
-      target: { value: "https://server-b.example/mcp" },
+      target: { value: "https://gw.test/b/mcp" },
     });
     expect(screen.getByLabelText("Bearer token (optional)")).toHaveValue("");
     fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
 
     await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]?.url).toBe("https://server-b.example/mcp");
+    expect(posted[0]?.url).toBe("https://gw.test/b/mcp");
     expect(posted[0]?.headers).toBeUndefined();
 
     // 2. Stdio uvx with --api-key arg -> switch command to npx -> args cleared before submit.
@@ -808,11 +808,15 @@ describe("SettingsMcpPage", () => {
     });
     fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
 
-    // Both header Cancel and footer Cancel are disabled while POST A is pending.
+    // Both header Cancel, footer Cancel, and all form fields are disabled while POST A is pending.
     await waitFor(() =>
       expect(screen.getByTestId("mcp-add-shared-btn")).toBeDisabled(),
     );
     expect(screen.getByTestId("mcp-shared-cancel-btn")).toBeDisabled();
+    expect(screen.getByLabelText("Server name")).toBeDisabled();
+    expect(screen.getByLabelText("Server URL")).toBeDisabled();
+    expect(screen.getByLabelText("Bearer token (optional)")).toBeDisabled();
+    expect(screen.getByLabelText("Transport")).toBeDisabled();
 
     // Switch away to By Agent and back to Shared (bumps draftGeneration), open a new draft B.
     fireEvent.click(screen.getByRole("tab", { name: "By Agent" }));

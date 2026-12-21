@@ -12,6 +12,10 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  tenantKeyFromWebSearchBackendsQueryKey,
+  webSearchBackendsQueryKey,
+} from "@/features/web-search/web-search-backends";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -487,12 +491,31 @@ describe("ToolWebSearchPanel", () => {
     expect(putBodies[0]?.limit).toBeUndefined();
   });
 
-  it("syncs deployment-wide allow_provider_open across cached tenants immediately (P2-5)", async () => {
+  it("cancels in-flight stale GETs on other tenants and syncs deployment-wide allow_provider_open across cached tenants immediately (P2-5, P2-B)", async () => {
+    expect(
+      tenantKeyFromWebSearchBackendsQueryKey(
+        webSearchBackendsQueryKey("tenant-beta"),
+      ),
+    ).toBe("tenant-beta");
+
     const runtime = createTestTeamHubRuntime();
     let allowProviderOpen = false;
+    let betaGetCount = 0;
+    let resolveStaleBetaGet!: (value: unknown) => void;
     const seenTenants: Array<string | null> = [];
+
     runtime.server.on("GET", "/v0/web-search/backends", ({ query }) => {
-      seenTenants.push(query.get("tenant_id"));
+      const tid = query.get("tenant_id");
+      seenTenants.push(tid);
+      if (tid === "tenant-beta") {
+        betaGetCount += 1;
+        // Second GET on tenant-beta is an in-flight stale response returning false.
+        if (betaGetCount === 2) {
+          return new Promise((resolve) => {
+            resolveStaleBetaGet = resolve;
+          });
+        }
+      }
       return makeBackendPayload({ allowProviderOpen });
     });
     runtime.server.on("PUT", "/v0/web-search/settings", ({ body }) => {
@@ -503,7 +526,7 @@ describe("ToolWebSearchPanel", () => {
       return { allow_provider_open: allowProviderOpen };
     });
 
-    const { router } = renderWebSearchTool(
+    const { queryClient, router } = renderWebSearchTool(
       runtime,
       "/t/tenant-beta/settings/tools/web-search",
     );
@@ -514,7 +537,13 @@ describe("ToolWebSearchPanel", () => {
     await waitFor(() => expect(betaToggle).toBeEnabled());
     expect(betaToggle).not.toBeChecked();
 
-    // Switch to tenant-alpha and enable allow_provider_open while tenant-beta stays cached (<30s).
+    // Start an in-flight background refetch on tenant-beta that will resolve late with allowProviderOpen=false.
+    void queryClient.refetchQueries({
+      queryKey: webSearchBackendsQueryKey("tenant-beta"),
+    });
+    await waitFor(() => expect(betaGetCount).toBe(2));
+
+    // Switch to tenant-alpha and enable allow_provider_open while tenant-beta's stale GET is still in flight.
     await router.navigate("/t/tenant-alpha/settings/tools/web-search");
     await waitFor(() => expect(seenTenants).toContain("tenant-alpha"));
     const alphaToggle = await screen.findByTestId(
@@ -534,7 +563,16 @@ describe("ToolWebSearchPanel", () => {
       ).toBeChecked(),
     );
 
-    // Switch straight back to tenant-beta: cached entry already reflects true immediately.
+    // Late stale response for tenant-beta arrives with false: cancelled query must NOT overwrite true.
+    resolveStaleBetaGet(makeBackendPayload({ allowProviderOpen: false }));
+    await Promise.resolve();
+
+    const cachedBeta = queryClient.getQueryData<{
+      allow_provider_open?: boolean;
+    }>(webSearchBackendsQueryKey("tenant-beta"));
+    expect(cachedBeta?.allow_provider_open).toBe(true);
+
+    // Switch straight back to tenant-beta: toggle stays checked (true).
     await router.navigate("/t/tenant-beta/settings/tools/web-search");
     await waitFor(() =>
       expect(

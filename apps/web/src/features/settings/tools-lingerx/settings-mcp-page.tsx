@@ -40,7 +40,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
-  extractUrlOrigin,
+  extractNormalizedMcpEndpoint,
   formatSafeMcpEndpoint,
   hasSuspiciousSecretArgs,
   isMcpServerNameAllowedByPolicy,
@@ -122,7 +122,7 @@ export function SettingsMcpPage() {
   );
   const creatingRef = useRef(false);
   const deletingRef = useRef(false);
-  const credentialOriginRef = useRef("");
+  const credentialEndpointRef = useRef("");
   const draftGenerationRef = useRef(0);
 
   const sharedQueryKey = tenantSharedMcpServersQueryKey(tenantId);
@@ -263,18 +263,22 @@ export function SettingsMcpPage() {
 
   function clearHttpCredentials() {
     setBearerToken("");
-    credentialOriginRef.current = "";
+    credentialEndpointRef.current = "";
+  }
+
+  function touchDraft() {
+    draftGenerationRef.current += 1;
   }
 
   function openAddForm() {
-    draftGenerationRef.current += 1;
+    touchDraft();
     setValidationError(null);
     createSharedMutation.reset();
     setShowAddForm(true);
   }
 
   function resetAddForm() {
-    draftGenerationRef.current += 1;
+    touchDraft();
     setName("");
     setTransport("streamable_http");
     setUrl("");
@@ -305,6 +309,7 @@ export function SettingsMcpPage() {
   }
 
   function handleTransportChange(nextTransport: AgentMcpTransport) {
+    touchDraft();
     if (nextTransport !== transport) {
       // Clear entered credentials (and Stdio args when switching to/from Stdio)
       // so secrets never leak across server configurations.
@@ -318,21 +323,26 @@ export function SettingsMcpPage() {
   }
 
   function handleBearerTokenChange(nextToken: string) {
+    touchDraft();
     setBearerToken(nextToken);
-    credentialOriginRef.current = nextToken ? extractUrlOrigin(url) : "";
+    credentialEndpointRef.current = nextToken
+      ? extractNormalizedMcpEndpoint(url)
+      : "";
   }
 
   function handleUrlChange(nextUrl: string) {
-    const prevOrigin = extractUrlOrigin(url);
-    const boundOrigin = credentialOriginRef.current || prevOrigin;
-    const nextOrigin = extractUrlOrigin(nextUrl);
-    if (bearerToken && boundOrigin && nextOrigin !== boundOrigin) {
+    touchDraft();
+    const prevEndpoint = extractNormalizedMcpEndpoint(url);
+    const boundEndpoint = credentialEndpointRef.current || prevEndpoint;
+    const nextEndpoint = extractNormalizedMcpEndpoint(nextUrl);
+    if (bearerToken && boundEndpoint && nextEndpoint !== boundEndpoint) {
       clearHttpCredentials();
     }
     setUrl(nextUrl);
   }
 
   function handleCommandChange(nextCommand: string) {
+    touchDraft();
     if (nextCommand !== command) {
       setArgsList([]);
       clearHttpCredentials();
@@ -597,209 +607,228 @@ export function SettingsMcpPage() {
                 data-testid="mcp-shared-create-form"
                 onSubmit={handleCreateSubmit}
               >
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="flex flex-col gap-1">
-                    <label
-                      className="text-xs font-medium text-foreground"
-                      htmlFor={`${formId}-name`}
-                    >
-                      {t(tm.mcpNameLabel)}
-                    </label>
-                    <input
-                      className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      id={`${formId}-name`}
-                      onChange={(event) => setName(event.target.value)}
-                      placeholder={t(tm.mcpNamePlaceholder)}
-                      type="text"
-                      value={name}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label
-                      className="text-xs font-medium text-foreground"
-                      htmlFor={`${formId}-transport`}
-                    >
-                      {t(tm.mcpTransportLabel)}
-                    </label>
-                    <Select
-                      aria-label={t(tm.mcpTransportLabel)}
-                      className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
-                      id={`${formId}-transport`}
-                      onValueChange={(next) =>
-                        handleTransportChange(next as AgentMcpTransport)
-                      }
-                      value={transport}
-                      variant="field"
-                    >
-                      <SelectItem value="streamable_http">
-                        {t(tm.mcpTransportStreamableHttp)}
-                      </SelectItem>
-                      <SelectItem value="sse">
-                        {t(tm.mcpTransportSse)}
-                      </SelectItem>
-                      <SelectItem value="stdio">
-                        {t(tm.mcpTransportStdio)}
-                      </SelectItem>
-                    </Select>
-                  </div>
-                </div>
-
-                {transport === "stdio" ? (
-                  <div className="flex flex-col gap-3">
-                    <div className="flex flex-col gap-1 sm:max-w-xs">
+                <fieldset
+                  className="m-0 flex min-w-0 flex-col gap-3.5 border-0 p-0"
+                  disabled={createSharedMutation.isPending}
+                >
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="flex flex-col gap-1">
                       <label
                         className="text-xs font-medium text-foreground"
-                        htmlFor={`${formId}-command`}
+                        htmlFor={`${formId}-name`}
                       >
-                        {t(tm.mcpCommandLabel)}
+                        {t(tm.mcpNameLabel)}
+                      </label>
+                      <input
+                        className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                        id={`${formId}-name`}
+                        onChange={(event) => {
+                          touchDraft();
+                          setName(event.target.value);
+                        }}
+                        placeholder={t(tm.mcpNamePlaceholder)}
+                        type="text"
+                        value={name}
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      <label
+                        className="text-xs font-medium text-foreground"
+                        htmlFor={`${formId}-transport`}
+                      >
+                        {t(tm.mcpTransportLabel)}
                       </label>
                       <Select
-                        aria-label={t(tm.mcpCommandLabel)}
+                        aria-label={t(tm.mcpTransportLabel)}
                         className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
-                        id={`${formId}-command`}
-                        onValueChange={handleCommandChange}
-                        value={command}
+                        disabled={createSharedMutation.isPending}
+                        id={`${formId}-transport`}
+                        onValueChange={(next) =>
+                          handleTransportChange(next as AgentMcpTransport)
+                        }
+                        value={transport}
                         variant="field"
                       >
-                        {ALLOWED_STDIO_COMMANDS.map((cmd) => (
-                          <SelectItem key={cmd} value={cmd}>
-                            {cmd}
-                          </SelectItem>
-                        ))}
+                        <SelectItem value="streamable_http">
+                          {t(tm.mcpTransportStreamableHttp)}
+                        </SelectItem>
+                        <SelectItem value="sse">
+                          {t(tm.mcpTransportSse)}
+                        </SelectItem>
+                        <SelectItem value="stdio">
+                          {t(tm.mcpTransportStdio)}
+                        </SelectItem>
                       </Select>
                     </div>
-                    <div className="flex flex-col gap-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-foreground">
-                          {t(tm.mcpArgsLabel)}
-                        </span>
-                        <Button
-                          data-testid="mcp-args-add-btn"
-                          disabled={argsList.length >= MCP_MAX_ARGS_COUNT}
-                          onClick={() => setArgsList((prev) => [...prev, ""])}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
+                  </div>
+
+                  {transport === "stdio" ? (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-col gap-1 sm:max-w-xs">
+                        <label
+                          className="text-xs font-medium text-foreground"
+                          htmlFor={`${formId}-command`}
                         >
-                          <Icon icon={PlusSignIcon} size={13} />
-                          {t(tm.mcpArgsAddButton)}
-                        </Button>
-                      </div>
-                      {argsList.length === 0 ? (
-                        <p className="text-xs text-muted-foreground">
-                          {t(tm.mcpArgsEmptyHint)}
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-2">
-                          {argsList.map((arg, index) => (
-                            <div
-                              className="flex items-center gap-2"
-                              key={index}
-                            >
-                              <input
-                                aria-label={`${t(tm.mcpArgsLabel)} ${index + 1}`}
-                                className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                data-testid={`mcp-arg-input-${index}`}
-                                onChange={(event) => {
-                                  const nextVal = event.target.value;
-                                  setArgsList((prev) =>
-                                    prev.map((item, i) =>
-                                      i === index ? nextVal : item,
-                                    ),
-                                  );
-                                }}
-                                placeholder={t(tm.mcpArgsPlaceholder)}
-                                type="text"
-                                value={arg}
-                              />
-                              <Button
-                                aria-label={t(tm.mcpArgsRemoveButton, {
-                                  index: index + 1,
-                                })}
-                                data-testid={`mcp-arg-remove-${index}`}
-                                data-voice-risk="never"
-                                onClick={() =>
-                                  setArgsList((prev) =>
-                                    prev.filter((_, i) => i !== index),
-                                  )
-                                }
-                                size="compact"
-                                tone="ghost"
-                                type="button"
-                              >
-                                <Icon icon={Cancel01Icon} size={14} />
-                              </Button>
-                            </div>
+                          {t(tm.mcpCommandLabel)}
+                        </label>
+                        <Select
+                          aria-label={t(tm.mcpCommandLabel)}
+                          className="h-9 w-full rounded-lg border border-input bg-background px-3 text-xs"
+                          disabled={createSharedMutation.isPending}
+                          id={`${formId}-command`}
+                          onValueChange={handleCommandChange}
+                          value={command}
+                          variant="field"
+                        >
+                          {ALLOWED_STDIO_COMMANDS.map((cmd) => (
+                            <SelectItem key={cmd} value={cmd}>
+                              {cmd}
+                            </SelectItem>
                           ))}
+                        </Select>
+                      </div>
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-foreground">
+                            {t(tm.mcpArgsLabel)}
+                          </span>
+                          <Button
+                            data-testid="mcp-args-add-btn"
+                            disabled={
+                              createSharedMutation.isPending ||
+                              argsList.length >= MCP_MAX_ARGS_COUNT
+                            }
+                            onClick={() => {
+                              touchDraft();
+                              setArgsList((prev) => [...prev, ""]);
+                            }}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            <Icon icon={PlusSignIcon} size={13} />
+                            {t(tm.mcpArgsAddButton)}
+                          </Button>
                         </div>
-                      )}
-                      {showArgsSecretWarning ? (
+                        {argsList.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">
+                            {t(tm.mcpArgsEmptyHint)}
+                          </p>
+                        ) : (
+                          <div className="flex flex-col gap-2">
+                            {argsList.map((arg, index) => (
+                              <div
+                                className="flex items-center gap-2"
+                                key={index}
+                              >
+                                <input
+                                  aria-label={`${t(tm.mcpArgsLabel)} ${index + 1}`}
+                                  className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                                  data-testid={`mcp-arg-input-${index}`}
+                                  onChange={(event) => {
+                                    const nextVal = event.target.value;
+                                    touchDraft();
+                                    setArgsList((prev) =>
+                                      prev.map((item, i) =>
+                                        i === index ? nextVal : item,
+                                      ),
+                                    );
+                                  }}
+                                  placeholder={t(tm.mcpArgsPlaceholder)}
+                                  type="text"
+                                  value={arg}
+                                />
+                                <Button
+                                  aria-label={t(tm.mcpArgsRemoveButton, {
+                                    index: index + 1,
+                                  })}
+                                  data-testid={`mcp-arg-remove-${index}`}
+                                  data-voice-risk="never"
+                                  disabled={createSharedMutation.isPending}
+                                  onClick={() => {
+                                    touchDraft();
+                                    setArgsList((prev) =>
+                                      prev.filter((_, i) => i !== index),
+                                    );
+                                  }}
+                                  size="compact"
+                                  tone="ghost"
+                                  type="button"
+                                >
+                                  <Icon icon={Cancel01Icon} size={14} />
+                                </Button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {showArgsSecretWarning ? (
+                          <p
+                            className="text-xs text-(--app-status-warning-text)"
+                            data-testid="mcp-args-secret-warning"
+                            role="status"
+                          >
+                            {t(tm.mcpArgsSecretWarning)}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-2">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="flex flex-col gap-1">
+                          <label
+                            className="text-xs font-medium text-foreground"
+                            htmlFor={`${formId}-url`}
+                          >
+                            {t(tm.mcpUrlLabel)}
+                          </label>
+                          <input
+                            className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                            id={`${formId}-url`}
+                            onChange={(event) =>
+                              handleUrlChange(event.target.value)
+                            }
+                            placeholder={t(tm.mcpUrlPlaceholder)}
+                            type="url"
+                            value={url}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <label
+                            className="text-xs font-medium text-foreground"
+                            htmlFor={`${formId}-token`}
+                          >
+                            {t(tm.mcpBearerTokenLabel)}
+                          </label>
+                          <input
+                            autoComplete="new-password"
+                            className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                            id={`${formId}-token`}
+                            onChange={(event) =>
+                              handleBearerTokenChange(event.target.value)
+                            }
+                            placeholder={t(tm.mcpBearerTokenPlaceholder)}
+                            type="password"
+                            value={bearerToken}
+                          />
+                        </div>
+                      </div>
+                      {showUrlQueryTip ? (
                         <p
                           className="text-xs text-(--app-status-warning-text)"
-                          data-testid="mcp-args-secret-warning"
+                          data-testid="mcp-url-query-notice"
                           role="status"
                         >
-                          {t(tm.mcpArgsSecretWarning)}
+                          {t(tm.mcpUrlQueryNotice)}
                         </p>
                       ) : null}
                     </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="flex flex-col gap-1">
-                        <label
-                          className="text-xs font-medium text-foreground"
-                          htmlFor={`${formId}-url`}
-                        >
-                          {t(tm.mcpUrlLabel)}
-                        </label>
-                        <input
-                          className="h-9 rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          id={`${formId}-url`}
-                          onChange={(event) =>
-                            handleUrlChange(event.target.value)
-                          }
-                          placeholder={t(tm.mcpUrlPlaceholder)}
-                          type="url"
-                          value={url}
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <label
-                          className="text-xs font-medium text-foreground"
-                          htmlFor={`${formId}-token`}
-                        >
-                          {t(tm.mcpBearerTokenLabel)}
-                        </label>
-                        <input
-                          autoComplete="new-password"
-                          className="h-9 rounded-lg border border-border bg-background px-3 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          id={`${formId}-token`}
-                          onChange={(event) =>
-                            handleBearerTokenChange(event.target.value)
-                          }
-                          placeholder={t(tm.mcpBearerTokenPlaceholder)}
-                          type="password"
-                          value={bearerToken}
-                        />
-                      </div>
-                    </div>
-                    {showUrlQueryTip ? (
-                      <p
-                        className="text-xs text-(--app-status-warning-text)"
-                        data-testid="mcp-url-query-notice"
-                        role="status"
-                      >
-                        {t(tm.mcpUrlQueryNotice)}
-                      </p>
-                    ) : null}
-                  </div>
-                )}
+                  )}
 
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {t(tm.mcpSecretPlacementNotice)}
-                </p>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t(tm.mcpSecretPlacementNotice)}
+                  </p>
+                </fieldset>
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <Button
