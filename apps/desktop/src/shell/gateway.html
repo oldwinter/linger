@@ -3111,13 +3111,21 @@
           renderNetworkSection();
         }
 
+        let resourceSnapshotSeq = 0;
+        let latestAppliedResourceSeq = 0;
+
         async function refreshResources() {
+          const seq = ++resourceSnapshotSeq;
           try {
-            state.resources = await api.resources.getSnapshot();
-          } catch {
-            // Keep prior snapshot when daemon is restarting.
-          } finally {
+            const snapshot = await api.resources.getSnapshot();
+            if (seq <= latestAppliedResourceSeq) return;
+            latestAppliedResourceSeq = seq;
+            state.resources = snapshot;
             state.resourcesAttempted = true;
+          } catch {
+            if (seq <= latestAppliedResourceSeq) return;
+            state.resourcesAttempted = true;
+            // Keep prior snapshot when daemon is restarting.
           }
           renderTopBar();
           renderResourcesSection();

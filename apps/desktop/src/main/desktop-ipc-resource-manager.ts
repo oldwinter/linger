@@ -103,6 +103,11 @@ export function parseResourcePolicy(policy: unknown) {
   return policySchema.parse(policy);
 }
 
+export interface ResourceSnapshotObserver {
+  readonly begin?: () => number;
+  readonly apply: (snapshot: DesktopResourceSnapshot, seq: number) => void;
+}
+
 export function registerResourceManagerIpcHandlers(
   handleMainFrame: (
     channel: string,
@@ -110,14 +115,21 @@ export function registerResourceManagerIpcHandlers(
   ) => void,
   rejectForbiddenKeys: (value: unknown) => unknown,
   bridge: ResourceManagerBridge | undefined,
-  onSnapshot?: (snapshot: DesktopResourceSnapshot) => void,
+  onSnapshot?: ResourceSnapshotObserver,
 ): () => void {
   if (!bridge) return () => {};
 
+  let nextSnapshotSeq = 0;
+  let latestAppliedSnapshotSeq = 0;
+
   handleMainFrame(IPC.resourcesGetHealth, () => bridge.getHealth());
   handleMainFrame(IPC.resourcesGetSnapshot, async () => {
+    const seq = onSnapshot?.begin ? onSnapshot.begin() : ++nextSnapshotSeq;
     const snapshot = await bridge.getSnapshot();
-    onSnapshot?.(snapshot);
+    if (onSnapshot && seq > latestAppliedSnapshotSeq) {
+      latestAppliedSnapshotSeq = seq;
+      onSnapshot.apply(snapshot, seq);
+    }
     return snapshot;
   });
   handleMainFrame(IPC.resourcesRunAction, (request) => {

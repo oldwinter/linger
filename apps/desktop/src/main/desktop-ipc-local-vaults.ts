@@ -1,10 +1,6 @@
 import { z } from "zod";
 
-import {
-  IPC,
-  type DesktopResourceSnapshot,
-  type DesktopRuntimeHealthRecheckResult,
-} from "../shared/api.js";
+import { IPC, type DesktopRuntimeHealthRecheckResult } from "../shared/api.js";
 import type { AgentPackagesHost } from "./agent-packages.js";
 import type { SafeStorageBackend } from "./companion-vault-keys.js";
 import type { DeepLinkRouter } from "./deep-link.js";
@@ -13,7 +9,10 @@ import {
   type CredentialVaultIpcTarget,
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
-import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
+import {
+  registerResourceManagerIpcHandlers,
+  type ResourceSnapshotObserver,
+} from "./desktop-ipc-resource-manager.js";
 import { registerStorageManagerIpcHandlers } from "./desktop-ipc-storage-manager.js";
 import { registerUnifiedGatewayIpcHandlers } from "./desktop-ipc-unified-gateway.js";
 import type { FileOrganizerBridge } from "./file-organizer.js";
@@ -110,7 +109,7 @@ export function registerLocalVaultsIpcHandlers(
     channel: string,
     handler: (...args: unknown[]) => unknown,
   ) => void = handleMainFrame,
-  onResourceSnapshot?: (snapshot: DesktopResourceSnapshot) => void,
+  onResourceSnapshot?: ResourceSnapshotObserver,
 ): () => void {
   if (!host) return () => {};
   const { localVaults, deepLinkRouter, setDeepLinkDeliverer } = host;

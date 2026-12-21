@@ -134,6 +134,8 @@ export class GatewayModeController implements Module {
   #degradedDaemonModePendingFull = false;
   #serviceBaselineBytes: ReadonlyMap<string, number> | undefined;
   #spaSavedBaselineBytes = 0;
+  #nextResourceSnapshotSeq = 0;
+  #latestAppliedResourceSnapshotSeq = 0;
   #transitionChain: Promise<unknown> = Promise.resolve();
   #releaseRecoveryHold: (() => void) | undefined;
   #state: DesktopGatewayModeState;
@@ -240,6 +242,7 @@ export class GatewayModeController implements Module {
       let estimatedSavedBytes = servicesVerifiedStopped
         ? DEFAULT_ESTIMATED_SAVED_BYTES
         : 0;
+      const coldBootSeq = this.beginResourceSnapshotSync();
       if (servicesVerifiedStopped && this.#options.resourceManager) {
         const snap = await this.#probeResourceSnapshot();
         const hasManagedServiceRows = Boolean(
@@ -255,6 +258,10 @@ export class GatewayModeController implements Module {
             this.#computeSavingsForStoppedServices(stoppedServices);
         }
       }
+      this.#latestAppliedResourceSnapshotSeq = Math.max(
+        this.#latestAppliedResourceSnapshotSeq,
+        coldBootSeq,
+      );
       const coldBootError =
         coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
       this.#setState({
@@ -297,6 +304,16 @@ export class GatewayModeController implements Module {
   }
 
   /**
+   * Allocates a monotonic sequence number before starting an async resource
+   * snapshot fetch so out-of-order stale responses can never overwrite newer
+   * controller state.
+   */
+  beginResourceSnapshotSync(): number {
+    this.#nextResourceSnapshotSeq += 1;
+    return this.#nextResourceSnapshotSeq;
+  }
+
+  /**
    * Reconciles cached Gateway Mode stopped-service counts and estimated saved
    * bytes strictly against a live resource snapshot. Services reported as
    * `unknown`, `running`, missing, or carrying an `inspectionError` are never
@@ -304,8 +321,17 @@ export class GatewayModeController implements Module {
    */
   syncResourceSnapshot(
     snapshot: GatewayModeResourceSnapshot | undefined,
+    seq?: number,
   ): DesktopGatewayModeState {
+    const effectiveSeq =
+      typeof seq === "number" && Number.isFinite(seq)
+        ? seq
+        : this.beginResourceSnapshotSync();
+    if (effectiveSeq <= this.#latestAppliedResourceSnapshotSeq) {
+      return this.#state;
+    }
     if (this.#state.phase !== "gateway") return this.#state;
+    this.#latestAppliedResourceSnapshotSeq = effectiveSeq;
     if (this.#state.serviceReconcileVerified === false) {
       if (
         this.#state.stoppedServicesCount !== 0 ||
@@ -352,8 +378,9 @@ export class GatewayModeController implements Module {
     if (this.#state.phase !== "gateway" || !this.#options.resourceManager) {
       return this.#state;
     }
+    const seq = this.beginResourceSnapshotSync();
     const snap = await this.#probeResourceSnapshot();
-    return this.syncResourceSnapshot(snap);
+    return this.syncResourceSnapshot(snap, seq);
   }
 
   isGatewayMode(): boolean {
@@ -640,6 +667,7 @@ export class GatewayModeController implements Module {
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = baseline.perServiceBytes;
       this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+      this.#latestAppliedResourceSnapshotSeq = this.beginResourceSnapshotSync();
 
       this.#setState({
         appMode: "gateway",
@@ -785,6 +813,8 @@ export class GatewayModeController implements Module {
         this.#degradedDaemonModePendingFull = true;
         this.#serviceBaselineBytes = baseline.perServiceBytes;
         this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+        this.#latestAppliedResourceSnapshotSeq =
+          this.beginResourceSnapshotSync();
         this.#setState({
           appMode: "gateway",
           phase: "gateway",

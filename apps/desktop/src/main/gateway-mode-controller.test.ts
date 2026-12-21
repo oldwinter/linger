@@ -23,6 +23,7 @@ import { ComputerDaemonModule, spawnDaemon } from "./computer-daemon.js";
 import { desktopBridgeTokenPath } from "./computer-daemon-bridge.js";
 import { ConfigStore } from "./config.js";
 import { CoreModulesController } from "./core-modules-controller.js";
+import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
 import {
   GATEWAY_STOPPED_SERVICES,
   GatewayModeController,
@@ -32,6 +33,7 @@ import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { EventBus, type ModuleContext } from "./modules.js";
 import { ResourceManagerBridge } from "./resource-manager.js";
 import { UnifiedGatewayBridge } from "./unified-gateway.js";
+import { IPC } from "../shared/api.js";
 
 const tempDirs: string[] = [];
 
@@ -1496,5 +1498,184 @@ describe("GatewayModeController", () => {
     expect(afterUnknown.stoppedServicesCount).toBe(5);
     expect(afterUnknown.stoppedServices).not.toContain("teamhub");
     expect(afterUnknown.estimatedSavedBytes).toBe(590 * 1024 * 1024);
+  });
+
+  it("drops stale out-of-order IPC and cross-channel resource snapshots via monotonic seq and never lets failed requests advance seq (Round-6 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r6-seq-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    const { ctx, bus } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    const ctrl = new GatewayModeController({
+      resourceManager: realBridge,
+      resolveTargets: () => fake.targets,
+      now: () => "2026-12-22T02:00:00.000Z",
+    });
+    await ctrl.start(ctx);
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // 1. Concurrent IPC snapshots: delayed healthy A starts first, teamhub.json
+    // is truncated to 0 bytes, fresher B resolves first (5/6, 600 MiB), then A
+    // resolves later and MUST be dropped without overwriting controller state!
+    let releaseDelayedA!: () => void;
+    const delayedAGate = new Promise<void>((resolve) => {
+      releaseDelayedA = resolve;
+    });
+    let callIdx = 0;
+    let shouldFailNext = false;
+    const controllableBridge = {
+      getHealth: () => realBridge.getHealth(),
+      getSnapshot: async () => {
+        callIdx += 1;
+        if (shouldFailNext) {
+          shouldFailNext = false;
+          throw new Error("transient snapshot IPC error");
+        }
+        const snap = await realBridge.getSnapshot();
+        if (callIdx === 1) {
+          // Hold healthy 6/6 snapshot A until after B completes.
+          await delayedAGate;
+        }
+        return snap;
+      },
+      runAction: realBridge.runAction.bind(realBridge),
+      getPolicy: realBridge.getPolicy.bind(realBridge),
+      setPolicy: realBridge.setPolicy.bind(realBridge),
+      exportSnapshot: realBridge.exportSnapshot.bind(realBridge),
+    } as unknown as ResourceManagerBridge;
+
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    registerResourceManagerIpcHandlers(
+      (channel, handler) => {
+        handlers.set(channel, handler);
+      },
+      (v) => v,
+      controllableBridge,
+      {
+        begin: () => ctrl.beginResourceSnapshotSync(),
+        apply: (snapshot, seq) => {
+          ctrl.syncResourceSnapshot(snapshot, seq);
+        },
+      },
+    );
+    const invokeGetSnapshot = handlers.get(IPC.resourcesGetSnapshot)!;
+
+    let changedCount = 0;
+    bus.on("gateway-mode.changed", () => {
+      changedCount += 1;
+    });
+
+    // Fire delayed A while teamhub.json is still healthy (6/6).
+    const reqA = invokeGetSnapshot() as Promise<unknown>;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Truncate teamhub.json to 0 bytes -> fire fresher B which completes first.
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    await invokeGetSnapshot();
+
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(changedCount).toBe(1);
+
+    // Release delayed stale A (6/6) -> MUST NOT revert controller to 6/6 or 720 MiB!
+    releaseDelayedA();
+    await reqA;
+
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(changedCount).toBe(1);
+
+    // 2. Failed newer request MUST NOT advance latestAppliedSeq so a valid
+    // in-flight request still updates the controller when it resolves!
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    let releaseValidC!: () => void;
+    const validCGate = new Promise<void>((resolve) => {
+      releaseValidC = resolve;
+    });
+    const origGetSnapshot = controllableBridge.getSnapshot;
+    let cStarted = false;
+    controllableBridge.getSnapshot = async () => {
+      if (!cStarted) {
+        cStarted = true;
+        const snap = await realBridge.getSnapshot();
+        await validCGate;
+        return snap;
+      }
+      return origGetSnapshot();
+    };
+
+    const reqC = invokeGetSnapshot() as Promise<unknown>;
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Fire failing newer request D while C is still in flight.
+    shouldFailNext = true;
+    await expect(invokeGetSnapshot()).rejects.toThrow(
+      "transient snapshot IPC error",
+    );
+
+    // Release valid C (repaired 6/6) -> MUST still apply because failed D did
+    // not advance latestAppliedSeq!
+    releaseValidC();
+    await reqC;
+    expect(ctrl.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+
+    // 3. Cross-channel race: IPC starts stale seq, direct refreshResourceState()
+    // starts newer seq and finishes first after truncating teamhub.json again ->
+    // stale IPC snapshot MUST be rejected by controller!
+    const staleSeq = ctrl.beginResourceSnapshotSync();
+    const staleSnap = await realBridge.getSnapshot();
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const freshState = await ctrl.refreshResourceState();
+    expect(freshState.stoppedServicesCount).toBe(5);
+    expect(freshState.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+
+    ctrl.syncResourceSnapshot(staleSnap, staleSeq);
+    expect(ctrl.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
   });
 });
