@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAirgap } from "@/features/airgap/airgap-context";
 import { StatusDot } from "@/features/local-computer/computer-row";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -29,6 +30,7 @@ export function AwayFromWifiSection() {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const nodes = useQuery(relayNodesQueryOptions(client));
+  const paused = useAirgap().enforcement.teamhub === "active";
   const [guideOpen, setGuideOpen] = useState(false);
   const toggleInFlightRef = useRef(false);
 
@@ -61,18 +63,19 @@ export function AwayFromWifiSection() {
     masterEnabled &&
     relayItems.some((node) => node.enabled),
   );
-  const connected = Boolean(
-    nodes.data &&
+  const connected =
     enabled &&
-    relayItems.some((node) => node.enabled && node.connected),
-  );
+    !paused &&
+    relayItems.some((node) => node.enabled && node.connected);
   const relayStatus = unavailable
-    ? { tone: "neutral" as const, text: t(m.relayUnavailable) }
+    ? m.relayUnavailable
     : !enabled
-      ? { tone: "neutral" as const, text: t(m.relayOff) }
-      : connected
-        ? { tone: "success" as const, text: t(m.relayConnected) }
-        : { tone: "neutral" as const, text: t(m.relayConnecting) };
+      ? m.relayOff
+      : paused
+        ? m.relayPaused
+        : connected
+          ? m.relayConnected
+          : m.relayDisconnected;
 
   const switchDisabled = unavailable || toggle.isPending;
   const hasTailscaleField = nodes.data?.tailscale_addresses !== undefined;
@@ -110,8 +113,8 @@ export function AwayFromWifiSection() {
                     {t(m.relayLabel)}
                   </span>
                   <span className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <StatusDot tone={relayStatus.tone} />
-                    {relayStatus.text}
+                    <StatusDot tone={connected ? "success" : "neutral"} />
+                    {t(relayStatus)}
                   </span>
                 </span>
                 <input
