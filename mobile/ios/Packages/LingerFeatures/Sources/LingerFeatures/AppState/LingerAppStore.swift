@@ -65,6 +65,7 @@ public final class LingerAppStore {
     // Pairing & diagnostics state
     public var pinProbe: PairProbeDTO?
     public var isPinProbeBusy: Bool = false
+    public var awaitingRelayApproval: Bool = false
     public var hostProbes: [String: HostProbeDTO] = [:]
     public var isBusy: Bool = false
     public var isRefreshing: Bool = false
@@ -992,12 +993,16 @@ public final class LingerAppStore {
                 )
                 lastCoreTransientError = sanitizedErr
 
-                let relayApproved = route == .connect
-                    && !prevRelayPending.isEmpty
-                    && decodedCore.relayPendingCode.isEmpty
-                    && !decodedCore.demoMode
-                    && decodedCore.phase == "connected"
-                if relayApproved {
+                let relayTransition = resolveRelayApprovalTransition(
+                    isOnConnectRoute: route == .connect,
+                    wasAwaitingRelayApproval: awaitingRelayApproval,
+                    previousRelayPendingCode: prevRelayPending,
+                    incomingRelayPendingCode: decodedCore.relayPendingCode,
+                    incomingPhase: decodedCore.phase,
+                    incomingDemoMode: decodedCore.demoMode
+                )
+                awaitingRelayApproval = relayTransition.awaitingRelayApproval
+                if relayTransition.shouldEnterWorkspace {
                     bannerError = nil
                     connectReturnRoute = nil
                     route = .main(.rooms)
@@ -1204,11 +1209,13 @@ public final class LingerAppStore {
         await refreshAllScopes()
         if resp.ok {
             if core.relayPendingCode.isEmpty {
+                awaitingRelayApproval = false
                 activeConnectSheet = nil
                 connectReturnRoute = nil
                 route = .main(.rooms)
                 activeTab = .rooms
             } else {
+                awaitingRelayApproval = true
                 activeConnectSheet = nil
             }
         } else {
@@ -1240,9 +1247,12 @@ public final class LingerAppStore {
         if resp.ok {
             activeConnectSheet = nil
             if core.relayPendingCode.isEmpty {
+                awaitingRelayApproval = false
                 connectReturnRoute = nil
                 route = .main(.rooms)
                 activeTab = .rooms
+            } else {
+                awaitingRelayApproval = true
             }
         } else {
             bannerError = CoreErrorSanitizer.friendlyPairingMessage(
@@ -1255,6 +1265,7 @@ public final class LingerAppStore {
 
     public func cancelRelayPairing() async {
         simulatedRelayPendingCode = nil
+        awaitingRelayApproval = false
         await disconnectHost()
     }
 
@@ -1681,6 +1692,7 @@ public final class LingerAppStore {
         core.phase = "disconnected"
         core.demoMode = false
         core.relayPendingCode = ""
+        awaitingRelayApproval = false
         roomsScope = RoomsScopeDTO()
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()

@@ -879,4 +879,65 @@ describe("Settings › Phones", () => {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
   });
+
+  it("polls /v0/me/phones so a pending phone appears without a manual refresh", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let phones: PairedPhone[] = [pixel];
+    renderPage(() => phones);
+
+    const list = await screen.findByRole("list", { name: "Paired phones" });
+    expect(within(list).queryByRole("button", { name: "Approve" })).toBeNull();
+
+    phones = [
+      { ...iphone, status: "pending", confirmation_code: "619204" },
+      pixel,
+    ];
+    await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+    expect(await within(list).findByText("619204")).toBeVisible();
+    expect(within(list).getByRole("button", { name: "Approve" })).toBeVisible();
+  });
+
+  it("mints a fresh pairing code after rejecting a pending phone in PhonePairingDialog", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let phones: PairedPhone[] = [pixel];
+    const runtime = renderPage(() => phones);
+    const create = vi
+      .fn()
+      .mockReturnValueOnce(
+        pairingCode({ pairing_uri: "linger://pair?d=first_code" }),
+      )
+      .mockReturnValueOnce(
+        pairingCode({ pairing_uri: "linger://pair?d=second_code" }),
+      );
+    runtime.server.on("POST", "/v0/me/phone-pairings", create);
+    const remove = vi.fn(() => {
+      phones = [pixel];
+      return undefined;
+    });
+    runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", remove);
+
+    const dialog = await openPairing();
+    await within(dialog).findByRole("img", { name: "Pairing code" });
+    expect(create).toHaveBeenCalledTimes(1);
+
+    phones = [
+      { ...iphone, status: "pending", confirmation_code: "042137" },
+      pixel,
+    ];
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    const confirm = await screen.findByRole("dialog", {
+      name: "Is this your phone?",
+    });
+    fireEvent.click(
+      within(confirm).getByRole("button", { name: "Not my phone" }),
+    );
+    await waitFor(() => expect(remove).toHaveBeenCalledOnce());
+
+    const refreshedDialog = await screen.findByRole("dialog", {
+      name: "Pair a phone",
+    });
+    await within(refreshedDialog).findByRole("img", { name: "Pairing code" });
+    expect(create).toHaveBeenCalledTimes(2);
+  });
 });

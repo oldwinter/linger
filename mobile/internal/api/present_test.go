@@ -13,6 +13,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
 func TestPresentErrorHumanizes413AndStructuredErrors(t *testing.T) {
@@ -313,6 +314,16 @@ func TestPresentErrorDistinguishesPairingErrorsFromExpiredSession(t *testing.T) 
 		}
 		if got := api.PresentError(expired); got != sessionExpired {
 			t.Errorf("genuine SESSION_EXPIRED (%s) = %q, want %q", loc, got, sessionExpired)
+		}
+
+		// CloseRefused with PAIRING_EXPIRED reason must present as pairing closed, not session expired.
+		closeExpired := &relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: "PAIRING_EXPIRED"}
+		if got, want := api.PresentError(closeExpired), i18n.T("err.pairing_closed"); got != want {
+			t.Errorf("CloseRefused(PAIRING_EXPIRED) (%s) = %q, want %q", loc, got, want)
+		}
+		closeRemoved := &relaytransport.CloseError{Code: relaytransport.CloseRefused, Reason: "PHONE_REMOVED"}
+		if got, want := api.PresentError(closeRemoved), sessionExpired; got != want {
+			t.Errorf("CloseRefused(PHONE_REMOVED) (%s) = %q, want %q", loc, got, want)
 		}
 	}
 }

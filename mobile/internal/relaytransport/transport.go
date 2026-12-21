@@ -90,6 +90,7 @@ type TransportConfig struct {
 	PreferredRoute        string
 	DialTimeout           time.Duration
 	KeepaliveInterval     time.Duration
+	KeepaliveTimeout      time.Duration
 	Dialer                *websocket.Dialer
 	OnRouteChanged        func(tier, endpoint string)
 	OnRouteEvent          func(RouteEvent)
@@ -106,6 +107,7 @@ type Transport struct {
 	phoneKey          KeyPair
 	dialTimeout       time.Duration
 	keepaliveInterval time.Duration
+	keepaliveTimeout  time.Duration
 	dialer            *websocket.Dialer
 	onRouteChanged    func(tier, endpoint string)
 	onRouteEvent      func(RouteEvent)
@@ -178,6 +180,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		phoneKey:              KeyPair{Private: append([]byte(nil), cfg.PhoneKey.Private...), Public: append([]byte(nil), cfg.PhoneKey.Public...)},
 		dialTimeout:           dialTimeout,
 		keepaliveInterval:     cfg.KeepaliveInterval,
+		keepaliveTimeout:      cfg.KeepaliveTimeout,
 		dialer:                cfg.Dialer,
 		onRouteChanged:        cfg.OnRouteChanged,
 		onRouteEvent:          cfg.OnRouteEvent,
@@ -587,6 +590,7 @@ func (t *Transport) dialOne(
 		SPKIPins:          pins,
 		HandshakeTimeout:  timeout,
 		KeepaliveInterval: t.keepaliveInterval,
+		KeepaliveTimeout:  t.keepaliveTimeout,
 		RouteLabel:        tier,
 		OnApproved:        t.onApproved,
 		OnRTTUpdated: func(rtt time.Duration) {

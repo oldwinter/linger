@@ -48,6 +48,8 @@ import {
   CompanionSwitchRow,
 } from "./companion-ui";
 
+const phonesListPollMs = 3_000;
+
 function RoutingTierCard({
   address,
   badge,
@@ -107,7 +109,10 @@ export function CompanionRemoteSection({
   const approvingPhoneIdsRef = useRef<Set<string>>(new Set());
   const revokingPhoneIdsRef = useRef<Set<string>>(new Set());
 
-  const phonesQuery = useQuery(pairedPhonesQueryOptions(client));
+  const phonesQuery = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    refetchInterval: (query) => (query.state.data ? phonesListPollMs : false),
+  });
   const localClient = isLocalClient(client.api);
   const relayTrafficQuery = useQuery({
     enabled: localClient,
@@ -207,6 +212,7 @@ export function CompanionRemoteSection({
     <CompanionSection
       actions={
         <Button
+          disabled={!phonesQuery.data}
           onClick={() => setPairingOpen(true)}
           size="compact"
           tone="secondary"

@@ -156,6 +156,10 @@ type DialConfig struct {
 	// KeepaliveInterval sets how often stream-0 pings are sent. Zero uses 25s;
 	// a negative value disables keepalives.
 	KeepaliveInterval time.Duration
+	// KeepaliveTimeout closes the session when a stream-0 ping goes unanswered
+	// for this long (detecting half-open TCP/NAT sockets). Zero defaults to
+	// max(KeepaliveInterval*2, 5s) when keepalives are enabled.
+	KeepaliveTimeout time.Duration
 	// RouteLabel tags this session (e.g. "lan", "tailscale", "relay").
 	RouteLabel string
 	// OnApproved is invoked asynchronously if a pending session becomes approved.
@@ -330,8 +334,12 @@ func Dial(ctx context.Context, cfg DialConfig) (*Session, error) {
 	if keepalive == 0 {
 		keepalive = defaultKeepaliveInterval
 	}
+	keepaliveTimeout := cfg.KeepaliveTimeout
+	if keepalive > 0 && keepaliveTimeout <= 0 {
+		keepaliveTimeout = max(keepalive*2, 5*time.Second)
+	}
 	hsCancel()
-	go s.run(keepalive)
+	go s.run(keepalive, keepaliveTimeout)
 	return s, nil
 }
 
@@ -514,7 +522,7 @@ func (s *Session) recordPong() {
 	}
 }
 
-func (s *Session) run(keepalive time.Duration) {
+func (s *Session) run(keepalive, keepaliveTimeout time.Duration) {
 	defer close(s.closed)
 	writeDone := make(chan struct{})
 	go func() {
@@ -526,7 +534,7 @@ func (s *Session) run(keepalive time.Duration) {
 		keepaliveDone = make(chan struct{})
 		go func() {
 			defer close(keepaliveDone)
-			s.keepaliveLoop(keepalive)
+			s.keepaliveLoop(keepalive, keepaliveTimeout)
 		}()
 	}
 	err := s.readLoop()
@@ -538,7 +546,7 @@ func (s *Session) run(keepalive time.Duration) {
 	s.wire.Close(CloseNormal, "")
 }
 
-func (s *Session) keepaliveLoop(interval time.Duration) {
+func (s *Session) keepaliveLoop(interval, timeout time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -546,6 +554,16 @@ func (s *Session) keepaliveLoop(interval time.Duration) {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
+			if timeout > 0 {
+				s.mu.Lock()
+				timedOut := !s.pendingPingAt.IsZero() && time.Since(s.pendingPingAt) >= timeout
+				s.mu.Unlock()
+				if timedOut {
+					s.shutdown(context.DeadlineExceeded)
+					s.wire.Close(CloseHostSilent, "keepalive timeout")
+					return
+				}
+			}
 			_ = s.Ping(s.ctx)
 		}
 	}

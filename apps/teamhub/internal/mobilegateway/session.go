@@ -29,6 +29,9 @@ const (
 	sendQueueDepth   = 256
 	// idleTimeout closes a session that sent nothing, not even a ping.
 	idleTimeout = 90 * time.Second
+	// defaultPendingTimeout matches pairedphone.PendingLifetime so an unapproved
+	// phone session never lingers open on pings after expiring in the database.
+	defaultPendingTimeout = 10 * time.Minute
 )
 
 var errControlQueueFull = errors.New("control send queue full")
@@ -66,12 +69,13 @@ type controlMessage struct {
 
 // session is one authenticated phone connection.
 type session struct {
-	gateway *Gateway
-	phone   Phone
-	wire    wire
-	recv    *noise.CipherState
-	send    *noise.CipherState
-	logger  *slog.Logger
+	gateway  *Gateway
+	phone    Phone
+	phoneKey []byte
+	wire     wire
+	recv     *noise.CipherState
+	send     *noise.CipherState
+	logger   *slog.Logger
 
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -81,10 +85,11 @@ type session struct {
 	urgent      chan []byte
 	asyncResets chan struct{}
 
-	mu       sync.Mutex
-	streams  map[uint32]*stream
-	closing  bool
-	streamWG sync.WaitGroup
+	mu           sync.Mutex
+	streams      map[uint32]*stream
+	closing      bool
+	streamWG     sync.WaitGroup
+	pendingTimer *time.Timer
 }
 
 // serve runs the handshake on a fresh socket and then the session until the
@@ -152,7 +157,7 @@ func (g *Gateway) serve(parent context.Context, w wire, route string) {
 	cancel()
 	sessionCtx, sessionCancel := context.WithCancelCause(context.WithValue(parent, connectionIDKey{}, ids.New("connection")))
 	s := &session{
-		gateway: g, phone: phone, wire: w, recv: recv, send: send,
+		gateway: g, phone: phone, phoneKey: append([]byte(nil), phoneKey...), wire: w, recv: recv, send: send,
 		logger: g.logger.With("phone_id", phone.ID, "route", route),
 		ctx:    sessionCtx, cancel: sessionCancel,
 		out:         make(chan []byte, sendQueueDepth),
@@ -218,6 +223,7 @@ func phoneErrorCode(err error, logger *slog.Logger) string {
 }
 
 func (s *session) run() {
+	s.startPendingDeadline()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -230,6 +236,43 @@ func (s *session) run() {
 	s.streamWG.Wait()
 }
 
+func (s *session) startPendingDeadline() {
+	s.mu.Lock()
+	if !s.phone.Pending || s.closing || s.gateway == nil {
+		s.mu.Unlock()
+		return
+	}
+	timeout := s.gateway.effectivePendingTimeout()
+	if timeout <= 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.pendingTimer = time.AfterFunc(timeout, s.onPendingDeadline)
+	s.mu.Unlock()
+}
+
+func (s *session) onPendingDeadline() {
+	if !s.pending() || s.ctx.Err() != nil {
+		return
+	}
+	if s.gateway != nil && s.gateway.phones != nil && len(s.phoneKey) > 0 {
+		checkCtx, cancel := context.WithTimeout(s.ctx, handshakeTimeout)
+		latest, err := s.gateway.phones.Resume(checkCtx, s.phoneKey)
+		cancel()
+		switch {
+		case err == nil && !latest.Pending:
+			s.approve(latest.SessionDigest)
+			return
+		case errors.Is(err, ErrPhoneRevoked) || errors.Is(err, ErrUnknownPhone):
+			s.wire.Close(closeRefused, "PHONE_REMOVED")
+			s.shutdown(err)
+			return
+		}
+	}
+	s.wire.Close(closeRefused, "PAIRING_EXPIRED")
+	s.shutdown(ErrPairingExpired)
+}
+
 func (s *session) shutdown(cause error) {
 	s.mu.Lock()
 	if s.closing {
@@ -237,11 +280,16 @@ func (s *session) shutdown(cause error) {
 		return
 	}
 	s.closing = true
+	timer := s.pendingTimer
+	s.pendingTimer = nil
 	streams := make([]*stream, 0, len(s.streams))
 	for _, st := range s.streams {
 		streams = append(streams, st)
 	}
 	s.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	if cause == nil {
 		cause = io.EOF
 	}
@@ -485,7 +533,12 @@ func (s *session) approve(digest []byte) {
 	s.phone.Pending = false
 	s.phone.ConfirmationCode = ""
 	s.phone.SessionDigest = append([]byte(nil), digest...)
+	timer := s.pendingTimer
+	s.pendingTimer = nil
 	s.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
 }
 
 func (s *session) lookup(id uint32) *stream {

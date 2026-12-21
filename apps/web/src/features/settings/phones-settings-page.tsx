@@ -43,6 +43,7 @@ import {
 } from "./settings-ui";
 
 const toastMs = 4_000;
+const phonesListPollMs = 3_000;
 
 /** Settings › Phones: pair the Mobile App with this computer and manage phones. */
 export function PhonesSettingsPage() {
@@ -101,7 +102,10 @@ function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const phones = useQuery(pairedPhonesQueryOptions(client));
+  const phones = useQuery({
+    ...pairedPhonesQueryOptions(client),
+    refetchInterval: (query) => (query.state.data ? phonesListPollMs : false),
+  });
   const workspace = useDesktopLocalWorkspaceState();
   const [pairing, setPairing] = useState(false);
   const [removing, setRemoving] = useState<PairedPhone>();

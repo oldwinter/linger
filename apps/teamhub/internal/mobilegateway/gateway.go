@@ -110,6 +110,10 @@ type Config struct {
 	// AirGapped reports whether Air-Gapped mode is active; when true, every
 	// outbound Relay link is immediately disconnected and refused.
 	AirGapped func() bool
+	// PendingTimeout bounds how long an unapproved pending phone session may
+	// stay open before the Gateway rechecks approval or closes with
+	// PAIRING_EXPIRED. Zero defaults to defaultPendingTimeout (10 minutes).
+	PendingTimeout time.Duration
 }
 
 // Gateway owns every live phone session.
@@ -130,6 +134,7 @@ type Gateway struct {
 	// spareIdleTimeout overrides relaySilenceTimeout on idle Relay spare
 	// sockets in tests.
 	spareIdleTimeout time.Duration
+	pendingTimeout   time.Duration
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -164,8 +169,16 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		voiceBridgeToken: cfg.VoiceBridgeToken, activityLedger: cfg.ActivityLedger,
 		airGappedFn: cfg.AirGapped, handler: handler, phones: phones,
 		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
-		pairing: newRateLimiter(pairingPerMinute, time.Minute),
+		pairing:        newRateLimiter(pairingPerMinute, time.Minute),
+		pendingTimeout: cfg.PendingTimeout,
 	}
+}
+
+func (g *Gateway) effectivePendingTimeout() time.Duration {
+	if g.pendingTimeout > 0 {
+		return g.pendingTimeout
+	}
+	return defaultPendingTimeout
 }
 
 // IsAirGapped reports whether outbound Relay links are currently hard-blocked.

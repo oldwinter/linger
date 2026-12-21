@@ -996,3 +996,98 @@ func TestTransportThreeTierDowngradePinningTryLANUpgradeAndDiagnostics(t *testin
 		t.Fatalf("last route event = %+v, want upgrade/try_lan_upgrade", lastEv)
 	}
 }
+
+func TestSessionKeepaliveTimeoutClosesHalfOpenPendingSocket(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Custom server that completes Noise_XK pending handshake, then goes silent
+	// (never replies pong and never closes TCP) to simulate a half-open socket.
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	releaseServer := make(chan struct{})
+	defer close(releaseServer)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		wire := NewWSWire(conn)
+		hs, err := noise.NewHandshakeState(noise.Config{
+			CipherSuite: CipherSuite,
+			Pattern:     noise.HandshakeXK,
+			Initiator:   false,
+			Prologue:    Prologue(hostKey.Public),
+			StaticKeypair: noise.DHKey{
+				Private: hostKey.Private,
+				Public:  hostKey.Public,
+			},
+		})
+		if err != nil {
+			return
+		}
+		first, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+			return
+		}
+		second, _, _, err := hs.WriteMessage(nil, nil)
+		if err != nil || wire.Write(r.Context(), second) != nil {
+			return
+		}
+		third, err := wire.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_, _, sendCipher, err := hs.ReadMessage(nil, third)
+		if err != nil {
+			return
+		}
+		welcome, _ := json.Marshal(WelcomePayload{
+			Type:    "pending",
+			PhoneID: "phone_silent",
+			Name:    "Silent Mac",
+			Code:    "112233",
+		})
+		ct, err := sendCipher.Encrypt(nil, nil, welcome)
+		if err != nil || wire.Write(r.Context(), ct) != nil {
+			return
+		}
+		// Stay open and ignore all incoming pings (half-open peer).
+		<-releaseServer
+	}))
+	defer srv.Close()
+
+	sess, err := Dial(context.Background(), DialConfig{
+		EndpointURL:       "ws" + strings.TrimPrefix(srv.URL, "http"),
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		Hello:             HelloPayload{Type: "pair", Invite: "inv_silent", Name: "Phone", Platform: "android"},
+		KeepaliveInterval: 20 * time.Millisecond,
+		KeepaliveTimeout:  60 * time.Millisecond,
+		RouteLabel:        RouteLAN,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	if !sess.Pending() || sess.ConfirmationCode() != "112233" {
+		t.Fatalf("expected pending 112233, got pending=%v code=%q", sess.Pending(), sess.ConfirmationCode())
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err = sess.WaitApproved(waitCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitApproved err = %v, want context.DeadlineExceeded", err)
+	}
+}

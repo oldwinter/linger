@@ -27,6 +27,7 @@ type pipeWire struct {
 	closed    chan struct{}
 	closeOnce *sync.Once
 	code      chan int
+	reason    chan string
 }
 
 func newPipe() (*pipeWire, *pipeWire) {
@@ -34,8 +35,9 @@ func newPipe() (*pipeWire, *pipeWire) {
 	closed := make(chan struct{})
 	closeOnce := &sync.Once{}
 	code := make(chan int, 2)
-	return &pipeWire{in: ab, out: ba, closed: closed, closeOnce: closeOnce, code: code},
-		&pipeWire{in: ba, out: ab, closed: closed, closeOnce: closeOnce, code: code}
+	reason := make(chan string, 2)
+	return &pipeWire{in: ab, out: ba, closed: closed, closeOnce: closeOnce, code: code, reason: reason},
+		&pipeWire{in: ba, out: ab, closed: closed, closeOnce: closeOnce, code: code, reason: reason}
 }
 
 func (p *pipeWire) Read(ctx context.Context) ([]byte, error) {
@@ -67,9 +69,13 @@ func (p *pipeWire) Write(ctx context.Context, m []byte) error {
 	}
 }
 
-func (p *pipeWire) Close(code int, _ string) {
+func (p *pipeWire) Close(code int, reason string) {
 	select {
 	case p.code <- code:
+	default:
+	}
+	select {
+	case p.reason <- reason:
 	default:
 	}
 	p.closeOnce.Do(func() {
@@ -603,5 +609,104 @@ func TestTakeoverLeaseConnectionChangesWhenPhoneResumes(t *testing.T) {
 	resumed, _ := startSession(t, g, helloPayload{Type: "resume"}, static)
 	if next := read(resumed, 1, "GET", ""); next == "" || next == first {
 		t.Fatal("connection identity reused after resume")
+	}
+}
+
+func TestPendingSessionExpiresWithPairingExpired(t *testing.T) {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phones := &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"invite": true}, pending: true}
+	g := New(Config{
+		Key:            key,
+		ComputerName:   "test",
+		PendingTimeout: 80 * time.Millisecond,
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), phones, slog.New(slog.DiscardHandler))
+
+	phone, serverWire := startSession(t, g, helloPayload{Type: "pair", Invite: "invite", Name: "Pixel", Platform: "android"}, phoneKey(t))
+	if phone.hello.Type != "pending" || phone.hello.Code != "042137" {
+		t.Fatalf("hello = %+v, want pending 042137", phone.hello)
+	}
+
+	// Keep sending pings while pending; expiry must still close the session
+	// instead of keeping the phone stuck on the confirmation code forever.
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-serverWire.closed:
+				return
+			case <-ticker.C:
+				encoded, _ := json.Marshal(controlMessage{Type: "ping"})
+				raw, _ := encodeFrame(frameControl, controlStream, encoded)
+				if ciphertext, err := phone.send.Encrypt(nil, nil, raw); err == nil {
+					_ = phone.wire.Write(context.Background(), ciphertext)
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-serverWire.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending session stayed open past PendingTimeout")
+	}
+	<-pingDone
+
+	if code := <-phone.wire.code; code != closeRefused {
+		t.Fatalf("close code = %d, want %d", code, closeRefused)
+	}
+	if reason := <-phone.wire.reason; reason != "PAIRING_EXPIRED" {
+		t.Fatalf("close reason = %q, want PAIRING_EXPIRED", reason)
+	}
+}
+
+func TestPendingSessionApprovedBeforeDeadlineStaysOpen(t *testing.T) {
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	key, err := NewStaticKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phones := &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"invite": true}, pending: true}
+	g := New(Config{
+		Key:            key,
+		ComputerName:   "test",
+		PendingTimeout: 120 * time.Millisecond,
+	}, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), phones, slog.New(slog.DiscardHandler))
+
+	phone, serverWire := startSession(t, g, helloPayload{Type: "pair", Invite: "invite", Name: "Pixel", Platform: "android"}, phoneKey(t))
+	if phone.hello.Type != "pending" {
+		t.Fatalf("hello = %+v, want pending", phone.hello)
+	}
+	g.Approve("phone_1", []byte("digest-1"))
+	control := phone.next()
+	if control.kind != frameControl || !strings.Contains(string(control.payload), `"approved"`) {
+		t.Fatalf("control frame = %+v, want approved", control)
+	}
+
+	// Wait past PendingTimeout; approved session must remain open and serve requests.
+	time.Sleep(180 * time.Millisecond)
+	select {
+	case <-serverWire.closed:
+		t.Fatal("approved session closed after PendingTimeout")
+	default:
+	}
+	head, _ := json.Marshal(requestHead{Method: "GET", Path: "/v0/me"})
+	phone.write(frameRequest, 1, head)
+	phone.write(frameEnd, 1, nil)
+	resp, _ := phone.response(1)
+	if resp.Status != http.StatusOK {
+		t.Fatalf("GET /v0/me status = %d, want 200", resp.Status)
 	}
 }

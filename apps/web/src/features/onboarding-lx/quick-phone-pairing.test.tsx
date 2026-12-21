@@ -510,4 +510,163 @@ describe("Unified single-QR phone pairing overlay", () => {
     shell.unmount();
     expect(desktop.api.stopQuickPhonePairing).toHaveBeenCalledTimes(1);
   });
+
+  it("surfaces a pre-existing pending Relay phone on open, completes approval, and mints a new code on reject", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let currentPhones: Array<{
+      id: string;
+      name: string;
+      platform: "android" | "ios";
+      status: "pending" | "approved";
+      confirmation_code?: string;
+      connected: boolean;
+      last_seen_at: string;
+    }> = [
+      {
+        id: "phone_pending_1",
+        name: "Pixel 9 Pro",
+        platform: "android",
+        status: "pending",
+        confirmation_code: "472910",
+        connected: false,
+        last_seen_at: new Date().toISOString(),
+      },
+    ];
+    let pairingCodeCalls = 0;
+    runtime.server.on("GET", "/v0/me/phones", () => ({ items: currentPhones }));
+    runtime.server.on("POST", "/v0/me/phone-pairings", () => {
+      pairingCodeCalls += 1;
+      return {
+        computer_name: "Studio Mac",
+        host_id: "host_studio",
+        pairing_uri: `lingerx://pair?d=code_${String(pairingCodeCalls)}`,
+        relay_url: "wss://relay.example.test",
+        lan_urls: [],
+        expires_at: new Date(Date.now() + 180_000).toISOString(),
+      };
+    });
+    runtime.server.on("DELETE", "/v0/me/phones/{phoneId}", () => {
+      currentPhones = [];
+      return new Response(null, { status: 204 });
+    });
+    runtime.server.on("POST", "/v0/me/phones/{phoneId}/approve", () => {
+      currentPhones = currentPhones.map((phone) => ({
+        ...phone,
+        status: "approved",
+        connected: true,
+      }));
+      return new Response(null, { status: 204 });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const interfaceCtxValue = {
+      simple: true,
+      preview: false,
+      inChat: true,
+      direct: true,
+      busy: false,
+      showExplore: false,
+      reason: null,
+      invitation: null,
+      rooms: [],
+      choose: vi.fn(),
+      explore: vi.fn(),
+      returnToChat: vi.fn(),
+      markExplored: vi.fn(),
+      invite: vi.fn(),
+      openActions: vi.fn(),
+      openSettings: vi.fn(),
+      createRoom: vi.fn(),
+      setRequest: vi.fn(),
+      track: vi.fn(),
+    } as unknown as React.ComponentProps<typeof InterfaceContext>["value"];
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten_1/rooms/room_1"]}>
+            <InterfaceContext value={interfaceCtxValue}>
+              <OnboardingLxProvider
+                accountId="acct_1"
+                activeRoomId="room_1"
+                anotherMeRoomId="room_1"
+                hasChatHistory
+                inChat
+                inert={false}
+                roomCount={1}
+                tenantId="ten_1"
+              >
+                <ModeCommands close={vi.fn()} query="pair" />
+              </OnboardingLxProvider>
+            </InterfaceContext>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Pair Phone" }));
+    await screen.findByTestId("quick-pair-relay-approval");
+    expect(
+      screen.getByTestId("quick-pair-relay-confirm-code"),
+    ).toHaveTextContent("472 910");
+    // No spent pairing code is requested while a pre-existing pending phone is shown.
+    expect(pairingCodeCalls).toBe(0);
+
+    // Rejecting clears the pending phone and requests a fresh Relay QR code.
+    fireEvent.click(screen.getByTestId("quick-pair-relay-reject"));
+    await waitFor(() => {
+      expect(screen.getByTestId("quick-pair-qr-box")).toHaveAttribute(
+        "data-pair-mode",
+        "relay",
+      );
+    });
+    expect(pairingCodeCalls).toBe(1);
+
+    // A new pending phone scans, then gets rejected -> mints another fresh code.
+    currentPhones = [
+      {
+        id: "phone_pending_2",
+        name: "Pixel 10",
+        platform: "android",
+        status: "pending",
+        confirmation_code: "903155",
+        connected: false,
+        last_seen_at: new Date().toISOString(),
+      },
+    ];
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["teamhub", "me", "phones"],
+      });
+    });
+    await screen.findByTestId("quick-pair-relay-approval");
+    fireEvent.click(screen.getByTestId("quick-pair-relay-reject"));
+    await waitFor(() => expect(pairingCodeCalls).toBe(2));
+
+    // A third phone scans and gets approved -> transitions cleanly to success.
+    currentPhones = [
+      {
+        id: "phone_pending_3",
+        name: "Pixel 9 Pro",
+        platform: "android",
+        status: "pending",
+        confirmation_code: "118822",
+        connected: false,
+        last_seen_at: new Date().toISOString(),
+      },
+    ];
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["teamhub", "me", "phones"],
+      });
+    });
+    await screen.findByTestId("quick-pair-relay-approval");
+    fireEvent.click(screen.getByTestId("quick-pair-relay-approve"));
+    await screen.findByTestId("quick-pair-success");
+    expect(screen.getByTestId("quick-pair-success")).toHaveTextContent(
+      /Pixel 9 Pro/,
+    );
+  });
 });

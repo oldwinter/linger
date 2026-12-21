@@ -19,6 +19,44 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
+var (
+	relayPendingResumeInitialBackoff = 1 * time.Second
+	relayPendingResumeMaxBackoff     = 5 * time.Second
+	relayPendingMaxWait              = 11 * time.Minute
+	relayPendingResumeDialTimeout    = 15 * time.Second
+)
+
+func isTerminalRelayPendingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refused *relaytransport.RefusedError
+	if errors.As(err, &refused) {
+		return true
+	}
+	if ce, ok := relaytransport.AsCloseError(err); ok {
+		return ce.Code == relaytransport.CloseRefused
+	}
+	return false
+}
+
+func relayPendingErrorPhase(err error) ConnectionPhase {
+	var refused *relaytransport.RefusedError
+	if errors.As(err, &refused) {
+		switch strings.ToUpper(strings.TrimSpace(refused.Code)) {
+		case "PHONE_REMOVED", "PHONE_UNKNOWN":
+			return PhaseExpired
+		}
+	}
+	if ce, ok := relaytransport.AsCloseError(err); ok && ce.Code == relaytransport.CloseRefused {
+		switch strings.ToUpper(strings.TrimSpace(ce.Reason)) {
+		case "PHONE_REMOVED", "PHONE_UNKNOWN":
+			return PhaseExpired
+		}
+	}
+	return PhaseDisconnected
+}
+
 // PairWithRelayURI parses a TeamHub Noise_XK pairing URI (`linger://pair?d=...`
 // or `lingerx://pair?d=...`), generates an X25519 phone key pair stored strictly
 // in OS keychain/SecretsBackend, completes the Noise_XK pairing handshake, and
@@ -223,11 +261,15 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		s.mu.Unlock()
 	}
 
+	pending := sess.Pending()
+	pendingCode := sess.ConfirmationCode()
+
 	s.mu.Lock()
 	if s.connGen != myGen {
 		s.mu.Unlock()
 		_ = client.Close()
 		connCancel()
+		sessCancel()
 		return config.HostProfile{}, context.Canceled
 	}
 	s.client = client
@@ -239,8 +281,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if !s.rttPinned {
 		s.rttMs = int(client.LastRTT().Milliseconds())
 	}
-	if sess.Pending() {
-		s.relayPendingCode = sess.ConfirmationCode()
+	if pending {
+		s.relayPendingCode = pendingCode
 		s.phase = PhaseConnecting
 		s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": s.relayPendingCode})
 	}
@@ -248,7 +290,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 	s.notify()
 
-	if sess.Pending() {
+	if pending {
+		connCancel()
 		go s.waitRelayApproval(sessCtx, myGen, profile.ID, client, sess)
 		return profile, nil
 	}
@@ -257,29 +300,205 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 }
 
 func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, hostID string, client *api.Client, sess *relaytransport.Session) {
-	if err := sess.WaitApproved(sessCtx); err != nil {
+	waitCtx, waitCancel := context.WithTimeout(sessCtx, relayPendingMaxWait)
+	defer waitCancel()
+
+	failPending := func(err error) {
 		s.mu.Lock()
 		if s.connGen == myGen {
 			s.relayPendingCode = ""
 			s.phase = PhaseDisconnected
 			s.transientError = api.PresentError(err)
+			s.statusMessage = ""
 		}
 		s.mu.Unlock()
 		s.notify()
+	}
+
+	backoff := relayPendingResumeInitialBackoff
+	for {
+		if err := sess.WaitApproved(waitCtx); err == nil {
+			break
+		} else {
+			if sessCtx.Err() != nil {
+				return
+			}
+			if waitCtx.Err() != nil {
+				failPending(&relaytransport.RefusedError{Code: "PAIRING_EXPIRED"})
+				return
+			}
+			if isTerminalRelayPendingError(err) {
+				failPending(err)
+				return
+			}
+		}
+
+		// A transient disconnect (Wi-Fi blip, screen lock, NAT/keepalive drop, or
+		// transport route switch) does not cancel the pending pairing on TeamHub.
+		// Resume with the saved phone key to observe approval, rejection, expiry,
+		// or continue waiting with the same confirmation code.
+		tr := client.RelayTransport()
+		if tr == nil {
+			failPending(relaytransport.ErrSessionClosed)
+			return
+		}
+		if live := tr.Session(); live != nil && live != sess {
+			sess = live
+			if !sess.Pending() {
+				break
+			}
+			if code := sess.ConfirmationCode(); code != "" {
+				s.mu.Lock()
+				if s.connGen == myGen && s.relayPendingCode != code {
+					s.relayPendingCode = code
+					s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": code})
+				}
+				s.mu.Unlock()
+				s.notify()
+			}
+			continue
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			if sessCtx.Err() != nil {
+				return
+			}
+			failPending(&relaytransport.RefusedError{Code: "PAIRING_EXPIRED"})
+			return
+		case <-timer.C:
+		}
+		if backoff < relayPendingResumeMaxBackoff {
+			backoff = min(backoff*2, relayPendingResumeMaxBackoff)
+		}
+
+		s.mu.RLock()
+		stale := s.connGen != myGen || s.client != client
+		s.mu.RUnlock()
+		if stale {
+			return
+		}
+
+		dialCtx, dialCancel := context.WithTimeout(waitCtx, relayPendingResumeDialTimeout)
+		resumed, dialErr := tr.EnsureConnected(dialCtx)
+		dialCancel()
+		if dialErr != nil {
+			if sessCtx.Err() != nil {
+				return
+			}
+			if waitCtx.Err() != nil {
+				failPending(&relaytransport.RefusedError{Code: "PAIRING_EXPIRED"})
+				return
+			}
+			if isTerminalRelayPendingError(dialErr) {
+				failPending(dialErr)
+				return
+			}
+			continue
+		}
+		sess = resumed
+		backoff = relayPendingResumeInitialBackoff
+		if !sess.Pending() {
+			break
+		}
+		if code := sess.ConfirmationCode(); code != "" {
+			s.mu.Lock()
+			if s.connGen == myGen {
+				s.relayPendingCode = code
+				s.syncClientRouteLocked(client)
+				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": code})
+			}
+			s.mu.Unlock()
+			s.notify()
+		}
+	}
+
+	s.mu.RLock()
+	stale := s.connGen != myGen || s.client != client
+	s.mu.RUnlock()
+	if stale {
 		return
 	}
-	s.mu.Lock()
-	if s.connGen != myGen {
-		s.mu.Unlock()
-		return
-	}
-	s.relayPendingCode = ""
-	s.mu.Unlock()
 	profile, ok := s.cfg.Host(hostID)
 	if !ok {
 		return
 	}
-	_ = s.finishRelayActivation(sessCtx, sessCtx, myGen, profile, client)
+	s.activateApprovedRelayHost(sessCtx, myGen, profile, client)
+}
+
+func (s *AppStore) activateApprovedRelayHost(sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) {
+	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
+
+	s.mu.Lock()
+	if s.connGen != myGen || s.client != client {
+		s.mu.Unlock()
+		return
+	}
+	s.identityHostID = profile.ID
+	s.phase = PhaseConnected
+	s.offlineViewingCache = false
+	s.relayPendingCode = ""
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.routeDiag = client.RouteDiagnostics()
+	if !s.rttPinned {
+		s.rttMs = profile.LastRTTMs
+	}
+	s.transientError = ""
+	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	s.mu.Unlock()
+	s.notify()
+
+	// Hydrate workspace asynchronously after the atomic Connected transition so
+	// mobile UIs leave the confirmation screen immediately and never drop the
+	// transition on an intermediate RefreshActiveHost notification.
+	go func(bgCtx context.Context, prof config.HostProfile) {
+		if err := s.RefreshActiveHost(bgCtx); err != nil {
+			s.mu.RLock()
+			stale := s.connGen != myGen || s.client != client
+			s.mu.RUnlock()
+			if stale || bgCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, api.ErrUnauthorized) {
+				s.mu.Lock()
+				if s.connGen == myGen {
+					s.phase = PhaseExpired
+					s.transientError = i18n.T("state.err.session_expired_device")
+				}
+				s.mu.Unlock()
+				s.notify()
+				return
+			}
+			s.mu.Lock()
+			if s.connGen == myGen {
+				s.phase = PhaseReconnecting
+				s.offlineViewingCache = len(s.rooms) > 0
+				s.transientError = api.PresentError(err)
+			}
+			s.mu.Unlock()
+			s.notify()
+			return
+		}
+		s.mu.RLock()
+		stale := s.connGen != myGen || s.client != client
+		s.mu.RUnlock()
+		if stale || bgCtx.Err() != nil {
+			return
+		}
+		_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
+		s.drainOutboxes(bgCtx)
+		if prof.PushEnabled {
+			_, _ = s.SyncPushGrant(bgCtx)
+		}
+	}(sessCtx, profile)
+
+	s.startRealtime(client, myGen)
 }
 
 func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) error {
@@ -541,6 +760,12 @@ func (s *AppStore) SetHostPreferredRoute(ctx context.Context, hostID, route stri
 // mode. It leaves the active session untouched if LAN is still unreachable and
 // reports whether an upgrade occurred.
 func (s *AppStore) TryLANUpgrade(ctx context.Context) bool {
+	s.mu.RLock()
+	awaitingApproval := s.relayPendingCode != ""
+	s.mu.RUnlock()
+	if awaitingApproval {
+		return false
+	}
 	ah, ok := s.cfg.ActiveHost()
 	if !ok || ah.EffectivePreferredRoute() != config.RoutePreferenceAuto {
 		return false

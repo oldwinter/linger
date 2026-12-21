@@ -245,4 +245,58 @@ final class Wave2PairingAndDeepLinkTests: XCTestCase {
             txtRecords: ["tls": "1", "fp": "not-a-valid-43-char-fp"]
         ))
     }
+
+    func testRelayQrScanGateAndMultiSnapshotApprovalTransition() {
+        XCTAssertTrue(shouldScanQrFrames(isOnConnectRoute: true, isBusy: false, relayPendingCode: "", hasActiveSheet: false))
+        XCTAssertFalse(shouldScanQrFrames(isOnConnectRoute: true, isBusy: false, relayPendingCode: "482915", hasActiveSheet: false))
+        XCTAssertFalse(shouldScanQrFrames(isOnConnectRoute: true, isBusy: true, relayPendingCode: "", hasActiveSheet: false))
+        XCTAssertFalse(shouldScanQrFrames(isOnConnectRoute: true, isBusy: false, relayPendingCode: "", hasActiveSheet: true))
+
+        // Atomic approval
+        let atomic = resolveRelayApprovalTransition(
+            isOnConnectRoute: true,
+            wasAwaitingRelayApproval: true,
+            previousRelayPendingCode: "482915",
+            incomingRelayPendingCode: "",
+            incomingPhase: "connected",
+            incomingDemoMode: false
+        )
+        XCTAssertTrue(atomic.shouldEnterWorkspace)
+        XCTAssertFalse(atomic.awaitingRelayApproval)
+
+        // Multi-snapshot approval: code clears during connecting, then connected arrives
+        let mid = resolveRelayApprovalTransition(
+            isOnConnectRoute: true,
+            wasAwaitingRelayApproval: true,
+            previousRelayPendingCode: "482915",
+            incomingRelayPendingCode: "",
+            incomingPhase: "connecting",
+            incomingDemoMode: false
+        )
+        XCTAssertFalse(mid.shouldEnterWorkspace)
+        XCTAssertTrue(mid.awaitingRelayApproval)
+
+        let done = resolveRelayApprovalTransition(
+            isOnConnectRoute: true,
+            wasAwaitingRelayApproval: mid.awaitingRelayApproval,
+            previousRelayPendingCode: "",
+            incomingRelayPendingCode: "",
+            incomingPhase: "connected",
+            incomingDemoMode: false
+        )
+        XCTAssertTrue(done.shouldEnterWorkspace)
+        XCTAssertFalse(done.awaitingRelayApproval)
+
+        // Rejection / expiry clears awaiting state without entering workspace
+        let expired = resolveRelayApprovalTransition(
+            isOnConnectRoute: true,
+            wasAwaitingRelayApproval: true,
+            previousRelayPendingCode: "482915",
+            incomingRelayPendingCode: "",
+            incomingPhase: "disconnected",
+            incomingDemoMode: false
+        )
+        XCTAssertFalse(expired.shouldEnterWorkspace)
+        XCTAssertFalse(expired.awaitingRelayApproval)
+    }
 }

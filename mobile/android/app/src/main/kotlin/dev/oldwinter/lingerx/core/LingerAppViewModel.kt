@@ -373,7 +373,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 _uiState.update { st ->
                     val nextRoute = if (st.route is AppRoute.Connect || st.route is AppRoute.Main) targetRoute else st.route
-                    st.copy(nativeCoreActive = true, bannerError = null, route = nextRoute)
+                    st.copy(
+                        nativeCoreActive = true,
+                        bannerError = null,
+                        awaitingRelayApproval = awaitingRelayApproval,
+                        route = nextRoute,
+                    )
                 }
                 val hasPendingLink = !deepLinks.pendingDeepLink.isNullOrBlank() ||
                     booted.core.pendingDeepLink.isNotBlank() ||
@@ -488,14 +493,19 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                             previousCoreError = prev.lastCoreTransientError,
                             incomingCoreError = sanitizedCoreErr,
                         )
-                        val relayJustApproved = prev.route is AppRoute.Connect &&
-                            prev.core.relayPendingCode.isNotBlank() &&
-                            core.relayPendingCode.isBlank() &&
-                            !core.demoMode &&
-                            core.phase == "connected"
+                        val relayTransition = resolveRelayApprovalTransition(
+                            isOnConnectRoute = prev.route is AppRoute.Connect,
+                            wasAwaitingRelayApproval = prev.awaitingRelayApproval,
+                            previousRelayPendingCode = prev.core.relayPendingCode,
+                            incomingRelayPendingCode = core.relayPendingCode,
+                            incomingPhase = core.phase,
+                            incomingDemoMode = core.demoMode,
+                        )
+                        val relayJustApproved = relayTransition.shouldEnterWorkspace
                         next = next.copy(
                             core = core,
                             lastCoreTransientError = sanitizedCoreErr,
+                            awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                             bannerError = if (relayJustApproved) null else resolvedBanner,
                             route = if (relayJustApproved) AppRoute.Main(RootTab.ROOMS) else next.route,
                             connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
@@ -1903,6 +1913,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 st.copy(
                     busy = false,
+                    awaitingRelayApproval = awaitingRelayCode,
                     bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
                     route = nextRoute,
                     connectReturnRoute = nextReturn,
@@ -2035,7 +2046,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private fun resetToConnect() {
         _uiState.update {
             it.copy(
-                core = it.core.copy(phase = "disconnected", demoMode = false),
+                core = it.core.copy(phase = "disconnected", demoMode = false, relayPendingCode = ""),
+                awaitingRelayApproval = false,
                 activeVoiceSession = null,
                 minimizedVoice = null,
                 activeRoomDetail = null,

@@ -125,19 +125,37 @@ export function OnboardingLxQuickPhonePairingModal() {
     [phonesQuery.data],
   );
 
-  // Snapshot existing Relay phone IDs once the initial list resolves.
+  // Snapshot already-approved Relay phone IDs once the initial list resolves so
+  // any pending phone (including one that arrived before the modal opened or
+  // raced the initial list fetch) surfaces immediately for confirmation.
   useEffect(() => {
     if (phonesQuery.data && knownRelayIds === null) {
-      setKnownRelayIds(new Set(relayPhones.map((item) => item.id)));
+      setKnownRelayIds(
+        new Set(
+          relayPhones
+            .filter((item) => item.status !== "pending")
+            .map((item) => item.id),
+        ),
+      );
     }
   }, [knownRelayIds, phonesQuery.data, relayPhones]);
 
-  const newRelayPhone = useMemo(() => {
+  const pendingRelayPhone = useMemo(
+    () => relayPhones.find((item) => item.status === "pending"),
+    [relayPhones],
+  );
+  const approvedNewRelayPhone = useMemo(() => {
     if (!knownRelayIds) return undefined;
-    return relayPhones.find((item) => !knownRelayIds.has(item.id));
+    return relayPhones.find(
+      (item) => item.status === "approved" && !knownRelayIds.has(item.id),
+    );
   }, [knownRelayIds, relayPhones]);
 
-  const shouldLoadRelayCode = !pairedBannerName && !newRelayPhone;
+  const shouldLoadRelayCode =
+    !pairedBannerName &&
+    !pendingRelayPhone &&
+    !approvedNewRelayPhone &&
+    (knownRelayIds !== null || phonesQuery.isError);
   const relayCodeQuery = useQuery({
     ...phonePairingCodeQueryOptions(client, relayAttempt),
     enabled: shouldLoadRelayCode,
@@ -186,8 +204,7 @@ export function OnboardingLxQuickPhonePairingModal() {
       ? (liveDesktopQuick.lastPairedDevice?.deviceName ??
         t(m.quickPairSuccessDefaultName))
       : null;
-  const relayApprovedName =
-    newRelayPhone?.status === "approved" ? newRelayPhone.name : null;
+  const relayApprovedName = approvedNewRelayPhone?.name ?? null;
   const completedPhoneName =
     pairedBannerName ?? desktopPairedName ?? relayApprovedName;
 
@@ -232,6 +249,11 @@ export function OnboardingLxQuickPhonePairingModal() {
 
   const rejectMutation = useMutation({
     mutationFn: (phoneId: string) => removePairedPhone(client, phoneId),
+    onSuccess: () => {
+      // Rejecting spends the one-time invite code; mint a fresh QR code so the
+      // user can scan again without manually hitting refresh.
+      setRelayAttempt((value) => value + 1);
+    },
     onSettled: () =>
       queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() }),
   });
@@ -307,7 +329,7 @@ export function OnboardingLxQuickPhonePairingModal() {
   ]);
 
   const showPendingRelayApproval =
-    !completedPhoneName && newRelayPhone?.status === "pending";
+    !completedPhoneName && Boolean(pendingRelayPhone);
 
   const activeQrUri =
     effectiveMode === "relay"
@@ -399,13 +421,13 @@ export function OnboardingLxQuickPhonePairingModal() {
                 </Button>
               </div>
             </div>
-          ) : showPendingRelayApproval && newRelayPhone ? (
+          ) : showPendingRelayApproval && pendingRelayPhone ? (
             <PendingRelayApprovalView
               approving={approveMutation.isPending}
               error={approveMutation.error ?? rejectMutation.error}
-              onApprove={() => approveMutation.mutate(newRelayPhone.id)}
-              onReject={() => rejectMutation.mutate(newRelayPhone.id)}
-              phone={newRelayPhone}
+              onApprove={() => approveMutation.mutate(pendingRelayPhone.id)}
+              onReject={() => rejectMutation.mutate(pendingRelayPhone.id)}
+              phone={pendingRelayPhone}
               rejecting={rejectMutation.isPending}
             />
           ) : (

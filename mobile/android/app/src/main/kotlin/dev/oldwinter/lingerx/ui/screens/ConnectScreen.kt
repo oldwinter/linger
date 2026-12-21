@@ -110,6 +110,7 @@ import dev.oldwinter.lingerx.core.normalizePinHostUrl
 import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
 import dev.oldwinter.lingerx.core.resolveTransparentRoute
 import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
+import dev.oldwinter.lingerx.core.shouldScanQrFrames
 import dev.oldwinter.lingerx.ui.components.ConnectNearbyEmptyArea
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
@@ -310,7 +311,7 @@ fun ConnectScreen(
             )
         }.getOrDefault(1f)
     }
-    val runReticleSweep = isCameraGranted && animatorScale > 0f
+    val runReticleSweep = isCameraGranted && relayPendingCode.isBlank() && animatorScale > 0f
 
     val viewfinderPane: @Composable (Modifier, Boolean) -> Unit = { paneMod, compactVertical ->
         Box(
@@ -324,7 +325,13 @@ fun ConnectScreen(
                 flashEnabled = flashOn,
                 cameraGranted = isCameraGranted,
                 active = isActiveDestination,
-                scanningEnabled = isActiveDestination && !busy && activeSheet == ConnectSheetMode.NONE && onDecodeQrFrame != null,
+                scanningEnabled = shouldScanQrFrames(
+                    isActiveDestination = isActiveDestination,
+                    busy = busy,
+                    relayPendingCode = relayPendingCode,
+                    hasActiveSheet = activeSheet != ConnectSheetMode.NONE,
+                    hasDecoder = onDecodeQrFrame != null,
+                ),
                 onDecodeQrFrame = onDecodeQrFrame,
                 onQrResult = { decoded ->
                     if (decoded.isPairingUri && decoded.text.isNotBlank()) {
@@ -479,6 +486,7 @@ fun ConnectScreen(
                                 text = stringResource(
                                     when {
                                         !isCameraGranted -> R.string.connect_camera_tap_prompt
+                                        relayPendingCode.isNotBlank() -> R.string.connect_relay_verify_waiting
                                         scanNotice == QrScanNotice.DETECTED -> R.string.connect_qr_detected
                                         scanNotice == QrScanNotice.UNRECOGNIZED -> R.string.connect_qr_unrecognized
                                         else -> R.string.connect_camera_active_hint

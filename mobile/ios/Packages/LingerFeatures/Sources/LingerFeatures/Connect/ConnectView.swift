@@ -261,7 +261,12 @@ public struct ConnectView: View {
             if cameraPermission == .authorized {
                 QRScannerCameraView(
                     isActive: store.route == .connect,
-                    scanningEnabled: store.route == .connect && !store.isBusy && store.activeConnectSheet == nil,
+                    scanningEnabled: shouldScanQrFrames(
+                        isOnConnectRoute: store.route == .connect,
+                        isBusy: store.isBusy,
+                        relayPendingCode: store.effectiveRelayPendingCode,
+                        hasActiveSheet: store.activeConnectSheet != nil
+                    ),
                     torchEnabled: torchEnabled,
                     onDetectedPayload: { raw in
                         handleDecodedQRPayload(raw)
@@ -383,7 +388,7 @@ public struct ConnectView: View {
                         style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
                     )
 
-                if cameraPermission == .authorized && !reduceMotion {
+                if cameraPermission == .authorized && store.effectiveRelayPendingCode.isEmpty && !reduceMotion {
                     Rectangle()
                         .fill(
                             LinearGradient(
@@ -447,6 +452,9 @@ public struct ConnectView: View {
                 case .photoNoCode:
                     return TownL10n.string("ios_qr_photo_no_code", language: language)
                 case .none:
+                    if !store.effectiveRelayPendingCode.isEmpty {
+                        return TownL10n.string("connect_relay_verify_waiting", language: language)
+                    }
                     switch cameraPermission {
                     case .authorized:
                         return TownL10n.string("connect_camera_active_hint", language: language)

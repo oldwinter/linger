@@ -138,7 +138,7 @@ export function PhonePairingDialog({
         size="sm"
         title={t(m.confirmTitle)}
       >
-        <PhoneApproval phone={newPhone} />
+        <PhoneApproval onRejected={newCode} phone={newPhone} />
       </ModalDialog>
     );
   }
@@ -245,7 +245,13 @@ export function PhonePairingDialog({
  * The pending phone's name and confirmation code with Approve and Reject.
  * Rejecting removes it, which also spends the code it used.
  */
-function PhoneApproval({ phone }: { phone: PairedPhone }) {
+function PhoneApproval({
+  onRejected,
+  phone,
+}: {
+  onRejected: () => void;
+  phone: PairedPhone;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -257,6 +263,7 @@ function PhoneApproval({ phone }: { phone: PairedPhone }) {
   });
   const reject = useMutation({
     mutationFn: () => removePairedPhone(client, phone.id),
+    onSuccess: onRejected,
     onSettled: refresh,
   });
   const busy = approve.isPending || reject.isPending || approve.isSuccess;
