@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.12.0",
+      "publishedAt": "2026-12-22",
+      "zh": {
+        "headline": "本地统一网关、本地模型中心、开发者模式、指哪问哪隐私护盾与钉钉 / Matrix / Mattermost 个人渠道上线",
+        "summary": "本次功能版本围绕本地能力开放、隐私安全与个人 IM 生态全面升级：上线本地统一网关、本地模型中心与 MCP 管理中心，新增开发者模式、文件库批量与回收站管理；「指哪问哪」迎来独立设置页与 4 层隐私护盾，同时接入钉钉、Matrix 与 Mattermost 个人渠道并统一收编至 Another Me 侧边渠道树。",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "settings",
+            "actionPath": "settings/gateway",
+            "title": "本地统一网关、本地模型中心、MCP 管理中心与开发者模式",
+            "summary": "上线本地统一网关第一阶段引擎与设置界面，支持通过标准本地接口复用助手与模型能力；全新本地模型中心支持硬件加速切换与多维模型治理；系统设置扁平化重构并新增工作区共享 MCP 中心、二级工具子菜单与 Orca 风格资源管理器；新增开发者模式，内置本地回环 CDP、运行追踪检视器与调试面板。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "指哪问哪 4 层隐私护盾、文件库批量回收站与桌面体验精雕",
+            "summary": "「指哪问哪」上线独立设置页、实时预览、自定义快捷动作与 4 层本机隐私护盾；文件库新增多选批量管理、文件夹递归删除、回收站与底层对象彻底清理；桌面端按 Apple HIG 精简托盘与 macOS 应用菜单，Web 端统一右键菜单体系，并显著消除启动串行瀑布、动画抖动与空闲轮询开销。"
+          },
+          {
+            "icon": "message",
+            "module": "apps",
+            "actionPath": "settings/channels",
+            "title": "钉钉 / Matrix / Mattermost 个人渠道与 Another Me 侧边渠道树",
+            "summary": "个人 IM 生态新增钉钉 Stream Mode、Matrix 与 Mattermost 纯出站渠道，零公网暴露即可开箱使用；全部外部 IM 渠道统一收编至 Another Me 侧边旁聊树，脉络更清晰；同步带来可复用多助手工作流交接、活动中心交接简报、基于转写剪辑会议音频与本地证据决策草稿。"
+          }
+        ],
+        "fixes": [
+          "对话与协作：重设计聊天跳转目标高亮聚光灯与重复跳转聚焦体验，并支持按选中页面区域快速配置自动化规则与本地档案审阅卡片",
+          "对话与协作：优化实时中心行布局与助手回显去重，修复 Markdown 表格表头提取干扰与日程规划保存日期本地化显示",
+          "安全与诊断：新增只读失败诊断导出包并统一复用凭证脱敏底座，修复超长命令文本脱敏回溯卡顿、PEM 与内部令牌漏脱敏及桌面端诊断弹窗裁切问题",
+          "桌面端与更新：加固应用更新断点续传重试与就地检查反馈，修复「设置 > 关于」直接打开版本更新日志弹窗的问题",
+          "移动端与渠道：修复手机扫码配对停留在确认码阶段与会话撤销原因校验问题，并加固钉钉 Stream 断线重连退避重置、通道显示名统一与 Slack 大媒体错误分类",
+          "运行与稳定：新增后台等待命令可视化说明与空闲超时看门狗、安装升级后运行时健康探针及原生运行通信隔离，并在房间写入被拒后停止无效重试",
+          "运行与稳定：修复 macOS 沙箱伪终端关闭排空竞态，提升自动化门禁与桌面运行稳定性",
+          "生态与文档：同步更新用户手册、日历依赖开源许可声明，并上架进化星图 v0.10.0 与 v0.11.0 版本演示影片元数据"
+        ]
+      },
+      "en": {
+        "headline": "Unified Local Gateway, Local Models Hub, Developer Mode, Point & Chat privacy shield, and DingTalk / Matrix / Mattermost channels",
+        "summary": "This feature release expands local platform capabilities, privacy controls, and personal IM channels: Unified Local Gateway, Local Models Hub, MCP Hub, Developer Mode, and Library batch Trash management arrive alongside Point & Chat's 4-layer privacy shield and DingTalk, Matrix, and Mattermost channels inside the Another Me sidebar.",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "settings",
+            "actionPath": "settings/gateway",
+            "title": "Unified Local Gateway, Local Models Hub, MCP Hub, and Developer Mode",
+            "summary": "Introduces Phase 1 of the Unified Local Gateway daemon engine and settings UI, a unified Local Models Hub with hardware acceleration toggles, flattened Settings with a shared MCP Hub and Orca-style Resource Manager, and Developer Mode with loopback CDP, a trace inspector, and debug tools."
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "Point & Chat 4-layer privacy shield, Library batch Trash, and desktop polish",
+            "summary": "Point & Chat adds a dedicated settings page, live preview, custom actions, and a 4-layer local privacy shield; Library adds batch file actions, recursive folder delete, Trash, and physical purge; Desktop refines the tray and Apple HIG macOS app menu while Web unifies context menus and cuts startup waterfalls and idle polling."
+          },
+          {
+            "icon": "message",
+            "module": "apps",
+            "actionPath": "settings/channels",
+            "title": "DingTalk, Matrix, and Mattermost personal IM channels in Another Me",
+            "summary": "Adds pure-outbound DingTalk Stream Mode, Matrix, and Mattermost personal IM channels with zero public-endpoint setup and consolidates all external IM channels under the Another Me side-chat tree, alongside reusable multi-agent workflow handoffs, Activity Center handoff briefs, transcript-driven meeting audio editing, and local evidence decision drafts."
+          }
+        ],
+        "fixes": [
+          "Chat & Collaboration: Redesigned chat jump-target spotlighting and repeat-jump focus, and added selected-region page automation setup plus local profile review cards",
+          "Chat & Collaboration: Refined Live Center row layout and echo deduplication, skipped Markdown table headers during extraction, and localized day planner saved dates",
+          "Security & Diagnostics: Added read-only failure diagnostics export backed by unified credential redaction, fixing URL-regex backtracking stalls, PEM/internal-token redaction gaps, and desktop modal clipping",
+          "Desktop & Updates: Hardened updater resume retries and in-place check feedback, and opened the release changelog dialog directly from Settings > About",
+          "Mobile & Channels: Fixed phone QR pairing getting stuck on confirmation codes and session revocation checks, reset DingTalk Stream reconnect backoff after established sessions, unified channel display-name validation, and hardened Slack media error handling",
+          "Runtime & Reliability: Added clearer waiting_background command status with an idle timeout watchdog, post-install runtime health probes, isolated native run communication, and stopped retries after declined Room writes",
+          "Runtime & Reliability: Eliminated the macOS XNU PTY drain race in Seatbelt P0 runtime checks for steadier desktop and CI verification",
+          "Docs & Atlas: Synced the user manual and calendar license notices, and published v0.10.0 and v0.11.0 Evolution Atlas release film metadata"
+        ]
+      }
+    },
+    {
       "version": "0.11.0",
       "publishedAt": "2026-12-21",
       "zh": {
