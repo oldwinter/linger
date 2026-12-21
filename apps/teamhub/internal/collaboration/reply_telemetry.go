@@ -14,6 +14,8 @@ import (
 const (
 	replyTelemetryMinDeltaDecodeMs     = int64(50)
 	replyTelemetryMinDeltaOutputTokens = int64(2)
+	replyTelemetryMaxTokensPerSecond   = 1e7
+	replyTelemetryMaxDurationMs        = int64(31_536_000_000)
 )
 
 type storedUsageUpdatedTokenCounts struct {
@@ -48,6 +50,7 @@ type storedUsageUpdatedPayload struct {
 	FirstItemAtUnixMs    *int64                        `json:"first_item_at_unix_ms,omitempty"`
 	RespondedAtUnixMs    *int64                        `json:"responded_at_unix_ms,omitempty"`
 	LastUsage            storedUsageUpdatedTokenCounts `json:"last_usage"`
+	LastUsageSource      *string                       `json:"last_usage_source,omitempty"`
 	CumulativeUsage      storedUsageUpdatedTokenCounts `json:"cumulative_usage"`
 	RequestCount         int32                         `json:"request_count"`
 	ToolCount            int32                         `json:"tool_count"`
@@ -85,8 +88,6 @@ func (s *Service) hydrateReplyTelemetry(ctx context.Context, roomID string, mess
 }
 
 func projectMessageReplyTelemetry(row store.ListMessageReplyTelemetryRow) *httpapi.MessageReplyTelemetry {
-	runtimeType := trimBounded(row.RuntimeType, 32)
-	fallbackModel := trimBounded(row.RuntimeModel, 200)
 	runID := trimBounded(row.RunID, 256)
 	runTerminal := row.RunStatus == "succeeded" || row.RunStatus == "failed" || row.RunStatus == "canceled"
 
@@ -96,14 +97,14 @@ func projectMessageReplyTelemetry(row store.ListMessageReplyTelemetryRow) *httpa
 		payload.Type == "usage.updated"
 
 	if hasUsageEvent {
-		return projectReplyTelemetryFromUsageEvent(payload, runtimeType, fallbackModel, runID, runTerminal, row)
+		return projectReplyTelemetryFromUsageEvent(payload, runID, runTerminal, row)
 	}
-	return projectReplyTelemetryFromRunFallback(runtimeType, fallbackModel, runID, runTerminal, row)
+	return projectReplyTelemetryFromRunFallback(runID, runTerminal, row)
 }
 
 func projectReplyTelemetryFromUsageEvent(
 	payload storedUsageUpdatedPayload,
-	runtimeType, fallbackModel, runID string,
+	runID string,
 	runTerminal bool,
 	row store.ListMessageReplyTelemetryRow,
 ) *httpapi.MessageReplyTelemetry {
@@ -119,29 +120,40 @@ func projectReplyTelemetryFromUsageEvent(
 	if counts.Reasoning != nil && *counts.Reasoning > 0 {
 		reasoningTokens = *counts.Reasoning
 	}
-	promptTotal := saturatingAddInt64(saturatingAddInt64(inputTokens, cacheReadTokens), cacheWriteTokens)
-	totalTokens := saturatingAddInt64(promptTotal, outputTokens)
+	// Context-occupancy-only ACP snapshots (`last_usage_source == "context_used"`
+	// with zero output/cache counters) report window occupancy rather than turn
+	// token consumption and must never be projected as consumed tokens.
+	isContextUsedOnly := payload.LastUsageSource != nil &&
+		*payload.LastUsageSource == "context_used" &&
+		outputTokens == 0 &&
+		cacheReadTokens == 0 &&
+		cacheWriteTokens == 0
+	var promptTotal, totalTokens int64
+	if !isContextUsedOnly {
+		promptTotal = saturatingAddInt64(saturatingAddInt64(inputTokens, cacheReadTokens), cacheWriteTokens)
+		totalTokens = saturatingAddInt64(promptTotal, outputTokens)
+	}
 
-	model := fallbackModel
+	model := ""
 	if payload.Model != nil {
-		if trimmed := trimBounded(*payload.Model, 200); trimmed != "" {
-			model = trimmed
-		}
+		model = trimBounded(*payload.Model, 200)
 	}
 	engine := ""
 	if payload.Engine != nil {
 		engine = trimBounded(*payload.Engine, 64)
 	}
 	if engine == "" {
-		engine = inferReplyTelemetryEngine(runtimeType, model)
+		engine = inferReplyTelemetryEngine(model)
 	}
-	isLocal := resolveReplyTelemetryIsLocal(payload.IsLocal, engine, runtimeType, model)
+	isLocal := resolveReplyTelemetryIsLocal(payload.IsLocal, engine, model)
 
 	var durationMs *int64
 	if payload.StartedAtUnixMs != nil && payload.RespondedAtUnixMs != nil &&
 		*payload.StartedAtUnixMs >= 0 && *payload.RespondedAtUnixMs >= *payload.StartedAtUnixMs {
 		d := *payload.RespondedAtUnixMs - *payload.StartedAtUnixMs
-		durationMs = &d
+		if d <= replyTelemetryMaxDurationMs {
+			durationMs = &d
+		}
 	} else if d, ok := runTimestampsDurationMs(row); ok {
 		durationMs = &d
 	}
@@ -150,26 +162,38 @@ func projectReplyTelemetryFromUsageEvent(
 	if payload.StartedAtUnixMs != nil && payload.FirstItemAtUnixMs != nil &&
 		*payload.StartedAtUnixMs >= 0 && *payload.FirstItemAtUnixMs >= *payload.StartedAtUnixMs {
 		v := *payload.FirstItemAtUnixMs - *payload.StartedAtUnixMs
-		ttftMs = &v
+		if v <= replyTelemetryMaxDurationMs {
+			ttftMs = &v
+		}
 	}
 
-	decodeMs, tokensPerSecond := resolveReplyTelemetrySpeed(payload, outputTokens)
+	var decodeMs *int64
+	var tokensPerSecond *float64
+	if !isContextUsedOnly {
+		decodeMs, tokensPerSecond = resolveReplyTelemetrySpeed(payload, outputTokens)
+	}
 
 	var cacheHitRatio *float64
-	if promptTotal > 0 && (cacheReadTokens > 0 || cacheWriteTokens > 0) {
-		if payload.CumulativeKVHitRatio != nil && isValidUnitRatio(*payload.CumulativeKVHitRatio) {
-			v := roundUnitRatio(*payload.CumulativeKVHitRatio)
-			cacheHitRatio = &v
-		} else if payload.KVHitRatio != nil && isValidUnitRatio(*payload.KVHitRatio) && payload.RequestCount <= 1 {
-			v := roundUnitRatio(*payload.KVHitRatio)
-			cacheHitRatio = &v
-		} else {
-			v := roundUnitRatio(float64(cacheReadTokens) / float64(promptTotal))
+	if !isContextUsedOnly && promptTotal > 0 && (cacheReadTokens > 0 || cacheWriteTokens > 0) {
+		if payload.CumulativeKVHitRatio != nil {
+			if v, ok := sanitizeUnitRatio(*payload.CumulativeKVHitRatio); ok {
+				cacheHitRatio = &v
+			}
+		}
+		if cacheHitRatio == nil && payload.KVHitRatio != nil && payload.RequestCount <= 1 {
+			if v, ok := sanitizeUnitRatio(*payload.KVHitRatio); ok {
+				cacheHitRatio = &v
+			}
+		}
+		if cacheHitRatio == nil {
+			if v, ok := sanitizeUnitRatio(float64(cacheReadTokens) / float64(promptTotal)); ok {
+				cacheHitRatio = &v
+			}
+		}
+	} else if !isContextUsedOnly && promptTotal > 0 && payload.CumulativeKVHitRatio != nil && *payload.CumulativeKVHitRatio > 0 {
+		if v, ok := sanitizeUnitRatio(*payload.CumulativeKVHitRatio); ok {
 			cacheHitRatio = &v
 		}
-	} else if promptTotal > 0 && payload.CumulativeKVHitRatio != nil && isValidUnitRatio(*payload.CumulativeKVHitRatio) && *payload.CumulativeKVHitRatio > 0 {
-		v := roundUnitRatio(*payload.CumulativeKVHitRatio)
-		cacheHitRatio = &v
 	}
 
 	stepCount := max(payload.RequestCount, 0)
@@ -186,9 +210,6 @@ func projectReplyTelemetryFromUsageEvent(
 	if engine != "" {
 		telemetry.Engine = &engine
 	}
-	if runtimeType != "" {
-		telemetry.RuntimeType = &runtimeType
-	}
 	if isLocal != nil {
 		telemetry.IsLocal = isLocal
 	}
@@ -197,7 +218,7 @@ func projectReplyTelemetryFromUsageEvent(
 			telemetry.Granularity = &g
 		}
 	}
-	if totalTokens > 0 || inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0 {
+	if !isContextUsedOnly && (totalTokens > 0 || inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheWriteTokens > 0) {
 		telemetry.InputTokens = &inputTokens
 		telemetry.OutputTokens = &outputTokens
 		telemetry.TotalTokens = &totalTokens
@@ -222,11 +243,11 @@ func projectReplyTelemetryFromUsageEvent(
 	if toolCount > 0 {
 		telemetry.ToolCount = &toolCount
 	}
-	if payload.Final != nil {
-		finalVal := *payload.Final
-		telemetry.Final = &finalVal
-	} else if runTerminal {
+	if runTerminal || (payload.Final != nil && *payload.Final) {
 		finalVal := true
+		telemetry.Final = &finalVal
+	} else if payload.Final != nil {
+		finalVal := false
 		telemetry.Final = &finalVal
 	}
 	if runID != "" {
@@ -236,7 +257,7 @@ func projectReplyTelemetryFromUsageEvent(
 }
 
 func projectReplyTelemetryFromRunFallback(
-	runtimeType, fallbackModel, runID string,
+	runID string,
 	runTerminal bool,
 	row store.ListMessageReplyTelemetryRow,
 ) *httpapi.MessageReplyTelemetry {
@@ -246,23 +267,21 @@ func projectReplyTelemetryFromRunFallback(
 		return nil
 	}
 
-	model := fallbackModel
+	model := ""
 	provider := ""
 	if summary != nil {
 		if summary.Model != nil {
-			if trimmed := trimBounded(*summary.Model, 200); trimmed != "" {
-				model = trimmed
-			}
+			model = trimBounded(*summary.Model, 200)
 		}
 		if summary.Provider != nil {
 			provider = trimBounded(*summary.Provider, 64)
 		}
 	}
-	engine := inferReplyTelemetryEngine(runtimeType, model)
+	engine := inferReplyTelemetryEngine(model)
 	if engine == "" && provider != "" {
 		engine = provider
 	}
-	isLocal := resolveReplyTelemetryIsLocal(nil, engine, runtimeType, model)
+	isLocal := resolveReplyTelemetryIsLocal(nil, engine, model)
 
 	var (
 		inputTokens      int64
@@ -284,8 +303,9 @@ func projectReplyTelemetryFromRunFallback(
 		promptTotal := saturatingAddInt64(saturatingAddInt64(inputTokens, cacheReadTokens), cacheWriteTokens)
 		totalTokens = saturatingAddInt64(promptTotal, outputTokens)
 		if promptTotal > 0 && (cacheReadTokens > 0 || cacheWriteTokens > 0) {
-			v := roundUnitRatio(float64(cacheReadTokens) / float64(promptTotal))
-			cacheHitRatio = &v
+			if v, ok := sanitizeUnitRatio(float64(cacheReadTokens) / float64(promptTotal)); ok {
+				cacheHitRatio = &v
+			}
 		}
 	}
 
@@ -299,9 +319,6 @@ func projectReplyTelemetryFromRunFallback(
 	}
 	if engine != "" {
 		telemetry.Engine = &engine
-	}
-	if runtimeType != "" {
-		telemetry.RuntimeType = &runtimeType
 	}
 	if isLocal != nil {
 		telemetry.IsLocal = isLocal
@@ -336,19 +353,21 @@ func projectReplyTelemetryFromRunFallback(
 
 func resolveReplyTelemetrySpeed(payload storedUsageUpdatedPayload, cumulativeOutput int64) (*int64, *float64) {
 	var explicitDecodeMs *int64
-	if payload.DecodeMs != nil && *payload.DecodeMs > 0 {
+	if payload.DecodeMs != nil && *payload.DecodeMs > 0 && *payload.DecodeMs <= replyTelemetryMaxDurationMs {
 		v := *payload.DecodeMs
 		explicitDecodeMs = &v
 	}
 	var explicitTps *float64
-	if payload.TokensPerSecond != nil && isValidPositiveFloat(*payload.TokensPerSecond) {
-		v := roundTps(*payload.TokensPerSecond)
-		explicitTps = &v
+	if payload.TokensPerSecond != nil {
+		if v, ok := sanitizeReplyTelemetryTps(*payload.TokensPerSecond); ok {
+			explicitTps = &v
+		}
 	}
 	if explicitDecodeMs != nil || explicitTps != nil {
 		if explicitTps == nil && explicitDecodeMs != nil && cumulativeOutput > 0 {
-			v := roundTps(float64(cumulativeOutput) / (float64(*explicitDecodeMs) / 1000.0))
-			explicitTps = &v
+			if v, ok := sanitizeReplyTelemetryTps(float64(cumulativeOutput) / (float64(*explicitDecodeMs) / 1000.0)); ok {
+				explicitTps = &v
+			}
 		}
 		return explicitDecodeMs, explicitTps
 	}
@@ -356,27 +375,77 @@ func resolveReplyTelemetrySpeed(payload storedUsageUpdatedPayload, cumulativeOut
 	// Backward-compatible honest derivation for historical usage.updated events
 	// persisted before explicit decode_ms / tokens_per_second fields existed.
 	if len(payload.Steps) > 0 {
-		var weightedDecodeMs int64
+		var observedDecodeMs int64
+		var weightedDecodeMs float64
 		var weightedOutput int64
+		weightedSteps := 0
+		var singleStepExplicitTps *float64
 		for _, step := range payload.Steps {
 			stepOutput := max(step.Usage.Output, 0)
-			if step.DecodeMs != nil && *step.DecodeMs > 0 && stepOutput > 0 {
-				weightedDecodeMs = saturatingAddInt64(weightedDecodeMs, *step.DecodeMs)
+			var stepExplicitTps *float64
+			if step.TokensPerSecond != nil {
+				if v, ok := sanitizeReplyTelemetryTps(*step.TokensPerSecond); ok {
+					stepExplicitTps = &v
+				}
+			}
+			if step.DecodeMs != nil && *step.DecodeMs > 0 && *step.DecodeMs <= replyTelemetryMaxDurationMs && stepOutput > 0 {
+				observedDecodeMs = saturatingAddInt64(observedDecodeMs, *step.DecodeMs)
+				weightedDecodeMs += float64(*step.DecodeMs)
 				weightedOutput = saturatingAddInt64(weightedOutput, stepOutput)
+				weightedSteps++
+				if weightedSteps == 1 {
+					singleStepExplicitTps = stepExplicitTps
+				} else {
+					singleStepExplicitTps = nil
+				}
+				continue
+			}
+			if stepExplicitTps != nil && stepOutput > 0 {
+				inferredMs := (float64(stepOutput) / *stepExplicitTps) * 1000.0
+				if !math.IsNaN(inferredMs) && !math.IsInf(inferredMs, 0) && inferredMs > 0 && inferredMs <= float64(replyTelemetryMaxDurationMs) {
+					weightedDecodeMs += inferredMs
+					weightedOutput = saturatingAddInt64(weightedOutput, stepOutput)
+					weightedSteps++
+					if weightedSteps == 1 {
+						singleStepExplicitTps = stepExplicitTps
+					} else {
+						singleStepExplicitTps = nil
+					}
+					continue
+				}
+			}
+			// Never derive client delta speed when a single-request turn ran tools
+			// inside the same response window (e.g. legacy ACP turn-end usage).
+			if payload.RequestCount <= 1 && payload.ToolCount > 0 {
 				continue
 			}
 			if step.Granularity == "delta" &&
 				step.FirstItemAtUnixMs != nil &&
-				step.RespondedAtUnixMs >= *step.FirstItemAtUnixMs &&
-				step.RespondedAtUnixMs-*step.FirstItemAtUnixMs >= replyTelemetryMinDeltaDecodeMs &&
-				stepOutput >= replyTelemetryMinDeltaOutputTokens {
-				weightedDecodeMs = saturatingAddInt64(weightedDecodeMs, step.RespondedAtUnixMs-*step.FirstItemAtUnixMs)
-				weightedOutput = saturatingAddInt64(weightedOutput, stepOutput)
+				step.RespondedAtUnixMs >= *step.FirstItemAtUnixMs {
+				deltaMs := step.RespondedAtUnixMs - *step.FirstItemAtUnixMs
+				if deltaMs >= replyTelemetryMinDeltaDecodeMs && deltaMs <= replyTelemetryMaxDurationMs &&
+					stepOutput >= replyTelemetryMinDeltaOutputTokens {
+					observedDecodeMs = saturatingAddInt64(observedDecodeMs, deltaMs)
+					weightedDecodeMs += float64(deltaMs)
+					weightedOutput = saturatingAddInt64(weightedOutput, stepOutput)
+					weightedSteps++
+					singleStepExplicitTps = nil
+				}
 			}
 		}
 		if weightedDecodeMs > 0 && weightedOutput > 0 {
-			tps := roundTps(float64(weightedOutput) / (float64(weightedDecodeMs) / 1000.0))
-			return &weightedDecodeMs, &tps
+			var decodePtr *int64
+			if observedDecodeMs > 0 {
+				d := observedDecodeMs
+				decodePtr = &d
+			}
+			rawTps := float64(weightedOutput) / (weightedDecodeMs / 1000.0)
+			if singleStepExplicitTps != nil {
+				rawTps = *singleStepExplicitTps
+			}
+			if tps, ok := sanitizeReplyTelemetryTps(rawTps); ok {
+				return decodePtr, &tps
+			}
 		}
 		return nil, nil
 	}
@@ -384,13 +453,16 @@ func resolveReplyTelemetrySpeed(payload storedUsageUpdatedPayload, cumulativeOut
 	if payload.Granularity != nil &&
 		*payload.Granularity == "delta" &&
 		payload.RequestCount <= 1 &&
+		payload.ToolCount == 0 &&
 		payload.FirstItemAtUnixMs != nil &&
 		payload.RespondedAtUnixMs != nil &&
 		*payload.RespondedAtUnixMs >= *payload.FirstItemAtUnixMs {
 		deltaMs := *payload.RespondedAtUnixMs - *payload.FirstItemAtUnixMs
-		if deltaMs >= replyTelemetryMinDeltaDecodeMs && cumulativeOutput >= replyTelemetryMinDeltaOutputTokens {
-			tps := roundTps(float64(cumulativeOutput) / (float64(deltaMs) / 1000.0))
-			return &deltaMs, &tps
+		if deltaMs >= replyTelemetryMinDeltaDecodeMs && deltaMs <= replyTelemetryMaxDurationMs &&
+			cumulativeOutput >= replyTelemetryMinDeltaOutputTokens {
+			if tps, ok := sanitizeReplyTelemetryTps(float64(cumulativeOutput) / (float64(deltaMs) / 1000.0)); ok {
+				return &deltaMs, &tps
+			}
 		}
 	}
 	return nil, nil
@@ -401,15 +473,14 @@ func runTimestampsDurationMs(row store.ListMessageReplyTelemetryRow) (int64, boo
 		return 0, false
 	}
 	diff := row.RunFinishedAt.Time.Sub(row.RunStartedAt.Time).Milliseconds()
-	if diff < 0 {
+	if diff < 0 || diff > replyTelemetryMaxDurationMs {
 		return 0, false
 	}
 	return diff, true
 }
 
-func inferReplyTelemetryEngine(runtimeType, model string) string {
+func inferReplyTelemetryEngine(model string) string {
 	lowerModel := strings.ToLower(strings.TrimSpace(model))
-	lowerRuntime := strings.ToLower(strings.TrimSpace(runtimeType))
 	switch {
 	case strings.HasPrefix(lowerModel, "localmodels-lib-omlx-") || strings.HasPrefix(lowerModel, "omlx/"):
 		return "omlx"
@@ -422,15 +493,12 @@ func inferReplyTelemetryEngine(runtimeType, model string) string {
 		return "llama.cpp"
 	case strings.HasPrefix(lowerModel, "localmodels-byok"):
 		return "byok"
-	case lowerRuntime == "claude" || lowerRuntime == "codex" || lowerRuntime == "antigravity" ||
-		lowerRuntime == "gemini" || lowerRuntime == "cursor" || lowerRuntime == "opencode" || lowerRuntime == "hermes":
-		return lowerRuntime
 	default:
 		return ""
 	}
 }
 
-func resolveReplyTelemetryIsLocal(explicit *bool, engine, runtimeType, model string) *bool {
+func resolveReplyTelemetryIsLocal(explicit *bool, engine, model string) *bool {
 	if explicit != nil {
 		v := *explicit
 		return &v
@@ -450,7 +518,7 @@ func resolveReplyTelemetryIsLocal(explicit *bool, engine, runtimeType, model str
 		v := true
 		return &v
 	}
-	if engine != "" || runtimeType != "" {
+	if engine != "" {
 		v := false
 		return &v
 	}
@@ -482,26 +550,32 @@ func trimBounded(raw string, maxRunes int) string {
 	return trimmed
 }
 
-func isValidUnitRatio(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1
-}
-
-func isValidPositiveFloat(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
-}
-
-func roundUnitRatio(v float64) float64 {
-	if v <= 0 {
-		return 0
+func sanitizeUnitRatio(v float64) (float64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+		return 0, false
 	}
-	if v >= 1 {
-		return 1
+	rounded := math.Round(v*1e6) / 1e6
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) {
+		return 0, false
 	}
-	return math.Round(v*1e6) / 1e6
+	if rounded < 0 {
+		return 0, true
+	}
+	if rounded > 1 {
+		return 1, true
+	}
+	return rounded, true
 }
 
-func roundTps(v float64) float64 {
-	return math.Round(v*100) / 100
+func sanitizeReplyTelemetryTps(v float64) (float64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > replyTelemetryMaxTokensPerSecond {
+		return 0, false
+	}
+	rounded := math.Round(v*100) / 100
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) || rounded <= 0 || rounded > replyTelemetryMaxTokensPerSecond {
+		return 0, false
+	}
+	return rounded, true
 }
 
 func saturatingAddInt64(a, b int64) int64 {

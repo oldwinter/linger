@@ -491,7 +491,7 @@ WHERE run.run_id=sqlc.arg(run_id)::text AND run.status='running'
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone,
+       m.reply_to_message_id, m.mention_everyone, m.continues,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -550,7 +550,7 @@ WITH message_page AS (
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
        m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
-       m.reply_to_message_id, m.mention_everyone,
+       m.reply_to_message_id, m.mention_everyone, m.continues,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -647,17 +647,21 @@ GROUP BY message_id
 HAVING count(DISTINCT routine_id)=1 AND count(routine_name)>0;
 
 -- name: ListMessageReplyTelemetry :many
--- Human-only inference telemetry projected onto the final non-continuing
--- conversation reply of each Agent Run, with fallback to agent_local_runs
--- metadata when no usage.updated presentation event exists.
+-- Human-only inference telemetry projected onto the single global final
+-- non-continuing conversation reply of each Agent Run (across parent Room and
+-- Threads), using only run-time snapshots from usage.updated and
+-- agent_local_runs (never current agent_registrations).
 WITH requested AS (
     SELECT message.id AS message_id,
            message.local_run_id AS run_id
     FROM messages message
+    LEFT JOIN message_cards card
+      ON card.message_id = message.id
     WHERE message.room_id = sqlc.arg(room_id)::text
       AND message.id = ANY(sqlc.arg(message_ids)::text[])
       AND message.message_kind = 'conversation'
       AND message.continues = false
+      AND card.message_id IS NULL
       AND message.local_run_id IS NOT NULL
 ),
 latest_reply_per_run AS (
@@ -665,19 +669,19 @@ latest_reply_per_run AS (
            candidate.local_run_id AS run_id,
            candidate.id AS final_message_id
     FROM messages candidate
-    WHERE candidate.room_id = sqlc.arg(room_id)::text
-      AND candidate.local_run_id IN (SELECT DISTINCT run_id FROM requested)
+    LEFT JOIN message_cards card
+      ON card.message_id = candidate.id
+    WHERE candidate.local_run_id IN (SELECT DISTINCT run_id FROM requested)
       AND candidate.message_kind = 'conversation'
       AND candidate.continues = false
+      AND card.message_id IS NULL
     ORDER BY candidate.local_run_id,
-             candidate.room_seq DESC NULLS LAST,
              candidate.created_at DESC,
+             candidate.room_seq DESC NULLS LAST,
              candidate.id DESC
 )
 SELECT req.message_id::text AS message_id,
        req.run_id::text AS run_id,
-       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
-       coalesce(registration.runtime_model, '')::text AS runtime_model,
        run.status::text AS run_status,
        run.created_at AS run_created_at,
        run.started_at AS run_started_at,
@@ -690,10 +694,6 @@ JOIN latest_reply_per_run winner
  AND winner.final_message_id = req.message_id
 JOIN agent_local_runs run
   ON run.run_id = req.run_id
-LEFT JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
-LEFT JOIN agent_registrations registration
-  ON registration.actor_id = context.agent_actor_id
 LEFT JOIN LATERAL (
     SELECT event.payload
     FROM agent_runtime_status_events event

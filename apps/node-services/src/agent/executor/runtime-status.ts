@@ -606,11 +606,43 @@ const toContractUsageTokenCounts = (counts: RuntimeUsageTokenCounts) => {
   };
 };
 
-const assertNonNegativeFloat = (value: number, field: string): number => {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw new TypeError(`Runtime usage ${field} must be a non-negative number`);
+const MAX_CONTRACT_TOKENS_PER_SECOND = 1e7;
+const MAX_CONTRACT_TELEMETRY_MS = 31_536_000_000;
+
+const sanitizeOptionalContractTelemetryMs = (
+  value: number | undefined,
+): number | undefined => {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_CONTRACT_TELEMETRY_MS
+  ) {
+    return undefined;
   }
   return value;
+};
+
+const sanitizeOptionalContractTokensPerSecond = (
+  value: number | undefined,
+): number | undefined => {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > MAX_CONTRACT_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  const rounded = Math.round(value * 100) / 100;
+  if (
+    !Number.isFinite(rounded) ||
+    rounded < 0 ||
+    rounded > MAX_CONTRACT_TOKENS_PER_SECOND
+  ) {
+    return undefined;
+  }
+  return rounded;
 };
 
 const toContractUsageUpdatedEvent = (
@@ -724,24 +756,18 @@ const toContractUsageUpdatedEvent = (
         ? {}
         : { kv_degraded_reason: step.kvDegradedReason.trim() }),
       ...(step.engine === undefined ? {} : { engine: step.engine.trim() }),
-      ...(step.promptMs === undefined
-        ? {}
-        : {
-            prompt_ms: assertNonNegativeInt(step.promptMs, "step.prompt_ms"),
-          }),
-      ...(step.decodeMs === undefined
-        ? {}
-        : {
-            decode_ms: assertNonNegativeInt(step.decodeMs, "step.decode_ms"),
-          }),
-      ...(step.tokensPerSecond === undefined
-        ? {}
-        : {
-            tokens_per_second: assertNonNegativeFloat(
-              step.tokensPerSecond,
-              "step.tokens_per_second",
-            ),
-          }),
+      ...(() => {
+        const prompt_ms = sanitizeOptionalContractTelemetryMs(step.promptMs);
+        const decode_ms = sanitizeOptionalContractTelemetryMs(step.decodeMs);
+        const tokens_per_second = sanitizeOptionalContractTokensPerSecond(
+          step.tokensPerSecond,
+        );
+        return {
+          ...(prompt_ms === undefined ? {} : { prompt_ms }),
+          ...(decode_ms === undefined ? {} : { decode_ms }),
+          ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+        };
+      })(),
     };
   });
   return {
@@ -802,20 +828,18 @@ const toContractUsageUpdatedEvent = (
       : { kv_degraded_reason: update.kvDegradedReason.trim() }),
     ...(update.engine === undefined ? {} : { engine: update.engine.trim() }),
     ...(update.isLocal === undefined ? {} : { is_local: update.isLocal }),
-    ...(update.promptMs === undefined
-      ? {}
-      : { prompt_ms: assertNonNegativeInt(update.promptMs, "prompt_ms") }),
-    ...(update.decodeMs === undefined
-      ? {}
-      : { decode_ms: assertNonNegativeInt(update.decodeMs, "decode_ms") }),
-    ...(update.tokensPerSecond === undefined
-      ? {}
-      : {
-          tokens_per_second: assertNonNegativeFloat(
-            update.tokensPerSecond,
-            "tokens_per_second",
-          ),
-        }),
+    ...(() => {
+      const prompt_ms = sanitizeOptionalContractTelemetryMs(update.promptMs);
+      const decode_ms = sanitizeOptionalContractTelemetryMs(update.decodeMs);
+      const tokens_per_second = sanitizeOptionalContractTokensPerSecond(
+        update.tokensPerSecond,
+      );
+      return {
+        ...(prompt_ms === undefined ? {} : { prompt_ms }),
+        ...(decode_ms === undefined ? {} : { decode_ms }),
+        ...(tokens_per_second === undefined ? {} : { tokens_per_second }),
+      };
+    })(),
     ...(update.final === undefined ? {} : { final: update.final }),
     ...(steps === undefined || steps.length === 0 ? {} : { steps }),
   };

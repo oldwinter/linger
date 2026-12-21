@@ -1242,6 +1242,38 @@ describe("TeamHub Runtime status publisher", () => {
     expect(retried && "decode_ms" in retried).toBe(false);
     expect(retried && "tokens_per_second" in retried).toBe(false);
     expect(retried && "is_local" in retried).toBe(false);
+
+    // Out-of-range optional telemetry floats (e.g. 1e308 / Infinity) omit only
+    // the malformed metric instead of throwing and dropping the entire event.
+    const overflowClient = createClientFixture();
+    const overflowSession = await createRuntimeStatusPublisher({
+      client: overflowClient.client,
+    }).open(validOpenInput());
+    await expect(
+      overflowSession.publish([
+        {
+          ...richUpdate,
+          tokensPerSecond: 1e308,
+          decodeMs: Number.POSITIVE_INFINITY,
+          steps: [
+            {
+              ...richUpdate.steps[0]!,
+              tokensPerSecond: Number.POSITIVE_INFINITY,
+            },
+          ],
+        },
+      ]),
+    ).resolves.toBeUndefined();
+    const offeredOverflow = overflowClient.offers.at(-1)?.event;
+    expect(offeredOverflow).toMatchObject({
+      type: "usage.updated",
+      request_count: 1,
+      engine: "llama.cpp",
+    });
+    expect(offeredOverflow && "tokens_per_second" in offeredOverflow).toBe(
+      false,
+    );
+    expect(offeredOverflow && "decode_ms" in offeredOverflow).toBe(false);
   });
 });
 

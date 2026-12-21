@@ -2279,13 +2279,30 @@ function roundTelemetryFloat(value) {
   return Math.round(value * 1e4) / 1e4;
 }
 
-function isLoopbackOpenAICompatibleModel(model) {
+const BYOK_PROXY_PATH_RE = /^\/p\/[0-9a-f]+(?:\/|$)/i;
+
+function shouldInjectLoopbackStreamingUsage(model) {
   if (!isPlainRecord(model)) {
     return false;
   }
   const api =
     typeof model.api === "string" ? model.api.trim().toLowerCase() : "";
   if (api !== "openai-completions") {
+    return false;
+  }
+  if (isPlainRecord(model.compat)) {
+    if (model.compat.supportsUsageInStreaming === false) {
+      return false;
+    }
+    if (model.compat.supportsUsageInStreaming === true) {
+      return true;
+    }
+  }
+  const provider =
+    typeof model.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  if (provider === "localmodels-byok" || provider === "magpie") {
     return false;
   }
   const rawUrl = typeof model.baseUrl === "string" ? model.baseUrl.trim() : "";
@@ -2299,6 +2316,9 @@ function isLoopbackOpenAICompatibleModel(model) {
       parsed.username ||
       parsed.password
     ) {
+      return false;
+    }
+    if (BYOK_PROXY_PATH_RE.test(parsed.pathname)) {
       return false;
     }
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -2362,7 +2382,16 @@ export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
   const rawFallback =
     extractRawKvUsage(rawStreamUsage) ??
     (hasNormalizedUsage ? extractRawKvUsage(usage) : undefined);
-  if (!hasNormalizedUsage && !rawFallback) {
+  const timingsSummary = extractStreamTimingsSummary(streamTimings);
+  const timingsCacheN = isPlainRecord(streamTimings)
+    ? Math.trunc(finiteNonNegative(streamTimings.cache_n))
+    : 0;
+  const timingsPromptN = isPlainRecord(streamTimings)
+    ? Math.trunc(finiteNonNegative(streamTimings.prompt_n))
+    : 0;
+  const hasTimings =
+    timingsSummary !== undefined || timingsCacheN > 0 || timingsPromptN > 0;
+  if (!hasNormalizedUsage && !rawFallback && !hasTimings) {
     return undefined;
   }
   let inputTokens = hasNormalizedUsage
@@ -2409,39 +2438,36 @@ export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
     }
   }
 
-  if (
-    cacheReadTokens === 0 &&
-    cacheWriteTokens === 0 &&
-    isPlainRecord(streamTimings)
-  ) {
-    const timingsCacheN = Math.trunc(finiteNonNegative(streamTimings.cache_n));
+  if (cacheReadTokens === 0 && cacheWriteTokens === 0) {
     if (timingsCacheN > 0) {
-      const timingsPromptN = Math.trunc(
-        finiteNonNegative(streamTimings.prompt_n),
-      );
       cacheReadTokens = timingsCacheN;
       promptTokens = Math.max(inputTokens, cacheReadTokens + timingsPromptN);
       inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+    } else if (promptTokens === 0 && timingsPromptN > 0) {
+      inputTokens = timingsPromptN;
+      promptTokens = timingsPromptN;
     }
   }
-  const timingsSummary = extractStreamTimingsSummary(streamTimings);
   if (outputTokens === 0 && timingsSummary?.predictedTokens) {
     outputTokens = timingsSummary.predictedTokens;
   }
-  if (promptTokens <= 0) {
+  if (promptTokens <= 0 && timingsSummary === undefined) {
     return undefined;
   }
-  const kvHitRatio = Math.min(
-    1,
-    Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
-  );
+  const kvHitRatio =
+    promptTokens > 0
+      ? Math.min(
+          1,
+          Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
+        )
+      : undefined;
   return {
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
     promptTokens,
     outputTokens,
-    kvHitRatio,
+    ...(kvHitRatio !== undefined ? { kvHitRatio } : {}),
     ...(timingsSummary?.promptMs !== undefined
       ? { promptMs: timingsSummary.promptMs }
       : {}),
@@ -2534,7 +2560,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
       model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
     };
     if (
-      isLoopbackOpenAICompatibleModel(ctx?.model) &&
+      shouldInjectLoopbackStreamingUsage(ctx?.model) &&
       isPlainRecord(event?.payload) &&
       event.payload.stream === true &&
       event.payload.stream_options === undefined
@@ -2654,7 +2680,9 @@ export function registerKvCacheTelemetry(pi, options = {}) {
         cacheWriteTokens: summary.cacheWriteTokens,
         promptTokens: summary.promptTokens,
         outputTokens: summary.outputTokens,
-        kvHitRatio: summary.kvHitRatio,
+        ...(summary.kvHitRatio !== undefined
+          ? { kvHitRatio: summary.kvHitRatio }
+          : {}),
         deferredToolsLoaded: Boolean(requestSnapshot?.deferredToolsLoaded),
         ...(summary.promptMs !== undefined
           ? { promptMs: summary.promptMs }

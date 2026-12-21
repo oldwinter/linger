@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { memo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
@@ -22,6 +23,7 @@ import { setLanguage, translate } from "@/i18n/language";
 import replyTelemetryZhCn from "@/i18n/locales/lingerx/reply-telemetry.zh-CN.json";
 
 import {
+  buildReplyTelemetryFromUsageEvent,
   deriveRoomReplyTelemetry,
   ReplyTelemetryCollector,
 } from "./reply-telemetry-collector";
@@ -88,6 +90,50 @@ function makeRunStatus(
   };
 }
 
+function makeMockDevMode(
+  openTraceTarget: NonNullable<
+    ReturnType<typeof developerModeContext.useOptionalDeveloperMode>
+  >["openTraceTarget"],
+): NonNullable<
+  ReturnType<typeof developerModeContext.useOptionalDeveloperMode>
+> {
+  return {
+    activeTab: "traces",
+    closeDebugPanel: vi.fn(),
+    debugPanelOpen: false,
+    error: null,
+    openDebugPanel: vi.fn(),
+    openDevTools: vi.fn(),
+    openTraceTarget,
+    recentTraces: [],
+    retryLoad: vi.fn(),
+    saving: false,
+    selectTraceTarget: vi.fn(),
+    selectedTrace: null,
+    setActiveTab: vi.fn(),
+    setCdpEnabled: vi.fn(async () => true),
+    setCdpPort: vi.fn(async () => true),
+    setEnabled: vi.fn(async () => true),
+    state: {
+      cdpEnabled: false,
+      cdpPort: 9222,
+      cdpRuntime: {
+        active: false,
+        bindState: "inactive",
+        host: "127.0.0.1",
+        source: "disabled",
+      },
+      clientId: "test-client",
+      devToolsAvailable: false,
+      enabled: true,
+      isDesktop: false,
+      loadStatus: "ready",
+      restartRequired: false,
+      savedCdpAddress: "127.0.0.1:9222",
+    },
+  };
+}
+
 describe("reply-telemetry-lingerx", () => {
   beforeEach(async () => {
     window.localStorage.clear();
@@ -99,12 +145,14 @@ describe("reply-telemetry-lingerx", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     window.localStorage.clear();
     clearReplyTelemetryVisibility();
     purgeMessageReplyTelemetry();
   });
 
-  it("formats single-step local and multi-step Agent summaries with professional units in EN and zh-CN", async () => {
+  it("formats mathematically consistent single-step local, multi-step Agent, and cache-write-only summaries in EN and zh-CN", async () => {
+    // 180 + 820 = 1,000 prompt -> 820 / 1,000 = 82%; 242 / 2.8s = 86.43 tok/s; 400 + 2,800 = 3,200ms; total = 1,242
     const localSingle: TeamHubMessageReplyTelemetry = {
       cache_hit_ratio: 0.82,
       cache_read_tokens: 820,
@@ -116,11 +164,11 @@ describe("reply-telemetry-lingerx", () => {
       input_tokens: 180,
       is_local: true,
       model: "localmodels-lib-qwen/Qwen3-14B",
-      output_tokens: 284,
+      output_tokens: 242,
       step_count: 1,
       tokens_per_second: 86.4,
       tool_count: 0,
-      total_tokens: 1284,
+      total_tokens: 1242,
       ttft_ms: 400,
     };
 
@@ -131,7 +179,7 @@ describe("reply-telemetry-lingerx", () => {
       "en",
     ).map((s) => s.text);
     expect(enSingle.join(" · ")).toBe(
-      "1,284 tok · 3.2s (TTFT 0.4s) · 86.4 tok/s · Cache 82% · Qwen3-14B",
+      "1,242 tok · 3.2s (TTFT 0.4s) · 86.4 tok/s · Cache 82% · Qwen3-14B",
     );
 
     await setLanguage("zh-CN");
@@ -145,17 +193,20 @@ describe("reply-telemetry-lingerx", () => {
       "zh-CN",
     ).map((s) => s.text);
     expect(zhSingle.join(" · ")).toBe(
-      `1,284 tok · 3.2s (TTFT 0.4s) · 86.4 tok/s · ${zhCache82} · Qwen3-14B`,
+      `1,242 tok · 3.2s (TTFT 0.4s) · 86.4 tok/s · ${zhCache82} · Qwen3-14B`,
     );
 
+    // 1,230 + 4,700 + 250 = 6,180 prompt -> 4,700 / 6,180 = 76.05% (76%); 6,180 + 620 = 6,800; 620 / 9.657s = 64.2 tok/s
     const cloudMulti: TeamHubMessageReplyTelemetry = {
       cache_hit_ratio: 0.76,
-      cache_read_tokens: 4120,
+      cache_read_tokens: 4700,
+      cache_write_tokens: 250,
+      decode_ms: 9657,
       duration_ms: 42500,
       engine: "claude",
       final: true,
       granularity: "delta",
-      input_tokens: 2060,
+      input_tokens: 1230,
       is_local: false,
       model: "Claude Sonnet 4",
       output_tokens: 620,
@@ -186,7 +237,29 @@ describe("reply-telemetry-lingerx", () => {
     expect(zhMulti.join(" · ")).toBe(
       `42.5s · ${zhSteps4} · ${zhTools3} · 6.8k tok · 64.2 tok/s · ${zhCache76} · Claude Sonnet 4`,
     );
+
+    // Cache-write-only turn (0% hit rate) must honestly display `Cache 0%`.
     await setLanguage("en");
+    const cacheWriteOnly: TeamHubMessageReplyTelemetry = {
+      cache_hit_ratio: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 480,
+      duration_ms: 2100,
+      engine: "claude",
+      final: true,
+      granularity: "delta",
+      input_tokens: 520,
+      is_local: false,
+      model: "Claude Sonnet 4",
+      output_tokens: 100,
+      step_count: 1,
+      total_tokens: 1100,
+    };
+    expect(
+      buildReplyTelemetrySegments(cacheWriteOnly, translate, "en").map(
+        (s) => s.text,
+      ),
+    ).toContain("Cache 0%");
   });
 
   it("honestly omits tok/s for whole-item external runners, omits cache when absent, and suppresses empty shells", () => {
@@ -233,127 +306,567 @@ describe("reply-telemetry-lingerx", () => {
     expect(continuesContainer.firstChild).toBeNull();
   });
 
-  it("closes the message.created to usage.updated(final) race window and attributes multi-message runs only to the final reply", async () => {
-    const interimMsg = makeMessage({
-      continues: true,
-      created_at: "2026-12-21T10:00:02.000Z",
-      id: "msg-interim",
-      raw_message: "Working on it…",
+  it("never cross-assigns across Runs via time window, retracts moved/thread targets, respects output continues, and avoids premature final on active+replied", async () => {
+    // Run B already has persisted telemetry on msg-b (125 tok, 50% cache).
+    // Run A only emitted an interim `continues: true` progress message from the
+    // same Agent 1 second later — Run A must NEVER overwrite Run B's msg-b.
+    const msgB = makeMessage({
+      created_at: "2026-12-21T10:00:04.000Z",
+      id: "msg-b",
+      reply_telemetry: {
+        cache_hit_ratio: 0.5,
+        cache_read_tokens: 50,
+        duration_ms: 1500,
+        engine: "llama.cpp",
+        final: true,
+        granularity: "delta",
+        input_tokens: 50,
+        is_local: true,
+        model: "Qwen3-14B",
+        output_tokens: 25,
+        run_id: "run-b",
+        step_count: 1,
+        total_tokens: 125,
+      },
     });
-    const finalMsg = makeMessage({
+    // Intentionally omit `message.continues` on the message object to verify
+    // the collector still honors `event.continues === true` on output_created.
+    const msgAProgress = makeMessage({
       created_at: "2026-12-21T10:00:05.000Z",
-      id: "msg-final",
-      raw_message: "Done.",
+      id: "msg-a-progress",
+      raw_message: "Checking files…",
     });
-    const runStatus = makeRunStatus();
-    const events: readonly TeamHubRuntimePresentationEventRecord[] = [
-      {
-        created_at: "2026-12-21T10:00:02.000Z",
-        event: {
-          output_id: "out-1",
-          output_kind: "message",
-          surface: "room_timeline",
-          type: "presentation.output_created",
-        },
-        event_ordinal: "1",
-        message_id: interimMsg.id,
-        segment_id: "seg-1",
-      },
-      {
-        created_at: "2026-12-21T10:00:05.000Z",
-        event: {
-          output_id: "out-2",
-          output_kind: "message",
-          surface: "room_timeline",
-          type: "presentation.output_created",
-        },
-        event_ordinal: "2",
-        message_id: finalMsg.id,
-        segment_id: "seg-1",
-      },
-      {
-        created_at: "2026-12-21T10:00:06.000Z",
-        event: {
-          cumulative_kv_hit_ratio: 0.82,
-          cumulative_usage: {
-            cache_read: 820,
-            cache_write: 0,
-            input: 180,
-            output: 284,
+    const runA = makeRunStatus({
+      created_at: "2026-12-21T10:00:04.500Z",
+      finished_at: undefined,
+      id: "run-status-a",
+      replied: true,
+      run_id: "run-a",
+      status: "active",
+      updated_at: "2026-12-21T10:00:06.000Z",
+    });
+
+    const eventsAProgressOnly: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        {
+          created_at: "2026-12-21T10:00:05.000Z",
+          event: {
+            continues: true,
+            output_id: "out-a1",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
           },
-          decode_ms: 2800,
+          event_ordinal: "1",
+          message_id: msgAProgress.id,
+          message_room_id: "room-1",
+          segment_id: "seg-a1",
+        },
+        {
+          created_at: "2026-12-21T10:00:06.000Z",
+          event: {
+            cumulative_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 200,
+              output: 100,
+            },
+            engine: "llama.cpp",
+            granularity: "delta",
+            is_local: true,
+            last_usage: {
+              cache_read: 0,
+              cache_write: 0,
+              input: 200,
+              output: 100,
+            },
+            model: "Qwen3-14B",
+            request_count: 1,
+            responded_at_unix_ms: 4000,
+            started_at_unix_ms: 1000,
+            tool_count: 0,
+            tool_error_count: 0,
+            tool_total_ms: 0,
+            type: "usage.updated",
+          },
+          event_ordinal: "2",
+          segment_id: "seg-a1",
+        },
+      ];
+
+    // Cross-run merge guard rejects merging Run A into Run B.
+    expect(
+      mergeReplyTelemetry(msgB.reply_telemetry, {
+        final: true,
+        run_id: "run-a",
+        step_count: 3,
+        total_tokens: 300,
+      }),
+    ).toBe(msgB.reply_telemetry);
+
+    // Collector yields 0 entries for Run A (no fuzzy time-window steal of msgB).
+    expect(
+      deriveRoomReplyTelemetry({
+        messages: [msgB, msgAProgress],
+        roomId: "room-1",
+        runStatuses: [runA],
+        runtimePresentationEventsByRunStatusId: {
+          [runA.id]: eventsAProgressOnly,
+        },
+      }),
+    ).toEqual([]);
+
+    // Now Run A emits a non-continuing reply msg-a1 while still `active + replied`.
+    const msgA1 = makeMessage({
+      created_at: "2026-12-21T10:00:07.000Z",
+      id: "msg-a1",
+      raw_message: "First answer.",
+    });
+    const eventsWithA1: readonly TeamHubRuntimePresentationEventRecord[] = [
+      ...eventsAProgressOnly,
+      {
+        created_at: "2026-12-21T10:00:07.000Z",
+        event: {
+          output_id: "out-a2",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "3",
+        message_id: msgA1.id,
+        message_room_id: "room-1",
+        segment_id: "seg-a2",
+      },
+    ];
+
+    const derivedA1 = deriveRoomReplyTelemetry({
+      messages: [msgB, msgAProgress, msgA1],
+      roomId: "room-1",
+      runStatuses: [runA],
+      runtimePresentationEventsByRunStatusId: { [runA.id]: eventsWithA1 },
+    });
+    expect(derivedA1).toHaveLength(1);
+    expect(derivedA1[0]?.messageId).toBe(msgA1.id);
+    // `active + replied` without `usage.updated(final: true)` must stay non-final!
+    expect(derivedA1[0]?.telemetry.final).toBe(false);
+
+    const view = render(
+      <>
+        <ReplyTelemetryCollector
+          messages={[msgB, msgAProgress, msgA1]}
+          roomId="room-1"
+          runStatuses={[runA]}
+          runtimePresentationEventsByRunStatusId={{ [runA.id]: eventsWithA1 }}
+        />
+        <MessageReplyTelemetrySlot message={msgB} />
+        <MessageReplyTelemetrySlot message={msgAProgress} />
+        <MessageReplyTelemetrySlot message={msgA1} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(2);
+      expect(footers[0]?.textContent).toContain("125 tok");
+      expect(footers[0]?.textContent).toContain("Cache 50%");
+      expect(footers[1]?.textContent).toContain("300 tok");
+    });
+    expect(screen.getByTestId("reply-telemetry-updating")).toBeTruthy();
+
+    // Now Run A emits a newer final reply msg-a2 in the same room -> msg-a1 MUST be retracted!
+    const msgA2 = makeMessage({
+      created_at: "2026-12-21T10:00:09.000Z",
+      id: "msg-a2",
+      raw_message: "Final answer.",
+    });
+    const runACompleted = makeRunStatus({
+      ...runA,
+      finished_at: "2026-12-21T10:00:10.000Z",
+      status: "completed",
+    });
+    const eventsWithA2: readonly TeamHubRuntimePresentationEventRecord[] = [
+      ...eventsWithA1,
+      {
+        created_at: "2026-12-21T10:00:09.000Z",
+        event: {
+          output_id: "out-a3",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "4",
+        message_id: msgA2.id,
+        message_room_id: "room-1",
+        segment_id: "seg-a3",
+      },
+      {
+        created_at: "2026-12-21T10:00:10.000Z",
+        event: {
+          cumulative_usage: {
+            cache_read: 0,
+            cache_write: 0,
+            input: 450,
+            output: 150,
+          },
           engine: "llama.cpp",
           final: true,
-          first_item_at_unix_ms: 1400,
           granularity: "delta",
           is_local: true,
           last_usage: {
-            cache_read: 820,
+            cache_read: 0,
             cache_write: 0,
-            input: 180,
-            output: 284,
+            input: 250,
+            output: 50,
           },
-          model: "localmodels-lib-qwen/Qwen3-14B",
-          request_count: 1,
-          responded_at_unix_ms: 4200,
+          model: "Qwen3-14B",
+          request_count: 2,
+          responded_at_unix_ms: 6000,
           started_at_unix_ms: 1000,
-          tokens_per_second: 86.4,
           tool_count: 0,
           tool_error_count: 0,
           tool_total_ms: 0,
           type: "usage.updated",
         },
-        event_ordinal: "3",
-        segment_id: "seg-1",
+        event_ordinal: "5",
+        segment_id: "seg-a3",
       },
     ];
 
-    const derived = deriveRoomReplyTelemetry({
-      messages: [interimMsg, finalMsg],
-      roomId: "room-1",
-      runStatuses: [runStatus],
-      runtimePresentationEventsByRunStatusId: { [runStatus.id]: events },
-    });
-    expect(derived).toHaveLength(1);
-    expect(derived[0]?.messageId).toBe(finalMsg.id);
-    expect(derived[0]?.telemetry.tokens_per_second).toBe(86.4);
-
-    // Mount slot before collector populates live telemetry (message.created arrived first).
-    render(
+    view.rerender(
       <>
         <ReplyTelemetryCollector
-          messages={[interimMsg, finalMsg]}
+          messages={[msgB, msgAProgress, msgA1, msgA2]}
+          roomId="room-1"
+          runStatuses={[runACompleted]}
+          runtimePresentationEventsByRunStatusId={{
+            [runACompleted.id]: eventsWithA2,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgB} />
+        <MessageReplyTelemetrySlot message={msgAProgress} />
+        <MessageReplyTelemetrySlot message={msgA1} />
+        <MessageReplyTelemetrySlot message={msgA2} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      // Only msgB (persisted) and msgA2 (Run A's new final reply); msgA1 was retracted!
+      expect(footers).toHaveLength(2);
+      expect(footers[0]?.textContent).toContain("125 tok");
+      expect(footers[1]?.textContent).toContain("600 tok");
+    });
+    expect(screen.queryByTestId("reply-telemetry-updating")).toBeNull();
+
+    // Finally, if Run A posts an even later reply into a Thread (`message_room_id: "room-thread"`),
+    // parent room `room-1` must retract msgA2 so the Run isn't duplicated across parent and Thread.
+    const eventsMovedToThread: readonly TeamHubRuntimePresentationEventRecord[] =
+      [
+        ...eventsWithA2,
+        {
+          created_at: "2026-12-21T10:00:11.000Z",
+          event: {
+            output_id: "out-a4-thread",
+            output_kind: "message",
+            surface: "room_timeline",
+            type: "presentation.output_created",
+          },
+          event_ordinal: "6",
+          message_id: "msg-a-thread",
+          message_room_id: "room-thread",
+          segment_id: "seg-a4",
+        },
+      ];
+
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[msgB, msgAProgress, msgA1, msgA2]}
+          roomId="room-1"
+          runStatuses={[runACompleted]}
+          runtimePresentationEventsByRunStatusId={{
+            [runACompleted.id]: eventsMovedToThread,
+          }}
+        />
+        <MessageReplyTelemetrySlot message={msgB} />
+        <MessageReplyTelemetrySlot message={msgAProgress} />
+        <MessageReplyTelemetrySlot message={msgA1} />
+        <MessageReplyTelemetrySlot message={msgA2} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(1);
+      expect(footers[0]?.textContent).toContain("125 tok");
+    });
+  });
+
+  it("converges deterministically under split and out-of-order SSE arrivals by event_ordinal", async () => {
+    const finalMsg = makeMessage({ id: "msg-ooo" });
+    const runStatus = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-ooo",
+      run_id: "run-ooo",
+      status: "active",
+    });
+
+    const outputEvent: TeamHubRuntimePresentationEventRecord = {
+      event: {
+        output_id: "out-ooo",
+        output_kind: "message",
+        surface: "room_timeline",
+        type: "presentation.output_created",
+      },
+      event_ordinal: "1",
+      message_id: finalMsg.id,
+      message_room_id: "room-1",
+      segment_id: "seg-1",
+    };
+    const staleUsageOrdinal2: TeamHubRuntimePresentationEventRecord = {
+      event: {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 900,
+          output: 300,
+        },
+        engine: "llama.cpp",
+        final: false,
+        granularity: "delta",
+        is_local: true,
+        last_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 900,
+          output: 300,
+        },
+        model: "Qwen3-14B",
+        request_count: 1,
+        responded_at_unix_ms: 3000,
+        started_at_unix_ms: 1000,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      event_ordinal: "2",
+      segment_id: "seg-1",
+    };
+    const newerUsageOrdinal5: TeamHubRuntimePresentationEventRecord = {
+      event: {
+        cumulative_usage: {
+          cache_read: 400,
+          cache_write: 0,
+          input: 350,
+          output: 250,
+        },
+        decode_ms: 2500,
+        engine: "llama.cpp",
+        final: true,
+        first_item_at_unix_ms: 1500,
+        granularity: "delta",
+        is_local: true,
+        last_usage: {
+          cache_read: 400,
+          cache_write: 0,
+          input: 350,
+          output: 250,
+        },
+        model: "Qwen3-14B",
+        request_count: 2,
+        responded_at_unix_ms: 4000,
+        started_at_unix_ms: 1000,
+        tokens_per_second: 100,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      event_ordinal: "5",
+      segment_id: "seg-1",
+    };
+
+    // First batch arrives with ordinal 5 before ordinal 2 (out of order).
+    const view = render(
+      <>
+        <ReplyTelemetryCollector
+          messages={[finalMsg]}
           roomId="room-1"
           runStatuses={[runStatus]}
-          runtimePresentationEventsByRunStatusId={{ [runStatus.id]: events }}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: [newerUsageOrdinal5, outputEvent],
+          }}
         />
-        <MessageReplyTelemetrySlot message={interimMsg} />
         <MessageReplyTelemetrySlot message={finalMsg} />
       </>,
     );
 
-    const footer = await screen.findByTestId("reply-telemetry-footer");
-    expect(footer.textContent).toContain("1,284 tok");
-    expect(footer.textContent).toContain("86.4 tok/s");
-    expect(footer.textContent).toContain("Cache 82%");
-    expect(screen.getAllByTestId("reply-telemetry-footer")).toHaveLength(1);
+    await waitFor(() => {
+      const footer = screen.getByTestId("reply-telemetry-footer");
+      expect(footer.textContent).toContain("1k tok");
+      expect(footer.textContent).toContain("100.0 tok/s");
+    });
 
-    // Merge semantics: final live wins over partial persisted; final persisted beats partial live.
-    expect(
-      mergeReplyTelemetry(
-        { final: false, step_count: 1, total_tokens: 500 },
-        { final: true, step_count: 2, total_tokens: 1200 },
-      )?.total_tokens,
-    ).toBe(1200);
-    expect(
-      mergeReplyTelemetry(
-        { final: true, step_count: 2, total_tokens: 1200 },
-        { final: false, step_count: 1, total_tokens: 500 },
-      )?.total_tokens,
-    ).toBe(1200);
+    // Late arrival of older ordinal 2 (which even has larger raw total_tokens 1200 > 1000)
+    // must NEVER overwrite newer ordinal 5!
+    view.rerender(
+      <>
+        <ReplyTelemetryCollector
+          messages={[finalMsg]}
+          roomId="room-1"
+          runStatuses={[runStatus]}
+          runtimePresentationEventsByRunStatusId={{
+            [runStatus.id]: [
+              newerUsageOrdinal5,
+              outputEvent,
+              staleUsageOrdinal2,
+            ],
+          }}
+        />
+        <MessageReplyTelemetrySlot message={finalMsg} />
+      </>,
+    );
+
+    await waitFor(() => {
+      const footer = screen.getByTestId("reply-telemetry-footer");
+      expect(footer.textContent).toContain("1k tok");
+      expect(footer.textContent).toContain("100.0 tok/s");
+      expect(footer.textContent).not.toContain("1,200");
+    });
   });
 
-  it("supports always / local_only / hover / hidden visibility preferences, settings switch, and logout cleanup", async () => {
+  it("excludes context_used window occupancy, suppresses tool-spanning delta tok/s, preserves native item tok/s, and omits 1e308 overflow floats", () => {
+    const runStatus = makeRunStatus();
+
+    // 1. context_used occupancy-only reading must not report consumed tokens or tok/s.
+    const contextUsed = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 12000,
+          output: 0,
+        },
+        engine: "acp",
+        final: true,
+        first_item_at_unix_ms: 1200,
+        granularity: "delta",
+        last_usage: { cache_read: 0, cache_write: 0, input: 12000, output: 0 },
+        last_usage_source: "context_used",
+        model: "acp-agent",
+        request_count: 1,
+        responded_at_unix_ms: 3200,
+        started_at_unix_ms: 1000,
+        tool_count: 1,
+        tool_error_count: 0,
+        tool_total_ms: 1600,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(contextUsed?.total_tokens).toBeUndefined();
+    expect(contextUsed?.input_tokens).toBeUndefined();
+    expect(contextUsed?.tokens_per_second).toBeUndefined();
+    expect(contextUsed?.duration_ms).toBe(2200);
+
+    // 2. Single-request ACP turn spanning tools must omit client delta tok/s.
+    const toolSpanDelta = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 400,
+          output: 100,
+        },
+        engine: "acp",
+        final: true,
+        first_item_at_unix_ms: 1200,
+        granularity: "delta",
+        last_usage: { cache_read: 0, cache_write: 0, input: 400, output: 100 },
+        model: "acp-agent",
+        request_count: 1,
+        responded_at_unix_ms: 3200,
+        started_at_unix_ms: 1000,
+        tool_count: 2,
+        tool_error_count: 0,
+        tool_total_ms: 1600,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(toolSpanDelta?.tokens_per_second).toBeUndefined();
+    expect(toolSpanDelta?.decode_ms).toBeUndefined();
+
+    // 3. Native engine step tokens_per_second without decode_ms is preserved even on item granularity.
+    const nativeItemTps = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 400,
+          output: 100,
+        },
+        engine: "llama.cpp",
+        final: true,
+        granularity: "item",
+        is_local: true,
+        last_usage: { cache_read: 0, cache_write: 0, input: 400, output: 100 },
+        model: "Qwen3-14B",
+        request_count: 1,
+        responded_at_unix_ms: 3200,
+        started_at_unix_ms: 1000,
+        steps: [
+          {
+            granularity: "item",
+            responded_at_unix_ms: 3200,
+            sequence: 1,
+            started_at_unix_ms: 1000,
+            tokens_per_second: 86.4,
+            usage: { cache_read: 0, cache_write: 0, input: 400, output: 100 },
+          },
+        ],
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(nativeItemTps?.tokens_per_second).toBe(86.4);
+    expect(nativeItemTps?.decode_ms).toBeUndefined();
+
+    // 4. Huge overflow float (1e308) omits only the malformed speed, preserving remaining metrics.
+    const overflowTps = buildReplyTelemetryFromUsageEvent(
+      {
+        cumulative_usage: {
+          cache_read: 0,
+          cache_write: 0,
+          input: 300,
+          output: 120,
+        },
+        engine: "llama.cpp",
+        final: true,
+        granularity: "item",
+        is_local: true,
+        last_usage: { cache_read: 0, cache_write: 0, input: 300, output: 120 },
+        model: "Qwen3-14B",
+        request_count: 1,
+        responded_at_unix_ms: 3000,
+        started_at_unix_ms: 1000,
+        tokens_per_second: 1e308,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        type: "usage.updated",
+      },
+      runStatus,
+    );
+    expect(overflowTps?.tokens_per_second).toBeUndefined();
+    expect(overflowTps?.total_tokens).toBe(420);
+  });
+
+  it("supports interactive Settings select switching across visibility modes and purges both localStorage and volatile store on logout", async () => {
     const remoteMsg = makeMessage({
       id: "msg-remote",
       reply_telemetry: {
@@ -383,106 +896,109 @@ describe("reply-telemetry-lingerx", () => {
         total_tokens: 400,
       },
     });
+    const liveOnlyMsg = makeMessage({ id: "msg-live-only" });
 
-    const { rerender } = render(
+    upsertMessageReplyTelemetry([
+      {
+        messageId: liveOnlyMsg.id,
+        roomId: "room-1",
+        telemetry: {
+          duration_ms: 900,
+          final: true,
+          is_local: true,
+          model: "Qwen3-4B",
+          run_id: "run-live-logout",
+          total_tokens: 210,
+        },
+      },
+    ]);
+
+    render(
       <>
+        <ReplyTelemetrySettingsRow />
         <MessageReplyTelemetrySlot message={remoteMsg} />
         <MessageReplyTelemetrySlot message={localMsg} />
+        <MessageReplyTelemetrySlot message={liveOnlyMsg} />
       </>,
     );
 
     expect(await screen.findAllByTestId("reply-telemetry-footer")).toHaveLength(
-      2,
+      3,
     );
 
-    // Switch to local_only -> only local model message remains.
-    act(() => {
-      writeReplyTelemetryVisibility("local_only");
+    // Interactively switch the Settings <Select> from `always` to `local_only`.
+    const selectTrigger = screen.getByRole("combobox", {
+      name: "Reply inference stats",
     });
+    fireEvent.click(selectTrigger);
+    const localOnlyOption = await screen.findByRole("option", {
+      name: "Local models only",
+    });
+    fireEvent.click(localOnlyOption);
+
     expect(hasReplyTelemetryVisibility()).toBe(true);
     expect(
       window.localStorage.getItem(REPLY_TELEMETRY_VISIBILITY_STORAGE_KEY),
     ).toBe("local_only");
     await waitFor(() => {
-      expect(screen.getAllByTestId("reply-telemetry-footer")).toHaveLength(1);
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(2);
+      expect(footers[0]?.textContent).toContain("Qwen3-8B");
+      expect(footers[1]?.textContent).toContain("Qwen3-4B");
     });
-    expect(screen.getByTestId("reply-telemetry-footer").textContent).toContain(
-      "Qwen3-8B",
-    );
 
-    // Switch to hover -> both render with hover visibility attribute.
+    // Interactively switch to `hidden` via the Settings <Select>.
+    fireEvent.click(selectTrigger);
+    const hiddenOption = await screen.findByRole("option", { name: "Hidden" });
+    fireEvent.click(hiddenOption);
+    await waitFor(() => {
+      expect(screen.queryAllByTestId("reply-telemetry-footer")).toHaveLength(0);
+    });
+
+    // Switch to `hover` via preference API and verify attribute.
     act(() => {
       writeReplyTelemetryVisibility("hover");
     });
     await waitFor(() => {
       const footers = screen.getAllByTestId("reply-telemetry-footer");
-      expect(footers).toHaveLength(2);
+      expect(footers).toHaveLength(3);
       expect(footers[0]?.getAttribute("data-visibility")).toBe("hover");
     });
 
-    // Switch to hidden -> none render.
-    act(() => {
-      writeReplyTelemetryVisibility("hidden");
-    });
-    await waitFor(() => {
-      expect(screen.queryAllByTestId("reply-telemetry-footer")).toHaveLength(0);
-    });
-
-    // Logout cleanup resets visibility back to default `always` and purges volatile store.
-    upsertMessageReplyTelemetry([
-      {
-        messageId: "msg-live-only",
-        roomId: "room-1",
-        telemetry: { total_tokens: 42 },
-      },
-    ]);
+    // Logout clears localStorage preference (back to `always`) AND purges the
+    // volatile RAM telemetry store so live-only telemetry vanishes immediately.
     act(() => {
       clearLocalAuthenticatedStorage();
     });
     expect(readReplyTelemetryVisibility()).toBe("always");
     expect(hasReplyTelemetryVisibility()).toBe(false);
-
-    rerender(<ReplyTelemetrySettingsRow />);
-    expect(screen.getByTestId("reply-telemetry-setting-row")).toBeTruthy();
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers).toHaveLength(2);
+      expect(
+        footers.every((node) => !node.textContent?.includes("Qwen3-4B")),
+      ).toBe(true);
+    });
   });
 
-  it("opens the detail popover with full breakdown, truncates long model names, and jumps to Developer Mode Trace", () => {
+  it("supports keyboard Tab navigation, Escape timer cleanup and focus return, ResizeObserver repositioning, and Developer Mode Trace jump", () => {
     const openTraceTarget = vi.fn();
-    vi.spyOn(developerModeContext, "useOptionalDeveloperMode").mockReturnValue({
-      activeTab: "traces",
-      closeDebugPanel: vi.fn(),
-      debugPanelOpen: false,
-      error: null,
-      openDebugPanel: vi.fn(),
-      openDevTools: vi.fn(),
-      openTraceTarget,
-      recentTraces: [],
-      retryLoad: vi.fn(),
-      saving: false,
-      selectTraceTarget: vi.fn(),
-      selectedTrace: null,
-      setActiveTab: vi.fn(),
-      setCdpEnabled: vi.fn(async () => true),
-      setCdpPort: vi.fn(async () => true),
-      setEnabled: vi.fn(async () => true),
-      state: {
-        cdpEnabled: false,
-        cdpPort: 9222,
-        cdpRuntime: {
-          active: false,
-          bindState: "inactive",
-          host: "127.0.0.1",
-          source: "disabled",
-        },
-        clientId: "test-client",
-        devToolsAvailable: false,
-        enabled: true,
-        isDesktop: false,
-        loadStatus: "ready",
-        restartRequired: false,
-        savedCdpAddress: "127.0.0.1:9222",
-      },
-    });
+    vi.spyOn(developerModeContext, "useOptionalDeveloperMode").mockReturnValue(
+      makeMockDevMode(openTraceTarget),
+    );
+
+    const resizeObservers: MockResizeObserver[] = [];
+    class MockResizeObserver implements ResizeObserver {
+      readonly callback: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.callback = cb;
+        resizeObservers.push(this);
+      }
+      disconnect = vi.fn();
+      observe = vi.fn();
+      unobserve = vi.fn();
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
 
     const longModel =
       "localmodels-lib-ultra-long-provider-name/Qwen3-235B-A22B-Instruct-2507-UD-Q4_K_XL-Quantized-Experimental";
@@ -530,7 +1046,9 @@ describe("reply-telemetry-lingerx", () => {
     expect(modelSegment?.className).toContain("truncate");
     expect(modelSegment?.getAttribute("title")).toBe(longModel);
 
-    fireEvent.click(screen.getByTestId("reply-telemetry-trigger"));
+    // Focus trigger via keyboard opens popover immediately.
+    const trigger = screen.getByTestId("reply-telemetry-trigger");
+    fireEvent.focus(trigger);
     const popover = screen.getByTestId("reply-telemetry-popover");
     expect(popover.textContent).toContain("180");
     expect(popover.textContent).toContain("240");
@@ -544,6 +1062,53 @@ describe("reply-telemetry-lingerx", () => {
       screen.getByTestId("reply-telemetry-locality-badge").textContent,
     ).toContain("Local");
 
+    // Tab forward from trigger moves focus into the portaled Trace button.
+    fireEvent.keyDown(trigger, { key: "Tab" });
+    const traceButton = screen.getByTestId("reply-telemetry-view-trace");
+    expect(document.activeElement).toBe(traceButton);
+
+    // ResizeObserver callback recomputes coordinates when popover height changes.
+    expect(resizeObservers.length).toBeGreaterThan(0);
+    const containerEl = screen.getByTestId("reply-telemetry-footer");
+    vi.spyOn(containerEl, "getBoundingClientRect").mockReturnValue({
+      bottom: 780,
+      height: 20,
+      left: 100,
+      right: 300,
+      toJSON: () => ({}),
+      top: 760,
+      width: 200,
+      x: 100,
+      y: 760,
+    });
+    vi.spyOn(popover, "getBoundingClientRect").mockReturnValue({
+      bottom: 340,
+      height: 340,
+      left: 100,
+      right: 436,
+      toJSON: () => ({}),
+      top: 0,
+      width: 336,
+      x: 100,
+      y: 0,
+    });
+    act(() => {
+      for (const observer of resizeObservers) {
+        observer.callback([], observer);
+      }
+    });
+    // Flipped upward cleanly above trigger (760 - 340 - 6 = 414px).
+    expect(popover.style.top).toBe("414px");
+
+    // Pressing Escape while focused inside popover clears hover timers, closes
+    // the popover, returns focus to the trigger, and does NOT reopen it!
+    fireEvent.mouseEnter(containerEl);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("reply-telemetry-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Click to pin open and jump to Developer Mode Trace.
+    fireEvent.click(trigger);
     fireEvent.click(screen.getByTestId("reply-telemetry-view-trace"));
     expect(openTraceTarget).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -554,11 +1119,142 @@ describe("reply-telemetry-lingerx", () => {
         runId: "run-trace-99",
       }),
     );
+  });
 
-    // Escape closes the popover cleanly.
-    fireEvent.click(screen.getByTestId("reply-telemetry-trigger"));
-    expect(screen.getByTestId("reply-telemetry-popover")).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByTestId("reply-telemetry-popover")).toBeNull();
+  it("causes zero extra re-renders on 200 historical rows across 20 live streaming usage ticks", async () => {
+    const slotRenderCounts = new Map<string, number>();
+    const TrackedSlot = memo(function TrackedSlot({
+      message,
+    }: {
+      readonly message: TeamHubMessage;
+    }) {
+      slotRenderCounts.set(
+        message.id,
+        (slotRenderCounts.get(message.id) ?? 0) + 1,
+      );
+      return <MessageReplyTelemetrySlot message={message} />;
+    });
+
+    const historicalMessages = Array.from({ length: 200 }, (_, index) =>
+      makeMessage({
+        id: `msg-hist-${index}`,
+        reply_telemetry: {
+          duration_ms: 1500 + index,
+          engine: "llama.cpp",
+          final: true,
+          granularity: "delta",
+          input_tokens: 200,
+          is_local: true,
+          model: "Qwen3-14B",
+          output_tokens: 80,
+          run_id: `run-hist-${index}`,
+          step_count: 1,
+          tokens_per_second: 80,
+          total_tokens: 280,
+        },
+      }),
+    );
+    const liveMessage = makeMessage({ id: "msg-live-stream" });
+    const allMessages = [...historicalMessages, liveMessage];
+
+    const makeLiveEvents = (
+      tick: number,
+    ): readonly TeamHubRuntimePresentationEventRecord[] => [
+      {
+        event: {
+          output_id: "out-live",
+          output_kind: "message",
+          surface: "room_timeline",
+          type: "presentation.output_created",
+        },
+        event_ordinal: "1",
+        message_id: liveMessage.id,
+        message_room_id: "room-1",
+        segment_id: "seg-live",
+      },
+      {
+        event: {
+          cumulative_usage: {
+            cache_read: 100,
+            cache_write: 0,
+            input: 200,
+            output: tick * 10,
+          },
+          decode_ms: tick * 120,
+          engine: "llama.cpp",
+          final: tick === 20,
+          first_item_at_unix_ms: 1200,
+          granularity: "delta",
+          is_local: true,
+          last_usage: {
+            cache_read: 100,
+            cache_write: 0,
+            input: 200,
+            output: tick * 10,
+          },
+          model: "Qwen3-14B",
+          request_count: 1,
+          responded_at_unix_ms: 1200 + tick * 120,
+          started_at_unix_ms: 1000,
+          tokens_per_second: 83.3,
+          tool_count: 0,
+          tool_error_count: 0,
+          tool_total_ms: 0,
+          type: "usage.updated",
+        },
+        event_ordinal: String(tick + 1),
+        segment_id: "seg-live",
+      },
+    ];
+
+    const liveRun = makeRunStatus({
+      finished_at: undefined,
+      id: "run-status-live",
+      run_id: "run-live-stream",
+      status: "active",
+    });
+
+    const renderScene = (tick: number) => (
+      <>
+        <ReplyTelemetryCollector
+          messages={allMessages}
+          roomId="room-1"
+          runStatuses={[
+            tick === 20 ? { ...liveRun, status: "completed" } : liveRun,
+          ]}
+          runtimePresentationEventsByRunStatusId={{
+            [liveRun.id]: makeLiveEvents(tick),
+          }}
+        />
+        {historicalMessages.map((msg) => (
+          <TrackedSlot key={msg.id} message={msg} />
+        ))}
+        <TrackedSlot message={liveMessage} />
+      </>
+    );
+
+    const view = render(renderScene(1));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("reply-telemetry-footer")).toHaveLength(201);
+    });
+
+    for (const msg of historicalMessages) {
+      expect(slotRenderCounts.get(msg.id)).toBe(1);
+    }
+
+    for (let tick = 2; tick <= 20; tick += 1) {
+      view.rerender(renderScene(tick));
+    }
+
+    let extraHistoricalRenders = 0;
+    for (const msg of historicalMessages) {
+      extraHistoricalRenders += (slotRenderCounts.get(msg.id) ?? 0) - 1;
+    }
+    expect(extraHistoricalRenders).toBe(0);
+
+    await waitFor(() => {
+      const footers = screen.getAllByTestId("reply-telemetry-footer");
+      expect(footers[200]?.textContent).toContain("500 tok");
+    });
   });
 });

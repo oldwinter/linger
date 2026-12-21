@@ -1503,14 +1503,15 @@ export class RunLoop {
     } = { timeout: null };
     const watchdogStop = new AbortController();
 
+    const runTimeline = new RunTimeline(this.#logger, runId, attemptCount, {
+      runtimeType: this.#runtimeType,
+    });
     execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
       runId,
       run.events,
       readyStatus,
       (error) => this.#reconcileRevocation(execution, error),
-      new RunTimeline(this.#logger, runId, attemptCount, {
-        runtimeType: this.#runtimeType,
-      }),
+      runTimeline,
       replyDelivery,
       startupCompactionId,
       () => {
@@ -1630,14 +1631,13 @@ export class RunLoop {
               true,
             );
             execution.run = recoveryRun;
+            runTimeline.reopenForRecovery();
             execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
               runId,
               recoveryRun.events,
               this.#readyRuntimeStatus(execution, openStatusPromise),
               (error) => this.#reconcileRevocation(execution, error),
-              new RunTimeline(this.#logger, runId, attemptCount, {
-                runtimeType: this.#runtimeType,
-              }),
+              runTimeline,
               replyDelivery,
               undefined,
             );

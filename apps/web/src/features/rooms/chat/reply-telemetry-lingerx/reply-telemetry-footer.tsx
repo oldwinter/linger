@@ -6,6 +6,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   Fragment,
+  type FocusEvent as ReactFocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useId,
@@ -40,6 +42,8 @@ import type { ReplyTelemetryVisibility } from "./reply-telemetry-preference";
 
 const HOVER_OPEN_DELAY_MS = 180;
 const HOVER_CLOSE_DELAY_MS = 160;
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export interface ReplyTelemetryFooterProps {
   readonly message: TeamHubMessage;
@@ -57,9 +61,11 @@ export function ReplyTelemetryFooter({
   const devMode = useOptionalDeveloperMode();
   const popoverId = useId();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const suppressNextFocusOpenRef = useRef(false);
 
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
@@ -81,24 +87,46 @@ export function ReplyTelemetryFooter({
     }
   }, []);
 
+  const isNodeInside = useCallback((target: EventTarget | null): boolean => {
+    if (!(target instanceof Node)) return false;
+    return Boolean(
+      containerRef.current?.contains(target) ||
+      popoverRef.current?.contains(target),
+    );
+  }, []);
+
   useEffect(() => clearTimers, [clearTimers]);
 
   useEffect(() => {
     if (!isOpen) return;
     function onPointerDown(event: PointerEvent) {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      const inTrigger = Boolean(containerRef.current?.contains(target));
-      const inPopover = Boolean(popoverRef.current?.contains(target));
-      if (!inTrigger && !inPopover) {
+      if (!isNodeInside(event.target)) {
+        clearTimers();
         setPinnedOpen(false);
         setHoverOpen(false);
       }
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
+        clearTimers();
         setPinnedOpen(false);
         setHoverOpen(false);
+        if (
+          triggerRef.current &&
+          document.activeElement !== triggerRef.current
+        ) {
+          suppressNextFocusOpenRef.current = true;
+          triggerRef.current.focus();
+        }
+        return;
+      }
+      if (event.key === "Tab" && event.shiftKey && popoverRef.current) {
+        const focusables =
+          popoverRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+        if (focusables.length > 0 && document.activeElement === focusables[0]) {
+          event.preventDefault();
+          triggerRef.current?.focus();
+        }
       }
     }
     document.addEventListener("pointerdown", onPointerDown);
@@ -107,10 +135,11 @@ export function ReplyTelemetryFooter({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [isOpen]);
+  }, [clearTimers, isNodeInside, isOpen]);
 
   // Position the portaled popover cleanly inside the viewport (never clipped by
-  // the scrolling chat timeline or composer bar), flipping upward near bottom.
+  // the scrolling chat timeline or composer bar), flipping upward near bottom
+  // and reacting to dynamic content height changes via ResizeObserver.
   useLayoutEffect(() => {
     if (!isOpen || !containerRef.current || !popoverRef.current) return;
     const updatePosition = () => {
@@ -145,9 +174,17 @@ export function ReplyTelemetryFooter({
       );
     };
     updatePosition();
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
+      resizeObserver = new ResizeObserver(() => {
+        updatePosition();
+      });
+      resizeObserver.observe(popoverRef.current);
+    }
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
     return () => {
+      resizeObserver?.disconnect();
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
@@ -177,6 +214,40 @@ export function ReplyTelemetryFooter({
     }, HOVER_CLOSE_DELAY_MS);
   };
 
+  const handleTriggerFocus = () => {
+    if (suppressNextFocusOpenRef.current) {
+      suppressNextFocusOpenRef.current = false;
+      return;
+    }
+    clearTimers();
+    setHoverOpen(true);
+  };
+
+  const handleFocusBlur = (event: ReactFocusEvent<HTMLElement>) => {
+    if (pinnedOpen) return;
+    if (isNodeInside(event.relatedTarget)) return;
+    clearTimers();
+    setHoverOpen(false);
+  };
+
+  const handleTriggerKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+  ) => {
+    if (
+      event.key === "Tab" &&
+      !event.shiftKey &&
+      isOpen &&
+      popoverRef.current
+    ) {
+      const firstFocusable =
+        popoverRef.current.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (firstFocusable) {
+        event.preventDefault();
+        firstFocusable.focus();
+      }
+    }
+  };
+
   const handleToggleClick = () => {
     clearTimers();
     const next = !pinnedOpen;
@@ -189,6 +260,7 @@ export function ReplyTelemetryFooter({
   const canInspectTrace = Boolean(devMode?.state.enabled);
   const handleInspectTrace = () => {
     if (!devMode?.state.enabled) return;
+    clearTimers();
     setPinnedOpen(false);
     setHoverOpen(false);
     devMode.openTraceTarget({
@@ -237,10 +309,12 @@ export function ReplyTelemetryFooter({
       )}
       data-testid="reply-telemetry-footer"
       data-visibility={visibility}
+      onBlur={handleFocusBlur}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
     >
       <button
+        ref={triggerRef}
         aria-controls={isOpen ? popoverId : undefined}
         aria-expanded={isOpen}
         aria-label={t(m.triggerDetailsAria)}
@@ -251,6 +325,8 @@ export function ReplyTelemetryFooter({
         )}
         data-testid="reply-telemetry-trigger"
         onClick={handleToggleClick}
+        onFocus={handleTriggerFocus}
+        onKeyDown={handleTriggerKeyDown}
         type="button"
       >
         <Icon
@@ -295,6 +371,7 @@ export function ReplyTelemetryFooter({
               className="fixed z-60 max-h-[min(32rem,calc(100vh-1.5rem))] w-[min(21rem,calc(100vw-1.5rem))] overflow-y-auto rounded-xl border border-app-border/90 bg-app-surface p-3 text-xs text-app-ink shadow-xl"
               data-testid="reply-telemetry-popover"
               id={popoverId}
+              onBlur={handleFocusBlur}
               onMouseEnter={handleMouseEnter}
               onMouseLeave={handleMouseLeave}
               role="dialog"

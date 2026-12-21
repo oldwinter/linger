@@ -157,10 +157,12 @@ export function resolveDisplayCacheHitPercent(
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) {
     return undefined;
   }
-  const hasCacheRead =
-    telemetry.cache_read_tokens !== undefined &&
-    telemetry.cache_read_tokens > 0;
-  if (!hasCacheRead && ratio <= 0) {
+  const hasCacheActivity =
+    (telemetry.cache_read_tokens !== undefined &&
+      telemetry.cache_read_tokens > 0) ||
+    (telemetry.cache_write_tokens !== undefined &&
+      telemetry.cache_write_tokens > 0);
+  if (!hasCacheActivity && ratio <= 0) {
     return undefined;
   }
   return formatReplyTelemetryCachePercent(ratio);

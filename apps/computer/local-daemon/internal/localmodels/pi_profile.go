@@ -154,23 +154,27 @@ type piModelCompat struct {
 // OpenAI-compatible providers and local inference servers to reject reasoning
 // models with HTTP 400 when Pi sends role "developer". Official OpenAI and
 // OpenRouter keep Pi's built-in detection; non-openai-completions APIs omit
-// compat. Loopback OpenAI-compatible endpoints also set
+// compat. Loopback OpenAI-compatible upstreams also set
 // supportsUsageInStreaming=true so local engines emit trailing usage chunks.
 // When thinkingControl indicates a llama.cpp enable_thinking template, compat
 // also enables Pi's qwen-chat-template thinkingFormat so --thinking off
 // disables thinking via chat_template_kwargs.
 func piModelCompatForEndpointWithThinking(piAPI, baseURL, thinkingControl string) *piModelCompat {
+	return piModelCompatForEndpointWithThinkingAndUpstream(piAPI, baseURL, baseURL, thinkingControl)
+}
+
+func piModelCompatForEndpointWithThinkingAndUpstream(piAPI, piBaseURL, upstreamBaseURL, thinkingControl string) *piModelCompat {
 	if piAPI != "openai-completions" {
 		return nil
 	}
 	var compat piModelCompat
 	hasOverride := false
-	if !piHostUsesBuiltinDeveloperRoleCompat(baseURL) {
+	if !piHostUsesBuiltinDeveloperRoleCompat(piBaseURL) {
 		supportsDeveloperRole := false
 		compat.SupportsDeveloperRole = &supportsDeveloperRole
 		hasOverride = true
 	}
-	if piBaseURLIsLoopback(baseURL) {
+	if piBaseURLIsLoopback(upstreamBaseURL) {
 		supportsUsageInStreaming := true
 		compat.SupportsUsageInStreaming = &supportsUsageInStreaming
 		hasOverride = true
@@ -185,6 +189,24 @@ func piModelCompatForEndpointWithThinking(piAPI, baseURL, thinkingControl string
 		return nil
 	}
 	return &compat
+}
+
+// preserveExplicitDisabledStreamingUsage keeps an operator's explicit
+// supportsUsageInStreaming=false override on the same OpenAI-compatible
+// endpoint so remote providers that reject stream_options never regress to
+// Pi's default streaming usage injection.
+func preserveExplicitDisabledStreamingUsage(existing *piModelEntry, sameEndpoint bool, piAPI string, compat *piModelCompat) *piModelCompat {
+	if !sameEndpoint || piAPI != "openai-completions" || existing == nil || existing.Compat == nil ||
+		existing.Compat.SupportsUsageInStreaming == nil || *existing.Compat.SupportsUsageInStreaming {
+		return compat
+	}
+	var next piModelCompat
+	if compat != nil {
+		next = *compat
+	}
+	disabled := false
+	next.SupportsUsageInStreaming = &disabled
+	return &next
 }
 
 func piBaseURLIsLoopback(rawBaseURL string) bool {
@@ -731,7 +753,9 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 		return encodedEntry, nil //nolint:nilerr // replace malformed existing provider JSON with fresh entry
 	}
 	prevBase, _ := baseMap["baseUrl"].(string)
+	prevAPI, _ := baseMap["api"].(string)
 	sameEndpoint := normalizeProviderBaseURLForMatch(prevBase) == normalizeProviderBaseURLForMatch(entry.BaseURL)
+	sameOpenAICompatEndpoint := sameEndpoint && prevAPI == entry.API && entry.API == "openai-completions"
 	out := maps.Clone(baseMap)
 	for _, key := range []string{"baseUrl", "api", "apiKey"} {
 		if val, ok := entryMap[key]; ok {
@@ -796,7 +820,13 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 				if k == "compat" {
 					if compatMap, ok := v.(map[string]any); ok {
 						mergedCompat := make(map[string]any, len(compatMap))
+						preservedDisableUsage := false
 						if prevCompat, ok := modelOut["compat"].(map[string]any); ok {
+							if sameOpenAICompatEndpoint {
+								if prevUsage, ok := prevCompat["supportsUsageInStreaming"].(bool); ok && !prevUsage {
+									preservedDisableUsage = true
+								}
+							}
 							maps.Copy(mergedCompat, prevCompat)
 							delete(mergedCompat, "supportsDeveloperRole")
 							delete(mergedCompat, "supportsReasoningEffort")
@@ -804,6 +834,9 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 							delete(mergedCompat, "thinkingFormat")
 						}
 						maps.Copy(mergedCompat, compatMap)
+						if preservedDisableUsage {
+							mergedCompat["supportsUsageInStreaming"] = false
+						}
 						modelOut["compat"] = mergedCompat
 						continue
 					}
@@ -811,7 +844,19 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 				modelOut[k] = v
 			}
 			if _, hasCompat := m["compat"]; !hasCompat {
-				delete(modelOut, "compat")
+				if sameOpenAICompatEndpoint {
+					if prevCompat, ok := modelOut["compat"].(map[string]any); ok {
+						if prevUsage, ok := prevCompat["supportsUsageInStreaming"].(bool); ok && !prevUsage {
+							modelOut["compat"] = map[string]any{"supportsUsageInStreaming": false}
+						} else {
+							delete(modelOut, "compat")
+						}
+					} else {
+						delete(modelOut, "compat")
+					}
+				} else {
+					delete(modelOut, "compat")
+				}
 			}
 			if _, hasMap := m["thinkingLevelMap"]; !hasMap {
 				delete(modelOut, "thinkingLevelMap")
@@ -1369,6 +1414,10 @@ func buildByokProviderEntry(creds ByokCredentials, piBaseURL, piAPI string) piPr
 	if implicitOff {
 		supported = []string{"low", "medium", "high"}
 	}
+	upstreamURL := strings.TrimSpace(creds.BaseURL)
+	if upstreamURL == "" {
+		upstreamURL = piBaseURL
+	}
 	return piProviderEntry{
 		BaseURL: piBaseURL,
 		API:     piAPI,
@@ -1384,7 +1433,7 @@ func buildByokProviderEntry(creds ByokCredentials, piBaseURL, piAPI string) piPr
 				Input:            []string{"text", "image"},
 				ContextWindow:    contextWindow,
 				MaxTokens:        byokPiMaxTokens(contextWindow),
-				Compat:           piModelCompatForEndpointWithThinking(piAPI, piBaseURL, thinkingControl),
+				Compat:           piModelCompatForEndpointWithThinkingAndUpstream(piAPI, piBaseURL, upstreamURL, thinkingControl),
 			},
 		},
 	}
@@ -1457,6 +1506,9 @@ func writeByokPiProfile(stateDir string, creds ByokCredentials, piBaseURL, piAPI
 	if existingByok, ok := doc.typedProviders[byokPiProviderID]; ok && len(byokEntry.Models) == 1 {
 		existingModel := findExistingPiModel(existingByok, creds.ModelID)
 		byokEntry.Models[0].MaxTokens = resolveByokPiMaxTokens(byokEntry.Models[0].ContextWindow, existingModel)
+		sameEndpoint := normalizeProviderBaseURLForMatch(existingByok.BaseURL) == normalizeProviderBaseURLForMatch(byokEntry.BaseURL) &&
+			existingByok.API == byokEntry.API
+		byokEntry.Models[0].Compat = preserveExplicitDisabledStreamingUsage(existingModel, sameEndpoint, byokEntry.API, byokEntry.Models[0].Compat)
 	}
 	mergedByokRaw, err := mergeProviderEntryIntoRaw(doc.rawProviders[byokPiProviderID], byokEntry)
 	if err != nil {
@@ -2288,11 +2340,12 @@ func managedPiMatchesByok(stateDir string, creds ByokCredentials, piBaseURL, piA
 		return false
 	}
 	expectedMaxTokens := resolveByokPiMaxTokens(expected.Models[0].ContextWindow, &entry.Models[0])
+	expectedCompat := preserveExplicitDisabledStreamingUsage(&entry.Models[0], true, entry.API, expected.Models[0].Compat)
 	return entry.Models[0].ID == expected.Models[0].ID &&
 		entry.Models[0].Reasoning == expected.Models[0].Reasoning &&
 		entry.Models[0].ContextWindow == expected.Models[0].ContextWindow &&
 		entry.Models[0].MaxTokens == expectedMaxTokens &&
-		samePiModelCompat(entry.Models[0].Compat, expected.Models[0].Compat) &&
+		samePiModelCompat(entry.Models[0].Compat, expectedCompat) &&
 		thinkingLevelMapsEqual(entry.Models[0].ThinkingLevelMap, expected.Models[0].ThinkingLevelMap)
 }
 

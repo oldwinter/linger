@@ -305,6 +305,10 @@ func (s *Service) ListMessages(ctx context.Context, accountID, roomID string, pa
 		if err != nil {
 			return httpapi.MessagePage{}, internal("decode message content", err)
 		}
+		if item.Continues {
+			continues := true
+			model.Continues = &continues
+		}
 		if name, found := routineNames[item.ID]; found && item.AuthorKind == "agent" {
 			model.RoutineName = &name
 		}
@@ -355,6 +359,10 @@ func (s *Service) GetMessage(ctx context.Context, accountID, roomID, messageID s
 	}
 	if err != nil {
 		return httpapi.Message{}, internal("decode message content", err)
+	}
+	if message.Continues {
+		continues := true
+		model.Continues = &continues
 	}
 	if message.AuthorKind == "agent" {
 		routineNames, err := s.hydrateRoutineMessageNames(ctx, message.RoomID, []string{message.ID})

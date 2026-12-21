@@ -670,7 +670,7 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		return normalized, err
 	case "usage.updated":
 		var event usageUpdatedEvent
-		if strictJSON(raw, &event) != nil || !validUsageUpdatedEvent(event) {
+		if hasExplicitNullUsageField(raw) || strictJSON(raw, &event) != nil || !validUsageUpdatedEvent(event) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		return normalizedEvent(event.Type, event)
@@ -699,11 +699,84 @@ func validUsageUpdatedRatio(ratio *float64) bool {
 	return !math.IsNaN(*ratio) && !math.IsInf(*ratio, 0) && *ratio >= 0 && *ratio <= 1
 }
 
-func validUsageUpdatedNonNegativeFloat(value *float64) bool {
+const (
+	maxUsageUpdatedTokensPerSecond = 1e7
+	maxUsageUpdatedDurationMs      = int64(31_536_000_000)
+)
+
+func isJSONNullLiteral(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func objectHasNullField(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return true
+	}
+	for _, value := range fields {
+		if isJSONNullLiteral(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasExplicitNullUsageField enforces the OpenAPI optional-but-non-null
+// contract on usage.updated payloads so explicit JSON null values cannot
+// silently decode into nil Go pointers.
+func hasExplicitNullUsageField(raw json.RawMessage) bool {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return true
+	}
+	for key, value := range top {
+		if isJSONNullLiteral(value) {
+			return true
+		}
+		switch key {
+		case "last_usage", "cumulative_usage", "estimated_context_breakdown":
+			if objectHasNullField(value) {
+				return true
+			}
+		case "steps":
+			var rawSteps []json.RawMessage
+			if err := json.Unmarshal(value, &rawSteps); err != nil {
+				return true
+			}
+			for _, stepRaw := range rawSteps {
+				if isJSONNullLiteral(stepRaw) {
+					return true
+				}
+				var stepFields map[string]json.RawMessage
+				if err := json.Unmarshal(stepRaw, &stepFields); err != nil {
+					return true
+				}
+				for stepKey, stepVal := range stepFields {
+					if isJSONNullLiteral(stepVal) {
+						return true
+					}
+					if stepKey == "usage" && objectHasNullField(stepVal) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func validUsageUpdatedTokensPerSecond(value *float64) bool {
 	if value == nil {
 		return true
 	}
-	return !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 0
+	return !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 0 && *value <= maxUsageUpdatedTokensPerSecond
+}
+
+func validUsageUpdatedDurationMs(value *int64) bool {
+	if value == nil {
+		return true
+	}
+	return *value >= 0 && *value <= maxUsageUpdatedDurationMs
 }
 
 func validUsageUpdatedBoundedLabel(value *string, maxRunes int) bool {
@@ -721,9 +794,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		!validUsageUpdatedRatio(event.KVHitRatio) ||
 		!validUsageUpdatedRatio(event.CumulativeKVHitRatio) ||
 		!validUsageUpdatedBoundedLabel(event.Engine, 64) ||
-		(event.PromptMs != nil && *event.PromptMs < 0) ||
-		(event.DecodeMs != nil && *event.DecodeMs < 0) ||
-		!validUsageUpdatedNonNegativeFloat(event.TokensPerSecond) ||
+		!validUsageUpdatedDurationMs(event.PromptMs) ||
+		!validUsageUpdatedDurationMs(event.DecodeMs) ||
+		!validUsageUpdatedTokensPerSecond(event.TokensPerSecond) ||
 		len(event.Steps) > 32 {
 		return false
 	}
@@ -756,9 +829,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 			!validUsageUpdatedRatio(step.KVHitRatio) ||
 			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) ||
 			!validUsageUpdatedBoundedLabel(step.Engine, 64) ||
-			(step.PromptMs != nil && *step.PromptMs < 0) ||
-			(step.DecodeMs != nil && *step.DecodeMs < 0) ||
-			!validUsageUpdatedNonNegativeFloat(step.TokensPerSecond) {
+			!validUsageUpdatedDurationMs(step.PromptMs) ||
+			!validUsageUpdatedDurationMs(step.DecodeMs) ||
+			!validUsageUpdatedTokensPerSecond(step.TokensPerSecond) {
 			return false
 		}
 		if step.Model != nil && (strings.TrimSpace(*step.Model) == "" || len([]rune(*step.Model)) > 200) {

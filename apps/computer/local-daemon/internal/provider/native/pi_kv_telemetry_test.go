@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -1139,5 +1140,90 @@ func TestPiTurnObserveKVCacheExtractsNativeTimings(t *testing.T) {
 	}
 	if obsInvalid.promptMs != nil || obsInvalid.decodeMs != nil || obsInvalid.tokensPerSecond != nil {
 		t.Fatalf("expected invalid timings omitted, got promptMs=%v decodeMs=%v tps=%v", obsInvalid.promptMs, obsInvalid.decodeMs, obsInvalid.tokensPerSecond)
+	}
+}
+
+func TestPiMessageEndReconcilesKVCacheUsageAndTimingsIntoModelResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	turn := newPiTurn(ctx, cancel, &piProcess{sessionID: "sess-reconcile"}, false, releaseFence{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	turn.operationID = "op-reconcile"
+	turn.localEngine = "llama.cpp"
+	now := time.Now()
+
+	// Simulate pi-mcp.mjs reporting reconciled timings counts (250 in / 750 cache / 100 out / 50 tok/s)
+	// while Pi's message_end usage saw unsplit 1000 input / 0 cache / 0 output.
+	turn.observeKVCache(`{"turnIndex":0,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":250,"cacheReadTokens":750,"cacheWriteTokens":0,"outputTokens":100,"promptMs":125,"decodeMs":2000,"tokensPerSecond":50}`)
+	turn.apply(piDecodeEventFrame(t, map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":       "assistant",
+			"provider":   "localmodels-lib-qwen",
+			"model":      "Qwen3-14B",
+			"stopReason": "stop",
+			"content":    []any{map[string]any{"type": "text", "text": "hello"}},
+			"usage":      map[string]any{"input": 1000, "cacheRead": 0, "cacheWrite": 0, "output": 0},
+		},
+	}), now)
+
+	var modelResp *ModelResponse
+	for len(turn.events) > 0 {
+		ev := <-turn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil {
+			modelResp = ev.Response
+		}
+	}
+	if modelResp == nil {
+		t.Fatal("expected EventModelResponse to be emitted")
+	}
+	if modelResp.Usage.Input != 250 || modelResp.Usage.CacheRead != 750 || modelResp.Usage.Output != 100 {
+		t.Fatalf("Response.Usage = %+v, want {Input:250 CacheRead:750 Output:100}", modelResp.Usage)
+	}
+	if modelResp.DecodeMs == nil || *modelResp.DecodeMs != 2000 {
+		t.Fatalf("DecodeMs = %v, want 2000", modelResp.DecodeMs)
+	}
+	if modelResp.TokensPerSecond == nil || *modelResp.TokensPerSecond != 50 {
+		t.Fatalf("TokensPerSecond = %v, want 50", modelResp.TokensPerSecond)
+	}
+	if modelResp.KVHitRatio == nil || *modelResp.KVHitRatio != 0.75 {
+		t.Fatalf("KVHitRatio = %v, want 0.75", modelResp.KVHitRatio)
+	}
+	modelKey := "localmodels-lib-qwen/Qwen3-14B"
+	if got := turn.usage[modelKey]; got.Input != 250 || got.CacheRead != 750 || got.Output != 100 {
+		t.Fatalf("turn.usage = %+v, want reconciled counts", got)
+	}
+
+	// Timings-only payload with no message.Usage still propagates output and speed without bogus 0% KV ratio.
+	turn.observeKVCache(`{"turnIndex":1,"provider":"localmodels-lib-qwen","model":"Qwen3-14B","inputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0,"outputTokens":80,"decodeMs":1600,"tokensPerSecond":50}`)
+	turn.apply(piDecodeEventFrame(t, map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":       "assistant",
+			"provider":   "localmodels-lib-qwen",
+			"model":      "Qwen3-14B",
+			"stopReason": "stop",
+			"content":    []any{map[string]any{"type": "text", "text": "world"}},
+		},
+	}), now)
+
+	modelResp = nil
+	for len(turn.events) > 0 {
+		ev := <-turn.events
+		if ev.Kind == EventModelResponse && ev.Response != nil {
+			modelResp = ev.Response
+		}
+	}
+	if modelResp == nil {
+		t.Fatal("expected second EventModelResponse to be emitted")
+	}
+	if modelResp.Usage.Output != 80 {
+		t.Fatalf("timings-only Response.Usage.Output = %d, want 80", modelResp.Usage.Output)
+	}
+	if modelResp.TokensPerSecond == nil || *modelResp.TokensPerSecond != 50 {
+		t.Fatalf("timings-only TokensPerSecond = %v, want 50", modelResp.TokensPerSecond)
+	}
+	if modelResp.KVHitRatio != nil {
+		t.Fatalf("timings-only response unexpectedly attached KVHitRatio = %v", *modelResp.KVHitRatio)
 	}
 }

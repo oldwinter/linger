@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense } from "react";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -18,37 +18,42 @@ const ReplyTelemetryFooter = lazy(async () => ({
 
 /**
  * Lightweight slot rendered beneath completed Assistant conversation replies.
- * Subscribes to both persisted `message.reply_telemetry` and the volatile live
- * store and lazy-loads the footer + popover chunk only when renderable metrics
- * exist under the current display preference.
+ * Subscribes only to its own `message.id` in the volatile live store and
+ * lazy-loads the footer + popover chunk only when renderable metrics exist
+ * under the current display preference.
  */
-export function MessageReplyTelemetrySlot({
-  message,
-}: {
-  readonly message: TeamHubMessage;
-}) {
-  const liveTelemetry = useMessageReplyTelemetry(message.id);
-  const visibility = useReplyTelemetryVisibility();
+export const MessageReplyTelemetrySlot = memo(
+  function MessageReplyTelemetrySlot({
+    message,
+  }: {
+    readonly message: TeamHubMessage;
+  }) {
+    const liveTelemetry = useMessageReplyTelemetry(message.id);
+    const visibility = useReplyTelemetryVisibility();
 
-  if (message.continues || message.card) {
-    return null;
-  }
+    if (message.continues || message.card) {
+      return null;
+    }
 
-  const telemetry = mergeReplyTelemetry(message.reply_telemetry, liveTelemetry);
-  if (
-    !hasRenderableReplyTelemetry(telemetry) ||
-    !shouldShowReplyTelemetry(telemetry, visibility)
-  ) {
-    return null;
-  }
+    const telemetry = mergeReplyTelemetry(
+      message.reply_telemetry,
+      liveTelemetry,
+    );
+    if (
+      !hasRenderableReplyTelemetry(telemetry) ||
+      !shouldShowReplyTelemetry(telemetry, visibility)
+    ) {
+      return null;
+    }
 
-  return (
-    <Suspense fallback={null}>
-      <ReplyTelemetryFooter
-        message={message}
-        telemetry={telemetry}
-        visibility={visibility}
-      />
-    </Suspense>
-  );
-}
+    return (
+      <Suspense fallback={null}>
+        <ReplyTelemetryFooter
+          message={message}
+          telemetry={telemetry}
+          visibility={visibility}
+        />
+      </Suspense>
+    );
+  },
+);

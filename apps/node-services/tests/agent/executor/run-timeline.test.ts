@@ -632,5 +632,164 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
     expect(tinyFinal?.isLocal).toBe(true);
     expect(tinyFinal?.decodeMs).toBeUndefined();
     expect(tinyFinal?.tokensPerSecond).toBeUndefined();
+
+    // 5. Native tokensPerSecond without decodeMs is preserved on both delta and item
+    //    granularity (never overwritten by coarse delta) and weighted via inferred decodeMs.
+    const nativeTpsDelta = new RunTimeline(logger, "run-native-tps-delta", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    nativeTpsDelta.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_200,
+      respondedAtUnixMs: 3_200, // 2000ms coarse delta would be 50 tok/s
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      tokensPerSecond: 86.4,
+      usage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 100 },
+    });
+    const nativeDeltaFinal = nativeTpsDelta.takeFinalUsageUpdate();
+    expect(nativeDeltaFinal?.tokensPerSecond).toBe(86.4);
+    expect(nativeDeltaFinal?.decodeMs).toBeUndefined();
+
+    const nativeTpsItem = new RunTimeline(logger, "run-native-tps-item", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    nativeTpsItem.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 3_200,
+      granularity: "item",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      tokensPerSecond: 86.4,
+      usage: { input: 180, cacheRead: 820, cacheWrite: 0, output: 100 },
+    });
+    expect(nativeTpsItem.takeFinalUsageUpdate()?.tokensPerSecond).toBe(86.4);
+
+    // 6. ACP turn spanning tool execution before a single turn-end response omits fake tok/s.
+    const acpWithTool = new RunTimeline(logger, "run-acp-tool", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "gemini",
+    });
+    acpWithTool.observe({
+      type: "tool.called",
+      callId: "c1",
+      toolName: "read_file",
+      input: {},
+      observedAtUnixMs: 1_200,
+    });
+    acpWithTool.observe({
+      type: "tool.returned",
+      callId: "c1",
+      toolName: "read_file",
+      output: "ok",
+      isError: false,
+      observedAtUnixMs: 2_800, // 1600ms tool execution
+    });
+    acpWithTool.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      firstItemAtUnixMs: 1_200,
+      respondedAtUnixMs: 3_200,
+      granularity: "delta",
+      model: "gemini-2.5-pro",
+      engine: "gemini",
+      usage: { input: 500, cacheRead: 0, cacheWrite: 0, output: 120 },
+    });
+    const acpFinal = acpWithTool.takeFinalUsageUpdate();
+    expect(acpFinal?.decodeMs).toBeUndefined();
+    expect(acpFinal?.tokensPerSecond).toBeUndefined();
+
+    // 7. Main + sub-agent steps share consistent cumulative cache ratio, respondedAt,
+    //    and first-step granularity/firstItemAt provenance.
+    const subAgentTimeline = new RunTimeline(logger, "run-subagent", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    subAgentTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 3_200,
+      granularity: "item",
+      model: "claude-sonnet-4",
+      engine: "claude",
+      kvHitRatio: 0.9,
+      cumulativeKvHitRatio: 0.9,
+      usage: { input: 10, cacheRead: 90, cacheWrite: 0, output: 50 },
+    });
+    subAgentTimeline.observe({
+      type: "model.responded",
+      agent: { id: "sub-1", parentCallId: "task-1" },
+      startedAtUnixMs: 4_000,
+      firstItemAtUnixMs: 4_500,
+      respondedAtUnixMs: 6_000,
+      granularity: "delta",
+      model: "claude-haiku-4",
+      engine: "claude",
+      usage: { input: 900, cacheRead: 0, cacheWrite: 0, output: 80 },
+    });
+    const subFinal = subAgentTimeline.takeFinalUsageUpdate();
+    expect(subFinal).toMatchObject({
+      granularity: "item",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 6_000,
+      cumulativeUsage: {
+        input: 910,
+        cacheRead: 90,
+        cacheWrite: 0,
+        output: 130,
+      },
+      cumulativeKvHitRatio: 0.09,
+    });
+    expect(subFinal?.firstItemAtUnixMs).toBeUndefined();
+
+    // 8. Reopening timeline for empty-turn recovery accumulates across both phases.
+    subAgentTimeline.reopenForRecovery();
+    subAgentTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 6_500,
+      firstItemAtUnixMs: 6_800,
+      respondedAtUnixMs: 7_500,
+      granularity: "delta",
+      model: "claude-sonnet-4",
+      engine: "claude",
+      usage: { input: 100, cacheRead: 900, cacheWrite: 0, output: 70 },
+    });
+    const recoveredFinal = subAgentTimeline.takeFinalUsageUpdate();
+    expect(recoveredFinal).toMatchObject({
+      final: true,
+      requestCount: 3,
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 7_500,
+      cumulativeUsage: {
+        input: 1010,
+        cacheRead: 990,
+        cacheWrite: 0,
+        output: 200,
+      },
+    });
+
+    // 9. Overflowing huge floats (1e308) omit only the invalid speed without producing Infinity.
+    const overflowTimeline = new RunTimeline(logger, "run-overflow", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "pi",
+    });
+    overflowTimeline.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 2_000,
+      granularity: "delta",
+      model: "localmodels-lib-qwen/Qwen3-14B",
+      engine: "llama.cpp",
+      tokensPerSecond: 1e308,
+      usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 50 },
+    });
+    const overflowFinal = overflowTimeline.takeFinalUsageUpdate();
+    expect(overflowFinal?.tokensPerSecond).toBeUndefined();
+    expect(overflowFinal?.cumulativeUsage.output).toBe(50);
   });
 });

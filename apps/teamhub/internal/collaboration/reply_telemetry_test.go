@@ -1,6 +1,7 @@
 package collaboration
 
 import (
+	"encoding/json"
 	"os"
 	"reflect"
 	"strings"
@@ -15,11 +16,9 @@ import (
 
 func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 	row := store.ListMessageReplyTelemetryRow{
-		MessageID:    "msg_local_1",
-		RunID:        "run_local_1",
-		RuntimeType:  "pi",
-		RuntimeModel: "localmodels-lib-qwen/Qwen3-14B",
-		RunStatus:    "succeeded",
+		MessageID: "msg_local_1",
+		RunID:     "run_local_1",
+		RunStatus: "succeeded",
 		UsageEventPayload: []byte(`{
 			"type":"usage.updated",
 			"model":"localmodels-lib-qwen/Qwen3-14B",
@@ -27,15 +26,15 @@ func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 			"started_at_unix_ms":1000,
 			"first_item_at_unix_ms":1400,
 			"responded_at_unix_ms":4200,
-			"last_usage":{"input":180,"cache_read":820,"cache_write":0,"output":284,"reasoning":64},
-			"cumulative_usage":{"input":180,"cache_read":820,"cache_write":0,"output":284,"reasoning":64},
+			"last_usage":{"input":180,"cache_read":820,"cache_write":0,"output":242,"reasoning":64},
+			"cumulative_usage":{"input":180,"cache_read":820,"cache_write":0,"output":242,"reasoning":64},
 			"request_count":1,
 			"tool_count":0,
 			"kv_hit_ratio":0.82,
 			"cumulative_kv_hit_ratio":0.82,
 			"engine":"llama.cpp",
 			"is_local":true,
-			"decode_ms":3287,
+			"decode_ms":2800,
 			"tokens_per_second":86.4,
 			"final":true
 		}`),
@@ -57,8 +56,8 @@ func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 	if got.Granularity == nil || *got.Granularity != httpapi.Delta {
 		t.Fatalf("granularity = %v, want delta", got.Granularity)
 	}
-	if got.TotalTokens == nil || *got.TotalTokens != 1284 {
-		t.Fatalf("total_tokens = %v, want 1284", got.TotalTokens)
+	if got.TotalTokens == nil || *got.TotalTokens != 1242 {
+		t.Fatalf("total_tokens = %v, want 1242", got.TotalTokens)
 	}
 	if got.ReasoningTokens == nil || *got.ReasoningTokens != 64 {
 		t.Fatalf("reasoning_tokens = %v, want 64", got.ReasoningTokens)
@@ -72,8 +71,8 @@ func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 	if got.TtftMs == nil || *got.TtftMs != 400 {
 		t.Fatalf("ttft_ms = %v, want 400", got.TtftMs)
 	}
-	if got.DecodeMs == nil || *got.DecodeMs != 3287 {
-		t.Fatalf("decode_ms = %v, want 3287", got.DecodeMs)
+	if got.DecodeMs == nil || *got.DecodeMs != 2800 {
+		t.Fatalf("decode_ms = %v, want 2800", got.DecodeMs)
 	}
 	if got.TokensPerSecond == nil || *got.TokensPerSecond != 86.4 {
 		t.Fatalf("tokens_per_second = %v, want 86.4", got.TokensPerSecond)
@@ -89,14 +88,13 @@ func TestProjectMessageReplyTelemetryFromUsageEvent(t *testing.T) {
 func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 	// Whole-item granularity without engine decode_ms must omit tokens_per_second.
 	itemRow := store.ListMessageReplyTelemetryRow{
-		MessageID:    "msg_codex",
-		RunID:        "run_codex",
-		RuntimeType:  "codex",
-		RuntimeModel: "gpt-5.3-codex",
-		RunStatus:    "succeeded",
+		MessageID: "msg_codex",
+		RunID:     "run_codex",
+		RunStatus: "succeeded",
 		UsageEventPayload: []byte(`{
 			"type":"usage.updated",
 			"model":"gpt-5.3-codex",
+			"engine":"codex",
 			"granularity":"item",
 			"started_at_unix_ms":1000,
 			"first_item_at_unix_ms":5000,
@@ -124,14 +122,13 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 
 	// Historical delta steps without explicit decode_ms derive honest weighted tok/s.
 	historicalMulti := store.ListMessageReplyTelemetryRow{
-		MessageID:    "msg_hist",
-		RunID:        "run_hist",
-		RuntimeType:  "claude",
-		RuntimeModel: "claude-sonnet-4",
-		RunStatus:    "succeeded",
+		MessageID: "msg_hist",
+		RunID:     "run_hist",
+		RunStatus: "succeeded",
 		UsageEventPayload: []byte(`{
 			"type":"usage.updated",
 			"model":"claude-sonnet-4",
+			"engine":"claude",
 			"granularity":"delta",
 			"started_at_unix_ms":1000,
 			"first_item_at_unix_ms":1500,
@@ -162,6 +159,94 @@ func TestProjectMessageReplyTelemetryHonestSpeedAndCacheRules(t *testing.T) {
 	if gotMulti.StepCount == nil || *gotMulti.StepCount != 2 || gotMulti.ToolCount == nil || *gotMulti.ToolCount != 1 {
 		t.Fatalf("steps=%v tools=%v", gotMulti.StepCount, gotMulti.ToolCount)
 	}
+
+	// Context-occupancy-only ACP snapshot (last_usage_source="context_used", output=0)
+	// must NOT project window occupancy as turn token consumption.
+	contextUsedRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_ctx_only",
+		RunID:     "run_ctx_only",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"item",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":3000,
+			"last_usage":{"input":64000,"cache_read":0,"cache_write":0,"output":0},
+			"last_usage_source":"context_used",
+			"cumulative_usage":{"input":64000,"cache_read":0,"cache_write":0,"output":0},
+			"request_count":1,
+			"tool_count":1,
+			"final":true
+		}`),
+	}
+	gotCtx := projectMessageReplyTelemetry(contextUsedRow)
+	if gotCtx == nil {
+		t.Fatal("expected duration/step telemetry without fabricated token counts")
+	}
+	if gotCtx.TotalTokens != nil || gotCtx.InputTokens != nil || gotCtx.OutputTokens != nil || gotCtx.TokensPerSecond != nil {
+		t.Fatalf("context_used snapshot leaked token counts or speed: %+v", gotCtx)
+	}
+	if gotCtx.DurationMs == nil || *gotCtx.DurationMs != 2000 {
+		t.Fatalf("duration_ms = %v, want 2000", gotCtx.DurationMs)
+	}
+
+	// Single-request historical delta event with tool_count > 0 must NOT derive fake tok/s.
+	acpToolDeltaRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_acp_tool",
+		RunID:     "run_acp_tool",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"gemini-2.5-pro",
+			"engine":"gemini",
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"first_item_at_unix_ms":1200,
+			"responded_at_unix_ms":3200,
+			"last_usage":{"input":500,"cache_read":0,"cache_write":0,"output":100},
+			"cumulative_usage":{"input":500,"cache_read":0,"cache_write":0,"output":100},
+			"request_count":1,
+			"tool_count":1,
+			"final":true
+		}`),
+	}
+	gotAcpTool := projectMessageReplyTelemetry(acpToolDeltaRow)
+	if gotAcpTool == nil || gotAcpTool.TokensPerSecond != nil || gotAcpTool.DecodeMs != nil {
+		t.Fatalf("single-request tool-spanning delta must omit tok/s, got %+v", gotAcpTool)
+	}
+
+	// Legacy persisted huge float (1e308) must NOT overflow to +Inf or break JSON marshaling.
+	overflowRow := store.ListMessageReplyTelemetryRow{
+		MessageID: "msg_overflow",
+		RunID:     "run_overflow",
+		RunStatus: "succeeded",
+		UsageEventPayload: []byte(`{
+			"type":"usage.updated",
+			"model":"localmodels-lib-qwen/Qwen3-14B",
+			"engine":"llama.cpp",
+			"granularity":"delta",
+			"started_at_unix_ms":1000,
+			"responded_at_unix_ms":2000,
+			"last_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},
+			"cumulative_usage":{"input":100,"cache_read":0,"cache_write":0,"output":50},
+			"request_count":1,
+			"tool_count":0,
+			"tokens_per_second":1e308,
+			"final":true
+		}`),
+	}
+	gotOverflow := projectMessageReplyTelemetry(overflowRow)
+	if gotOverflow == nil {
+		t.Fatal("expected telemetry with invalid speed omitted")
+	}
+	if gotOverflow.TokensPerSecond != nil {
+		t.Fatalf("expected overflowing tokens_per_second omitted, got %v", *gotOverflow.TokensPerSecond)
+	}
+	if _, err := json.Marshal(gotOverflow); err != nil {
+		t.Fatalf("json.Marshal failed on sanitized telemetry: %v", err)
+	}
 }
 
 func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *testing.T) {
@@ -171,8 +256,6 @@ func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *tes
 	fallbackRow := store.ListMessageReplyTelemetryRow{
 		MessageID:     "msg_legacy",
 		RunID:         "run_legacy",
-		RuntimeType:   "pi",
-		RuntimeModel:  "localmodels-lib-omlx-qwen/Qwen3-8B",
 		RunStatus:     "succeeded",
 		RunStartedAt:  pgtype.Timestamptz{Time: started, Valid: true},
 		RunFinishedAt: pgtype.Timestamptz{Time: finished, Valid: true},
@@ -205,11 +288,9 @@ func TestProjectMessageReplyTelemetryLegacyRunFallbackAndEmptySuppression(t *tes
 
 	// Empty shell with zero usage, no usage.updated, and no timestamps returns nil.
 	emptyRow := store.ListMessageReplyTelemetryRow{
-		MessageID:    "msg_empty",
-		RunID:        "run_empty",
-		RuntimeType:  "pi",
-		RuntimeModel: "localmodels-lib-qwen/Qwen3-8B",
-		RunStatus:    "succeeded",
+		MessageID: "msg_empty",
+		RunID:     "run_empty",
+		RunStatus: "succeeded",
 	}
 	if empty := projectMessageReplyTelemetry(emptyRow); empty != nil {
 		t.Fatalf("expected nil for empty shell, got %+v", empty)
@@ -227,6 +308,10 @@ func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
 		t.Fatal("ListMessageReplyTelemetry query missing from collaboration.sql")
 	}
 	querySection := sqlText[idx:]
+	endIdx := strings.Index(querySection, "-- name: HasMessageByID")
+	if endIdx > 0 {
+		querySection = querySection[:endIdx]
+	}
 	for _, needle := range []string{
 		"continues = false",
 		"message_kind = 'conversation'",
@@ -238,6 +323,21 @@ func TestReplyTelemetrySQLDedupAndHumanOnlyIsolation(t *testing.T) {
 		if !strings.Contains(querySection, needle) {
 			t.Fatalf("ListMessageReplyTelemetry missing required clause %q", needle)
 		}
+	}
+	// Strip SQL comments before asserting forbidden clauses.
+	var nonCommentLines []string
+	for _, line := range strings.Split(querySection, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		nonCommentLines = append(nonCommentLines, line)
+	}
+	sqlBody := strings.Join(nonCommentLines, "\n")
+	if strings.Contains(sqlBody, "candidate.room_id") {
+		t.Fatal("latest_reply_per_run must select globally across parent room and threads (must not filter candidate.room_id)")
+	}
+	if strings.Contains(sqlBody, "agent_registrations") {
+		t.Fatal("ListMessageReplyTelemetry must not join current agent_registrations (historical runs must keep run-time snapshots)")
 	}
 
 	// Human-only projection invariant: Agent-facing message schemas must never carry ReplyTelemetry.

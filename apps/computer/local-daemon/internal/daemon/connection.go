@@ -1623,6 +1623,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	event = downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures())
 	event = d.negotiatedPrestartStatus(event)
 	event = d.negotiatedActivityProgress(event)
+	event = d.negotiatedModelResponseTelemetry(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

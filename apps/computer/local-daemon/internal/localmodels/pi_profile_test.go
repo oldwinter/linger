@@ -226,6 +226,86 @@ func TestWriteByokPiProfileCompat(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("remote BYOK behind loopback Airlock proxy does not set supportsUsageInStreaming", func(t *testing.T) {
+		stateDir := t.TempDir()
+		creds := ByokCredentials{
+			Protocol:      "openai-chat",
+			BaseURL:       "https://api.example.com",
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			APIKey:        "sk-test",
+			ModelID:       "remote-model",
+			ContextWindow: 131072,
+		}
+		proxyURL := "http://127.0.0.1:41234/p/0123456789abcdef/v1"
+		piDir, _, err := WriteByokPiProfile(stateDir, creds, proxyURL, "openai-completions")
+		if err != nil {
+			t.Fatalf("WriteByokPiProfile: %v", err)
+		}
+		model := readRawPiModelJSON(t, piDir, byokPiProviderID)
+		assertRawCompatSupportsDeveloperRole(t, model, true, false)
+		compatMap, _ := model["compat"].(map[string]any)
+		if _, hasUsage := compatMap["supportsUsageInStreaming"]; hasUsage {
+			t.Fatalf("remote BYOK behind loopback proxy unexpectedly set supportsUsageInStreaming: %#v", compatMap)
+		}
+	})
+
+	t.Run("explicit supportsUsageInStreaming=false on same remote BYOK endpoint is preserved across syncs", func(t *testing.T) {
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		creds := ByokCredentials{
+			Protocol:      "openai-chat",
+			BaseURL:       "https://api.example.com",
+			Path:          "/v1",
+			Endpoint:      "/chat/completions",
+			APIKey:        "sk-test",
+			ModelID:       "remote-no-stream-usage",
+			ContextWindow: 131072,
+		}
+		piBaseURL := "https://api.example.com/v1"
+		if _, _, err := WriteByokPiProfile(stateDir, creds, piBaseURL, "openai-completions"); err != nil {
+			t.Fatalf("initial WriteByokPiProfile: %v", err)
+		}
+		modelsPath := filepath.Join(piDir, "models.json")
+		rawBytes, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rawBytes, &doc); err != nil {
+			t.Fatal(err)
+		}
+		providers := doc["providers"].(map[string]any)
+		byokProv := providers[byokPiProviderID].(map[string]any)
+		models := byokProv["models"].([]any)
+		modelObj := models[0].(map[string]any)
+		compat := modelObj["compat"].(map[string]any)
+		compat["supportsUsageInStreaming"] = false
+		updated, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modelsPath, updated, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		managedPiModelsCache.invalidate(modelsPath)
+
+		if !managedPiMatchesByok(stateDir, creds, piBaseURL, "openai-completions") {
+			t.Fatal("managedPiMatchesByok = false on same endpoint with explicit supportsUsageInStreaming=false, want true")
+		}
+		if _, _, err := SyncByokProviderOnly(stateDir, creds, piBaseURL, "openai-completions"); err != nil {
+			t.Fatalf("SyncByokProviderOnly: %v", err)
+		}
+		afterModel := readRawPiModelJSON(t, piDir, byokPiProviderID)
+		afterCompat, _ := afterModel["compat"].(map[string]any)
+		if got, ok := afterCompat["supportsUsageInStreaming"].(bool); !ok || got {
+			t.Fatalf("supportsUsageInStreaming = %#v, want explicit false preserved", afterCompat["supportsUsageInStreaming"])
+		}
+	})
 }
 
 func TestSyncLocalPiProfileCompatAndByokPreservation(t *testing.T) {

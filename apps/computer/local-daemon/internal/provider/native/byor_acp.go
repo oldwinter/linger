@@ -1905,6 +1905,12 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 					msgID = "usage-verified-step-1"
 				}
 				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count, Engine: byorEngine}, now)
+				if toolCalls > 0 {
+					// Turn-end ACP usage spans tool execution after firstItemAt,
+					// so it is a whole-turn item response rather than an isolated
+					// token decode stream.
+					resp.Granularity = GranularityItem
+				}
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):
@@ -1913,6 +1919,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			if t.requests != nil {
 				now := time.Now()
 				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount, Engine: byorEngine}, now)
+				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		}
@@ -1924,6 +1931,7 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			if t.requests != nil {
 				now := time.Now()
 				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count, Engine: byorEngine}, now)
+				resp.Granularity = GranularityItem
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		}

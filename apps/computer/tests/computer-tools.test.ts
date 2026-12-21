@@ -4381,6 +4381,89 @@ it("preserves llama.cpp timings telemetry and injects stream_options.include_usa
     ),
   ).toBeUndefined();
 
+  // Remote BYOK routed via loopback Airlock/path proxy is never injected with stream_options.
+  const airlockRemoteByokCtx = {
+    model: {
+      provider: "localmodels-byok",
+      id: "remote-model",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:41234/p/0123456789abcdef/v1",
+      compat: { supportsDeveloperRole: false },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "remote-model", stream: true, messages: [] },
+      },
+      airlockRemoteByokCtx,
+    ),
+  ).toBeUndefined();
+
+  // Explicit compat.supportsUsageInStreaming=false on a loopback model suppresses injection.
+  const disabledLoopbackCtx = {
+    model: {
+      provider: "localmodels-lib-qwen",
+      id: "Qwen3-14B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:18100/v1",
+      compat: {
+        supportsDeveloperRole: false,
+        supportsUsageInStreaming: false,
+      },
+    },
+    ui: { setStatus: () => undefined },
+  };
+  expect(
+    handlers.get("before_provider_request")!(
+      {
+        type: "before_provider_request",
+        payload: { model: "Qwen3-14B", stream: true, messages: [] },
+      },
+      disabledLoopbackCtx,
+    ),
+  ).toBeUndefined();
+
+  // Timings-only payloads (no AssistantMessage.usage) are preserved without dropping telemetry.
+  expect(
+    summarizeTurnKvUsage(undefined, {
+      cache_n: 750,
+      prompt_n: 250,
+      prompt_ms: 125,
+      predicted_n: 100,
+      predicted_ms: 2000,
+    }),
+  ).toEqual({
+    inputTokens: 250,
+    cacheReadTokens: 750,
+    cacheWriteTokens: 0,
+    promptTokens: 1000,
+    outputTokens: 100,
+    kvHitRatio: 0.75,
+    promptMs: 125,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
+  // Output/timings-only payload with zero prompt tokens preserves timings and omits bogus 0% kvHitRatio.
+  expect(
+    summarizeTurnKvUsage(undefined, {
+      predicted_n: 100,
+      predicted_ms: 2000,
+      predicted_per_second: 50,
+    }),
+  ).toEqual({
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    promptTokens: 0,
+    outputTokens: 100,
+    decodeMs: 2000,
+    tokensPerSecond: 50,
+  });
+
   // Streaming timings flow into KV_CACHE_STATUS_KEY status JSON on message_end.
   handlers.get("turn_start")!({ type: "turn_start", turnIndex: 1 }, localCtx);
   handlers.get("before_provider_request")!(
