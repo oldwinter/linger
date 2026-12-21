@@ -67,7 +67,11 @@ export function RunningTaskPopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
-  const [stopError, setStopError] = useState<string | null>(null);
+  const [stopErrorCause, setStopErrorCause] = useState<unknown>(null);
+  const stopError =
+    stopErrorCause !== null
+      ? formatPopoverError(stopErrorCause, t(m.actionFailed), isSimpleMode)
+      : null;
 
   const activities = useTaskActivities({
     enabled: Boolean(task.task_id),
@@ -130,11 +134,11 @@ export function RunningTaskPopoverView({
 
   async function handleStopTask() {
     if (!onStopTask || stopping) return;
-    setStopError(null);
+    setStopErrorCause(null);
     try {
       await onStopTask();
     } catch (error) {
-      setStopError(formatPopoverError(error, t(m.actionFailed), isSimpleMode));
+      setStopErrorCause(error ?? new Error(t(m.actionFailed)));
     }
   }
 

@@ -599,10 +599,15 @@ export function ActivityPopoverHost({
     }
 
     case "tracking": {
-      const item =
-        [...model.dueTrackingItems, ...model.snoozedTrackingItems].find(
-          (candidate) => candidate.id === target.trackingItemId,
-        ) ?? target.item;
+      const liveTrackingItem = [
+        ...model.dueTrackingItems,
+        ...model.snoozedTrackingItems,
+      ].find((candidate) => candidate.id === target.trackingItemId);
+      const item = liveTrackingItem ?? target.item;
+      const presentInInbox =
+        inbox.isAvailable && !inbox.isLoading
+          ? Boolean(liveTrackingItem)
+          : undefined;
       if (item) {
         const roomTarget = resolveTrackingRoomTarget(
           item.source_ref,
@@ -681,6 +686,7 @@ export function ActivityPopoverHost({
               inbox.pendingKeys.has(`snooze:tracking_item:${item.id}`) ||
               inbox.pendingKeys.has(`unsnooze:tracking_item:${item.id}`)
             }
+            presentInInbox={presentInInbox}
             roomsById={roomsById}
             tenantId={tenantId}
           />

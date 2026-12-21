@@ -78,7 +78,6 @@ import {
 } from "./live-center-ui";
 import {
   isExplicitJumpClick,
-  parseStrictThreadParam,
   resolveTrackingRoomTarget,
 } from "./popover-lingerx/activity-popover-types";
 import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
@@ -1688,43 +1687,52 @@ export function resolveTrackingItemSourceLink(
   const raw = sourceRef?.trim();
   if (!raw) return null;
 
-  // Reject malformed or conflicting `?thread=` parameters consistently across
-  // both jump links and quick-reply routing so a bad link never drops into the
-  // parent conversation.
+  // Share the single canonical room/thread/tenant parser with Activity Popover
+  // so list jumps and popover replies/links stay 100% consistent: cross-tenant
+  // links and malformed/conflicting `?thread=` parameters are rejected outright
+  // (never falling back to `/library/remembered` or a parent Room), child
+  // thread Room IDs map to canonical thread links, and `?m=` is preserved.
   const strictRoomTarget = resolveTrackingRoomTarget(raw, roomsById, tenantId);
-  if (
-    strictRoomTarget?.kind === "invalid_target" &&
-    strictRoomTarget.reason === "malformed_thread"
-  ) {
-    return null;
-  }
-
-  const teamHubRoomMatch =
-    /^teamhub:\/\/rooms?\/([^/?#]+)(?:\/(?:messages?|msg)\/([^/?#]+)|\/(?:messages?|chat))?(?:\?([^#]*))?(?:#(.*))?$/i.exec(
-      raw,
-    );
-  if (teamHubRoomMatch?.[1]) {
-    const roomId = safeDecodeURIComponent(teamHubRoomMatch[1]);
-    const query = teamHubRoomMatch[3]
-      ? new URLSearchParams(teamHubRoomMatch[3])
-      : null;
-    const threadParam = parseStrictThreadParam(query);
-    if (threadParam.kind === "invalid") return null;
-    const messageId =
-      teamHubRoomMatch[2] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      query?.get("m") ||
-      undefined;
-    const threadId =
-      threadParam.kind === "valid" ? threadParam.threadId : undefined;
-    const targetRoom = roomsById?.get(roomId);
-    const label = targetRoom ? roomDisplayName(targetRoom) : raw;
+  if (strictRoomTarget) {
+    if (strictRoomTarget.kind === "invalid_target") {
+      return null;
+    }
+    if (strictRoomTarget.kind === "resolved") {
+      const targetRoom = roomsById?.get(strictRoomTarget.roomId);
+      return {
+        external: false,
+        href: roomMessageHref(
+          tenantId,
+          strictRoomTarget.roomId,
+          strictRoomTarget.messageId,
+          roomsById,
+          strictRoomTarget.threadRootId,
+        ),
+        label: targetRoom ? roomDisplayName(targetRoom) : raw,
+      };
+    }
+    const parentRoom = roomsById?.get(strictRoomTarget.parentRoomId);
     return {
       external: false,
-      href: roomMessageHref(tenantId, roomId, messageId, roomsById, threadId),
-      label,
+      href: roomMessageHref(
+        tenantId,
+        strictRoomTarget.parentRoomId,
+        strictRoomTarget.messageId,
+        roomsById,
+        strictRoomTarget.threadRootId,
+      ),
+      label: parentRoom ? roomDisplayName(parentRoom) : raw,
     };
+  }
+
+  // Reject any non-room cross-tenant internal path (`/t/<other>/...`) outright
+  // instead of falling back to `/library/remembered`.
+  const anyTenantPathMatch = /^\/t\/([^/?#]+)\//i.exec(raw);
+  if (
+    anyTenantPathMatch?.[1] &&
+    safeDecodeURIComponent(anyTenantPathMatch[1]) !== tenantId
+  ) {
+    return null;
   }
 
   const documentMatch =
@@ -1778,49 +1786,6 @@ export function resolveTrackingItemSourceLink(
       href: libraryDayHref(tenantId, date),
       label: raw,
     };
-  }
-
-  const shortRoomMatch =
-    /^room:([^/?#:]+)(?:(?:\/(?:messages?|msg)\/|:messages?:|:msg:|#)([^/?#&]+))?(?:\?([^#]*))?$/i.exec(
-      raw,
-    );
-  if (shortRoomMatch?.[1]) {
-    const roomId = safeDecodeURIComponent(shortRoomMatch[1]);
-    const query = shortRoomMatch[3]
-      ? new URLSearchParams(shortRoomMatch[3])
-      : null;
-    const threadParam = parseStrictThreadParam(query);
-    if (threadParam.kind === "invalid") return null;
-    const messageId =
-      shortRoomMatch[2] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      undefined;
-    const threadId =
-      threadParam.kind === "valid" ? threadParam.threadId : undefined;
-    const targetRoom = roomsById?.get(roomId);
-    return {
-      external: false,
-      href: roomMessageHref(tenantId, roomId, messageId, roomsById, threadId),
-      label: targetRoom ? roomDisplayName(targetRoom) : raw,
-    };
-  }
-
-  const slashRoomMessageMatch = /^([^/?#]+)\/([^/?#]+)$/.exec(raw);
-  if (slashRoomMessageMatch?.[1] && slashRoomMessageMatch[2]) {
-    const first = safeDecodeURIComponent(slashRoomMessageMatch[1]);
-    const second = safeDecodeURIComponent(slashRoomMessageMatch[2]);
-    const matchedKnownRoom = roomsById?.has(first);
-    const looksLikeRoomMsg =
-      /^room[_-]/i.test(first) && /^(?:msg|message)[_-]/i.test(second);
-    if (matchedKnownRoom || looksLikeRoomMsg) {
-      const targetRoom = roomsById?.get(first);
-      return {
-        external: false,
-        href: roomMessageHref(tenantId, first, second, roomsById),
-        label: targetRoom ? roomDisplayName(targetRoom) : raw,
-      };
-    }
   }
 
   const evidenceSessionMatch =

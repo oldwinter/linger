@@ -90,8 +90,10 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   showLiveProgress: "Show live progress",
   suggestionBadge: "Suggested next",
   suggestionDismissed: "Suggestion dismissed.",
+  suggestionNoteRetryDiscard: "Discard",
   suggestionNoteRetryHint:
     "The task has already started, but your extra instructions could not be added. Retry to post your note without starting a duplicate task.",
+  suggestionNoteRetrySuccess: "Follow-up note saved to work item.",
   suggestionPromoted: "Started task from suggestion.",
   suggestionReadOnlyHint:
     "Only the assistant owner can start or dismiss this suggestion.",
@@ -106,6 +108,8 @@ export const activityPopoverMessages = defineMessages("activityPopover", {
   trackingHeading: "Follow-up",
   trackingItemGoneHint:
     "This follow-up is no longer open or has already been handled.",
+  trackingRefreshFailedHint:
+    "Could not refresh the latest follow-up status. Try again in a moment.",
   trackingRevisionMissingHint:
     "Latest follow-up state is unavailable right now. Refresh or snooze instead.",
   trackingSourceInvalidHint:

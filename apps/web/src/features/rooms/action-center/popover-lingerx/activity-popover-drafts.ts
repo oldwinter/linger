@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 
 import { composerAttachmentStore } from "../../chat/composer-attachment-drafts";
@@ -10,29 +11,56 @@ export interface ActivityPopoverDraftTarget {
   readonly roomId?: string;
 }
 
+export interface ActivityPopoverIdempotencyBinding {
+  readonly fingerprint: string;
+  readonly key: string;
+}
+
 export interface ActivityPopoverDraft {
   readonly deliveryMode: TeamHubMessageDeliveryMode;
+  readonly idempotencyBinding?: ActivityPopoverIdempotencyBinding;
   readonly lockedTarget?: ActivityPopoverDraftTarget;
   readonly noteOnly: boolean;
-  readonly pendingIdempotencyKey?: string;
+  /**
+   * Independent room lock captured when the user first drafts content for a
+   * room destination. Never overwritten by toggling "Note only" on/off or
+   * deleting individual attachments; only updated by explicit retarget
+   * confirmation or when the entire draft becomes empty.
+   */
+  readonly originLockedRoomId?: string;
   readonly text: string;
   readonly version: number;
 }
 
+export interface PendingSuggestionNoteRetry {
+  readonly body: string;
+  readonly idempotencyKey: string;
+  readonly sourceSuggestionKey: string;
+  readonly workItemId: string;
+}
+
 const DEFAULT_DRAFT: ActivityPopoverDraft = {
   deliveryMode: "queue",
+  idempotencyBinding: undefined,
   lockedTarget: undefined,
   noteOnly: false,
-  pendingIdempotencyKey: undefined,
+  originLockedRoomId: undefined,
   text: "",
   version: 0,
 };
+
+const RETIRED_INTENT_SENTINEL = "__retired__";
 
 const drafts = new Map<string, ActivityPopoverDraft>();
 const submittingKeys = new Set<string>();
 const initializedAttachmentKeys = new Set<string>();
 const attachmentRoomsByItem = new Map<string, Map<string, string>>();
-const migratedSuggestionRetryWorkItems = new Set<string>();
+const boundAttachmentIntentKeys = new Map<string, string>();
+const promotedSuggestionWorkItems = new Map<string, string>();
+const pendingSuggestionNotesByWorkItem = new Map<
+  string,
+  PendingSuggestionNoteRetry
+>();
 const listeners = new Set<() => void>();
 let snapshotVersion = 0;
 
@@ -61,6 +89,15 @@ function sameLockedTarget(
   if (left === right) return true;
   if (!left || !right) return false;
   return left.mode === right.mode && left.roomId === right.roomId;
+}
+
+function sameIdempotencyBinding(
+  left: ActivityPopoverIdempotencyBinding | undefined,
+  right: ActivityPopoverIdempotencyBinding | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.fingerprint === right.fingerprint && left.key === right.key;
 }
 
 function rawAttachmentKey(itemKey: string): string {
@@ -98,6 +135,9 @@ function releaseAndClearAttachmentStore(itemKey: string): boolean {
   const hadAttachments = existing.length > 0;
   for (const attachment of existing) {
     releaseLocalImage(attachment.file);
+  }
+  if (store.idempotencyKey.current) {
+    boundAttachmentIntentKeys.delete(store.idempotencyKey.current);
   }
   store.idempotencyKey.current = undefined;
   if (hadAttachments) {
@@ -143,23 +183,137 @@ export function deleteActivityPopoverAttachmentRoom(
   }
 }
 
-export function markWorkItemMigratedNoteRetry(
-  workItemId: string,
-  active: boolean,
-): void {
-  const had = migratedSuggestionRetryWorkItems.has(workItemId);
-  if (active && !had) {
-    migratedSuggestionRetryWorkItems.add(workItemId);
-    emit();
-  } else if (!active && had) {
-    migratedSuggestionRetryWorkItems.delete(workItemId);
-    emit();
-  }
+/**
+ * Builds the canonical fingerprint of the normalized final request payload so
+ * idempotency keys stay identical across whitespace-only changes or retries of
+ * the exact same request, while always rotating whenever the trimmed body,
+ * attachment set, target route/room, mode, or context message IDs change.
+ */
+export function buildActivityPopoverRequestFingerprint({
+  attachmentIds,
+  body,
+  contextFingerprint,
+  deliveryMode,
+  mode,
+  roomId,
+}: {
+  readonly attachmentIds?: readonly string[];
+  readonly body: string;
+  readonly contextFingerprint?: string;
+  readonly deliveryMode?: TeamHubMessageDeliveryMode;
+  readonly mode: "note" | "room" | "suggestion";
+  readonly roomId?: string;
+}): string {
+  const sortedAttachments = attachmentIds ? [...attachmentIds].sort() : [];
+  return JSON.stringify({
+    attachments: sortedAttachments,
+    body: body.trim(),
+    context: contextFingerprint ?? "",
+    deliveryMode: deliveryMode ?? "",
+    mode,
+    roomId: roomId ?? "",
+  });
 }
 
-export function useWorkItemMigratedNoteRetry(workItemId: string): boolean {
+/**
+ * Resolves a stable idempotency key bound strictly to `fingerprint`.
+ * Reuses the stored key if and only if the normalized final request fingerprint
+ * matches; rotates immediately whenever any normalized payload field changes,
+ * decoupled from stale attachment staging intents.
+ */
+export function resolveActivityPopoverIdempotencyKey(
+  itemKey: string,
+  fingerprint: string,
+  candidateAttachmentIntentKey?: string,
+): string {
+  const current = drafts.get(itemKey) ?? DEFAULT_DRAFT;
+  if (current.idempotencyBinding?.fingerprint === fingerprint) {
+    return current.idempotencyBinding.key;
+  }
+
+  let nextKey: string;
+  if (candidateAttachmentIntentKey) {
+    const existingBound = boundAttachmentIntentKeys.get(
+      candidateAttachmentIntentKey,
+    );
+    if (!existingBound) {
+      nextKey = candidateAttachmentIntentKey;
+      boundAttachmentIntentKeys.set(candidateAttachmentIntentKey, fingerprint);
+    } else {
+      // Once an attachment staging intent has been sent under an earlier
+      // fingerprint, retire it so edited payloads always receive a fresh key.
+      boundAttachmentIntentKeys.set(
+        candidateAttachmentIntentKey,
+        RETIRED_INTENT_SENTINEL,
+      );
+      nextKey = createTeamHubIdempotencyKey();
+    }
+  } else {
+    nextKey = createTeamHubIdempotencyKey();
+  }
+
+  drafts.set(itemKey, {
+    ...current,
+    idempotencyBinding: { fingerprint, key: nextKey },
+  });
+  emit();
+  return nextKey;
+}
+
+export function getPromotedSuggestionWorkItem(
+  suggestionKey: string,
+): string | undefined {
+  return promotedSuggestionWorkItems.get(suggestionKey);
+}
+
+export function setPromotedSuggestionWorkItem(
+  suggestionKey: string,
+  workItemId: string,
+): void {
+  promotedSuggestionWorkItems.set(suggestionKey, workItemId);
+}
+
+export function deletePromotedSuggestionWorkItem(suggestionKey: string): void {
+  promotedSuggestionWorkItems.delete(suggestionKey);
+}
+
+/**
+ * Stores a failed suggestion follow-up note independently per Work Item ID so
+ * a late failure NEVER overwrites the Work Item's main composer draft or mode.
+ */
+export function setPendingSuggestionNoteRetry(
+  entry: PendingSuggestionNoteRetry,
+): void {
+  pendingSuggestionNotesByWorkItem.set(entry.workItemId, entry);
+  emit();
+}
+
+export function getPendingSuggestionNoteRetry(
+  workItemId: string,
+): PendingSuggestionNoteRetry | undefined {
+  return pendingSuggestionNotesByWorkItem.get(workItemId);
+}
+
+/**
+ * Clears a Work Item's pending suggestion follow-up note record and reclaims
+ * the originating suggestion promotion map entry to prevent memory leaks.
+ */
+export function clearPendingSuggestionNoteRetry(
+  workItemId: string,
+): PendingSuggestionNoteRetry | undefined {
+  const existing = pendingSuggestionNotesByWorkItem.get(workItemId);
+  if (!existing) return undefined;
+  pendingSuggestionNotesByWorkItem.delete(workItemId);
+  promotedSuggestionWorkItems.delete(existing.sourceSuggestionKey);
+  emit();
+  return existing;
+}
+
+export function usePendingSuggestionNoteRetry(
+  workItemId: string,
+): PendingSuggestionNoteRetry | undefined {
   useSyncExternalStore(subscribe, getVersion, getVersion);
-  return migratedSuggestionRetryWorkItems.has(workItemId);
+  return pendingSuggestionNotesByWorkItem.get(workItemId);
 }
 
 export function getActivityPopoverDraft(itemKey: string): ActivityPopoverDraft {
@@ -188,24 +342,6 @@ export function endActivityPopoverSubmit(itemKey: string): void {
   }
 }
 
-/**
- * Stores a stable idempotency key for the current draft intent WITHOUT
- * incrementing `version`, so network/timeout retries reuse the exact same key
- * until the draft succeeds or the user edits the content/target.
- */
-export function setActivityPopoverPendingIdempotencyKey(
-  itemKey: string,
-  idempotencyKey: string,
-): void {
-  const current = drafts.get(itemKey) ?? DEFAULT_DRAFT;
-  if (current.pendingIdempotencyKey === idempotencyKey) return;
-  drafts.set(itemKey, {
-    ...current,
-    pendingIdempotencyKey: idempotencyKey,
-  });
-  emit();
-}
-
 export function setActivityPopoverDraft(
   itemKey: string,
   patch: Partial<Omit<ActivityPopoverDraft, "version">>,
@@ -215,9 +351,13 @@ export function setActivityPopoverDraft(
     patch,
     "lockedTarget",
   );
-  const hasPendingKeyPatch = Object.prototype.hasOwnProperty.call(
+  const hasOriginLockedRoomPatch = Object.prototype.hasOwnProperty.call(
     patch,
-    "pendingIdempotencyKey",
+    "originLockedRoomId",
+  );
+  const hasIdempotencyBindingPatch = Object.prototype.hasOwnProperty.call(
+    patch,
+    "idempotencyBinding",
   );
   const nextText = patch.text ?? current.text;
   const nextNoteOnly = patch.noteOnly ?? current.noteOnly;
@@ -225,24 +365,29 @@ export function setActivityPopoverDraft(
   const nextLockedTarget = hasLockedTargetPatch
     ? patch.lockedTarget
     : current.lockedTarget;
+  const nextOriginLockedRoomId = hasOriginLockedRoomPatch
+    ? patch.originLockedRoomId
+    : current.originLockedRoomId;
+  // Preserve `idempotencyBinding` across edits so whitespace-only changes keep
+  // the exact same key; `resolveActivityPopoverIdempotencyKey` compares the
+  // full normalized fingerprint at submit time and rotates automatically when
+  // any meaningful payload field changes.
+  const nextIdempotencyBinding = hasIdempotencyBindingPatch
+    ? patch.idempotencyBinding
+    : current.idempotencyBinding;
 
   const contentOrTargetChanged =
     nextText !== current.text ||
     nextNoteOnly !== current.noteOnly ||
     nextDeliveryMode !== current.deliveryMode ||
-    !sameLockedTarget(nextLockedTarget, current.lockedTarget);
-
-  const nextPendingKey = hasPendingKeyPatch
-    ? patch.pendingIdempotencyKey
-    : contentOrTargetChanged
-      ? undefined
-      : current.pendingIdempotencyKey;
+    !sameLockedTarget(nextLockedTarget, current.lockedTarget) ||
+    nextOriginLockedRoomId !== current.originLockedRoomId;
 
   // No-op updates (e.g. clicking an already-selected mode button) must NEVER
   // bump `version` or emit redundant state updates.
   if (
     !contentOrTargetChanged &&
-    nextPendingKey === current.pendingIdempotencyKey
+    sameIdempotencyBinding(nextIdempotencyBinding, current.idempotencyBinding)
   ) {
     return;
   }
@@ -255,7 +400,7 @@ export function setActivityPopoverDraft(
     nextNoteOnly === DEFAULT_DRAFT.noteOnly &&
     nextDeliveryMode === DEFAULT_DRAFT.deliveryMode &&
     nextLockedTarget === undefined &&
-    nextPendingKey === undefined &&
+    nextOriginLockedRoomId === undefined &&
     !hasAttachments
   ) {
     if (drafts.delete(itemKey)) {
@@ -266,9 +411,10 @@ export function setActivityPopoverDraft(
 
   drafts.set(itemKey, {
     deliveryMode: nextDeliveryMode,
+    idempotencyBinding: nextIdempotencyBinding,
     lockedTarget: nextLockedTarget,
     noteOnly: nextNoteOnly,
-    pendingIdempotencyKey: nextPendingKey,
+    originLockedRoomId: nextOriginLockedRoomId,
     text: nextText,
     version: contentOrTargetChanged ? current.version + 1 : current.version,
   });
@@ -279,7 +425,6 @@ export function bumpActivityPopoverDraftVersion(itemKey: string): void {
   const current = drafts.get(itemKey) ?? DEFAULT_DRAFT;
   drafts.set(itemKey, {
     ...current,
-    pendingIdempotencyKey: undefined,
     version: current.version + 1,
   });
   emit();
@@ -363,7 +508,9 @@ export function useActivityPopoverDraftLookup(): (itemKey: string) => boolean {
 export function resetActivityPopoverDraftsForTest(): void {
   drafts.clear();
   submittingKeys.clear();
-  migratedSuggestionRetryWorkItems.clear();
+  boundAttachmentIntentKeys.clear();
+  promotedSuggestionWorkItems.clear();
+  pendingSuggestionNotesByWorkItem.clear();
   for (const key of initializedAttachmentKeys) {
     const store = composerAttachmentStore(key);
     for (const controller of store.controllers.current.values()) {

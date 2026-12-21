@@ -197,7 +197,9 @@ function resolveRoomWithStrictThread({
       kind: "resolved",
       messageId: decodedMessageId,
       roomId: matches[0].id,
-      threadRootId: matches[0].root_message_id ?? decodedThread,
+      // Strictly preserve true root_message_id; never masquerade a thread Room
+      // ID as a root message ID if `root_message_id` is absent.
+      threadRootId: matches[0].root_message_id || undefined,
     };
   }
 
@@ -207,6 +209,14 @@ function resolveRoomWithStrictThread({
     parentRoomId: roomId,
     threadRootId: decodedThread,
   };
+}
+
+function readTrackingMessageParam(
+  query: URLSearchParams | null,
+): string | undefined {
+  return (
+    query?.get("message") || query?.get("msg") || query?.get("m") || undefined
+  );
 }
 
 /**
@@ -233,12 +243,7 @@ export function resolveTrackingRoomTarget(
     const query = teamHubRoomMatch[3]
       ? new URLSearchParams(teamHubRoomMatch[3])
       : null;
-    const messageId =
-      teamHubRoomMatch[2] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      query?.get("m") ||
-      undefined;
+    const messageId = teamHubRoomMatch[2] || readTrackingMessageParam(query);
     return resolveRoomWithStrictThread({
       messageId,
       query,
@@ -256,11 +261,7 @@ export function resolveTrackingRoomTarget(
     const query = shortRoomMatch[3]
       ? new URLSearchParams(shortRoomMatch[3])
       : null;
-    const messageId =
-      shortRoomMatch[2] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      undefined;
+    const messageId = shortRoomMatch[2] || readTrackingMessageParam(query);
     return resolveRoomWithStrictThread({
       messageId,
       query,
@@ -283,11 +284,7 @@ export function resolveTrackingRoomTarget(
       ? new URLSearchParams(internalRoomPathMatch[4])
       : null;
     const messageId =
-      internalRoomPathMatch[3] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      query?.get("m") ||
-      undefined;
+      internalRoomPathMatch[3] || readTrackingMessageParam(query);
     return resolveRoomWithStrictThread({
       messageId,
       query,
@@ -306,11 +303,7 @@ export function resolveTrackingRoomTarget(
       ? new URLSearchParams(relativeRoomPathMatch[3])
       : null;
     const messageId =
-      relativeRoomPathMatch[2] ||
-      query?.get("message") ||
-      query?.get("msg") ||
-      query?.get("m") ||
-      undefined;
+      relativeRoomPathMatch[2] || readTrackingMessageParam(query);
     return resolveRoomWithStrictThread({
       messageId,
       query,

@@ -77,8 +77,8 @@ import {
   type ActivityPopoverComposerSubmitPayload,
 } from "../activity-popover-composer";
 import {
-  markWorkItemMigratedNoteRetry,
-  useWorkItemMigratedNoteRetry,
+  clearPendingSuggestionNoteRetry,
+  usePendingSuggestionNoteRetry,
 } from "../activity-popover-drafts";
 import { formatPopoverError } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
@@ -162,9 +162,18 @@ export function WorkItemPopoverView({
 
   const [descriptionExpanded, setDescriptionExpanded] = useState(false);
   const [taskRunExpanded, setTaskRunExpanded] = useState(true);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionErrorState, setActionErrorState] = useState<
+    | {
+        readonly fallback: string;
+        readonly kind: "error";
+        readonly error: unknown;
+      }
+    | { readonly kind: "message"; readonly text: string }
+    | null
+  >(null);
   const [stoppingTask, setStoppingTask] = useState(false);
-  const migratedNoteRetry = useWorkItemMigratedNoteRetry(workItemId);
+  const [retryingPendingNote, setRetryingPendingNote] = useState(false);
+  const pendingSuggestionNote = usePendingSuggestionNoteRetry(workItemId);
   const [closeGuardBlock, setCloseGuardBlock] = useState<{
     error: TeamHubError;
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
@@ -172,9 +181,20 @@ export function WorkItemPopoverView({
 
   useEffect(() => {
     setDescriptionExpanded(false);
-    setActionError(null);
+    setActionErrorState(null);
     setCloseGuardBlock(null);
   }, [workItemId]);
+
+  const actionError =
+    actionErrorState === null
+      ? null
+      : actionErrorState.kind === "message"
+        ? actionErrorState.text
+        : formatPopoverError(
+            actionErrorState.error,
+            actionErrorState.fallback,
+            isSimpleMode,
+          );
 
   const detailQuery = useQuery({
     ...tenantWorkItemTargetQueryOptions(client, tenantId, workItemId),
@@ -351,7 +371,7 @@ export function WorkItemPopoverView({
     forceOpts?: { force: true; forceReason: string },
   ) {
     if (!item) return;
-    setActionError(null);
+    setActionErrorState(null);
     try {
       await transition.mutateAsync({
         expectedVersion: item.version,
@@ -378,13 +398,16 @@ export function WorkItemPopoverView({
         setCloseGuardBlock({ error: err, resolution });
         return;
       }
-      setActionError(updateFailureMessage(err, t));
+      setActionErrorState({
+        kind: "message",
+        text: updateFailureMessage(err, t),
+      });
     }
   }
 
   async function runSnooze(preset: AgentSidebarSnoozePreset) {
     if (!item) return;
-    setActionError(null);
+    setActionErrorState(null);
     try {
       await updateItem.mutateAsync({
         expectedVersion: item.version,
@@ -394,15 +417,17 @@ export function WorkItemPopoverView({
         queryKey: liveCenterWorkItemsQueryKey(tenantId),
       });
     } catch (err) {
-      setActionError(
-        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
-      );
+      setActionErrorState({
+        error: err,
+        fallback: t(sm.mutationFailed),
+        kind: "error",
+      });
     }
   }
 
   async function clearSnooze() {
     if (!item) return;
-    setActionError(null);
+    setActionErrorState(null);
     try {
       await updateItem.mutateAsync({
         clearSnooze: true,
@@ -412,39 +437,75 @@ export function WorkItemPopoverView({
         queryKey: liveCenterWorkItemsQueryKey(tenantId),
       });
     } catch (err) {
-      setActionError(
-        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
-      );
+      setActionErrorState({
+        error: err,
+        fallback: t(sm.mutationFailed),
+        kind: "error",
+      });
     }
   }
 
   async function handleStopManagedTask() {
     if (!item || stoppingTask) return;
-    setActionError(null);
+    setActionErrorState(null);
     setStoppingTask(true);
     try {
       await cancelTask(item.id);
     } catch (err) {
-      setActionError(
-        formatPopoverError(err, t(sm.mutationFailed), isSimpleMode),
-      );
+      setActionErrorState({
+        error: err,
+        fallback: t(sm.mutationFailed),
+        kind: "error",
+      });
     } finally {
       setStoppingTask(false);
     }
+  }
+
+  async function handleRetryPendingSuggestionNote() {
+    if (!item || !pendingSuggestionNote || retryingPendingNote) return;
+    setActionErrorState(null);
+    setRetryingPendingNote(true);
+    try {
+      await createComment.mutateAsync({
+        body: pendingSuggestionNote.body,
+        idempotencyKey: pendingSuggestionNote.idempotencyKey,
+      });
+      clearPendingSuggestionNoteRetry(item.id);
+      showToast({ message: t(pm.suggestionNoteRetrySuccess), tone: "neutral" });
+      await Promise.all([
+        timelineQuery.refetch(),
+        queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "work-items"],
+        }),
+      ]);
+    } catch (err) {
+      setActionErrorState({
+        error: err,
+        fallback: t(sm.mutationFailed),
+        kind: "error",
+      });
+    } finally {
+      setRetryingPendingNote(false);
+    }
+  }
+
+  function handleDiscardPendingSuggestionNote() {
+    if (!item) return;
+    clearPendingSuggestionNoteRetry(item.id);
   }
 
   async function handleComposerSubmit(
     payload: ActivityPopoverComposerSubmitPayload,
   ) {
     if (!item) return;
-    setActionError(null);
+    setActionErrorState(null);
 
     if (payload.noteOnly) {
       await createComment.mutateAsync({
         body: payload.body,
         idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
       });
-      markWorkItemMigratedNoteRetry(item.id, false);
       await Promise.all([
         timelineQuery.refetch(),
         queryClient.invalidateQueries({
@@ -460,7 +521,6 @@ export function WorkItemPopoverView({
         body: payload.body,
         idempotencyKey: payload.idempotencyKey || createTeamHubIdempotencyKey(),
       });
-      markWorkItemMigratedNoteRetry(item.id, false);
       await Promise.all([
         timelineQuery.refetch(),
         queryClient.invalidateQueries({
@@ -965,13 +1025,40 @@ export function WorkItemPopoverView({
         </section>
       </div>
 
-      {migratedNoteRetry ? (
+      {pendingSuggestionNote ? (
         <div
-          className="shrink-0 border-t border-app-warning/35 bg-(--app-status-warning-surface) px-4 py-2 text-xs text-(--app-status-warning-text)"
+          className="flex shrink-0 flex-col gap-2 border-t border-app-warning/35 bg-(--app-status-warning-surface) px-4 py-2.5 text-xs text-(--app-status-warning-text)"
           data-testid="activity-popover-suggestion-retry-hint"
           role="alert"
         >
-          {t(pm.suggestionNoteRetryHint)}
+          <p className="leading-4">{t(pm.suggestionNoteRetryHint)}</p>
+          <p
+            className="line-clamp-3 rounded-md border border-app-warning/25 bg-card/85 px-2.5 py-1.5 text-foreground [overflow-wrap:anywhere]"
+            data-testid="activity-popover-suggestion-retry-preview"
+          >
+            {pendingSuggestionNote.body}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              className="inline-flex h-6.5 items-center rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50"
+              data-testid="activity-popover-suggestion-retry-send"
+              disabled={retryingPendingNote}
+              onClick={() => void handleRetryPendingSuggestionNote()}
+              type="button"
+            >
+              {t(pm.suggestionRetryNoteButton)}
+            </button>
+            <button
+              className="inline-flex h-6.5 items-center rounded-md border border-border bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+              data-testid="activity-popover-suggestion-retry-discard"
+              data-voice-risk="never"
+              disabled={retryingPendingNote}
+              onClick={handleDiscardPendingSuggestionNote}
+              type="button"
+            >
+              {t(pm.suggestionNoteRetryDiscard)}
+            </button>
+          </div>
         </div>
       ) : null}
 
@@ -993,6 +1080,11 @@ export function WorkItemPopoverView({
         onSubmit={handleComposerSubmit}
         placeholder={t(pm.composerPlaceholderChat)}
         placeholderNoteOnly={t(pm.composerPlaceholderNote)}
+        requestContextFingerprint={
+          !isRunningManagedTask && wakeRoomId === item.origin_room_id
+            ? `${item.origin_message_id ?? ""}|${item.number}|${primaryAssignee?.id ?? ""}`
+            : ""
+        }
         showNoteOnlyToggle
         targetRoomId={wakeRoomId}
       />

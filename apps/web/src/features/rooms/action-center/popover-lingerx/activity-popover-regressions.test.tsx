@@ -56,6 +56,8 @@ import {
   clearActivityPopoverDraft,
   clearActivityPopoverDraftIfUnchanged,
   getActivityPopoverDraft,
+  getPendingSuggestionNoteRetry,
+  getPromotedSuggestionWorkItem,
   hasUnsentActivityPopoverDraft,
   resetActivityPopoverDraftsForTest,
   setActivityPopoverDraft,
@@ -1064,18 +1066,19 @@ describe("Activity Popover regressions (Codex Round 1)", () => {
     });
     fireEvent.click(screen.getByTestId("activity-popover-suggestion-start"));
 
-    // Promote succeeded, comment failed -> note draft + idempotency key migrate
-    // onto the created Work Item and focus hands off so retry stays accessible.
+    // Promote succeeded, comment failed -> dedicated pending-note retry record
+    // is saved per workItemId without overwriting the Work Item main draft.
     expect(
       await screen.findByTestId("activity-popover-suggestion-retry-hint"),
     ).toBeVisible();
     expect(promoteCalls).toBe(1);
     expect(commentCalls).toBe(1);
     expect(onPromoted).toHaveBeenCalledWith("wi-promoted-p13");
-    const migratedDraft = getActivityPopoverDraft("work_item:wi-promoted-p13");
-    expect(migratedDraft.text).toBe("Keep billing flags untouched");
-    expect(migratedDraft.noteOnly).toBe(true);
-    expect(migratedDraft.pendingIdempotencyKey).toBeTruthy();
+    const pendingNote = getPendingSuggestionNoteRetry("wi-promoted-p13");
+    expect(pendingNote?.body).toBe("Keep billing flags untouched");
+    expect(pendingNote?.idempotencyKey).toBeTruthy();
+    // Main composer draft of the created Work Item was NOT touched.
+    expect(getActivityPopoverDraft("work_item:wi-promoted-p13").text).toBe("");
 
     // Even if retried via the suggestion view before unmounting, it reuses the
     // already-created workItemId with zero duplicate promote call.
@@ -2864,12 +2867,14 @@ describe("Activity Popover regressions (Codex Round 2)", () => {
     expect(
       screen.getByTestId("activity-popover-suggestion-retry-hint"),
     ).toBeVisible();
-    expect(screen.getByTestId("activity-popover-input")).toHaveValue(
-      "Skip billing flags",
-    );
+    expect(
+      screen.getByTestId("activity-popover-suggestion-retry-preview"),
+    ).toHaveTextContent("Skip billing flags");
+    // Work Item main composer draft and Note only mode remain untouched
+    expect(screen.getByTestId("activity-popover-input")).toHaveValue("");
     expect(
       screen.getByTestId("activity-popover-note-only-toggle"),
-    ).toHaveAttribute("aria-checked", "true");
+    ).toHaveAttribute("aria-checked", "false");
 
     // Switch away to item B, then return to created Work Item -> retry entry is preserved!
     fireEvent.click(screen.getByTestId("switch-to-other"));
@@ -2889,21 +2894,28 @@ describe("Activity Popover regressions (Codex Round 2)", () => {
     expect(
       screen.getByTestId("activity-popover-suggestion-retry-hint"),
     ).toBeVisible();
-    expect(screen.getByTestId("activity-popover-input")).toHaveValue(
-      "Skip billing flags",
-    );
+    expect(
+      screen.getByTestId("activity-popover-suggestion-retry-preview"),
+    ).toHaveTextContent("Skip billing flags");
 
-    // Retry comment -> sends exact same Idempotency-Key with ZERO second promote
-    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    // Retry via dedicated Retry note button -> sends exact same Idempotency-Key with ZERO second promote
+    fireEvent.click(
+      screen.getByTestId("activity-popover-suggestion-retry-send"),
+    );
     await waitFor(() => {
       expect(commentIdemKeys).toHaveLength(2);
     });
     expect(promoteCalls).toBe(1);
     expect(commentIdemKeys[0]).toBeTruthy();
     expect(commentIdemKeys[1]).toBe(commentIdemKeys[0]);
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("activity-popover-suggestion-retry-hint"),
+      ).toBeNull();
+    });
     expect(
-      screen.queryByTestId("activity-popover-suggestion-retry-hint"),
-    ).toBeNull();
+      getPromotedSuggestionWorkItem("suggestion:actor-ops:sug-mig-r2"),
+    ).toBeUndefined();
   });
 
   it("R2-P1-5: late async completion from item A never closes or hijacks newly selected item B", async () => {
@@ -3608,5 +3620,1013 @@ describe("Activity Popover regressions (Codex Round 2)", () => {
       "placeholder",
       expect.not.stringMatching(/Connecting/i),
     );
+  });
+});
+
+describe("Activity Popover regressions (Codex Round 3)", () => {
+  beforeEach(async () => {
+    await setLanguage("en");
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  it("R3-P0-1: double-toggling Note only then deleting the last W attachment STILL keeps origin room lock until explicit retarget", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const uploadedRooms: string[] = [];
+    const postedRooms: string[] = [];
+
+    runtime.client.uploadMessageAttachment = vi.fn(async (roomId: string) => {
+      uploadedRooms.push(roomId);
+      return {
+        content_type: "text/plain",
+        filename: "w.txt",
+        id: `upload-${uploadedRooms.length}`,
+        sha256: "abc",
+        size_bytes: 3,
+        storage_key: "k1",
+      };
+    }) as unknown as typeof runtime.client.uploadMessageAttachment;
+
+    const runningItem = makeWorkItem(tenantId, owner, {
+      id: "wi-r3-p01",
+      kind: "task",
+      number: 901,
+      origin_room_id: "room-o-r3",
+      state: "in_progress",
+      task_execution: makeTaskExecution("running"),
+      title: "Persistent origin room lock check",
+      work_room_id: "room-w-r3",
+    });
+    let currentItem: TeamHubWorkItem = runningItem;
+
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => currentItem)
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({ items: [] }))
+      .on("GET", "/v0/tasks/{taskId}/execution", () => ({
+        status: currentItem.task_execution?.status ?? "idle",
+        task_id: runningItem.id,
+        work_room_id: "room-w-r3",
+      }))
+      .on("GET", "/v0/tasks/{taskId}/runtime-presentation-runs", () => ({
+        active_items: [],
+        history_items: [],
+        work_room_id: "room-w-r3",
+      }))
+      .on("GET", "/v0/rooms/{roomId}/messages", () => ({ items: [] }))
+      .on(
+        "DELETE",
+        "/v0/rooms/{roomId}/message-attachment-uploads/{attachmentUploadId}",
+        () => new Response(null, { status: 204 }),
+      )
+      .on("POST", "/v0/rooms/{roomId}/messages", ({ params }) => {
+        postedRooms.push(params.roomId!);
+        return {
+          message: {
+            author: owner,
+            created_at: "2026-12-12T12:00:00Z",
+            id: "msg-r3-p01",
+            raw_message: "ok",
+            room_id: params.roomId!,
+            room_seq: 1,
+            segments: [{ content: "ok", type: "text" }],
+            tenant_id: tenantId,
+          },
+        };
+      });
+
+    const queryClient = makeQueryClient();
+    const roomsById = new Map([
+      [
+        "room-w-r3",
+        makeRoom(tenantId, owner, { id: "room-w-r3", name: "Work Room W" }),
+      ],
+      [
+        "room-o-r3",
+        makeRoom(tenantId, owner, { id: "room-o-r3", name: "Origin Room O" }),
+      ],
+    ]);
+
+    const { container, rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WorkItemPopoverView
+              decisions={[]}
+              fallbackItem={runningItem}
+              itemKey="work_item:wi-r3-p01"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId={runningItem.id}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Draft text + attach file in W
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Private worker steering text" },
+    });
+    const fileInput =
+      container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(fileInput, {
+      target: {
+        files: [new File(["w"], "worker-only.txt", { type: "text/plain" })],
+      },
+    });
+    await waitFor(() => {
+      expect(uploadedRooms).toEqual(["room-w-r3"]);
+    });
+
+    // 2. Task turns idle -> default room becomes O
+    currentItem = {
+      ...runningItem,
+      state: "waiting",
+      task_execution: makeTaskExecution("idle"),
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WorkItemPopoverView
+              decisions={[]}
+              fallbackItem={currentItem}
+              itemKey="work_item:wi-r3-p01"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId={runningItem.id}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 3. Toggle Note only ON -> OFF, then manually delete the last W attachment
+    fireEvent.click(screen.getByTestId("activity-popover-note-only-toggle"));
+    fireEvent.click(screen.getByTestId("activity-popover-note-only-toggle"));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Remove worker-only\.txt/i }),
+    );
+
+    // 4. MUST STILL show drift banner, block send, and block any new upload to O!
+    expect(
+      screen.getByTestId("activity-popover-target-changed-banner"),
+    ).toBeVisible();
+    expect(screen.getByTestId("activity-popover-send")).toBeDisabled();
+    expect(screen.queryByTestId("activity-popover-attach")).toBeNull();
+    fireEvent.drop(screen.getByTestId("activity-popover-composer"), {
+      dataTransfer: {
+        files: [new File(["new"], "leak.txt", { type: "text/plain" })],
+      },
+    });
+    expect(uploadedRooms).toEqual(["room-w-r3"]);
+    expect(postedRooms).toEqual([]);
+
+    // 5. Only explicit confirmation unlocks sending to O
+    fireEvent.click(
+      screen.getByTestId("activity-popover-confirm-retarget-chat"),
+    );
+    expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => {
+      expect(postedRooms).toEqual(["room-o-r3"]);
+    });
+  });
+
+  it("R3-P1-1: unifies row jump and popover parsers for cross-tenant links, ?thread=<childRoomId>, and room:parent?m=M", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const postedBodies: Array<{
+      context_message_ids?: string[];
+      roomId: string;
+    }> = [];
+
+    const parentRoom = makeRoom(tenantId, owner, {
+      id: "room-parent-r3",
+      name: "Parent Ops",
+    });
+    const childWithRoot = makeRoom(tenantId, owner, {
+      id: "room-thread-child-1",
+      kind: "thread",
+      name: "Thread With Root",
+      parent_room_id: parentRoom.id,
+      root_message_id: "msg-root-xyz",
+    });
+    const childWithoutRoot = makeRoom(tenantId, owner, {
+      id: "room-thread-child-2",
+      kind: "thread",
+      name: "Thread Without Root",
+      parent_room_id: parentRoom.id,
+      root_message_id: undefined,
+    });
+    const roomsById = new Map([
+      [parentRoom.id, parentRoom],
+      [childWithRoot.id, childWithRoot],
+      [childWithoutRoot.id, childWithoutRoot],
+    ]);
+
+    // 1. Cross-tenant link rejected completely (no fallback to /library/remembered)
+    const crossTenantRef = `/t/other-tenant/rooms/${parentRoom.id}/chat`;
+    expect(
+      resolveTrackingItemSourceLink(crossTenantRef, tenantId, roomsById),
+    ).toBeNull();
+    const onJumpToHref = vi.fn();
+    const onSelectTracking = vi.fn();
+    const { unmount } = render(
+      <MemoryRouter>
+        <LiveCenterDueTrackingRow
+          item={{
+            content: "Cross-tenant item",
+            created_at: "2026-12-11T00:00:00Z",
+            due_at: "2026-12-12T10:00:00Z",
+            id: "trk-cross-row",
+            kind: "todo",
+            overdue: true,
+            snoozed: false,
+            source_ref: crossTenantRef,
+            updated_at: "2026-12-12T10:00:00Z",
+          }}
+          locale="en-US"
+          onJumpToHref={onJumpToHref}
+          onSelectTracking={onSelectTracking}
+          roomsById={roomsById}
+          tenantId={tenantId}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: /Cross-tenant item/i }),
+      { metaKey: true },
+    );
+    expect(onJumpToHref).not.toHaveBeenCalled();
+    unmount();
+
+    // 2. ?thread=<childRoomId> maps identically to canonical ?thread=<root_message_id>
+    const childThreadRef = `teamhub://rooms/${parentRoom.id}/chat?thread=${childWithRoot.id}&m=msg-sub-7`;
+    expect(
+      resolveTrackingRoomTarget(childThreadRef, roomsById, tenantId),
+    ).toEqual({
+      kind: "resolved",
+      messageId: "msg-sub-7",
+      roomId: childWithRoot.id,
+      threadRootId: "msg-root-xyz",
+    });
+    expect(
+      resolveTrackingItemSourceLink(childThreadRef, tenantId, roomsById)?.href,
+    ).toBe(
+      `/t/${tenantId}/rooms/${parentRoom.id}/chat?thread=msg-root-xyz&message=msg-sub-7`,
+    );
+
+    // Thread room without root_message_id never fabricates threadRootId = childRoomId
+    const childNoRootRef = `teamhub://rooms/${parentRoom.id}/chat?thread=${childWithoutRoot.id}`;
+    expect(
+      resolveTrackingRoomTarget(childNoRootRef, roomsById, tenantId),
+    ).toEqual({
+      kind: "resolved",
+      messageId: undefined,
+      roomId: childWithoutRoot.id,
+      threadRootId: undefined,
+    });
+    expect(
+      resolveTrackingItemSourceLink(childNoRootRef, tenantId, roomsById)?.href,
+    ).toBe(`/t/${tenantId}/rooms/${childWithoutRoot.id}/chat`);
+
+    // 3. room:parent?m=M preserves messageId for both jump href and context_message_ids
+    const shortMRef = `room:${parentRoom.id}?m=msg-short-m`;
+    expect(resolveTrackingRoomTarget(shortMRef, roomsById, tenantId)).toEqual({
+      kind: "resolved",
+      messageId: "msg-short-m",
+      roomId: parentRoom.id,
+    });
+    expect(
+      resolveTrackingItemSourceLink(shortMRef, tenantId, roomsById)?.href,
+    ).toBe(`/t/${tenantId}/rooms/${parentRoom.id}/chat?message=msg-short-m`);
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => ({
+        items: [
+          {
+            can_mute: false,
+            category: "tracking_todo",
+            created_at: "2026-12-12T08:00:00Z",
+            fact: "Reply to short ?m= ref",
+            id: "ah-short-m",
+            priority: "high",
+            source: "due_followup",
+            tracking_item: {
+              kind: "todo",
+              revision: 2,
+              tracking_item_id: "trk-short-m",
+            },
+          },
+        ],
+      }))
+      .on("GET", "/v0/rooms/{roomId}/messages", () => ({ items: [] }))
+      .on("POST", "/v0/rooms/{roomId}/messages", ({ body, params }) => {
+        postedBodies.push({
+          context_message_ids: (body as { context_message_ids?: string[] })
+            .context_message_ids,
+          roomId: params.roomId!,
+        });
+        return {
+          message: {
+            author: owner,
+            created_at: "2026-12-12T12:00:00Z",
+            id: "msg-sent-m",
+            raw_message: "Done",
+            room_id: params.roomId!,
+            room_seq: 1,
+            segments: [{ content: "Done", type: "text" }],
+            tenant_id: tenantId,
+          },
+        };
+      });
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={{
+                content: "Reply to short ?m= ref",
+                created_at: "2026-12-11T00:00:00Z",
+                due_at: "2026-12-12T10:00:00Z",
+                id: "trk-short-m",
+                kind: "todo",
+                overdue: true,
+                snoozed: false,
+                source_ref: shortMRef,
+                updated_at: "2026-12-12T10:00:00Z",
+              }}
+              itemKey="tracking:trk-short-m"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Followed up" },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+
+    await waitFor(() => {
+      expect(postedBodies).toEqual([
+        {
+          context_message_ids: ["msg-short-m"],
+          roomId: parentRoom.id,
+        },
+      ]);
+    });
+  });
+
+  it("R3-P1-2: binds Idempotency-Key strictly to normalized request fingerprint across edits, remount attachment removal, and whitespace-only retries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    let uploadSeq = 0;
+    const sentKeys: string[] = [];
+
+    runtime.client.uploadMessageAttachment = vi.fn(async () => {
+      uploadSeq += 1;
+      return {
+        content_type: "text/plain",
+        filename: `f-${uploadSeq}.txt`,
+        id: `up-${uploadSeq}`,
+        sha256: "abc",
+        size_bytes: 2,
+        storage_key: `k-${uploadSeq}`,
+      };
+    }) as unknown as typeof runtime.client.uploadMessageAttachment;
+
+    runtime.server
+      .on(
+        "DELETE",
+        "/v0/rooms/{roomId}/message-attachment-uploads/{attachmentUploadId}",
+        () => new Response(null, { status: 204 }),
+      )
+      .on("POST", "/v0/rooms/{roomId}/messages", ({ request }) => {
+        sentKeys.push(request.headers.get("Idempotency-Key") ?? "");
+        return Response.json(
+          { error: { code: "TIMEOUT", message: "timeout" } },
+          { status: 504 },
+        );
+      });
+
+    const queryClient = makeQueryClient();
+    const roomId = "room-r3-p12";
+
+    const renderComposer = (itemKey: string) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ActivityPopoverComposer
+            attachmentRoomId={roomId}
+            canSendToRoom
+            itemKey={itemKey}
+            onSubmit={async (payload) => {
+              await sendPopoverRoomMessage({
+                attachments: payload.attachments,
+                body: payload.body,
+                client: runtime.client,
+                idempotencyKey: payload.idempotencyKey,
+                queryClient,
+                roomId,
+                tenantId,
+              });
+            }}
+            placeholder="Reply"
+            targetRoomId={roomId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    // Case 1: Pure text trailing-space change MUST reuse the exact same Idempotency-Key
+    const first = render(renderComposer("active_room:r3-text"));
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Charge once" },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Charge once   " },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(2));
+    expect(sentKeys[1]).toBe(sentKeys[0]);
+    first.unmount();
+
+    // Case 2: With attachment -> timeout -> edit body -> MUST rotate key;
+    // add second attachment -> MUST rotate key; remount + remove attachment -> MUST rotate key
+    sentKeys.length = 0;
+    const itemKey = "active_room:r3-att";
+    const second = render(renderComposer(itemKey));
+    const fileInput =
+      second.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(["a"], "a.txt", { type: "text/plain" })] },
+    });
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Draft v1" },
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+
+    // Attempt 1 (v1 + a.txt) -> 504
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+
+    // Edit text to v2 (still with a.txt) -> MUST rotate Idempotency-Key!
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Draft v2" },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+    expect(sentKeys[1]).not.toBe(sentKeys[0]);
+
+    // Add second file b.txt -> MUST rotate Idempotency-Key!
+    const liveFileInput =
+      second.container.querySelector<HTMLInputElement>('input[type="file"]')!;
+    fireEvent.change(liveFileInput, {
+      target: { files: [new File(["b"], "b.txt", { type: "text/plain" })] },
+    });
+    expect(await screen.findByText("b.txt")).toBeVisible();
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(3));
+    await waitFor(() =>
+      expect(screen.getByTestId("activity-popover-send")).not.toBeDisabled(),
+    );
+    expect(sentKeys[2]).not.toBe(sentKeys[1]);
+
+    // Unmount and remount composer, then delete b.txt -> MUST rotate Idempotency-Key!
+    second.unmount();
+    render(renderComposer(itemKey));
+    fireEvent.click(screen.getByRole("button", { name: /Remove b\.txt/i }));
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    await waitFor(() => expect(sentKeys).toHaveLength(4));
+    expect(sentKeys[3]).not.toBe(sentKeys[2]);
+    expect(sentKeys[3]).not.toBe(sentKeys[0]);
+    expect(owner.id).toBeTruthy();
+  });
+
+  it("R3-P1-3 & R3-P2-2: late suggestion note failure NEVER overwrites new Work Item draft/mode, and Discard reclaims map state", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    let rejectComment: ((reason?: unknown) => void) | undefined;
+    const commentIdemKeys: string[] = [];
+
+    const createdItem = makeWorkItem(tenantId, owner, {
+      id: "wi-r3-p13",
+      number: 913,
+      origin_room_id: "room-r3-p13",
+      title: "Late suggestion note target",
+    });
+    const room = makeRoom(tenantId, owner, {
+      id: "room-r3-p13",
+      name: "Room 913",
+    });
+
+    runtime.server
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote",
+        () => ({ work_item_id: createdItem.id }),
+      )
+      .on("POST", "/v0/work-items/{workItemId}/comments", ({ request }) => {
+        commentIdemKeys.push(request.headers.get("Idempotency-Key") ?? "");
+        return new Promise((_resolve, reject) => {
+          rejectComment = reject;
+        });
+      })
+      .on("GET", "/v0/work-items/{workItemId}", () => createdItem)
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({ items: [] }))
+      .on("GET", "/v0/rooms/{roomId}/messages", () => ({ items: [] }));
+
+    function Harness() {
+      const [target, setTarget] = useState<
+        Parameters<typeof ActivityPopoverHost>[0]["target"]
+      >({
+        agentActorId: "actor-ops",
+        agentName: "Ops Helper",
+        canManage: true,
+        id: "sug-r3-p13",
+        kind: "suggestion",
+        summary: "Late note test",
+        title: "Late note test",
+      });
+      return (
+        <>
+          <button
+            data-testid="open-new-wi"
+            onClick={() =>
+              setTarget({ kind: "work_item", workItemId: createdItem.id })
+            }
+            type="button"
+          >
+            Open WI
+          </button>
+          <ActivityPopoverHost
+            actions={makeMockActions()}
+            inbox={makeMockInbox()}
+            mode="sidebar"
+            model={makeModel()}
+            nowMs={Date.parse("2026-12-12T12:00:00Z")}
+            onClose={vi.fn()}
+            onExplicitJump={vi.fn()}
+            onJumpToRoom={vi.fn()}
+            onOpenFailedRunLogs={vi.fn()}
+            onSelectTarget={setTarget}
+            roomsById={new Map([[room.id, room]])}
+            routines={[]}
+            selectableTargets={[]}
+            sinceByRoomId={{}}
+            target={target}
+            tenantId={tenantId}
+            workItems={[createdItem]}
+            workingNow={Date.parse("2026-12-12T12:00:00Z")}
+          />
+        </>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <Harness />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Start suggestion with extra note; promote finishes and comment stays pending
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Original suggestion follow-up" },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-suggestion-start"));
+    await waitFor(() => expect(commentIdemKeys).toHaveLength(1));
+
+    // 2. User opens the created Work Item and writes a brand-new Room reply draft
+    fireEvent.click(screen.getByTestId("open-new-wi"));
+    await waitFor(() => {
+      expect(screen.getByTestId("activity-popover-panel")).toHaveAttribute(
+        "data-popover-target-key",
+        `work_item:${createdItem.id}`,
+      );
+    });
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "My fresh chat reply" },
+    });
+    expect(
+      screen.getByTestId("activity-popover-note-only-toggle"),
+    ).toHaveAttribute("aria-checked", "false");
+
+    // 3. Late suggestion comment now fails -> MUST NOT overwrite user's draft or Note only mode!
+    await act(async () => {
+      rejectComment?.(new Error("late 500"));
+    });
+    expect(
+      await screen.findByTestId("activity-popover-suggestion-retry-hint"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("activity-popover-suggestion-retry-preview"),
+    ).toHaveTextContent("Original suggestion follow-up");
+    expect(screen.getByTestId("activity-popover-input")).toHaveValue(
+      "My fresh chat reply",
+    );
+    expect(
+      screen.getByTestId("activity-popover-note-only-toggle"),
+    ).toHaveAttribute("aria-checked", "false");
+
+    // 4. P2-2: Discarding removes banner AND reclaims promotedSuggestionWorkItems entry
+    expect(
+      getPromotedSuggestionWorkItem("suggestion:actor-ops:sug-r3-p13"),
+    ).toBe(createdItem.id);
+    fireEvent.click(
+      screen.getByTestId("activity-popover-suggestion-retry-discard"),
+    );
+    expect(
+      screen.queryByTestId("activity-popover-suggestion-retry-hint"),
+    ).toBeNull();
+    expect(getPendingSuggestionNoteRetry(createdItem.id)).toBeUndefined();
+    expect(
+      getPromotedSuggestionWorkItem("suggestion:actor-ops:sug-r3-p13"),
+    ).toBeUndefined();
+    // User's main draft is still completely intact
+    expect(screen.getByTestId("activity-popover-input")).toHaveValue(
+      "My fresh chat reply",
+    );
+  });
+
+  it("R3-P1-4: does not misclassify snoozed or page-2+ follow-ups as gone, keeps gone locked across refetches, and disables composer when gone", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const owner = runtime.seed.identity.actors[0]!;
+    const room = makeRoom(tenantId, owner, {
+      id: "room-r3-p14",
+      name: "Follow-up Room",
+    });
+
+    // 20-item page that does NOT include our item -> must NOT mark item as gone
+    const twentyItems = Array.from({ length: 20 }, (_, i) => ({
+      can_mute: false,
+      category: "tracking_todo",
+      created_at: "2026-12-12T08:00:00Z",
+      fact: `Other item ${i}`,
+      id: `ah-other-${i}`,
+      priority: "medium",
+      source: "due_followup",
+      tracking_item: {
+        kind: "todo",
+        revision: 1,
+        tracking_item_id: `trk-other-${i}`,
+      },
+    }));
+
+    let feedMode: "truncated" | "empty" | "slow_refetch" = "truncated";
+    let resolveSlowRefetch: ((value: unknown) => void) | undefined;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        if (feedMode === "truncated") {
+          return {
+            counts: { due_followup: 25, total: 25 },
+            items: twentyItems,
+          };
+        }
+        if (feedMode === "slow_refetch") {
+          return new Promise((resolve) => {
+            resolveSlowRefetch = resolve;
+          });
+        }
+        return { counts: { due_followup: 0, total: 0 }, items: [] };
+      })
+      .on("GET", "/v0/rooms/{roomId}/messages", () => ({ items: [] }));
+
+    const snoozedItem: TeamHubNeedsYouTrackingItem = {
+      content: "Snoozed or page-2 follow-up",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: "trk-r3-p14",
+      kind: "todo",
+      overdue: false,
+      snoozed: true,
+      snoozed_until: "2026-12-13T10:00:00Z",
+      source_ref: `teamhub://rooms/${room.id}/chat`,
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const queryClient = makeQueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={snoozedItem}
+              itemKey="tracking:trk-r3-p14"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              onUnsnooze={vi.fn()}
+              presentInInbox
+              roomsById={new Map([[room.id, room]])}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Truncated 20-item feed + snoozed -> NOT gone, Unsnooze & composer stay enabled!
+    await waitFor(() => {
+      expect(screen.getByTestId("activity-popover-input")).not.toBeDisabled();
+    });
+    expect(screen.queryByTestId("activity-popover-tracking-gone")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Unsnooze/i }),
+    ).not.toBeDisabled();
+
+    // 2. Confirmed gone (unsnoozed + empty non-truncated feed + absent from inbox)
+    feedMode = "empty";
+    const unsnoozedGone: TeamHubNeedsYouTrackingItem = {
+      ...snoozedItem,
+      snoozed: false,
+      snoozed_until: undefined,
+    };
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={unsnoozedGone}
+              itemKey="tracking:trk-r3-p14"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              presentInInbox={false}
+              roomsById={new Map([[room.id, room]])}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      await queryClient.refetchQueries();
+    });
+
+    expect(
+      await screen.findByTestId("activity-popover-tracking-gone"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(screen.getByTestId("activity-popover-input")).toBeDisabled();
+    expect(screen.getByTestId("activity-popover-send")).toBeDisabled();
+    expect(screen.queryByTestId("activity-popover-attach")).toBeNull();
+
+    // 3. During a background refetch, gone controls MUST stay locked (zero flicker-unlock!)
+    feedMode = "slow_refetch";
+    void queryClient.refetchQueries();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(screen.getByTestId("activity-popover-input")).toBeDisabled();
+    await act(async () => {
+      resolveSlowRefetch?.({
+        counts: { due_followup: 0, total: 0 },
+        items: [],
+      });
+    });
+  });
+
+  it("R3-P1-5: 409 followed by 503 refresh error never claims refreshed and refuses to resend stale revision 5", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const sentRevisions: number[] = [];
+    let feedState: "rev5" | "error503" | "rev6" = "rev5";
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        if (feedState === "error503") {
+          return Response.json(
+            { error: { code: "UNAVAILABLE", message: "503 backend down" } },
+            { status: 503 },
+          );
+        }
+        return {
+          items: [
+            {
+              can_mute: false,
+              category: "tracking_todo",
+              created_at: "2026-12-12T08:00:00Z",
+              fact: "Check 503 conflict recovery",
+              id: "ah-r3-p15",
+              priority: "high",
+              source: "due_followup",
+              tracking_item: {
+                kind: "todo",
+                revision: feedState === "rev5" ? 5 : 6,
+                tracking_item_id: "trk-r3-p15",
+              },
+            },
+          ],
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const rev = (body as { expected_revision: number }).expected_revision;
+          sentRevisions.push(rev);
+          if (rev === 5) {
+            feedState = "error503";
+            return Response.json(
+              { error: { code: "CONFLICT", message: "stale" } },
+              { status: 409 },
+            );
+          }
+          return {
+            revision: rev + 1,
+            status: "rescheduled",
+            tracking_item_id: "trk-r3-p15",
+          };
+        },
+      );
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TrackingPopoverView
+              item={{
+                content: "Check 503 conflict recovery",
+                created_at: "2026-12-11T00:00:00Z",
+                due_at: "2026-12-12T10:00:00Z",
+                id: "trk-r3-p15",
+                kind: "todo",
+                overdue: true,
+                snoozed: false,
+                source_ref: "wiki:ops",
+                updated_at: "2026-12-12T10:00:00Z",
+              }}
+              itemKey="tracking:trk-r3-p15"
+              nowMs={Date.parse("2026-12-12T12:00:00Z")}
+              onClose={vi.fn()}
+              onNavigate={vi.fn()}
+              roomsById={new Map()}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Click with rev 5 -> 409 -> refresh fails with 503 -> MUST show refresh failure, NOT "refreshed"!
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("activity-popover-tracking-reschedule"),
+      ).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-reschedule"));
+
+    const errBanner = await screen.findByTestId(
+      "activity-popover-tracking-error",
+    );
+    expect(errBanner).toHaveTextContent(/Could not refresh/i);
+    expect(errBanner).not.toHaveTextContent(/We refreshed it/i);
+    expect(sentRevisions).toEqual([5]);
+
+    // 2. Retry while refresh still returns 503 -> MUST NOT resend stale rev 5!
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-reschedule"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("activity-popover-tracking-reschedule"),
+      ).not.toBeDisabled();
+    });
+    expect(sentRevisions).toEqual([5]);
+
+    // 3. Server recovers with rev 6 -> retry now sends rev 6!
+    feedState = "rev6";
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-reschedule"));
+    await waitFor(() => {
+      expect(sentRevisions).toEqual([5, 6]);
+    });
+  });
+
+  it("R3-P2-1: switching to Simple Mode mid-flight or after failure dynamically redacts raw run_id errors", async () => {
+    let rejectSubmit: ((reason?: unknown) => void) | undefined;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSubmit = reject;
+        }),
+    );
+
+    function ModeSwitchHarness() {
+      const [simple, setSimple] = useState(false);
+      return (
+        <InterfaceContext.Provider
+          value={{ ...simpleInterfaceContextValue(), simple }}
+        >
+          <button
+            data-testid="toggle-simple-mode"
+            onClick={() => setSimple((prev) => !prev)}
+            type="button"
+          >
+            Toggle simple
+          </button>
+          <ActivityPopoverComposer
+            canSendToRoom
+            itemKey="active_room:r3-p21"
+            onSubmit={onSubmit}
+            placeholder="Reply"
+            targetRoomId="room-r3-p21"
+          />
+        </InterfaceContext.Provider>
+      );
+    }
+
+    render(<ModeSwitchHarness />);
+
+    // Submit in Expert Mode, then switch to Simple Mode BEFORE failure returns
+    fireEvent.change(screen.getByTestId("activity-popover-input"), {
+      target: { value: "Trigger error" },
+    });
+    fireEvent.click(screen.getByTestId("activity-popover-send"));
+    fireEvent.click(screen.getByTestId("toggle-simple-mode"));
+
+    await act(async () => {
+      rejectSubmit?.(new Error("run_id=run_live_switch_777 ECONNREFUSED"));
+    });
+
+    const errNode = await screen.findByTestId(
+      "activity-popover-composer-error",
+    );
+    expect(errNode.textContent).not.toContain("run_live_switch_777");
+    expect(errNode.textContent).not.toContain("ECONNREFUSED");
+
+    // Switching back to Expert Mode shows raw detail; back to Simple redacts again immediately
+    fireEvent.click(screen.getByTestId("toggle-simple-mode"));
+    expect(
+      screen.getByTestId("activity-popover-composer-error").textContent,
+    ).toContain("run_live_switch_777");
+
+    fireEvent.click(screen.getByTestId("toggle-simple-mode"));
+    expect(
+      screen.getByTestId("activity-popover-composer-error").textContent,
+    ).not.toContain("run_live_switch_777");
   });
 });

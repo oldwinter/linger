@@ -23,7 +23,6 @@ import {
 } from "@/features/routines/routines-model";
 import { routineRunsMessages as rrm } from "@/features/routines/routine-runs.messages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -68,13 +67,18 @@ import {
 } from "../activity-popover-composer";
 import {
   beginActivityPopoverSubmit,
+  buildActivityPopoverRequestFingerprint,
   clearActivityPopoverDraft,
   clearActivityPopoverDraftIfUnchanged,
+  clearPendingSuggestionNoteRetry,
+  deletePromotedSuggestionWorkItem,
   endActivityPopoverSubmit,
   getActivityPopoverDraft,
-  markWorkItemMigratedNoteRetry,
-  setActivityPopoverDraft,
-  setActivityPopoverPendingIdempotencyKey,
+  getPromotedSuggestionWorkItem,
+  resetActivityPopoverDraftsForTest,
+  resolveActivityPopoverIdempotencyKey,
+  setPendingSuggestionNoteRetry,
+  setPromotedSuggestionWorkItem,
   useActivityPopoverDraft,
 } from "../activity-popover-drafts";
 import {
@@ -90,13 +94,8 @@ import {
 const RECENT_RUNS_LIMIT = 8;
 const MAX_RUNNING_RUN_POLLS = 20;
 
-// Remembers promoted workItemId per suggestion key so if the follow-up comment
-// fails after promotion succeeds, retrying posts ONLY the comment and never
-// duplicates the Work Item across remounts.
-const promotedSuggestionWorkItems = new Map<string, string>();
-
 export function resetPromotedSuggestionsForTest(): void {
-  promotedSuggestionWorkItems.clear();
+  resetActivityPopoverDraftsForTest();
 }
 
 const TRIGGER_LABELS: Record<TeamHubRoutineRunTriggerKind, Message<string>> = {
@@ -639,7 +638,7 @@ export function SuggestionPopoverView({
   const { submitting } = useActivityPopoverDraft(itemKey);
   const [dismissing, setDismissing] = useState(false);
   const [promotedWorkItemId, setPromotedWorkItemId] = useState<string | null>(
-    () => promotedSuggestionWorkItems.get(itemKey) ?? null,
+    () => getPromotedSuggestionWorkItem(itemKey) ?? null,
   );
   const [noteRetryHint, setNoteRetryHint] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -652,18 +651,18 @@ export function SuggestionPopoverView({
   }, []);
 
   useEffect(() => {
-    setPromotedWorkItemId(promotedSuggestionWorkItems.get(itemKey) ?? null);
+    setPromotedWorkItemId(getPromotedSuggestionWorkItem(itemKey) ?? null);
     setNoteRetryHint(null);
   }, [itemKey]);
 
   const busy = submitting || dismissing;
 
   // Unified promotion + optional comment path shared by both the top "Start"
-  // button and the bottom composer. Reuses a stable idempotencyKey across
-  // retries, and if promotion succeeds while the follow-up comment fails,
-  // migrates the note draft & retry banner onto `work_item:<createdId>` and
-  // hands off focus there so the user never loses the retry entry even after
-  // the promoted suggestion disappears from the open Up Next list.
+  // button and the bottom composer. Reuses a stable idempotencyKey bound to
+  // the normalized note payload; if promotion succeeds while the follow-up
+  // comment fails, records an independent pending-note retry entry on
+  // `createdId` without touching or overwriting the Work Item's main composer
+  // draft or Note only mode.
   async function executeStartOrRetryNote(
     extraInstruction: string | undefined,
     commentIdempotencyKey: string,
@@ -674,7 +673,7 @@ export function SuggestionPopoverView({
     }
 
     let createdId =
-      promotedWorkItemId ?? promotedSuggestionWorkItems.get(itemKey) ?? null;
+      promotedWorkItemId ?? getPromotedSuggestionWorkItem(itemKey) ?? null;
 
     if (!createdId) {
       const result = await promoteLookAroundSuggestion(client, {
@@ -684,7 +683,7 @@ export function SuggestionPopoverView({
       });
       createdId = result?.work_item_id ?? null;
       if (createdId) {
-        promotedSuggestionWorkItems.set(itemKey, createdId);
+        setPromotedSuggestionWorkItem(itemKey, createdId);
         if (mountedRef.current) {
           setPromotedWorkItemId(createdId);
         }
@@ -719,17 +718,15 @@ export function SuggestionPopoverView({
           }),
         );
       } catch (cause) {
-        // Migrate the unsent note + stable idempotency key to the newly
-        // created Work Item so it stays retryable even after the open
-        // suggestion vanishes or the user switches items.
-        const workItemKey = `work_item:${createdId}`;
-        setActivityPopoverDraft(workItemKey, {
-          lockedTarget: { mode: "note" },
-          noteOnly: true,
-          pendingIdempotencyKey: commentIdempotencyKey,
-          text: trimmed,
+        // Store the failed note in a dedicated per-Work-Item retry record so
+        // late failures NEVER overwrite the user's Work Item composer draft or
+        // force Note only mode.
+        setPendingSuggestionNoteRetry({
+          body: trimmed,
+          idempotencyKey: commentIdempotencyKey,
+          sourceSuggestionKey: itemKey,
+          workItemId: createdId,
         });
-        markWorkItemMigratedNoteRetry(createdId, true);
         clearActivityPopoverDraft(itemKey);
         if (mountedRef.current) {
           setNoteRetryHint(t(pm.suggestionNoteRetryHint));
@@ -739,9 +736,9 @@ export function SuggestionPopoverView({
       }
     }
 
-    promotedSuggestionWorkItems.delete(itemKey);
+    deletePromotedSuggestionWorkItem(itemKey);
     if (createdId) {
-      markWorkItemMigratedNoteRetry(createdId, false);
+      clearPendingSuggestionNoteRetry(createdId);
     }
     if (mountedRef.current) {
       setPromotedWorkItemId(null);
@@ -759,16 +756,21 @@ export function SuggestionPopoverView({
     if (!suggestion.canManage || busy) return;
     if (!beginActivityPopoverSubmit(itemKey)) return;
     const currentDraft = getActivityPopoverDraft(itemKey);
-    const stableKey =
-      currentDraft.pendingIdempotencyKey ?? createTeamHubIdempotencyKey();
-    setActivityPopoverPendingIdempotencyKey(itemKey, stableKey);
+    const fingerprint = buildActivityPopoverRequestFingerprint({
+      body: currentDraft.text,
+      contextFingerprint: suggestion.id,
+      mode: "room",
+    });
+    const stableKey = resolveActivityPopoverIdempotencyKey(
+      itemKey,
+      fingerprint,
+    );
     try {
       await executeStartOrRetryNote(currentDraft.text, stableKey);
       clearActivityPopoverDraftIfUnchanged(itemKey, currentDraft.version);
     } catch (cause) {
-      const migratedId = promotedSuggestionWorkItems.get(itemKey);
+      const migratedId = getPromotedSuggestionWorkItem(itemKey);
       if (migratedId && currentDraft.text.trim()) {
-        // The draft has already been migrated safely to `work_item:<migratedId>`.
         clearActivityPopoverDraft(itemKey);
       }
       showToast({
@@ -793,7 +795,7 @@ export function SuggestionPopoverView({
         suggestionId: suggestion.id,
         tenantId,
       });
-      promotedSuggestionWorkItems.delete(itemKey);
+      deletePromotedSuggestionWorkItem(itemKey);
       await queryClient.invalidateQueries({
         queryKey: [
           "agent-look-around-suggestions",
@@ -913,6 +915,7 @@ export function SuggestionPopoverView({
             await executeStartOrRetryNote(payload.body, payload.idempotencyKey);
           }}
           placeholder={t(pm.composerPlaceholderSuggestion)}
+          requestContextFingerprint={suggestion.id}
           submitLabel={startActionLabel}
         />
       ) : null}

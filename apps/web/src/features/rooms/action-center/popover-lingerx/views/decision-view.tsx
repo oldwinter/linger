@@ -194,6 +194,7 @@ export function DecisionPopoverView({
         itemKey={itemKey}
         onSubmit={handleFollowUpSubmit}
         placeholder={t(pm.composerPlaceholderDecision)}
+        requestContextFingerprint={decision.message_id ?? ""}
         targetRoomId={decision.room_id}
       />
     </div>
