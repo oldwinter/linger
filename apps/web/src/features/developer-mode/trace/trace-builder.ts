@@ -1144,13 +1144,17 @@ export function buildRunTraceView(input: BuildRunTraceInput): RunTraceView {
           correlationKeys.push(candidate);
         }
       };
-      // Prefer server-correlated canonical activity_id before raw native IDs (P1-5).
-      addKey(record.activity_id);
-      addKey(result?.activity_id);
-      addKey(record.tool_call_id);
-      addKey(stringValue(payload?.call_id));
-      addKey(stringValue(payload?.id));
-      addKey(stringValue(nativeRecordObj?.id));
+      // Prefer server-correlated canonical activity_id exclusively when present
+      // so an authoritative activity_id can never steal an unrelated raw-ID live event (P1-2, P1-5).
+      if (record.activity_id || result?.activity_id) {
+        addKey(record.activity_id);
+        addKey(result?.activity_id);
+      } else {
+        addKey(record.tool_call_id);
+        addKey(stringValue(payload?.call_id));
+        addKey(stringValue(payload?.id));
+        addKey(stringValue(nativeRecordObj?.id));
+      }
 
       const { matchedFinish: matchedLiveFinish, correlatedActivityId } =
         consumeLiveCorrelation(correlationKeys);

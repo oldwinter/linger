@@ -430,6 +430,8 @@ func distinctRecordTurnCount(records []roomagent.RuntimeHistoryRecord) int {
 	return len(turns)
 }
 
+const maxMessageActivityCallActivityIDs = 256
+
 type recordToolCallEntry struct {
 	callID   string
 	isResult bool
@@ -438,13 +440,18 @@ type recordToolCallEntry struct {
 // recordToolCallEntries extracts ordered per-block tool call / tool result
 // entries from a native record so compound records (Antigravity
 // PLANNER_RESPONSE, Claude/Pi multi-block messages) correlate every block
-// individually with its own canonical activity_id (P1-2).
+// individually with its own canonical activity_id (P1-2), while non-tool
+// categories such as Codex provider_event never advance the queue (P1-1).
 func recordToolCallEntries(record roomagent.RuntimeHistoryRecord) ([]recordToolCallEntry, bool) {
+	switch record.Category {
+	case "provider_event", "usage", "compaction", "reasoning":
+		return nil, false
+	}
 	native := record.NativeRecord
 	if native != nil {
 		if nativeType, _ := native["type"].(string); nativeType == "PLANNER_RESPONSE" {
 			if toolCalls, ok := native["tool_calls"].([]any); ok && len(toolCalls) > 0 {
-				entries := make([]recordToolCallEntry, 0, len(toolCalls))
+				entries := make([]recordToolCallEntry, 0, min(len(toolCalls), maxMessageActivityCallActivityIDs))
 				for _, item := range toolCalls {
 					call, ok := item.(map[string]any)
 					if !ok {
@@ -498,6 +505,9 @@ func recordToolCallEntries(record roomagent.RuntimeHistoryRecord) ([]recordToolC
 		}
 	}
 
+	if record.Category != "tool_call" && record.Category != "tool_result" {
+		return nil, false
+	}
 	callID := record.ToolCallID
 	if callID == "" && native != nil {
 		callID, _ = native["tool_call_id"].(string)
@@ -512,6 +522,7 @@ func correlatedActivityIDsForRecord(
 	record roomagent.RuntimeHistoryRecord,
 	callActivityIDs map[string][]string,
 	callOccurrence map[string]int,
+	activeCallActivity map[string]string,
 	resultOccurrence map[string]int,
 ) (string, []httpapi.MessageActivityCallActivityId) {
 	if len(callActivityIDs) == 0 {
@@ -521,27 +532,39 @@ func correlatedActivityIDsForRecord(
 	if len(entries) == 0 {
 		return "", nil
 	}
-	correlations := make([]httpapi.MessageActivityCallActivityId, 0, len(entries))
+	correlations := make([]httpapi.MessageActivityCallActivityId, 0, min(len(entries), maxMessageActivityCallActivityIDs))
 	for _, entry := range entries {
 		matches := callActivityIDs[entry.callID]
 		if len(matches) == 0 {
 			continue
 		}
-		var index int
+		var actID string
 		if entry.isResult {
-			index = resultOccurrence[entry.callID]
-			resultOccurrence[entry.callID] = index + 1
+			if active, ok := activeCallActivity[entry.callID]; ok {
+				actID = active
+			} else {
+				index := resultOccurrence[entry.callID]
+				resultOccurrence[entry.callID] = index + 1
+				if index >= len(matches) {
+					index = len(matches) - 1
+				}
+				actID = matches[index]
+			}
 		} else {
-			index = callOccurrence[entry.callID]
+			index := callOccurrence[entry.callID]
 			callOccurrence[entry.callID] = index + 1
+			if index >= len(matches) {
+				index = len(matches) - 1
+			}
+			actID = matches[index]
+			activeCallActivity[entry.callID] = actID
 		}
-		if index >= len(matches) {
-			index = len(matches) - 1
+		if len(correlations) < maxMessageActivityCallActivityIDs {
+			correlations = append(correlations, httpapi.MessageActivityCallActivityId{
+				CallId:     entry.callID,
+				ActivityId: actID,
+			})
 		}
-		correlations = append(correlations, httpapi.MessageActivityCallActivityId{
-			CallId:     entry.callID,
-			ActivityId: matches[index],
-		})
 	}
 	if len(correlations) == 0 {
 		return "", nil
@@ -586,9 +609,10 @@ func messageActivityLogFromIdentity(
 		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records)
 	}
 	callOccurrence := map[string]int{}
+	activeCallActivity := map[string]string{}
 	resultOccurrence := map[string]int{}
 	for _, record := range records {
-		activityID, callCorrelations := correlatedActivityIDsForRecord(record, identity.callActivityIDs, callOccurrence, resultOccurrence)
+		activityID, callCorrelations := correlatedActivityIDsForRecord(record, identity.callActivityIDs, callOccurrence, activeCallActivity, resultOccurrence)
 		model.Records = append(model.Records, messageActivityRecordModel(record, activityID, callCorrelations))
 	}
 	return model
@@ -1133,6 +1157,9 @@ func messageActivityRecordModel(
 		item.ActivityId = stringPointer(activityID)
 	}
 	if len(callActivityIDs) > 0 {
+		if len(callActivityIDs) > maxMessageActivityCallActivityIDs {
+			callActivityIDs = callActivityIDs[:maxMessageActivityCallActivityIDs]
+		}
 		copied := append([]httpapi.MessageActivityCallActivityId(nil), callActivityIDs...)
 		item.CallActivityIds = &copied
 	}

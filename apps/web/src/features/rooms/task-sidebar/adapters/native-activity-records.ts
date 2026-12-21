@@ -434,6 +434,7 @@ export interface IndexedActivityRecord {
 }
 
 interface ToolOccurrence extends IndexedActivityRecord {
+  activityId?: string;
   turn?: string;
   parent?: string | null;
 }
@@ -454,6 +455,7 @@ function toolScope(record: TeamHubMessageActivityRecord) {
           ? `ordinal-${record.ordinal}`
           : `step-${native.step_index}`));
   return {
+    activityId: stringValue(record.activity_id),
     turn:
       stringValue(block?.turn_id) ??
       (rowTurn ? undefined : turn) ??
@@ -470,6 +472,13 @@ function toolScope(record: TeamHubMessageActivityRecord) {
 }
 
 function compatible(left: ToolOccurrence, right: ToolOccurrence) {
+  if (
+    left.activityId &&
+    right.activityId &&
+    left.activityId !== right.activityId
+  ) {
+    return false;
+  }
   return (
     (!left.turn || !right.turn || left.turn === right.turn) &&
     (left.parent === undefined ||
@@ -483,6 +492,7 @@ function sameNativeRecord(
   right: TeamHubMessageActivityRecord,
 ) {
   if (left === right) return true;
+  if (left.activity_id !== right.activity_id) return false;
   if (
     left.tool_name !== right.tool_name ||
     left.native_type !== right.native_type ||
@@ -506,7 +516,12 @@ function uniqueOccurrences(
 ) {
   const unique: ToolOccurrence[] = [];
   for (const entry of entries) {
-    const matches = unique.filter((other) => compatible(other, entry));
+    // Distinct authoritative activity_ids (or authoritative vs unlinked)
+    // represent separate executions and must never collapse as replays (P1-2).
+    const matches = unique.filter(
+      (other) =>
+        other.activityId === entry.activityId && compatible(other, entry),
+    );
     const latest = matches.at(-1);
     const hasInterveningBoundary = (other: ToolOccurrence) =>
       boundaries.some(
@@ -548,11 +563,16 @@ function uniqueOccurrences(
 }
 
 function matchingCall(calls: ToolOccurrence[], result: ToolOccurrence) {
+  // Prefer exact authoritative activity_id correlation; only fall back to
+  // tool_call_id ordering when neither side carries an authoritative activity_id (P1-2).
+  const candidates = result.activityId
+    ? calls.filter((call) => call.activityId === result.activityId)
+    : calls.filter((call) => !call.activityId);
   // Among equally scoped matches use the nearest preceding call, or the
   // first following call when the transcript reports a result out of order.
   let best: ToolOccurrence | undefined;
   let bestScope = -1;
-  for (const call of calls) {
+  for (const call of candidates) {
     if (!compatible(call, result)) continue;
     const scope =
       Number(Boolean(call.turn && result.turn)) +

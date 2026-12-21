@@ -179,6 +179,8 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
               reason: "physical_path",
             },
             { path: "/payload/a~1b/api_key", reason: "secret" },
+            { path: `/${"a".repeat(4_094)}é`, reason: "secret" },
+            { path: `/${"b".repeat(5_000)}`, reason: "secret" },
           ],
         },
       ],
@@ -199,6 +201,15 @@ describe("redactRuntimeHistoryPage (P0-3)", () => {
     expect(paths).toContain("/headers/[REDACTED]");
     expect(paths).toContain("/files/[REDACTED_PATH]");
     expect(paths).toContain("/payload/a~1b/api_key");
+    for (const p of paths) {
+      expect(Buffer.byteLength(p, "utf8")).toBeLessThanOrEqual(4_096);
+    }
+    const multiByteTruncated = paths.find((p) => p.startsWith("/aaaa"));
+    expect(multiByteTruncated).toBeDefined();
+    expect(Buffer.byteLength(multiByteTruncated!, "utf8")).toBe(4_095);
+    const asciiTruncated = paths.find((p) => p.startsWith("/bbbb"));
+    expect(asciiTruncated).toBeDefined();
+    expect(Buffer.byteLength(asciiTruncated!, "utf8")).toBe(4_096);
   });
 
   it("scans 64 KiB deeply nested arrays linearly without O(n^2) copying or leakage (P1-4)", () => {

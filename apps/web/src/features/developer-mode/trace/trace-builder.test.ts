@@ -1478,4 +1478,275 @@ describe("trace-builder", () => {
     expect(serialized).not.toContain("th_svc_inner9");
     expect(serialized).not.toContain("val9");
   });
+
+  it("produces exactly 3 spans for 3 cross-operation reused call_id invocations interleaved with provider_event (P1-1)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-p1-1-codex",
+      roomId: "room-1",
+      agentName: "Codex",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-op-a",
+            kind: "tool",
+            title: "Call A",
+          },
+        },
+        {
+          event_ordinal: "2",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "activity-op-a",
+            kind: "tool",
+            title: "Call A",
+            outcome: "completed",
+          },
+        },
+        {
+          event_ordinal: "3",
+          created_at: new Date(start + 300).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-op-b",
+            kind: "tool",
+            title: "Call B",
+          },
+        },
+        {
+          event_ordinal: "4",
+          created_at: new Date(start + 400).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "activity-op-b",
+            kind: "tool",
+            title: "Call B",
+            outcome: "completed",
+          },
+        },
+        {
+          event_ordinal: "5",
+          created_at: new Date(start + 500).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-op-c",
+            kind: "tool",
+            title: "Call C",
+          },
+        },
+        {
+          event_ordinal: "6",
+          created_at: new Date(start + 600).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "activity-op-c",
+            kind: "tool",
+            title: "Call C",
+            outcome: "completed",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "shared-call",
+            activity_id: "activity-op-a",
+            tool_name: "exec_command",
+            native_record: { payload: { arguments: '{"cmd":"a"}' } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 150).toISOString(),
+            category: "provider_event",
+            native_type: "event_msg",
+            tool_call_id: "shared-call",
+            native_record: { payload: { type: "exec_command_end" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 3,
+            timestamp: new Date(start + 300).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "shared-call",
+            activity_id: "activity-op-b",
+            tool_name: "exec_command",
+            native_record: { payload: { arguments: '{"cmd":"b"}' } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 4,
+            timestamp: new Date(start + 400).toISOString(),
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "shared-call",
+            activity_id: "activity-op-b",
+            tool_name: "exec_command",
+            native_record: { payload: { exit_code: 0, output: "ok-b" } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 5,
+            timestamp: new Date(start + 500).toISOString(),
+            category: "tool_call",
+            native_type: "function_call",
+            tool_call_id: "shared-call",
+            activity_id: "activity-op-c",
+            tool_name: "exec_command",
+            native_record: { payload: { arguments: '{"cmd":"c"}' } },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 6,
+            timestamp: new Date(start + 600).toISOString(),
+            category: "tool_result",
+            native_type: "function_call_output",
+            tool_call_id: "shared-call",
+            activity_id: "activity-op-c",
+            tool_name: "exec_command",
+            native_record: { payload: { exit_code: 0, output: "ok-c" } },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(3);
+    expect(toolSpans.map((s) => s.metadata?.activityId)).toEqual([
+      "activity-op-a",
+      "activity-op-b",
+      "activity-op-c",
+    ]);
+    expect(trace.totals.toolCount).toBe(3);
+  });
+
+  it("preserves failed first call and succeeded identical-input retry by distinct authoritative activity_id (P1-2)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-p1-2-retry",
+      roomId: "room-1",
+      agentName: "Codex",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-attempt-1",
+            kind: "tool",
+            title: "exec_command",
+          },
+        },
+        {
+          event_ordinal: "2",
+          created_at: new Date(start + 250).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "activity-attempt-1",
+            kind: "tool",
+            title: "exec_command",
+            outcome: "failed",
+          },
+        },
+        {
+          event_ordinal: "3",
+          created_at: new Date(start + 400).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-attempt-2",
+            kind: "tool",
+            title: "exec_command",
+          },
+        },
+        {
+          event_ordinal: "4",
+          created_at: new Date(start + 550).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: "activity-attempt-2",
+            kind: "tool",
+            title: "exec_command",
+            outcome: "completed",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "shared-retry",
+            activity_id: "activity-attempt-1",
+            tool_name: "exec_command",
+            native_record: {
+              payload: { name: "exec_command", arguments: '{"cmd":"check"}' },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            timestamp: new Date(start + 400).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "shared-retry",
+            activity_id: "activity-attempt-2",
+            tool_name: "exec_command",
+            native_record: {
+              payload: { name: "exec_command", arguments: '{"cmd":"check"}' },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 3,
+            timestamp: new Date(start + 550).toISOString(),
+            category: "tool_result",
+            native_type: "response_item.function_call_output",
+            tool_call_id: "shared-retry",
+            activity_id: "activity-attempt-2",
+            tool_name: "exec_command",
+            native_record: {
+              payload: { exit_code: 0, output: "check passed" },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(2);
+    expect(toolSpans[0]?.metadata?.activityId).toBe("activity-attempt-1");
+    expect(toolSpans[0]?.status).toBe("error");
+    expect(toolSpans[0]?.outputPreview).toBeUndefined();
+    expect(toolSpans[1]?.metadata?.activityId).toBe("activity-attempt-2");
+    expect(toolSpans[1]?.status).toBe("ok");
+    expect(trace.totals.toolCount).toBe(2);
+    expect(trace.totals.toolErrorCount).toBe(1);
+  });
 });

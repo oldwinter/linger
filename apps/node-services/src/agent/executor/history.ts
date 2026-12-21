@@ -769,4 +769,22 @@ const normalizeFieldName = (key: string): string =>
 const escapeJsonPointer = (value: string): string =>
   value.replaceAll("~", "~0").replaceAll("/", "~1");
 
-const manifestPath = (value: string): string => value.slice(0, 4_096);
+const MAX_MANIFEST_PATH_BYTES = 4_096;
+
+const truncateUtf8Bytes = (value: string, maxBytes: number): string => {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  let bytes = 0;
+  let end = 0;
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return value.slice(0, end);
+};
+
+const manifestPath = (value: string): string =>
+  truncateUtf8Bytes(value, MAX_MANIFEST_PATH_BYTES);

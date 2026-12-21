@@ -824,6 +824,127 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 			t.Fatalf("expected non-secret nested JSON field preserved: %s", gotBroken)
 		}
 	})
+
+	t.Run("does not let provider_event advance reused call_id queue and pairs results to active call (P1-1)", func(t *testing.T) {
+		hashOp := func(opID, rawCallID string) string {
+			localDigest := sha256.Sum256([]byte(opID + "\x00" + rawCallID))
+			return "activity-" + hex.EncodeToString(localDigest[:16])
+		}
+		actA := hashOp("op-1", "shared-call")
+		actB := hashOp("op-2", "shared-call")
+		actC := hashOp("op-3", "shared-call")
+
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-call"},
+					{Ordinal: 2, TurnID: "turn-1", Category: "provider_event", ToolCallID: "shared-call"},
+					{Ordinal: 3, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-call"},
+					{Ordinal: 4, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-call"},
+					{Ordinal: 5, TurnID: "turn-1", Category: "provider_event", ToolCallID: "shared-call"},
+					{Ordinal: 6, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-call"},
+					{Ordinal: 7, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-call"},
+				},
+			},
+		}}
+		ordinals := map[string]int64{actA: 10, actB: 20, actC: 30}
+		identity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-1", "op-2", "op-3"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-provider-event")
+		if len(out.Records) != 7 {
+			t.Fatalf("expected 7 records, got %d", len(out.Records))
+		}
+		// 3 calls strictly bind A / B / C; provider_events carry nil ActivityId;
+		// call 2's tool_result (after call 1 had no native result) binds B, not A.
+		if out.Records[0].ActivityId == nil || *out.Records[0].ActivityId != actA {
+			t.Fatalf("call 1 bound %v, want %s", out.Records[0].ActivityId, actA)
+		}
+		if out.Records[1].ActivityId != nil {
+			t.Fatalf("provider_event 1 must not receive/consume ActivityId, got %v", *out.Records[1].ActivityId)
+		}
+		if out.Records[2].ActivityId == nil || *out.Records[2].ActivityId != actB {
+			t.Fatalf("call 2 bound %v, want %s", out.Records[2].ActivityId, actB)
+		}
+		if out.Records[3].ActivityId == nil || *out.Records[3].ActivityId != actB {
+			t.Fatalf("call 2 tool_result bound %v, want active call %s", out.Records[3].ActivityId, actB)
+		}
+		if out.Records[4].ActivityId != nil {
+			t.Fatalf("provider_event 2 must not receive/consume ActivityId, got %v", *out.Records[4].ActivityId)
+		}
+		if out.Records[5].ActivityId == nil || *out.Records[5].ActivityId != actC {
+			t.Fatalf("call 3 bound %v, want %s", out.Records[5].ActivityId, actC)
+		}
+		if out.Records[6].ActivityId == nil || *out.Records[6].ActivityId != actC {
+			t.Fatalf("call 3 tool_result bound %v, want %s", out.Records[6].ActivityId, actC)
+		}
+	})
+
+	t.Run("caps serialized call_activity_ids at OpenAPI maxItems 256 (P1-3)", func(t *testing.T) {
+		const totalCalls = 270
+		toolCalls := make([]any, 0, totalCalls)
+		ordinals := make(map[string]int64, totalCalls)
+		for i := 0; i < totalCalls; i++ {
+			cid := fmt.Sprintf("agy_bulk_%03d", i)
+			actID := hashActivity("op-bulk", "antigravity-call-", cid)
+			ordinals[actID] = int64(i + 1)
+			toolCalls = append(toolCalls, map[string]any{"id": cid, "name": "view_file"})
+		}
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "antigravity",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal:    1,
+						TurnID:     "step-bulk",
+						Category:   "tool_call",
+						ToolCallID: "agy_bulk_000",
+						NativeRecord: map[string]any{
+							"type":       "PLANNER_RESPONSE",
+							"tool_calls": toolCalls,
+						},
+					},
+				},
+			},
+		}}
+		identity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"step-bulk"},
+			[]string{"op-bulk"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-bulk")
+		if len(out.Records) != 1 || out.Records[0].CallActivityIds == nil {
+			t.Fatalf("expected CallActivityIds on compound record, got %+v", out.Records)
+		}
+		if gotLen := len(*out.Records[0].CallActivityIds); gotLen != 256 {
+			t.Fatalf("len(CallActivityIds) = %d, want exact OpenAPI maxItems cap 256", gotLen)
+		}
+	})
 }
 
 type messageActivityInspectorStub struct {
