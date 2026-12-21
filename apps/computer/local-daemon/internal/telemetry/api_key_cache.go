@@ -152,10 +152,7 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		if !ok || !rec.valid {
 			continue
 		}
-		fileBase := strings.TrimSuffix(name, ".json")
-		matched := rec.id == modelID || fileBase == sanitizedTarget ||
-			(rec.normalizedURL != "" && normalizedTarget != "" && rec.normalizedURL == normalizedTarget)
-		if !matched {
+		if !matchesLoopbackKeyTarget(rec.id, rec.normalizedURL, strings.TrimSuffix(name, ".json"), modelID, sanitizedTarget, normalizedTarget) {
 			continue
 		}
 		if rec.deployDir == "" {
@@ -169,6 +166,19 @@ func (k *loopbackAPIKeyCache) lookup(stateDir, modelID, baseURL string) string {
 		}
 	}
 	return ""
+}
+
+// matchesLoopbackKeyTarget binds key lookup to the normalized endpoint URL
+// whenever both sides specify an endpoint, preventing a stale snapshot for an
+// old port from picking up a redeployed model's new port API key.
+func matchesLoopbackKeyTarget(
+	entryID, entryNormalizedURL, fileBase, modelID, sanitizedTarget, normalizedTarget string,
+) bool {
+	if normalizedTarget != "" && entryNormalizedURL != "" {
+		return entryNormalizedURL == normalizedTarget
+	}
+	return (entryID != "" && entryID == modelID) ||
+		(fileBase != "" && fileBase == sanitizedTarget)
 }
 
 func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normalizedTarget string) string {
@@ -217,9 +227,7 @@ func (k *loopbackAPIKeyCache) lookupRuntimeIndexLocked(stateDir, modelID, normal
 		k.runtimeIndexModels = entries
 	}
 	for _, entry := range k.runtimeIndexModels {
-		matched := (entry.id != "" && entry.id == modelID) ||
-			(entry.normalizedURL != "" && normalizedTarget != "" && entry.normalizedURL == normalizedTarget)
-		if !matched {
+		if !matchesLoopbackKeyTarget(entry.id, entry.normalizedURL, "", modelID, "", normalizedTarget) {
 			continue
 		}
 		if key := k.loadKeyFileLocked(entry.apiKeyFile); key != "" {

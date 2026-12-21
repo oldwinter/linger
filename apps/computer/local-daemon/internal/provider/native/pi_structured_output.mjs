@@ -32,10 +32,36 @@ export default function registerStructuredOutputExtension(pi) {
       ...(typeof temperature === "number" && Number.isFinite(temperature)
         ? { temperature }
         : {}),
-      ...(typeof maxTokens === "number" && maxTokens > 0
-        ? { max_tokens: maxTokens }
-        : {}),
     };
+    // Emit only a single token-cap field (matching whichever key the provider
+    // payload already uses) and never raise an existing lower ceiling.
+    if (
+      typeof maxTokens === "number" &&
+      Number.isFinite(maxTokens) &&
+      maxTokens > 0
+    ) {
+      const cap = Math.trunc(maxTokens);
+      const existingCompletion =
+        typeof nextPayload.max_completion_tokens === "number" &&
+        Number.isFinite(nextPayload.max_completion_tokens) &&
+        nextPayload.max_completion_tokens > 0
+          ? Math.trunc(nextPayload.max_completion_tokens)
+          : undefined;
+      const existingMax =
+        typeof nextPayload.max_tokens === "number" &&
+        Number.isFinite(nextPayload.max_tokens) &&
+        nextPayload.max_tokens > 0
+          ? Math.trunc(nextPayload.max_tokens)
+          : undefined;
+      if (existingCompletion !== undefined) {
+        nextPayload.max_completion_tokens = Math.min(existingCompletion, cap);
+        delete nextPayload.max_tokens;
+      } else {
+        nextPayload.max_tokens =
+          existingMax !== undefined ? Math.min(existingMax, cap) : cap;
+        delete nextPayload.max_completion_tokens;
+      }
+    }
     if (disableThinking === true) {
       const existingKwargs =
         nextPayload.chat_template_kwargs &&

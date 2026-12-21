@@ -54,6 +54,17 @@ type ModelResponded = Extract<
   { type: "model.responded" }
 >;
 
+interface PlannedReservedOperation {
+  readonly connection: ConnectedRunner;
+  readonly desiredRunner: ReturnType<
+    ReturnType<RunnerGatewayControllers["lifecycle"]>["desiredAssertOperation"]
+  >;
+  readonly resolvedTarget: RunnerOperationTarget;
+  readonly effectiveRegistrationId: string;
+  readonly endpoint: ModelEndpoint;
+  readonly logOverride?: () => void;
+}
+
 /** Runtime failure codes that mean the model endpoint refused the work. */
 const OVERLOAD_FAILURES = new Set(["rate_limited", "model_service_error"]);
 
@@ -214,77 +225,75 @@ export class RunnerOperations {
         target.onQueueWait,
       ));
     try {
-      // Holding this Context excludes a second Operation in the same session.
-      const runtimeCatalog = this.owners
-        .preparation()
-        .runtimeModelsForComputer(target.runnerId);
-      const effectiveQueueRuntimeType =
-        target.runtimeOverride ?? target.request.runtime.type;
-      const queuedOverrideModel = target.modelOverride
-        ? findRuntimeModelOverride(
-            runtimeCatalog,
-            effectiveQueueRuntimeType,
-            target.modelOverride,
-          )
-        : undefined;
-      const endpoint = resolveQueueEndpoint(
-        target.runnerId,
-        effectiveQueueRuntimeType,
-        queuedOverrideModel?.id ??
-          (target.runtimeOverride &&
-          target.runtimeOverride !== target.request.runtime.type
-            ? undefined
-            : target.request.runtime.model),
-        runtimeCatalog,
-      );
-      const lease = await this.owners.queue().acquire(
-        endpoint,
-        {
-          priority,
-          kind: target.runKind ?? "chat",
-          key: target.request.run_context.execution_run_ref,
-          botId: target.agentId,
-          affinity: JSON.stringify([
-            "run",
-            target.tenantId,
-            target.agentId,
-            target.executionContextKey,
-            target.request.session.sessionId ?? target.request.session.threadId,
-          ]),
-        },
-        waitSignal,
-        target.onQueueWait,
-      );
-      try {
-        if (target.beforeYieldResume) await target.beforeYieldResume();
-        waitSignal.throwIfAborted();
-        const reservation = this.#capacityReservations.get(permit.id);
-        if (
-          !reservation ||
-          // The retry may have waited for fresh capacity on a replacement.
-          (recoveryEpoch !== undefined &&
-            reservation.connection.connectionEpoch !== recoveryEpoch) ||
-          reservation.operationId ||
-          reservation.target.runnerId !== target.runnerId ||
-          reservation.target.agentId !== target.agentId ||
-          reservation.target.executionContextKey !==
-            target.executionContextKey ||
-          reservation.connection !==
-            this.owners.connections().getConnection(target.runnerId)
-        ) {
-          throw new RunnerGatewayError(
-            "Operation capacity reservation is no longer valid",
-          );
-        }
-        return await this.#startReservedOperation(
-          { ...target, priority },
-          permit.id,
-          lease,
+      // Resolve effective target runtime, model, and queue endpoint BEFORE
+      // acquiring a slot (handling unnamed overrides and unavailable overrides
+      // cleanly), then re-verify after waiting and re-enqueue if the resolved
+      // endpoint changed while queued.
+      let endpoint = this.#resolveInitialOperationEndpoint(target);
+      const maxSlotReacquires = 2;
+      for (let slotAttempt = 0; ; slotAttempt += 1) {
+        const lease = await this.owners.queue().acquire(
           endpoint,
+          {
+            priority,
+            kind: target.runKind ?? "chat",
+            key: target.request.run_context.execution_run_ref,
+            botId: target.agentId,
+            affinity: JSON.stringify([
+              "run",
+              target.tenantId,
+              target.agentId,
+              target.executionContextKey,
+              target.request.session.sessionId ??
+                target.request.session.threadId,
+            ]),
+          },
+          waitSignal,
+          target.onQueueWait,
         );
-      } catch (error) {
-        lease.release({ outcome: "not_sent" });
-        throw error;
+        try {
+          if (target.beforeYieldResume) await target.beforeYieldResume();
+          waitSignal.throwIfAborted();
+          const reservation = this.#capacityReservations.get(permit.id);
+          if (
+            !reservation ||
+            // The retry may have waited for fresh capacity on a replacement.
+            (recoveryEpoch !== undefined &&
+              reservation.connection.connectionEpoch !== recoveryEpoch) ||
+            reservation.operationId ||
+            reservation.target.runnerId !== target.runnerId ||
+            reservation.target.agentId !== target.agentId ||
+            reservation.target.executionContextKey !==
+              target.executionContextKey ||
+            reservation.connection !==
+              this.owners.connections().getConnection(target.runnerId)
+          ) {
+            throw new RunnerGatewayError(
+              "Operation capacity reservation is no longer valid",
+            );
+          }
+          const planned = this.#planReservedOperation(
+            { ...target, priority },
+            reservation.connection,
+          );
+          if (
+            slotAttempt < maxSlotReacquires - 1 &&
+            !sameModelEndpoint(planned.endpoint, endpoint)
+          ) {
+            lease.release({ outcome: "not_sent" });
+            endpoint = planned.endpoint;
+            continue;
+          }
+          return await this.#startReservedOperation(
+            planned,
+            permit.id,
+            lease,
+            endpoint,
+          );
+        } catch (error) {
+          lease.release({ outcome: "not_sent" });
+          throw error;
+        }
       }
     } finally {
       permit.release();
@@ -341,19 +350,71 @@ export class RunnerOperations {
     return undefined;
   }
 
-  /**
-   * Admits an Operation on the Computer's current connection. Admission needs
-   * the ready Agent Runner of the placement TeamHub's registration row named
-   * for this Run: the Runner's revision and the connection epoch fence the
-   * Operation on the Computer, so a Runner or connection replaced later ends
-   * it there.
-   */
-  async #startReservedOperation(
+  #resolveInitialOperationEndpoint(
     target: RunnerOperationTarget,
-    capacityPermitId: string,
-    lease: ModelLease,
-    leaseEndpoint: ModelEndpoint,
-  ): Promise<RunnerOperation> {
+  ): ModelEndpoint {
+    const runtimeCatalog = this.owners
+      .preparation()
+      .runtimeModelsForComputer(target.runnerId);
+    const connection = this.owners.connections().getConnection(target.runnerId);
+    const overrideRuntime = target.runtimeOverride;
+    if (
+      overrideRuntime !== undefined &&
+      overrideRuntime !== target.request.runtime.type
+    ) {
+      const overrideReady = Boolean(
+        connection &&
+        isServingConnection(connection) &&
+        connection.hello.runtime_diagnostics.some(
+          ({ type, status }) => type === overrideRuntime && status === "ready",
+        ),
+      );
+      const overrideModel = target.modelOverride?.trim()
+        ? findRuntimeModelOverride(
+            runtimeCatalog,
+            overrideRuntime,
+            target.modelOverride,
+          )
+        : (runtimeCatalog[overrideRuntime]?.find((entry) => entry.isDefault) ??
+          runtimeCatalog[overrideRuntime]?.[0]);
+      if (overrideReady && overrideModel) {
+        return resolveQueueEndpoint(
+          target.runnerId,
+          overrideRuntime,
+          overrideModel.id,
+          runtimeCatalog,
+        );
+      }
+      // Override unavailable -> queue on the actual primary runtime endpoint.
+      return resolveQueueEndpoint(
+        target.runnerId,
+        target.request.runtime.type,
+        target.request.runtime.model,
+        runtimeCatalog,
+      );
+    }
+    const sameRuntimeOverrideModel = target.modelOverride?.trim()
+      ? findRuntimeModelOverride(
+          runtimeCatalog,
+          target.request.runtime.type,
+          target.modelOverride,
+        )
+      : undefined;
+    return resolveQueueEndpoint(
+      target.runnerId,
+      target.request.runtime.type,
+      sameRuntimeOverrideModel?.id ?? target.request.runtime.model,
+      runtimeCatalog,
+    );
+  }
+
+  #planReservedOperation(
+    target: RunnerOperationTarget,
+    connection: ConnectedRunner,
+  ): PlannedReservedOperation {
+    if (!isServingConnection(connection)) {
+      throw new RunnerGatewayError(`Runner "${target.runnerId}" is not ready`);
+    }
     const model = this.owners
       .preparation()
       .requireEligibleRunner(target, target.request.runtime);
@@ -368,28 +429,22 @@ export class RunnerOperations {
       },
       model,
     );
-    let resolvedTarget = baseResolvedTarget;
-    let effectiveRegistrationId = desiredRunner.registrationId;
-    const connection = this.owners
-      .connections()
-      .getConnection(resolvedTarget.runnerId);
-    if (!isServingConnection(connection)) {
-      throw new RunnerGatewayError(
-        `Runner "${resolvedTarget.runnerId}" is not ready`,
-      );
-    }
-    const ownerActorId = resolvedTarget.ownerActorId;
+    const ownerActorId = baseResolvedTarget.ownerActorId;
     if (!ownerActorId) {
       throw new RunnerGatewayError("Operation target lacks the Computer owner");
     }
+    const runtimeCatalog = this.owners
+      .preparation()
+      .runtimeModelsForComputer(target.runnerId);
+    let resolvedTarget = baseResolvedTarget;
+    let effectiveRegistrationId = desiredRunner.registrationId;
+    let logOverride: (() => void) | undefined;
+
     const overrideRuntime = target.runtimeOverride;
     if (
       overrideRuntime !== undefined &&
       overrideRuntime !== target.request.runtime.type
     ) {
-      const runtimeCatalog = this.owners
-        .preparation()
-        .runtimeModelsForComputer(target.runnerId);
       const overrideReady = connection.hello.runtime_diagnostics.some(
         ({ type, status }) => type === overrideRuntime && status === "ready",
       );
@@ -427,32 +482,35 @@ export class RunnerOperations {
           },
           overrideRuntime,
         );
-        logAgentEvent("info", "runner.operation.runtime_override_applied", {
-          runnerId: target.runnerId,
-          agentId: target.agentId,
-          runId: target.request.run_context.execution_run_ref,
-          primaryRuntimeType: target.request.runtime.type,
-          overrideRuntimeType: overrideRuntime,
-          requestedModelOverride: target.modelOverride ?? null,
-          resolvedModel:
-            resolvedTarget.request.runtime.model ?? overrideModel.id,
-        });
+        logOverride = () =>
+          logAgentEvent("info", "runner.operation.runtime_override_applied", {
+            runnerId: target.runnerId,
+            agentId: target.agentId,
+            runId: target.request.run_context.execution_run_ref,
+            primaryRuntimeType: target.request.runtime.type,
+            overrideRuntimeType: overrideRuntime,
+            requestedModelOverride: target.modelOverride ?? null,
+            resolvedModel:
+              resolvedTarget.request.runtime.model ?? overrideModel.id,
+          });
       } else {
-        logAgentEvent("warn", "runner.operation.runtime_override_unavailable", {
-          runnerId: target.runnerId,
-          agentId: target.agentId,
-          runId: target.request.run_context.execution_run_ref,
-          primaryRuntimeType: target.request.runtime.type,
-          overrideRuntimeType: overrideRuntime,
-          overrideReady,
-          requestedModelOverride: target.modelOverride ?? null,
-          fallbackModel: baseResolvedTarget.request.runtime.model,
-        });
+        logOverride = () =>
+          logAgentEvent(
+            "warn",
+            "runner.operation.runtime_override_unavailable",
+            {
+              runnerId: target.runnerId,
+              agentId: target.agentId,
+              runId: target.request.run_context.execution_run_ref,
+              primaryRuntimeType: target.request.runtime.type,
+              overrideRuntimeType: overrideRuntime,
+              overrideReady,
+              requestedModelOverride: target.modelOverride ?? null,
+              fallbackModel: baseResolvedTarget.request.runtime.model,
+            },
+          );
       }
     } else if (target.modelOverride && target.modelOverride.trim().length > 0) {
-      const runtimeCatalog = this.owners
-        .preparation()
-        .runtimeModelsForComputer(target.runnerId);
       const overrideModel = findRuntimeModelOverride(
         runtimeCatalog,
         target.request.runtime.type,
@@ -472,29 +530,103 @@ export class RunnerOperations {
             }
           : target;
         resolvedTarget = resolveOperationModel(modelTarget, overrideModel);
-        logAgentEvent("info", "runner.operation.model_override_applied", {
-          runnerId: target.runnerId,
-          agentId: target.agentId,
-          runId: target.request.run_context.execution_run_ref,
-          runtimeType: target.request.runtime.type,
-          primaryModel: baseResolvedTarget.request.runtime.model,
-          requestedModelOverride: target.modelOverride,
-          resolvedModel:
-            resolvedTarget.request.runtime.model ?? overrideModel.id,
-        });
+        logOverride = () =>
+          logAgentEvent("info", "runner.operation.model_override_applied", {
+            runnerId: target.runnerId,
+            agentId: target.agentId,
+            runId: target.request.run_context.execution_run_ref,
+            runtimeType: target.request.runtime.type,
+            primaryModel: baseResolvedTarget.request.runtime.model,
+            requestedModelOverride: target.modelOverride,
+            resolvedModel:
+              resolvedTarget.request.runtime.model ?? overrideModel.id,
+          });
       } else {
-        logAgentEvent("warn", "runner.operation.model_override_unavailable", {
-          runnerId: target.runnerId,
-          agentId: target.agentId,
-          runId: target.request.run_context.execution_run_ref,
-          runtimeType: target.request.runtime.type,
-          requestedModelOverride: target.modelOverride,
-          fallbackModel: baseResolvedTarget.request.runtime.model,
-          offeredModelCount: (runtimeCatalog[target.request.runtime.type] ?? [])
-            .length,
-        });
+        // Preserve independent reasoning_effort override even when modelOverride
+        // was unavailable and fell back to the primary model.
+        if (target.reasoningEffortOverride) {
+          resolvedTarget = resolveOperationModel(
+            {
+              ...target,
+              request: {
+                ...target.request,
+                runtime: {
+                  ...target.request.runtime,
+                  reasoning_effort: target.reasoningEffortOverride,
+                },
+              },
+            },
+            model,
+          );
+        }
+        logOverride = () =>
+          logAgentEvent("warn", "runner.operation.model_override_unavailable", {
+            runnerId: target.runnerId,
+            agentId: target.agentId,
+            runId: target.request.run_context.execution_run_ref,
+            runtimeType: target.request.runtime.type,
+            requestedModelOverride: target.modelOverride,
+            fallbackModel: baseResolvedTarget.request.runtime.model,
+            offeredModelCount: (
+              runtimeCatalog[target.request.runtime.type] ?? []
+            ).length,
+          });
       }
+    } else if (target.reasoningEffortOverride) {
+      // Same-runtime, same-model effort-only override (e.g. Look Around
+      // setting reasoning_effort="none" without changing the model).
+      resolvedTarget = resolveOperationModel(
+        {
+          ...target,
+          request: {
+            ...target.request,
+            runtime: {
+              ...target.request.runtime,
+              reasoning_effort: target.reasoningEffortOverride,
+            },
+          },
+        },
+        model,
+      );
     }
+
+    const endpoint = resolveQueueEndpoint(
+      resolvedTarget.runnerId,
+      resolvedTarget.request.runtime.type,
+      resolvedTarget.request.runtime.model,
+      runtimeCatalog,
+    );
+    return {
+      connection,
+      desiredRunner,
+      resolvedTarget,
+      effectiveRegistrationId,
+      endpoint,
+      ...(logOverride ? { logOverride } : {}),
+    };
+  }
+
+  /**
+   * Admits an Operation on the Computer's current connection. Admission needs
+   * the ready Agent Runner of the placement TeamHub's registration row named
+   * for this Run: the Runner's revision and the connection epoch fence the
+   * Operation on the Computer, so a Runner or connection replaced later ends
+   * it there.
+   */
+  async #startReservedOperation(
+    planned: PlannedReservedOperation,
+    capacityPermitId: string,
+    lease: ModelLease,
+    leaseEndpoint: ModelEndpoint,
+  ): Promise<RunnerOperation> {
+    const {
+      connection,
+      desiredRunner,
+      resolvedTarget,
+      effectiveRegistrationId,
+      logOverride,
+    } = planned;
+    logOverride?.();
     const reservation = this.#capacityReservations.get(capacityPermitId);
     if (!reservation)
       throw new RunnerGatewayError(

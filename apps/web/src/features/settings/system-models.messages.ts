@@ -4,11 +4,17 @@ export const systemModelsMessages = defineMessages("systemModels", {
   title: "Background models",
   description:
     "View and configure which Computer, Runtime, and model each built-in background task uses. By default every task follows Another Me; set a custom route to isolate quota or queues.",
+  descriptionSimple:
+    "View and choose which computer and AI model each built-in background task uses. By default every task follows Another Me.",
   defaultTargetHeading: "Default target (Another Me)",
   defaultTargetNotPlaced:
     "Another Me is not placed on a Computer yet. Connect a Computer with a ready Runtime to enable background tasks.",
+  defaultTargetNotPlacedSimple:
+    "Another Me is not connected to a computer yet. Connect a computer with a ready AI service to enable background tasks.",
   defaultTargetHint:
     "Tasks set to Follow Another Me automatically inherit changes made to Another Me's Runtime or model.",
+  defaultTargetHintSimple:
+    "Tasks set to Follow Another Me automatically update whenever Another Me's AI service or model changes.",
   workloadsHeading: "System & background workers",
   loadError: "Couldn't load background model routes.",
   retryLoad: "Retry",
@@ -61,6 +67,7 @@ export const systemModelsMessages = defineMessages("systemModels", {
   fallbackComputerRemoved:
     "Configured Computer is no longer available; running on Another Me instead.",
   runtimeDefaultModel: "Runtime default",
+  runtimeDefaultModelSimple: "Service default",
   taskDefaultEffort: "Task default",
 
   // Explicit temperature & sampling controls.
@@ -71,9 +78,23 @@ export const systemModelsMessages = defineMessages("systemModels", {
   temperatureSummaryRecommended: "Temp {temp} ({family} recommended)",
   temperatureSummaryGeneric: "Temp {temp} (General default)",
   temperatureSummaryCustom: "Temp {temp} (Custom)",
+  temperatureSummaryUnsupported: "Temp: model default",
   temperatureBadgeRecommended: "{family} recommended",
   temperatureBadgeGeneric: "General default",
   temperatureBadgeCustom: "Custom",
+  temperatureBadgeUnsupported: "Model default",
+  temperatureUnsupportedModel:
+    "This reasoning model uses a fixed sampling temperature. Custom temperature overrides are disabled and will not be sent.",
+  temperatureUnsupportedModelSimple:
+    "This model manages its own temperature automatically, so manual adjustment is turned off.",
+  temperatureUnsupportedRuntime:
+    "This Runtime manages sampling temperature itself and does not accept per-route temperature overrides.",
+  temperatureUnsupportedRuntimeSimple:
+    "This AI service manages temperature automatically, so manual adjustment is turned off.",
+  temperatureUnsupportedLookAround:
+    "Look Around runs as a read-only workspace session and follows the selected model's default temperature.",
+  temperatureUnsupportedLookAroundSimple:
+    "Look Around automatically follows the selected model's default steadiness.",
   temperatureResetAction: "Reset to recommended ({temp})",
   temperatureModelHint:
     "Different local models work best at different temperatures. Current recommendation for {model}: {temp} for background tasks (chat default {chatTemp}).",
@@ -103,18 +124,22 @@ export const systemModelsMessages = defineMessages("systemModels", {
 
   // Parameter size tier labels.
   tierSmallBadge: "{size} · Compact (<=6B)",
-  tierMediumBadge: "{size} · Mid-size (7B-14B)",
+  tierMediumBadge: "{size} · Mid-size (7B-19B)",
   tierLargeBadge: "{size} · Large (>=20B)",
   tierUnknownBadge: "Cloud / custom model",
+  tierUnknownLocalBadge: "Local model (size unknown)",
 
   // Editor controls.
   modeLabel: "Routing mode for {workload}",
   modeFollowAnotherMe: "Follow Another Me",
   modeCustom: "Custom Runtime & model",
+  modeCustomSimple: "Choose model manually",
   computerFieldLabel: "Computer",
   computerLabel: "Computer for {workload}",
   runtimeFieldLabel: "Runtime",
+  runtimeFieldLabelSimple: "AI service",
   runtimeLabel: "Runtime for {workload}",
+  runtimeLabelSimple: "AI service for {workload}",
   modelFieldLabel: "Model",
   modelLabel: "Model for {workload}",
   effortFieldLabel: "Thinking effort",
@@ -143,6 +168,7 @@ export const systemModelsMessages = defineMessages("systemModels", {
   presetBadgeFollowing: "Following Another Me",
   presetComputerLabel: "Computer for token-saving preset",
   presetRuntimeLabel: "Runtime for token-saving preset",
+  presetRuntimeLabelSimple: "AI service for smart local model preset",
   presetModelLabel: "Target model for token-saving preset",
   presetModelFieldLabel: "Target model",
   presetRecommendedBadge: "Recommended",
@@ -151,9 +177,11 @@ export const systemModelsMessages = defineMessages("systemModels", {
   presetStrategySmartSmallDesc:
     "Best for <=6B local models: routes fast, structured checks (triage, permission review, agent working memory) locally with low temperature & thinking off, keeping heavy synthesis (Wiki, Personal Memory, Look Around) on Another Me.",
   presetStrategySmartMediumDesc:
-    "Best for 7B-14B local models: routes lightweight + everyday memory & profile workloads locally, keeping heavy Wiki compilation and Look Around sweeps on Another Me.",
+    "Best for 7B-19B local models: routes lightweight + everyday memory & profile workloads locally, keeping heavy Wiki compilation and Look Around sweeps on Another Me.",
   presetStrategySmartLargeDesc:
     "Large local or cloud target (>=20B): capable of handling all 9 background workloads directly with model-tuned temperature and low thinking.",
+  presetStrategySmartUnknownDesc:
+    "Unknown local model size: conservatively routes fast structured checks (triage, permission review, agent working memory) locally while keeping heavy synthesis on Another Me.",
   presetStrategySmartSimpleDesc:
     "Puts quick background checks on your local model and keeps long summaries on your main assistant for reliable quality.",
   presetStrategyAllTitle: "All local (all 9 tasks)",
@@ -182,6 +210,8 @@ export const systemModelsMessages = defineMessages("systemModels", {
     "Applied smart tiered preset: {routed} local ({target}), {kept} kept on Another Me.",
   presetNoTargetNotice:
     "No eligible target was found. Select a Computer and Runtime, then try again.",
+  presetNoTargetNoticeSimple:
+    "No eligible target was found. Select a computer and AI service, then try again.",
   presetResetNotice: "Reset {count} workloads to follow Another Me.",
   presetApplyFailed:
     "Couldn't apply the token-saving preset. Check the selected Computer and try again.",

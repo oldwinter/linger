@@ -1,16 +1,20 @@
 /**
  * Per-model-family sampling temperature, reasoning effort, output token caps,
- * and parameter-size tiering profiles for background workloads.
+ * capability filtering, and parameter-size tiering profiles for background
+ * workloads.
  *
- * Shared by Node Services (execution defaults) and Web (explicit Settings UI)
- * so the temperature and tiering displayed in Settings always match runtime
- * behavior.
+ * Shared by Node Services (execution defaults & capability filtering) and Web
+ * (explicit Settings UI) so the temperature, supported controls, and tiering
+ * displayed in Settings always match runtime behavior.
  */
+
+import { managedPiModelSource } from "./local-pi-model.js";
 
 export type ModelSamplingFamilyId =
   | "spark"
   | "qwen_thinking"
   | "deepseek_r1"
+  | "deepseek_instruct"
   | "gemma"
   | "llama"
   | "mistral"
@@ -50,6 +54,11 @@ export type SamplingRationaleCode =
   | "thinking_balanced"
   | "generic_default";
 
+export type TemperatureUnsupportedReason =
+  | "runtime_fixed_temperature"
+  | "model_fixed_temperature"
+  | "session_fixed_temperature";
+
 export interface ModelSamplingProfile {
   readonly familyId: ModelSamplingFamilyId;
   readonly familyLabel: string;
@@ -63,6 +72,15 @@ export interface ModelSamplingProfile {
   readonly parameterBillions?: number;
   readonly parameterTier: ModelParameterTier;
   readonly rationaleCode: SamplingRationaleCode;
+}
+
+export interface ModelSamplingCapabilities {
+  readonly isLocalModel: boolean;
+  readonly supportsTemperature: boolean;
+  readonly temperatureUnsupportedReason?: TemperatureUnsupportedReason;
+  readonly supportsThinkingNone: boolean;
+  readonly allowedEfforts?: readonly BackgroundReasoningEffort[];
+  readonly profile: ModelSamplingProfile;
 }
 
 export interface EffectiveTemperatureResolution {
@@ -104,7 +122,7 @@ export const SMALL_LOCAL_TIER_WORKLOADS: readonly BackgroundWorkloadKind[] = [
   "agent_memory",
 ] as const;
 
-/** Lightweight + moderate synthesis workloads suitable for 7B-14B local models. */
+/** Lightweight + moderate synthesis workloads suitable for 7B-19B local models. */
 export const MEDIUM_LOCAL_TIER_WORKLOADS: readonly BackgroundWorkloadKind[] = [
   "triage",
   "approval",
@@ -120,6 +138,40 @@ const STRUCTURED_LIGHT_WORKLOADS: ReadonlySet<string> = new Set([
   "agent_memory",
   "routine_default",
 ]);
+
+const CLOUD_PROVIDER_PREFIXES: readonly string[] = [
+  "openai/",
+  "anthropic/",
+  "google/",
+  "gemini/",
+  "openrouter/",
+  "xai/",
+  "groq/",
+  "together/",
+  "fireworks/",
+  "mistral/",
+  "cohere/",
+  "bedrock/",
+  "azure/",
+  "vertex/",
+];
+
+const LOCAL_PROVIDER_PREFIXES: readonly string[] = [
+  "localmodels-library/",
+  "localmodels/",
+  "local/",
+  "ollama/",
+  "lmstudio/",
+  "lm-studio/",
+  "omlx/",
+  "mlx/",
+  "vllm/",
+  "llamacpp/",
+  "llama.cpp/",
+];
+
+const FIXED_TEMPERATURE_REASONING_MODEL_PATTERN =
+  /(?:^|[/:])(?:o1|o3|o4-mini)(?:[-_.\s]|$)/iu;
 
 /** Hard output token ceilings for local Pi background calls so small local
  * models cannot spin to 16K runaway completions. */
@@ -165,7 +217,7 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
   {
     familyId: "deepseek_r1",
     familyLabel: "DeepSeek-R1",
-    pattern: /(?:^|[^a-z0-9])deepseek(?:[-_.\s]?r1|[-_.\s]?v\d|[-_.\s]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])deepseek[-_.\s]?r1(?:[-_.\s]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.5,
     backgroundSynthesisTemperature: 0.6,
@@ -175,9 +227,22 @@ const FAMILY_PROFILE_RULES: readonly FamilyProfileRule[] = [
     rationaleCode: "deepseek_anti_collapse",
   },
   {
+    familyId: "deepseek_instruct",
+    familyLabel: "DeepSeek",
+    pattern:
+      /(?:^|[^a-z0-9])deepseek[-_.\s]?(?:coder|v\d|chat|lite|prover)(?:[-_.\s]|$)/iu,
+    chatDefaultTemperature: 0.7,
+    backgroundStructuredTemperature: 0.2,
+    backgroundSynthesisTemperature: 0.3,
+    supportsDisableThinking: true,
+    recommendedEffortLight: "none",
+    recommendedEffortSynthesis: "none",
+    rationaleCode: "instruct_deterministic",
+  },
+  {
     familyId: "qwen_thinking",
     familyLabel: "Qwen3 / Qwen4",
-    pattern: /(?:^|[^a-z0-9])(?:qwen\s*[34](?:\.\d+)?|qwq)(?:[-_.\s]|$)/iu,
+    pattern: /(?:^|[^a-z0-9])(?:qwen[-_.\s]?[34](?:\.\d+)?|qwq)(?:[-_.\s]|$)/iu,
     chatDefaultTemperature: 0.6,
     backgroundStructuredTemperature: 0.4,
     backgroundSynthesisTemperature: 0.5,
@@ -313,25 +378,79 @@ const GENERIC_DEFAULT_PROFILE: Omit<
   rationaleCode: "generic_default",
 };
 
-/**
- * Extracts total parameter count in billions from a model identifier or display
- * label (for example `Spark-X2.6-4B-Q4_K_M` -> `4`, `Qwen3.8-27B` -> `27`,
- * `Ling-3.0-Tiny` -> `7.9`, `Qwen4-35B-A3B` -> `35`, `E4B` -> `4`).
- */
-export function parseModelParameterBillions(
+function modelNameCandidates(
   modelId?: string,
   modelLabel?: string,
+): readonly string[] {
+  const candidates: string[] = [];
+  const trimmedId = modelId?.trim() ?? "";
+  if (trimmedId) {
+    const slashIdx = trimmedId.lastIndexOf("/");
+    if (slashIdx >= 0 && slashIdx < trimmedId.length - 1) {
+      candidates.push(trimmedId.slice(slashIdx + 1));
+    }
+  }
+  const trimmedLabel = modelLabel?.trim() ?? "";
+  if (trimmedLabel) {
+    candidates.push(trimmedLabel);
+  }
+  if (trimmedId) {
+    candidates.push(trimmedId);
+  }
+  return candidates;
+}
+
+const BARE_FAMILY_PREFIX_PATTERN =
+  /(?:^|[-_/])(?:qwen|llama|gemma|mistral|mixtral|deepseek|phi|glm|spark|ling|lfm|minicpm|nanbeige)$/iu;
+
+function extractParameterBillionsFromSegment(
+  segment: string,
 ): number | undefined {
-  const combined = `${modelId ?? ""} ${modelLabel ?? ""}`.trim();
-  if (!combined) return undefined;
-  // Match explicit `<num>B` tokens (excluding active-MoE `A3B` when a total `<num>B` precedes it).
-  const matches = [
-    ...combined.matchAll(
+  const explicitMatches = [
+    ...segment.matchAll(
       /(?:^|[^a-z0-9])(a|e)?(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])/giu,
     ),
   ];
+
+  // 1. Prefer explicit dot-decimal `<int>.<frac>B` (e.g. `1.7B`, `0.6B`, `6.7B`).
   let fallbackActive: number | undefined;
-  for (const match of matches) {
+  for (const match of explicitMatches) {
+    const prefix = (match[1] ?? "").toLowerCase();
+    const rawStr = match[2] ?? "";
+    if (!rawStr.includes(".")) continue;
+    const raw = Number.parseFloat(rawStr);
+    if (!Number.isFinite(raw) || raw <= 0 || raw > 2000) continue;
+    if (prefix === "a") {
+      if (fallbackActive === undefined) fallbackActive = raw;
+      continue;
+    }
+    return raw;
+  }
+
+  // 2. For sanitized lowercase slugs without dots (e.g. `localmodels-lib-qwen3-1-7b`),
+  // recognize slug-encoded small decimals (`0-6b`, `1-7b`, `2-5b`, `3-8b`) while
+  // never misreading `<family>-<version>-<size>b` (like `qwen-3-4b`) as a decimal.
+  if (!segment.includes(".") && segment === segment.toLowerCase()) {
+    const slugDecimalMatches = [
+      ...segment.matchAll(/(?:^|[-_/])(a|e)?([0-3])[-_]([1-9])b(?=$|[-_/])/giu),
+    ];
+    for (const match of slugDecimalMatches) {
+      const matchIndex = match.index ?? 0;
+      const before = segment.slice(0, matchIndex);
+      if (BARE_FAMILY_PREFIX_PATTERN.test(before)) continue;
+      const prefix = (match[1] ?? "").toLowerCase();
+      const raw = Number.parseFloat(`${match[2]}.${match[3]}`);
+      if (!Number.isFinite(raw) || raw <= 0 || raw > 2000) continue;
+      if (prefix === "a") {
+        if (fallbackActive === undefined) fallbackActive = raw;
+        continue;
+      }
+      return raw;
+    }
+  }
+
+  // 3. Explicit integer `<num>B` tokens (e.g. `4B`, `9B`, `17B`, `27B`, `35B`).
+  for (const match of explicitMatches) {
     const prefix = (match[1] ?? "").toLowerCase();
     const raw = Number.parseFloat(match[2] ?? "");
     if (!Number.isFinite(raw) || raw <= 0 || raw > 2000) continue;
@@ -341,21 +460,39 @@ export function parseModelParameterBillions(
     }
     return raw;
   }
+
   if (fallbackActive !== undefined) return fallbackActive;
-  // Known catalog alias without explicit `B` suffix in ID.
+
+  // Known catalog aliases without explicit `B` suffix in ID.
   if (
     /(?:^|[^a-z0-9])ling[-_.\s]?3(?:\.0)?[-_.\s]?tiny(?:$|[^a-z0-9])/iu.test(
-      combined,
+      segment,
     )
   ) {
     return 7.9;
   }
   if (
-    /(?:^|[^a-z0-9])inkling[-_.\s]?2[-_.\s]?mini(?:$|[^a-z0-9])/iu.test(
-      combined,
-    )
+    /(?:^|[^a-z0-9])inkling[-_.\s]?2[-_.\s]?mini(?:$|[^a-z0-9])/iu.test(segment)
   ) {
     return 26.4;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts total parameter count in billions from a model identifier or display
+ * label (for example `Spark-X2.6-4B-Q4_K_M` -> `4`, `localmodels-lib-qwen3-1-7b/Qwen3-1.7B`
+ * -> `1.7`, `Qwen3.8-27B` -> `27`, `Ling-3.0-Tiny` -> `7.9`, `Qwen4-35B-A3B` -> `35`,
+ * `E4B` -> `4`). Prioritizes the real model name segment and display label over
+ * sanitized provider prefixes.
+ */
+export function parseModelParameterBillions(
+  modelId?: string,
+  modelLabel?: string,
+): number | undefined {
+  for (const candidate of modelNameCandidates(modelId, modelLabel)) {
+    const parsed = extractParameterBillionsFromSegment(candidate);
+    if (parsed !== undefined) return parsed;
   }
   return undefined;
 }
@@ -371,20 +508,96 @@ export function classifyModelParameterTier(
     return "unknown";
   }
   if (parameterBillions <= 6) return "small";
-  if (parameterBillions <= 16) return "medium";
+  if (parameterBillions < 20) return "medium";
   return "large";
+}
+
+/**
+ * Unified local-model target classifier shared between Web Settings UI and
+ * Node Services background model execution so both layers agree on local Pi
+ * engines (managed localmodels library, oMLX, Ollama, LM Studio, local GGUF)
+ * versus cloud/BYOK endpoints.
+ */
+export function isLocalModelTarget(
+  runtimeType: string | undefined,
+  modelId: string | undefined,
+  modelLink?: string,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  if (modelLink === "subscription") return false;
+  const trimmed = modelId?.trim() ?? "";
+  if (!trimmed || trimmed === "__runtime_default__") return false;
+  const source = managedPiModelSource(trimmed);
+  if (source === "byok") return false;
+  if (source === "local") return true;
+  const lower = trimmed.toLowerCase();
+  if (CLOUD_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return false;
+  }
+  if (LOCAL_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return true;
+  }
+  return (
+    /(?:^|[-_/.])(?:omlx|ollama|lmstudio|gguf)(?:$|[-_/.])/iu.test(lower) ||
+    /(?:^|[-_/.])(?:q[2-8]_[0-9a-z_]+|iq[1-4]_[a-z0-9_]+|mxfp4|fp16)(?:$|[-_/.])/iu.test(
+      lower,
+    )
+  );
+}
+
+/**
+ * Returns true for OpenAI fixed-temperature reasoning models (`o1`, `o3`,
+ * `o4-mini`) that reject arbitrary sampling temperature overrides.
+ */
+export function isFixedTemperatureReasoningModel(
+  modelId?: string,
+  modelLabel?: string,
+): boolean {
+  for (const candidate of modelNameCandidates(modelId, modelLabel)) {
+    if (FIXED_TEMPERATURE_REASONING_MODEL_PATTERN.test(candidate)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeAllowedReasoningEfforts(
+  allowedEfforts?: readonly string[],
+): readonly BackgroundReasoningEffort[] | undefined {
+  if (!allowedEfforts || allowedEfforts.length === 0) return undefined;
+  const order: readonly BackgroundReasoningEffort[] = [
+    "none",
+    "low",
+    "medium",
+    "high",
+  ];
+  const present = new Set<BackgroundReasoningEffort>();
+  for (const entry of allowedEfforts) {
+    const normalized = entry.trim().toLowerCase();
+    if (normalized === "off" || normalized === "none") {
+      present.add("none");
+    } else if (
+      normalized === "low" ||
+      normalized === "medium" ||
+      normalized === "high"
+    ) {
+      present.add(normalized);
+    }
+  }
+  if (present.size === 0) return undefined;
+  return order.filter((effort) => present.has(effort));
 }
 
 export function resolveModelSamplingProfile(
   modelId?: string,
   modelLabel?: string,
 ): ModelSamplingProfile {
-  const combined = `${modelId ?? ""} ${modelLabel ?? ""}`.trim();
+  const candidates = modelNameCandidates(modelId, modelLabel);
   const parameterBillions = parseModelParameterBillions(modelId, modelLabel);
   const parameterTier = classifyModelParameterTier(parameterBillions);
-  if (combined) {
+  for (const candidate of candidates) {
     for (const rule of FAMILY_PROFILE_RULES) {
-      if (rule.pattern.test(combined)) {
+      if (rule.pattern.test(candidate)) {
         return {
           familyId: rule.familyId,
           familyLabel: rule.familyLabel,
@@ -406,6 +619,75 @@ export function resolveModelSamplingProfile(
     ...GENERIC_DEFAULT_PROFILE,
     ...(parameterBillions !== undefined ? { parameterBillions } : {}),
     parameterTier,
+  };
+}
+
+/**
+ * Resolves exact sampling and reasoning-off capabilities for a final executing
+ * target (runtime + model + optional workload kind + discovered allowed efforts).
+ */
+export function resolveModelSamplingCapabilities(options: {
+  readonly runtimeType?: string;
+  readonly modelId?: string;
+  readonly modelLabel?: string;
+  readonly modelLink?: string;
+  readonly workloadKind?: string;
+  readonly allowedEfforts?: readonly string[];
+}): ModelSamplingCapabilities {
+  const profile = resolveModelSamplingProfile(
+    options.modelId,
+    options.modelLabel,
+  );
+  const isLocalModel = isLocalModelTarget(
+    options.runtimeType,
+    options.modelId,
+    options.modelLink,
+  );
+  const normalizedAllowed = normalizeAllowedReasoningEfforts(
+    options.allowedEfforts,
+  );
+  const fixedTempModel = isFixedTemperatureReasoningModel(
+    options.modelId,
+    options.modelLabel,
+  );
+
+  let supportsTemperature = true;
+  let temperatureUnsupportedReason: TemperatureUnsupportedReason | undefined;
+  if (options.workloadKind === "look_around") {
+    supportsTemperature = false;
+    temperatureUnsupportedReason = "session_fixed_temperature";
+  } else if (options.runtimeType !== "pi") {
+    supportsTemperature = false;
+    temperatureUnsupportedReason = "runtime_fixed_temperature";
+  } else if (fixedTempModel) {
+    supportsTemperature = false;
+    temperatureUnsupportedReason = "model_fixed_temperature";
+  }
+
+  let supportsThinkingNone: boolean;
+  if (normalizedAllowed !== undefined) {
+    supportsThinkingNone = normalizedAllowed.includes("none");
+  } else if (fixedTempModel) {
+    supportsThinkingNone = false;
+  } else if (options.runtimeType === "pi") {
+    supportsThinkingNone = profile.supportsDisableThinking;
+  } else {
+    // Non-Pi runtimes only disable thinking when their model catalog advertises
+    // "none"/"off" (or Claude's explicit --thinking disabled path).
+    supportsThinkingNone = options.runtimeType === "claude";
+  }
+
+  return {
+    isLocalModel,
+    supportsTemperature,
+    ...(temperatureUnsupportedReason !== undefined
+      ? { temperatureUnsupportedReason }
+      : {}),
+    supportsThinkingNone,
+    ...(normalizedAllowed !== undefined
+      ? { allowedEfforts: normalizedAllowed }
+      : {}),
+    profile,
   };
 }
 
@@ -468,15 +750,11 @@ export function recommendedEffortForWorkload(
   if (desired === "none" && !profile.supportsDisableThinking) {
     desired = "low";
   }
-  if (!allowedEfforts || allowedEfforts.length === 0) {
+  const normalizedAllowed = normalizeAllowedReasoningEfforts(allowedEfforts);
+  if (!normalizedAllowed || normalizedAllowed.length === 0) {
     return desired;
   }
-  const allowed = new Set(
-    allowedEfforts.map((entry) => {
-      const normalized = entry.trim().toLowerCase();
-      return normalized === "off" ? "none" : normalized;
-    }),
-  );
+  const allowed = new Set<BackgroundReasoningEffort>(normalizedAllowed);
   if (allowed.has(desired)) return desired;
   const order: readonly BackgroundReasoningEffort[] = [
     "none",
@@ -514,8 +792,7 @@ export function resolveTieredPresetPlan(options: {
     options.modelLabel,
   );
   const recommendedStrategy: BackgroundPresetStrategy =
-    options.isLocalModel &&
-    (profile.parameterTier === "small" || profile.parameterTier === "medium")
+    options.isLocalModel && profile.parameterTier !== "large"
       ? "smart_tiered"
       : "all_local";
 

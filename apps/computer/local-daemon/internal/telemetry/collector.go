@@ -1092,7 +1092,13 @@ func (c *Collector) sampleInference(
 								c.clearLlamaAuthBackoff(baseURL)
 							}
 						} else {
-							c.recordLlamaAuthBackoff(baseURL, refreshedKey, now)
+							// Back off with the key that actually failed (or empty if no key matched this endpoint)
+							// so a moved endpoint does not keep getting hammered with stale requests.
+							backoffKey := refreshedKey
+							if backoffKey == "" {
+								backoffKey = apiKey
+							}
+							c.recordLlamaAuthBackoff(baseURL, backoffKey, now)
 						}
 					} else if out.hasLlamaCounters || out.hasPolledSlots {
 						c.clearLlamaAuthBackoff(baseURL)

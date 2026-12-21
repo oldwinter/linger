@@ -20,12 +20,16 @@ func TestSystemModelRoutesTemperatureMigration(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS runtime_temperature double precision",
 		"system_model_routes_temperature_check",
 		"runtime_temperature >= 0.0 AND runtime_temperature <= 2.0",
-		"system_model_routes_custom_fields_check",
-		"AND runtime_temperature IS NULL",
 	} {
 		if !strings.Contains(upPart, needle) {
 			t.Errorf("Up migration missing %q", needle)
 		}
+	}
+	// Mixed-version safety: rolling deploys where an older TeamHub updates
+	// mode='follow_another_me' without clearing runtime_temperature must not
+	// fail a tightened custom_fields CHECK constraint.
+	if strings.Contains(upPart, "DROP CONSTRAINT IF EXISTS system_model_routes_custom_fields_check") {
+		t.Errorf("Up migration must not tighten system_model_routes_custom_fields_check for mixed-version safety")
 	}
 	if !strings.Contains(downPart, "forward-only") {
 		t.Errorf("Down migration missing forward-only guard")

@@ -274,6 +274,23 @@ func TestResolveLookAroundRouteOverrideAndFallbacks(t *testing.T) {
 		t.Fatalf("matching route = (%+v, %v), want model=gpt-5.4-mini", override, ok)
 	}
 
+	// Same runtime + same model as default with effort=none override must preserve
+	// ReasoningEffortOverride instead of dropping it.
+	effortOnly, ok := resolveLookAroundRouteOverride(
+		context.Background(),
+		fakeModelRouteLister{rows: []store.ListActiveSystemModelRouteOverridesRow{{
+			WorkloadKind:           string(httpapi.LookAround),
+			ComputerID:             "comp_1",
+			LocalRuntimeType:       "pi",
+			RuntimeModel:           "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+			RuntimeReasoningEffort: "none",
+		}}},
+		"ten_1", "owner_1", "comp_1", "pi", "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M", logger,
+	)
+	if !ok || effortOnly.RuntimeOverride != "" || effortOnly.ModelOverride != "" || effortOnly.ReasoningEffortOverride != "none" {
+		t.Fatalf("same-model effort-only route = (%+v, %v), want effort=none", effortOnly, ok)
+	}
+
 	// Heterogeneous custom look_around route on the same Computer (e.g. antigravity -> pi)
 	// passes ValidateLookAroundRuntime and returns runtime + model + effort override.
 	heterogeneous, ok := resolveLookAroundRouteOverride(

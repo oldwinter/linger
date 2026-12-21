@@ -2452,7 +2452,7 @@ export interface components {
        * Format: double
        * @description Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
        */
-      runtime_temperature?: number;
+      runtime_temperature?: number | null;
     };
     /** @description Where one Human's Another Me runs; background model calls for that Human run on this Computer. */
     AnotherMePlacement: {

@@ -6,6 +6,7 @@ import {
 import {
   normalizeTemperature,
   resolveEffectiveTemperature,
+  resolveModelSamplingCapabilities,
 } from "@linger/service-kit/local-model-sampling";
 import { useQuery } from "@tanstack/react-query";
 import { useId, useRef, useState } from "react";
@@ -22,6 +23,7 @@ import type { LocalComputer } from "@/features/rooms/members/agent-move-target";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubApplySystemModelRoutePresetRequest,
   TeamHubLocalRuntimeType,
   TeamHubSystemModelReasoningEffort,
   TeamHubSystemModelRouteItem,
@@ -36,7 +38,9 @@ import { cn } from "@/lib/cn";
 import { BackgroundSavingsSection } from "./background-savings-section";
 import { SettingsPageHeading } from "./settings-page-heading";
 import {
+  affectedPresetWorkloads,
   formatSystemModelTarget,
+  TOKEN_SAVING_BACKGROUND_WORKLOADS,
   useApplySystemModelRoutePreset,
   useSystemModelRoutes,
   useUpdateSystemModelRoute,
@@ -46,6 +50,7 @@ import {
   formatSamplingRationale,
   formatTemperatureSourceBadge,
   formatTemperatureSummary,
+  formatTemperatureUnsupportedReason,
   formatTemperatureValue,
   resolveRuntimeSelectOptions,
   RUNTIME_DEFAULT_SENTINEL,
@@ -163,6 +168,8 @@ function isDraftDirty(
 /** Unified visibility and per-workload model routing for built-in system tasks. */
 export function SystemModelsPage() {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isSimple = Boolean(interfaceMode?.simple);
   const { client } = useTeamHubRuntime();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const routes = useSystemModelRoutes(tenantId);
@@ -190,9 +197,12 @@ export function SystemModelsPage() {
         computer.computer_id === selectedPresetComputerId &&
         computer.status === "online",
     ) ?? computers.find((computer) => computer.status === "online");
+  const defaultModelLabel = isSimple
+    ? t(m.runtimeDefaultModelSimple)
+    : t(m.runtimeDefaultModel);
   const anotherMeTarget = formatSystemModelTarget(
     routes.data?.another_me,
-    t(m.runtimeDefaultModel),
+    defaultModelLabel,
     { includeComputer: true },
   );
   const workloadItems = Array.isArray(routes.data?.items)
@@ -209,15 +219,30 @@ export function SystemModelsPage() {
   const systemMonitorUrl = `/t/${encodeURIComponent(tenantId)}/settings/system`;
 
   const inFlightWorkloadsRef = useRef(new Set<TeamHubSystemWorkloadKind>());
+  const [inFlightWorkloads, setInFlightWorkloads] = useState<
+    ReadonlySet<TeamHubSystemWorkloadKind>
+  >(() => new Set());
+  const bulkPendingWorkloadsRef = useRef(new Set<TeamHubSystemWorkloadKind>());
+  const [bulkPendingWorkloads, setBulkPendingWorkloads] = useState<
+    ReadonlySet<TeamHubSystemWorkloadKind>
+  >(() => new Set());
+  const hasBackgroundSingleSaveInFlight =
+    TOKEN_SAVING_BACKGROUND_WORKLOADS.some((kind) =>
+      inFlightWorkloads.has(kind),
+    );
 
   async function saveWorkload(
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
   ): Promise<boolean> {
-    if (inFlightWorkloadsRef.current.has(workloadKind)) {
+    if (
+      inFlightWorkloadsRef.current.has(workloadKind) ||
+      bulkPendingWorkloadsRef.current.has(workloadKind)
+    ) {
       return false;
     }
     inFlightWorkloadsRef.current.add(workloadKind);
+    setInFlightWorkloads(new Set(inFlightWorkloadsRef.current));
     const { title: workloadTitle } = resolveWorkloadCopy(workloadKind, t);
     setFeedbackByWorkload((previous) => ({
       ...previous,
@@ -243,12 +268,43 @@ export function SystemModelsPage() {
       return false;
     } finally {
       inFlightWorkloadsRef.current.delete(workloadKind);
+      setInFlightWorkloads(new Set(inFlightWorkloadsRef.current));
+    }
+  }
+
+  async function handleApplyPreset(
+    input: TeamHubApplySystemModelRoutePresetRequest,
+  ) {
+    const affected = affectedPresetWorkloads(input);
+    if (
+      affected.some(
+        (kind) =>
+          inFlightWorkloadsRef.current.has(kind) ||
+          bulkPendingWorkloadsRef.current.has(kind),
+      )
+    ) {
+      throw new Error("A route update for an affected workload is in progress");
+    }
+    for (const kind of affected) {
+      bulkPendingWorkloadsRef.current.add(kind);
+    }
+    setBulkPendingWorkloads(new Set(bulkPendingWorkloadsRef.current));
+    try {
+      return await applyPreset.mutateAsync(input);
+    } finally {
+      for (const kind of affected) {
+        bulkPendingWorkloadsRef.current.delete(kind);
+      }
+      setBulkPendingWorkloads(new Set(bulkPendingWorkloadsRef.current));
     }
   }
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-6">
-      <SettingsPageHeading description={t(m.description)} title={t(m.title)} />
+      <SettingsPageHeading
+        description={isSimple ? t(m.descriptionSimple) : t(m.description)}
+        title={t(m.title)}
+      />
 
       {routes.isLoading ? (
         <div aria-busy="true" className="space-y-3" role="status">
@@ -288,8 +344,12 @@ export function SystemModelsPage() {
             </div>
             <p className="text-xs text-muted-foreground">
               {anotherMeTarget
-                ? t(m.defaultTargetHint)
-                : t(m.defaultTargetNotPlaced)}
+                ? isSimple
+                  ? t(m.defaultTargetHintSimple)
+                  : t(m.defaultTargetHint)
+                : isSimple
+                  ? t(m.defaultTargetNotPlacedSimple)
+                  : t(m.defaultTargetNotPlaced)}
             </p>
             <div
               className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs tabular-nums"
@@ -358,9 +418,9 @@ export function SystemModelsPage() {
           <TokenSavingPresetCard
             computers={computers}
             items={workloadItems}
-            onApplyPreset={(input) => applyPreset.mutateAsync(input)}
+            onApplyPreset={handleApplyPreset}
             onSelectedComputerChange={setSelectedPresetComputerId}
-            pending={applyPreset.isPending}
+            pending={applyPreset.isPending || hasBackgroundSingleSaveInFlight}
           />
 
           <BackgroundSavingsSection
@@ -388,8 +448,8 @@ export function SystemModelsPage() {
                   key={item.workload_kind}
                   onSave={(input) => saveWorkload(item.workload_kind, input)}
                   saving={
-                    updateRoute.isPending &&
-                    updateRoute.variables?.workloadKind === item.workload_kind
+                    inFlightWorkloads.has(item.workload_kind) ||
+                    bulkPendingWorkloads.has(item.workload_kind)
                   }
                 />
               ))}
@@ -495,25 +555,70 @@ function WorkloadRouteCard({
       ? discoveredModels.find((model) => model.id === draft.model)
       : (discoveredModels.find((model) => model.is_default) ??
         discoveredModels[0]);
+  const defaultModelLabel = isSimple
+    ? t(m.runtimeDefaultModelSimple)
+    : t(m.runtimeDefaultModel);
   const draftModelId =
     draft.model !== RUNTIME_DEFAULT_SENTINEL
       ? draft.model
       : selectedModelMeta?.id;
   const draftModelLabel =
-    selectedModelMeta?.label?.trim() ||
-    draftModelId ||
-    t(m.runtimeDefaultModel);
+    selectedModelMeta?.label?.trim() || draftModelId || defaultModelLabel;
+
+  const draftCapabilities = resolveModelSamplingCapabilities({
+    allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
+    modelId: draftModelId,
+    modelLabel: selectedModelMeta?.label,
+    modelLink: selectedModelMeta?.link,
+    runtimeType: draft.runtimeType,
+    workloadKind: item.workload_kind,
+  });
+  const availableEffortOptions = draftCapabilities.allowedEfforts
+    ? EFFORT_OPTIONS.filter((option) =>
+        draftCapabilities.allowedEfforts!.includes(option.value),
+      )
+    : draftCapabilities.supportsThinkingNone
+      ? EFFORT_OPTIONS
+      : EFFORT_OPTIONS.filter((option) => option.value !== "none");
+  const effectiveDraftEffort =
+    draft.effort === TASK_DEFAULT_EFFORT_SENTINEL ||
+    availableEffortOptions.some((option) => option.value === draft.effort)
+      ? draft.effort
+      : TASK_DEFAULT_EFFORT_SENTINEL;
 
   const draftTemperatureResolution = resolveEffectiveTemperature({
-    configuredTemperature: draft.customTemperature,
+    configuredTemperature: draftCapabilities.supportsTemperature
+      ? draft.customTemperature
+      : null,
     modelId: draftModelId,
     modelLabel: selectedModelMeta?.label,
     workloadKind: item.workload_kind,
   });
   const activeEffectiveModelId = item.effective?.runtime_model;
-  const activeTemperatureResolution = resolveEffectiveTemperature({
-    configuredTemperature: item.effective?.runtime_temperature,
+  const activeEffectiveRuntime = computers
+    .find((computer) => computer.computer_id === item.effective?.computer_id)
+    ?.runtimes?.find(
+      (runtime) => runtime.type === item.effective?.local_runtime_type,
+    );
+  const activeEffectiveModelMeta = activeEffectiveModelId
+    ? activeEffectiveRuntime?.models?.find(
+        (entry) => entry.id === activeEffectiveModelId,
+      )
+    : undefined;
+  const activeCapabilities = resolveModelSamplingCapabilities({
+    allowedEfforts: activeEffectiveModelMeta?.allowed_reasoning_effort,
     modelId: activeEffectiveModelId,
+    modelLabel: activeEffectiveModelMeta?.label,
+    modelLink: activeEffectiveModelMeta?.link,
+    runtimeType: item.effective?.local_runtime_type,
+    workloadKind: item.workload_kind,
+  });
+  const activeTemperatureResolution = resolveEffectiveTemperature({
+    configuredTemperature: activeCapabilities.supportsTemperature
+      ? item.effective?.runtime_temperature
+      : null,
+    modelId: activeEffectiveModelId,
+    modelLabel: activeEffectiveModelMeta?.label,
     workloadKind: item.workload_kind,
   });
 
@@ -522,12 +627,16 @@ function WorkloadRouteCard({
     item.effective?.source !== "another_me_fallback";
   const effectiveTarget = isFollowingDefault
     ? undefined
-    : formatSystemModelTarget(item.effective, t(m.runtimeDefaultModel), {
+    : formatSystemModelTarget(item.effective, defaultModelLabel, {
         includeComputer: true,
       });
   const dirty = isDraftDirty(item, {
     ...draft,
     computerId: effectiveComputerId,
+    customTemperature: draftCapabilities.supportsTemperature
+      ? draft.customTemperature
+      : null,
+    effort: effectiveDraftEffort,
   });
   const canSaveCustom = Boolean(effectiveComputerId && draft.runtimeType);
 
@@ -613,13 +722,14 @@ function WorkloadRouteCard({
         ...(draft.model !== RUNTIME_DEFAULT_SENTINEL
           ? { runtime_model: draft.model }
           : {}),
-        ...(draft.effort !== TASK_DEFAULT_EFFORT_SENTINEL
+        ...(effectiveDraftEffort !== TASK_DEFAULT_EFFORT_SENTINEL
           ? {
               runtime_reasoning_effort:
-                draft.effort as TeamHubSystemModelReasoningEffort,
+                effectiveDraftEffort as TeamHubSystemModelReasoningEffort,
             }
           : {}),
-        ...(draft.customTemperature !== null
+        ...(draftCapabilities.supportsTemperature &&
+        draft.customTemperature !== null
           ? { runtime_temperature: draft.customTemperature }
           : {}),
       });
@@ -666,7 +776,7 @@ function WorkloadRouteCard({
               {t(m.modeFollowAnotherMe)}
             </SelectItem>
             <SelectItem disabled={computers.length === 0} value="custom">
-              {t(m.modeCustom)}
+              {isSimple ? t(m.modeCustomSimple) : t(m.modeCustom)}
             </SelectItem>
           </Select>
         </div>
@@ -678,17 +788,23 @@ function WorkloadRouteCard({
             {t(m.effectiveTargetLabel)}
           </span>
           <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
-          <StatusPill
-            tone={
-              activeTemperatureResolution.source === "custom"
-                ? "warning"
-                : activeTemperatureResolution.source === "model_recommended"
-                  ? "info"
-                  : "neutral"
-            }
-          >
-            {formatTemperatureSummary(activeTemperatureResolution, t)}
-          </StatusPill>
+          {activeCapabilities.supportsTemperature ? (
+            <StatusPill
+              tone={
+                activeTemperatureResolution.source === "custom"
+                  ? "warning"
+                  : activeTemperatureResolution.source === "model_recommended"
+                    ? "info"
+                    : "neutral"
+              }
+            >
+              {formatTemperatureSummary(activeTemperatureResolution, t)}
+            </StatusPill>
+          ) : (
+            <StatusPill tone="neutral">
+              {t(m.temperatureSummaryUnsupported)}
+            </StatusPill>
+          )}
           <span className="rounded-md bg-muted/65 px-2 py-0.5 text-[11px] text-muted-foreground">
             {t(m.effortSummaryPill, {
               effort: formatEffortLabel(
@@ -742,10 +858,14 @@ function WorkloadRouteCard({
               className="text-xs font-medium text-muted-foreground"
               htmlFor={runtimeSelectId}
             >
-              {t(m.runtimeFieldLabel)}
+              {isSimple ? t(m.runtimeFieldLabelSimple) : t(m.runtimeFieldLabel)}
             </label>
             <Select
-              aria-label={t(m.runtimeLabel, { workload: workloadTitle })}
+              aria-label={
+                isSimple
+                  ? t(m.runtimeLabelSimple, { workload: workloadTitle })
+                  : t(m.runtimeLabel, { workload: workloadTitle })
+              }
               className="w-full"
               disabled={busy}
               id={runtimeSelectId}
@@ -778,7 +898,7 @@ function WorkloadRouteCard({
               value={draft.model}
             >
               <SelectItem value={RUNTIME_DEFAULT_SENTINEL}>
-                {t(m.runtimeDefaultModel)}
+                {defaultModelLabel}
               </SelectItem>
               {discoveredModels.map((model) => (
                 <SelectItem key={model.id} value={model.id}>
@@ -806,12 +926,12 @@ function WorkloadRouteCard({
               onValueChange={(value) =>
                 setDraft((previous) => ({ ...previous, effort: value }))
               }
-              value={draft.effort}
+              value={effectiveDraftEffort}
             >
               <SelectItem value={TASK_DEFAULT_EFFORT_SENTINEL}>
                 {t(m.taskDefaultEffort)}
               </SelectItem>
-              {EFFORT_OPTIONS.map((option) => (
+              {availableEffortOptions.map((option) => (
                 <SelectItem key={option.value} value={option.value}>
                   {t(option.label)}
                 </SelectItem>
@@ -821,6 +941,9 @@ function WorkloadRouteCard({
 
           <div
             className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/25 p-3 sm:col-span-2"
+            data-temperature-supported={
+              draftCapabilities.supportsTemperature ? "true" : "false"
+            }
             data-testid="workload-temperature-panel"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -833,20 +956,30 @@ function WorkloadRouteCard({
                     ? t(m.temperatureFieldLabelSimple)
                     : t(m.temperatureFieldLabel)}
                 </label>
-                <StatusPill
-                  tone={
-                    draftTemperatureResolution.source === "custom"
-                      ? "warning"
-                      : draftTemperatureResolution.source ===
-                          "model_recommended"
-                        ? "info"
-                        : "neutral"
-                  }
-                >
-                  {formatTemperatureSourceBadge(draftTemperatureResolution, t)}
-                </StatusPill>
+                {draftCapabilities.supportsTemperature ? (
+                  <StatusPill
+                    tone={
+                      draftTemperatureResolution.source === "custom"
+                        ? "warning"
+                        : draftTemperatureResolution.source ===
+                            "model_recommended"
+                          ? "info"
+                          : "neutral"
+                    }
+                  >
+                    {formatTemperatureSourceBadge(
+                      draftTemperatureResolution,
+                      t,
+                    )}
+                  </StatusPill>
+                ) : (
+                  <StatusPill tone="neutral">
+                    {t(m.temperatureBadgeUnsupported)}
+                  </StatusPill>
+                )}
               </div>
-              {draft.customTemperature !== null ? (
+              {draftCapabilities.supportsTemperature &&
+              draft.customTemperature !== null ? (
                 <Button
                   data-testid="workload-temperature-reset"
                   data-voice-risk="confirm"
@@ -879,7 +1012,7 @@ function WorkloadRouteCard({
                   workload: workloadTitle,
                 })}
                 className="h-2 min-w-36 flex-1 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                disabled={busy}
+                disabled={busy || !draftCapabilities.supportsTemperature}
                 id={temperatureSliderId}
                 max={2}
                 min={0}
@@ -902,7 +1035,7 @@ function WorkloadRouteCard({
                 })}
                 className="h-8 w-20 rounded-lg border border-border bg-card px-2 text-right font-mono text-xs tabular-nums text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
                 data-testid="workload-temperature-input"
-                disabled={busy}
+                disabled={busy || !draftCapabilities.supportsTemperature}
                 id={temperatureInputId}
                 max={2}
                 min={0}
@@ -931,31 +1064,44 @@ function WorkloadRouteCard({
               />
             </div>
 
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              {isSimple
-                ? t(m.temperatureModelHintSimple, {
-                    temp: formatTemperatureValue(
-                      draftTemperatureResolution.recommendedTemperature,
-                    ),
-                  })
-                : t(m.temperatureModelHint, {
-                    chatTemp: formatTemperatureValue(
-                      draftTemperatureResolution.profile.chatDefaultTemperature,
-                    ),
-                    model: draftModelLabel,
-                    temp: formatTemperatureValue(
-                      draftTemperatureResolution.recommendedTemperature,
-                    ),
-                  })}
-            </p>
-            {!isSimple ? (
-              <p className="text-[11px] leading-relaxed text-muted-foreground/85">
-                {formatSamplingRationale(
-                  draftTemperatureResolution.profile.rationaleCode,
+            {draftCapabilities.supportsTemperature ? (
+              <>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {isSimple
+                    ? t(m.temperatureModelHintSimple, {
+                        temp: formatTemperatureValue(
+                          draftTemperatureResolution.recommendedTemperature,
+                        ),
+                      })
+                    : t(m.temperatureModelHint, {
+                        chatTemp: formatTemperatureValue(
+                          draftTemperatureResolution.profile
+                            .chatDefaultTemperature,
+                        ),
+                        model: draftModelLabel,
+                        temp: formatTemperatureValue(
+                          draftTemperatureResolution.recommendedTemperature,
+                        ),
+                      })}
+                </p>
+                {!isSimple ? (
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {formatSamplingRationale(
+                      draftTemperatureResolution.profile.rationaleCode,
+                      t,
+                    )}
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {formatTemperatureUnsupportedReason(
+                  draftCapabilities.temperatureUnsupportedReason,
                   t,
+                  isSimple,
                 )}
               </p>
-            ) : null}
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:col-span-2">

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -410,7 +411,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
-		Temperature:             request.Temperature,
+		Temperature:             filterModelInvokeTemperature(command.RuntimeType, model, request.Temperature),
 		MaxTokens:               request.MaxTokens,
 		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
@@ -682,6 +683,35 @@ func localModelLoadFailureCode(ctx context.Context) string {
 		return "canceled"
 	}
 	return "local_model_load_failed"
+}
+
+func isFixedTemperatureModel(model string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(model))
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.LastIndexAny(trimmed, "/:"); idx >= 0 && idx < len(trimmed)-1 {
+		trimmed = trimmed[idx+1:]
+	}
+	for _, prefix := range []string{"o1", "o3", "o4-mini"} {
+		if trimmed == prefix {
+			return true
+		}
+		if strings.HasPrefix(trimmed, prefix) {
+			next := trimmed[len(prefix)]
+			if next == '-' || next == '_' || next == '.' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterModelInvokeTemperature(runtimeType, model string, temp *float64) *float64 {
+	if temp == nil || runtimeType != "pi" || isFixedTemperatureModel(model) {
+		return nil
+	}
+	return temp
 }
 
 func resolveModelInvokeFailureCode(outcome, explicit string) string {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -110,5 +111,98 @@ func TestWritePiRequestOptionsExtensionSerializesSamplingAndDisableThinking(t *t
 	}
 	if _, hasSchema := decoded["schema"]; hasSchema {
 		t.Fatalf("text/options-only structured.json unexpectedly included schema: %+v", decoded)
+	}
+}
+
+func TestFilterModelInvokeTemperatureBlocksNonPiAndFixedTempReasoningModels(t *testing.T) {
+	t.Parallel()
+
+	v := 0.27
+	if got := filterModelInvokeTemperature("pi", "localmodels-lib-spark/Spark-X2.6-4B", &v); got == nil || *got != 0.27 {
+		t.Fatalf("local pi temp = %v, want 0.27", got)
+	}
+	for _, blocked := range []struct {
+		runtime string
+		model   string
+	}{
+		{"pi", "localmodels-byok/o3"},
+		{"pi", "openai/o3-mini"},
+		{"pi", "o1-preview"},
+		{"pi", "openai/o4-mini"},
+		{"claude", "claude-sonnet-4-6"},
+		{"codex", "gpt-5.4"},
+	} {
+		if got := filterModelInvokeTemperature(blocked.runtime, blocked.model, &v); got != nil {
+			t.Fatalf("filterModelInvokeTemperature(%q, %q) = %v, want nil", blocked.runtime, blocked.model, *got)
+		}
+	}
+}
+
+func TestPiStructuredOutputExtensionEmitsSingleClampedTokenCapField(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	dir := t.TempDir()
+	temp := 0.2
+	extPath, err := native.WritePiRequestOptionsExtension(dir, native.PiRequestOptions{
+		Temperature:     &temp,
+		MaxTokens:       512,
+		DisableThinking: true,
+	})
+	if err != nil {
+		t.Fatalf("WritePiRequestOptionsExtension: %v", err)
+	}
+	fileURLJSON, err := json.Marshal("file://" + filepath.ToSlash(extPath))
+	if err != nil {
+		t.Fatalf("marshal file url: %v", err)
+	}
+	script := `
+import register from ` + string(fileURLJSON) + `;
+const handlers = {};
+register({ on(name, fn) { handlers[name] = fn; } });
+const withCompletionCap = handlers.before_provider_request({
+  payload: { model: "spark", max_completion_tokens: 8192, reasoning_effort: "high" }
+});
+const withLowerExistingCap = handlers.before_provider_request({
+  payload: { model: "spark", max_tokens: 256 }
+});
+const withNoExistingCap = handlers.before_provider_request({
+  payload: { model: "spark" }
+});
+process.stdout.write(JSON.stringify({ withCompletionCap, withLowerExistingCap, withNoExistingCap }));
+`
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node execution failed: %v\n%s", err, string(out))
+	}
+	var res struct {
+		WithCompletionCap    map[string]any `json:"withCompletionCap"`
+		WithLowerExistingCap map[string]any `json:"withLowerExistingCap"`
+		WithNoExistingCap    map[string]any `json:"withNoExistingCap"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatalf("unmarshal node output: %v (%s)", err, string(out))
+	}
+	if res.WithCompletionCap["max_completion_tokens"] != float64(512) {
+		t.Fatalf("max_completion_tokens = %v, want 512", res.WithCompletionCap["max_completion_tokens"])
+	}
+	if _, hasMaxTokens := res.WithCompletionCap["max_tokens"]; hasMaxTokens {
+		t.Fatalf("payload must not contain both max_completion_tokens and max_tokens: %+v", res.WithCompletionCap)
+	}
+	if _, hasEffort := res.WithCompletionCap["reasoning_effort"]; hasEffort {
+		t.Fatalf("disable_thinking must delete conflicting reasoning_effort: %+v", res.WithCompletionCap)
+	}
+	if res.WithLowerExistingCap["max_tokens"] != float64(256) {
+		t.Fatalf("existing lower max_tokens=256 must not be raised: %+v", res.WithLowerExistingCap)
+	}
+	if _, hasCompletion := res.WithLowerExistingCap["max_completion_tokens"]; hasCompletion {
+		t.Fatalf("unexpected max_completion_tokens when max_tokens used: %+v", res.WithLowerExistingCap)
+	}
+	if res.WithNoExistingCap["max_tokens"] != float64(512) {
+		t.Fatalf("default max_tokens = %v, want 512", res.WithNoExistingCap["max_tokens"])
 	}
 }

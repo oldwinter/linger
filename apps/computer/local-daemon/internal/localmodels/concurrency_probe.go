@@ -404,7 +404,10 @@ func readDeployRecordAPIKey(rec *deployRecord) string {
 	if !isSafeAbsolutePath(deployDir) {
 		return ""
 	}
-	return readTelemetryAPIKey(filepath.Join(deployDir, "api-key"))
+	if key := readTelemetryAPIKey(filepath.Join(deployDir, "api-key")); key != "" {
+		return key
+	}
+	return readTelemetryAPIKey(filepath.Join(deployDir, ".pinned-api-key"))
 }
 
 // lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
@@ -413,6 +416,23 @@ func readDeployRecordAPIKey(rec *deployRecord) string {
 func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
 	requestModel = modelID
 	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, false)
+	if bestRecord == nil || bestRecord.Plan == nil {
+		return requestModel, ""
+	}
+	if bestRecord.Plan.Endpoint != nil {
+		if m := strings.TrimSpace(bestRecord.Plan.Endpoint.Model); m != "" {
+			requestModel = m
+		}
+	}
+	return requestModel, readDeployRecordAPIKey(bestRecord)
+}
+
+// lookupEndpointBoundDeployAuth resolves the deploy record API key strictly
+// bound to the normalized loopback endpoint root so a stale telemetry snapshot
+// for an old port cannot grab a newly redeployed port's API key for the same model ID.
+func lookupEndpointBoundDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel = modelID
+	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, strings.TrimSpace(baseURL) != "")
 	if bestRecord == nil || bestRecord.Plan == nil {
 		return requestModel, ""
 	}
@@ -653,7 +673,14 @@ func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalMode
 		return 0, false
 	}
 
-	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + p.cfg.noiseAllowance
+	// Cap default fixed noise allowance as a bounded share of the baseline (15%)
+	// so very fast baselines (e.g. 20ms) cannot let a strictly serialized 2.0x
+	// second request slip under threshold (1.6x + 0.15x = 1.75x < 2.0x).
+	effectiveNoise := p.cfg.noiseAllowance
+	if effectiveNoise <= defaultProbeNoiseAllowance {
+		effectiveNoise = min(effectiveNoise, time.Duration(0.15*float64(t1)))
+	}
+	threshold := time.Duration(p.cfg.maxSlowdownRatio*float64(t1)) + effectiveNoise
 	attemptDeadline := max(time.Duration(p.cfg.deadlineRatio*float64(t1)), t1+p.cfg.minOverheadMargin)
 	if p.cfg.baselineTimeout > 0 && attemptDeadline > p.cfg.baselineTimeout {
 		attemptDeadline = p.cfg.baselineTimeout

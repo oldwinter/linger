@@ -1,4 +1,8 @@
-import { isBackgroundModelCall, type ModelLease } from "../../model-tasks.js";
+import {
+  INTERACTIVE_PRIORITY,
+  isBackgroundModelCall,
+  type ModelLease,
+} from "../../model-tasks.js";
 import { modelInvokeInputIncludesCached } from "../../usage-totals.js";
 import type {
   ModelInvoke,
@@ -47,6 +51,11 @@ const MODEL_INVOKE_REPLY_GRACE_MS = 30_000;
  */
 export const MODEL_INVOKE_LOCAL_LOAD_GRACE_MS = 120_000;
 
+/** Maximum times a single background call may be preempted by fast-background
+ * (`triage`) work before becoming immune to further fast-background preemption
+ * (real human interactive work <= INTERACTIVE_PRIORITY always still preempts). */
+const MAX_FAST_BACKGROUND_PREEMPTS_PER_CALL = 2;
+
 export interface RunnerModelInvokeRequest {
   readonly tenantId: string;
   readonly ownerActorId: string;
@@ -74,6 +83,8 @@ export interface RunnerModelInvokeRequest {
      * place on the same endpoint, the approval runs in it: the Run waits for
      * the verdict, so queuing behind it would never end. */
     readonly runOperationId?: string;
+    /** Number of prior scheduler yields already incurred by this call attempt. */
+    readonly yieldCount?: number;
   };
   /** Aborting stops waiting, including in the queue; the Daemon is not told. */
   readonly signal: AbortSignal;
@@ -108,6 +119,16 @@ export class RunnerModelInvokeYieldedError extends RunnerGatewayError {
   }
 }
 
+/**
+ * The gateway wait timer expired before the Computer answered execute:model_invoke.
+ */
+export class RunnerModelInvokeTimeoutError extends RunnerGatewayError {
+  constructor() {
+    super("Local Computer did not answer the model invocation");
+    this.name = "RunnerModelInvokeTimeoutError";
+  }
+}
+
 interface InFlightCall {
   readonly runnerId: string;
   readonly connectionEpoch: number;
@@ -118,6 +139,8 @@ interface InFlightCall {
   readonly requestedModel?: string;
   readonly batchKey?: string;
   readonly priority: number;
+  /** Number of prior scheduler yields already incurred by this call attempt. */
+  readonly yieldCount: number;
   /** Background work nobody waits on, which may be swapped out. */
   readonly yieldable: boolean;
   readonly lease: Pick<ModelLease, "release">;
@@ -362,6 +385,8 @@ export class RunnerModelInvocation {
           !call.yielding &&
           call.yieldable &&
           call.priority > priority &&
+          (priority <= INTERACTIVE_PRIORITY ||
+            call.yieldCount < MAX_FAST_BACKGROUND_PREEMPTS_PER_CALL) &&
           connections.supportsModelInvokeCancel(
             call.runnerId,
             call.connectionEpoch,
@@ -544,9 +569,7 @@ export class RunnerModelInvocation {
       const timer = setTimeout(
         () =>
           this.#finish(command.invoke_id, {
-            error: new RunnerGatewayError(
-              "Local Computer did not answer the model invocation",
-            ),
+            error: new RunnerModelInvokeTimeoutError(),
           }),
         command.timeout_ms + MODEL_INVOKE_REPLY_GRACE_MS + loadGraceMs,
       );
@@ -586,6 +609,7 @@ export class RunnerModelInvocation {
         ...(requestedModel !== undefined ? { requestedModel } : {}),
         ...(batchKey !== undefined ? { batchKey } : {}),
         priority,
+        yieldCount: request.queue.yieldCount ?? 0,
         yieldable: isBackgroundModelCall(kind),
         lease,
         timer,

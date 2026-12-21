@@ -91,6 +91,11 @@ func TestLoopbackAPIKeyCacheReadsRuntimeIndexAndNormalizesV1Suffix(t *testing.T)
 	if got := cache.lookup(stateDir, "different-id", "http://127.0.0.1:18100"); got != "runtime-index-key" {
 		t.Fatalf("runtime-index lookup (without /v1) = %q, want runtime-index-key", got)
 	}
+	// Same model ID redeployed on a different port must NOT hand out the new
+	// port's API key to a stale caller querying the old port.
+	if got := cache.lookup(stateDir, "spark-x2.6-4b:Q4_K_M", "http://127.0.0.1:18199"); got != "" {
+		t.Fatalf("cross-port stale lookup = %q, want empty", got)
+	}
 }
 
 func TestCollectorLlamaScrapeRefreshesRotatedKeyAndBacksOffPersistent401(t *testing.T) {

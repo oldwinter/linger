@@ -353,14 +353,14 @@ function renderSystemModelsPage(
   ) : (
     <RouterProvider router={router} />
   );
-  render(
+  const rendered = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         {content}
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  return { queryClient, runtime };
+  return { ...rendered, queryClient, runtime };
 }
 
 async function selectOption(label: string, optionName: string) {
@@ -800,7 +800,8 @@ describe("SystemModelsPage", () => {
         }
         const workloads =
           body.preset === "follow_another_me"
-            ? currentRoutes.items.map((item) => item.workload_kind)
+            ? (body.workloads ??
+              currentRoutes.items.map((item) => item.workload_kind))
             : (body.workloads ?? [...TOKEN_SAVING_BACKGROUND_WORKLOADS]);
         const affectedSet = new Set(workloads);
         const nextItems: TeamHubSystemModelRouteItem[] =
@@ -968,15 +969,16 @@ describe("SystemModelsPage", () => {
       ),
     ).toBeVisible();
 
-    // Reset back to Follow Another Me in one click.
+    // Reset back to Follow Another Me in one click (explicitly scoped to the 9 background workloads).
     fireEvent.click(resetBtn);
     expect(
       await within(presetCard).findByText(
-        "Reset 10 workloads to follow Another Me.",
+        "Reset 9 workloads to follow Another Me.",
       ),
     ).toBeVisible();
     expect(presetSpy).toHaveBeenLastCalledWith({
       preset: "follow_another_me",
+      workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
     });
     expect(resetBtn).toBeDisabled();
 
@@ -1338,7 +1340,7 @@ describe("SystemModelsPage", () => {
     expect(putSpy.mock.calls[1]![1]).not.toHaveProperty("runtime_temperature");
   });
 
-  it("renders plain-human labels for temperature and tiered preset in Simple mode", async () => {
+  it("renders plain-human labels with zero Runtime jargon in EN and zh-CN Simple mode", async () => {
     const computersWithSpark: TeamHubLocalComputerPage = {
       items: [
         {
@@ -1347,6 +1349,7 @@ describe("SystemModelsPage", () => {
             {
               models: [
                 {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
                   id: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
                   is_default: true,
                   label: "Spark-X2.6 4B (Q4_K_M)",
@@ -1360,16 +1363,389 @@ describe("SystemModelsPage", () => {
         },
       ],
     };
-    renderSystemModelsPage(undefined, {
+    const baseRoutes = allTenRoutesFixture();
+    const routesWithCustomTriage: TeamHubSystemModelRouteList = {
+      ...baseRoutes,
+      items: baseRoutes.items.map((item) =>
+        item.workload_kind === "triage"
+          ? {
+              ...item,
+              configured: {
+                computer_id: "comp_studio",
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                runtime_reasoning_effort: "none",
+              },
+              effective: {
+                computer_id: "comp_studio",
+                computer_name: "Mac Studio",
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                runtime_reasoning_effort: "none",
+                source: "custom",
+              },
+              mode: "custom",
+            }
+          : item,
+      ),
+    };
+
+    const { container, unmount } = renderSystemModelsPage(undefined, {
       computers: computersWithSpark,
-      routes: allTenRoutesFixture(),
+      routes: routesWithCustomTriage,
       simple: true,
     });
     expect(
       await screen.findByRole("heading", { name: "Smart local model preset" }),
     ).toBeVisible();
     expect(
-      screen.getByText(/Each local model works best at a slightly different/u),
+      screen.getAllByText(
+        /Each local model works best at a slightly different/u,
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).not.toMatch(/\bruntime\b/i);
+    for (const el of container.querySelectorAll("[aria-label]")) {
+      expect(el.getAttribute("aria-label")).not.toMatch(/\bruntime\b/i);
+    }
+    unmount();
+
+    await setLanguage("zh-CN");
+    try {
+      const zhRender = renderSystemModelsPage(undefined, {
+        computers: computersWithSpark,
+        routes: routesWithCustomTriage,
+        simple: true,
+      });
+      expect(
+        await screen.findByRole("heading", {
+          name: zhCN.systemModels.presetHeadingSimple,
+        }),
+      ).toBeVisible();
+      expect(zhRender.container.textContent).not.toMatch(/runtime/i);
+      for (const el of zhRender.container.querySelectorAll("[aria-label]")) {
+        expect(el.getAttribute("aria-label")).not.toMatch(/runtime/i);
+      }
+      zhRender.unmount();
+    } finally {
+      resetLanguageForTest();
+    }
+  });
+
+  it("disables temperature for fixed-temp/non-Pi/Look Around routes, filters allowed efforts, aligns local tiers, and guards voice & concurrent mutations", async () => {
+    const computersWithEdgeModels: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  allowed_reasoning_effort: ["none", "low", "medium", "high"],
+                  id: "localmodels-lib-qwen3-1-7b/Qwen3-1.7B",
+                  is_default: true,
+                  label: "Qwen3 1.7B",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "localmodels-byok/o3",
+                  label: "OpenAI o3 (BYOK)",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "ollama/qwen3-4b",
+                  label: "Ollama Qwen3 4B",
+                },
+                {
+                  allowed_reasoning_effort: ["low", "medium"],
+                  id: "localmodels-lib-custom/UnknownLocal",
+                  label: "UnknownLocal",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+            {
+              models: [
+                {
+                  allowed_reasoning_effort: ["low", "medium", "high"],
+                  id: "claude-sonnet-4-6",
+                  is_default: true,
+                  label: "Claude Sonnet 4.6",
+                },
+              ],
+              status: "ready",
+              type: "claude",
+            },
+          ],
+        },
+      ],
+    };
+
+    const baseRoutes = allTenRoutesFixture();
+    const initialRoutes: TeamHubSystemModelRouteList = {
+      ...baseRoutes,
+      items: baseRoutes.items.map((item) => {
+        if (item.workload_kind === "voice") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "claude",
+              runtime_model: "claude-sonnet-4-6",
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "claude",
+              runtime_model: "claude-sonnet-4-6",
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "triage") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/o3",
+              runtime_temperature: 0.27,
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-byok/o3",
+              runtime_temperature: 0.27,
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        if (item.workload_kind === "look_around") {
+          return {
+            ...item,
+            configured: {
+              computer_id: "comp_studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-lib-qwen3-1-7b/Qwen3-1.7B",
+            },
+            effective: {
+              computer_id: "comp_studio",
+              computer_name: "Mac Studio",
+              local_runtime_type: "pi",
+              runtime_model: "localmodels-lib-qwen3-1-7b/Qwen3-1.7B",
+              source: "custom",
+            },
+            mode: "custom",
+          };
+        }
+        return item;
+      }),
+    };
+
+    let resolvePendingPut!: () => void;
+    let holdNextPut = false;
+    const putSpy = vi.fn(
+      async (
+        workloadKind: string,
+        body: TeamHubUpdateSystemModelRouteRequest,
+      ) => {
+        if (holdNextPut) {
+          holdNextPut = false;
+          await new Promise<void>((resolve) => {
+            resolvePendingPut = resolve;
+          });
+        }
+        return {
+          configured:
+            body.mode === "custom"
+              ? {
+                  computer_id: body.computer_id!,
+                  local_runtime_type: body.local_runtime_type!,
+                  ...(body.runtime_model
+                    ? { runtime_model: body.runtime_model }
+                    : {}),
+                  ...(body.runtime_reasoning_effort
+                    ? {
+                        runtime_reasoning_effort: body.runtime_reasoning_effort,
+                      }
+                    : {}),
+                  ...(body.runtime_temperature !== undefined
+                    ? { runtime_temperature: body.runtime_temperature }
+                    : {}),
+                }
+              : undefined,
+          effective: {
+            computer_id: body.computer_id ?? "comp_studio",
+            computer_name: "Mac Studio",
+            local_runtime_type: body.local_runtime_type ?? "antigravity",
+            ...(body.runtime_model
+              ? { runtime_model: body.runtime_model }
+              : {}),
+            ...(body.runtime_reasoning_effort
+              ? { runtime_reasoning_effort: body.runtime_reasoning_effort }
+              : {}),
+            ...(body.runtime_temperature !== undefined
+              ? { runtime_temperature: body.runtime_temperature }
+              : {}),
+            source: body.mode === "custom" ? "custom" : "another_me",
+          },
+          mode: body.mode,
+          updated_at: "2026-12-22T02:00:00Z",
+          workload_kind: workloadKind,
+        };
+      },
+    );
+
+    let currentRoutes = initialRoutes;
+    const presetSpy = vi.fn(
+      (body: TeamHubApplySystemModelRoutePresetRequest) => {
+        const workloads = body.workloads ?? [
+          ...TOKEN_SAVING_BACKGROUND_WORKLOADS,
+        ];
+        const affected = new Set(workloads);
+        currentRoutes = {
+          ...currentRoutes,
+          items: currentRoutes.items.map((item) => {
+            if (!affected.has(item.workload_kind)) return item;
+            return {
+              effective: {
+                computer_id: "comp_studio",
+                computer_name: "Mac Studio",
+                local_runtime_type: "antigravity",
+                runtime_model: "gemini-4-neon",
+                source: "another_me",
+              },
+              mode: "follow_another_me",
+              updated_at: "2026-12-22T02:05:00Z",
+              workload_kind: item.workload_kind,
+            };
+          }),
+        };
+        return {
+          preset: body.preset,
+          routes: currentRoutes,
+          updated_workloads: workloads,
+        };
+      },
+    );
+
+    renderSystemModelsPage(putSpy, {
+      computers: computersWithEdgeModels,
+      onPreset: presetSpy,
+      routes: currentRoutes,
+    });
+
+    const presetCard = await screen.findByRole("region", {
+      name: "Token-saving preset",
+    });
+
+    // P2-5: Qwen3-1.7B parses as 1.7B Compact (<=6B) with 3 local tasks (NOT 7B/6 tasks).
+    expect(within(presetCard).getByText("1.7B · Compact (<=6B)")).toBeVisible();
+    expect(
+      within(presetCard).getByText(
+        "Apply smart tiered (3 local, 6 Another Me)",
+      ),
     ).toBeVisible();
+
+    // P2-6 & P2-4: ollama/qwen3-4b is recognized as local 4B and clamps banner effort to allowed "Low" (not "Off").
+    await selectOption(
+      "Target model for token-saving preset",
+      "Ollama Qwen3 4B",
+    );
+    expect(within(presetCard).getByText("4B · Compact (<=6B)")).toBeVisible();
+    expect(
+      within(presetCard).getByText("Temp 0.4 (Qwen3 / Qwen4 recommended)"),
+    ).toBeVisible();
+    expect(
+      within(presetCard).getByText("Thinking · Light: Low · Synthesis: Low"),
+    ).toBeVisible();
+
+    // P2-5: Unknown-size local model gets conservative local badge + description (not >=20B).
+    await selectOption("Target model for token-saving preset", "UnknownLocal");
+    expect(
+      within(presetCard).getByText("Local model (size unknown)"),
+    ).toBeVisible();
+    expect(
+      within(presetCard).getByText(/Unknown local model size:/u),
+    ).toBeVisible();
+
+    // P1-3 & P2-4: Fixed-temperature o3 BYOK disables temp controls, omits temperature on save, and hides "Off" effort.
+    const workloadsRegion = screen.getByRole("region", {
+      name: "System & background workers",
+    });
+    const triageCard = workloadsRegion.querySelector(
+      '[data-workload-kind="triage"]',
+    ) as HTMLElement;
+    expect(
+      within(triageCard).getByTestId("workload-temperature-panel"),
+    ).toHaveAttribute("data-temperature-supported", "false");
+    expect(
+      within(triageCard).getByTestId("workload-temperature-input"),
+    ).toBeDisabled();
+    expect(
+      within(triageCard).getByText(/fixed sampling temperature/u),
+    ).toBeVisible();
+    const effortSelect = within(triageCard).getByRole("combobox", {
+      name: "Thinking effort for Event triage",
+    });
+    expect(
+      within(effortSelect).queryByRole("option", { name: "Off" }),
+    ).toBeNull();
+
+    // P1-3: Look Around and non-Pi Claude (voice) also disable temperature controls.
+    const lookAroundCard = workloadsRegion.querySelector(
+      '[data-workload-kind="look_around"]',
+    ) as HTMLElement;
+    expect(
+      within(lookAroundCard).getByTestId("workload-temperature-panel"),
+    ).toHaveAttribute("data-temperature-supported", "false");
+    expect(
+      within(lookAroundCard).getByTestId("workload-temperature-input"),
+    ).toBeDisabled();
+
+    const voiceCard = workloadsRegion.querySelector(
+      '[data-workload-kind="voice"]',
+    ) as HTMLElement;
+    expect(
+      within(voiceCard).getByTestId("workload-temperature-panel"),
+    ).toHaveAttribute("data-temperature-supported", "false");
+    expect(
+      within(voiceCard).getByTestId("workload-temperature-input"),
+    ).toBeDisabled();
+
+    // P2-7: While a single background save is in flight, bulk preset buttons are disabled (mutual exclusion).
+    holdNextPut = true;
+    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(
+        within(presetCard).getByTestId("reset-token-saving-preset-btn"),
+      ).toBeDisabled(),
+    );
+    expect(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    ).toBeDisabled();
+    resolvePendingPut();
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
+    // Saving o3 omitted stale runtime_temperature.
+    expect(putSpy.mock.calls[0]![1]).not.toHaveProperty("runtime_temperature");
+
+    // P2-7: Preset reset clears ONLY the 9 background workloads; custom Voice stays intact and Reset disables afterward.
+    const resetBtn = within(presetCard).getByTestId(
+      "reset-token-saving-preset-btn",
+    );
+    await waitFor(() => expect(resetBtn).toBeEnabled());
+    fireEvent.click(resetBtn);
+    await waitFor(() =>
+      expect(presetSpy).toHaveBeenCalledWith({
+        preset: "follow_another_me",
+        workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+      }),
+    );
+    await waitFor(() => expect(resetBtn).toBeDisabled());
+    // Voice remains custom!
+    expect(within(voiceCard).getByText("Custom route")).toBeVisible();
   });
 });

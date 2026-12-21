@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ModelLease } from "../src/model-tasks.js";
 import {
   createRuntimeModelCall,
+  ModelCallError,
   type BackgroundCallOutcome,
   type LocalRuntimeType,
   type ModelPlacement,
@@ -294,12 +295,27 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         }),
       );
 
-      // Interactive calls still target Pi directly so they wake the local model.
+      // Real-time approval falls back immediately under fallback_route (matching triage)
+      // while interactive voice_ask still targets Pi directly to wake the local model.
       await h.modelCall.text({
         kind: "approval",
         key: "approval:1",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
         input: "Approve?",
+      });
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "antigravity",
+          model: "gemini-2.5-pro",
+        }),
+      );
+
+      await h.modelCall.text({
+        kind: "voice_ask",
+        key: "voice-ask:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "What is on my schedule?",
       });
       expect(h.invokeModel).toHaveBeenLastCalledWith(
         "computer-1",
@@ -903,6 +919,338 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     } finally {
       modelCall.close();
       connection.disconnect();
+    }
+  });
+
+  it("enforces localOnly=true across custom overrides, never spills BYOK auth_required or loaded Pi timeout to cloud, and filters sampling/effort on final executing models", async () => {
+    // 1. Loaded local Pi wiki_lint with localOnly=true + custom local workload override
+    //    must NEVER spill to cloud Claude on timeout.
+    const loadedSnap = makeSnapshot({
+      models: [
+        makeLocalModelRow(
+          "qwen3-8b:Q4_K_M",
+          "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+          "loaded",
+        ),
+      ],
+    });
+    const localOnlyHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => loadedSnap,
+      outcomes: [
+        { outcome: "timed_out", reason: "Generation timeout", duration_ms: 50 },
+        { outcome: "timed_out", reason: "Generation timeout", duration_ms: 50 },
+      ],
+    });
+    try {
+      await expect(
+        localOnlyHarness.modelCall.text({
+          kind: "wiki",
+          workloadKind: "wiki_lint",
+          key: "wiki:lint:loaded-timeout",
+          placement: {
+            ...piPlacement,
+            workloadOverrides: {
+              wiki_lint: {
+                computerId: "computer-1",
+                runtimeType: "pi",
+                model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+              },
+            },
+          },
+          preferHeterogeneousFrom: { localOnly: true },
+          input: "Private wiki lint",
+        }),
+      ).rejects.toMatchObject({ kind: "timed_out" });
+      for (const call of localOnlyHarness.invokeModel.mock.calls) {
+        expect(call[1].runtimeType).toBe("pi");
+      }
+    } finally {
+      localOnlyHarness.modelCall.close();
+    }
+
+    // 2. Pi BYOK auth_required must NEVER spill to cloud Claude, and o3 BYOK
+    //    must strip explicit custom temperature 0.27 before calling gateway.
+    const byokHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-byok/o3",
+            runtimeModel: "localmodels-byok/o3",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+      outcomes: [
+        {
+          outcome: "auth_required",
+          failure_code: "auth_required",
+          reason: "Invalid BYOK key",
+          duration_ms: 5,
+        },
+      ],
+    });
+    try {
+      await expect(
+        byokHarness.modelCall.text({
+          kind: "memory",
+          key: "memory:byok-auth",
+          placement: {
+            ...piPlacement,
+            model: "localmodels-byok/o3",
+            temperature: 0.27,
+            reasoningEffort: "none",
+          },
+          input: "Summarize",
+        }),
+      ).rejects.toMatchObject({
+        kind: "runtime_unavailable",
+        runtimeOutcome: "auth_required",
+      });
+      expect(byokHarness.invokeModel).toHaveBeenCalledTimes(1);
+      const sentReq = byokHarness.invokeModel.mock.calls[0]![1];
+      expect(sentReq.runtimeType).toBe("pi");
+      expect(sentReq.temperature).toBeUndefined();
+      expect(sentReq.reasoningEffort).toBe("low");
+    } finally {
+      byokHarness.modelCall.close();
+    }
+
+    // 3. Proactive/reactive fallback from local Pi (custom temp 0.27 + effort none)
+    //    to cloud Claude strips 0.27 and upgrades effort "none" -> "low".
+    const fallbackFilterHarness = createHarness({
+      readyRuntimes: ["pi", "claude"],
+      catalogs: {
+        pi: [
+          {
+            id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+            isDefault: true,
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+          },
+        ],
+        claude: [
+          {
+            id: "claude-sonnet-4-6",
+            runtimeModel: "claude-sonnet-4-6",
+            isDefault: true,
+            allowedReasoningEffort: ["low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({}),
+    });
+    try {
+      await fallbackFilterHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:fallback-strip",
+        placement: {
+          ...piPlacement,
+          temperature: 0.27,
+          reasoningEffort: "none",
+        },
+        input: "Triage event",
+      });
+      expect(fallbackFilterHarness.invokeModel).toHaveBeenCalledTimes(1);
+      const cloudReq = fallbackFilterHarness.invokeModel.mock.calls[0]![1];
+      expect(cloudReq.runtimeType).toBe("claude");
+      expect(cloudReq.temperature).toBeUndefined();
+      expect(cloudReq.maxTokens).toBeUndefined();
+      expect(cloudReq.reasoningEffort).toBe("low");
+    } finally {
+      fallbackFilterHarness.modelCall.close();
+    }
+
+    // 4. Unified local model detection: ollama/qwen3-4b receives recommended
+    //    Qwen3 background temperature (0.4) and local max_tokens ceiling (512).
+    const ollamaHarness = createHarness({
+      readyRuntimes: ["pi"],
+      catalogs: {
+        pi: [
+          {
+            id: "ollama/qwen3-4b",
+            runtimeModel: "ollama/qwen3-4b",
+            isDefault: true,
+            allowedReasoningEffort: ["none", "low", "medium", "high"],
+          },
+        ],
+      },
+      snapshot: () => makeSnapshot({ available: false, models: [] }),
+    });
+    try {
+      await ollamaHarness.modelCall.text({
+        kind: "triage",
+        key: "triage:ollama-local",
+        placement: { ...piPlacement, model: "ollama/qwen3-4b" },
+        input: "Triage event",
+      });
+      const ollamaReq = ollamaHarness.invokeModel.mock.calls[0]![1];
+      expect(ollamaReq.temperature).toBe(0.4);
+      expect(ollamaReq.maxTokens).toBe(512);
+    } finally {
+      ollamaHarness.modelCall.close();
+    }
+  });
+
+  it("recovers an idle memory chain once on step-1 local_model_load_failed or gateway timeout with a fresh slot on fallback", async () => {
+    const acquiredEndpoints: string[] = [];
+    const idleSnap = makeSnapshot({});
+    const invokeModel = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockResolvedValueOnce({
+        outcome: "runtime_unavailable",
+        failure_code: "local_model_load_failed",
+        reason: "OOM during cold load",
+        duration_ms: 120,
+      })
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Step 1 recovered on Claude",
+        duration_ms: 25,
+      })
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Step 2 stays on Claude",
+        duration_ms: 25,
+      });
+
+    const gateway: RuntimeModelGateway = {
+      supportsModelInvoke: (_c, rt) => rt === "pi" || rt === "claude",
+      runtimeModels: (_c, rt) =>
+        rt === "pi"
+          ? [
+              {
+                id: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+                runtimeModel: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+                isDefault: true,
+                allowedReasoningEffort: ["none", "low", "medium", "high"],
+              },
+            ]
+          : rt === "claude"
+            ? [
+                {
+                  id: "claude-sonnet-4-6",
+                  runtimeModel: "claude-sonnet-4-6",
+                  isDefault: true,
+                  allowedReasoningEffort: ["low", "medium", "high"],
+                },
+              ]
+            : undefined,
+      localModelsSnapshot: () => idleSnap,
+      acquireModelCall: vi.fn(async (endpoint) => {
+        acquiredEndpoints.push(endpoint.runtimeType);
+        return {
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+          release: () => {},
+        };
+      }),
+      invokeModel,
+    };
+
+    const modelCall = createRuntimeModelCall({
+      gateway,
+      placements: async () => [piPlacement],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const results = await modelCall.chain(
+        {
+          kind: "memory",
+          key: "memory:chain-wake-fail",
+          placement: {
+            ...piPlacement,
+            temperature: 0.25,
+            reasoningEffort: "none",
+          },
+        },
+        async (chain) => {
+          const r1 = await chain.text({ step: "s1", input: "step 1" });
+          const r2 = await chain.text({ step: "s2", input: "step 2" });
+          return [r1.output, r2.output];
+        },
+      );
+      expect(results).toEqual([
+        "Step 1 recovered on Claude",
+        "Step 2 stays on Claude",
+      ]);
+      // Initial slot was on pi; fallback re-acquired a fresh slot on claude.
+      expect(acquiredEndpoints[0]).toBe("pi");
+      expect(acquiredEndpoints).toContain("claude");
+      // Fallback Claude calls stripped local temperature and upgraded effort "none" -> "low".
+      expect(invokeModel.mock.calls[1]![1].runtimeType).toBe("claude");
+      expect(invokeModel.mock.calls[1]![1].temperature).toBeUndefined();
+      expect(invokeModel.mock.calls[1]![1].reasoningEffort).toBe("low");
+      expect(invokeModel.mock.calls[2]![1].runtimeType).toBe("claude");
+      expect(invokeModel.mock.calls[2]![1].temperature).toBeUndefined();
+      expect(invokeModel.mock.calls[2]![1].reasoningEffort).toBe("low");
+    } finally {
+      modelCall.close();
+    }
+
+    // Also verify gateway wait timeout exception during standby wake falls back cleanly.
+    const timeoutInvoke = vi
+      .fn<RuntimeModelGateway["invokeModel"]>()
+      .mockRejectedValueOnce(
+        new ModelCallError(
+          "timed_out",
+          "Local Computer did not answer the model invocation",
+        ),
+      )
+      .mockResolvedValueOnce({
+        outcome: "completed",
+        model: "claude-sonnet-4-6",
+        text: "Recovered after gateway timeout",
+        duration_ms: 20,
+      });
+    const timeoutModelCall = createRuntimeModelCall({
+      gateway: { ...gateway, invokeModel: timeoutInvoke },
+      placements: async () => [piPlacement],
+      logger: { log: vi.fn() },
+    });
+    try {
+      const res = await timeoutModelCall.text({
+        kind: "memory",
+        key: "memory:gateway-timeout-wake",
+        placement: piPlacement,
+        input: "Wake timeout test",
+      });
+      expect(res.output).toBe("Recovered after gateway timeout");
+      expect(timeoutInvoke).toHaveBeenCalledTimes(2);
+      expect(timeoutInvoke.mock.calls[1]![1].runtimeType).toBe("claude");
+    } finally {
+      timeoutModelCall.close();
     }
   });
 });

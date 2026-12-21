@@ -40,10 +40,16 @@ const (
 	EngineTelemetryBasisOMLXBackend = "omlx-backend"
 
 	engineTelemetryScrapeTimeout = 500 * time.Millisecond
+	engineTelemetryAuthBackoff   = 60 * time.Second
 	maxEngineTelemetryBody       = 1 << 20
 	maxEngineTelemetrySlots      = 64
 	maxEngineTelemetryModels     = 32
 )
+
+type engineAuthBackoffEntry struct {
+	failedKey string
+	until     time.Time
+}
 
 // EngineTelemetrySnapshot is a privacy-safe scrape of loaded local engines.
 // Slot prompt and completion text is never copied into this document.
@@ -174,9 +180,69 @@ type engineTelemetryTarget struct {
 	healthURL      string
 	slotsURL       string
 	metricsURL     string
+	stateDir       string
+	apiKeyFile     string
 	apiKey         string
 	maxConcurrency int
 	skipReason     string
+}
+
+func (l *Library) isEngineTelemetryAuthBackedOff(baseURL, apiKey string, now time.Time) bool {
+	if l == nil || baseURL == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.engineTelemetryAuthBackoff[baseURL]
+	if !ok {
+		return false
+	}
+	if !now.Before(entry.until) || entry.failedKey != apiKey {
+		delete(l.engineTelemetryAuthBackoff, baseURL)
+		return false
+	}
+	return true
+}
+
+func (l *Library) recordEngineTelemetryAuthBackoff(baseURL, failedKey string, now time.Time) {
+	if l == nil || baseURL == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.engineTelemetryAuthBackoff == nil {
+		l.engineTelemetryAuthBackoff = make(map[string]engineAuthBackoffEntry)
+	}
+	l.engineTelemetryAuthBackoff[baseURL] = engineAuthBackoffEntry{
+		failedKey: failedKey,
+		until:     now.Add(engineTelemetryAuthBackoff),
+	}
+}
+
+func (l *Library) clearEngineTelemetryAuthBackoff(baseURL string) {
+	if l == nil || baseURL == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.engineTelemetryAuthBackoff, baseURL)
+}
+
+func refreshEngineTargetAPIKey(target engineTelemetryTarget) string {
+	if strings.TrimSpace(target.apiKeyFile) != "" {
+		if key := readTelemetryAPIKey(target.apiKeyFile); key != "" && key != target.apiKey {
+			return key
+		}
+	}
+	if target.stateDir != "" {
+		if _, fallbackKey := lookupEndpointBoundDeployAuth(target.stateDir, target.id, target.baseURL); fallbackKey != "" {
+			return fallbackKey
+		}
+	}
+	if strings.TrimSpace(target.apiKeyFile) != "" {
+		return readTelemetryAPIKey(target.apiKeyFile)
+	}
+	return ""
 }
 
 // ScrapeEngineTelemetry reads loaded engine endpoints from runtime-index.json
@@ -213,6 +279,10 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 	}
 	client := newEngineTelemetryClient()
 	defer client.CloseIdleConnections()
+	now := time.Now()
+	if l.now != nil {
+		now = l.now()
+	}
 
 	diskResults := make([]EngineModelTelemetry, len(targets))
 	backendStatuses := make([]EngineOMLXRuntimeStatus, len(omlxBackends))
@@ -233,7 +303,21 @@ func (l *Library) ScrapeEngineTelemetry(ctx context.Context) (EngineTelemetrySna
 				diskResults[i].MetricsReason = "unreachable"
 				return
 			}
-			diskResults[i] = scrapeEngineTarget(ctx, client, targets[i])
+			target := targets[i]
+			if target.skipReason == "" && l.isEngineTelemetryAuthBackedOff(target.baseURL, target.apiKey, now) {
+				model := targetToModelTelemetry(target)
+				model.SlotsReason = "unauthorized"
+				model.MetricsReason = "unauthorized"
+				diskResults[i] = model
+				return
+			}
+			result, finalKey := scrapeEngineTargetWithAuthRefresh(ctx, client, target)
+			if result.SlotsReason == "unauthorized" || result.MetricsReason == "unauthorized" {
+				l.recordEngineTelemetryAuthBackoff(target.baseURL, finalKey, now)
+			} else if result.SlotsAvailable || result.MetricsAvailable {
+				l.clearEngineTelemetryAuthBackoff(target.baseURL)
+			}
+			diskResults[i] = result
 		}(i)
 	}
 	for i, backend := range omlxBackends {
@@ -730,8 +814,10 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 			rec.MetricsURL,
 			rec.APIKeyFile,
 		)
+		target.stateDir = stateDir
+		target.apiKeyFile = strings.TrimSpace(rec.APIKeyFile)
 		if target.apiKey == "" && target.skipReason == "" && stateDir != "" {
-			if _, fallbackKey := lookupDeployAuth(stateDir, rec.ID, rec.BaseURL); fallbackKey != "" {
+			if _, fallbackKey := lookupEndpointBoundDeployAuth(stateDir, rec.ID, rec.BaseURL); fallbackKey != "" {
 				target.apiKey = fallbackKey
 			}
 		}
@@ -889,11 +975,16 @@ func readTelemetryAPIKey(path string) string {
 }
 
 func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineTelemetryTarget) EngineModelTelemetry {
+	model, _ := scrapeEngineTargetWithAuthRefresh(ctx, client, target)
+	return model
+}
+
+func scrapeEngineTargetWithAuthRefresh(ctx context.Context, client *http.Client, target engineTelemetryTarget) (EngineModelTelemetry, string) {
 	model := targetToModelTelemetry(target)
 	if target.skipReason != "" {
 		model.SlotsReason = target.skipReason
 		model.MetricsReason = target.skipReason
-		return model
+		return model, target.apiKey
 	}
 	var slotsPiece, metricsPiece telemetryPiece
 	var wg sync.WaitGroup
@@ -907,6 +998,33 @@ func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineT
 		metricsPiece = scrapeMetrics(ctx, client, target)
 	}()
 	wg.Wait()
+
+	finalKey := target.apiKey
+	if slotsPiece.reason == "unauthorized" || metricsPiece.reason == "unauthorized" {
+		refreshedKey := refreshEngineTargetAPIKey(target)
+		if refreshedKey != "" && refreshedKey != target.apiKey {
+			retryTarget := target
+			retryTarget.apiKey = refreshedKey
+			finalKey = refreshedKey
+			var retryWG sync.WaitGroup
+			if slotsPiece.reason == "unauthorized" {
+				retryWG.Add(1)
+				go func() {
+					defer retryWG.Done()
+					slotsPiece = scrapeSlots(ctx, client, retryTarget)
+				}()
+			}
+			if metricsPiece.reason == "unauthorized" {
+				retryWG.Add(1)
+				go func() {
+					defer retryWG.Done()
+					metricsPiece = scrapeMetrics(ctx, client, retryTarget)
+				}()
+			}
+			retryWG.Wait()
+		}
+	}
+
 	model.SlotsAvailable = slotsPiece.available
 	model.SlotsReason = slotsPiece.reason
 	model.Slots = slotsPiece.slots
@@ -917,7 +1035,7 @@ func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineT
 		model.Metrics = combineOMLXMetricsSnapshot(metricsPiece.metrics, slotsPiece.omlxActivity)
 		model.OMLX = buildOMLXModelTelemetry("", 0, 0, "", metricsPiece.omlxStats, slotsPiece.omlxActivity)
 	}
-	return model
+	return model, finalKey
 }
 
 type telemetryPiece struct {

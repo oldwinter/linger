@@ -8,6 +8,7 @@ import {
 import {
   resolveEffectiveTemperature,
   resolveLocalBackgroundMaxTokens,
+  resolveModelSamplingCapabilities,
 } from "@linger/service-kit/local-model-sampling";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
@@ -41,6 +42,7 @@ import { truncateUtf16 } from "./text-truncate.js";
 import {
   isBackgroundModelCall,
   isOfflineBatchModelCall,
+  isRealtimeStandbyFallbackCall,
   modelCallPolicies,
   type ModelCallKind,
 } from "./model-tasks.js";
@@ -51,6 +53,7 @@ import {
 import {
   classifyModelInvokeFailure,
   COMPUTER_OFFLINE_MESSAGE,
+  isLocalPiModelWakeableStandby,
   LOCAL_MODEL_STANDBY_MESSAGE,
 } from "./agent/runner-gateway/standby-policy.js";
 import {
@@ -458,7 +461,10 @@ export interface RuntimeModelGateway {
       readonly temperature?: number;
       readonly maxTokens?: number;
       readonly callLease?: ModelLease;
-      readonly queue: ModelQueueWork & { readonly runOperationId?: string };
+      readonly queue: ModelQueueWork & {
+        readonly runOperationId?: string;
+        readonly yieldCount?: number;
+      };
       readonly signal: AbortSignal;
       readonly onDelta?: (delta: string) => void;
     },
@@ -577,19 +583,27 @@ function resolveModelCallEffort(
   requested: ModelCallEffort,
   interactive: boolean,
   model: RuntimeModelInfo | undefined,
+  supportsThinkingNone = true,
 ): ModelCallEffort {
-  const target: ModelCallEffort =
+  let target: ModelCallEffort =
     !interactive && requested === "high" && model?.link === "api"
       ? "medium"
       : requested;
+  if (target === "none" && !supportsThinkingNone) {
+    target = "low";
+  }
   if (!model?.allowedReasoningEffort?.length) return target;
   const allowed = new Set(
-    model.allowedReasoningEffort.map((entry) => entry.trim().toLowerCase()),
+    model.allowedReasoningEffort.map((entry) => {
+      const normalized = entry.trim().toLowerCase();
+      return normalized === "off" ? "none" : normalized;
+    }),
   );
   if (allowed.has(target)) return target;
   const targetIdx = modelCallEfforts.indexOf(target);
   for (let i = targetIdx - 1; i >= 0; i -= 1) {
     const lower = modelCallEfforts[i]!;
+    if (lower === "none" && !supportsThinkingNone) continue;
     if (allowed.has(lower)) return lower;
   }
   for (let i = targetIdx + 1; i < modelCallEfforts.length; i += 1) {
@@ -639,14 +653,23 @@ interface Call extends CallRequest {
 /** A chain starts its body after admission. Its first attempt takes that
  * place and each later attempt queues for its own. */
 interface ChainAdmission {
-  readonly runtimeType: ModelInvoke["runtime_type"];
-  readonly model?: RuntimeModelInfo;
-  readonly wireModel?: string;
+  runtimeType: ModelInvoke["runtime_type"];
+  model?: RuntimeModelInfo;
+  wireModel?: string;
   readonly heterogeneous?: boolean;
   readonly avoidFamily?: string;
   readonly placementCacheKey?: string;
-  readonly batchKey?: string;
-  readonly overridden?: boolean;
+  batchKey?: string;
+  overridden?: boolean;
+  canFallbackFirstStep(): boolean;
+  hasFallbackApplied(): boolean;
+  markStepCompleted(): void;
+  rebindTarget(next: {
+    readonly runtimeType: ModelInvoke["runtime_type"];
+    readonly model?: RuntimeModelInfo;
+    readonly wireModel?: string;
+    readonly overridden: boolean;
+  }): void;
   acquire(key: string, signal: AbortSignal): Promise<ModelLease>;
   releaseUnused(outcome: string): void;
 }
@@ -1296,6 +1319,7 @@ async function invokeAttempt(
   input: string,
   attempt: number,
   onDelta?: (delta: string) => void,
+  yieldCount = 0,
 ): Promise<{
   readonly text: string;
   readonly model: string;
@@ -1325,6 +1349,7 @@ async function invokeAttempt(
   const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
   const preference = call.target.preferHeterogeneousFrom;
+  const localOnlyConstraint = preference?.localOnly === true;
   const rawPreference = overridden ? undefined : preference;
   const resolved = resolveTarget(
     state.options.gateway,
@@ -1362,6 +1387,7 @@ async function invokeAttempt(
       ...(currentModel ? { currentModelId: currentModel } : {}),
       kind: call.kind,
       ...(rawPreference ? { preference: rawPreference } : {}),
+      ...(localOnlyConstraint ? { localOnly: true } : {}),
       ...(avoidFamily ? { avoidFamily } : {}),
       ...(reactive ? { reactive: true } : {}),
     });
@@ -1406,7 +1432,9 @@ async function invokeAttempt(
       : runtimeType === resolved.runtimeType
         ? resolved.wireModel
         : targetModel?.runtimeModel);
-  let fallbackApplied = Boolean(standbyFallback);
+  let fallbackApplied = Boolean(
+    standbyFallback || entry.chain?.hasFallbackApplied(),
+  );
   let loadedLocalFallback = Boolean(standbyFallback?.loadedLocalFallback);
   const policy = modelCallPolicies[call.kind];
   const callLog = state.options.callLog;
@@ -1459,19 +1487,37 @@ async function invokeAttempt(
     let lease: ModelLease | undefined;
     let stopBudget: (() => void) | undefined;
     let yielded = false;
+    let caughtError: unknown;
+    const localSnapshotBeforeInvoke =
+      state.options.gateway.localModelsSnapshot?.(placement.computerId);
+    const attemptedStandbyWake =
+      runtimeType === "pi" &&
+      isOfflineBatchModelCall(call.kind) &&
+      isLocalPiModelWakeableStandby(
+        localSnapshotBeforeInvoke,
+        wireModel ?? targetModel?.id ?? placement.model,
+      );
     try {
       if (entry.chain) lease = await entry.chain.acquire(call.key, signal);
       if (call.budget?.spent)
         throw new ModelBudgetSpentError("The model step's budget is spent");
       stopBudget = call.budget?.run();
       const targetModelId = targetModel?.id ?? wireModel ?? placement.model;
+      const samplingCaps = resolveModelSamplingCapabilities({
+        runtimeType,
+        modelId: targetModelId,
+        modelLink: targetModel?.link,
+        workloadKind: call.target.workloadKind ?? call.kind,
+        allowedEfforts: targetModel?.allowedReasoningEffort,
+      });
       const isLocalPiTarget =
         runtimeType === "pi" &&
         (targetModel
-          ? isLocalPiModel(targetModel)
-          : managedPiModelSource(targetModelId) === "local");
-      const effectiveTemperature =
-        placement.temperature !== undefined
+          ? isLocalPiModel(targetModel) || samplingCaps.isLocalModel
+          : samplingCaps.isLocalModel);
+      const effectiveTemperature = !samplingCaps.supportsTemperature
+        ? undefined
+        : !fallbackApplied && placement.temperature !== undefined
           ? placement.temperature
           : isLocalPiTarget
             ? resolveEffectiveTemperature({
@@ -1483,6 +1529,10 @@ async function invokeAttempt(
         isLocalPiTarget && call.mode !== "workspace"
           ? resolveLocalBackgroundMaxTokens(call.kind)
           : undefined;
+      const requestedEffort: ModelCallEffort =
+        fallbackApplied && !loadedLocalFallback
+          ? (call.effort ?? "low")
+          : (placement.reasoningEffort ?? call.effort ?? "low");
       outcome = await state.options.gateway.invokeModel(placement.computerId, {
         tenantId: placement.tenantId,
         ownerActorId: placement.ownerActorId,
@@ -1491,9 +1541,10 @@ async function invokeAttempt(
         ...(wireModel ? { model: wireModel } : {}),
         mode: call.mode,
         reasoningEffort: resolveModelCallEffort(
-          placement.reasoningEffort ?? call.effort ?? "low",
+          requestedEffort,
           policy.interactive,
           targetModel,
+          samplingCaps.supportsThinkingNone,
         ),
         ...(effectiveTemperature !== undefined
           ? { temperature: effectiveTemperature }
@@ -1525,49 +1576,17 @@ async function invokeAttempt(
           ...(call.kind === "approval" && call.runOperationId
             ? { runOperationId: call.runOperationId }
             : {}),
+          ...(yieldCount > 0 ? { yieldCount } : {}),
         },
         ...(lease ? { callLease: lease } : {}),
         ...(onDelta ? { onDelta } : {}),
         signal,
       });
     } catch (error) {
+      caughtError = error;
       yielded = error instanceof ModelCallError && error.kind === "yielded";
-      const breakerKind =
-        error instanceof ModelCallError
-          ? backgroundBreakerFailureKind(error)
-          : undefined;
-      if (breakerKind) {
-        const wasProbe = claimedProbe;
-        claimedProbe = false;
-        recordBackgroundBreakerFailure(
-          state.backgroundBreakers,
-          state.now(),
-          breakerKey,
-          modelsFingerprint,
-          wasProbe,
-          breakerKind,
-        );
-      }
-      callLog?.finished({
-        kind: call.kind,
-        key: call.key,
-        attempt,
-        outcome: signal.aborted ? "abandoned" : yielded ? "yielded" : "failed",
-        durationMs: state.now() - startedAt,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      if (signal.aborted) throw signal.reason;
-      if (error instanceof ModelBudgetSpentError) throw error;
-      if (error instanceof ModelCallError) {
-        if (error.kind === "computer_offline" && key !== undefined)
-          state.placementCache.delete(key);
-        throw error;
-      }
-      throw new ModelCallError("failed", "Model invocation failed", {
-        cause: error,
-      });
     } finally {
-      if (claimedProbe && outcome === undefined)
+      if (claimedProbe && outcome === undefined && caughtError === undefined)
         releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
       stopBudget?.();
       lease?.release({
@@ -1577,23 +1596,147 @@ async function invokeAttempt(
         ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
       });
     }
+    if (caughtError !== undefined) {
+      const caughtTimeoutError =
+        attemptedStandbyWake &&
+        caughtError instanceof ModelCallError &&
+        caughtError.kind === "timed_out" &&
+        !caughtError.output &&
+        !signal.aborted &&
+        !fallbackApplied &&
+        (!entry.chain || entry.chain.canFallbackFirstStep())
+          ? caughtError
+          : undefined;
+      const breakerKind =
+        caughtError instanceof ModelCallError
+          ? backgroundBreakerFailureKind(caughtError)
+          : undefined;
+      if (breakerKind) {
+        recordBackgroundBreakerFailure(
+          state.backgroundBreakers,
+          state.now(),
+          breakerKey,
+          modelsFingerprint,
+          claimedProbe,
+          breakerKind,
+        );
+      } else if (claimedProbe) {
+        releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
+      }
+      if (caughtTimeoutError !== undefined) {
+        const reactive = pickFallback(
+          runtimeType,
+          wireModel,
+          targetModel?.id ?? placement.model,
+          true,
+        );
+        if (reactive) {
+          callLog?.finished({
+            kind: call.kind,
+            key: call.key,
+            attempt,
+            outcome: "timed_out",
+            durationMs: state.now() - startedAt,
+            error: caughtTimeoutError.message,
+          });
+          logStandbyFallback(state.logger, {
+            kind: call.kind,
+            key: call.key,
+            computerId: placement.computerId,
+            fromRuntime: runtimeType,
+            fromModel: wireModel ?? targetModel?.id ?? placement.model,
+            toRuntime: reactive.runtimeType,
+            toModel: reactive.wireModel ?? reactive.model?.id,
+            trigger: "reactive",
+          });
+          runtimeType = reactive.runtimeType;
+          runtimeModels = state.options.gateway.runtimeModels(
+            placement.computerId,
+            runtimeType,
+          );
+          targetModel = reactive.model;
+          wireModel = reactive.wireModel;
+          fallbackApplied = true;
+          loadedLocalFallback = reactive.loadedLocalFallback;
+          entry.chain?.rebindTarget({
+            runtimeType,
+            ...(targetModel ? { model: targetModel } : {}),
+            ...(wireModel ? { wireModel } : {}),
+            overridden: overridden || !loadedLocalFallback,
+          });
+          continue;
+        }
+      }
+      callLog?.finished({
+        kind: call.kind,
+        key: call.key,
+        attempt,
+        outcome: signal.aborted ? "abandoned" : yielded ? "yielded" : "failed",
+        durationMs: state.now() - startedAt,
+        error:
+          caughtError instanceof Error
+            ? caughtError.message
+            : typeof caughtError === "string"
+              ? caughtError
+              : "Model invocation failed",
+      });
+      if (signal.aborted) throw signal.reason;
+      if (caughtError instanceof ModelBudgetSpentError) throw caughtError;
+      if (caughtError instanceof ModelCallError) {
+        if (caughtError.kind === "computer_offline" && key !== undefined)
+          state.placementCache.delete(key);
+        throw caughtError;
+      }
+      throw new ModelCallError("failed", "Model invocation failed", {
+        cause: caughtError,
+      });
+    }
+    if (!outcome) {
+      throw new ModelCallError(
+        "failed",
+        "Model invocation produced no outcome",
+      );
+    }
     // Classify the wire outcome before rate limits and cancellations map to "failed".
     entry.fastRetry =
       (outcome.outcome === "timed_out" || outcome.outcome === "failed") &&
       runtimeType === "pi" &&
       managedPiModelSource(targetModel?.id ?? wireModel) === "local";
     const failure = outcomeFailure(outcome);
-    const shouldReactiveFallback =
+    const isAuthFailure =
+      failure?.runtimeOutcome === "auth_required" ||
+      failure?.failureCode === "auth_required";
+    const isStandbyWakeFailure =
+      !isAuthFailure &&
       (failure?.kind === "local_model_standby" ||
-        (runtimeType === "pi" &&
-          isOfflineBatchModelCall(call.kind) &&
-          (failure?.kind === "runtime_unavailable" ||
-            failure?.kind === "timed_out"))) &&
+        failure?.failureCode === "local_model_load_failed" ||
+        (attemptedStandbyWake && failure?.kind === "timed_out"));
+    const chainAllowsFallback =
+      !entry.chain || (entry.chain.canFallbackFirstStep() && !failure?.output);
+    const shouldReactiveFallback =
+      isStandbyWakeFailure &&
       !signal.aborted &&
-      !policy.interactive &&
-      !entry.chain &&
+      (!policy.interactive || isRealtimeStandbyFallbackCall(call.kind)) &&
+      chainAllowsFallback &&
       !fallbackApplied;
     if (shouldReactiveFallback) {
+      const outcomeBreakerKind = failure
+        ? backgroundBreakerFailureKind(failure)
+        : undefined;
+      if (outcomeBreakerKind) {
+        recordBackgroundBreakerFailure(
+          state.backgroundBreakers,
+          state.now(),
+          breakerKey,
+          modelsFingerprint,
+          claimedProbe,
+          outcomeBreakerKind,
+        );
+        claimedProbe = false;
+      } else if (claimedProbe) {
+        releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
+        claimedProbe = false;
+      }
       const reactive = pickFallback(
         runtimeType,
         wireModel,
@@ -1601,8 +1744,6 @@ async function invokeAttempt(
         true,
       );
       if (reactive) {
-        if (claimedProbe)
-          releaseBackgroundProbe(state.backgroundBreakers, breakerKey);
         callLog?.finished({
           kind: call.kind,
           key: call.key,
@@ -1630,6 +1771,12 @@ async function invokeAttempt(
         wireModel = reactive.wireModel;
         fallbackApplied = true;
         loadedLocalFallback = reactive.loadedLocalFallback;
+        entry.chain?.rebindTarget({
+          runtimeType,
+          ...(targetModel ? { model: targetModel } : {}),
+          ...(wireModel ? { wireModel } : {}),
+          overridden: overridden || !loadedLocalFallback,
+        });
         continue;
       }
     }
@@ -1638,7 +1785,8 @@ async function invokeAttempt(
       : undefined;
     if (outcome.outcome === "completed") {
       state.backgroundBreakers.delete(breakerKey);
-    } else if (outcomeBreakerKind) {
+      entry.chain?.markStepCompleted();
+    } else if (outcomeBreakerKind && !shouldReactiveFallback) {
       recordBackgroundBreakerFailure(
         state.backgroundBreakers,
         state.now(),
@@ -1773,6 +1921,8 @@ async function executeCall(
   const { attempts } = modelCallPolicies[call.kind];
   let input = call.input;
   let emittedDelta = false;
+  let yieldCount = 0;
+  const maxYieldRetries = 20;
   for (let attempt = 1; ; ) {
     try {
       // Do not splice a retry attempt's deltas onto a stream that already
@@ -1792,7 +1942,14 @@ async function executeCall(
         sessionInstanceId,
         heterogeneous,
         runtimeType,
-      } = await invokeAttempt(state, entry, input, attempt, attemptOnDelta);
+      } = await invokeAttempt(
+        state,
+        entry,
+        input,
+        attempt,
+        attemptOnDelta,
+        yieldCount,
+      );
       const routingMeta =
         heterogeneous !== undefined && runtimeType !== undefined
           ? { heterogeneous, runtimeType }
@@ -1833,8 +1990,12 @@ async function executeCall(
     } catch (error) {
       if (signal.aborted) throw signal.reason;
       if (!(error instanceof ModelCallError)) throw error;
-      // It queues again at once behind the work it yielded to.
-      if (error.kind === "yielded") continue;
+      // It queues again at once behind the work it yielded to (with a hard cap).
+      if (error.kind === "yielded") {
+        yieldCount += 1;
+        if (yieldCount <= maxYieldRetries) continue;
+        throw error;
+      }
       // Do not hammer an endpoint that reported structured rate-limit / quota exhaustion.
       if (
         error.rateLimited ||
@@ -2166,6 +2327,7 @@ async function runModelChain<T>(
         (await resolvePlacement(state, { owner }, s)).placement,
       signal: controller.signal,
     });
+    const chainLocalOnly = spec.preferHeterogeneousFrom?.localOnly === true;
     const chainPreference = overridden
       ? undefined
       : spec.preferHeterogeneousFrom;
@@ -2203,6 +2365,7 @@ async function runModelChain<T>(
         : {}),
       kind: spec.kind,
       ...(chainPreference ? { preference: chainPreference } : {}),
+      ...(chainLocalOnly ? { localOnly: true } : {}),
       ...(chainAvoid ? { avoidFamily: chainAvoid } : {}),
     });
     if (standbyFallback) {
@@ -2233,30 +2396,31 @@ async function runModelChain<T>(
     const effectiveOverridden =
       overridden ||
       Boolean(standbyFallback && !standbyFallback.loadedLocalFallback);
-    const { runtimeType } = resolved;
+    let activeRuntimeType = resolved.runtimeType;
+    let activeWireModel = resolved.wireModel;
     const policy = modelCallPolicies[spec.kind];
-    const batchKey = isBackgroundModelCall(spec.kind)
-      ? `${spec.kind}|${resolved.wireModel ?? ""}|chain`
+    let activeBatchKey = isBackgroundModelCall(spec.kind)
+      ? `${spec.kind}|${activeWireModel ?? ""}|chain`
       : undefined;
-    const acquire = (key: string, signal: AbortSignal) =>
+    const acquireForActive = (key: string, signal: AbortSignal) =>
       state.options.gateway.acquireModelCall(
         {
           computerId: placement.computerId,
-          runtimeType,
-          ...(resolved.wireModel ? { model: resolved.wireModel } : {}),
+          runtimeType: activeRuntimeType,
+          ...(activeWireModel ? { model: activeWireModel } : {}),
         },
         {
           priority: policy.priority,
           kind: spec.kind,
           key,
           botId: placement.agentId,
-          ...(batchKey ? { batchKey } : {}),
+          ...(activeBatchKey ? { batchKey: activeBatchKey } : {}),
           chain: controller.signal,
         },
         signal,
       );
     try {
-      initialPlace = await acquire(spec.key, controller.signal);
+      initialPlace = await acquireForActive(spec.key, controller.signal);
     } catch (error) {
       if (placementCacheKey !== undefined && isComputerOffline(error)) {
         state.placementCache.delete(placementCacheKey);
@@ -2271,10 +2435,12 @@ async function runModelChain<T>(
           placement.model,
         )
       : undefined;
+    let completedSteps = 0;
+    let chainFallbackRebound = Boolean(standbyFallback);
     const admission: ChainAdmission = {
-      runtimeType,
+      runtimeType: activeRuntimeType,
       ...(resolved.model ? { model: resolved.model } : {}),
-      ...(resolved.wireModel ? { wireModel: resolved.wireModel } : {}),
+      ...(activeWireModel ? { wireModel: activeWireModel } : {}),
       ...(resolved.heterogeneous !== undefined
         ? { heterogeneous: resolved.heterogeneous }
         : {}),
@@ -2282,10 +2448,34 @@ async function runModelChain<T>(
         ? { avoidFamily: chainAvoidFamily }
         : {}),
       ...(placementCacheKey !== undefined ? { placementCacheKey } : {}),
-      ...(batchKey ? { batchKey } : {}),
+      ...(activeBatchKey ? { batchKey: activeBatchKey } : {}),
       ...(effectiveOverridden ? { overridden: effectiveOverridden } : {}),
+      canFallbackFirstStep() {
+        return completedSteps === 0 && !chainFallbackRebound;
+      },
+      hasFallbackApplied() {
+        return chainFallbackRebound;
+      },
+      markStepCompleted() {
+        completedSteps += 1;
+      },
+      rebindTarget(next) {
+        chainFallbackRebound = true;
+        activeRuntimeType = next.runtimeType;
+        activeWireModel = next.wireModel;
+        activeBatchKey = isBackgroundModelCall(spec.kind)
+          ? `${spec.kind}|${activeWireModel ?? ""}|chain`
+          : undefined;
+        admission.runtimeType = next.runtimeType;
+        admission.model = next.model;
+        admission.wireModel = next.wireModel;
+        admission.batchKey = activeBatchKey;
+        admission.overridden = next.overridden;
+        // Release any unconsumed initial slot bound to the failed endpoint.
+        releaseUnused("fallback_rebind");
+      },
       acquire(key, signal) {
-        if (!initialPlace) return acquire(key, signal);
+        if (!initialPlace) return acquireForActive(key, signal);
         const place = initialPlace;
         initialPlace = undefined;
         return Promise.resolve(place);
@@ -2295,12 +2485,14 @@ async function runModelChain<T>(
     const { model: _previousModel, ...placementBase } = placement;
     const chainModel =
       resolved.model?.id ??
-      (runtimeType === placement.runtimeType ? placement.model : undefined);
+      (activeRuntimeType === placement.runtimeType
+        ? placement.model
+        : undefined);
     const inChain = {
       kind: spec.kind,
       placement: {
         ...placementBase,
-        runtimeType,
+        runtimeType: activeRuntimeType,
         ...(chainModel ? { model: chainModel } : {}),
       },
       ...(spec.preferHeterogeneousFrom

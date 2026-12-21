@@ -4,7 +4,9 @@ import {
   RotateClockwiseIcon,
 } from "@hugeicons/core-free-icons";
 import {
+  recommendedEffortForWorkload,
   resolveEffectiveTemperature,
+  resolveModelSamplingCapabilities,
   resolveTieredPresetPlan,
   type BackgroundPresetStrategy,
 } from "@linger/service-kit/local-model-sampling";
@@ -40,6 +42,7 @@ import {
   formatParameterTierBadge,
   formatSamplingRationale,
   formatTemperatureSummary,
+  formatTemperatureUnsupportedReason,
   formatTemperatureValue,
   isLocalPiTarget,
   resolveRuntimeSelectOptions,
@@ -173,15 +176,23 @@ export function TokenSavingPresetCard({
     draft.model !== RUNTIME_DEFAULT_SENTINEL
       ? draft.model
       : selectedModelMeta?.id;
+  const defaultModelLabel = isSimple
+    ? t(m.runtimeDefaultModelSimple)
+    : t(m.runtimeDefaultModel);
   const effectiveModelLabel =
-    selectedModelMeta?.label?.trim() ||
-    effectiveModelId ||
-    t(m.runtimeDefaultModel);
+    selectedModelMeta?.label?.trim() || effectiveModelId || defaultModelLabel;
   const localModelSelected = isLocalPiTarget(
     draft.runtimeType,
     effectiveModelId,
     selectedModelMeta?.link,
   );
+  const samplingCapabilities = resolveModelSamplingCapabilities({
+    allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
+    modelId: effectiveModelId,
+    modelLabel: selectedModelMeta?.label,
+    modelLink: selectedModelMeta?.link,
+    runtimeType: draft.runtimeType,
+  });
   const modelKey = `${draft.computerId}|${draft.runtimeType}|${effectiveModelId ?? ""}`;
 
   const defaultPlan = resolveTieredPresetPlan({
@@ -202,6 +213,16 @@ export function TokenSavingPresetCard({
     modelLabel: selectedModelMeta?.label,
     strategy: activeStrategy,
   });
+  const bannerLightEffort = recommendedEffortForWorkload(
+    plan.profile,
+    "triage",
+    selectedModelMeta?.allowed_reasoning_effort,
+  );
+  const bannerSynthesisEffort = recommendedEffortForWorkload(
+    plan.profile,
+    "memory",
+    selectedModelMeta?.allowed_reasoning_effort,
+  );
   const temperatureResolution = resolveEffectiveTemperature({
     modelId: effectiveModelId,
     modelLabel: selectedModelMeta?.label,
@@ -215,7 +236,6 @@ export function TokenSavingPresetCard({
   const routedBackgroundCount = TOKEN_SAVING_BACKGROUND_WORKLOADS.filter(
     (kind) => routeByKind.get(kind)?.mode === "custom",
   ).length;
-  const anyCustomRoute = items.some((item) => item.mode === "custom");
   const allBackgroundRouted =
     routedBackgroundCount === TOKEN_SAVING_BACKGROUND_WORKLOADS.length;
 
@@ -247,7 +267,9 @@ export function TokenSavingPresetCard({
       ? t(m.presetStrategySmartSmallDesc)
       : plan.profile.parameterTier === "medium"
         ? t(m.presetStrategySmartMediumDesc)
-        : t(m.presetStrategySmartLargeDesc);
+        : plan.profile.parameterTier === "large"
+          ? t(m.presetStrategySmartLargeDesc)
+          : t(m.presetStrategySmartUnknownDesc);
 
   function handleComputerChange(nextComputerId: string) {
     const nextComputer = computers.find(
@@ -328,7 +350,11 @@ export function TokenSavingPresetCard({
         ? response.updated_workloads.length
         : 0;
       if (updatedCount === 0) {
-        setFeedback({ text: t(m.presetNoTargetNotice) });
+        setFeedback({
+          text: isSimple
+            ? t(m.presetNoTargetNoticeSimple)
+            : t(m.presetNoTargetNotice),
+        });
       } else {
         const targetText =
           formatSystemModelTarget(
@@ -339,7 +365,7 @@ export function TokenSavingPresetCard({
                 ? { runtime_model: draft.model }
                 : {}),
             },
-            t(m.runtimeDefaultModel),
+            defaultModelLabel,
             { includeComputer: true },
           ) ?? runtimeLabels[draft.runtimeType];
         if (resetWorkloads.length > 0) {
@@ -368,15 +394,21 @@ export function TokenSavingPresetCard({
   }
 
   async function handleReset() {
-    if (busy || actionInFlightRef.current) return;
+    if (busy || routedBackgroundCount === 0 || actionInFlightRef.current)
+      return;
     actionInFlightRef.current = true;
     setFeedback(null);
     setPendingAction("reset");
     try {
-      const response = await onApplyPreset({ preset: "follow_another_me" });
+      // Explicitly scope preset reset to the 9 background workloads so an
+      // individually configured Voice & meeting notes route is never cleared.
+      const response = await onApplyPreset({
+        preset: "follow_another_me",
+        workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+      });
       const updatedCount = Array.isArray(response.updated_workloads)
         ? response.updated_workloads.length
-        : items.length;
+        : TOKEN_SAVING_BACKGROUND_WORKLOADS.length;
       setFeedback({
         text: t(m.presetResetNotice, { count: updatedCount }),
       });
@@ -447,10 +479,12 @@ export function TokenSavingPresetCard({
             className="text-xs font-medium text-muted-foreground"
             htmlFor={runtimeFieldId}
           >
-            {t(m.runtimeFieldLabel)}
+            {isSimple ? t(m.runtimeFieldLabelSimple) : t(m.runtimeFieldLabel)}
           </label>
           <Select
-            aria-label={t(m.presetRuntimeLabel)}
+            aria-label={
+              isSimple ? t(m.presetRuntimeLabelSimple) : t(m.presetRuntimeLabel)
+            }
             className="w-full"
             disabled={busy || computers.length === 0}
             id={runtimeFieldId}
@@ -486,7 +520,7 @@ export function TokenSavingPresetCard({
             value={draft.model}
           >
             <SelectItem value={RUNTIME_DEFAULT_SENTINEL}>
-              {t(m.runtimeDefaultModel)}
+              {defaultModelLabel}
             </SelectItem>
             {discoveredModels.map((model) => (
               <SelectItem key={model.id} value={model.id}>
@@ -507,65 +541,73 @@ export function TokenSavingPresetCard({
       >
         <div className="flex flex-wrap items-center gap-1.5">
           <StatusPill tone="neutral">
-            {formatParameterTierBadge(plan.profile, t)}
+            {formatParameterTierBadge(plan.profile, t, {
+              isLocalModel: localModelSelected,
+            })}
           </StatusPill>
-          <StatusPill
-            tone={
-              temperatureResolution.source === "generic_default"
-                ? "neutral"
-                : "info"
-            }
-          >
-            {formatTemperatureSummary(temperatureResolution, t)}
-          </StatusPill>
+          {samplingCapabilities.supportsTemperature ? (
+            <StatusPill
+              tone={
+                temperatureResolution.source === "generic_default"
+                  ? "neutral"
+                  : "info"
+              }
+            >
+              {formatTemperatureSummary(temperatureResolution, t)}
+            </StatusPill>
+          ) : (
+            <StatusPill tone="neutral">
+              {t(m.temperatureSummaryUnsupported)}
+            </StatusPill>
+          )}
           {localModelSelected ? (
             <span className="rounded-md bg-muted/65 px-2 py-0.5 text-[11px] text-muted-foreground">
               {isSimple
                 ? t(m.effortLightSynthesisSummarySimple, {
-                    light: formatEffortLabel(
-                      plan.profile.recommendedEffortLight,
-                      t,
-                    ),
-                    synthesis: formatEffortLabel(
-                      plan.profile.recommendedEffortSynthesis,
-                      t,
-                    ),
+                    light: formatEffortLabel(bannerLightEffort, t),
+                    synthesis: formatEffortLabel(bannerSynthesisEffort, t),
                   })
                 : t(m.effortLightSynthesisSummary, {
-                    light: formatEffortLabel(
-                      plan.profile.recommendedEffortLight,
-                      t,
-                    ),
-                    synthesis: formatEffortLabel(
-                      plan.profile.recommendedEffortSynthesis,
-                      t,
-                    ),
+                    light: formatEffortLabel(bannerLightEffort, t),
+                    synthesis: formatEffortLabel(bannerSynthesisEffort, t),
                   })}
             </span>
           ) : null}
         </div>
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          {isSimple
-            ? t(m.temperatureModelHintSimple, {
-                temp: formatTemperatureValue(
-                  temperatureResolution.recommendedTemperature,
-                ),
-              })
-            : t(m.temperatureModelHint, {
-                chatTemp: formatTemperatureValue(
-                  plan.profile.chatDefaultTemperature,
-                ),
-                model: effectiveModelLabel,
-                temp: formatTemperatureValue(
-                  temperatureResolution.recommendedTemperature,
-                ),
-              })}
-        </p>
-        {!isSimple ? (
-          <p className="text-[11px] leading-relaxed text-muted-foreground/90">
-            {formatSamplingRationale(plan.profile.rationaleCode, t)}
+        {samplingCapabilities.supportsTemperature ? (
+          <>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {isSimple
+                ? t(m.temperatureModelHintSimple, {
+                    temp: formatTemperatureValue(
+                      temperatureResolution.recommendedTemperature,
+                    ),
+                  })
+                : t(m.temperatureModelHint, {
+                    chatTemp: formatTemperatureValue(
+                      plan.profile.chatDefaultTemperature,
+                    ),
+                    model: effectiveModelLabel,
+                    temp: formatTemperatureValue(
+                      temperatureResolution.recommendedTemperature,
+                    ),
+                  })}
+            </p>
+            {!isSimple ? (
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {formatSamplingRationale(plan.profile.rationaleCode, t)}
+              </p>
+            ) : null}
+          </>
+        ) : (
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            {formatTemperatureUnsupportedReason(
+              samplingCapabilities.temperatureUnsupportedReason,
+              t,
+              isSimple,
+            )}
           </p>
-        ) : null}
+        )}
       </div>
 
       {showTieredStrategyToggle ? (
@@ -756,7 +798,7 @@ export function TokenSavingPresetCard({
         <Button
           data-testid="reset-token-saving-preset-btn"
           data-voice-risk="confirm"
-          disabled={busy || !anyCustomRoute}
+          disabled={busy || routedBackgroundCount === 0}
           loading={pendingAction === "reset"}
           onClick={() => void handleReset()}
           size="compact"

@@ -118,6 +118,17 @@ export function isFastBackgroundCall(kind: string): boolean {
   return kind === "triage";
 }
 
+/** Real-time lightweight calls (`triage` and `approval`) that fall back
+ * immediately under `fallback_route` instead of waiting on a cold local load. */
+export function isRealtimeStandbyFallbackCall(kind: string): boolean {
+  return kind === "triage" || kind === "approval";
+}
+
+/** Calls governed by local-model standby routing (`fallback_route` / wake policy). */
+export function isStandbyManagedCall(kind: string): boolean {
+  return isBackgroundModelCall(kind) || kind === "approval";
+}
+
 export function isOfflineBatchModelCall(kind: string): boolean {
   return isBackgroundModelCall(kind) && !isFastBackgroundCall(kind);
 }

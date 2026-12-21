@@ -1,3 +1,4 @@
+import { isLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import {
   managedPiModelSource,
   normalizeLocalPiModel,
@@ -7,8 +8,8 @@ import type {
   ModelInvoke,
 } from "@linger/wire-contracts/runner-gateway/types";
 import {
-  isBackgroundModelCall,
   isOfflineBatchModelCall,
+  isStandbyManagedCall,
   type ModelCallKind,
 } from "./model-tasks.js";
 import type {
@@ -347,7 +348,13 @@ export function isLocalPiModel(model: StandbyRuntimeModelInfo): boolean {
   if (idSource === "byok" || runtimeSource === "byok") {
     return false;
   }
-  return idSource === "local" || runtimeSource === "local";
+  if (idSource === "local" || runtimeSource === "local") {
+    return true;
+  }
+  return (
+    isLocalModelTarget("pi", model.id) ||
+    isLocalModelTarget("pi", model.runtimeModel)
+  );
 }
 
 export function isAddressableLocalPiModel(
@@ -434,11 +441,11 @@ export function resolveStandbyFallbackTarget<
   ) => boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
   if (options.currentRuntimeType !== "pi") return undefined;
-  const isBackground =
+  const isStandbyEligible =
     options.kind !== undefined
-      ? isBackgroundModelCall(options.kind)
+      ? isStandbyManagedCall(options.kind)
       : isBackgroundWorkloadKind(options.workloadKind);
-  if (!isBackground) return undefined;
+  if (!isStandbyEligible) return undefined;
   if (!options.gateway.localModelsSnapshot) return undefined;
 
   const snapshot = options.gateway.localModelsSnapshot(options.computerId);
@@ -492,6 +499,7 @@ export function resolveStandbyFallbackTarget<
       ? isOfflineBatchModelCall(options.kind)
       : options.workloadKind !== undefined &&
         options.workloadKind !== "triage" &&
+        options.workloadKind !== "approval" &&
         isBackgroundWorkloadKind(options.workloadKind);
   if (
     !options.reactive &&
@@ -555,7 +563,9 @@ export function resolveStandbyFallbackTarget<
 export function isStandbyLocalOnly(
   placementRuntimeType: LocalRuntimeType,
   preference: { readonly localOnly?: boolean } | undefined,
+  explicitLocalOnly?: boolean,
 ): boolean {
+  if (explicitLocalOnly === true) return true;
   if (!preference) return false;
   return (
     preference.localOnly === true ||
@@ -587,6 +597,7 @@ export function selectStandbyFallback<
   readonly kind?: ModelCallKind;
   readonly workloadKind?: SystemWorkloadKind;
   readonly preference?: { readonly localOnly?: boolean };
+  readonly localOnly?: boolean;
   readonly avoidFamily?: string;
   readonly reactive?: boolean;
 }): StandbyFallbackTarget<TModel> | undefined {
@@ -607,6 +618,7 @@ export function selectStandbyFallback<
     localOnly: isStandbyLocalOnly(
       options.placementRuntimeType,
       options.preference,
+      options.localOnly,
     ),
     ...(options.avoidFamily ? { avoidFamily: options.avoidFamily } : {}),
     ...(options.reactive ? { reactive: true } : {}),

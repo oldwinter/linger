@@ -1,10 +1,11 @@
 import {
+  isLocalModelTarget,
   type BackgroundReasoningEffort,
   type EffectiveTemperatureResolution,
   type ModelSamplingProfile,
   type SamplingRationaleCode,
+  type TemperatureUnsupportedReason,
 } from "@linger/service-kit/local-model-sampling";
-import { managedPiModelSource } from "@linger/service-kit/local-pi-model";
 import {
   runtimeLabels,
   type LocalComputer,
@@ -33,20 +34,27 @@ export function isLocalPiTarget(
   if (modelLink === "subscription") return false;
   const trimmed = modelId?.trim() ?? "";
   if (!trimmed || trimmed === RUNTIME_DEFAULT_SENTINEL) return true;
-  const source = managedPiModelSource(trimmed);
-  if (source === "byok") return false;
-  if (source === "local") return true;
-  const lower = trimmed.toLowerCase();
-  return (
-    lower.startsWith("localmodels-library/") ||
-    lower.startsWith("localmodels/") ||
-    lower.startsWith("local/") ||
-    lower.includes("omlx") ||
-    lower.includes("ollama") ||
-    lower.includes("q4_") ||
-    lower.includes("q8_") ||
-    lower.includes("gguf")
-  );
+  return isLocalModelTarget(runtimeType, trimmed, modelLink);
+}
+
+export function formatTemperatureUnsupportedReason(
+  reason: TemperatureUnsupportedReason | undefined,
+  t: Translate,
+  isSimple: boolean,
+): string {
+  if (reason === "model_fixed_temperature") {
+    return isSimple
+      ? t(m.temperatureUnsupportedModelSimple)
+      : t(m.temperatureUnsupportedModel);
+  }
+  if (reason === "session_fixed_temperature") {
+    return isSimple
+      ? t(m.temperatureUnsupportedLookAroundSimple)
+      : t(m.temperatureUnsupportedLookAround);
+  }
+  return isSimple
+    ? t(m.temperatureUnsupportedRuntimeSimple)
+    : t(m.temperatureUnsupportedRuntime);
 }
 
 export function formatEffortLabel(
@@ -137,6 +145,7 @@ export function formatParameterSizeLabel(
 export function formatParameterTierBadge(
   profile: ModelSamplingProfile,
   t: Translate,
+  options?: { readonly isLocalModel?: boolean },
 ): string {
   const size = formatParameterSizeLabel(profile);
   if (size) {
@@ -150,7 +159,9 @@ export function formatParameterTierBadge(
       return t(m.tierLargeBadge, { size });
     }
   }
-  return t(m.tierUnknownBadge);
+  return options?.isLocalModel
+    ? t(m.tierUnknownLocalBadge)
+    : t(m.tierUnknownBadge);
 }
 
 export const RUNTIME_DEFAULT_SENTINEL = "__runtime_default__";

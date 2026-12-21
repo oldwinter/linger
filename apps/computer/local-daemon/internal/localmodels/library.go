@@ -203,17 +203,18 @@ type Library struct {
 	probeUnknown    map[string]probeFingerprint
 	polySlots       map[string]polySlotResult
 	// polySlotGenerations fences in-flight slot lookups against lifecycle changes.
-	polySlotGenerations   map[string]uint64
-	prober                *concurrencyProber
-	warmupPrefix          func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	warmupOMLXPrefix      func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	beforeModelTeardown   func()
-	prefetchCancel        context.CancelFunc
-	prefetchActive        bool
-	prefetchUserPreempt   int
-	stagedPrefetchTargets map[string]string
-	prefixWarmups         map[string]*activePrefixWarmup
-	prefixWarmed          map[string]prefixWarmupFingerprint
+	polySlotGenerations        map[string]uint64
+	engineTelemetryAuthBackoff map[string]engineAuthBackoffEntry
+	prober                     *concurrencyProber
+	warmupPrefix               func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix           func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	beforeModelTeardown        func()
+	prefetchCancel             context.CancelFunc
+	prefetchActive             bool
+	prefetchUserPreempt        int
+	stagedPrefetchTargets      map[string]string
+	prefixWarmups              map[string]*activePrefixWarmup
+	prefixWarmed               map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -1188,15 +1189,33 @@ func (l *Library) pruneThinkingControlsLocked(activeSpecs []DirectPiModelSpec) {
 	}
 }
 
+func applyThinkingControlEfforts(spec *DirectPiModelSpec) {
+	if spec == nil || len(spec.Efforts) == 0 {
+		return
+	}
+	// PolyStrata models publish their own authoritative effort list (for example
+	// ["low", "high", "xhigh"]); never synthesize "none" onto them from fallback
+	// wire thinking_control defaults.
+	if isPolyStrataEngine(normalizeEngineName(spec.Engine)) {
+		return
+	}
+	if !LocalModelSupportsEnableThinkingToggle(spec.Model, spec.Family, spec.Name) {
+		return
+	}
+	switch normalizePiThinkingControl(spec.ThinkingControl) {
+	case piThinkingControlQwenChatTemplate, piThinkingControlReasoningEffortNone:
+		if !specAllowsThinkingLevel(spec.Efforts, "off") {
+			spec.Efforts = append([]string{"none"}, spec.Efforts...)
+		}
+	}
+}
+
 func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []DirectPiModelSpec {
 	if l == nil || len(specs) == 0 {
 		return specs
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.thinkingControls) == 0 {
-		return specs
-	}
 	out := slices.Clone(specs)
 	for i := range out {
 		if out[i].ThinkingControl == "" {
@@ -1204,6 +1223,7 @@ func (l *Library) applyCachedThinkingControls(specs []DirectPiModelSpec) []Direc
 				out[i].ThinkingControl = cached
 			}
 		}
+		applyThinkingControlEfforts(&out[i])
 	}
 	return out
 }
@@ -1255,11 +1275,13 @@ func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []D
 			} else if spec.ThinkingControl == "" {
 				out[i].ThinkingControl = piThinkingControlReasoningEffortNone
 			}
+			applyThinkingControlEfforts(&out[i])
 			l.mu.Unlock()
 			continue
 		}
 		l.mu.Unlock()
 		if spec.ThinkingControl != "" {
+			applyThinkingControlEfforts(&out[i])
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, localLlamaPropsTimeout)
@@ -1277,11 +1299,7 @@ func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []D
 			l.thinkingControls[key] = detected
 			l.mu.Unlock()
 			out[i].ThinkingControl = detected
-			if detected == piThinkingControlQwenChatTemplate &&
-				LocalModelSupportsEnableThinkingToggle(out[i].Model, out[i].Family, out[i].Name) &&
-				!specAllowsThinkingLevel(out[i].Efforts, "off") {
-				out[i].Efforts = append([]string{"none"}, out[i].Efforts...)
-			}
+			applyThinkingControlEfforts(&out[i])
 		}
 	}
 	return out

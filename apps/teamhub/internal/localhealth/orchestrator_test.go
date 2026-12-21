@@ -1108,6 +1108,90 @@ func TestRollbackDriftProtectionSelectiveAndForce(t *testing.T) {
 			t.Fatalf("expected 0 skipped keys on force rollback, got %v", resp.SkippedKeys)
 		}
 	})
+
+	t.Run("rollback restores custom runtime_temperature from before-state snapshot", func(t *testing.T) {
+		origTemp := 0.45
+		routeStore := &fakeRouteStore{
+			routes: map[string]SystemRouteRecord{
+				"memory": {
+					WorkloadKind:       "memory",
+					Mode:               "custom",
+					ComputerID:         "comp_1",
+					LocalRuntimeType:   "pi",
+					RuntimeModel:       "qwen3-8b",
+					RuntimeTemperature: nil,
+				},
+			},
+		}
+		agentStore := &fakeAgentStore{
+			agents: map[string]ComputerAgentRecord{
+				"agent_1": {AgentID: "agent_1", RuntimeType: "pi", RuntimeModel: "qwen3-32b", RuntimeReasoningEffort: "low"},
+			},
+		}
+		daemon := &fakeDaemonClient{
+			handler: func(_ context.Context, _ ComputerInfo, action string, payload map[string]any) (map[string]any, error) {
+				if action == "local_health_overview" {
+					return makeOverview(), nil
+				}
+				if action == "local_health_rollback_daemon" && payload["phase"] == "inspect" {
+					return map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_temp",
+							"computer_id": "comp_1",
+							"status":      "applied",
+							"param_diffs": snapshotDiffs,
+						},
+					}, nil
+				}
+				if action == "local_health_rollback_daemon" && payload["phase"] == "prepare_and_apply_daemon" {
+					return map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_id": "snap_temp",
+							"computer_id": "comp_1",
+							"status":      "applied",
+							"param_diffs": snapshotDiffs,
+						},
+						"teamhub_before_state": map[string]any{
+							"system_routes": map[string]any{
+								"memory": map[string]any{
+									"workload_kind":       "memory",
+									"mode":                "custom",
+									"computer_id":         "comp_1",
+									"local_runtime_type":  "pi",
+									"runtime_model":       "qwen3-8b",
+									"runtime_temperature": origTemp,
+								},
+							},
+							"agents": map[string]any{
+								"agent_1": map[string]any{"agent_id": "agent_1", "runtime_type": "pi", "runtime_model": "qwen3-32b", "runtime_reasoning_effort": "high"},
+							},
+						},
+						"restored_daemon_keys": []string{"daemon.idle_unload_ttl_sec"},
+						"skipped_daemon_keys":  []string{},
+					}, nil
+				}
+				return map[string]any{
+					"snapshot":      map[string]any{"snapshot_id": "snap_temp", "computer_id": "comp_1", "status": "rolled_back"},
+					"restored_keys": []string{"daemon.idle_unload_ttl_sec"},
+					"skipped_keys":  []string{},
+				}, nil
+			},
+		}
+
+		orch := NewOrchestrator(daemon, routeStore, agentStore, nil)
+		force := true
+		if _, err := orch.Rollback(context.Background(), owner, comp, httpapi.RollbackLocalHealthTuningRequest{
+			SnapshotId:     "snap_temp",
+			IdempotencyKey: "rb-temp",
+			Force:          &force,
+		}); err != nil {
+			t.Fatalf("rollback failed: %v", err)
+		}
+		restored := routeStore.routes["memory"]
+		if restored.RuntimeTemperature == nil || *restored.RuntimeTemperature != origTemp {
+			t.Fatalf("restored memory route temperature = %v, want %v", restored.RuntimeTemperature, origTemp)
+		}
+	})
 }
 
 func TestDismissAndUpdatePolicyValidationAndOwnership(t *testing.T) {

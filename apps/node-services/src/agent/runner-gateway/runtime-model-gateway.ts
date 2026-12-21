@@ -5,6 +5,7 @@ import {
 } from "../../runtime-model-call.js";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
 import {
+  RunnerModelInvokeTimeoutError,
   RunnerModelInvokeUnavailableError,
   RunnerModelInvokeYieldedError,
 } from "./runner-model-invocation.js";
@@ -57,6 +58,8 @@ function modelCallFailure(error: unknown): unknown {
     });
   if (error instanceof RunnerModelInvokeYieldedError)
     return new ModelCallError("yielded", error.message, { cause: error });
+  if (error instanceof RunnerModelInvokeTimeoutError)
+    return new ModelCallError("timed_out", error.message, { cause: error });
   if (error instanceof RangeError)
     return new ModelCallError("invalid_request", error.message, {
       cause: error,
