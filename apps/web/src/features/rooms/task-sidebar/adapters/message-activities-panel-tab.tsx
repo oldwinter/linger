@@ -85,9 +85,21 @@ export function MessageActivitiesPanelTab({
       !hidden && typeof client.listRoomRuntimePresentationRuns === "function",
     retry: false,
   });
-  const matchedRun = Array.isArray(linkedRuns.data?.items)
-    ? linkedRuns.data.items.at(-1)
-    : undefined;
+  const linkedItems = Array.isArray(linkedRuns.data?.items)
+    ? linkedRuns.data.items
+    : [];
+  // Prefer server-authoritative activity.run_id; never blindly pick items.at(-1)
+  // when multiple active runs are present in the same Room (P1-6).
+  const matchedRun = (() => {
+    const exactRunId = activities.data?.run_id;
+    if (exactRunId) {
+      return linkedItems.find((item) => item.run_id === exactRunId);
+    }
+    if (linkedItems.length === 1) return linkedItems[0];
+    const nonActive = linkedItems.filter((item) => item.status !== "active");
+    return nonActive.length === 1 ? nonActive[0] : undefined;
+  })();
+  const exactTraceRunId = activities.data?.run_id ?? matchedRun?.run_id;
   const linkedPresentationEvents = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
@@ -181,10 +193,10 @@ export function MessageActivitiesPanelTab({
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
               onClick={() =>
                 devMode.openTraceTarget({
-                  id: matchedRun?.run_id ?? message.id,
+                  id: exactTraceRunId ?? message.id,
                   roomId,
                   messageId: message.id,
-                  ...(matchedRun?.run_id ? { runId: matchedRun.run_id } : {}),
+                  ...(exactTraceRunId ? { runId: exactTraceRunId } : {}),
                   agentName: message.author.display_name,
                   createdAt: message.created_at,
                 })

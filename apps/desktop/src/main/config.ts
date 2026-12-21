@@ -4,6 +4,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -179,10 +180,23 @@ export function isValidCompanionEndpointUrl(raw: string): boolean {
   }
 }
 
+export const developerModeConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    cdpEnabled: z.boolean().default(false),
+    cdpPort: z
+      .number()
+      .int()
+      .min(MIN_DEVELOPER_CDP_PORT)
+      .max(MAX_DEVELOPER_CDP_PORT)
+      .default(DEFAULT_DEVELOPER_CDP_PORT),
+  })
+  .strict();
+
 // Non-secret desktop settings. The Gateway credential is kept apart
 // (computer-credential.ts). Keys of older versions, such as sandboxMode,
 // are dropped on read.
-const desktopConfig = z.object({
+export const desktopConfig = z.object({
   serverUrl: z.string().url().optional(),
   // Whether serverUrl points to a local server installed by this app, used to
   // detect an orphaned local config when the installation home is missing.
@@ -371,19 +385,7 @@ const desktopConfig = z.object({
     .catch(undefined),
   companionAutoSync: z.boolean().optional().catch(undefined),
   // LingerX Developer Mode preferences and opt-in loopback CDP port.
-  developerMode: z
-    .object({
-      enabled: z.boolean().default(false),
-      cdpEnabled: z.boolean().default(false),
-      cdpPort: z
-        .number()
-        .int()
-        .min(MIN_DEVELOPER_CDP_PORT)
-        .max(MAX_DEVELOPER_CDP_PORT)
-        .default(DEFAULT_DEVELOPER_CDP_PORT),
-    })
-    .optional()
-    .catch(undefined),
+  developerMode: developerModeConfigSchema.optional().catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 
@@ -555,15 +557,28 @@ export class ConfigStore {
   }
 
   update(patch: Partial<DesktopConfig>): DesktopConfig {
-    this.#value = desktopConfig.parse({ ...this.#value, ...patch });
+    const next = desktopConfig.parse({ ...this.#value, ...patch });
     // Defaults must never replace settings that could not be read.
-    if (this.#unreadable) return this.#value;
+    if (this.#unreadable) {
+      this.#value = next;
+      return this.#value;
+    }
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });
     const staged = `${this.#file}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, `${JSON.stringify(this.#value, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(staged, this.#file);
+    try {
+      writeFileSync(staged, `${JSON.stringify(next, null, 2)}\n`, {
+        mode: 0o600,
+      });
+      renameSync(staged, this.#file);
+    } catch (error) {
+      try {
+        unlinkSync(staged);
+      } catch {
+        // Best-effort cleanup of temp file on failed atomic write.
+      }
+      throw error;
+    }
+    this.#value = next;
     return this.#value;
   }
 }

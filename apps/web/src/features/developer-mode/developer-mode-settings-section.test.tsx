@@ -42,7 +42,7 @@ describe("DeveloperModeSettingsSection", () => {
     resetDeveloperModeStoreForTest();
   });
 
-  it("renders honest Web-only state for CDP while enabling Developer Mode and Client ID copy", async () => {
+  it("renders honest Web-only state for CDP and gates Debug Panel Open button behind Developer Mode (P1-9)", async () => {
     render(
       <InterfaceContext value={makeInterfaceMode("expert")}>
         <DeveloperModeProvider>
@@ -60,16 +60,24 @@ describe("DeveloperModeSettingsSection", () => {
     expect(screen.getByTestId("developer-mode-cdp-toggle")).toBeDisabled();
     expect(screen.getByTestId("developer-mode-cdp-port")).toBeDisabled();
 
+    // P1-9: Debug panel Open button is disabled until Developer Mode is enabled.
+    const openDebugBtn = screen.getByTestId("developer-mode-open-debug-panel");
+    expect(openDebugBtn).toBeDisabled();
+    expect(
+      screen.getByText(/Available when developer mode is enabled/i),
+    ).toBeInTheDocument();
+
     const devToggle = screen.getByTestId("developer-mode-toggle");
     expect(devToggle).not.toBeChecked();
     fireEvent.click(devToggle);
     await waitFor(() => {
       expect(devToggle).toBeChecked();
+      expect(openDebugBtn).toBeEnabled();
     });
   });
 
-  it("hides in Simple Mode when inactive and stays visible when active", () => {
-    const { container } = render(
+  it("hides in Simple Mode when inactive and stays visible on Desktop IPC failure with Retry (P1-10)", async () => {
+    const { container, unmount } = render(
       <InterfaceContext value={makeInterfaceMode("simple")}>
         <DeveloperModeProvider>
           <DeveloperModeSettingsSection />
@@ -77,9 +85,35 @@ describe("DeveloperModeSettingsSection", () => {
       </InterfaceContext>,
     );
     expect(container).toBeEmptyDOMElement();
+    unmount();
+
+    resetDeveloperModeStoreForTest();
+    const getState = vi.fn().mockRejectedValueOnce(new Error("IPC down"));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      developerMode: {
+        getState,
+        update: vi.fn(),
+        onState: () => () => {},
+        openDevTools: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    render(
+      <InterfaceContext value={makeInterfaceMode("simple")}>
+        <DeveloperModeProvider>
+          <DeveloperModeSettingsSection />
+        </DeveloperModeProvider>
+      </InterfaceContext>,
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("developer-mode-load-error"),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeInTheDocument();
   });
 
-  it("supports Desktop CDP toggle, port validation, restart prompt, and port_in_use status", async () => {
+  it("supports Desktop CDP toggle, 1024-65534 port validation, restart prompt, and accurate status badges (P0-1, P1-2)", async () => {
     const listeners = new Set<(next: unknown) => void>();
     const state = {
       enabled: false,
@@ -133,7 +167,6 @@ describe("DeveloperModeSettingsSection", () => {
       </InterfaceContext>,
     );
 
-    // Forced visible in Simple Mode because cdpRuntime.active is true!
     await waitFor(() => {
       expect(
         screen.getByTestId("developer-mode-settings-section"),
@@ -144,11 +177,11 @@ describe("DeveloperModeSettingsSection", () => {
       "3d2707e7-e4d3-415f-8d0a-cee9af93e8e8",
     );
 
-    // Invalid port shows alert without saving.
+    // Invalid port 65535 shows 1024-65534 validation error without saving.
     const portInput = screen.getByTestId("developer-mode-cdp-port");
-    fireEvent.change(portInput, { target: { value: "80" } });
+    fireEvent.change(portInput, { target: { value: "65535" } });
     fireEvent.blur(portInput);
-    expect(screen.getByRole("alert")).toHaveTextContent(/1024 and 65535/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/1024 and 65534/);
 
     // Valid port saves and surfaces restart banner with Restart LingerX button.
     fireEvent.change(portInput, { target: { value: "9333" } });
@@ -161,6 +194,49 @@ describe("DeveloperModeSettingsSection", () => {
     fireEvent.click(screen.getByRole("button", { name: /Restart LingerX/i }));
     await waitFor(() => {
       expect(restartApp).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("displays platform-accurate CLI override exit instructions (P2-1)", async () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      developerMode: {
+        getState: vi.fn(async () => ({
+          enabled: true,
+          cdpEnabled: false,
+          cdpPort: 9222,
+          savedCdpAddress: "127.0.0.1:9222",
+          clientId: "desktop-cli-uuid",
+          cdpRuntime: {
+            active: true,
+            host: "127.0.0.1" as const,
+            port: 9229,
+            address: "127.0.0.1:9229",
+            source: "cli" as const,
+            bindState: "listening" as const,
+            cliPort: 9229,
+            cliOverrideExitHint: "relaunch_without_cli" as const,
+          },
+          restartRequired: false,
+          devToolsAvailable: true,
+        })),
+        update: vi.fn(),
+        onState: () => () => {},
+        openDevTools: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    render(
+      <InterfaceContext value={makeInterfaceMode("expert")}>
+        <DeveloperModeProvider>
+          <DeveloperModeSettingsSection />
+        </DeveloperModeProvider>
+      </InterfaceContext>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("developer-mode-cdp-cli-banner"),
+      ).toHaveTextContent(/Quit and relaunch LingerX without that flag/i);
     });
   });
 });

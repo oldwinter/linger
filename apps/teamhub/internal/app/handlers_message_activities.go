@@ -10,11 +10,7 @@ import (
 )
 
 func (a *App) getMessageActivities(c *gin.Context) {
-	var params httpapi.GetMessageActivitiesParams
-	if err := c.ShouldBindQuery(&params); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid message activity query parameters")
-		return
-	}
+	params := contractParams[httpapi.GetMessageActivitiesParams](c)
 	includeInstructions := params.IncludeInstructions != nil && *params.IncludeInstructions
 	log, err := a.collaboration.MessageActivities(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("roomId"), c.Param("messageId"), a.messageActivityHistory(),
@@ -23,11 +19,7 @@ func (a *App) getMessageActivities(c *gin.Context) {
 }
 
 func (a *App) getRunActivities(c *gin.Context) {
-	var params httpapi.GetRunActivitiesParams
-	if err := c.ShouldBindQuery(&params); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid run activity query parameters")
-		return
-	}
+	params := contractParams[httpapi.GetRunActivitiesParams](c)
 	includeInstructions := params.IncludeInstructions != nil && *params.IncludeInstructions
 	log, err := a.collaboration.RunActivities(c.Request.Context(), currentPrincipal(c).Session.AccountID,
 		c.Param("roomId"), c.Param("runId"), a.messageActivityHistory(),

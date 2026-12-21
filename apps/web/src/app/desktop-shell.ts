@@ -44,9 +44,15 @@ export type DesktopCdpRuntimeSource = "cli" | "config" | "disabled";
 
 export type DesktopCdpBindState =
   | "inactive"
+  | "pending"
   | "listening"
   | "port_in_use"
+  | "not_listening"
   | "probe_failed";
+
+export type DesktopCdpCliOverrideExitHint =
+  | "restart_clears_cli"
+  | "relaunch_without_cli";
 
 export interface DesktopCdpRuntimeStatus {
   readonly active: boolean;
@@ -56,6 +62,7 @@ export interface DesktopCdpRuntimeStatus {
   readonly source: DesktopCdpRuntimeSource;
   readonly bindState: DesktopCdpBindState;
   readonly cliPort?: number;
+  readonly cliOverrideExitHint?: DesktopCdpCliOverrideExitHint;
 }
 
 export interface DesktopDeveloperModeState {

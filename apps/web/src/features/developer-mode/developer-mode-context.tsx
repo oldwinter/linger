@@ -37,6 +37,7 @@ export interface DeveloperModeContextValue {
   readonly setEnabled: (enabled: boolean) => Promise<boolean>;
   readonly setCdpEnabled: (cdpEnabled: boolean) => Promise<boolean>;
   readonly setCdpPort: (cdpPort: number) => Promise<boolean>;
+  readonly retryLoad: () => void;
   readonly openDevTools: ReturnType<
     typeof useDeveloperModeStore
   >["openDevTools"];
@@ -68,13 +69,24 @@ export function DeveloperModeProvider({
   readonly children: ReactNode;
 }) {
   const store = useDeveloperModeStore();
-  const [debugPanelOpen, setDebugPanelOpen] = useState(false);
+  const [rawDebugPanelOpen, setRawDebugPanelOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<DeveloperDebugTab>("traces");
   const [selectedTrace, setSelectedTrace] =
     useState<DeveloperTraceTarget | null>(null);
   const [recentTraces, setRecentTraces] = useState<
     readonly DeveloperTraceTarget[]
   >([]);
+
+  // Strictly gate drawer visibility on Developer Mode being enabled (P1-9).
+  const debugPanelOpen = store.state.enabled && rawDebugPanelOpen;
+
+  // When Developer Mode is turned off, immediately close drawer & clear selection
+  // so in-flight trace/instruction queries abort cleanly on unmount.
+  useEffect(() => {
+    if (store.state.enabled) return;
+    setRawDebugPanelOpen(false);
+    setSelectedTrace(null);
+  }, [store.state.enabled]);
 
   const recordTrace = useCallback((target: DeveloperTraceTarget) => {
     setRecentTraces((previous) => {
@@ -83,23 +95,28 @@ export function DeveloperModeProvider({
     });
   }, []);
 
-  const openDebugPanel = useCallback((tab?: DeveloperDebugTab) => {
-    if (tab) setActiveTab(tab);
-    setDebugPanelOpen(true);
-  }, []);
+  const openDebugPanel = useCallback(
+    (tab?: DeveloperDebugTab) => {
+      if (!store.state.enabled) return;
+      if (tab) setActiveTab(tab);
+      setRawDebugPanelOpen(true);
+    },
+    [store.state.enabled],
+  );
 
   const closeDebugPanel = useCallback(() => {
-    setDebugPanelOpen(false);
+    setRawDebugPanelOpen(false);
   }, []);
 
   const openTraceTarget = useCallback(
     (target: DeveloperTraceTarget) => {
+      if (!store.state.enabled) return;
       recordTrace(target);
       setSelectedTrace(target);
       setActiveTab("traces");
-      setDebugPanelOpen(true);
+      setRawDebugPanelOpen(true);
     },
-    [recordTrace],
+    [recordTrace, store.state.enabled],
   );
 
   // Cmd/Ctrl + Shift + D toggles the Developer Debug Panel when Developer Mode is enabled.
@@ -119,7 +136,7 @@ export function DeveloperModeProvider({
       if (isEditableTarget(event.target)) return;
       if (!debugPanelOpen && hasOpenModalDialog()) return;
       event.preventDefault();
-      setDebugPanelOpen((open) => !open);
+      setRawDebugPanelOpen((open) => !open);
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -133,6 +150,7 @@ export function DeveloperModeProvider({
       setEnabled: store.setEnabled,
       setCdpEnabled: store.setCdpEnabled,
       setCdpPort: store.setCdpPort,
+      retryLoad: store.retryLoad,
       openDevTools: store.openDevTools,
       debugPanelOpen,
       activeTab,
@@ -154,6 +172,7 @@ export function DeveloperModeProvider({
       selectedTrace,
       store.error,
       store.openDevTools,
+      store.retryLoad,
       store.saving,
       store.setCdpEnabled,
       store.setCdpPort,

@@ -11,7 +11,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,7 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { useAirgap } from "@/features/airgap/airgap-context";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
+import { roomRunStatusesQueryOptions } from "@/features/rooms/room-queries";
 import { roomRuntimePresentationEventsQueryOptions } from "@/features/rooms/runtime-status/runtime-presentation-events-query";
 import { SaveDiagnosticsButton } from "@/features/settings/save-diagnostics-button";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -31,6 +32,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 import {
   roomDiagnosticsEnabled,
   setRoomDiagnosticsEnabled,
@@ -42,7 +44,10 @@ import {
   type DeveloperTraceTarget,
 } from "../developer-mode-context";
 import { developerModeMessages as m } from "../developer-mode.messages";
-import { buildRunTraceView, redactTracePayload } from "../trace/trace-builder";
+import {
+  buildExportableDebugSnapshot,
+  buildRunTraceView,
+} from "../trace/trace-builder";
 import { TraceInspectorView } from "../trace/trace-inspector-view";
 
 interface DesktopAboutInfoSnapshot {
@@ -84,9 +89,13 @@ interface NetworkEventLike {
   readonly reason?: string;
 }
 
+const MAX_ROOM_RUNS_LISTED = 25;
+
 export function DebugPanelDrawer() {
   const t = useT();
   const titleId = useId();
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const { tenantId = "", roomId: activeRoomId } = useParams();
   const { client } = useTeamHubRuntime();
   const airgap = useAirgap();
@@ -110,49 +119,65 @@ export function DebugPanelDrawer() {
   const [roomDiagOn, setRoomDiagOn] = useState(() => roomDiagnosticsEnabled());
   const [copiedClientId, setCopiedClientId] = useState(false);
 
-  // Close drawer on Escape.
+  const isDrawerVisible = state.enabled && debugPanelOpen;
+
+  // Focus management: focus drawer on open and restore focus to opener on close (P2-4).
   useEffect(() => {
-    if (!debugPanelOpen) return;
+    if (!isDrawerVisible) return;
+    openerRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    closeButtonRef.current?.focus();
+    return () => {
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, [isDrawerVisible]);
+
+  // Close drawer on Escape while ignoring IME composition (P2-4).
+  useEffect(() => {
+    if (!isDrawerVisible) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !isImeComposition(event)) {
         event.preventDefault();
         closeDebugPanel();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeDebugPanel, debugPanelOpen]);
+  }, [closeDebugPanel, isDrawerVisible]);
 
   const aboutApi = getDesktopAboutApi();
   const aboutQuery = useQuery({
-    enabled: debugPanelOpen && typeof aboutApi?.getInfo === "function",
+    enabled: isDrawerVisible && typeof aboutApi?.getInfo === "function",
     queryKey: ["developer-mode", "desktop-about-info"],
     queryFn: () => aboutApi!.getInfo!(),
     retry: false,
     staleTime: 10_000,
   });
 
-  // Load recent runs for the currently viewed Room (when inside a Room).
+  // Load recent runs for the currently viewed Room via the real listRoomRunStatuses API (P1-5).
   const roomRunsQuery = useQuery({
+    ...roomRunStatusesQueryOptions(client, tenantId, activeRoomId ?? ""),
     enabled:
-      debugPanelOpen &&
+      isDrawerVisible &&
       Boolean(tenantId) &&
       Boolean(activeRoomId) &&
-      typeof client.listRoomRuntimePresentationRuns === "function",
-    queryKey: ["developer-mode", tenantId, "room-runs", activeRoomId ?? ""],
-    queryFn: () =>
-      client.listRoomRuntimePresentationRuns(activeRoomId!, {
-        limit: 25,
-      } as never),
+      typeof client.listRoomRunStatuses === "function",
     retry: false,
     staleTime: 5_000,
   });
 
-  const roomRuns = useMemo(
-    () =>
-      Array.isArray(roomRunsQuery.data?.items) ? roomRunsQuery.data.items : [],
-    [roomRunsQuery.data?.items],
-  );
+  const roomRuns = useMemo(() => {
+    const items = Array.isArray(roomRunsQuery.data?.items)
+      ? roomRunsQuery.data.items
+      : [];
+    return items.slice(0, MAX_ROOM_RUNS_LISTED);
+  }, [roomRunsQuery.data?.items]);
 
   const traceEntries = useMemo(() => {
     const byId = new Map<
@@ -197,14 +222,83 @@ export function DebugPanelDrawer() {
 
   const effectiveTarget = selectedTrace ?? traceEntries[0] ?? null;
 
-  // Resolve runId if only messageId is known on effectiveTarget.
+  // Stable query key based on actual request parameters (P1-7: avoids duplicate fetch
+  // when runId resolves from activityLog.run_id or linked runs) and passes AbortSignal.
+  const activityRequestScope = effectiveTarget?.messageId
+    ? `msg:${effectiveTarget.messageId}`
+    : effectiveTarget?.runId
+      ? `run:${effectiveTarget.runId}`
+      : "";
+
+  const activityLogQuery = useQuery({
+    enabled:
+      isDrawerVisible &&
+      activeTab === "traces" &&
+      Boolean(effectiveTarget?.roomId) &&
+      Boolean(activityRequestScope) &&
+      typeof client.api?.GET === "function",
+    queryKey: [
+      "developer-mode",
+      tenantId,
+      "trace-activities",
+      effectiveTarget?.roomId ?? "",
+      activityRequestScope,
+    ],
+    queryFn: ({ signal }) => {
+      if (effectiveTarget?.messageId) {
+        return teamHubData(
+          client.api.GET("/v0/rooms/{roomId}/messages/{messageId}/activities", {
+            params: {
+              path: {
+                roomId: effectiveTarget.roomId,
+                messageId: effectiveTarget.messageId,
+              },
+              query: { include_instructions: true },
+            },
+            signal,
+          }),
+        );
+      }
+      return teamHubData(
+        client.api.GET("/v0/rooms/{roomId}/runs/{runId}/activities", {
+          params: {
+            path: {
+              roomId: effectiveTarget!.roomId,
+              runId: effectiveTarget!.runId!,
+            },
+            query: { include_instructions: true },
+          },
+          signal,
+        }),
+      );
+    },
+    retry: false,
+    staleTime: 15_000,
+    refetchInterval: (query) => {
+      if (!isDrawerVisible || activeTab !== "traces") return false;
+      const runIdForCheck = effectiveTarget?.runId ?? query.state.data?.run_id;
+      const liveRun = runIdForCheck
+        ? roomRuns.find((r) => r.run_id === runIdForCheck)
+        : undefined;
+      return liveRun?.status === "active" ? 1_500 : false;
+    },
+    refetchIntervalInBackground: false,
+  });
+
+  const serverLinkedRunId =
+    effectiveTarget?.runId ?? activityLogQuery.data?.run_id;
+
+  // Fallback message -> run lookup ONLY when older server omits activityLog.run_id.
+  // Never blindly pick items.at(-1) because runtime-presentation-runs also returns
+  // unrelated queued/running room runs (P1-6).
   const linkedMessageRunsQuery = useQuery({
     enabled:
-      debugPanelOpen &&
+      isDrawerVisible &&
       activeTab === "traces" &&
       Boolean(effectiveTarget?.roomId) &&
       Boolean(effectiveTarget?.messageId) &&
-      !effectiveTarget?.runId &&
+      !serverLinkedRunId &&
+      !activityLogQuery.isPending &&
       typeof client.listRoomRuntimePresentationRuns === "function",
     queryKey: [
       "developer-mode",
@@ -221,15 +315,29 @@ export function DebugPanelDrawer() {
     staleTime: 10_000,
   });
 
-  const matchedRun = useMemo(() => {
-    if (effectiveTarget?.runId) {
-      return roomRuns.find((r) => r.run_id === effectiveTarget.runId);
-    }
+  const fallbackCandidateRuns = useMemo(() => {
     const items = linkedMessageRunsQuery.data?.items;
-    return Array.isArray(items) ? items.at(-1) : undefined;
-  }, [effectiveTarget?.runId, linkedMessageRunsQuery.data?.items, roomRuns]);
+    if (!Array.isArray(items) || items.length === 0) return [];
+    // If an unambiguous single terminal run came back, it belongs to this message.
+    const nonActive = items.filter((item) => item.status !== "active");
+    if (items.length === 1) return items;
+    if (nonActive.length === 1) return nonActive;
+    return [];
+  }, [linkedMessageRunsQuery.data?.items]);
 
-  const resolvedRunId = effectiveTarget?.runId ?? matchedRun?.run_id;
+  const fallbackCandidateRun = fallbackCandidateRuns[0];
+  const resolvedRunId = serverLinkedRunId ?? fallbackCandidateRun?.run_id;
+  const matchedRun = useMemo(() => {
+    if (!resolvedRunId) return undefined;
+    return (
+      roomRuns.find((r) => r.run_id === resolvedRunId) ??
+      (fallbackCandidateRun?.run_id === resolvedRunId
+        ? fallbackCandidateRun
+        : undefined)
+    );
+  }, [fallbackCandidateRun, resolvedRunId, roomRuns]);
+
+  const isTargetRunning = matchedRun?.status === "active";
 
   const presentationEventsQuery = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
@@ -239,94 +347,97 @@ export function DebugPanelDrawer() {
       resolvedRunId ?? "",
     ),
     enabled:
-      debugPanelOpen &&
+      isDrawerVisible &&
       activeTab === "traces" &&
       Boolean(effectiveTarget?.roomId) &&
       Boolean(resolvedRunId) &&
       typeof client.api?.GET === "function",
     retry: false,
+    refetchInterval:
+      isDrawerVisible && activeTab === "traces" && isTargetRunning
+        ? 1_500
+        : false,
+    refetchIntervalInBackground: false,
   });
 
-  const activityLogQuery = useQuery({
-    enabled:
-      debugPanelOpen &&
-      activeTab === "traces" &&
-      Boolean(effectiveTarget?.roomId) &&
-      Boolean(effectiveTarget?.messageId || resolvedRunId) &&
-      typeof client.api?.GET === "function",
-    queryKey: [
-      "developer-mode",
-      tenantId,
-      "trace-activities",
-      effectiveTarget?.roomId ?? "",
-      effectiveTarget?.messageId ?? "",
-      resolvedRunId ?? "",
-    ],
-    queryFn: () => {
-      if (effectiveTarget?.messageId) {
-        return teamHubData(
-          client.api.GET("/v0/rooms/{roomId}/messages/{messageId}/activities", {
-            params: {
-              path: {
-                roomId: effectiveTarget.roomId,
-                messageId: effectiveTarget.messageId,
-              },
-              query: { include_instructions: true },
-            },
-          }),
-        );
-      }
-      return teamHubData(
-        client.api.GET("/v0/rooms/{roomId}/runs/{runId}/activities", {
-          params: {
-            path: {
-              roomId: effectiveTarget!.roomId,
-              runId: resolvedRunId!,
-            },
-            query: { include_instructions: true },
-          },
-        }),
-      );
-    },
-    retry: false,
-    staleTime: 15_000,
-  });
+  // When resolved via fallback (without server run_id), verify that the presentation
+  // events do not belong to a completely different output message (P1-6).
+  const fallbackEventsVerified = useMemo(() => {
+    if (serverLinkedRunId || !effectiveTarget?.messageId) return true;
+    const items = presentationEventsQuery.data?.items;
+    if (!items || items.length === 0) return false;
+    const outputs = items.filter(
+      (rec) => rec.event.type === "presentation.output_created",
+    );
+    if (outputs.length === 0) return false;
+    return outputs.some(
+      (rec) =>
+        rec.event.type === "presentation.output_created" &&
+        rec.event.output_id === effectiveTarget.messageId,
+    );
+  }, [
+    effectiveTarget?.messageId,
+    presentationEventsQuery.data?.items,
+    serverLinkedRunId,
+  ]);
+
+  const safePresentationEvents = fallbackEventsVerified
+    ? presentationEventsQuery.data?.items
+    : undefined;
+  const unlinkedRunNotice = Boolean(
+    effectiveTarget?.messageId &&
+    !serverLinkedRunId &&
+    !linkedMessageRunsQuery.isPending &&
+    (!resolvedRunId || !fallbackEventsVerified),
+  );
 
   const builtTrace = useMemo(() => {
     if (!effectiveTarget) return null;
     return buildRunTraceView({
-      traceId: resolvedRunId ?? effectiveTarget.messageId ?? effectiveTarget.id,
+      traceId:
+        (fallbackEventsVerified ? resolvedRunId : undefined) ??
+        effectiveTarget.messageId ??
+        effectiveTarget.id,
       roomId: effectiveTarget.roomId,
       messageId: effectiveTarget.messageId,
       agentName: effectiveTarget.agentName,
-      runCreatedAt: matchedRun?.created_at ?? effectiveTarget.createdAt,
-      runUpdatedAt: matchedRun?.finished_at ?? matchedRun?.updated_at,
-      runStatus: matchedRun?.status,
-      presentationEvents: presentationEventsQuery.data?.items,
+      runCreatedAt: fallbackEventsVerified
+        ? (matchedRun?.created_at ?? effectiveTarget.createdAt)
+        : effectiveTarget.createdAt,
+      runUpdatedAt: fallbackEventsVerified
+        ? (matchedRun?.finished_at ?? matchedRun?.updated_at)
+        : undefined,
+      runStatus: fallbackEventsVerified ? matchedRun?.status : undefined,
+      presentationEvents: safePresentationEvents,
       activityLog: activityLogQuery.data,
+      activityLoadError: activityLogQuery.isError,
+      eventsLoadError: presentationEventsQuery.isError,
       clientId: state.clientId,
     });
   }, [
     activityLogQuery.data,
+    activityLogQuery.isError,
     effectiveTarget,
+    fallbackEventsVerified,
     matchedRun?.created_at,
     matchedRun?.finished_at,
     matchedRun?.status,
     matchedRun?.updated_at,
-    presentationEventsQuery.data?.items,
+    presentationEventsQuery.isError,
     resolvedRunId,
+    safePresentationEvents,
     state.clientId,
   ]);
 
   const networkActivityQuery = useQuery({
     enabled:
-      debugPanelOpen &&
+      isDrawerVisible &&
       activeTab === "events" &&
       typeof client.api?.GET === "function",
     queryKey: ["developer-mode", "local-network-activity"],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const serverData = await teamHubData(
-        client.api.GET("/v0/local/network-activity"),
+        client.api.GET("/v0/local/network-activity", { signal }),
       ).catch(() => null);
       const events: NetworkEventLike[] = [];
       if (Array.isArray(serverData?.events)) {
@@ -340,7 +451,7 @@ export function DebugPanelDrawer() {
     staleTime: 5_000,
   });
 
-  if (!debugPanelOpen) return null;
+  if (!isDrawerVisible) return null;
 
   const failedRuns = roomRuns.filter(
     (run) => run.status === "aborted" || Boolean(run.failure),
@@ -366,33 +477,20 @@ export function DebugPanelDrawer() {
   }
 
   function handleExportDiagnosticSnapshot() {
-    const snapshot = redactTracePayload({
-      schema_version: 1,
-      exported_at: new Date().toISOString(),
-      safety: {
-        read_only: true,
-        credentials_redacted: true,
-      },
-      client_id: state.clientId,
-      developer_mode: {
+    const snapshot = buildExportableDebugSnapshot({
+      includeIdentifiers: false,
+      clientId: state.clientId,
+      developerMode: {
         enabled: state.enabled,
-        is_desktop: state.isDesktop,
-        cdp_enabled: state.cdpEnabled,
-        cdp_port: state.cdpPort,
-        cdp_runtime: state.cdpRuntime,
+        isDesktop: state.isDesktop,
+        cdpEnabled: state.cdpEnabled,
+        cdpPort: state.cdpPort,
+        cdpRuntime: state.cdpRuntime,
       },
-      airgap_enabled: airgap.enabled,
+      airgapEnabled: airgap.enabled,
       about: aboutQuery.data ?? null,
-      recent_trace_count: traceEntries.length,
-      failed_run_count: failedRuns.length,
-      recent_failed_runs: failedRuns.slice(0, 10).map((run) => ({
-        run_id: run.run_id,
-        agent: run.agent?.display_name,
-        status: run.status,
-        stop_reason: run.stop_reason,
-        failure: run.failure,
-        updated_at: run.updated_at,
-      })),
+      recentTraceCount: traceEntries.length,
+      failedRuns,
     });
     const blob = new Blob([`${JSON.stringify(snapshot, null, 2)}\n`], {
       type: "application/json",
@@ -402,6 +500,7 @@ export function DebugPanelDrawer() {
   }
 
   async function handleCopyClientId() {
+    if (!state.clientId) return;
     try {
       await writeClipboardText(state.clientId);
     } catch {
@@ -420,11 +519,31 @@ export function DebugPanelDrawer() {
         ? t(m.cdpStatusPortInUse, {
             port: String(state.cdpRuntime.port ?? state.cdpPort),
           })
-        : state.cdpRuntime.source === "cli" && state.cdpRuntime.address
-          ? t(m.cdpStatusCliOverride, { address: state.cdpRuntime.address })
-          : state.cdpRuntime.address
-            ? t(m.cdpStatusListening, { address: state.cdpRuntime.address })
-            : t(m.runtimeCdpDisabled);
+        : state.cdpRuntime.bindState === "not_listening" &&
+            state.cdpRuntime.address
+          ? t(m.cdpStatusNotListening, { address: state.cdpRuntime.address })
+          : state.cdpRuntime.bindState === "probe_failed" &&
+              state.cdpRuntime.address
+            ? t(m.cdpStatusProbeFailed, { address: state.cdpRuntime.address })
+            : state.cdpRuntime.bindState === "pending" &&
+                state.cdpRuntime.address
+              ? t(m.cdpStatusPending, { address: state.cdpRuntime.address })
+              : state.cdpRuntime.source === "cli" && state.cdpRuntime.address
+                ? t(m.cdpStatusCliOverride, {
+                    address: state.cdpRuntime.address,
+                  })
+                : state.cdpRuntime.address
+                  ? t(m.cdpStatusListening, {
+                      address: state.cdpRuntime.address,
+                    })
+                  : t(m.runtimeCdpDisabled);
+
+  const traceBothFailed =
+    activityLogQuery.isError &&
+    (!resolvedRunId || presentationEventsQuery.isError);
+  const traceStillLoading =
+    activityLogQuery.isPending &&
+    (!resolvedRunId || presentationEventsQuery.isPending);
 
   return (
     <div
@@ -437,6 +556,7 @@ export function DebugPanelDrawer() {
       <button
         aria-label={t(m.closeDrawer)}
         className="fixed inset-0 cursor-default bg-black/35 backdrop-blur-[1px]"
+        data-voice-close=""
         onClick={closeDebugPanel}
         tabIndex={-1}
         type="button"
@@ -481,8 +601,10 @@ export function DebugPanelDrawer() {
               <SaveDiagnosticsButton tone="secondary" />
             ) : null}
             <button
+              ref={closeButtonRef}
               aria-label={t(m.closeDrawer)}
               className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-close=""
               onClick={closeDebugPanel}
               title={t(m.closeDrawer)}
               type="button"
@@ -492,12 +614,12 @@ export function DebugPanelDrawer() {
           </div>
         </header>
 
-        {/* Body */}
-        <div className="min-h-0 flex-1 overflow-hidden p-4">
+        {/* Body (allows vertical scroll on narrow viewports, split scroll on desktop) */}
+        <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-4 lg:overflow-hidden">
           {activeTab === "traces" ? (
-            <div className="grid h-full min-h-0 grid-cols-1 gap-3 lg:grid-cols-12">
+            <div className="grid min-h-0 grid-cols-1 gap-3 lg:h-full lg:grid-cols-12">
               {/* Trace list */}
-              <div className="flex min-h-40 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-3">
+              <div className="flex max-h-60 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-3 lg:max-h-none">
                 <div className="space-y-2 border-b border-border p-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-foreground">
@@ -515,7 +637,7 @@ export function DebugPanelDrawer() {
                     />
                     <input
                       aria-label={t(m.tracesSearchPlaceholder)}
-                      className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onChange={(event) => setTraceSearch(event.target.value)}
                       placeholder={t(m.tracesSearchPlaceholder)}
                       type="search"
@@ -547,6 +669,15 @@ export function DebugPanelDrawer() {
                 </div>
 
                 <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
+                  {roomRunsQuery.isError ? (
+                    <p
+                      className="mb-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-[11px] text-(--app-status-danger-text)"
+                      data-testid="developer-debug-runs-error"
+                      role="alert"
+                    >
+                      {t(m.tracesRoomLoadFailed)}
+                    </p>
+                  ) : null}
                   {traceEntries.length === 0 ? (
                     <div className="px-3 py-8 text-center">
                       <p className="text-xs font-medium text-foreground">
@@ -618,15 +749,23 @@ export function DebugPanelDrawer() {
                       {t(m.tracesEmptyBody)}
                     </p>
                   </div>
-                ) : presentationEventsQuery.isPending &&
-                  activityLogQuery.isPending ? (
+                ) : traceStillLoading ? (
                   <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
                     {t(m.tracesLoading)}
+                  </div>
+                ) : traceBothFailed ? (
+                  <div
+                    className="flex h-full items-center justify-center rounded-xl border border-(--app-status-danger-border) bg-card p-8 text-xs text-(--app-status-danger-text)"
+                    data-testid="developer-trace-load-error"
+                    role="alert"
+                  >
+                    {t(m.tracesLoadFailed)}
                   </div>
                 ) : builtTrace ? (
                   <TraceInspectorView
                     key={builtTrace.traceId}
                     trace={builtTrace}
+                    unlinkedRunNotice={unlinkedRunNotice}
                   />
                 ) : (
                   <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
@@ -717,12 +856,13 @@ export function DebugPanelDrawer() {
                         {t(m.runtimeFieldClientId)}
                       </dt>
                       <dd className="truncate font-mono text-xs text-foreground">
-                        {state.clientId}
+                        {state.clientId || t(m.clientIdLoading)}
                       </dd>
                     </div>
                     <button
                       aria-label={t(m.copyClientId)}
-                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+                      disabled={!state.clientId}
                       onClick={() => void handleCopyClientId()}
                       type="button"
                     >
@@ -734,9 +874,14 @@ export function DebugPanelDrawer() {
                   </div>
                   <EnvCell
                     hint={
-                      state.isDesktop && state.restartRequired
-                        ? `${state.savedCdpAddress} · ${t(m.cdpRestartNotice)}`
-                        : undefined
+                      state.isDesktop && state.cdpRuntime.source === "cli"
+                        ? state.cdpRuntime.cliOverrideExitHint ===
+                          "restart_clears_cli"
+                          ? t(m.cdpCliExitPackagedMac)
+                          : t(m.cdpCliExitRelaunch)
+                        : state.isDesktop && state.restartRequired
+                          ? `${state.savedCdpAddress} · ${t(m.cdpRestartNotice)}`
+                          : undefined
                     }
                     label={t(m.runtimeFieldCdp)}
                     mono
@@ -801,7 +946,14 @@ export function DebugPanelDrawer() {
                 <h3 className="text-xs font-semibold text-foreground">
                   {t(m.eventsFailedRunsTitle)}
                 </h3>
-                {failedRuns.length === 0 ? (
+                {roomRunsQuery.isError ? (
+                  <p
+                    className="mt-2 text-xs text-(--app-status-danger-text)"
+                    role="alert"
+                  >
+                    {t(m.tracesRoomLoadFailed)}
+                  </p>
+                ) : failedRuns.length === 0 ? (
                   <p className="mt-2 text-xs text-muted-foreground">
                     {t(m.eventsNoFailedRuns)}
                   </p>

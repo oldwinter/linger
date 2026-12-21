@@ -55,6 +55,8 @@ type RuntimeHistory struct {
 	PreviousCursor string
 }
 
+// RuntimeHistoryInstructions carries sanitized system and developer instruction
+// blocks extracted from the Agent Runtime's native history.
 type RuntimeHistoryInstructions struct {
 	Status string
 	Source string
@@ -62,6 +64,8 @@ type RuntimeHistoryInstructions struct {
 	Blocks []RuntimeHistoryInstructionBlock
 }
 
+// RuntimeHistoryInstructionBlock is one sanitized instruction entry captured
+// from a native Runtime history record.
 type RuntimeHistoryInstructionBlock struct {
 	RecordOrdinal  int
 	RecordType     string

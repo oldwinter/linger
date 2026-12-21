@@ -35,6 +35,7 @@ export interface DesktopDeveloperModeHost {
   readonly openDevTools?: () => boolean;
   readonly probeCdpPort?: (
     port: number,
+    options?: { readonly signal?: AbortSignal },
   ) => Promise<DesktopCdpRuntimeStatus["bindState"]>;
 }
 
@@ -49,6 +50,7 @@ export function registerDeveloperModeIpc(
 ): () => void {
   let cdpRuntime: DesktopCdpRuntimeStatus = host.initialCdpRuntime;
   let disposed = false;
+  const probeAbortController = new AbortController();
 
   const readSaved = (): PersistedDeveloperModeConfig => {
     const stored = ctx.config.get().developerMode;
@@ -108,7 +110,7 @@ export function registerDeveloperModeIpc(
   if (cdpRuntime.active && cdpRuntime.port !== undefined) {
     const probe = host.probeCdpPort ?? probeLoopbackCdpEndpoint;
     const port = cdpRuntime.port;
-    void probe(port)
+    void probe(port, { signal: probeAbortController.signal })
       .then((bindState) => {
         if (disposed) return;
         cdpRuntime = { ...cdpRuntime, bindState };
@@ -123,5 +125,6 @@ export function registerDeveloperModeIpc(
 
   return () => {
     disposed = true;
+    probeAbortController.abort();
   };
 }

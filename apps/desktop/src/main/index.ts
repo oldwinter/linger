@@ -71,6 +71,7 @@ import {
 } from "./deferred-upgrade-wiring.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
 import {
+  applyStartupCdpSwitches,
   initialCdpRuntimeStatus,
   resolveStartupCdpDecision,
 } from "./developer-mode.js";
@@ -194,9 +195,7 @@ const startupCdpDecision = resolveStartupCdpDecision({
   argv: process.argv.slice(1),
   userDataDir: app.getPath("userData"),
 });
-for (const [switchName, switchValue] of startupCdpDecision.switches) {
-  app.commandLine.appendSwitch(switchName, switchValue);
-}
+applyStartupCdpSwitches(app.commandLine, startupCdpDecision);
 
 // Windows shows notifications only for an app id that a Start menu shortcut
 // carries. The installer makes the shortcut; the app writes the id into it.
@@ -1410,7 +1409,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       }),
       localVaultsHost,
       developerModeHost: {
-        initialCdpRuntime: initialCdpRuntimeStatus(startupCdpDecision),
+        initialCdpRuntime: initialCdpRuntimeStatus(startupCdpDecision, {
+          platform: process.platform,
+          isPackaged: app.isPackaged,
+        }),
         openDevTools: () => windows.openDevTools(),
       },
       imessage: imessage !== undefined,

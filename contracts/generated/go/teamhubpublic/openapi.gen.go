@@ -28028,6 +28028,9 @@ type MessageActivityInstructions struct {
 	Reason *string                           `json:"reason,omitempty"`
 	Source string                            `json:"source"`
 	Status MessageActivityInstructionsStatus `json:"status"`
+
+	// Truncated True when instruction blocks were truncated to stay within the response byte budget.
+	Truncated *bool `json:"truncated,omitempty"`
 }
 
 // MessageActivityInstructionsStatus defines model for MessageActivityInstructions.Status.
@@ -28044,8 +28047,11 @@ type MessageActivityLog struct {
 	Reason       *string                      `json:"reason,omitempty"`
 
 	// Records Sanitized Provider-native records for the exact turn. When the Provider omits native turn identity, only exact tool-call records are returned.
-	Records []MessageActivityRecord  `json:"records"`
-	Status  MessageActivityLogStatus `json:"status"`
+	Records []MessageActivityRecord `json:"records"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  *Id                      `json:"run_id,omitempty"`
+	Status MessageActivityLogStatus `json:"status"`
 
 	// Truncated True when the response reached the bounded record limit.
 	Truncated bool `json:"truncated"`

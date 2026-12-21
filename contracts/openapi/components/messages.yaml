@@ -415,6 +415,9 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Server-authoritative Room Run ID linked to this activity log, when known.
         reason:
           type: string
           minLength: 1
@@ -457,6 +460,9 @@ components:
           type: string
           minLength: 1
           maxLength: 500
+        truncated:
+          type: boolean
+          description: True when instruction blocks were truncated to stay within the response byte budget.
         blocks:
           type: array
           maxItems: 512

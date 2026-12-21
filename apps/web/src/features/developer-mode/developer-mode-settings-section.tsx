@@ -60,6 +60,7 @@ export function DeveloperModeSettingsSection() {
     ? context.setCdpEnabled
     : fallbackStore.setCdpEnabled;
   const setCdpPort = context ? context.setCdpPort : fallbackStore.setCdpPort;
+  const retryLoad = context ? context.retryLoad : fallbackStore.retryLoad;
   const openDebugPanel = context?.openDebugPanel;
 
   const portInputId = useId();
@@ -77,11 +78,12 @@ export function DeveloperModeSettingsSection() {
     return null;
   }
 
+  const desktopReady = !state.isDesktop || state.loadStatus === "ready";
   const restartApp = getDesktopRestartApp();
   const cdpRuntime = state.cdpRuntime;
 
   async function commitPortDraft() {
-    if (!state.isDesktop) return;
+    if (!state.isDesktop || !desktopReady) return;
     const trimmed = portDraft.trim();
     if (!/^[0-9]{4,5}$/.test(trimmed)) {
       setPortError(t(m.cdpPortInvalid));
@@ -111,6 +113,7 @@ export function DeveloperModeSettingsSection() {
   }
 
   async function handleCopyClientId() {
+    if (!state.clientId) return;
     try {
       await writeClipboardText(state.clientId);
     } catch {
@@ -132,13 +135,34 @@ export function DeveloperModeSettingsSection() {
   }
 
   const cdpBadge = (() => {
-    if (!state.isDesktop || !cdpRuntime.active) return null;
+    if (!state.isDesktop || !desktopReady || !cdpRuntime.active) return null;
     if (cdpRuntime.bindState === "port_in_use") {
       return (
         <SettingsStatusBadge tone="danger">
           {t(m.cdpStatusPortInUse, {
             port: String(cdpRuntime.port ?? state.cdpPort),
           })}
+        </SettingsStatusBadge>
+      );
+    }
+    if (cdpRuntime.bindState === "not_listening" && cdpRuntime.address) {
+      return (
+        <SettingsStatusBadge tone="danger">
+          {t(m.cdpStatusNotListening, { address: cdpRuntime.address })}
+        </SettingsStatusBadge>
+      );
+    }
+    if (cdpRuntime.bindState === "probe_failed" && cdpRuntime.address) {
+      return (
+        <SettingsStatusBadge tone="warning">
+          {t(m.cdpStatusProbeFailed, { address: cdpRuntime.address })}
+        </SettingsStatusBadge>
+      );
+    }
+    if (cdpRuntime.bindState === "pending" && cdpRuntime.address) {
+      return (
+        <SettingsStatusBadge tone="neutral">
+          {t(m.cdpStatusPending, { address: cdpRuntime.address })}
         </SettingsStatusBadge>
       );
     }
@@ -156,25 +180,28 @@ export function DeveloperModeSettingsSection() {
         </SettingsStatusBadge>
       );
     }
-    if (cdpRuntime.address) {
-      return (
-        <SettingsStatusBadge tone="neutral">
-          {t(m.cdpStatusProbeFailed, { address: cdpRuntime.address })}
-        </SettingsStatusBadge>
-      );
-    }
     return null;
   })();
+
+  const isCdpProblem =
+    cdpRuntime.bindState === "port_in_use" ||
+    cdpRuntime.bindState === "not_listening" ||
+    cdpRuntime.bindState === "probe_failed";
+
+  const canOpenDebugPanel =
+    Boolean(openDebugPanel) && state.enabled && desktopReady;
 
   return (
     <SettingsSection
       data-testid="developer-mode-settings-section"
       hint={t(m.sectionHint)}
       meta={
-        state.enabled || cdpRuntime.active ? (
-          <SettingsStatusBadge
-            tone={cdpRuntime.bindState === "port_in_use" ? "danger" : "warning"}
-          >
+        state.loadStatus === "error" ? (
+          <SettingsStatusBadge tone="danger">
+            {t(m.cdpSaveError)}
+          </SettingsStatusBadge>
+        ) : state.enabled || cdpRuntime.active ? (
+          <SettingsStatusBadge tone={isCdpProblem ? "danger" : "warning"}>
             {t(m.activeBadge)}
           </SettingsStatusBadge>
         ) : undefined
@@ -182,6 +209,20 @@ export function DeveloperModeSettingsSection() {
       title={t(m.sectionTitle)}
     >
       <SettingsCard>
+        {state.isDesktop && state.loadStatus === "error" ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-(--app-status-danger-surface) px-4 py-3 text-xs text-(--app-status-danger-text)"
+            data-testid="developer-mode-load-error"
+            role="alert"
+          >
+            <span>{t(m.desktopLoadError)}</span>
+            <Button onClick={retryLoad} size="compact" tone="secondary">
+              <Icon icon={RefreshIcon} size={13} />
+              {t(m.retryLoad)}
+            </Button>
+          </div>
+        ) : null}
+
         {/* Row 1: Enable developer mode */}
         <SettingRow
           description={t(m.enableDescription)}
@@ -210,7 +251,7 @@ export function DeveloperModeSettingsSection() {
             checked={state.enabled}
             className="agent-connector-switch"
             data-testid="developer-mode-toggle"
-            disabled={saving}
+            disabled={saving || !desktopReady}
             onChange={(event) => {
               void setEnabled(event.target.checked);
             }}
@@ -227,7 +268,31 @@ export function DeveloperModeSettingsSection() {
               : t(m.cdpWebOnlyDescription)
           }
           footer={
-            state.isDesktop && state.restartRequired ? (
+            state.isDesktop && desktopReady && cdpRuntime.source === "cli" ? (
+              <div
+                className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+                data-testid="developer-mode-cdp-cli-banner"
+                role="status"
+              >
+                <span>
+                  {cdpRuntime.cliOverrideExitHint === "restart_clears_cli"
+                    ? t(m.cdpCliExitPackagedMac)
+                    : t(m.cdpCliExitRelaunch)}
+                </span>
+                {cdpRuntime.cliOverrideExitHint === "restart_clears_cli" &&
+                restartApp ? (
+                  <Button
+                    loading={restarting}
+                    onClick={() => void handleRestart()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={RefreshIcon} size={13} />
+                    {restarting ? t(m.cdpRestarting) : t(m.cdpRestartNow)}
+                  </Button>
+                ) : null}
+              </div>
+            ) : state.isDesktop && desktopReady && state.restartRequired ? (
               <div
                 className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
                 data-testid="developer-mode-cdp-restart-banner"
@@ -267,7 +332,7 @@ export function DeveloperModeSettingsSection() {
             checked={state.isDesktop ? state.cdpEnabled : false}
             className="agent-connector-switch"
             data-testid="developer-mode-cdp-toggle"
-            disabled={!state.isDesktop || saving}
+            disabled={!state.isDesktop || !desktopReady || saving}
             onChange={(event) => {
               void setCdpEnabled(event.target.checked);
             }}
@@ -300,7 +365,7 @@ export function DeveloperModeSettingsSection() {
                 : "border-border",
             )}
             data-testid="developer-mode-cdp-port"
-            disabled={!state.isDesktop || saving}
+            disabled={!state.isDesktop || !desktopReady || saving}
             id={portInputId}
             inputMode="numeric"
             max={MAX_CDP_PORT}
@@ -325,14 +390,15 @@ export function DeveloperModeSettingsSection() {
             <code
               className="truncate rounded-md bg-muted/60 px-2 py-1 font-mono text-xs text-muted-foreground select-all"
               data-testid="developer-mode-client-id"
-              title={state.clientId}
+              title={state.clientId || t(m.clientIdLoading)}
             >
-              {state.clientId}
+              {state.clientId || t(m.clientIdLoading)}
             </code>
             <button
               aria-label={t(m.copyClientId)}
-              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
               data-testid="developer-mode-copy-client-id"
+              disabled={!state.clientId}
               onClick={() => void handleCopyClientId()}
               title={t(m.copyClientId)}
               type="button"
@@ -348,7 +414,11 @@ export function DeveloperModeSettingsSection() {
 
         {/* Row 5: Debug panel */}
         <SettingRow
-          description={t(m.debugPanelDescription)}
+          description={
+            state.enabled
+              ? t(m.debugPanelDescription)
+              : `${t(m.debugPanelDescription)} ${t(m.debugPanelDisabledHint)}`
+          }
           label={t(m.debugPanelLabel)}
           leading={
             <span className="flex size-8 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
@@ -358,9 +428,12 @@ export function DeveloperModeSettingsSection() {
         >
           <Button
             data-testid="developer-mode-open-debug-panel"
-            disabled={!openDebugPanel}
+            disabled={!canOpenDebugPanel}
             onClick={() => openDebugPanel?.("traces")}
             size="compact"
+            title={
+              state.enabled ? t(m.openDebugPanel) : t(m.debugPanelDisabledHint)
+            }
             tone="secondary"
           >
             {t(m.openDebugPanel)}

@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -23,6 +26,22 @@ const messageActivityRecordLimit = 10000
 // Runtime history so corrupt cursor chains or unbounded histories cannot spin
 // indefinitely or exhaust memory.
 const maxMessageActivityHistoryPages = 200
+
+// maxMessageActivityInstructionsBytes caps the total UTF-8 size of returned
+// instruction blocks per MessageActivityLog response.
+const maxMessageActivityInstructionsBytes = 128 * 1024
+
+var (
+	instructionPEMRe          = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	instructionCookieHeaderRe = regexp.MustCompile(`(?im)\b(set-cookie|cookie)\s*:\s*[^\r\n]+`)
+	instructionAuthSchemeRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	instructionLingerTokenRe  = regexp.MustCompile(`\b(?:th_(?:svc|agent|run|sess|usr|api|pat)|thk|lng|lmc|mcp_ctx|cli_ctx)_[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{3,})?`)
+	instructionJWTRe          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b`)
+	instructionVendorKeyRe    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b`)
+	instructionKVSecretRe     = regexp.MustCompile(`(?i)\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*[^\s,;]+`)
+	instructionPosixPathRe    = regexp.MustCompile(`(?:/Users/[^/\s"'` + "`" + `]+|/home/[^/\s"'` + "`" + `]+|/(?:private/)?tmp|/private/var|/var/(?:lib|folders))(?:/[^\s"'` + "`" + `<>]*)?`)
+	instructionWinPathRe      = regexp.MustCompile(`[A-Za-z]:\\Users\\[^\s"'` + "`" + `<>]*`)
+)
 
 type messageActivityIdentity struct {
 	callIDs      map[string]struct{}
@@ -323,17 +342,26 @@ func messageActivityLogFromIdentity(
 	records []roomagent.RuntimeHistoryRecord,
 	truncated bool,
 	includeInstructions bool,
+	runID string,
 ) httpapi.MessageActivityLog {
 	model := httpapi.MessageActivityLog{
 		Status: identity.status, ProviderKind: fallbackProviderKind(identity.providerKind),
 		HasNativeTurn: len(identity.turnIDs) > 0, Truncated: truncated,
 		Records: make([]httpapi.MessageActivityRecord, 0, len(records)),
 	}
+	if runID != "" {
+		model.RunId = stringPointer(runID)
+	}
 	if identity.reason != "" {
 		model.Reason = stringPointer(identity.reason)
 	}
-	if includeInstructions && identity.instructions != nil {
-		model.Instructions = messageActivityInstructionsModel(*identity.instructions)
+	// Strictly gate instructions behind matched authorized records so an
+	// unmatched or unavailable request never leaks another turn's prompts.
+	if includeInstructions &&
+		identity.status == httpapi.MessageActivityLogStatusAvailable &&
+		len(records) > 0 &&
+		identity.instructions != nil {
+		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records, len(identity.turnIDs) > 0)
 	}
 	for _, record := range records {
 		model.Records = append(model.Records, messageActivityRecordModel(record))
@@ -341,32 +369,143 @@ func messageActivityLogFromIdentity(
 	return model
 }
 
-func messageActivityInstructionsModel(instructions roomagent.RuntimeHistoryInstructions) *httpapi.MessageActivityInstructions {
-	status := httpapi.MessageActivityInstructionsStatusUnavailable
-	if instructions.Status == string(httpapi.MessageActivityInstructionsStatusAvailable) {
-		status = httpapi.MessageActivityInstructionsStatusAvailable
+func isSessionBaseInstructionBlock(block roomagent.RuntimeHistoryInstructionBlock, minMatchedOrdinal int) bool {
+	recordType := strings.ToLower(strings.TrimSpace(block.RecordType))
+	field := strings.ToLower(strings.TrimSpace(block.Field))
+	if recordType == "session_meta" && (field == "base_instructions" || field == "") {
+		return true
 	}
+	if (recordType == "system_prompt" || field == "system" || field == "base_instructions") &&
+		field != "developer_message" &&
+		recordType != "response_item" &&
+		block.RecordOrdinal <= minMatchedOrdinal {
+		return true
+	}
+	return false
+}
+
+func redactMessageActivityInstructionText(text string) string {
+	out := instructionPEMRe.ReplaceAllString(text, "[REDACTED_PRIVATE_KEY]")
+	out = instructionCookieHeaderRe.ReplaceAllString(out, "$1: [REDACTED]")
+	out = instructionAuthSchemeRe.ReplaceAllString(out, "$1 [REDACTED]")
+	out = instructionLingerTokenRe.ReplaceAllString(out, "[REDACTED]")
+	out = instructionJWTRe.ReplaceAllString(out, "[REDACTED]")
+	out = instructionVendorKeyRe.ReplaceAllString(out, "[REDACTED]")
+	out = instructionKVSecretRe.ReplaceAllString(out, "$1=[REDACTED]")
+	out = instructionPosixPathRe.ReplaceAllString(out, "[REDACTED_PATH]")
+	out = instructionWinPathRe.ReplaceAllString(out, "[REDACTED_PATH]")
+	return out
+}
+
+func truncateUTF8Bytes(value string, maxBytes int) (string, bool) {
+	if len(value) <= maxBytes {
+		return value, false
+	}
+	if maxBytes <= 0 {
+		return "", true
+	}
+	const suffix = "\n...[TRUNCATED]"
+	if maxBytes <= len(suffix) {
+		end := maxBytes
+		for end > 0 && !utf8.RuneStart(value[end]) {
+			end--
+		}
+		return value[:end], true
+	}
+	end := maxBytes - len(suffix)
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end] + suffix, true
+}
+
+func boolPointer(value bool) *bool {
+	return &value
+}
+
+func messageActivityInstructionsModel(
+	instructions roomagent.RuntimeHistoryInstructions,
+	matchedRecords []roomagent.RuntimeHistoryRecord,
+	hasNativeTurn bool,
+) *httpapi.MessageActivityInstructions {
 	source := instructions.Source
 	if source == "" {
 		source = "unknown"
 	}
-	out := &httpapi.MessageActivityInstructions{
-		Status: status,
-		Source: source,
-		Blocks: make([]httpapi.MessageActivityInstructionBlock, 0, len(instructions.Blocks)),
+	if instructions.Status != string(httpapi.MessageActivityInstructionsStatusAvailable) {
+		out := &httpapi.MessageActivityInstructions{
+			Status: httpapi.MessageActivityInstructionsStatusUnavailable,
+			Source: source,
+			Blocks: []httpapi.MessageActivityInstructionBlock{},
+		}
+		if instructions.Reason != "" {
+			out.Reason = stringPointer(instructions.Reason)
+		}
+		return out
 	}
-	if instructions.Reason != "" {
-		out.Reason = stringPointer(instructions.Reason)
+
+	matchedOrdinals := make(map[int]struct{}, len(matchedRecords))
+	minOrdinal := matchedRecords[0].Ordinal
+	maxOrdinal := matchedRecords[0].Ordinal
+	for _, rec := range matchedRecords {
+		matchedOrdinals[rec.Ordinal] = struct{}{}
+		if rec.Ordinal < minOrdinal {
+			minOrdinal = rec.Ordinal
+		}
+		if rec.Ordinal > maxOrdinal {
+			maxOrdinal = rec.Ordinal
+		}
 	}
+
+	filtered := make([]httpapi.MessageActivityInstructionBlock, 0, len(instructions.Blocks))
+	usedBytes := 0
+	truncated := false
 	for _, block := range instructions.Blocks {
-		out.Blocks = append(out.Blocks, httpapi.MessageActivityInstructionBlock{
+		_, directMatch := matchedOrdinals[block.RecordOrdinal]
+		inMatchedTurnWindow := hasNativeTurn && block.RecordOrdinal >= minOrdinal && block.RecordOrdinal <= maxOrdinal
+		if !directMatch && !inMatchedTurnWindow && !isSessionBaseInstructionBlock(block, minOrdinal) {
+			continue
+		}
+		sanitized := redactMessageActivityInstructionText(block.Text)
+		remaining := maxMessageActivityInstructionsBytes - usedBytes
+		if remaining <= 0 {
+			truncated = true
+			break
+		}
+		clipped, wasClipped := truncateUTF8Bytes(sanitized, remaining)
+		if wasClipped {
+			truncated = true
+		}
+		usedBytes += len(clipped)
+		filtered = append(filtered, httpapi.MessageActivityInstructionBlock{
 			RecordOrdinal:  block.RecordOrdinal,
 			RecordType:     block.RecordType,
 			Field:          block.Field,
 			ContentOrdinal: block.ContentOrdinal,
 			Timestamp:      block.Timestamp,
-			Text:           block.Text,
+			Text:           clipped,
 		})
+		if wasClipped {
+			break
+		}
+	}
+
+	if len(filtered) == 0 {
+		return &httpapi.MessageActivityInstructions{
+			Status: httpapi.MessageActivityInstructionsStatusUnavailable,
+			Source: source,
+			Reason: stringPointer("no_matched_turn_instructions"),
+			Blocks: []httpapi.MessageActivityInstructionBlock{},
+		}
+	}
+
+	out := &httpapi.MessageActivityInstructions{
+		Status: httpapi.MessageActivityInstructionsStatusAvailable,
+		Source: source,
+		Blocks: filtered,
+	}
+	if truncated {
+		out.Truncated = boolPointer(true)
 	}
 	return out
 }
@@ -551,13 +690,13 @@ func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource,
 		return httpapi.MessageActivityLog{}, ErrMessageActivitiesUnavailable
 	}
 	if identity.status != httpapi.MessageActivityLogStatusAvailable {
-		return messageActivityLogFromIdentity(identity, nil, activityTruncated, options.IncludeInstructions), nil
+		return messageActivityLogFromIdentity(identity, nil, activityTruncated, options.IncludeInstructions, run.runID), nil
 	}
 	records, recordsTruncated, err := readMessageActivityRecords(ctx, historyReader, target, identity)
 	if err != nil {
 		return httpapi.MessageActivityLog{}, ErrMessageActivitiesUnavailable
 	}
-	model := messageActivityLogFromIdentity(identity, records, activityTruncated || recordsTruncated, options.IncludeInstructions)
+	model := messageActivityLogFromIdentity(identity, records, activityTruncated || recordsTruncated, options.IncludeInstructions, run.runID)
 	if len(model.Records) == 0 && model.Reason == nil {
 		model.Reason = stringPointer("No sanitized Runtime records were linked to this Message")
 	}

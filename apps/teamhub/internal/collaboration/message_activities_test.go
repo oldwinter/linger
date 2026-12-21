@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
@@ -324,17 +325,154 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		if err != nil {
 			t.Fatal(err)
 		}
-		withoutInstructions := messageActivityLogFromIdentity(identity, records, truncated, false)
+		withoutInstructions := messageActivityLogFromIdentity(identity, records, truncated, false, "run-1")
 		if withoutInstructions.Instructions != nil {
 			t.Fatalf("expected nil instructions by default, got %+v", withoutInstructions.Instructions)
 		}
-		withInstructions := messageActivityLogFromIdentity(identity, records, truncated, true)
+		if withoutInstructions.RunId == nil || *withoutInstructions.RunId != "run-1" {
+			t.Fatalf("expected run_id=run-1, got %v", withoutInstructions.RunId)
+		}
+		withInstructions := messageActivityLogFromIdentity(identity, records, truncated, true, "run-1")
 		if withInstructions.Instructions == nil ||
 			withInstructions.Instructions.Status != "available" ||
 			withInstructions.Instructions.Source != "claude_transcript" ||
 			len(withInstructions.Instructions.Blocks) != 1 ||
 			withInstructions.Instructions.Blocks[0].Text != "Redacted system instructions" {
 			t.Fatalf("unexpected instructions payload: %+v", withInstructions.Instructions)
+		}
+	})
+
+	t.Run("includeInstructions omits instructions when no records match and isolates cross-turn developer_message blocks (P0-3)", func(t *testing.T) {
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Instructions: &roomagent.RuntimeHistoryInstructions{
+					Status: "available",
+					Source: "codex_rollout",
+					Blocks: []roomagent.RuntimeHistoryInstructionBlock{
+						{
+							RecordOrdinal: 0,
+							RecordType:    "session_meta",
+							Field:         "base_instructions",
+							Text:          "Base session rules",
+						},
+						{
+							RecordOrdinal: 1,
+							RecordType:    "response_item",
+							Field:         "developer_message",
+							Text:          "Turn 1 private developer prompt",
+						},
+						{
+							RecordOrdinal: 5,
+							RecordType:    "response_item",
+							Field:         "developer_message",
+							Text:          "Turn 2 matching developer prompt",
+						},
+						{
+							RecordOrdinal: 9,
+							RecordType:    "response_item",
+							Field:         "developer_message",
+							Text:          "Turn 3 future developer prompt",
+						},
+					},
+				},
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "message", Role: "user"},
+					{Ordinal: 2, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-1"},
+					{Ordinal: 5, TurnID: "turn-2", Category: "message", Role: "user"},
+					{Ordinal: 6, TurnID: "turn-2", Category: "tool_call", ToolCallID: "call-2"},
+					{Ordinal: 7, TurnID: "turn-2", Category: "message", Role: "assistant"},
+					{Ordinal: 9, TurnID: "turn-3", Category: "message", Role: "user"},
+				},
+			},
+		}}
+
+		// Unmatched request returns zero records and must omit instructions completely.
+		unmatchedID, err := findMessageActivityIdentity(context.Background(), inspector, roomagent.RuntimeContextTarget{}, nil, []string{"turn-missing"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unmatchedRecords, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, unmatchedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unmatchedLog := messageActivityLogFromIdentity(unmatchedID, unmatchedRecords, false, true, "run-missing")
+		if unmatchedLog.Instructions != nil {
+			t.Fatalf("unmatched run must omit instructions, got %+v", unmatchedLog.Instructions)
+		}
+
+		// Turn 2 receives session_meta + turn-2 developer_message only; turn-1 and turn-3 developer_message are stripped.
+		turn2ID, err := findMessageActivityIdentity(context.Background(), inspector, roomagent.RuntimeContextTarget{}, map[string]struct{}{"call-2": {}}, []string{"turn-2"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn2Records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, turn2ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn2Log := messageActivityLogFromIdentity(turn2ID, turn2Records, false, true, "run-2")
+		if turn2Log.Instructions == nil || turn2Log.Instructions.Status != "available" {
+			t.Fatalf("expected available instructions for turn 2, got %+v", turn2Log.Instructions)
+		}
+		if len(turn2Log.Instructions.Blocks) != 2 {
+			t.Fatalf("expected 2 blocks (session_meta + turn 2), got %+v", turn2Log.Instructions.Blocks)
+		}
+		joined := turn2Log.Instructions.Blocks[0].Text + "\n" + turn2Log.Instructions.Blocks[1].Text
+		if strings.Contains(joined, "Turn 1 private") || strings.Contains(joined, "Turn 3 future") {
+			t.Fatalf("cross-turn developer_message leaked: %s", joined)
+		}
+		if !strings.Contains(joined, "Base session rules") || !strings.Contains(joined, "Turn 2 matching") {
+			t.Fatalf("missing expected turn-2 instructions: %s", joined)
+		}
+	})
+
+	t.Run("includeInstructions applies defense-in-depth redaction and byte budget truncation (P0-3)", func(t *testing.T) {
+		hugeTail := strings.Repeat("x", maxMessageActivityInstructionsBytes+4096)
+		secretPrompt := strings.Join([]string{
+			"svc=th_svc_superSecretValue999.sig123",
+			"auth=Basic dXNlcjpwYXNz",
+			"jwt=eyJhbGc.eyJzdWI.c2lnMTIz",
+			"Cookie: a=1; session=secretCookieVal; c=3",
+			"Set-Cookie: sid=anotherSecret; HttpOnly",
+			"-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY\n-----END PRIVATE KEY-----",
+			hugeTail,
+		}, "\n")
+		identity := messageActivityIdentity{
+			status:       "available",
+			providerKind: "codex",
+			turnIDs:      map[string]struct{}{"turn-1": {}},
+			instructions: &roomagent.RuntimeHistoryInstructions{
+				Status: "available",
+				Source: "codex_rollout",
+				Blocks: []roomagent.RuntimeHistoryInstructionBlock{
+					{RecordOrdinal: 1, RecordType: "response_item", Field: "developer_message", Text: secretPrompt},
+				},
+			},
+		}
+		records := []roomagent.RuntimeHistoryRecord{{Ordinal: 1, TurnID: "turn-1", Category: "message"}}
+		out := messageActivityLogFromIdentity(identity, records, false, true, "run-redact")
+		if out.Instructions == nil || len(out.Instructions.Blocks) != 1 {
+			t.Fatalf("expected 1 redacted instruction block, got %+v", out.Instructions)
+		}
+		if out.Instructions.Truncated == nil || !*out.Instructions.Truncated {
+			t.Fatalf("expected Truncated=true for oversized instructions, got %+v", out.Instructions.Truncated)
+		}
+		text := out.Instructions.Blocks[0].Text
+		if len(text) > maxMessageActivityInstructionsBytes {
+			t.Fatalf("instructions exceeded byte budget: %d > %d", len(text), maxMessageActivityInstructionsBytes)
+		}
+		for _, secret := range []string{
+			"th_svc_superSecretValue999",
+			"dXNlcjpwYXNz",
+			"eyJhbGc.eyJzdWI.c2lnMTIz",
+			"secretCookieVal",
+			"anotherSecret",
+			"SECRET_PEM_BODY",
+		} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("leaked secret %q in instruction text", secret)
+			}
 		}
 	})
 }

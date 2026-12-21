@@ -85,6 +85,7 @@ function matchesSpanFilter(
   span: TraceSpan,
   filter: SpanFilterKind,
   query: string,
+  displayName: string,
 ): boolean {
   if (span.kind === "turn") return true;
   if (filter === "prompt" && span.kind !== "prompt_assembly") return false;
@@ -109,6 +110,7 @@ function matchesSpanFilter(
   if (!query) return true;
   const lower = query.toLowerCase();
   return (
+    displayName.toLowerCase().includes(lower) ||
     span.name.toLowerCase().includes(lower) ||
     span.kind.toLowerCase().includes(lower) ||
     (span.model?.toLowerCase().includes(lower) ?? false)
@@ -117,8 +119,10 @@ function matchesSpanFilter(
 
 export function TraceInspectorView({
   trace,
+  unlinkedRunNotice = false,
 }: {
   readonly trace: RunTraceView;
+  readonly unlinkedRunNotice?: boolean;
 }) {
   const t = useT();
   const allSpans = useMemo(
@@ -147,13 +151,6 @@ export function TraceInspectorView({
     [allSpans],
   );
 
-  const filteredChildren = useMemo(() => {
-    const trimmed = searchTerm.trim();
-    return trace.rootSpan.children.filter((span) =>
-      matchesSpanFilter(span, filterKind, trimmed),
-    );
-  }, [filterKind, searchTerm, trace.rootSpan.children]);
-
   const spanKindLabel = (kind: TraceSpanKind): string => {
     switch (kind) {
       case "turn":
@@ -179,6 +176,64 @@ export function TraceInspectorView({
     }
   };
 
+  const formatSpanTitle = (span: TraceSpan): string => {
+    switch (span.kind) {
+      case "turn":
+        return `${span.name} · ${t(m.spanKindTurn)}`;
+      case "prompt_assembly":
+        return span.name && /^[0-9]+$/.test(span.name)
+          ? `${t(m.spanKindPrompt)} (${span.name})`
+          : `${t(m.spanKindPrompt)}`;
+      case "model_request":
+        return `${t(m.spanKindModel)} ${span.name}`;
+      case "reasoning":
+        return `${t(m.spanKindReasoning)} ${span.name}`;
+      case "compaction":
+        return `${t(m.spanKindCompaction)} ${span.name}`;
+      case "delivery":
+        return `${t(m.spanKindDelivery)} (${span.name})`;
+      case "error":
+        return `${t(m.spanKindError)} (${span.name})`;
+      default:
+        return span.name;
+    }
+  };
+
+  const filteredChildren = useMemo(() => {
+    const trimmed = searchTerm.trim();
+    return trace.rootSpan.children.filter((span) =>
+      matchesSpanFilter(span, filterKind, trimmed, formatSpanTitle(span)),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterKind, searchTerm, trace.rootSpan.children, t]);
+
+  // Memoize expensive JSON formatting lazily only for the active span and tab (P2-2).
+  const activeFormattedPayload = useMemo(() => {
+    if (detailTab === "overview") {
+      if (
+        selectedSpan.metadata &&
+        Object.keys(selectedSpan.metadata).length > 0
+      ) {
+        return formatJsonBlock(selectedSpan.metadata);
+      }
+      return undefined;
+    }
+    if (detailTab === "input") {
+      return selectedSpan.inputPreview !== undefined
+        ? formatJsonBlock(selectedSpan.inputPreview)
+        : undefined;
+    }
+    if (detailTab === "output") {
+      return selectedSpan.outputPreview !== undefined
+        ? formatJsonBlock(selectedSpan.outputPreview)
+        : undefined;
+    }
+    if (detailTab === "raw") {
+      return formatJsonBlock(selectedSpan.rawPayload ?? selectedSpan);
+    }
+    return undefined;
+  }, [detailTab, selectedSpan]);
+
   const totalTokens =
     trace.totals.input +
     trace.totals.cacheRead +
@@ -189,25 +244,25 @@ export function TraceInspectorView({
       ? [
           {
             id: "cache-read",
-            label: "Cache read",
+            label: t(m.traceTokenCacheRead),
             value: trace.totals.cacheRead,
             color: "var(--telemetry-weights)",
           },
           {
             id: "input",
-            label: "Input",
+            label: t(m.traceTokenInput),
             value: trace.totals.input,
             color: "var(--telemetry-compute)",
           },
           {
             id: "cache-write",
-            label: "Cache write",
+            label: t(m.traceTokenCacheWrite),
             value: trace.totals.cacheWrite,
             color: "var(--telemetry-apps)",
           },
           {
             id: "output",
-            label: "Output",
+            label: t(m.traceTokenOutput),
             value: trace.totals.output,
             color: "var(--telemetry-kv)",
           },
@@ -235,26 +290,29 @@ export function TraceInspectorView({
     const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], {
       type: "application/json",
     });
-    const safeId = trace.traceId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48);
-    triggerArtifactDownload(blob, `lingerx-trace-${safeId}.json`);
+    // Anonymous default filename when includeIdentifiers is false (P1-3).
+    const filename = includeIdentifiers
+      ? `lingerx-trace-${trace.traceId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48)}.json`
+      : "lingerx-trace.json";
+    triggerArtifactDownload(blob, filename);
     showToast({ message: t(m.traceExported), tone: "neutral" });
   }
 
   const summaryText = [
-    `Agent: ${trace.agentName}`,
-    trace.model ? `Model: ${trace.model}` : null,
+    `${trace.agentName}`,
+    trace.model ? `${t(m.traceFieldModel)}: ${trace.model}` : null,
     trace.runtimeType ? `Runtime: ${trace.runtimeType}` : null,
-    `Status: ${trace.status}`,
+    `${t(m.traceFieldStatus)}: ${trace.status}`,
     trace.totalDurationMs !== undefined
-      ? `Duration: ${formatDurationMs(trace.totalDurationMs)}`
+      ? `${t(m.traceMetricDuration)}: ${formatDurationMs(trace.totalDurationMs)}`
       : null,
     trace.ttftMs !== undefined
-      ? `TTFT: ${formatDurationMs(trace.ttftMs)}`
+      ? `${t(m.traceMetricTtft)}: ${formatDurationMs(trace.ttftMs)}`
       : null,
     totalTokens > 0
-      ? `Tokens: ${totalTokens} (in=${trace.totals.input}, cache_read=${trace.totals.cacheRead}, out=${trace.totals.output})`
+      ? `${t(m.traceMetricTokens)}: ${totalTokens} (in=${trace.totals.input}, cache_read=${trace.totals.cacheRead}, out=${trace.totals.output})`
       : null,
-    `Requests: ${trace.totals.requestCount}, Tools: ${trace.totals.toolCount} (errors=${trace.totals.toolErrorCount})`,
+    `Requests: ${trace.totals.requestCount}, ${t(m.traceMetricTools)}: ${trace.totals.toolCount} (errors=${trace.totals.toolErrorCount})`,
   ]
     .filter(Boolean)
     .join(" | ");
@@ -293,7 +351,7 @@ export function TraceInspectorView({
 
   return (
     <div
-      className="flex h-full min-h-0 flex-col gap-3"
+      className="flex min-h-0 flex-col gap-3 lg:h-full"
       data-testid="developer-trace-inspector"
     >
       {/* Top trace summary bar */}
@@ -305,7 +363,7 @@ export function TraceInspectorView({
             </h3>
             <StatusPill
               tone={
-                trace.status === "failed"
+                trace.status === "failed" || trace.status === "unavailable"
                   ? "warning"
                   : trace.status === "completed"
                     ? "success"
@@ -376,6 +434,18 @@ export function TraceInspectorView({
             </Button>
           </div>
         </div>
+
+        {unlinkedRunNotice ? (
+          <p className="mt-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1.5 text-[11px] text-(--app-status-warning-text)">
+            {t(m.tracesUnlinkedRunNotice)}
+          </p>
+        ) : null}
+
+        {trace.truncated ? (
+          <p className="mt-2 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            {t(m.tracesTruncatedNotice)}
+          </p>
+        ) : null}
 
         {/* Metrics row */}
         <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
@@ -472,7 +542,7 @@ export function TraceInspectorView({
           />
           <input
             aria-label={t(m.traceSpanSearchPlaceholder)}
-            className="h-7 w-full rounded-lg border border-border bg-background pr-2.5 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-7 w-full rounded-lg border border-border bg-background pr-2.5 pl-7 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onChange={(event) => setSearchTerm(event.target.value)}
             placeholder={t(m.traceSpanSearchPlaceholder)}
             type="search"
@@ -484,14 +554,14 @@ export function TraceInspectorView({
       {/* Split waterfall & detail inspector */}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 lg:grid-cols-12">
         {/* Left: Waterfall tree */}
-        <div className="flex min-h-56 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-5">
+        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-5">
           <div className="flex items-center justify-between border-b border-border px-3 py-2 text-[11px] font-medium text-muted-foreground">
             <span>{t(m.traceWaterfallHeading)}</span>
             <span className="font-mono tabular-nums">
               {filteredChildren.length}
             </span>
           </div>
-          <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
+          <div className="workspace-scrollbar max-h-72 min-h-0 flex-1 overflow-y-auto p-1.5 lg:max-h-none">
             {/* Root Turn row */}
             <div
               className={cn(
@@ -504,7 +574,7 @@ export function TraceInspectorView({
             >
               <button
                 aria-expanded={rootExpanded}
-                aria-label="Toggle turn spans"
+                aria-label={t(m.traceToggleTurnSpans)}
                 className="inline-flex size-4 shrink-0 items-center justify-center text-muted-foreground"
                 onClick={() => setRootExpanded((open) => !open)}
                 type="button"
@@ -520,7 +590,7 @@ export function TraceInspectorView({
                 type="button"
               >
                 <span className="min-w-0 flex-1 truncate">
-                  {trace.rootSpan.name}
+                  {formatSpanTitle(trace.rootSpan)}
                 </span>
                 {trace.totalDurationMs !== undefined ? (
                   <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
@@ -572,6 +642,7 @@ export function TraceInspectorView({
                               ? "bg-accent text-foreground"
                               : "text-foreground/90 hover:bg-muted/60",
                           )}
+                          data-trace-span-id={span.id}
                           data-trace-span-kind={span.kind}
                           onClick={() => setSelectedSpanId(span.id)}
                           type="button"
@@ -592,7 +663,7 @@ export function TraceInspectorView({
                               {spanKindLabel(span.kind)}
                             </span>
                             <span className="min-w-0 flex-1 truncate font-medium">
-                              {span.name}
+                              {formatSpanTitle(span)}
                             </span>
                             {span.redactedFields?.length ? (
                               <span
@@ -634,11 +705,11 @@ export function TraceInspectorView({
         </div>
 
         {/* Right: Span Detail Inspector */}
-        <div className="flex min-h-64 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-7">
+        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
             <div className="min-w-0">
               <p className="truncate text-xs font-semibold text-foreground">
-                {selectedSpan.name}
+                {formatSpanTitle(selectedSpan)}
               </p>
               <p className="text-[11px] text-muted-foreground">
                 {spanKindLabel(selectedSpan.kind)} · {selectedSpan.status}
@@ -648,7 +719,7 @@ export function TraceInspectorView({
               </p>
             </div>
             <div
-              aria-label="Span detail tabs"
+              aria-label={t(m.traceDetailTabsLabel)}
               className="flex flex-wrap items-center gap-0.5 rounded-lg bg-muted/60 p-0.5"
               role="tablist"
             >
@@ -676,14 +747,23 @@ export function TraceInspectorView({
           </div>
 
           <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-3 text-xs">
+            {selectedSpan.truncated ? (
+              <p className="mb-2.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+                {t(m.tracePayloadTruncated)}
+              </p>
+            ) : null}
+
             {detailTab === "overview" ? (
               <div className="space-y-3">
                 <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   <MetricCell
-                    label="Span kind"
+                    label={t(m.traceFieldSpanKind)}
                     value={spanKindLabel(selectedSpan.kind)}
                   />
-                  <MetricCell label="Status" value={selectedSpan.status} />
+                  <MetricCell
+                    label={t(m.traceFieldStatus)}
+                    value={selectedSpan.status}
+                  />
                   {selectedSpan.durationMs !== undefined ? (
                     <MetricCell
                       label={t(m.traceMetricDuration)}
@@ -699,7 +779,11 @@ export function TraceInspectorView({
                     />
                   ) : null}
                   {selectedSpan.model ? (
-                    <MetricCell label="Model" mono value={selectedSpan.model} />
+                    <MetricCell
+                      label={t(m.traceFieldModel)}
+                      mono
+                      value={selectedSpan.model}
+                    />
                   ) : null}
                   {selectedSpan.kvHitRatio !== undefined ? (
                     <MetricCell
@@ -716,30 +800,42 @@ export function TraceInspectorView({
                       {t(m.traceMetricTokens)}
                     </p>
                     <div className="flex flex-wrap gap-3 font-mono text-xs tabular-nums text-foreground">
-                      <span>in: {selectedSpan.tokens.input}</span>
-                      <span>cache_read: {selectedSpan.tokens.cacheRead}</span>
-                      <span>cache_write: {selectedSpan.tokens.cacheWrite}</span>
-                      <span>out: {selectedSpan.tokens.output}</span>
+                      <span>
+                        {t(m.traceTokenInput)}: {selectedSpan.tokens.input}
+                      </span>
+                      <span>
+                        {t(m.traceTokenCacheRead)}:{" "}
+                        {selectedSpan.tokens.cacheRead}
+                      </span>
+                      <span>
+                        {t(m.traceTokenCacheWrite)}:{" "}
+                        {selectedSpan.tokens.cacheWrite}
+                      </span>
+                      <span>
+                        {t(m.traceTokenOutput)}: {selectedSpan.tokens.output}
+                      </span>
                       {selectedSpan.tokens.reasoning !== undefined ? (
-                        <span>reasoning: {selectedSpan.tokens.reasoning}</span>
+                        <span>
+                          {t(m.traceTokenReasoning)}:{" "}
+                          {selectedSpan.tokens.reasoning}
+                        </span>
                       ) : null}
                     </div>
                   </div>
                 ) : null}
 
-                {selectedSpan.metadata &&
-                Object.keys(selectedSpan.metadata).length > 0 ? (
+                {activeFormattedPayload ? (
                   <PayloadBlock
                     copied={copiedKey === "meta"}
                     onCopy={() =>
                       void handleCopyText(
                         "meta",
-                        formatJsonBlock(selectedSpan.metadata),
+                        activeFormattedPayload,
                         t(m.tracePayloadCopied),
                       )
                     }
-                    text={formatJsonBlock(selectedSpan.metadata)}
-                    title="Metadata"
+                    text={activeFormattedPayload}
+                    title={t(m.traceFieldMetadata)}
                   />
                 ) : null}
 
@@ -751,17 +847,17 @@ export function TraceInspectorView({
                 ) : null}
               </div>
             ) : detailTab === "input" ? (
-              selectedSpan.inputPreview !== undefined ? (
+              activeFormattedPayload !== undefined ? (
                 <PayloadBlock
                   copied={copiedKey === "input"}
                   onCopy={() =>
                     void handleCopyText(
                       "input",
-                      formatJsonBlock(selectedSpan.inputPreview),
+                      activeFormattedPayload,
                       t(m.tracePayloadCopied),
                     )
                   }
-                  text={formatJsonBlock(selectedSpan.inputPreview)}
+                  text={activeFormattedPayload}
                   title={t(m.traceDetailInput)}
                 />
               ) : (
@@ -770,17 +866,17 @@ export function TraceInspectorView({
                 </p>
               )
             ) : detailTab === "output" ? (
-              selectedSpan.outputPreview !== undefined ? (
+              activeFormattedPayload !== undefined ? (
                 <PayloadBlock
                   copied={copiedKey === "output"}
                   onCopy={() =>
                     void handleCopyText(
                       "output",
-                      formatJsonBlock(selectedSpan.outputPreview),
+                      activeFormattedPayload,
                       t(m.tracePayloadCopied),
                     )
                   }
-                  text={formatJsonBlock(selectedSpan.outputPreview)}
+                  text={activeFormattedPayload}
                   title={t(m.traceDetailOutput)}
                 />
               ) : (
@@ -819,30 +915,17 @@ export function TraceInspectorView({
                   </p>
                 )}
               </div>
-            ) : selectedSpan.rawPayload !== undefined ? (
-              <PayloadBlock
-                copied={copiedKey === "raw"}
-                onCopy={() =>
-                  void handleCopyText(
-                    "raw",
-                    formatJsonBlock(selectedSpan.rawPayload),
-                    t(m.tracePayloadCopied),
-                  )
-                }
-                text={formatJsonBlock(selectedSpan.rawPayload)}
-                title={t(m.traceDetailRaw)}
-              />
             ) : (
               <PayloadBlock
                 copied={copiedKey === "raw"}
                 onCopy={() =>
                   void handleCopyText(
                     "raw",
-                    formatJsonBlock(selectedSpan),
+                    activeFormattedPayload ?? "",
                     t(m.tracePayloadCopied),
                   )
                 }
-                text={formatJsonBlock(selectedSpan)}
+                text={activeFormattedPayload ?? ""}
                 title={t(m.traceDetailRaw)}
               />
             )}

@@ -3,7 +3,7 @@
 
 export const DEFAULT_DEVELOPER_CDP_PORT = 9222;
 export const MIN_DEVELOPER_CDP_PORT = 1024;
-export const MAX_DEVELOPER_CDP_PORT = 65535;
+export const MAX_DEVELOPER_CDP_PORT = 65534;
 export const DEVELOPER_CDP_HOST = "127.0.0.1" as const;
 
 export const DEVELOPER_MODE_IPC = {
@@ -17,9 +17,15 @@ export type DesktopCdpRuntimeSource = "cli" | "config" | "disabled";
 
 export type DesktopCdpBindState =
   | "inactive"
+  | "pending"
   | "listening"
   | "port_in_use"
+  | "not_listening"
   | "probe_failed";
+
+export type DesktopCdpCliOverrideExitHint =
+  | "restart_clears_cli"
+  | "relaunch_without_cli";
 
 export interface DesktopCdpRuntimeStatus {
   readonly active: boolean;
@@ -29,6 +35,7 @@ export interface DesktopCdpRuntimeStatus {
   readonly source: DesktopCdpRuntimeSource;
   readonly bindState: DesktopCdpBindState;
   readonly cliPort?: number;
+  readonly cliOverrideExitHint?: DesktopCdpCliOverrideExitHint;
 }
 
 export interface DesktopDeveloperModeState {

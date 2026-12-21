@@ -18941,6 +18941,8 @@ export interface components {
       status: "available" | "unavailable";
       source: string;
       reason?: string;
+      /** @description True when instruction blocks were truncated to stay within the response byte budget. */
+      truncated?: boolean;
       blocks: components["schemas"]["MessageActivityInstructionBlock"][];
     };
     MessageActivityRedactedField: {
@@ -18983,6 +18985,8 @@ export interface components {
       /** @enum {string} */
       status: "available" | "unsupported" | "unavailable";
       provider_kind: string;
+      /** @description Server-authoritative Room Run ID linked to this activity log, when known. */
+      run_id?: components["schemas"]["Id"];
       reason?: string;
       /** @description True when Activity identity resolved a Provider-native turn. */
       has_native_turn: boolean;

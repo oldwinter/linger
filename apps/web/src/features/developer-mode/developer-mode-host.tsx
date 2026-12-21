@@ -7,12 +7,13 @@ const LazyDebugPanelDrawer = lazy(async () => ({
 }));
 
 /**
- * Mounts the Developer Debug Panel chunk lazily only after the user opens it,
- * keeping the initial Web bundle budget completely unaffected.
+ * Mounts the Developer Debug Panel chunk lazily only while Developer Mode is
+ * enabled and the user opens the drawer, keeping the initial Web bundle budget
+ * unaffected and aborting in-flight trace queries immediately when disabled.
  */
 export function DeveloperDebugPanelHost() {
   const devMode = useOptionalDeveloperMode();
-  if (!devMode?.debugPanelOpen) return null;
+  if (!devMode?.state.enabled || !devMode.debugPanelOpen) return null;
   return (
     <Suspense fallback={null}>
       <LazyDebugPanelDrawer />
