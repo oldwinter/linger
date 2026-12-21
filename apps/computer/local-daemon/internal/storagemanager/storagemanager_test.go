@@ -345,25 +345,6 @@ func TestCleanupReportsOnlyConfirmedFreedBytesUnderConcurrentExternalDelete(t *t
 	svc := NewService(Dependencies{
 		StateDirectory: stateDir,
 		OnScanExecuted: func() {
-			// After the before-scan completes (call 1), simulate an external actor
-			// deleting unrelatedFile before the after-scan runs!
-			if scanCalls.Add(1) == 1 {
-				go func() {
-					time.Sleep(5 * time.Millisecond)
-					_ = os.Remove(unrelatedFile)
-				}()
-			}
-		},
-	})
-
-	// Delete unrelatedFile deterministically right before Cleanup's post-scan via BeforeRemove hook,
-	// or by running a quick external delete hook triggered during scan #2.
-	_ = os.Remove(unrelatedFile)
-	writeBytes(t, unrelatedFile, 50_000)
-	scanCalls.Store(0)
-	svc = NewService(Dependencies{
-		StateDirectory: stateDir,
-		OnScanExecuted: func() {
 			if scanCalls.Add(1) == 2 {
 				// External deletion happens right before after-scan runs!
 				_ = os.Remove(unrelatedFile)
