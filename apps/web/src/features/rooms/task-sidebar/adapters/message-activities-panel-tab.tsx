@@ -3,11 +3,14 @@ import { useQuery } from "@tanstack/react-query";
 import {
   Activity01Icon,
   ArrowLeft01Icon,
+  Bug01Icon,
   Loading03Icon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
+import { useOptionalDeveloperMode } from "@/features/developer-mode/developer-mode-context";
+import { developerModeMessages } from "@/features/developer-mode/developer-mode.messages";
 import { useT } from "@/i18n/use-translation";
 import { RuntimeHistoryView } from "./runtime-history-view";
 import { extractTurnTelemetry } from "./native-activity-records";
@@ -47,6 +50,7 @@ export function MessageActivitiesPanelTab({
   tenantId: string;
 }) {
   const t = useT();
+  const devMode = useOptionalDeveloperMode();
   const back = backLabel ?? t(m.backToAgentInfo);
   const { client } = useTeamHubRuntime();
   const activities = useQuery({
@@ -171,6 +175,27 @@ export function MessageActivitiesPanelTab({
             </h2>
             <p className="truncate text-xs text-app-muted">{t(m.activity)}</p>
           </div>
+          {devMode?.state.enabled ? (
+            <button
+              aria-label={t(developerModeMessages.inspectTrace)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              onClick={() =>
+                devMode.openTraceTarget({
+                  id: matchedRun?.run_id ?? message.id,
+                  roomId,
+                  messageId: message.id,
+                  ...(matchedRun?.run_id ? { runId: matchedRun.run_id } : {}),
+                  agentName: message.author.display_name,
+                  createdAt: message.created_at,
+                })
+              }
+              title={t(developerModeMessages.inspectTrace)}
+              type="button"
+            >
+              <Icon icon={Bug01Icon} size={13} />
+              <span>{t(developerModeMessages.viewTraceButton)}</span>
+            </button>
+          ) : null}
           <button
             aria-label={t(m.refreshMessageActivities)}
             className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-60"

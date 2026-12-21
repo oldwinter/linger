@@ -70,6 +70,10 @@ import {
   type StagedRuntimeEnvRefs,
 } from "./deferred-upgrade-wiring.js";
 import { DesktopIpcModule } from "./desktop-ipc.js";
+import {
+  initialCdpRuntimeStatus,
+  resolveStartupCdpDecision,
+} from "./developer-mode.js";
 import { readDevLocalmodelsOverride } from "./dev-localmodels.js";
 import { dialogMessages } from "./dialogs.messages.js";
 import { DiagnosticsModule } from "./diagnostics.js";
@@ -181,6 +185,17 @@ if (process.env.LINGER_DESKTOP_USER_DATA)
   app.setPath("userData", path.resolve(process.env.LINGER_DESKTOP_USER_DATA));
 else if (app.isPackaged) {
   app.setPath("userData", path.join(app.getPath("appData"), "LingerX"));
+}
+
+// Opt-in Local Automation (CDP) switches must be registered before Chromium
+// initializes on app ready. Always loopback-only (127.0.0.1); never appends
+// --remote-allow-origins.
+const startupCdpDecision = resolveStartupCdpDecision({
+  argv: process.argv.slice(1),
+  userDataDir: app.getPath("userData"),
+});
+for (const [switchName, switchValue] of startupCdpDecision.switches) {
+  app.commandLine.appendSwitch(switchName, switchValue);
 }
 
 // Windows shows notifications only for an app id that a Start menu shortcut
@@ -1394,6 +1409,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }),
       }),
       localVaultsHost,
+      developerModeHost: {
+        initialCdpRuntime: initialCdpRuntimeStatus(startupCdpDecision),
+        openDevTools: () => windows.openDevTools(),
+      },
       imessage: imessage !== undefined,
     }),
   ];

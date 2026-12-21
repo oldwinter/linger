@@ -425,6 +425,8 @@ components:
         truncated:
           type: boolean
           description: True when the response reached the bounded record limit.
+        instructions:
+          $ref: "#/components/schemas/MessageActivityInstructions"
         records:
           type: array
           maxItems: 10000
@@ -433,6 +435,59 @@ components:
             exact tool-call records are returned.
           items:
             $ref: "#/components/schemas/MessageActivityRecord"
+    MessageActivityInstructions:
+      type: object
+      additionalProperties: false
+      required: [status, source, blocks]
+      description: >-
+        Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly
+        requested via include_instructions=true.
+      properties:
+        status:
+          type: string
+          enum: [available, unavailable]
+          x-enum-varnames:
+            - MessageActivityInstructionsStatusAvailable
+            - MessageActivityInstructionsStatusUnavailable
+        source:
+          type: string
+          minLength: 1
+          maxLength: 64
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+        blocks:
+          type: array
+          maxItems: 512
+          items:
+            $ref: "#/components/schemas/MessageActivityInstructionBlock"
+    MessageActivityInstructionBlock:
+      type: object
+      additionalProperties: false
+      required: [record_ordinal, record_type, field, text]
+      properties:
+        record_ordinal:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        record_type:
+          type: string
+          minLength: 1
+          maxLength: 256
+        field:
+          type: string
+          minLength: 1
+          maxLength: 256
+        content_ordinal:
+          type: integer
+          minimum: 0
+          maximum: 1000000
+        timestamp:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        text:
+          type: string
+          maxLength: 524288
     MessageActivityRecord:
       type: object
       additionalProperties: false

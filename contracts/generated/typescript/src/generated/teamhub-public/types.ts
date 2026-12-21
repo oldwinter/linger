@@ -18927,6 +18927,22 @@ export interface components {
       /** @description true to archive the Room; false to restore it. */
       archived: boolean;
     };
+    MessageActivityInstructionBlock: {
+      record_ordinal: number;
+      record_type: string;
+      field: string;
+      content_ordinal?: number;
+      timestamp?: components["schemas"]["Timestamp"];
+      text: string;
+    };
+    /** @description Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true. */
+    MessageActivityInstructions: {
+      /** @enum {string} */
+      status: "available" | "unavailable";
+      source: string;
+      reason?: string;
+      blocks: components["schemas"]["MessageActivityInstructionBlock"][];
+    };
     MessageActivityRedactedField: {
       path: string;
       /** @enum {string} */
@@ -18972,6 +18988,7 @@ export interface components {
       has_native_turn: boolean;
       /** @description True when the response reached the bounded record limit. */
       truncated: boolean;
+      instructions?: components["schemas"]["MessageActivityInstructions"];
       /** @description Sanitized Provider-native records for the exact turn. When the Provider omits native turn identity, only exact tool-call records are returned. */
       records: components["schemas"]["MessageActivityRecord"][];
     };
@@ -34058,7 +34075,10 @@ export interface operations {
   };
   getMessageActivities: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection. */
+        include_instructions?: boolean;
+      };
       header?: never;
       path: {
         roomId: components["parameters"]["RoomId"];
@@ -34480,7 +34500,10 @@ export interface operations {
   };
   getRunActivities: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection. */
+        include_instructions?: boolean;
+      };
       header?: never;
       path: {
         roomId: components["parameters"]["RoomId"];

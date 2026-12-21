@@ -1,0 +1,946 @@
+import {
+  Activity01Icon,
+  Bug01Icon,
+  Cancel01Icon,
+  CommandLineIcon,
+  Copy01Icon,
+  Download04Icon,
+  FolderOpenIcon,
+  RefreshIcon,
+  Search01Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useId, useMemo, useState } from "react";
+import { useParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
+import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
+import { useAirgap } from "@/features/airgap/airgap-context";
+import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
+import { roomRuntimePresentationEventsQueryOptions } from "@/features/rooms/runtime-status/runtime-presentation-events-query";
+import { SaveDiagnosticsButton } from "@/features/settings/save-diagnostics-button";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
+import { cn } from "@/lib/cn";
+import {
+  roomDiagnosticsEnabled,
+  setRoomDiagnosticsEnabled,
+} from "@/lib/room-diagnostics";
+
+import {
+  useDeveloperMode,
+  type DeveloperDebugTab,
+  type DeveloperTraceTarget,
+} from "../developer-mode-context";
+import { developerModeMessages as m } from "../developer-mode.messages";
+import { buildRunTraceView, redactTracePayload } from "../trace/trace-builder";
+import { TraceInspectorView } from "../trace/trace-inspector-view";
+
+interface DesktopAboutInfoSnapshot {
+  readonly shellVersion?: string;
+  readonly appVersion?: string;
+  readonly electronVersion?: string;
+  readonly chromeVersion?: string;
+  readonly nodeVersion?: string;
+  readonly platform?: string;
+  readonly arch?: string;
+  readonly serverUrl?: string;
+  readonly serverMode?: "local" | "remote";
+  readonly daemonRuntime?: string;
+  readonly daemonBridge?: string;
+  readonly activeOperations?: number;
+  readonly canRestartApp?: boolean;
+}
+
+interface DesktopAboutApiLike {
+  getInfo?(): Promise<DesktopAboutInfoSnapshot>;
+  revealPath?(target: "logs"): Promise<void>;
+  restartApp?(): Promise<boolean | void>;
+}
+
+function getDesktopAboutApi(): DesktopAboutApiLike | undefined {
+  if (typeof window === "undefined") return undefined;
+  return (window as { lingerDesktop?: { about?: DesktopAboutApiLike } })
+    .lingerDesktop?.about;
+}
+
+interface NetworkEventLike {
+  readonly id: string;
+  readonly at: number;
+  readonly target: string;
+  readonly boundary: string;
+  readonly source: string;
+  readonly kind: string;
+  readonly state: string;
+  readonly reason?: string;
+}
+
+export function DebugPanelDrawer() {
+  const t = useT();
+  const titleId = useId();
+  const { tenantId = "", roomId: activeRoomId } = useParams();
+  const { client } = useTeamHubRuntime();
+  const airgap = useAirgap();
+  const {
+    state,
+    debugPanelOpen,
+    activeTab,
+    selectedTrace,
+    recentTraces,
+    closeDebugPanel,
+    setActiveTab,
+    selectTraceTarget,
+    openTraceTarget,
+    openDevTools,
+  } = useDeveloperMode();
+
+  const [traceSearch, setTraceSearch] = useState("");
+  const [traceStatusFilter, setTraceStatusFilter] = useState<
+    "all" | "running" | "failed"
+  >("all");
+  const [roomDiagOn, setRoomDiagOn] = useState(() => roomDiagnosticsEnabled());
+  const [copiedClientId, setCopiedClientId] = useState(false);
+
+  // Close drawer on Escape.
+  useEffect(() => {
+    if (!debugPanelOpen) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeDebugPanel();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeDebugPanel, debugPanelOpen]);
+
+  const aboutApi = getDesktopAboutApi();
+  const aboutQuery = useQuery({
+    enabled: debugPanelOpen && typeof aboutApi?.getInfo === "function",
+    queryKey: ["developer-mode", "desktop-about-info"],
+    queryFn: () => aboutApi!.getInfo!(),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  // Load recent runs for the currently viewed Room (when inside a Room).
+  const roomRunsQuery = useQuery({
+    enabled:
+      debugPanelOpen &&
+      Boolean(tenantId) &&
+      Boolean(activeRoomId) &&
+      typeof client.listRoomRuntimePresentationRuns === "function",
+    queryKey: ["developer-mode", tenantId, "room-runs", activeRoomId ?? ""],
+    queryFn: () =>
+      client.listRoomRuntimePresentationRuns(activeRoomId!, {
+        limit: 25,
+      } as never),
+    retry: false,
+    staleTime: 5_000,
+  });
+
+  const roomRuns = useMemo(
+    () =>
+      Array.isArray(roomRunsQuery.data?.items) ? roomRunsQuery.data.items : [],
+    [roomRunsQuery.data?.items],
+  );
+
+  const traceEntries = useMemo(() => {
+    const byId = new Map<
+      string,
+      DeveloperTraceTarget & { readonly status?: string }
+    >();
+    for (const item of recentTraces) {
+      byId.set(item.id, item);
+    }
+    for (const run of roomRuns) {
+      const id = run.run_id || run.id;
+      if (!byId.has(id)) {
+        byId.set(id, {
+          id,
+          roomId: run.room_id,
+          runId: run.run_id,
+          agentName: run.agent?.display_name || "Agent",
+          title: run.visibility_title,
+          createdAt: run.created_at,
+          status: run.status,
+        });
+      }
+    }
+    const list = [...byId.values()];
+    const term = traceSearch.trim().toLowerCase();
+    return list.filter((entry) => {
+      if (traceStatusFilter === "running" && entry.status !== "active") {
+        return false;
+      }
+      if (traceStatusFilter === "failed" && entry.status !== "aborted") {
+        return false;
+      }
+      if (!term) return true;
+      return (
+        entry.agentName.toLowerCase().includes(term) ||
+        (entry.title?.toLowerCase().includes(term) ?? false) ||
+        entry.id.toLowerCase().includes(term) ||
+        entry.roomId.toLowerCase().includes(term)
+      );
+    });
+  }, [recentTraces, roomRuns, traceSearch, traceStatusFilter]);
+
+  const effectiveTarget = selectedTrace ?? traceEntries[0] ?? null;
+
+  // Resolve runId if only messageId is known on effectiveTarget.
+  const linkedMessageRunsQuery = useQuery({
+    enabled:
+      debugPanelOpen &&
+      activeTab === "traces" &&
+      Boolean(effectiveTarget?.roomId) &&
+      Boolean(effectiveTarget?.messageId) &&
+      !effectiveTarget?.runId &&
+      typeof client.listRoomRuntimePresentationRuns === "function",
+    queryKey: [
+      "developer-mode",
+      tenantId,
+      "message-linked-runs",
+      effectiveTarget?.roomId ?? "",
+      effectiveTarget?.messageId ?? "",
+    ],
+    queryFn: () =>
+      client.listRoomRuntimePresentationRuns(effectiveTarget!.roomId, [
+        effectiveTarget!.messageId!,
+      ]),
+    retry: false,
+    staleTime: 10_000,
+  });
+
+  const matchedRun = useMemo(() => {
+    if (effectiveTarget?.runId) {
+      return roomRuns.find((r) => r.run_id === effectiveTarget.runId);
+    }
+    const items = linkedMessageRunsQuery.data?.items;
+    return Array.isArray(items) ? items.at(-1) : undefined;
+  }, [effectiveTarget?.runId, linkedMessageRunsQuery.data?.items, roomRuns]);
+
+  const resolvedRunId = effectiveTarget?.runId ?? matchedRun?.run_id;
+
+  const presentationEventsQuery = useQuery({
+    ...roomRuntimePresentationEventsQueryOptions(
+      client,
+      tenantId,
+      effectiveTarget?.roomId ?? "",
+      resolvedRunId ?? "",
+    ),
+    enabled:
+      debugPanelOpen &&
+      activeTab === "traces" &&
+      Boolean(effectiveTarget?.roomId) &&
+      Boolean(resolvedRunId) &&
+      typeof client.api?.GET === "function",
+    retry: false,
+  });
+
+  const activityLogQuery = useQuery({
+    enabled:
+      debugPanelOpen &&
+      activeTab === "traces" &&
+      Boolean(effectiveTarget?.roomId) &&
+      Boolean(effectiveTarget?.messageId || resolvedRunId) &&
+      typeof client.api?.GET === "function",
+    queryKey: [
+      "developer-mode",
+      tenantId,
+      "trace-activities",
+      effectiveTarget?.roomId ?? "",
+      effectiveTarget?.messageId ?? "",
+      resolvedRunId ?? "",
+    ],
+    queryFn: () => {
+      if (effectiveTarget?.messageId) {
+        return teamHubData(
+          client.api.GET("/v0/rooms/{roomId}/messages/{messageId}/activities", {
+            params: {
+              path: {
+                roomId: effectiveTarget.roomId,
+                messageId: effectiveTarget.messageId,
+              },
+              query: { include_instructions: true },
+            },
+          }),
+        );
+      }
+      return teamHubData(
+        client.api.GET("/v0/rooms/{roomId}/runs/{runId}/activities", {
+          params: {
+            path: {
+              roomId: effectiveTarget!.roomId,
+              runId: resolvedRunId!,
+            },
+            query: { include_instructions: true },
+          },
+        }),
+      );
+    },
+    retry: false,
+    staleTime: 15_000,
+  });
+
+  const builtTrace = useMemo(() => {
+    if (!effectiveTarget) return null;
+    return buildRunTraceView({
+      traceId: resolvedRunId ?? effectiveTarget.messageId ?? effectiveTarget.id,
+      roomId: effectiveTarget.roomId,
+      messageId: effectiveTarget.messageId,
+      agentName: effectiveTarget.agentName,
+      runCreatedAt: matchedRun?.created_at ?? effectiveTarget.createdAt,
+      runUpdatedAt: matchedRun?.finished_at ?? matchedRun?.updated_at,
+      runStatus: matchedRun?.status,
+      presentationEvents: presentationEventsQuery.data?.items,
+      activityLog: activityLogQuery.data,
+      clientId: state.clientId,
+    });
+  }, [
+    activityLogQuery.data,
+    effectiveTarget,
+    matchedRun?.created_at,
+    matchedRun?.finished_at,
+    matchedRun?.status,
+    matchedRun?.updated_at,
+    presentationEventsQuery.data?.items,
+    resolvedRunId,
+    state.clientId,
+  ]);
+
+  const networkActivityQuery = useQuery({
+    enabled:
+      debugPanelOpen &&
+      activeTab === "events" &&
+      typeof client.api?.GET === "function",
+    queryKey: ["developer-mode", "local-network-activity"],
+    queryFn: async () => {
+      const serverData = await teamHubData(
+        client.api.GET("/v0/local/network-activity"),
+      ).catch(() => null);
+      const events: NetworkEventLike[] = [];
+      if (Array.isArray(serverData?.events)) {
+        for (const item of serverData.events) {
+          events.push(item);
+        }
+      }
+      return events.slice(-40).reverse();
+    },
+    retry: false,
+    staleTime: 5_000,
+  });
+
+  if (!debugPanelOpen) return null;
+
+  const failedRuns = roomRuns.filter(
+    (run) => run.status === "aborted" || Boolean(run.failure),
+  );
+
+  const tabs: readonly SegmentedTab<DeveloperDebugTab>[] = [
+    { id: "traces", label: t(m.tabTraces) },
+    { id: "runtime", label: t(m.tabRuntime) },
+    { id: "events", label: t(m.tabEvents) },
+  ];
+
+  async function handleOpenDevTools() {
+    const result = await openDevTools();
+    if (!result.ok) {
+      showToast({
+        message:
+          result.reason === "unsupported"
+            ? t(m.openDevToolsWebOnly)
+            : t(m.openDevToolsFailed),
+        tone: "danger",
+      });
+    }
+  }
+
+  function handleExportDiagnosticSnapshot() {
+    const snapshot = redactTracePayload({
+      schema_version: 1,
+      exported_at: new Date().toISOString(),
+      safety: {
+        read_only: true,
+        credentials_redacted: true,
+      },
+      client_id: state.clientId,
+      developer_mode: {
+        enabled: state.enabled,
+        is_desktop: state.isDesktop,
+        cdp_enabled: state.cdpEnabled,
+        cdp_port: state.cdpPort,
+        cdp_runtime: state.cdpRuntime,
+      },
+      airgap_enabled: airgap.enabled,
+      about: aboutQuery.data ?? null,
+      recent_trace_count: traceEntries.length,
+      failed_run_count: failedRuns.length,
+      recent_failed_runs: failedRuns.slice(0, 10).map((run) => ({
+        run_id: run.run_id,
+        agent: run.agent?.display_name,
+        status: run.status,
+        stop_reason: run.stop_reason,
+        failure: run.failure,
+        updated_at: run.updated_at,
+      })),
+    });
+    const blob = new Blob([`${JSON.stringify(snapshot, null, 2)}\n`], {
+      type: "application/json",
+    });
+    triggerArtifactDownload(blob, "lingerx-developer-diagnostics.json");
+    showToast({ message: t(m.snapshotExported), tone: "neutral" });
+  }
+
+  async function handleCopyClientId() {
+    try {
+      await writeClipboardText(state.clientId);
+    } catch {
+      return;
+    }
+    setCopiedClientId(true);
+    showToast({ message: t(m.clientIdCopied), tone: "neutral" });
+    window.setTimeout(() => setCopiedClientId(false), 1_600);
+  }
+
+  const cdpStatusSummary = !state.isDesktop
+    ? t(m.runtimeWebHost)
+    : !state.cdpRuntime.active
+      ? t(m.runtimeCdpDisabled)
+      : state.cdpRuntime.bindState === "port_in_use"
+        ? t(m.cdpStatusPortInUse, {
+            port: String(state.cdpRuntime.port ?? state.cdpPort),
+          })
+        : state.cdpRuntime.source === "cli" && state.cdpRuntime.address
+          ? t(m.cdpStatusCliOverride, { address: state.cdpRuntime.address })
+          : state.cdpRuntime.address
+            ? t(m.cdpStatusListening, { address: state.cdpRuntime.address })
+            : t(m.runtimeCdpDisabled);
+
+  return (
+    <div
+      aria-labelledby={titleId}
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex justify-end"
+      data-testid="developer-debug-panel"
+      role="dialog"
+    >
+      <button
+        aria-label={t(m.closeDrawer)}
+        className="fixed inset-0 cursor-default bg-black/35 backdrop-blur-[1px]"
+        onClick={closeDebugPanel}
+        tabIndex={-1}
+        type="button"
+      />
+      <div className="relative z-10 flex h-full w-full max-w-5xl flex-col border-l border-border bg-background shadow-2xl">
+        {/* Drawer Header */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+              <Icon icon={Bug01Icon} size={16} />
+            </span>
+            <div className="min-w-0">
+              <h2
+                className="truncate text-sm font-semibold text-foreground"
+                id={titleId}
+              >
+                {t(m.drawerTitle)}
+              </h2>
+              <p className="truncate text-xs text-muted-foreground">
+                {t(m.drawerSubtitle)}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedTabs
+              items={tabs}
+              label={t(m.drawerTitle)}
+              onChange={setActiveTab}
+              value={activeTab}
+            />
+            <Button
+              data-testid="developer-debug-export-snapshot"
+              onClick={handleExportDiagnosticSnapshot}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={Download04Icon} size={13} />
+              {t(m.exportSnapshot)}
+            </Button>
+            {state.isDesktop ? (
+              <SaveDiagnosticsButton tone="secondary" />
+            ) : null}
+            <button
+              aria-label={t(m.closeDrawer)}
+              className="inline-flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={closeDebugPanel}
+              title={t(m.closeDrawer)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={16} />
+            </button>
+          </div>
+        </header>
+
+        {/* Body */}
+        <div className="min-h-0 flex-1 overflow-hidden p-4">
+          {activeTab === "traces" ? (
+            <div className="grid h-full min-h-0 grid-cols-1 gap-3 lg:grid-cols-12">
+              {/* Trace list */}
+              <div className="flex min-h-40 flex-col overflow-hidden rounded-xl border border-border bg-card lg:col-span-3">
+                <div className="space-y-2 border-b border-border p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-foreground">
+                      {t(m.tracesListTitle)}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {traceEntries.length}
+                    </span>
+                  </div>
+                  <div className="relative">
+                    <Icon
+                      className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+                      icon={Search01Icon}
+                      size={12}
+                    />
+                    <input
+                      aria-label={t(m.tracesSearchPlaceholder)}
+                      className="h-7 w-full rounded-lg border border-border bg-background pr-2 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onChange={(event) => setTraceSearch(event.target.value)}
+                      placeholder={t(m.tracesSearchPlaceholder)}
+                      type="search"
+                      value={traceSearch}
+                    />
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {(["all", "running", "failed"] as const).map((status) => (
+                      <button
+                        aria-pressed={traceStatusFilter === status}
+                        className={cn(
+                          "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                          traceStatusFilter === status
+                            ? "bg-accent text-foreground"
+                            : "text-muted-foreground hover:bg-muted",
+                        )}
+                        key={status}
+                        onClick={() => setTraceStatusFilter(status)}
+                        type="button"
+                      >
+                        {status === "all"
+                          ? t(m.tracesFilterAll)
+                          : status === "running"
+                            ? t(m.tracesFilterRunning)
+                            : t(m.tracesFilterFailed)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
+                  {traceEntries.length === 0 ? (
+                    <div className="px-3 py-8 text-center">
+                      <p className="text-xs font-medium text-foreground">
+                        {t(m.tracesEmptyTitle)}
+                      </p>
+                      <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+                        {t(m.tracesEmptyBody)}
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-1">
+                      {traceEntries.map((entry) => {
+                        const selected = effectiveTarget?.id === entry.id;
+                        return (
+                          <li key={entry.id}>
+                            <button
+                              className={cn(
+                                "flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
+                                selected
+                                  ? "bg-accent text-foreground"
+                                  : "text-foreground/90 hover:bg-muted/60",
+                              )}
+                              onClick={() => selectTraceTarget(entry)}
+                              type="button"
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="truncate font-medium">
+                                  {entry.agentName}
+                                </span>
+                                {entry.status ? (
+                                  <StatusPill
+                                    tone={
+                                      entry.status === "aborted"
+                                        ? "warning"
+                                        : entry.status === "active"
+                                          ? "info"
+                                          : "neutral"
+                                    }
+                                  >
+                                    {entry.status}
+                                  </StatusPill>
+                                ) : null}
+                              </div>
+                              <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                                {entry.title ?? entry.id}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              {/* Trace Inspector detail */}
+              <div className="min-h-0 lg:col-span-9">
+                {!effectiveTarget ? (
+                  <div className="flex h-full flex-col items-center justify-center rounded-xl border border-border bg-card p-8 text-center">
+                    <Icon
+                      className="text-muted-foreground"
+                      icon={Activity01Icon}
+                      size={22}
+                    />
+                    <p className="mt-2.5 text-sm font-semibold text-foreground">
+                      {t(m.tracesEmptyTitle)}
+                    </p>
+                    <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                      {t(m.tracesEmptyBody)}
+                    </p>
+                  </div>
+                ) : presentationEventsQuery.isPending &&
+                  activityLogQuery.isPending ? (
+                  <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
+                    {t(m.tracesLoading)}
+                  </div>
+                ) : builtTrace ? (
+                  <TraceInspectorView
+                    key={builtTrace.traceId}
+                    trace={builtTrace}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
+                    {t(m.tracesLoadFailed)}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : activeTab === "runtime" ? (
+            <div className="workspace-scrollbar h-full space-y-4 overflow-y-auto pr-1">
+              {/* Quick Actions */}
+              <section className="rounded-xl border border-border bg-card p-4">
+                <h3 className="text-xs font-semibold text-foreground">
+                  {t(m.runtimeQuickActions)}
+                </h3>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Button
+                    data-testid="developer-debug-open-devtools"
+                    disabled={!state.devToolsAvailable}
+                    onClick={() => void handleOpenDevTools()}
+                    size="compact"
+                    title={
+                      state.devToolsAvailable
+                        ? t(m.openDevTools)
+                        : t(m.openDevToolsWebOnly)
+                    }
+                    tone="secondary"
+                  >
+                    <Icon icon={CommandLineIcon} size={14} />
+                    {t(m.openDevTools)}
+                  </Button>
+                  {typeof aboutApi?.revealPath === "function" ? (
+                    <Button
+                      onClick={() => void aboutApi.revealPath!("logs")}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={FolderOpenIcon} size={14} />
+                      {t(m.openLogsFolder)}
+                    </Button>
+                  ) : null}
+                  {typeof aboutApi?.restartApp === "function" ? (
+                    <Button
+                      onClick={() => void aboutApi.restartApp!()}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon icon={RefreshIcon} size={14} />
+                      {t(m.cdpRestartNow)}
+                    </Button>
+                  ) : null}
+                </div>
+
+                <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-foreground">
+                      {t(m.roomDiagnosticsLabel)}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {t(m.roomDiagnosticsDescription)}
+                    </p>
+                  </div>
+                  <input
+                    aria-label={t(m.roomDiagnosticsLabel)}
+                    checked={roomDiagOn}
+                    className="agent-connector-switch"
+                    data-testid="developer-debug-room-diagnostics-toggle"
+                    onChange={(event) => {
+                      const next = event.target.checked;
+                      setRoomDiagOn(next);
+                      setRoomDiagnosticsEnabled(next);
+                    }}
+                    role="switch"
+                    type="checkbox"
+                  />
+                </div>
+              </section>
+
+              {/* Environment matrix */}
+              <section className="rounded-xl border border-border bg-card p-4">
+                <h3 className="text-xs font-semibold text-foreground">
+                  {t(m.runtimeEnvironmentTitle)}
+                </h3>
+                <dl className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
+                    <div className="min-w-0">
+                      <dt className="text-[11px] text-muted-foreground">
+                        {t(m.runtimeFieldClientId)}
+                      </dt>
+                      <dd className="truncate font-mono text-xs text-foreground">
+                        {state.clientId}
+                      </dd>
+                    </div>
+                    <button
+                      aria-label={t(m.copyClientId)}
+                      className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      onClick={() => void handleCopyClientId()}
+                      type="button"
+                    >
+                      <Icon
+                        icon={copiedClientId ? Tick02Icon : Copy01Icon}
+                        size={14}
+                      />
+                    </button>
+                  </div>
+                  <EnvCell
+                    hint={
+                      state.isDesktop && state.restartRequired
+                        ? `${state.savedCdpAddress} · ${t(m.cdpRestartNotice)}`
+                        : undefined
+                    }
+                    label={t(m.runtimeFieldCdp)}
+                    mono
+                    value={cdpStatusSummary}
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldAppVersion)}
+                    mono
+                    value={
+                      aboutQuery.data
+                        ? `${aboutQuery.data.appVersion ?? "—"} / ${aboutQuery.data.shellVersion ?? "—"}`
+                        : t(m.runtimeWebHost)
+                    }
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldEngine)}
+                    mono
+                    value={
+                      aboutQuery.data
+                        ? `${aboutQuery.data.electronVersion || "—"} / ${aboutQuery.data.chromeVersion || "—"} / ${aboutQuery.data.nodeVersion || "—"}`
+                        : navigator.userAgent.slice(0, 64)
+                    }
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldServer)}
+                    mono
+                    value={
+                      aboutQuery.data?.serverUrl
+                        ? `${aboutQuery.data.serverUrl} (${aboutQuery.data.serverMode ?? "local"})`
+                        : window.location.origin
+                    }
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldDaemon)}
+                    mono
+                    value={
+                      aboutQuery.data
+                        ? `${aboutQuery.data.daemonRuntime ?? "—"} (${aboutQuery.data.daemonBridge ?? "—"})`
+                        : "—"
+                    }
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldAirgap)}
+                    value={
+                      airgap.enabled
+                        ? t(m.runtimeAirgapOn)
+                        : t(m.runtimeAirgapOff)
+                    }
+                  />
+                  <EnvCell
+                    label={t(m.runtimeFieldActiveOps)}
+                    mono
+                    value={String(aboutQuery.data?.activeOperations ?? 0)}
+                  />
+                </dl>
+              </section>
+            </div>
+          ) : (
+            <div className="workspace-scrollbar h-full space-y-4 overflow-y-auto pr-1">
+              {/* Failed / interrupted runs */}
+              <section className="rounded-xl border border-border bg-card p-4">
+                <h3 className="text-xs font-semibold text-foreground">
+                  {t(m.eventsFailedRunsTitle)}
+                </h3>
+                {failedRuns.length === 0 ? (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {t(m.eventsNoFailedRuns)}
+                  </p>
+                ) : (
+                  <ul className="mt-2.5 divide-y divide-border overflow-hidden rounded-lg border border-border">
+                    {failedRuns.map((run) => (
+                      <li
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                        key={run.run_id}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-medium text-foreground">
+                            {run.agent?.display_name ?? "Agent"} ·{" "}
+                            <span className="font-mono text-(--app-status-danger-text)">
+                              {run.failure?.code ??
+                                run.stop_reason ??
+                                "aborted"}
+                            </span>
+                          </p>
+                          {run.failure?.detail ? (
+                            <p className="truncate text-[11px] text-muted-foreground">
+                              {run.failure.detail}
+                            </p>
+                          ) : null}
+                        </div>
+                        <Button
+                          onClick={() =>
+                            openTraceTarget({
+                              id: run.run_id,
+                              roomId: run.room_id,
+                              runId: run.run_id,
+                              agentName: run.agent?.display_name ?? "Agent",
+                              title: run.visibility_title,
+                              createdAt: run.created_at,
+                            })
+                          }
+                          size="compact"
+                          tone="ghost"
+                        >
+                          {t(m.inspectTrace)}
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              {/* Recent local network activity */}
+              <section className="rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">
+                    {t(m.eventsNetworkTitle)}
+                  </h3>
+                  <Button
+                    onClick={() => void networkActivityQuery.refetch()}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    <Icon icon={RefreshIcon} size={12} />
+                    {t(m.eventsRefresh)}
+                  </Button>
+                </div>
+                {!networkActivityQuery.data ||
+                networkActivityQuery.data.length === 0 ? (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    {t(m.eventsNoNetwork)}
+                  </p>
+                ) : (
+                  <ul className="mt-2.5 divide-y divide-border overflow-hidden rounded-lg border border-border">
+                    {networkActivityQuery.data.map((ev) => (
+                      <li
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                        key={ev.id}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <StatusPill
+                            tone={
+                              ev.state === "blocked" || ev.state === "failed"
+                                ? "warning"
+                                : ev.boundary === "local"
+                                  ? "success"
+                                  : "neutral"
+                            }
+                          >
+                            {ev.state}
+                          </StatusPill>
+                          <span className="truncate font-mono text-foreground">
+                            {ev.target}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {ev.source} · {ev.kind} ({ev.boundary})
+                          </span>
+                        </div>
+                        {ev.reason ? (
+                          <span className="font-mono text-[11px] text-(--app-status-warning-text)">
+                            {ev.reason}
+                          </span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EnvCell({
+  hint,
+  label,
+  mono,
+  value,
+}: {
+  readonly hint?: string;
+  readonly label: string;
+  readonly mono?: boolean;
+  readonly value: string;
+}) {
+  return (
+    <div className="rounded-lg border border-border bg-muted/30 px-3 py-2">
+      <dt className="text-[11px] text-muted-foreground">{label}</dt>
+      <dd
+        className={cn(
+          "mt-0.5 truncate text-xs font-medium text-foreground",
+          mono && "font-mono tabular-nums",
+        )}
+        title={value}
+      >
+        {value}
+      </dd>
+      {hint ? (
+        <p className="mt-0.5 truncate text-[11px] text-(--app-status-warning-text)">
+          {hint}
+        </p>
+      ) : null}
+    </div>
+  );
+}

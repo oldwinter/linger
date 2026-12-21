@@ -42,7 +42,7 @@ func TestHTTPGatewayReadsRuntimeHistoryWithoutReinterpretingIt(t *testing.T) {
 		if target.Cursor != "cursor-current" || target.Limit != 75 {
 			t.Fatalf("history page options=%+v", target)
 		}
-		_, _ = w.Write([]byte(`{"status":"available","provider_kind":"codex","source":"codex_rollout","snapshot":{"id":"snapshot-1","thread_id":"thread-1","captured_at":"2026-08-24T12:00:00Z","record_count":1,"tail_state":"clean"},"instructions":{"status":"available","source":"codex_rollout","blocks":[]},"records":[{"ordinal":0,"category":"tool_call","native_type":"response_item.function_call","tool_call_id":"call-1","native_record":{"type":"response_item"},"redacted_fields":[]}],"previous_cursor":"cursor-prev"}`))
+		_, _ = w.Write([]byte(`{"status":"available","provider_kind":"codex","source":"codex_rollout","snapshot":{"id":"snapshot-1","thread_id":"thread-1","captured_at":"2026-08-24T12:00:00Z","record_count":1,"tail_state":"clean"},"instructions":{"status":"available","source":"codex_rollout","blocks":[{"record_ordinal":0,"record_type":"session_meta","field":"instructions","text":"Sanitized system prompt"}]},"records":[{"ordinal":0,"category":"tool_call","native_type":"response_item.function_call","tool_call_id":"call-1","native_record":{"type":"response_item"},"redacted_fields":[]}],"previous_cursor":"cursor-prev"}`))
 	}))
 	t.Cleanup(server.Close)
 	gateway, err := NewHTTPGateway(server.URL, "service-secret", server.Client())
@@ -57,7 +57,10 @@ func TestHTTPGatewayReadsRuntimeHistoryWithoutReinterpretingIt(t *testing.T) {
 	cursor, limit := "cursor-current", 75
 	history, err := gateway.ReadRuntimeHistory(context.Background(), target, RuntimeHistoryReadOptions{Cursor: &cursor, Limit: &limit})
 	if err != nil || history.ProviderKind != "codex" ||
-		len(history.Records) != 1 || history.Records[0].ToolCallID != "call-1" || history.PreviousCursor != "cursor-prev" {
+		len(history.Records) != 1 || history.Records[0].ToolCallID != "call-1" || history.PreviousCursor != "cursor-prev" ||
+		history.Instructions == nil || history.Instructions.Status != "available" ||
+		history.Instructions.Source != "codex_rollout" || len(history.Instructions.Blocks) != 1 ||
+		history.Instructions.Blocks[0].Text != "Sanitized system prompt" {
 		t.Fatalf("history=%+v err=%v", history, err)
 	}
 }

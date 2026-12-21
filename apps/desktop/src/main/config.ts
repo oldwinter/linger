@@ -12,6 +12,11 @@ import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
 import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
+import {
+  DEFAULT_DEVELOPER_CDP_PORT,
+  MAX_DEVELOPER_CDP_PORT,
+  MIN_DEVELOPER_CDP_PORT,
+} from "../shared/developer-mode-api.js";
 import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
@@ -365,6 +370,20 @@ const desktopConfig = z.object({
     .optional()
     .catch(undefined),
   companionAutoSync: z.boolean().optional().catch(undefined),
+  // LingerX Developer Mode preferences and opt-in loopback CDP port.
+  developerMode: z
+    .object({
+      enabled: z.boolean().default(false),
+      cdpEnabled: z.boolean().default(false),
+      cdpPort: z
+        .number()
+        .int()
+        .min(MIN_DEVELOPER_CDP_PORT)
+        .max(MAX_DEVELOPER_CDP_PORT)
+        .default(DEFAULT_DEVELOPER_CDP_PORT),
+    })
+    .optional()
+    .catch(undefined),
 });
 export type DesktopConfig = z.infer<typeof desktopConfig>;
 

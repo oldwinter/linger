@@ -286,6 +286,57 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 			t.Fatalf("unmatched run inherited neighbor records: %+v err=%v", records3, err)
 		}
 	})
+
+	t.Run("includeInstructions omits instructions by default and surfaces sanitized blocks on opt-in", func(t *testing.T) {
+		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "claude",
+				Instructions: &roomagent.RuntimeHistoryInstructions{
+					Status: "available",
+					Source: "claude_transcript",
+					Blocks: []roomagent.RuntimeHistoryInstructionBlock{
+						{
+							RecordOrdinal: 0,
+							RecordType:    "system_prompt",
+							Field:         "system",
+							Text:          "Redacted system instructions",
+						},
+					},
+				},
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_call", ToolCallID: "call-1"},
+				},
+			},
+		}}
+		identity, err := findMessageActivityIdentity(
+			context.Background(),
+			inspector,
+			roomagent.RuntimeContextTarget{},
+			map[string]struct{}{"call-1": {}},
+			[]string{"turn-1"},
+			nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, truncated, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withoutInstructions := messageActivityLogFromIdentity(identity, records, truncated, false)
+		if withoutInstructions.Instructions != nil {
+			t.Fatalf("expected nil instructions by default, got %+v", withoutInstructions.Instructions)
+		}
+		withInstructions := messageActivityLogFromIdentity(identity, records, truncated, true)
+		if withInstructions.Instructions == nil ||
+			withInstructions.Instructions.Status != "available" ||
+			withInstructions.Instructions.Source != "claude_transcript" ||
+			len(withInstructions.Instructions.Blocks) != 1 ||
+			withInstructions.Instructions.Blocks[0].Text != "Redacted system instructions" {
+			t.Fatalf("unexpected instructions payload: %+v", withInstructions.Instructions)
+		}
+	})
 }
 
 type messageActivityInspectorStub struct {

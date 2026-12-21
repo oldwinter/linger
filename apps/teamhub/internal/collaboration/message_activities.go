@@ -26,10 +26,16 @@ const maxMessageActivityHistoryPages = 200
 
 type messageActivityIdentity struct {
 	callIDs      map[string]struct{}
+	instructions *roomagent.RuntimeHistoryInstructions
 	providerKind string
 	reason       string
 	status       httpapi.MessageActivityLogStatus
 	turnIDs      map[string]struct{}
+}
+
+// MessageActivityOptions configures optional fields included in MessageActivityLog.
+type MessageActivityOptions struct {
+	IncludeInstructions bool
 }
 
 type messageActivityHistoryReader interface {
@@ -113,6 +119,9 @@ func findMessageActivityIdentity(
 		identity.providerKind = fallbackProviderKind(page.ProviderKind)
 		identity.status = messageActivityStatus(page.Status)
 		identity.reason = page.Reason
+		if identity.instructions == nil && page.Instructions != nil {
+			identity.instructions = page.Instructions
+		}
 		if identity.status != httpapi.MessageActivityLogStatusAvailable {
 			return identity, nil
 		}
@@ -313,6 +322,7 @@ func messageActivityLogFromIdentity(
 	identity messageActivityIdentity,
 	records []roomagent.RuntimeHistoryRecord,
 	truncated bool,
+	includeInstructions bool,
 ) httpapi.MessageActivityLog {
 	model := httpapi.MessageActivityLog{
 		Status: identity.status, ProviderKind: fallbackProviderKind(identity.providerKind),
@@ -322,10 +332,43 @@ func messageActivityLogFromIdentity(
 	if identity.reason != "" {
 		model.Reason = stringPointer(identity.reason)
 	}
+	if includeInstructions && identity.instructions != nil {
+		model.Instructions = messageActivityInstructionsModel(*identity.instructions)
+	}
 	for _, record := range records {
 		model.Records = append(model.Records, messageActivityRecordModel(record))
 	}
 	return model
+}
+
+func messageActivityInstructionsModel(instructions roomagent.RuntimeHistoryInstructions) *httpapi.MessageActivityInstructions {
+	status := httpapi.MessageActivityInstructionsStatusUnavailable
+	if instructions.Status == string(httpapi.MessageActivityInstructionsStatusAvailable) {
+		status = httpapi.MessageActivityInstructionsStatusAvailable
+	}
+	source := instructions.Source
+	if source == "" {
+		source = "unknown"
+	}
+	out := &httpapi.MessageActivityInstructions{
+		Status: status,
+		Source: source,
+		Blocks: make([]httpapi.MessageActivityInstructionBlock, 0, len(instructions.Blocks)),
+	}
+	if instructions.Reason != "" {
+		out.Reason = stringPointer(instructions.Reason)
+	}
+	for _, block := range instructions.Blocks {
+		out.Blocks = append(out.Blocks, httpapi.MessageActivityInstructionBlock{
+			RecordOrdinal:  block.RecordOrdinal,
+			RecordType:     block.RecordType,
+			Field:          block.Field,
+			ContentOrdinal: block.ContentOrdinal,
+			Timestamp:      block.Timestamp,
+			Text:           block.Text,
+		})
+	}
+	return out
 }
 
 func messageActivityRecordModel(record roomagent.RuntimeHistoryRecord) httpapi.MessageActivityRecord {
@@ -422,7 +465,11 @@ var ErrMessageActivitiesUnavailable = errors.New("message activities are unavail
 // MessageActivities reads the sanitized Runtime records behind an Agent
 // Message. history is nil when the Agent Service cannot read Runtime
 // history. It reports pgx.ErrNoRows when the Message is not visible.
-func (s *Service) MessageActivities(ctx context.Context, accountID, roomID, messageID string, history MessageActivityHistoryReader) (httpapi.MessageActivityLog, error) {
+func (s *Service) MessageActivities(ctx context.Context, accountID, roomID, messageID string, history MessageActivityHistoryReader, opts ...MessageActivityOptions) (httpapi.MessageActivityLog, error) {
+	var options MessageActivityOptions
+	if len(opts) > 0 {
+		options = opts[0]
+	}
 	message, err := s.queries.GetMessageForAccount(ctx, store.GetMessageForAccountParams{
 		ID: messageID, RoomID: roomID, AccountID: textValue(accountID),
 	})
@@ -444,12 +491,16 @@ func (s *Service) MessageActivities(ctx context.Context, accountID, roomID, mess
 	return s.runtimeActivityLog(ctx, runActivitySource{
 		runID: run.RunID, contextKey: run.ContextKey, tenantID: run.TenantID, agentActorID: run.AgentActorID,
 		eventOrdinal: run.EventOrdinal,
-	}, history)
+	}, history, options)
 }
 
 // RunActivities reads the sanitized Runtime records of one Room Run.
 // It reports pgx.ErrNoRows when the Run is not visible.
-func (s *Service) RunActivities(ctx context.Context, accountID, roomID, runID string, history MessageActivityHistoryReader) (httpapi.MessageActivityLog, error) {
+func (s *Service) RunActivities(ctx context.Context, accountID, roomID, runID string, history MessageActivityHistoryReader, opts ...MessageActivityOptions) (httpapi.MessageActivityLog, error) {
+	var options MessageActivityOptions
+	if len(opts) > 0 {
+		options = opts[0]
+	}
 	run, err := s.queries.GetRoomRunStatusForAccount(ctx, store.GetRoomRunStatusForAccountParams{
 		AccountID: accountID, RoomID: roomID, RunID: runID,
 	})
@@ -459,10 +510,10 @@ func (s *Service) RunActivities(ctx context.Context, accountID, roomID, runID st
 	return s.runtimeActivityLog(ctx, runActivitySource{
 		runID: run.RunID, contextKey: run.ContextKey, tenantID: run.TenantID, agentActorID: run.AgentActorID,
 		eventOrdinal: run.EventOrdinal,
-	}, history)
+	}, history, options)
 }
 
-func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource, historyReader MessageActivityHistoryReader) (httpapi.MessageActivityLog, error) {
+func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource, historyReader MessageActivityHistoryReader, options MessageActivityOptions) (httpapi.MessageActivityLog, error) {
 	executionContext, err := s.queries.GetAgentExecutionContext(ctx, run.contextKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return unavailableMessageActivityLog("The linked Agent Runtime Context is no longer available"), nil
@@ -500,13 +551,13 @@ func (s *Service) runtimeActivityLog(ctx context.Context, run runActivitySource,
 		return httpapi.MessageActivityLog{}, ErrMessageActivitiesUnavailable
 	}
 	if identity.status != httpapi.MessageActivityLogStatusAvailable {
-		return messageActivityLogFromIdentity(identity, nil, activityTruncated), nil
+		return messageActivityLogFromIdentity(identity, nil, activityTruncated, options.IncludeInstructions), nil
 	}
 	records, recordsTruncated, err := readMessageActivityRecords(ctx, historyReader, target, identity)
 	if err != nil {
 		return httpapi.MessageActivityLog{}, ErrMessageActivitiesUnavailable
 	}
-	model := messageActivityLogFromIdentity(identity, records, activityTruncated || recordsTruncated)
+	model := messageActivityLogFromIdentity(identity, records, activityTruncated || recordsTruncated, options.IncludeInstructions)
 	if len(model.Records) == 0 && model.Reason == nil {
 		model.Reason = stringPointer("No sanitized Runtime records were linked to this Message")
 	}

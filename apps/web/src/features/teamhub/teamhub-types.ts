@@ -69,6 +69,10 @@ export type TeamHubRoomRunUsageSummary =
   components["schemas"]["RoomRunUsageSummary"];
 export type TeamHubCreatableAgentType =
   components["schemas"]["CreatableAgentType"];
+export type TeamHubMessageActivityLog =
+  components["schemas"]["MessageActivityLog"];
+export type TeamHubMessageActivityInstructions =
+  components["schemas"]["MessageActivityInstructions"];
 export type TeamHubMessageActivityRecord =
   components["schemas"]["MessageActivityRecord"];
 export type TeamHubAnotherMe = components["schemas"]["AnotherMe"];

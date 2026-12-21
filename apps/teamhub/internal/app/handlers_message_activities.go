@@ -6,17 +6,32 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func (a *App) getMessageActivities(c *gin.Context) {
+	var params httpapi.GetMessageActivitiesParams
+	if err := c.ShouldBindQuery(&params); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid message activity query parameters")
+		return
+	}
+	includeInstructions := params.IncludeInstructions != nil && *params.IncludeInstructions
 	log, err := a.collaboration.MessageActivities(c.Request.Context(), currentPrincipal(c).Session.AccountID,
-		c.Param("roomId"), c.Param("messageId"), a.messageActivityHistory())
+		c.Param("roomId"), c.Param("messageId"), a.messageActivityHistory(),
+		collaboration.MessageActivityOptions{IncludeInstructions: includeInstructions})
 	a.writeActivityLog(c, "get Message activities", log, err)
 }
 
 func (a *App) getRunActivities(c *gin.Context) {
+	var params httpapi.GetRunActivitiesParams
+	if err := c.ShouldBindQuery(&params); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid run activity query parameters")
+		return
+	}
+	includeInstructions := params.IncludeInstructions != nil && *params.IncludeInstructions
 	log, err := a.collaboration.RunActivities(c.Request.Context(), currentPrincipal(c).Session.AccountID,
-		c.Param("roomId"), c.Param("runId"), a.messageActivityHistory())
+		c.Param("roomId"), c.Param("runId"), a.messageActivityHistory(),
+		collaboration.MessageActivityOptions{IncludeInstructions: includeInstructions})
 	a.writeActivityLog(c, "authorize Runtime activity history", log, err)
 }
 

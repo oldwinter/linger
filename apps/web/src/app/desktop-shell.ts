@@ -40,6 +40,77 @@ export function desktopDiagnostics(): DesktopDiagnostics | undefined {
   return typeof candidate?.save === "function" ? candidate : undefined;
 }
 
+export type DesktopCdpRuntimeSource = "cli" | "config" | "disabled";
+
+export type DesktopCdpBindState =
+  | "inactive"
+  | "listening"
+  | "port_in_use"
+  | "probe_failed";
+
+export interface DesktopCdpRuntimeStatus {
+  readonly active: boolean;
+  readonly host: "127.0.0.1";
+  readonly port?: number;
+  readonly address?: string;
+  readonly source: DesktopCdpRuntimeSource;
+  readonly bindState: DesktopCdpBindState;
+  readonly cliPort?: number;
+}
+
+export interface DesktopDeveloperModeState {
+  readonly enabled: boolean;
+  readonly cdpEnabled: boolean;
+  readonly cdpPort: number;
+  readonly savedCdpAddress: string;
+  readonly clientId: string;
+  readonly cdpRuntime: DesktopCdpRuntimeStatus;
+  readonly restartRequired: boolean;
+  readonly devToolsAvailable: boolean;
+}
+
+export interface DesktopDeveloperModePatch {
+  readonly enabled?: boolean;
+  readonly cdpEnabled?: boolean;
+  readonly cdpPort?: number;
+}
+
+export type DesktopOpenDevToolsResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "window_unavailable" | "unsupported";
+    };
+
+export interface DesktopDeveloperModeBridge {
+  getState(): Promise<DesktopDeveloperModeState>;
+  update(patch: DesktopDeveloperModePatch): Promise<DesktopDeveloperModeState>;
+  onState(callback: (state: DesktopDeveloperModeState) => void): () => void;
+  openDevTools(): Promise<DesktopOpenDevToolsResult>;
+}
+
+/**
+ * Desktop Developer Mode bridge (`window.lingerDesktop.developerMode`),
+ * exposing persisted developer toggle, opt-in loopback CDP port status,
+ * stable local Client ID, and native DevTools opening. Absent in pure Web
+ * browsers and older Desktop builds.
+ */
+export function desktopDeveloperMode(): DesktopDeveloperModeBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { developerMode?: DesktopDeveloperModeBridge } }
+  ).lingerDesktop?.developerMode;
+  if (
+    typeof candidate?.getState === "function" &&
+    typeof candidate?.update === "function" &&
+    typeof candidate?.onState === "function" &&
+    typeof candidate?.openDevTools === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
 export type DesktopAgentPackageSaveResult =
   | {
       readonly ok: true;

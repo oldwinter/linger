@@ -50,8 +50,25 @@ type RuntimeHistory struct {
 	Status         string
 	ProviderKind   string
 	Reason         string
+	Instructions   *RuntimeHistoryInstructions
 	Records        []RuntimeHistoryRecord
 	PreviousCursor string
+}
+
+type RuntimeHistoryInstructions struct {
+	Status string
+	Source string
+	Reason string
+	Blocks []RuntimeHistoryInstructionBlock
+}
+
+type RuntimeHistoryInstructionBlock struct {
+	RecordOrdinal  int
+	RecordType     string
+	Field          string
+	ContentOrdinal *int
+	Timestamp      *time.Time
+	Text           string
 }
 
 type RuntimeHistoryRecord struct {
