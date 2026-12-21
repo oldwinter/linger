@@ -249,17 +249,19 @@ export function formatImageAnnotationsText({
 export interface FormatVideoTextInput {
   readonly frames: readonly VideoAnnotatedFrame[];
   readonly emptyNoteFallback: string;
+  readonly timestampLabels?: ReadonlyMap<string, string>;
 }
 
 export function formatVideoAnnotationsText({
   frames,
   emptyNoteFallback,
+  timestampLabels,
 }: FormatVideoTextInput): string {
   const sorted = sortVideoFramesAscending(frames).filter(
     (frame) => frame.annotations.length > 0,
   );
   if (sorted.length === 0) return "";
-  const labels = resolveFrameTimestampLabels(sorted);
+  const labels = timestampLabels ?? resolveFrameTimestampLabels(frames);
   const lines: string[] = [];
   for (const frame of sorted) {
     const stamp = labels.get(frame.id) ?? formatTimestamp(frame.timestampSec);

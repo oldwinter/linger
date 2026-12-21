@@ -338,7 +338,10 @@ export function MediaAnnotationStudio({
       const annotatedFrames = sortVideoFramesAscending(current.frames).filter(
         (frame) => frame.annotations.length > 0,
       );
-      const exportLabels = resolveFrameTimestampLabels(annotatedFrames);
+      // Compute timestamp precision from all session frames (matching preview,
+      // header, and filmstrip) so PNG badges, filenames, and checklist text
+      // stay 100% identical even when a same-second frame has no annotations.
+      const exportLabels = resolveFrameTimestampLabels(current.frames);
       const files: File[] = [];
       for (const frame of annotatedFrames) {
         const img = await loadImageElement(frame.dataUrl);
@@ -370,6 +373,7 @@ export function MediaAnnotationStudio({
       const text = formatVideoAnnotationsText({
         emptyNoteFallback: t(m.emptyNoteFallback),
         frames: annotatedFrames,
+        timestampLabels: exportLabels,
       });
       if (isStale()) return;
       const result = onSubmit(sessionId, { files, text });

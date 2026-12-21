@@ -882,6 +882,273 @@ describe("MediaAnnotationStudio interactions", () => {
       screen.queryByTestId("media-annotation-stage-timestamp"),
     ).not.toBeInTheDocument();
   });
+
+  it("preserves identical 00:14.9 precision and edge placement across preview, PNG export, filename, and summary text when a same-second sibling frame is unannotated or cleared", async () => {
+    const fakeCtx = {
+      arc: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      drawImage: vi.fn(),
+      fill: vi.fn(),
+      fillStyle: "",
+      fillText: vi.fn(),
+      font: "",
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high" as ImageSmoothingQuality,
+      lineCap: "butt" as CanvasLineCap,
+      lineTo: vi.fn(),
+      lineWidth: 1,
+      measureText: vi.fn(function (
+        this: CanvasRenderingContext2D,
+        text: string,
+      ) {
+        const match = /(\d+(?:\.\d+)?)px/u.exec(this.font);
+        const px = match ? Number(match[1]) : 16;
+        return { width: text.length * px * 0.6 } as TextMetrics;
+      }),
+      moveTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      restore: vi.fn(),
+      rotate: vi.fn(),
+      save: vi.fn(),
+      shadowBlur: 0,
+      shadowColor: "",
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      stroke: vi.fn(),
+      strokeStyle: "",
+      textAlign: "left" as CanvasTextAlign,
+      textBaseline: "alphabetic" as CanvasTextBaseline,
+      translate: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(((
+      id: string,
+    ) => (id === "2d" ? fakeCtx : null)) as HTMLCanvasElement["getContext"]);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob(["png-data"], { type: "image/png" }));
+    });
+    vi.spyOn(canvasModule, "loadImageElement").mockResolvedValue({
+      naturalHeight: 1080,
+      naturalWidth: 1920,
+    } as HTMLImageElement);
+
+    stubStageBounds({ height: 587, width: 1044 }, { height: 623, width: 1080 });
+
+    const fourCorners = [
+      { x: 0.075, y: 0.064 },
+      { x: 0.94, y: 0.064 },
+      { x: 0.075, y: 0.936 },
+      { x: 0.94, y: 0.936 },
+    ];
+
+    const scenarios: readonly {
+      readonly annotateThenClearFirstFrame: boolean;
+      readonly name: string;
+      readonly points: readonly { readonly x: number; readonly y: number }[];
+    }[] = [
+      {
+        annotateThenClearFirstFrame: false,
+        name: "unannotated 14.1s + single pin on 14.9s at (164/1044, 38/587)",
+        points: [{ x: 164 / 1044, y: 38 / 587 }],
+      },
+      {
+        annotateThenClearFirstFrame: false,
+        name: "unannotated 14.1s + 4 corners & 5th pin on 14.9s at (436/1044, 38/587)",
+        points: [...fourCorners, { x: 436 / 1044, y: 38 / 587 }],
+      },
+      {
+        annotateThenClearFirstFrame: true,
+        name: "14.1s annotated then cleared while kept in filmstrip + 14.9s pinned at (164/1044, 38/587)",
+        points: [{ x: 164 / 1044, y: 38 / 587 }],
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      vi.mocked(fakeCtx.fillText).mockClear();
+      const onSubmit = vi.fn(() => ({ ok: true as const }));
+      vi.spyOn(videoCaptureModule, "captureVideoElementFrame").mockReturnValue({
+        frame: {
+          dataUrl: "data:image/png;base64,FRAME_14_9",
+          naturalHeight: 1080,
+          naturalWidth: 1920,
+          timestampSec: 14.9,
+        },
+        ok: true,
+      });
+
+      const { unmount } = render(
+        <MediaAnnotationStudio
+          onClose={vi.fn()}
+          onSubmit={onSubmit}
+          request={{
+            durationSec: 45,
+            filename: "same-sec.mp4",
+            initialFrame: {
+              dataUrl: "data:image/png;base64,FRAME_14_1",
+              naturalHeight: 1080,
+              naturalWidth: 1920,
+              timestampSec: 14.1,
+            },
+            initialTimestampSec: 14.1,
+            kind: "video",
+            videoUrl: "blob:same-sec",
+          }}
+          sessionId={1}
+        />,
+      );
+
+      if (scenario.annotateThenClearFirstFrame) {
+        const firstStage = screen.getByTestId("media-annotation-stage");
+        fireEvent.pointerDown(firstStage, {
+          button: 0,
+          clientX: 522,
+          clientY: 293,
+          pointerId: 10,
+        });
+        const firstInput = await screen.findByTestId(
+          "media-annotation-note-input",
+        );
+        fireEvent.change(firstInput, { target: { value: "Temporary note" } });
+        fireEvent.keyDown(firstInput, { key: "Enter" });
+      }
+
+      // Add 14.9s frame into the filmstrip
+      fireEvent.click(screen.getByTestId("media-annotation-add-moment"));
+      const picker = await screen.findByTestId("media-annotation-video-picker");
+      const pickerVideo = picker.querySelector("video")!;
+      vi.spyOn(pickerVideo, "pause").mockImplementation(() => {});
+      act(() => {
+        fireEvent.loadedData(pickerVideo);
+      });
+      fireEvent.click(screen.getByTestId("media-annotation-capture-moment"));
+
+      const stage = screen.getByTestId("media-annotation-stage");
+      for (let i = 0; i < scenario.points.length; i += 1) {
+        const pt = scenario.points[i]!;
+        fireEvent.pointerDown(stage, {
+          button: 0,
+          clientX: pt.x * 1044,
+          clientY: pt.y * 587,
+          pointerId: i + 1,
+        });
+        const input = await screen.findByTestId("media-annotation-note-input");
+        fireEvent.change(input, { target: { value: `Pin ${i + 1}` } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      }
+
+      if (scenario.annotateThenClearFirstFrame) {
+        // Switch back to 14.1s, clear its annotations (keeping it in filmstrip), then return to 14.9s
+        fireEvent.click(screen.getByTestId("filmstrip-frame-00:14.1"));
+        fireEvent.click(screen.getByTestId("media-annotation-clear"));
+        fireEvent.click(screen.getByTestId("filmstrip-frame-00:14.9"));
+      }
+
+      const pillEl = screen.getByTestId("media-annotation-stage-timestamp");
+      expect(pillEl, scenario.name).toHaveTextContent("00:14.9");
+      const previewLeftPct = Number.parseFloat(pillEl.style.left);
+      const previewTopPct = Number.parseFloat(pillEl.style.top);
+      const previewWidthPct = Number.parseFloat(pillEl.style.width);
+      const previewHeightPct = Number.parseFloat(pillEl.style.height);
+
+      fireEvent.click(screen.getByTestId("media-annotation-submit"));
+      await waitFor(() => {
+        expect(onSubmit).toHaveBeenCalledOnce();
+      });
+
+      // Only the annotated 14.9s frame is exported, retaining 00:14.9 across filename, text, and PNG!
+      expect(onSubmit, scenario.name).toHaveBeenCalledWith(1, {
+        files: [
+          expect.objectContaining({
+            name: "same-sec-00-14.9-annotated.png",
+            type: "image/png",
+          }),
+        ],
+        text: expect.stringContaining("[00:14.9] #1 Pin 1"),
+      });
+
+      const tsExportCall = vi
+        .mocked(fakeCtx.fillText)
+        .mock.calls.find(([text]) => text === "00:14.9");
+      expect(tsExportCall, scenario.name).toBeDefined();
+      const exportTextX = Number(tsExportCall![1]);
+      const exportTextY = Number(tsExportCall![2]);
+      expect(exportTextX / 1920, scenario.name).toBeGreaterThanOrEqual(
+        previewLeftPct / 100,
+      );
+      expect(exportTextX / 1920, scenario.name).toBeLessThanOrEqual(
+        (previewLeftPct + previewWidthPct) / 100,
+      );
+      expect(exportTextY / 1080, scenario.name).toBeGreaterThanOrEqual(
+        previewTopPct / 100,
+      );
+      expect(exportTextY / 1080, scenario.name).toBeLessThanOrEqual(
+        (previewTopPct + previewHeightPct) / 100,
+      );
+
+      unmount();
+    }
+  });
+
+  it("hides the duplicate stage timestamp on a 390x219 narrow stage when interactive pins overlap the scaled pill while keeping the header timestamp", async () => {
+    stubStageBounds({ height: 219, width: 390 }, { height: 500, width: 406 });
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={vi.fn(() => ({ ok: true as const }))}
+        request={{
+          durationSec: 30,
+          filename: "narrow-overlap.mp4",
+          initialFrame: {
+            dataUrl: "data:image/png;base64,NARROW_STAGE",
+            naturalHeight: 1080,
+            naturalWidth: 1920,
+            timestampSec: 14,
+          },
+          initialTimestampSec: 14,
+          kind: "video",
+          videoUrl: "blob:narrow-overlap",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    // Drop two tight pins near top-left at (39, 35) and (21, 35) on 390x219 stage
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 39,
+      clientY: 35,
+      pointerId: 1,
+    });
+    fireEvent.keyDown(
+      await screen.findByTestId("media-annotation-note-input"),
+      {
+        key: "Enter",
+      },
+    );
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 21,
+      clientY: 35,
+      pointerId: 2,
+    });
+    fireEvent.keyDown(
+      await screen.findByTestId("media-annotation-note-input"),
+      {
+        key: "Enter",
+      },
+    );
+
+    // Header timestamp stays visible; duplicate overlapping stage pill hides cleanly
+    expect(
+      screen.getByTestId("media-annotation-header-timestamp"),
+    ).toHaveTextContent("00:14");
+    expect(
+      screen.queryByTestId("media-annotation-stage-timestamp"),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe("async export cancellation, session isolation, and chat media integration", () => {

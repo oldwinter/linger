@@ -512,21 +512,84 @@ export function MediaAnnotationStage({
         renderStageSize.height / Math.max(1, canonicalTimestamp.exportHeight),
       )
     : 1;
-  const previewTimestampShortEdgePx = canonicalTimestamp
-    ? Math.min(
-        (canonicalTimestamp.pill.width /
-          Math.max(1, canonicalTimestamp.exportWidth)) *
-          renderStageSize.width,
-        (canonicalTimestamp.pill.height /
-          Math.max(1, canonicalTimestamp.exportHeight)) *
+  const previewPillRect = canonicalTimestamp
+    ? {
+        bottom:
+          ((canonicalTimestamp.pill.y + canonicalTimestamp.pill.height) /
+            Math.max(1, canonicalTimestamp.exportHeight)) *
           renderStageSize.height,
+        left:
+          (canonicalTimestamp.pill.x /
+            Math.max(1, canonicalTimestamp.exportWidth)) *
+          renderStageSize.width,
+        right:
+          ((canonicalTimestamp.pill.x + canonicalTimestamp.pill.width) /
+            Math.max(1, canonicalTimestamp.exportWidth)) *
+          renderStageSize.width,
+        top:
+          (canonicalTimestamp.pill.y /
+            Math.max(1, canonicalTimestamp.exportHeight)) *
+          renderStageSize.height,
+      }
+    : null;
+  const previewTimestampShortEdgePx = previewPillRect
+    ? Math.min(
+        previewPillRect.right - previewPillRect.left,
+        previewPillRect.bottom - previewPillRect.top,
       )
     : 0;
-  // Hide the duplicate stage pill when extreme aspect ratios shrink its short
-  // edge below 12px on screen (the top toolbar still shows the timestamp while
-  // the exported PNG renders the full-resolution timestamp badge).
+  // On narrow stages, minimum-size interactive pin buttons can expand beyond
+  // scaled export bounds and touch the duplicate stage pill; hide the stage
+  // pill when it overlaps any stage marker or shrinks below 12px (top toolbar
+  // and full-resolution exported PNG retain the full timestamp cleanly).
+  const stageTimestampOverlapsMarker = Boolean(
+    previewPillRect &&
+    (pinPlacements.some((pin) => {
+      const renderedRadius =
+        Math.max(12, Math.min(28, Math.round(pin.radius * 2))) / 2;
+      const left = Math.min(
+        pin.badgeX - renderedRadius,
+        pin.hasCallout ? pin.anchorX - pin.anchorDotRadius : pin.badgeX,
+      );
+      const right = Math.max(
+        pin.badgeX + renderedRadius,
+        pin.hasCallout ? pin.anchorX + pin.anchorDotRadius : pin.badgeX,
+      );
+      const top = Math.min(
+        pin.badgeY - renderedRadius,
+        pin.hasCallout ? pin.anchorY - pin.anchorDotRadius : pin.badgeY,
+      );
+      const bottom = Math.max(
+        pin.badgeY + renderedRadius,
+        pin.hasCallout ? pin.anchorY + pin.anchorDotRadius : pin.badgeY,
+      );
+      return (
+        Math.min(previewPillRect.right, right) >
+          Math.max(previewPillRect.left, left) &&
+        Math.min(previewPillRect.bottom, bottom) >
+          Math.max(previewPillRect.top, top)
+      );
+    }) ||
+      [...boxPlacementById.values()].some((box) => {
+        const badgeRadius =
+          Math.max(12, Math.min(24, Math.round(box.radius * 2))) / 2;
+        const left = Math.min(box.x, box.badgeX - badgeRadius);
+        const right = Math.max(box.x + box.width, box.badgeX + badgeRadius);
+        const top = Math.min(box.y, box.badgeY - badgeRadius);
+        const bottom = Math.max(box.y + box.height, box.badgeY + badgeRadius);
+        return (
+          Math.min(previewPillRect.right, right) >
+            Math.max(previewPillRect.left, left) &&
+          Math.min(previewPillRect.bottom, bottom) >
+            Math.max(previewPillRect.top, top)
+        );
+      })),
+  );
   const showStageTimestamp = Boolean(
-    timestampLabel && canonicalTimestamp && previewTimestampShortEdgePx >= 12,
+    timestampLabel &&
+    canonicalTimestamp &&
+    previewTimestampShortEdgePx >= 12 &&
+    !stageTimestampOverlapsMarker,
   );
 
   const editingItem = editingId
