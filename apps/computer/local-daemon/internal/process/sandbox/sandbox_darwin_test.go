@@ -905,7 +905,7 @@ func TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied(t *testing.T
 	}
 
 	probeScript := `
-import errno, json, os, pty, subprocess, sys
+import errno, json, os, pty, select, subprocess, sys
 
 ws, ro_file, outside_file = sys.argv[1], sys.argv[2], sys.argv[3]
 denied_reads = sys.argv[4:]
@@ -914,28 +914,68 @@ report = {}
 # 1. Allocate a real macOS PTY and execute a child attached to the slave device.
 try:
     master_fd, slave_fd = pty.openpty()
-    tty_name = os.ttyname(slave_fd)
-    proc = subprocess.Popen(
-        ["/bin/echo", "pty-seatbelt-ok"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
+    proc = None
+    try:
+        tty_name = os.ttyname(slave_fd)
+        os.set_blocking(master_fd, False)
+        proc = subprocess.Popen(
+            ["/bin/echo", "pty-seatbelt-ok"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+        chunks = []
+
+        def drain(wait_for_exit):
+            while True:
+                timeout = 0.02 if wait_for_exit else 0.05
+                ready, _, _ = select.select([master_fd], [], [], timeout)
+                if ready:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except BlockingIOError:
+                        if not wait_for_exit:
+                            return None
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            return f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
+                        return None
+                    if not data:
+                        return None
+                    chunks.append(data)
+                    continue
+                if not wait_for_exit or proc.poll() is not None:
+                    return None
+
+        # Keep slave_fd open while draining master_fd so macOS XNU's ptsclose()
+        # never races with child exit to time out in ttywait() and flush unread
+        # bytes from t_outq before the parent starts reading.
+        read_err = drain(wait_for_exit=True)
+        os.close(slave_fd)
+        slave_fd = None
+        if read_err is None:
+            read_err = drain(wait_for_exit=False)
+        rc = proc.wait()
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if slave_fd is not None:
+            os.close(slave_fd)
+        os.close(master_fd)
+    raw = b"".join(chunks)
+    pty_ok = (
+        rc == 0
+        and read_err is None
+        and tty_name.startswith("/dev/ttys")
+        and b"pty-seatbelt-ok" in raw
     )
-    os.close(slave_fd)
-    chunks = []
-    while True:
-        try:
-            data = os.read(master_fd, 1024)
-            if not data:
-                break
-            chunks.append(data)
-        except OSError:
-            break
-    rc = proc.wait()
-    os.close(master_fd)
-    report["pty_ok"] = (rc == 0 and b"pty-seatbelt-ok" in b"".join(chunks))
+    report["pty_ok"] = pty_ok
     report["pty_name"] = tty_name
+    if not pty_ok:
+        report["pty_err"] = f"rc={rc} read_err={read_err} tty={tty_name!r} output={raw!r}"
 except OSError as exc:
     report["pty_ok"] = False
     report["pty_err"] = f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"

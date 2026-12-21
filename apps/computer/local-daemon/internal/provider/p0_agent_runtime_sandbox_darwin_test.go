@@ -43,7 +43,7 @@ func TestP0AgentRuntimeSeatbeltPermissionMatrix(t *testing.T) {
 	}
 
 	probeScript := `
-import errno, json, os, pty, socket, subprocess, sys
+import errno, json, os, pty, select, socket, subprocess, sys
 
 cfg = json.loads(sys.argv[1])
 report = {"checks": {}}
@@ -77,27 +77,64 @@ if cfg.get("check_loopback_tcp"):
 if cfg.get("check_pty"):
     try:
         m_fd, s_fd = pty.openpty()
-        proc = subprocess.Popen(
-            ["/bin/echo", "p0-pty-ok"],
-            stdin=s_fd,
-            stdout=s_fd,
-            stderr=s_fd,
-            close_fds=True,
-        )
-        os.close(s_fd)
+        proc = None
         buf = []
-        while True:
-            try:
-                chunk = os.read(m_fd, 1024)
-                if not chunk:
-                    break
-                buf.append(chunk)
-            except OSError:
-                break
-        rc = proc.wait()
-        os.close(m_fd)
+        read_err = None
+        try:
+            tty_name = os.ttyname(s_fd)
+            os.set_blocking(m_fd, False)
+            proc = subprocess.Popen(
+                ["/bin/echo", "p0-pty-ok"],
+                stdin=s_fd,
+                stdout=s_fd,
+                stderr=s_fd,
+                close_fds=True,
+            )
+
+            def drain(wait_for_exit):
+                while True:
+                    timeout = 0.02 if wait_for_exit else 0.05
+                    ready, _, _ = select.select([m_fd], [], [], timeout)
+                    if ready:
+                        try:
+                            chunk = os.read(m_fd, 4096)
+                        except BlockingIOError:
+                            if not wait_for_exit:
+                                return None
+                            continue
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:
+                                return f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"
+                            return None
+                        if not chunk:
+                            return None
+                        buf.append(chunk)
+                        continue
+                    if not wait_for_exit or proc.poll() is not None:
+                        return None
+
+            # Keep s_fd open while draining m_fd so macOS XNU's ptsclose()
+            # never races with child exit to time out in ttywait() and flush
+            # unread t_outq bytes before the parent starts reading.
+            read_err = drain(wait_for_exit=True)
+            os.close(s_fd)
+            s_fd = None
+            if read_err is None:
+                read_err = drain(wait_for_exit=False)
+            rc = proc.wait()
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if s_fd is not None:
+                os.close(s_fd)
+            os.close(m_fd)
         raw = b"".join(buf)
-        record("pty_exec", rc == 0 and b"p0-pty-ok" in raw, f"rc={rc} out={raw!r}")
+        record(
+            "pty_exec",
+            rc == 0 and read_err is None and tty_name.startswith("/dev/ttys") and b"p0-pty-ok" in raw,
+            f"rc={rc} read_err={read_err} tty={tty_name!r} out={raw!r}",
+        )
     except OSError as exc:
         record("pty_exec", False, f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}")
 
