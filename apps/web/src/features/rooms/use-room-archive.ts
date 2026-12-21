@@ -31,15 +31,15 @@ const ARCHIVE_UNDO_TOAST_DURATION_MS = 6_000;
 /**
  * Whether a Room can be archived by its owner. Matches TeamHub's backend rules:
  * group Rooms and inactive Direct Rooms (whose peer Agent was deleted) are
- * archivable; active Direct Rooms and Threads are not.
+ * archivable; active Direct Rooms, external IM channel Rooms, and Side Chats are not.
  */
 export function isArchivableRoom(
   room: Pick<
     TeamHubRoom,
-    "direct_peer_active" | "kind" | "side_chat_of_room_id"
+    "channel" | "direct_peer_active" | "kind" | "side_chat_of_room_id"
   >,
 ): boolean {
-  if (room.side_chat_of_room_id) return false;
+  if (room.channel || room.side_chat_of_room_id) return false;
   return (
     room.kind === "room" ||
     (room.kind === "direct" && room.direct_peer_active === false)

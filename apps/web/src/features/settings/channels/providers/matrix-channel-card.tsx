@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import { matrixBindingErrorHint, matrixErrorMessage } from "../channel-status";
@@ -16,11 +16,13 @@ export function MatrixChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -128,6 +130,7 @@ export function MatrixChannelCard({
       credentialKey="access_token"
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       loading={loading}
       mapErrorCode={(code) => matrixErrorMessage(code, t)}
       provider="matrix"

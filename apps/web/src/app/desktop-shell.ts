@@ -423,12 +423,81 @@ export function desktopShortcuts(): DesktopShortcutsApi | undefined {
     : undefined;
 }
 
+export type DesktopPointChatAutoCloseOnBlur =
+  | "off"
+  | "idle-stage1"
+  | "idle-all";
+
+export type DesktopPointChatReasoningEffort =
+  | "default"
+  | "low"
+  | "medium"
+  | "high";
+
+export type DesktopPointChatQuickActionIcon =
+  | "sparkles"
+  | "list"
+  | "translate"
+  | "wrench"
+  | "copy"
+  | "note"
+  | "code"
+  | "search"
+  | "shield"
+  | "bolt";
+
+export type DesktopPointChatQuickActionKind =
+  | "prompt"
+  | "local_copy"
+  | "local_note";
+
+export type DesktopPointChatQuickActionSubmitMode = "send" | "fill";
+
+export type DesktopPointChatPrivacyExclusionPolicy =
+  | "no_screenshot"
+  | "block_all";
+
+export interface DesktopPointChatCardSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface DesktopPointChatQuickAction {
+  readonly id: string;
+  readonly kind: DesktopPointChatQuickActionKind;
+  readonly label: string;
+  readonly icon: DesktopPointChatQuickActionIcon;
+  readonly enabled: boolean;
+  readonly builtIn?: boolean;
+  readonly prompt?: string;
+  readonly submitMode?: DesktopPointChatQuickActionSubmitMode;
+  readonly targetAgentActorId?: string;
+  readonly reasoningEffort?: DesktopPointChatReasoningEffort;
+}
+
+export interface DesktopPointChatPrivacyExclusion {
+  readonly id: string;
+  readonly pattern: string;
+  readonly policy: DesktopPointChatPrivacyExclusionPolicy;
+}
+
 export interface DesktopPointChatSettings {
   readonly enabled: boolean;
   readonly shortcut: string;
   readonly includeScreenshot: boolean;
   readonly includeSurroundingContext: boolean;
   readonly defaultAgentActorId: string;
+  readonly compactMode?: boolean;
+  readonly rememberWindowSize?: boolean;
+  readonly cardSize?: DesktopPointChatCardSize;
+  readonly autoPin?: boolean;
+  readonly autoCloseOnBlur?: DesktopPointChatAutoCloseOnBlur;
+  readonly opacity?: number;
+  readonly opaqueOnHover?: boolean;
+  readonly reasoningEffort?: DesktopPointChatReasoningEffort;
+  readonly quickActions?: readonly DesktopPointChatQuickAction[];
+  readonly smartActionOrdering?: boolean;
+  readonly privacyExclusions?: readonly DesktopPointChatPrivacyExclusion[];
 }
 
 export interface DesktopPointChatSettingsState {
@@ -444,6 +513,17 @@ export interface DesktopPointChatSettingsPatch {
   readonly includeScreenshot?: boolean;
   readonly includeSurroundingContext?: boolean;
   readonly defaultAgentActorId?: string;
+  readonly compactMode?: boolean;
+  readonly rememberWindowSize?: boolean;
+  readonly cardSize?: DesktopPointChatCardSize | null;
+  readonly autoPin?: boolean;
+  readonly autoCloseOnBlur?: DesktopPointChatAutoCloseOnBlur;
+  readonly opacity?: number;
+  readonly opaqueOnHover?: boolean;
+  readonly reasoningEffort?: DesktopPointChatReasoningEffort;
+  readonly quickActions?: readonly DesktopPointChatQuickAction[];
+  readonly smartActionOrdering?: boolean;
+  readonly privacyExclusions?: readonly DesktopPointChatPrivacyExclusion[];
 }
 
 export interface DesktopPointChatApi {

@@ -70,8 +70,10 @@ export function ChannelStatusBadge({
 export function ChannelCard({
   children,
   collapsible,
+  dataProvider,
   enabled,
   expanded,
+  headerAction,
   icon,
   notice,
   onToggle,
@@ -87,8 +89,10 @@ export function ChannelCard({
   children?: ReactNode;
   /** Whether the card body can be expanded; defaults to `enabled` so configured-but-paused bindings remain accessible. */
   collapsible?: boolean;
+  dataProvider?: string;
   enabled: boolean;
   expanded: boolean;
+  headerAction?: ReactNode;
   icon: ReactNode;
   notice?: ReactNode;
   onToggle: () => void;
@@ -129,7 +133,7 @@ export function ChannelCard({
   );
 
   return (
-    <section aria-label={title}>
+    <section aria-label={title} data-channel-settings-provider={dataProvider}>
       <div className="flex min-h-14 items-center gap-3 px-4 py-3">
         {canExpand ? (
           <button
@@ -146,6 +150,8 @@ export function ChannelCard({
             {heading}
           </div>
         )}
+
+        {headerAction}
 
         {statusLabel ? (
           <ChannelStatusBadge

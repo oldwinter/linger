@@ -5,6 +5,7 @@ import type { useT } from "@/i18n/use-translation";
 
 import { actionReceiptMessages } from "../rooms/chat/action-receipt/action-receipt.messages";
 import { networkMessages } from "../system-monitor/network-activity.messages";
+import { pointChatSettingsMessages } from "./point-chat-settings.messages";
 import { settingsToolsMessages as tm } from "./tools-lingerx/settings-tools.messages";
 import {
   SETTINGS_TOOLS_REGISTRY,
@@ -55,6 +56,19 @@ export function searchSettings(
       },
     );
   }
+  const pointChat = items.find((item) => item.to === "point-chat");
+  const pointChatExtraKeywords = pointChat
+    ? [
+        t(pointChatSettingsMessages.title),
+        t(pointChatSettingsMessages.windowSectionTitle),
+        t(pointChatSettingsMessages.quickActionsSectionTitle),
+        t(pointChatSettingsMessages.privacySectionTitle),
+        t(pointChatSettingsMessages.compactModeLabel),
+        t(pointChatSettingsMessages.opacityLabel),
+        "point & chat",
+        "point-chat",
+      ]
+    : [];
 
   // Secondary Tools sub-items inherit availability of the Tools section and
   // any tool-specific Core Module gate, and show a concise parent breadcrumb.
@@ -76,11 +90,22 @@ export function searchSettings(
   const matched = destinations.filter((item) => {
     if (item.label.toLocaleLowerCase().includes(needle)) return true;
     if (item.secondaryLabel?.toLocaleLowerCase().includes(needle)) return true;
-    return Boolean(
+    if (
       item.keywords?.some((keyword) =>
         keyword.toLocaleLowerCase().includes(needle),
-      ),
-    );
+      )
+    ) {
+      return true;
+    }
+    if (
+      item.to === "point-chat" &&
+      pointChatExtraKeywords.some((keyword) =>
+        keyword.toLocaleLowerCase().includes(needle),
+      )
+    ) {
+      return true;
+    }
+    return false;
   });
 
   // Rank direct label matches ahead of keyword-only hits while preserving order.

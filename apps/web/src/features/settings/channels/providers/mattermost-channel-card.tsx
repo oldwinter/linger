@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import {
@@ -19,11 +19,13 @@ export function MattermostChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -131,6 +133,7 @@ export function MattermostChannelCard({
       credentialKey="access_token"
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       loading={loading}
       mapErrorCode={(code) => mattermostErrorMessage(code, t)}
       provider="mattermost"

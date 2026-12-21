@@ -15,7 +15,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DEVELOPER_MODE_IPC } from "../shared/developer-mode-api.js";
-import { ConfigStore } from "./config.js";
+import { ConfigStore, desktopConfig, strictDesktopConfig } from "./config.js";
 import { registerDeveloperModeIpc } from "./desktop-ipc-developer-mode.js";
 import {
   DEFAULT_DEVELOPER_MODE_CONFIG,
@@ -296,6 +296,23 @@ describe("resolveStartupCdpDecision schema parity (P0-2)", () => {
         shortcuts: { worldRadioNextEnabled: "yes" },
         developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
       },
+      {
+        pointChat: { opacity: "opaque" },
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+      {
+        pointChat: { privacyExclusions: "not-an-array" },
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
+      {
+        pointChat: {
+          quickActions: [
+            { id: "dup", kind: "explain", label: "A" },
+            { id: "dup", kind: "translate", label: "B" },
+          ],
+        },
+        developerMode: { enabled: true, cdpEnabled: true, cdpPort: 9222 },
+      },
     ]) {
       const invalidFieldDir = makeTempDir();
       writeFileSync(
@@ -311,6 +328,11 @@ describe("resolveStartupCdpDecision schema parity (P0-2)", () => {
           .active,
       ).toBe(false);
     }
+
+    // Strict schema must stay in exact key parity with desktopConfig.
+    expect(Object.keys(strictDesktopConfig.shape).sort()).toEqual(
+      Object.keys(desktopConfig.shape).sort(),
+    );
   });
 
   it("keeps enabled and cdpEnabled independent when config is valid", () => {

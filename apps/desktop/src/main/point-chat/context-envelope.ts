@@ -9,9 +9,13 @@ import { neutralizeFenceTags } from "@linger/service-kit/prompt-fence";
 import {
   POINT_CHAT_CONTEXT_PREFIX,
   POINT_CHAT_CONTEXT_SUFFIX,
+  normalizeAndValidatePointChatExclusionPattern,
+  strictestPointChatPrivacyPolicy,
   type PointChatBounds,
   type PointChatCaptureMode,
   type PointChatEnvelopeV1,
+  type PointChatPrivacyExclusion,
+  type PointChatPrivacyExclusionPolicy,
   type PointChatTargetCapture,
   type PointChatTurnMessage,
 } from "../../shared/point-chat.js";
@@ -23,6 +27,8 @@ export const POINT_CHAT_MAX_SURROUNDING_CHARS = 2000;
 export const POINT_CHAT_MAX_WINDOW_TITLE_CHARS = 240;
 export const POINT_CHAT_MAX_URL_CHARS = 512;
 export const POINT_CHAT_MAX_ENVELOPE_BYTES = 4096;
+export const POINT_CHAT_BLOCKED_LABEL = "Protected content";
+export const POINT_CHAT_SECURE_LABEL = "Protected field";
 
 const SECURE_ROLES = new Set([
   "axsecuretextfield",
@@ -110,6 +116,7 @@ const REDACTED_MARKER_RE = /\[REDACTED(?:_PRIVATE_KEY)?\]/g;
 export interface RawPointChatCaptureInput {
   readonly mode: PointChatCaptureMode;
   readonly appName: string;
+  readonly appPath?: string;
   readonly bundleId?: string;
   readonly windowTitle?: string;
   readonly browserUrl?: string;
@@ -134,8 +141,74 @@ export interface SanitizedPointChatCaptureFields {
   readonly selectedText?: string;
   readonly surrounding?: string;
   readonly isSecure: boolean;
+  readonly privacyExclusionPolicy?: PointChatPrivacyExclusionPolicy;
   readonly redactedFieldCount: number;
   readonly secretPatternsRedacted: number;
+}
+
+function normalizeMatchToken(raw: string | undefined): string {
+  return (raw ?? "").trim().toLowerCase();
+}
+
+function stripAppExtension(value: string): string {
+  return value.replace(/\.(?:app|exe)$/u, "");
+}
+
+function extractProcessName(appPath: string | undefined): string {
+  const normalized = normalizeMatchToken(appPath).replaceAll("\\", "/");
+  if (!normalized) return "";
+  const segments = normalized.split("/").filter(Boolean);
+  const last = segments[segments.length - 1] ?? "";
+  return stripAppExtension(last);
+}
+
+/**
+ * Layer 1 custom sensitive-app exclusion matching (deterministic, no dynamic
+ * regex). Compares normalized pattern against appName (with/without extension),
+ * bundleId, and process basename. When multiple rules match, `block_all`
+ * takes fail-closed priority over `no_screenshot`.
+ */
+export function matchCustomPrivacyExclusion(
+  target: {
+    readonly appName?: string;
+    readonly bundleId?: string;
+    readonly appPath?: string;
+  },
+  exclusions: readonly PointChatPrivacyExclusion[] | undefined,
+): PointChatPrivacyExclusionPolicy | null {
+  if (!exclusions || exclusions.length === 0) return null;
+  const rawAppName = normalizeMatchToken(target.appName);
+  const baseAppName = stripAppExtension(rawAppName);
+  const bundleId = normalizeMatchToken(target.bundleId);
+  const processName = extractProcessName(target.appPath);
+
+  const candidates = [rawAppName, baseAppName, bundleId, processName].filter(
+    Boolean,
+  );
+  if (candidates.length === 0) return null;
+
+  let matched: PointChatPrivacyExclusionPolicy | null = null;
+  for (const rule of exclusions) {
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      rule.pattern,
+    );
+    if (!validated.ok) continue;
+    const { rawNormalized: rawPattern, normalized: pattern } = validated;
+    const useExactOnly = Array.from(pattern).length <= 3;
+    const isHit = candidates.some(
+      (candidate) =>
+        candidate === rawPattern ||
+        candidate === pattern ||
+        (!useExactOnly && candidate.includes(pattern)) ||
+        (!useExactOnly &&
+          bundleId !== "" &&
+          bundleId.startsWith(`${pattern}.`)),
+    );
+    if (!isHit) continue;
+    if (rule.policy === "block_all") return "block_all";
+    matched = "no_screenshot";
+  }
+  return matched;
 }
 
 export function isSensitivePrivacyTarget(input: {
@@ -348,8 +421,21 @@ function sanitizeTextField(
  */
 export function sanitizePointChatCapture(
   input: RawPointChatCaptureInput,
+  options?: {
+    readonly privacyExclusions?: readonly PointChatPrivacyExclusion[];
+    readonly inheritedExclusionPolicy?: PointChatPrivacyExclusionPolicy | null;
+  },
 ): SanitizedPointChatCaptureFields {
-  const isSecure = isSecureFieldIndicator(input);
+  const matchedPolicy = matchCustomPrivacyExclusion(
+    input,
+    options?.privacyExclusions,
+  );
+  const exclusionPolicy = strictestPointChatPrivacyPolicy(
+    matchedPolicy,
+    options?.inheritedExclusionPolicy,
+  );
+  const isBlockedAll = exclusionPolicy === "block_all";
+  const isSecure = isSecureFieldIndicator(input) || isBlockedAll;
   let redactedFieldCount = 0;
   let secretPatternsRedacted = 0;
 
@@ -362,40 +448,53 @@ export function sanitizePointChatCapture(
   const bundleIdResult = sanitizeTextField(input.bundleId, 160);
   secretPatternsRedacted += bundleIdResult.redactions;
 
-  const windowTitleResult = sanitizeTextField(
-    input.windowTitle,
-    POINT_CHAT_MAX_WINDOW_TITLE_CHARS,
-  );
-  secretPatternsRedacted += windowTitleResult.redactions;
-
-  const urlResult = input.browserUrl
-    ? sanitizeBrowserUrl(input.browserUrl)
-    : { value: "", redactions: 0 };
-  secretPatternsRedacted += urlResult.redactions;
-
   const roleResult = sanitizeTextField(input.role, 80);
   const subroleResult = sanitizeTextField(input.subrole, 80);
 
-  const labelResult = sanitizeTextField(
-    input.label || appNameResult.value || "Selected item",
-    POINT_CHAT_MAX_LABEL_CHARS,
-  );
-  secretPatternsRedacted += labelResult.redactions;
-
+  let windowTitle: string | undefined;
+  let browserUrl: string | undefined;
+  let label: string;
   let text: string | undefined;
   let selectedText: string | undefined;
   let surrounding: string | undefined;
 
   if (isSecure) {
-    // Layer 1: fail-closed strip of secure input contents.
+    // Layer 1: fail-closed strip of secure input contents AND echoing metadata
+    // (windowTitle, browserUrl, AX label/description) so protected text never
+    // leaks into hover pills, envelopes, or Side Chat titles.
     if (input.text?.trim()) redactedFieldCount += 1;
     if (input.selectedText?.trim()) redactedFieldCount += 1;
     if (input.surrounding?.trim()) redactedFieldCount += 1;
+    if (input.windowTitle?.trim()) redactedFieldCount += 1;
+    if (input.browserUrl?.trim()) redactedFieldCount += 1;
     if (redactedFieldCount === 0) redactedFieldCount = 1;
+    label = isBlockedAll ? POINT_CHAT_BLOCKED_LABEL : POINT_CHAT_SECURE_LABEL;
     text = "";
     selectedText = "";
     surrounding = undefined;
+    windowTitle = undefined;
+    browserUrl = undefined;
   } else {
+    const windowTitleResult = sanitizeTextField(
+      input.windowTitle,
+      POINT_CHAT_MAX_WINDOW_TITLE_CHARS,
+    );
+    secretPatternsRedacted += windowTitleResult.redactions;
+    windowTitle = windowTitleResult.value;
+
+    const urlResult = input.browserUrl
+      ? sanitizeBrowserUrl(input.browserUrl)
+      : { value: "", redactions: 0 };
+    secretPatternsRedacted += urlResult.redactions;
+    browserUrl = urlResult.value || undefined;
+
+    const labelResult = sanitizeTextField(
+      input.label || appNameResult.value || "Selected item",
+      POINT_CHAT_MAX_LABEL_CHARS,
+    );
+    secretPatternsRedacted += labelResult.redactions;
+    label = labelResult.value || appNameResult.value || "Selected item";
+
     const textResult = sanitizeTextField(input.text, POINT_CHAT_MAX_TEXT_CHARS);
     secretPatternsRedacted += textResult.redactions;
     text = textResult.value;
@@ -418,17 +517,18 @@ export function sanitizePointChatCapture(
   return {
     appName: appNameResult.value || "Screen",
     ...(bundleIdResult.value ? { bundleId: bundleIdResult.value } : {}),
-    ...(windowTitleResult.value
-      ? { windowTitle: windowTitleResult.value }
+    ...(windowTitle ? { windowTitle } : {}),
+    ...(browserUrl ? { browserUrl } : {}),
+    ...(!isBlockedAll && roleResult.value ? { role: roleResult.value } : {}),
+    ...(!isBlockedAll && subroleResult.value
+      ? { subrole: subroleResult.value }
       : {}),
-    ...(urlResult.value ? { browserUrl: urlResult.value } : {}),
-    ...(roleResult.value ? { role: roleResult.value } : {}),
-    ...(subroleResult.value ? { subrole: subroleResult.value } : {}),
-    label: labelResult.value || appNameResult.value || "Selected item",
+    label,
     ...(text !== undefined ? { text } : {}),
     ...(selectedText !== undefined ? { selectedText } : {}),
     ...(surrounding !== undefined ? { surrounding } : {}),
     isSecure,
+    ...(exclusionPolicy ? { privacyExclusionPolicy: exclusionPolicy } : {}),
     redactedFieldCount,
     secretPatternsRedacted,
   };
@@ -767,6 +867,9 @@ export function buildTargetCaptureRecord(params: {
     scopeDepth: params.scopeDepth,
     maxScopeDepth: params.maxScopeDepth,
     isSecure: s.isSecure,
+    ...(s.privacyExclusionPolicy
+      ? { privacyExclusionPolicy: s.privacyExclusionPolicy }
+      : {}),
     redactedFieldCount: s.redactedFieldCount,
     secretPatternsRedacted: s.secretPatternsRedacted,
     ...(params.screenshotDataUrl
@@ -808,6 +911,14 @@ export function projectCaptureForCardState(params: {
       screenshotDataUrl: undefined,
       screenshotByteLength: undefined,
       screenshotUnavailableReason: "secure_field",
+    };
+  }
+  if (capture.privacyExclusionPolicy === "no_screenshot") {
+    return {
+      ...capture,
+      screenshotDataUrl: undefined,
+      screenshotByteLength: undefined,
+      screenshotUnavailableReason: "privacy_exclusion",
     };
   }
   if (!params.includeScreenshot) {
@@ -860,6 +971,9 @@ export function buildOptimisticTurnMessage(params: {
               ? { surrounding: cap.surrounding }
               : {}),
             ...(cap.isSecure ? { isSecure: true } : {}),
+            ...(cap.privacyExclusionPolicy
+              ? { privacyExclusionPolicy: cap.privacyExclusionPolicy }
+              : {}),
             ...(params.screenshotDataUrl
               ? {
                   screenshotAttached: true,
@@ -870,4 +984,54 @@ export function buildOptimisticTurnMessage(params: {
         }
       : {}),
   };
+}
+
+/**
+ * Formats a sanitized capture for zero-token local Pocket Note saving.
+ * Fails closed (`null`) for secure or blocked captures and re-runs sanitization
+ * before formatting so raw credentials can never be saved.
+ */
+export function formatPointChatCaptureForPocketNote(
+  capture: PointChatTargetCapture | null,
+): string | null {
+  if (
+    !capture ||
+    capture.isSecure ||
+    capture.privacyExclusionPolicy === "block_all"
+  ) {
+    return null;
+  }
+  const sanitized = sanitizePointChatCapture({
+    mode: capture.mode,
+    appName: capture.appName,
+    ...(capture.bundleId ? { bundleId: capture.bundleId } : {}),
+    ...(capture.windowTitle ? { windowTitle: capture.windowTitle } : {}),
+    ...(capture.browserUrl ? { browserUrl: capture.browserUrl } : {}),
+    ...(capture.role ? { role: capture.role } : {}),
+    ...(capture.subrole ? { subrole: capture.subrole } : {}),
+    label: capture.label,
+    ...(capture.text ? { text: capture.text } : {}),
+    ...(capture.selectedText ? { selectedText: capture.selectedText } : {}),
+    isSecure: capture.isSecure,
+  });
+  if (sanitized.isSecure) return null;
+  const headerParts = [sanitized.appName];
+  if (sanitized.label && sanitized.label !== sanitized.appName) {
+    headerParts.push(sanitized.label);
+  }
+  const lines = [`[${headerParts.join(" · ")}]`];
+  if (sanitized.browserUrl) {
+    lines.push(sanitized.browserUrl);
+  }
+  const body = (sanitized.selectedText || sanitized.text || "").trim();
+  if (body) {
+    lines.push(truncateCodePoints(body, 2000));
+  } else if (
+    sanitized.windowTitle &&
+    sanitized.windowTitle !== sanitized.label
+  ) {
+    lines.push(sanitized.windowTitle);
+  }
+  const formatted = lines.join("\n").trim();
+  return formatted.length > 0 ? formatted : null;
 }

@@ -362,6 +362,8 @@ function createHarness(
     found: true,
     mode: "element" as const,
     token: "tok_1",
+    windowId: 101,
+    pid: 900,
     bounds: { x: 300, y: 200, width: 240, height: 60 },
     appName: "Safari",
     appPath: "/Applications/Safari.app",
@@ -381,8 +383,68 @@ function createHarness(
     getFileIcon: async () => makeFakeImage(),
   });
 
-  const windowAt = vi.fn(async () => null);
-  const captureWindow = vi.fn(async () => null);
+  const windowAt = vi.fn(async (_x?: number, _y?: number) => null);
+  const listVisibleWindows = vi.fn(
+    async (bounds: { x: number; y: number; width: number; height: number }) => {
+      const hit = (await windowAt(
+        Math.round(bounds.x + bounds.width / 2),
+        Math.round(bounds.y + bounds.height / 2),
+      )) as {
+        found?: boolean;
+        appName?: string;
+        bundleId?: string;
+        appPath?: string;
+        windowTitle?: string;
+        bounds?: { x: number; y: number; width: number; height: number };
+        isSecure?: boolean;
+      } | null;
+      if (hit?.found) {
+        return {
+          complete: true,
+          windows: [
+            {
+              appName: hit.appName ?? "App",
+              ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+              ...(hit.appPath ? { appPath: hit.appPath } : {}),
+              ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+              bounds: hit.bounds ?? bounds,
+              isSecure: Boolean(hit.isSecure),
+            },
+          ],
+        };
+      }
+      return {
+        complete: true,
+        windows: [
+          {
+            windowId: 101,
+            pid: 900,
+            appName: "VS Code",
+            bundleId: "com.microsoft.VSCode",
+            bounds: { x: 0, y: 0, width: 1440, height: 900 },
+            isSecure: false,
+          },
+        ],
+      };
+    },
+  );
+  const mockNativeShot = () => {
+    const bytes = makeFakeImage().toPNG();
+    return {
+      bytes,
+      byteLength: bytes.byteLength,
+      mediaType: "image/png" as const,
+      filename: "point-chat-capture.png",
+      dataUrl: `data:image/png;base64,${bytes.toString("base64")}`,
+      width: 240,
+      height: 60,
+    };
+  };
+  const captureWindow = vi.fn(
+    async (): Promise<ReturnType<typeof mockNativeShot> | null> =>
+      mockNativeShot(),
+  );
+  const captureApprovedRegion = vi.fn(async () => mockNativeShot());
   const controller = new PointChatController({
     overlayPreload: "/fake/overlay.cjs",
     cardPreload: "/fake/card.cjs",
@@ -400,7 +462,9 @@ function createHarness(
       adjustScope,
       inspect,
       windowAt,
+      listVisibleWindows,
       captureWindow,
+      captureApprovedRegion,
       dispose: vi.fn(),
     },
     screenCropDeps: {
@@ -702,6 +766,8 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
       found: true,
       mode: "element",
       token: "tok_1",
+      windowId: 101,
+      pid: 900,
       bounds: { x: 100, y: 100, width: 200, height: 60 },
       appName: "Safari",
       appPath: "/Applications/Safari.app",
@@ -781,14 +847,10 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
       option: "includeScreenshot",
       value: false,
     });
-    const screenshotGate = deferred<
-      Array<{
-        id: string;
-        display_id: string;
-        thumbnail: ReturnType<typeof makeFakeImage>;
-      }>
-    >();
-    h.getSources.mockImplementationOnce(() => screenshotGate.promise);
+    const screenshotGate = deferred<Awaited<
+      ReturnType<typeof h.captureWindow>
+    > | null>();
+    h.captureWindow.mockImplementationOnce(() => screenshotGate.promise);
     const togglePromise = mockState.ipcHandlers.get(
       POINT_CHAT_IPC.cardToggleOption,
     )!(cardEv2, {
@@ -797,9 +859,7 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
     });
     await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRepoint)!(cardEv2);
     expect(cardWin2.visible).toBe(false);
-    screenshotGate.resolve([
-      { id: "screen:1", display_id: "1", thumbnail: makeFakeImage() },
-    ]);
+    screenshotGate.resolve(null);
     await togglePromise;
     expect(cardWin2.visible).toBe(false);
 

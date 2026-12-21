@@ -12,6 +12,179 @@ export interface LocalPiRuntimeModelCandidate {
   readonly is_default?: boolean | undefined;
 }
 
+const EXPLICIT_LOCAL_PROVIDER_PREFIXES = ["ollama/", "lmstudio/"] as const;
+const RUNTIME_DEFAULT_SENTINEL_RE = /^[a-z0-9_-]+-default$/iu;
+
+/** Minimal local-model catalog entry used by verified local-model classification. */
+export interface VerifiedLocalModelCandidate {
+  readonly id: string;
+  readonly name?: string | undefined;
+  readonly vision?: boolean | undefined;
+  readonly usedByAgentIds?: readonly string[] | undefined;
+}
+
+/**
+ * Reports whether a model selector explicitly names a non-local remote provider
+ * (such as `localmodels-byok/<model>`, `openai/<model>`, `anthropic/<model>`,
+ * etc.) rather than a verified local library or local runtime provider.
+ */
+function isExplicitRemoteProviderSelector(normalizedModelId: string): boolean {
+  if (managedPiModelSource(normalizedModelId) === "byok") return true;
+  if (managedPiModelSource(normalizedModelId) === "local") return false;
+  const lower = normalizedModelId.toLowerCase();
+  if (
+    EXPLICIT_LOCAL_PROVIDER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
+    return false;
+  }
+  // Any other `provider/model` selector targets a remote/BYOK provider.
+  return normalizedModelId.includes("/");
+}
+
+function isUnresolvedRuntimeDefaultSentinel(
+  normalizedModelId: string,
+  runtimeType?: string | null,
+): boolean {
+  if (!normalizedModelId) return false;
+  const rt = runtimeType?.trim().toLowerCase();
+  if (rt && normalizedModelId.toLowerCase() === `${rt}-default`) {
+    return true;
+  }
+  return RUNTIME_DEFAULT_SENTINEL_RE.test(normalizedModelId);
+}
+
+function matchesVerifiedLocalCatalogEntry(
+  normalizedSelector: string,
+  entry: VerifiedLocalModelCandidate,
+): boolean {
+  const id = entry.id.trim();
+  if (!id || !normalizedSelector) return false;
+  const selLower = normalizedSelector.toLowerCase();
+  const idLower = id.toLowerCase();
+  if (selLower === idLower) return true;
+  if (managedPiModelSource(normalizedSelector) === "local") {
+    if (
+      normalizedSelector === `${LOCAL_PI_PROVIDER_PREFIX}${id}` ||
+      normalizedSelector.startsWith(`${LOCAL_PI_PROVIDER_PREFIX}${id}/`)
+    ) {
+      return true;
+    }
+    const slashIdx = normalizedSelector.indexOf("/");
+    if (
+      slashIdx > 0 &&
+      normalizedSelector.startsWith(LOCAL_PI_PROVIDER_PREFIX)
+    ) {
+      return normalizedSelector.slice(slashIdx + 1) === id;
+    }
+  }
+  return EXPLICIT_LOCAL_PROVIDER_PREFIXES.some(
+    (prefix) => selLower === `${prefix}${idLower}`,
+  );
+}
+
+/**
+ * Classifies whether an Agent's configured/resolved model is truly local and
+ * finds its matching on-device `LocalModelView` metadata without ever matching
+ * by bare suffix across remote/BYOK provider prefixes, trusting empty local
+ * catalogs for `ollama/` or `lmstudio/` prefixes, or letting stale `used_by`
+ * override an unrelated or unresolved `<runtime>-default` model.
+ */
+export function resolveVerifiedLocalModelMatch<
+  T extends VerifiedLocalModelCandidate,
+>(input: {
+  readonly modelId?: string | null | undefined;
+  readonly resolvedModelId?: string | null | undefined;
+  readonly runtimeType?: string | null | undefined;
+  readonly actorId: string;
+  readonly agentManagementId?: string | null | undefined;
+  readonly localModels: readonly T[];
+}): {
+  readonly isLocal: boolean;
+  readonly matchedLocal: T | undefined;
+} {
+  const rawModelId = input.modelId?.trim() ?? "";
+  const resolvedModelId = input.resolvedModelId?.trim() ?? "";
+  const effectiveRaw = resolvedModelId || rawModelId;
+  const normalized = normalizeLocalPiModel(effectiveRaw) ?? "";
+  const rawPiSource = managedPiModelSource(rawModelId);
+  const effectivePiSource = managedPiModelSource(effectiveRaw);
+
+  // Explicit BYOK or remote provider selectors are NEVER local even when a
+  // local model shares the same trailing model name or stale `used_by` exists.
+  if (rawPiSource === "byok" || effectivePiSource === "byok") {
+    return { isLocal: false, matchedLocal: undefined };
+  }
+  if (
+    !resolvedModelId &&
+    isUnresolvedRuntimeDefaultSentinel(normalized, input.runtimeType)
+  ) {
+    // Cannot prove whether an unresolved `<runtime>-default` targets local or BYOK.
+    return { isLocal: false, matchedLocal: undefined };
+  }
+  if (normalized && isExplicitRemoteProviderSelector(normalized)) {
+    return { isLocal: false, matchedLocal: undefined };
+  }
+
+  const lower = normalized.toLowerCase();
+  const isOllamaOrLmStudio = EXPLICIT_LOCAL_PROVIDER_PREFIXES.some((prefix) =>
+    lower.startsWith(prefix),
+  );
+  const isManagedLocalPi = effectivePiSource === "local";
+
+  const rt = input.runtimeType?.trim().toLowerCase() ?? "";
+  const isPiRuntime = rt === "pi";
+
+  const byUsedBy = isPiRuntime
+    ? input.localModels.find((entry) =>
+        entry.usedByAgentIds?.some(
+          (id) =>
+            id === input.actorId ||
+            (Boolean(input.agentManagementId) &&
+              id === input.agentManagementId),
+        ),
+      )
+    : undefined;
+
+  // Managed on-device Pi library (`localmodels-lib-*` / `localmodels/localmodels-agent`)
+  // always routes through Local Daemon's managed local runtime.
+  if (isManagedLocalPi) {
+    const matchedLocal =
+      input.localModels.find((entry) =>
+        matchesVerifiedLocalCatalogEntry(normalized, entry),
+      ) ?? (normalized === LEGACY_LOCAL_AGENT_PI_MODEL ? byUsedBy : undefined);
+    return { isLocal: true, matchedLocal };
+  }
+
+  // `ollama/*` and `lmstudio/*` MUST match a verified entry in the target
+  // computer's local-models catalog (never trust prefixes against an empty or
+  // non-matching catalog, where a remote endpoint could be aliased).
+  if (isOllamaOrLmStudio) {
+    const matchedLocal = input.localModels.find((entry) =>
+      matchesVerifiedLocalCatalogEntry(normalized, entry),
+    );
+    if (!matchedLocal) {
+      return { isLocal: false, matchedLocal: undefined };
+    }
+    return { isLocal: true, matchedLocal };
+  }
+
+  // `used_by` strictly certifies Pi runtime agents on the same computer
+  // (per contracts/openapi/components/local-models.yaml). Non-Pi runtimes
+  // (e.g. `antigravity`, `claude`) and agents with unknown runtime NEVER get
+  // classified as local via `used_by`.
+  if (isPiRuntime && byUsedBy) {
+    if (normalized) {
+      if (matchesVerifiedLocalCatalogEntry(normalized, byUsedBy)) {
+        return { isLocal: true, matchedLocal: byUsedBy };
+      }
+      return { isLocal: false, matchedLocal: undefined };
+    }
+    return { isLocal: true, matchedLocal: byUsedBy };
+  }
+
+  return { isLocal: false, matchedLocal: undefined };
+}
+
 /**
  * Strips the pre-direct-Pi `localmodels-library/` prefix from local library
  * model selectors so legacy Pi Agents match `localmodels-lib-<slug>/<served>`.

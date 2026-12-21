@@ -5,6 +5,7 @@ import {
   type LingerPointChatCardApi,
   type PointChatCardState,
   type PointChatLocalePayload,
+  type PointChatLocalActionResult,
   type PointChatPlatform,
   type PointChatSurface,
 } from "../shared/point-chat.js";
@@ -54,11 +55,37 @@ const api: LingerPointChatCardApi = {
     ) as Promise<void>,
   toggleOption: (patch) =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardToggleOption, patch) as Promise<void>,
+  setPinned: (pinned) =>
+    ipcRenderer.invoke(POINT_CHAT_IPC.cardSetPinned, pinned) as Promise<void>,
+  setInteractionState: (state) =>
+    ipcRenderer.send(POINT_CHAT_IPC.cardSetInteractionState, state),
+  onQueryInteractionState: (cb) => {
+    const onQuery = (
+      _event: unknown,
+      payload: { readonly requestId?: string } | undefined,
+    ): void => {
+      const requestId = payload?.requestId;
+      if (!requestId) return;
+      ipcRenderer.send(POINT_CHAT_IPC.cardInteractionStateReply, {
+        requestId,
+        state: cb(),
+      });
+    };
+    ipcRenderer.on(POINT_CHAT_IPC.cardQueryInteractionState, onQuery);
+    return () =>
+      ipcRenderer.off(POINT_CHAT_IPC.cardQueryInteractionState, onQuery);
+  },
   submit: (input) =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardSubmit, input) as Promise<{
       readonly ok: boolean;
+      readonly code?: string;
       readonly error?: string;
     }>,
+  runLocalAction: (input) =>
+    ipcRenderer.invoke(
+      POINT_CHAT_IPC.cardRunLocalAction,
+      input,
+    ) as Promise<PointChatLocalActionResult>,
   cancelRun: () =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardCancelRun) as Promise<void>,
   repoint: () =>
@@ -68,6 +95,7 @@ const api: LingerPointChatCardApi = {
       readonly ok: boolean;
       readonly error?: string;
     }>,
+  openSettings: () => ipcRenderer.send(POINT_CHAT_IPC.cardOpenSettings),
   signIn: () => ipcRenderer.send(POINT_CHAT_IPC.cardSignIn),
   openPermission: (kind) =>
     ipcRenderer.invoke(

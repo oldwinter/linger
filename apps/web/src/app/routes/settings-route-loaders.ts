@@ -11,6 +11,7 @@ export type SettingsRouteKey =
   | "my-rules"
   | "skills"
   | "shortcuts"
+  | "point-chat"
   | "recovery"
   | "rule-changes"
   | "computer-can-do"
@@ -88,6 +89,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/shortcuts-settings-page"))
           .ShortcutsSettingsPage,
+      };
+    case "point-chat":
+      return {
+        Component: (
+          await import("@/features/settings/point-chat-settings-page")
+        ).PointChatSettingsPage,
       };
     case "recovery":
       return {

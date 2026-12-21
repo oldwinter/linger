@@ -43,8 +43,11 @@ import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
 import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { AgentHostTag } from "@/features/rooms/agent-computer-badge";
+import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
+import { anotherMeChannelsMessages } from "@/features/rooms/side-chat/another-me-channels-lingerx/another-me-channels.messages";
+import { channelDisplayName } from "@/features/rooms/side-chat/another-me-channels-lingerx/channel-registry";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -266,6 +269,7 @@ export function ResultRow({
             : undefined
         }
         query={query}
+        roomChannel={result.kind === "room" ? result.room.channel : undefined}
         target={target}
         text={
           result.kind === "message"
@@ -301,20 +305,22 @@ export function ResultRow({
 function TargetRowContent({
   agentComputer,
   query,
+  roomChannel,
   target,
   text,
 }: {
   agentComputer?: AgentComputerIdentity;
   query: string;
+  roomChannel?: string;
   target: SearchTarget;
   /** A live Message's full text; a stored entry only keeps a preview. */
   text?: string;
 }) {
   const t = useT();
-  const [title, detail] = rowLines(target, query, t, text);
+  const [title, detail] = rowLines(target, query, t, text, roomChannel);
   return (
     <>
-      <TargetTile target={target} />
+      <TargetTile roomChannel={roomChannel} target={target} />
       <span className="flex min-w-0 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2 overflow-hidden text-sm font-medium leading-5 text-app-ink">
           <span
@@ -373,6 +379,7 @@ function rowLines(
   query: string,
   t: Translate,
   text?: string,
+  roomChannel?: string,
 ): [string, string] {
   switch (target.kind) {
     case "message":
@@ -387,6 +394,12 @@ function rowLines(
     case "agent":
       return [target.name, target.description || t(m.noDescription)];
     case "room":
+      if (roomChannel) {
+        return [
+          channelDisplayName(roomChannel, t, target.name),
+          t(anotherMeChannelsMessages.searchChannelSubtitle),
+        ];
+      }
       return [
         target.roomKind === "room" ? `#${target.name}` : target.name,
         target.description ||
@@ -463,7 +476,13 @@ export function placeIcon(id: string): IconSvgElement {
 }
 
 /** The 32px identity tile every row starts with. */
-function TargetTile({ target }: { target: SearchTarget }) {
+function TargetTile({
+  roomChannel,
+  target,
+}: {
+  roomChannel?: string;
+  target: SearchTarget;
+}) {
   switch (target.kind) {
     case "message":
       return (
@@ -491,6 +510,15 @@ function TargetTile({ target }: { target: SearchTarget }) {
         />
       );
     case "room":
+      if (roomChannel) {
+        return (
+          <ChannelBrandIcon
+            channel={roomChannel}
+            className="rounded-lg"
+            size={32}
+          />
+        );
+      }
       // Mirrors the Room sidebar: the member mosaic, which for a thread
       // previews its parent's members.
       return (

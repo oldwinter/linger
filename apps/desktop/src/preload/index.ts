@@ -33,7 +33,10 @@ import type {
   WorldRadioCommand,
   WorldRadioPowerEvent,
 } from "../shared/world-radio.js";
-import { POINT_CHAT_IPC } from "../shared/point-chat.js";
+import {
+  POINT_CHAT_IPC,
+  type PointChatSettingsState,
+} from "../shared/point-chat.js";
 import {
   TEACH_TASK_IPC,
   type TeachTaskSessionSnapshot,
@@ -563,6 +566,14 @@ const api: LingerDesktopApi = {
     updateSettings: (patch) =>
       ipcRenderer.invoke(POINT_CHAT_IPC.updateSettings, patch),
     startSession: () => ipcRenderer.invoke(POINT_CHAT_IPC.startSession),
+    onSettingsChanged: (callback) => {
+      const listener = (_event: unknown, state: PointChatSettingsState): void =>
+        callback(state);
+      ipcRenderer.on(POINT_CHAT_IPC.settingsChanged, listener);
+      return () => {
+        ipcRenderer.off(POINT_CHAT_IPC.settingsChanged, listener);
+      };
+    },
   },
   openKitchen: {
     getState: (options) => ipcRenderer.invoke(IPC.openKitchenGetState, options),

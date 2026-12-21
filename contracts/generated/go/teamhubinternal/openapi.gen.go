@@ -2889,6 +2889,7 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 const (
 	RoomChannelDingtalk   RoomChannel = "dingtalk"
 	RoomChannelDiscord    RoomChannel = "discord"
+	RoomChannelFeishu     RoomChannel = "feishu"
 	RoomChannelImessage   RoomChannel = "imessage"
 	RoomChannelMatrix     RoomChannel = "matrix"
 	RoomChannelMattermost RoomChannel = "mattermost"
@@ -2903,6 +2904,8 @@ func (e RoomChannel) Valid() bool {
 	case RoomChannelDingtalk:
 		return true
 	case RoomChannelDiscord:
+		return true
+	case RoomChannelFeishu:
 		return true
 	case RoomChannelImessage:
 		return true

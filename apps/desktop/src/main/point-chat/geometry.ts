@@ -3,21 +3,32 @@
 // Electron types only so every branch is unit-tested without spawning windows.
 import type { BrowserWindowConstructorOptions } from "electron";
 
-import type {
-  PointChatBounds,
-  PointChatPlatform,
-  PointChatSurface,
+import {
+  clampPointChatOpacity,
+  type PointChatAutoCloseOnBlur,
+  type PointChatBounds,
+  type PointChatCardSize,
+  type PointChatPlatform,
+  type PointChatStage,
+  type PointChatSurface,
 } from "../../shared/point-chat.js";
 
 export const POINT_CHAT_CARD_COMPACT_WIDTH = 424;
 export const POINT_CHAT_CARD_COMPACT_MIN_HEIGHT = 112;
+export const POINT_CHAT_CARD_COMPACT_BAR_MIN_HEIGHT = 82;
+export const POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT = 96;
 export const POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT = 148;
 export const POINT_CHAT_CARD_COMPACT_MAX_HEIGHT = 440;
 
 export const POINT_CHAT_CARD_EXPANDED_WIDTH = 448;
+export const POINT_CHAT_CARD_EXPANDED_MIN_WIDTH = 360;
+export const POINT_CHAT_CARD_EXPANDED_MAX_WIDTH = 960;
 export const POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT = 240;
 export const POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT = 480;
 export const POINT_CHAT_CARD_EXPANDED_MAX_HEIGHT = 560;
+export const POINT_CHAT_CARD_EXPANDED_RESIZE_MAX_HEIGHT = 860;
+
+export const POINT_CHAT_BLUR_DISMISS_GRACE_MS = 350;
 
 export const POINT_CHAT_ANCHOR_GAP = 12;
 export const POINT_CHAT_EDGE_MARGIN = 12;
@@ -94,28 +105,200 @@ export function pointChatCardUsesTransparency(
   return platform === "darwin" || platform === "win32";
 }
 
+/**
+ * Whether window-level opacity (`BrowserWindow.setOpacity`) can be applied
+ * cleanly without opaque/black compositor artifacts. On Linux, only composited
+ * Wayland sessions advertise reliable window opacity; non-composited X11
+ * degrades gracefully to 100% solid.
+ */
+export function isPointChatOpacitySupported(
+  platform: PointChatPlatform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform === "darwin" || platform === "win32") return true;
+  const sessionType = env.XDG_SESSION_TYPE?.trim().toLowerCase();
+  return Boolean(env.WAYLAND_DISPLAY?.trim() || sessionType === "wayland");
+}
+
+export function resolveEffectivePointChatOpacity(input: {
+  readonly configuredOpacity: number;
+  readonly opaqueOnHover: boolean;
+  readonly hovered: boolean;
+  readonly focused: boolean;
+  readonly opacitySupported: boolean;
+}): number {
+  if (!input.opacitySupported) return 1.0;
+  if (input.opaqueOnHover && (input.hovered || input.focused)) return 1.0;
+  return clampPointChatOpacity(input.configuredOpacity);
+}
+
+/**
+ * Pure blur-dismiss policy enforcing all five anti-loss guardrails:
+ * 1. Streaming reply or voice recording/transcribing in progress
+ * 2. Unsent draft text in composer input
+ * 3. Context inspector / Agent picker / overflow popover open
+ * 4. Manually pinned card in current session
+ * 5. Within the post-show/focus grace window (`BLUR_DISMISS_GRACE_MS`)
+ * Plus temporary hide during on-demand screenshot capture.
+ */
+export function shouldAutoClosePointChatOnBlur(input: {
+  readonly mode: PointChatAutoCloseOnBlur;
+  readonly stage: PointChatStage;
+  readonly hasActiveRun: boolean;
+  readonly isRecording: boolean;
+  readonly hasDraft: boolean;
+  readonly popoverOpen: boolean;
+  readonly manuallyPinned: boolean;
+  readonly screenshotHideInFlight: boolean;
+  readonly nowMs: number;
+  readonly shownAtMs: number;
+  readonly graceMs?: number;
+}): boolean {
+  if (input.mode === "off") return false;
+  if (input.stage !== "composer" && input.stage !== "chat") return false;
+  if (input.mode === "idle-stage1" && input.stage !== "composer") return false;
+  if (input.hasActiveRun || input.isRecording) return false;
+  if (input.hasDraft) return false;
+  if (input.popoverOpen) return false;
+  if (input.manuallyPinned) return false;
+  if (input.screenshotHideInFlight) return false;
+  const graceMs = input.graceMs ?? POINT_CHAT_BLUR_DISMISS_GRACE_MS;
+  if (input.nowMs - input.shownAtMs < graceMs) return false;
+  return true;
+}
+
+/**
+ * Clamps a user-dragged or persisted Stage 2 chat card visible content size
+ * inside safe minimum/maximum bounds and the active display's `workArea`,
+ * accounting for any transparent outer window `shadowInset` so the outer
+ * window never exceeds `workArea` (even on small viewports like 320×220).
+ */
+export function clampResizableChatCardSize(
+  requested: Partial<PointChatCardSize>,
+  workArea: PointChatBounds,
+  shadowInset = 0,
+): PointChatCardSize {
+  const inset = Math.max(0, Math.round(shadowInset));
+  const workWidth = Math.max(1, Math.floor(workArea.width));
+  const workHeight = Math.max(1, Math.floor(workArea.height));
+  const maxVisibleW = Math.max(1, workWidth - inset * 2);
+  const maxVisibleH = Math.max(1, workHeight - inset * 2);
+  const edgePad = inset > 0 ? inset * 2 : POINT_CHAT_EDGE_MARGIN * 2;
+  const availWidth = Math.max(
+    1,
+    Math.min(maxVisibleW, Math.max(1, workWidth - edgePad)),
+  );
+  const availHeight = Math.max(
+    1,
+    Math.min(maxVisibleH, Math.max(1, workHeight - edgePad)),
+  );
+  const minWidth = Math.min(POINT_CHAT_CARD_EXPANDED_MIN_WIDTH, availWidth);
+  const minHeight = Math.min(POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT, availHeight);
+  const maxWidth = Math.max(
+    minWidth,
+    Math.min(POINT_CHAT_CARD_EXPANDED_MAX_WIDTH, availWidth),
+  );
+  const maxHeight = Math.max(
+    minHeight,
+    Math.min(POINT_CHAT_CARD_EXPANDED_RESIZE_MAX_HEIGHT, availHeight),
+  );
+  const rawWidth =
+    requested.width !== undefined && Number.isFinite(requested.width)
+      ? Math.round(requested.width)
+      : POINT_CHAT_CARD_EXPANDED_WIDTH;
+  const rawHeight =
+    requested.height !== undefined && Number.isFinite(requested.height)
+      ? Math.round(requested.height)
+      : POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT;
+  return {
+    width: Math.min(maxWidth, Math.max(minWidth, rawWidth)),
+    height: Math.min(maxHeight, Math.max(minHeight, rawHeight)),
+  };
+}
+
+export function computeStage2WindowSizeBounds(
+  workArea: PointChatBounds,
+  shadowInset: number,
+): {
+  readonly minWidth: number;
+  readonly minHeight: number;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+} {
+  const inset = Math.max(0, Math.round(shadowInset));
+  const workWidth = Math.max(1, Math.floor(workArea.width));
+  const workHeight = Math.max(1, Math.floor(workArea.height));
+  const minVisible = clampResizableChatCardSize(
+    {
+      width: POINT_CHAT_CARD_EXPANDED_MIN_WIDTH,
+      height: POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT,
+    },
+    workArea,
+    inset,
+  );
+  const maxVisible = clampResizableChatCardSize(
+    {
+      width: POINT_CHAT_CARD_EXPANDED_MAX_WIDTH,
+      height: POINT_CHAT_CARD_EXPANDED_RESIZE_MAX_HEIGHT,
+    },
+    workArea,
+    inset,
+  );
+  const maxWidth = Math.min(workWidth, maxVisible.width + inset * 2);
+  const maxHeight = Math.min(workHeight, maxVisible.height + inset * 2);
+  return {
+    minWidth: Math.min(maxWidth, minVisible.width + inset * 2),
+    minHeight: Math.min(maxHeight, minVisible.height + inset * 2),
+    maxWidth,
+    maxHeight,
+  };
+}
+
 export function clampCardContentSize(
   requested: { readonly width?: number; readonly height: number },
   stage: "composer" | "chat",
   workArea: PointChatBounds,
+  options?: {
+    readonly allowUserResize?: boolean;
+    readonly compactMode?: boolean;
+    readonly shadowInset?: number;
+  },
 ): { readonly width: number; readonly height: number } {
+  const inset = Math.max(0, Math.round(options?.shadowInset ?? 0));
+  if (stage === "chat" && options?.allowUserResize) {
+    return clampResizableChatCardSize(requested, workArea, inset);
+  }
   const defaultWidth =
     stage === "chat"
       ? POINT_CHAT_CARD_EXPANDED_WIDTH
       : POINT_CHAT_CARD_COMPACT_WIDTH;
-  const minHeight =
+  const rawMinHeight =
     stage === "chat"
       ? POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT
-      : POINT_CHAT_CARD_COMPACT_MIN_HEIGHT;
+      : options?.compactMode
+        ? POINT_CHAT_CARD_COMPACT_BAR_MIN_HEIGHT
+        : POINT_CHAT_CARD_COMPACT_MIN_HEIGHT;
   const maxHeight =
     stage === "chat"
       ? POINT_CHAT_CARD_EXPANDED_MAX_HEIGHT
       : POINT_CHAT_CARD_COMPACT_MAX_HEIGHT;
-  const maxAllowedWidth = Math.max(240, Math.floor(workArea.width - 24));
-  const maxAllowedHeight = Math.max(
-    minHeight,
-    Math.floor(workArea.height - 24),
+  const pad = Math.max(24, inset * 2);
+  const maxAllowedWidth = Math.max(
+    1,
+    Math.min(
+      Math.floor(workArea.width) - inset * 2,
+      Math.floor(workArea.width) - pad,
+    ),
   );
+  const maxAllowedHeight = Math.max(
+    1,
+    Math.min(
+      Math.floor(workArea.height) - inset * 2,
+      Math.floor(workArea.height) - pad,
+    ),
+  );
+  const minWidth = Math.min(320, maxAllowedWidth);
+  const minHeight = Math.min(rawMinHeight, maxAllowedHeight);
   const rawWidth =
     requested.width !== undefined && Number.isFinite(requested.width)
       ? Math.round(requested.width)
@@ -124,9 +307,11 @@ export function clampCardContentSize(
     ? Math.round(requested.height)
     : stage === "chat"
       ? POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT
-      : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT;
+      : options?.compactMode
+        ? POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT
+        : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT;
   return {
-    width: Math.min(maxAllowedWidth, Math.max(320, rawWidth)),
+    width: Math.min(maxAllowedWidth, Math.max(minWidth, rawWidth)),
     height: Math.min(
       maxAllowedHeight,
       Math.min(maxHeight, Math.max(minHeight, rawHeight)),
@@ -229,6 +414,8 @@ export function computeAnchoredCardBounds(input: {
   readonly cardHeight?: number;
   readonly stage?: "composer" | "chat";
   readonly shadowInset?: number;
+  readonly allowUserResize?: boolean;
+  readonly compactMode?: boolean;
 }): AnchoredCardResult {
   const stage = input.stage ?? "composer";
   const workArea = input.workArea;
@@ -241,19 +428,27 @@ export function computeAnchoredCardBounds(input: {
         input.cardHeight ??
         (stage === "chat"
           ? POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT
-          : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT),
+          : input.compactMode
+            ? POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT
+            : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT),
     },
     stage,
     workArea,
+    {
+      allowUserResize: input.allowUserResize,
+      compactMode: input.compactMode,
+      shadowInset: inset,
+    },
   );
   const cardWidth = sized.width;
   const cardHeight = sized.height;
   const workBottom = workArea.y + workArea.height;
   const workRight = workArea.x + workArea.width;
+  const edgeMargin = Math.max(POINT_CHAT_EDGE_MARGIN, inset);
 
   const trySideOrInside = (): AnchoredCardResult => {
     const rightX = Math.round(target.x + target.width + POINT_CHAT_ANCHOR_GAP);
-    if (rightX + cardWidth <= workRight - POINT_CHAT_EDGE_MARGIN) {
+    if (rightX + cardWidth <= workRight - edgeMargin) {
       const visible = clampRectToWorkArea(
         {
           x: rightX,
@@ -262,7 +457,7 @@ export function computeAnchoredCardBounds(input: {
           height: cardHeight,
         },
         workArea,
-        POINT_CHAT_EDGE_MARGIN,
+        edgeMargin,
       );
       return {
         placement: "right",
@@ -271,7 +466,7 @@ export function computeAnchoredCardBounds(input: {
       };
     }
     const leftX = Math.round(target.x - POINT_CHAT_ANCHOR_GAP - cardWidth);
-    if (leftX >= workArea.x + POINT_CHAT_EDGE_MARGIN) {
+    if (leftX >= workArea.x + edgeMargin) {
       const visible = clampRectToWorkArea(
         {
           x: leftX,
@@ -280,7 +475,7 @@ export function computeAnchoredCardBounds(input: {
           height: cardHeight,
         },
         workArea,
-        POINT_CHAT_EDGE_MARGIN,
+        edgeMargin,
       );
       return {
         placement: "left",
@@ -290,13 +485,13 @@ export function computeAnchoredCardBounds(input: {
     }
     const visible = clampRectToWorkArea(
       {
-        x: workRight - cardWidth - POINT_CHAT_EDGE_MARGIN,
-        y: workBottom - cardHeight - POINT_CHAT_EDGE_MARGIN,
+        x: workRight - cardWidth - edgeMargin,
+        y: workBottom - cardHeight - edgeMargin,
         width: cardWidth,
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "inside-bottom-right",
@@ -310,7 +505,7 @@ export function computeAnchoredCardBounds(input: {
   }
 
   const belowY = Math.round(target.y + target.height + POINT_CHAT_ANCHOR_GAP);
-  if (belowY + cardHeight <= workBottom - POINT_CHAT_EDGE_MARGIN) {
+  if (belowY + cardHeight <= workBottom - edgeMargin) {
     const visible = clampRectToWorkArea(
       {
         x: centeredX(target, cardWidth, workArea),
@@ -319,7 +514,7 @@ export function computeAnchoredCardBounds(input: {
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "below",
@@ -329,7 +524,7 @@ export function computeAnchoredCardBounds(input: {
   }
 
   const aboveY = Math.round(target.y - POINT_CHAT_ANCHOR_GAP - cardHeight);
-  if (aboveY >= workArea.y + POINT_CHAT_EDGE_MARGIN) {
+  if (aboveY >= workArea.y + edgeMargin) {
     const visible = clampRectToWorkArea(
       {
         x: centeredX(target, cardWidth, workArea),
@@ -338,7 +533,7 @@ export function computeAnchoredCardBounds(input: {
         height: cardHeight,
       },
       workArea,
-      POINT_CHAT_EDGE_MARGIN,
+      edgeMargin,
     );
     return {
       placement: "above",
@@ -367,6 +562,8 @@ export function computeMorphedCardBounds(input: {
   readonly stage: "composer" | "chat";
   readonly workArea: PointChatBounds;
   readonly shadowInset?: number;
+  readonly allowUserResize?: boolean;
+  readonly compactMode?: boolean;
 }): {
   readonly bounds: PointChatBounds;
   readonly visibleBounds: PointChatBounds;
@@ -380,6 +577,11 @@ export function computeMorphedCardBounds(input: {
     },
     input.stage,
     input.workArea,
+    {
+      allowUserResize: input.allowUserResize,
+      compactMode: input.compactMode,
+      shadowInset: inset,
+    },
   );
   const nextWidth = sized.width;
   const nextHeight = sized.height;
@@ -415,7 +617,7 @@ export function computeMorphedCardBounds(input: {
   const visibleBounds = clampRectToWorkArea(
     { x: nextX, y: nextY, width: nextWidth, height: nextHeight },
     input.workArea,
-    POINT_CHAT_EDGE_MARGIN,
+    Math.max(POINT_CHAT_EDGE_MARGIN, inset),
   );
   return {
     visibleBounds,
@@ -482,6 +684,10 @@ export function buildPointCardWindowOptions(
   platform: PointChatPlatform,
   bounds: PointChatBounds,
   backgroundColor: string,
+  options?: {
+    readonly resizable?: boolean;
+    readonly alwaysOnTop?: boolean;
+  },
 ): BrowserWindowConstructorOptions {
   const common: BrowserWindowConstructorOptions = {
     x: Math.round(bounds.x),
@@ -490,12 +696,12 @@ export function buildPointCardWindowOptions(
     height: Math.max(1, Math.round(bounds.height)),
     useContentSize: true,
     frame: false,
-    resizable: false,
+    resizable: options?.resizable ?? false,
     movable: true,
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
-    alwaysOnTop: true,
+    alwaysOnTop: options?.alwaysOnTop ?? true,
     skipTaskbar: true,
     autoHideMenuBar: true,
     show: false,

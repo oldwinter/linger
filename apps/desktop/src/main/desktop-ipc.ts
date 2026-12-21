@@ -1630,8 +1630,12 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
-    registerPointChatDesktopIpc({ handle: handleMainFrame, ctx });
     this.#unsubscribe.push(
+      registerPointChatDesktopIpc({
+        handle: handleMainFrame,
+        sendToWindow,
+        ctx,
+      }),
       registerLocalVaultsIpcHandlers(
         handleMainFrame,
         sendToWindow,
