@@ -170,13 +170,17 @@ func TestCodexRunToolUsesLiveReviewedOperationOnly(t *testing.T) {
 	declinedArray.item("item/completed", &codexItem{
 		Type:    "commandExecution",
 		Status:  "declined",
-		Command: json.RawMessage(`["/path/to/teamhub.cmd", "--json", "message", "emoji"]`),
+		Command: json.RawMessage(`["C:\\Program Files\\Linger\\teamhub.cmd", "--json", "message", "emoji"]`),
 	})
 	if got := declinedArray.runTool(call); got != runcommunication.Denied || deliveries.Load() != 1 || review.count != 3 {
 		t.Fatal("an array-shaped native message rejection was followed by native delivery")
 	}
 	unrelated := operation()
-	unrelated.item("item/completed", &codexItem{Type: "commandExecution", Status: "declined", Command: json.RawMessage(`"git push origin main"`)})
+	unrelated.item("item/completed", &codexItem{
+		Type:    "commandExecution",
+		Status:  "declined",
+		Command: json.RawMessage(`["/bin/zsh", "-lc", "echo 'hint; teamhub message send --content done'"]`),
+	})
 	review.verdict = permission.Allow
 	call.Arguments = json.RawMessage(`{"text":"Explicit answer"}`)
 	if got := unrelated.runTool(call); got != runcommunication.Confirmed || deliveries.Load() != 2 || review.count != 4 {

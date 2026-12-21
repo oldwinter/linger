@@ -3,7 +3,8 @@ package native
 import (
 	"bytes"
 	"encoding/json"
-	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 // codexCommandActivity classifies a started commandExecution from Codex's
@@ -69,30 +70,37 @@ func codexAddInput(input map[string]any, key string, value any) {
 	}
 }
 
-// codexJSONString accepts Codex command strings and argv arrays. Newer Codex
-// versions may emit commandExecution.command as either shape.
+// codexJSONString accepts a JSON string and returns empty for other shapes.
 func codexJSONString(raw json.RawMessage) string {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return ""
 	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
 		return ""
 	}
-	var parts []string
-	var collect func(any)
-	collect = func(current any) {
-		switch typed := current.(type) {
-		case string:
-			if strings.TrimSpace(typed) != "" {
-				parts = append(parts, typed)
-			}
-		case []any:
-			for _, item := range typed {
-				collect(item)
-			}
-		}
+	return text
+}
+
+func codexCommandIsTeamHubMessageWrite(raw json.RawMessage) bool {
+	var value any
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &value) != nil {
+		return false
 	}
-	collect(value)
-	return strings.Join(parts, " ")
+	switch typed := value.(type) {
+	case string:
+		return permission.IsTeamHubMessageWriteCommand(typed)
+	case []any:
+		argv := make([]string, len(typed))
+		for index, item := range typed {
+			word, ok := item.(string)
+			if !ok {
+				return false
+			}
+			argv[index] = word
+		}
+		return permission.IsTeamHubMessageWriteArgv(argv)
+	default:
+		return false
+	}
 }

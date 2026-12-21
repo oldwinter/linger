@@ -31,7 +31,9 @@ func IsTeamHubMessageWriteCommand(command string) bool {
 		}
 	}
 
-	if file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), ""); err == nil {
+	file, parseErr := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	powerShellWrapper := hasPowerShellAssignmentPrefix(command)
+	if parseErr == nil {
 		found := false
 		syntax.Walk(file, func(node syntax.Node) bool {
 			call, ok := node.(*syntax.CallExpr)
@@ -43,6 +45,16 @@ func IsTeamHubMessageWriteCommand(command string) bool {
 				word, _ := literalBashWord(arg)
 				words = append(words, word)
 			}
+			if len(words) > 1 && strings.HasPrefix(strings.TrimSpace(words[0]), "$") && strings.TrimSpace(words[1]) == "=" {
+				powerShellWrapper = true
+			}
+			index := firstShellCommandWord(words)
+			if index >= 0 && index < len(words) {
+				base := shellCommandBase(words[index])
+				if base == "powershell" || base == "pwsh" {
+					powerShellWrapper = true
+				}
+			}
 			if teamHubMessageWriteShellWords(words) {
 				found = true
 				return false
@@ -51,6 +63,9 @@ func IsTeamHubMessageWriteCommand(command string) bool {
 		})
 		if found {
 			return true
+		}
+		if !powerShellWrapper {
+			return false
 		}
 	}
 
@@ -65,6 +80,32 @@ func IsTeamHubMessageWriteCommand(command string) bool {
 		}
 	}
 	return false
+}
+
+func hasPowerShellAssignmentPrefix(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	if !strings.HasPrefix(trimmed, "$") {
+		return false
+	}
+	eq := strings.IndexByte(trimmed, '=')
+	return eq > 1 && strings.TrimSpace(trimmed[1:eq]) != "" && strings.TrimSpace(trimmed[eq+1:]) != ""
+}
+
+// IsTeamHubMessageWriteArgv reports whether argv directly invokes a native
+// TeamHub message mutation. Array-shaped Codex commands retain argv boundaries
+// here, so a path containing spaces cannot be mistaken for shell syntax.
+func IsTeamHubMessageWriteArgv(argv []string) bool {
+	index := firstShellCommandWord(argv)
+	if index < 0 || index >= len(argv) {
+		return false
+	}
+	if payload, ok := shellWrapperArgvPayload(argv[index:]); ok {
+		return IsTeamHubMessageWriteCommand(payload)
+	}
+	if !isTeamHubCLIWord(argv[index]) {
+		return false
+	}
+	return teamHubMessageWriteArgs(argv[index+1:])
 }
 
 func teamHubMessageWriteShellWords(words []string) bool {
@@ -89,6 +130,10 @@ func firstShellCommandWord(words []string) int {
 			index++
 			continue
 		}
+		if strings.HasPrefix(word, "$") && index+1 < len(words) && strings.TrimSpace(words[index+1]) == "=" {
+			index += 2
+			continue
+		}
 		base := shellCommandBase(word)
 		switch base {
 		case "command", "exec", "nohup":
@@ -102,11 +147,19 @@ func firstShellCommandWord(words []string) int {
 					index++
 					continue
 				}
-				if strings.HasPrefix(option, "-") {
+				if option == "--" {
 					index++
-					if index < len(words) && !strings.HasPrefix(strings.TrimSpace(words[index]), "-") {
+					break
+				}
+				if envOptionConsumesValue(option) {
+					index++
+					if index < len(words) {
 						index++
 					}
+					continue
+				}
+				if strings.HasPrefix(option, "-") {
+					index++
 					continue
 				}
 				break
@@ -116,6 +169,33 @@ func firstShellCommandWord(words []string) int {
 		return index
 	}
 	return -1
+}
+
+func shellWrapperArgvPayload(argv []string) (string, bool) {
+	if len(argv) == 0 {
+		return "", false
+	}
+	base := shellCommandBase(argv[0])
+	isPOSIXShell := base == "sh" || base == "bash" || base == "dash" || base == "zsh" || base == "ksh" || base == "fish"
+	isPowerShell := base == "powershell" || base == "pwsh"
+	isCmd := base == "cmd" || base == "cmd.exe"
+	if !isPOSIXShell && !isPowerShell && !isCmd {
+		return "", false
+	}
+	for index := 1; index < len(argv); index++ {
+		option := strings.ToLower(strings.TrimSpace(argv[index]))
+		isCommandOption := option == "-c" || option == "--command" || option == "/c" || option == "/k"
+		if isPOSIXShell && strings.HasPrefix(option, "-") && !strings.HasPrefix(option, "--") && strings.Contains(option[1:], "c") {
+			isCommandOption = true
+		}
+		if isPowerShell && (option == "-command" || option == "-c") {
+			isCommandOption = true
+		}
+		if isCommandOption && index+1 < len(argv) {
+			return argv[index+1], true
+		}
+	}
+	return "", false
 }
 
 func shellWrapperPayload(words []string) (string, bool) {
@@ -224,4 +304,17 @@ func isShellEnvironmentAssignment(word string) bool {
 		return false
 	}
 	return true
+}
+
+func envOptionConsumesValue(option string) bool {
+	option = strings.TrimSpace(option)
+	if option == "" || option == "--" || strings.Contains(option, "=") {
+		return false
+	}
+	switch option {
+	case "-u", "-C", "-S", "--unset", "--chdir", "--argv0", "--split-string":
+		return true
+	default:
+		return false
+	}
 }
