@@ -1,0 +1,133 @@
+export const UNIFIED_GATEWAY_IPC = {
+  unifiedGatewayStatus: "unified-gateway.status",
+  unifiedGatewaySecret: "unified-gateway.secret",
+  unifiedGatewayStart: "unified-gateway.start",
+  unifiedGatewayStop: "unified-gateway.stop",
+  unifiedGatewayUpdateConfig: "unified-gateway.update-config",
+  unifiedGatewayRotateKey: "unified-gateway.rotate-key",
+  unifiedGatewayModels: "unified-gateway.models",
+  unifiedGatewayMetrics: "unified-gateway.metrics",
+} as const;
+
+export interface DesktopUnifiedGatewayEndpoints {
+  readonly base: string;
+  readonly openaiChat: string;
+  readonly openaiResponses: string;
+  readonly anthropicMessages: string;
+  readonly models: string;
+}
+
+export interface DesktopUnifiedGatewayStatus {
+  readonly daemonReachable: boolean;
+  readonly running: boolean;
+  readonly enabled: boolean;
+  readonly port: number;
+  readonly boundPort?: number;
+  readonly bindAddress?: string;
+  readonly baseUrl: string;
+  readonly endpoints: DesktopUnifiedGatewayEndpoints;
+  readonly lanEnabled: boolean;
+  readonly lanEffective: boolean;
+  readonly lanAddresses: readonly string[];
+  readonly lanBaseUrls: readonly string[];
+  readonly airgapEnabled: boolean;
+  readonly airgapLanSuspended: boolean;
+  readonly allowUnauthenticatedLocalhost: boolean;
+  readonly authRequiredEffective: boolean;
+  readonly autoLoadIdle: boolean;
+  readonly idleUnloadTtlSec: number;
+  readonly activeRequests: number;
+  readonly hasApiKey: boolean;
+  readonly maskedApiKey: string;
+  readonly keyRotatedAt?: string;
+  readonly keyVersion?: number;
+  readonly modelCount: number;
+  readonly exposedModelCount: number;
+  readonly loadedModelCount: number;
+  readonly lastErrorCode?: string;
+  readonly lastError?: string;
+  readonly modelExposure: Readonly<Record<string, boolean>>;
+  readonly updatedAt?: string;
+}
+
+export interface DesktopUnifiedGatewaySecret {
+  readonly apiKey: string;
+  readonly maskedKey: string;
+  readonly rotatedAt?: string;
+  readonly keyVersion?: number;
+}
+
+export interface DesktopUnifiedGatewayModelEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly piModel: string;
+  readonly state: string;
+  readonly engine?: string;
+  readonly contextTokens?: number;
+  readonly vision: boolean;
+  readonly reasoning: boolean;
+  readonly efforts?: readonly string[];
+  readonly maxConcurrency: number;
+  readonly exposed: boolean;
+  readonly activeRequests: number;
+}
+
+export interface DesktopUnifiedGatewayRequestMetric {
+  readonly atMs: number;
+  readonly protocol: string;
+  readonly modelId: string;
+  readonly boundary: string;
+  readonly status: number;
+  readonly durationMs: number;
+  readonly ttftMs: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly requestBytes: number;
+  readonly responseBytes: number;
+  readonly state: string;
+}
+
+export interface DesktopUnifiedGatewayMetrics {
+  readonly totalRequests: number;
+  readonly activeRequests: number;
+  readonly errorRequests: number;
+  readonly blockedRequests: number;
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly recent: readonly DesktopUnifiedGatewayRequestMetric[];
+}
+
+export interface DesktopUnifiedGatewayConfigPatch {
+  readonly port?: number;
+  readonly lanEnabled?: boolean;
+  readonly allowUnauthenticatedLocalhost?: boolean;
+  readonly autoLoadIdle?: boolean;
+  readonly idleUnloadTtlSec?: number;
+  readonly modelExposure?: Readonly<Record<string, boolean>>;
+}
+
+export type DesktopUnifiedGatewayResult<T> =
+  | { readonly ok: true; readonly data: T }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly data?: T;
+    };
+
+export interface DesktopUnifiedGatewayApi {
+  getStatus(): Promise<DesktopUnifiedGatewayStatus>;
+  getSecret(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
+  >;
+  start(): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>>;
+  stop(): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>>;
+  updateConfig(
+    patch: DesktopUnifiedGatewayConfigPatch,
+  ): Promise<DesktopUnifiedGatewayResult<DesktopUnifiedGatewayStatus>>;
+  rotateKey(): Promise<
+    DesktopUnifiedGatewayResult<DesktopUnifiedGatewaySecret>
+  >;
+  listModels(): Promise<readonly DesktopUnifiedGatewayModelEntry[]>;
+  getMetrics(): Promise<DesktopUnifiedGatewayMetrics>;
+}

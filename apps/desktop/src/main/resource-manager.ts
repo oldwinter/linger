@@ -69,22 +69,30 @@ const RESTARTABLE_LOCAL_SERVICES = new Set<string>([
 const NATIVE_SERVICE_META: Readonly<
   Record<
     (typeof NATIVE_SERVICES)[number],
-    { readonly label: string; readonly labelKey: string }
+    {
+      readonly binaryName: string;
+      readonly label: string;
+      readonly labelKey: string;
+    }
   >
 > = {
   postgres: {
+    binaryName: "postgres",
     label: "postgres",
     labelKey: "core_service.postgres",
   },
   teamhub: {
+    binaryName: "teamhub",
     label: "teamhub",
     labelKey: "core_service.teamhub",
   },
   "node-services": {
+    binaryName: "node",
     label: "node-services",
     labelKey: "core_service.node_services",
   },
   web: {
+    binaryName: "node",
     label: "web",
     labelKey: "core_service.web",
   },
@@ -298,6 +306,7 @@ export class ResourceManagerBridge {
         pgid: 0,
         startTimeNs: "",
         name: id,
+        binaryName: "electron",
         labelKey,
         ...(serviceDetail ? { labelDetail: serviceDetail } : {}),
         role: "core",
@@ -397,6 +406,7 @@ export class ResourceManagerBridge {
 
       const restartable = RESTARTABLE_LOCAL_SERVICES.has(item.id);
       const meta = NATIVE_SERVICE_META[item.id] ?? {
+        binaryName: item.id,
         label: item.id,
         labelKey: `core_service.${item.id}`,
       };
@@ -422,6 +432,7 @@ export class ResourceManagerBridge {
           pgid: 0,
           startTimeNs: extra ? asStartTimeNsString(extra.start_time_ns) : "",
           name: item.id,
+          binaryName: meta.binaryName,
           labelKey: meta.labelKey,
           role: "core",
           roleKey: "process_role.core",

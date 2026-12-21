@@ -8,6 +8,7 @@ import { useT } from "@/i18n/use-translation";
 export interface ConfirmDialogProps {
   cancelLabel?: string;
   children?: ReactNode;
+  confirmDisabled?: boolean;
   confirmLabel: string;
   confirmTone?: "danger" | "primary";
   description?: ReactNode;
@@ -29,6 +30,7 @@ export interface ConfirmDialogProps {
 export function ConfirmDialog({
   cancelLabel,
   children,
+  confirmDisabled = false,
   confirmLabel,
   confirmTone = "danger",
   description,
@@ -62,6 +64,7 @@ export function ConfirmDialog({
           </Button>
           <Button
             data-voice-risk={voiceRisk}
+            disabled={confirmDisabled}
             loading={pending}
             onClick={onConfirm}
             size="compact"

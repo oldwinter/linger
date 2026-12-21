@@ -162,6 +162,7 @@ export function flowGroups(
               : [
                     "model",
                     "gateway",
+                    "unified_gateway",
                     "search",
                     "memory",
                     "media",

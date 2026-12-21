@@ -1090,6 +1090,36 @@ function createSettingsRoute(): RouteObject {
     throw redirect(`/t/${tenantId}/apps`);
   }
 
+  function RedirectToDefaultTool() {
+    const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+    const location = useLocation();
+    return (
+      <Navigate
+        replace
+        to={{
+          pathname: `/t/${encodeURIComponent(tenantId)}/settings/tools/computer-use`,
+          search: location.search,
+          hash: location.hash,
+        }}
+      />
+    );
+  }
+
+  function RedirectLegacyKnowledgeVaults() {
+    const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+    const location = useLocation();
+    return (
+      <Navigate
+        replace
+        to={{
+          pathname: `/t/${encodeURIComponent(tenantId)}/settings/tools/knowledge-vaults`,
+          search: location.search,
+          hash: location.hash,
+        }}
+      />
+    );
+  }
+
   return {
     children: [
       { index: true, loader: openGeneral },
@@ -1102,6 +1132,7 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
       { lazy: lazySettingsRoute("skills"), path: "skills" },
       { lazy: lazySettingsRoute("shortcuts"), path: "shortcuts" },
+      { lazy: lazySettingsRoute("point-chat"), path: "point-chat" },
       { lazy: lazySettingsRoute("recovery"), path: "recovery" },
       { lazy: lazySettingsRoute("rule-changes"), path: "rule-changes/:ruleId" },
       {
@@ -1123,6 +1154,7 @@ function createSettingsRoute(): RouteObject {
         loader: openServicesForKeysTab,
         path: "models",
       },
+      { lazy: lazySettingsRoute("gateway"), path: "gateway" },
       { lazy: lazySettingsRoute("system-models"), path: "system-models" },
       { lazy: lazySettingsRoute("phones"), path: "phones" },
       { lazy: lazySettingsRoute("voice"), path: "voice" },
@@ -1132,10 +1164,17 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("resources"), path: "resources" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
+      { lazy: lazySettingsRoute("mcp"), path: "mcp" },
       {
-        lazy: lazySettingsRoute("knowledge-vaults"),
-        path: "knowledge-vaults",
+        children: [
+          { Component: RedirectToDefaultTool, index: true },
+          { lazy: lazySettingsRoute("tools-detail"), path: ":toolId" },
+        ],
+        lazy: lazySettingsRoute("tools-layout"),
+        path: "tools",
       },
+      // Knowledge Vaults moved under Extensions -> Tools; preserve old bookmarks, query, and hash via replace.
+      { Component: RedirectLegacyKnowledgeVaults, path: "knowledge-vaults" },
       // Retired Local AI Lab routes redirect to active Settings destinations.
       { loader: openModels, path: "local-arena" },
       { loader: openModels, path: "model-arena" },

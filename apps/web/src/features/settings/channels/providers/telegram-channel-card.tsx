@@ -1,4 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import type { ReactNode } from "react";
 
 import { useT } from "@/i18n/use-translation";
 
@@ -34,11 +35,13 @@ export function TelegramChannelCard({
   available,
   binding,
   defaultOpen = false,
+  headerAction,
   loading,
 }: {
   readonly available: boolean;
   readonly binding: IMChannelBinding | undefined;
   readonly defaultOpen?: boolean;
+  readonly headerAction?: ReactNode;
   readonly loading: boolean;
 }) {
   const t = useT();
@@ -123,6 +126,7 @@ export function TelegramChannelCard({
       bindingErrorHint={(b, airgap) => telegramBindingErrorHint(b, t, airgap)}
       copy={copy}
       defaultOpen={defaultOpen}
+      headerAction={headerAction}
       externalBotLink={
         botLink && binding?.bot_username
           ? {

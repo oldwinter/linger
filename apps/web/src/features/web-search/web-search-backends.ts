@@ -11,14 +11,69 @@ import type {
 /** Every web search query; a saved key or default refreshes all of them. */
 export const webSearchQueryKey = ["teamhub", "web-search"] as const;
 
+/** Prefix covering every tenant-scoped web search backends cache entry. */
+export const webSearchBackendsQueryKeyPrefix = [
+  ...webSearchQueryKey,
+  "backends",
+  "quota",
+] as const;
+
+export const WEB_SEARCH_DEFAULT_TENANT_KEY = "__default__";
+
+export function normalizeWebSearchTenantKey(tenantId?: string): string {
+  return tenantId && tenantId.trim().length > 0
+    ? tenantId.trim()
+    : WEB_SEARCH_DEFAULT_TENANT_KEY;
+}
+
+export function webSearchBackendsQueryKey(tenantId?: string) {
+  return [
+    ...webSearchBackendsQueryKeyPrefix,
+    normalizeWebSearchTenantKey(tenantId),
+  ] as const;
+}
+
 /**
- * The backend list with each provider's live quota, for Connectors. Every
- * read asks the providers, so it is kept briefly.
+ * Extracts the tenant cache segment from a `webSearchBackendsQueryKey` tuple,
+ * returning `undefined` for unrelated query keys without brittle index lookups.
  */
-export function webSearchBackendsQueryOptions(client: TeamHubClient) {
+export function tenantKeyFromWebSearchBackendsQueryKey(
+  queryKey: readonly unknown[],
+): string | undefined {
+  if (
+    queryKey.length !== webSearchBackendsQueryKeyPrefix.length + 1 ||
+    !webSearchBackendsQueryKeyPrefix.every(
+      (part, index) => queryKey[index] === part,
+    )
+  ) {
+    return undefined;
+  }
+  const tenantPart = queryKey[webSearchBackendsQueryKeyPrefix.length];
+  return typeof tenantPart === "string" ? tenantPart : undefined;
+}
+
+/**
+ * The backend list with each provider's live quota, for Connectors and Settings.
+ * Scoped by `tenantId` so multi-tenant local search preferences never leak across
+ * workspaces while preserving the shared `webSearchQueryKey` invalidation prefix.
+ */
+export function webSearchBackendsQueryOptions(
+  client: TeamHubClient,
+  tenantId?: string,
+) {
+  const normalizedTenantId =
+    tenantId && tenantId.trim().length > 0 ? tenantId.trim() : undefined;
   return queryOptions({
-    queryKey: [...webSearchQueryKey, "backends", "quota"],
-    queryFn: () => teamHubData(client.api.GET("/v0/web-search/backends")),
+    queryKey: webSearchBackendsQueryKey(normalizedTenantId),
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET("/v0/web-search/backends", {
+          ...(normalizedTenantId
+            ? { params: { query: { tenant_id: normalizedTenantId } } }
+            : {}),
+          signal,
+        }),
+      ),
     retry: false,
     staleTime: 30_000,
   });

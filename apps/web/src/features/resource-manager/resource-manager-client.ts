@@ -138,6 +138,7 @@ export interface ResourceProcessNode {
   /** Exact decimal nanosecond timestamp string (safe beyond Number.MAX_SAFE_INTEGER). */
   readonly startTimeNs: string;
   readonly name: string;
+  readonly binaryName?: string;
   readonly labelKey?: string;
   readonly labelDetail?: string;
   readonly role: ResourceRole;
@@ -284,6 +285,32 @@ export function formatResourceMemory(bytes: number): string {
 export function formatShortGigabytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 GB";
   return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+}
+
+/** Compact Orca-style memory readout (e.g. `3.2 GB`, `495 MB`, `0 MB`). */
+export function formatCompactMemory(
+  bytes: number,
+  metricsAvailable?: boolean,
+): string {
+  if (metricsAvailable === false) return "—";
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  const gib = bytes / 1024 ** 3;
+  if (gib >= 1) return `${gib.toFixed(1)} GB`;
+  const mib = bytes / 1024 ** 2;
+  if (mib >= 1) return `${Math.round(mib)} MB`;
+  const kib = Math.max(1, Math.round(bytes / 1024));
+  return `${kib} KB`;
+}
+
+/** Compact Orca-style CPU readout (`0%`, `<1%`, `13%`). */
+export function formatCompactCpu(
+  cpuPct: number,
+  metricsAvailable?: boolean,
+): string {
+  if (metricsAvailable === false) return "—";
+  if (!Number.isFinite(cpuPct) || cpuPct < 0.05) return "0%";
+  if (cpuPct < 1) return "<1%";
+  return `${Math.round(cpuPct)}%`;
 }
 
 export function formatElapsedTime(elapsedMs: number): string {

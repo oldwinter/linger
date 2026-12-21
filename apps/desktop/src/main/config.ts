@@ -12,7 +12,24 @@ import { z } from "zod";
 
 import { LANGUAGES } from "../i18n/language.js";
 import { CORE_MODULE_IDS } from "../shared/airgap-core-modules.js";
-import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
+import {
+  DEFAULT_POINT_CHAT_ACCELERATOR,
+  DEFAULT_POINT_CHAT_QUICK_ACTIONS,
+  POINT_CHAT_AUTO_CLOSE_MODES,
+  POINT_CHAT_MAX_ACTION_LABEL_CHARS,
+  POINT_CHAT_MAX_ACTION_PROMPT_CHARS,
+  POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS,
+  POINT_CHAT_MAX_OPACITY,
+  POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
+  POINT_CHAT_MAX_QUICK_ACTIONS,
+  POINT_CHAT_MIN_OPACITY,
+  POINT_CHAT_PRIVACY_EXCLUSION_POLICIES,
+  POINT_CHAT_QUICK_ACTION_ICONS,
+  POINT_CHAT_QUICK_ACTION_KINDS,
+  POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
+  POINT_CHAT_REASONING_EFFORTS,
+  normalizeAndValidatePointChatExclusionPattern,
+} from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
 import {
@@ -75,17 +92,158 @@ const hudIslandConfig = z.object({
 });
 export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
 
-const pointChatConfig = z.object({
+const pointChatCardSizeConfig = z.object({
+  width: z.number().int().min(320).max(1600),
+  height: z.number().int().min(200).max(1600),
+});
+
+const pointChatQuickActionConfig = z.object({
+  id: z.string().trim().min(1).max(64),
+  kind: z.enum(POINT_CHAT_QUICK_ACTION_KINDS),
+  label: z.string().trim().max(POINT_CHAT_MAX_ACTION_LABEL_CHARS),
+  icon: z.enum(POINT_CHAT_QUICK_ACTION_ICONS).default("sparkles"),
   enabled: z.boolean().default(true),
+  builtIn: z.boolean().optional(),
+  prompt: z.string().trim().max(POINT_CHAT_MAX_ACTION_PROMPT_CHARS).optional(),
+  submitMode: z.enum(POINT_CHAT_QUICK_ACTION_SUBMIT_MODES).optional(),
+  targetAgentActorId: z.string().trim().min(1).max(128).optional(),
+  reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
+});
+
+const pointChatPrivacyExclusionConfig = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    pattern: z
+      .string()
+      .trim()
+      .min(1)
+      .max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
+    policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
+  })
+  .superRefine((item, ctx) => {
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      item.pattern,
+    );
+    if (!validated.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pattern"],
+        message: "Invalid privacy exclusion pattern",
+      });
+    }
+  });
+
+type ParsedQuickAction = z.infer<typeof pointChatQuickActionConfig>;
+type ParsedPrivacyExclusion = z.infer<typeof pointChatPrivacyExclusionConfig>;
+
+function defaultPointChatQuickActionsCopy(): ParsedQuickAction[] {
+  return DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item }));
+}
+
+function parseResilientQuickActions(raw: unknown): {
+  readonly items: ParsedQuickAction[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  const items: ParsedQuickAction[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_QUICK_ACTIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_QUICK_ACTIONS) break;
+    const parsed = pointChatQuickActionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  if (items.length === 0 && raw.length > 0) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  return { items, corrupted };
+}
+
+function parseResilientPrivacyExclusions(raw: unknown): {
+  readonly items: ParsedPrivacyExclusion[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: [], corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: [], corrupted: true };
+  }
+  const items: ParsedPrivacyExclusion[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_PRIVACY_EXCLUSIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_PRIVACY_EXCLUSIONS) break;
+    const parsed = pointChatPrivacyExclusionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  return { items, corrupted };
+}
+
+const pointChatConfig = z.object({
+  enabled: z.boolean().default(true).catch(true),
   shortcut: z
     .string()
     .trim()
     .min(1)
     .max(64)
-    .default(DEFAULT_POINT_CHAT_ACCELERATOR),
-  includeScreenshot: z.boolean().default(true),
-  includeSurroundingContext: z.boolean().default(true),
-  defaultAgentActorId: z.string().trim().min(1).max(128).default("another-me"),
+    .default(DEFAULT_POINT_CHAT_ACCELERATOR)
+    .catch(DEFAULT_POINT_CHAT_ACCELERATOR),
+  includeScreenshot: z.boolean().default(true).catch(true),
+  includeSurroundingContext: z.boolean().default(true).catch(true),
+  defaultAgentActorId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .default("another-me")
+    .catch("another-me"),
+  compactMode: z.boolean().default(false).catch(false),
+  rememberWindowSize: z.boolean().default(true).catch(true),
+  cardSize: pointChatCardSizeConfig.optional().catch(undefined),
+  autoPin: z.boolean().default(true).catch(true),
+  autoCloseOnBlur: z
+    .enum(POINT_CHAT_AUTO_CLOSE_MODES)
+    .default("off")
+    .catch("off"),
+  opacity: z
+    .number()
+    .finite()
+    .min(POINT_CHAT_MIN_OPACITY)
+    .max(POINT_CHAT_MAX_OPACITY)
+    .default(POINT_CHAT_MAX_OPACITY)
+    .catch(POINT_CHAT_MAX_OPACITY),
+  opaqueOnHover: z.boolean().default(true).catch(true),
+  reasoningEffort: z
+    .enum(POINT_CHAT_REASONING_EFFORTS)
+    .default("low")
+    .catch("low"),
+  quickActions: z.preprocess(
+    (raw) => parseResilientQuickActions(raw).items,
+    z.array(pointChatQuickActionConfig).max(POINT_CHAT_MAX_QUICK_ACTIONS),
+  ),
+  smartActionOrdering: z.boolean().default(true).catch(true),
+  privacyExclusions: z.preprocess(
+    (raw) => parseResilientPrivacyExclusions(raw).items,
+    z
+      .array(pointChatPrivacyExclusionConfig)
+      .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS),
+  ),
 });
 export type PointChatConfig = z.infer<typeof pointChatConfig>;
 
@@ -493,6 +651,10 @@ export interface UnreadableConfig {
 export class ConfigStore {
   readonly #file: string;
   readonly #unreadable: UnreadableConfig | undefined;
+  #pointChatPrivacyExclusionsCorrupted = false;
+  #pointChatQuickActionsCorrupted = false;
+  #rawCorruptedPrivacyExclusions: unknown = undefined;
+  #rawCorruptedQuickActions: unknown = undefined;
   #value: DesktopConfig;
 
   constructor(file: string, defaults: Partial<DesktopConfig> = {}) {
@@ -506,6 +668,26 @@ export class ConfigStore {
       stored = readJson(file);
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error);
+    }
+    const rawPointChat =
+      stored.pointChat &&
+      typeof stored.pointChat === "object" &&
+      !Array.isArray(stored.pointChat)
+        ? (stored.pointChat as Record<string, unknown>)
+        : undefined;
+    if (rawPointChat) {
+      const exclRes = parseResilientPrivacyExclusions(
+        rawPointChat.privacyExclusions,
+      );
+      this.#pointChatPrivacyExclusionsCorrupted = exclRes.corrupted;
+      if (exclRes.corrupted) {
+        this.#rawCorruptedPrivacyExclusions = rawPointChat.privacyExclusions;
+      }
+      const actionsRes = parseResilientQuickActions(rawPointChat.quickActions);
+      this.#pointChatQuickActionsCorrupted = actionsRes.corrupted;
+      if (actionsRes.corrupted) {
+        this.#rawCorruptedQuickActions = rawPointChat.quickActions;
+      }
     }
     const parsed = desktopConfig.safeParse({ ...defaults, ...stored });
     if (!reason && !parsed.success)
@@ -524,6 +706,19 @@ export class ConfigStore {
     return this.#unreadable;
   }
 
+  /**
+   * True when `pointChat.privacyExclusions` in config.json contained damaged
+   * or non-array entries on load so Point & Chat can log and fail closed on
+   * unverified screenshots until the user saves a clean exclusion list.
+   */
+  pointChatPrivacyExclusionsCorrupted(): boolean {
+    return this.#pointChatPrivacyExclusionsCorrupted;
+  }
+
+  pointChatQuickActionsCorrupted(): boolean {
+    return this.#pointChatQuickActionsCorrupted;
+  }
+
   get(): DesktopConfig {
     return this.#value;
   }
@@ -535,13 +730,49 @@ export class ConfigStore {
     return installId;
   }
 
-  update(patch: Partial<DesktopConfig>): DesktopConfig {
+  update(
+    patch: Partial<DesktopConfig>,
+    options?: {
+      readonly clearPointChatPrivacyExclusionsCorrupted?: boolean;
+      readonly clearPointChatQuickActionsCorrupted?: boolean;
+    },
+  ): DesktopConfig {
     this.#value = desktopConfig.parse({ ...this.#value, ...patch });
+    if (options?.clearPointChatPrivacyExclusionsCorrupted) {
+      this.#pointChatPrivacyExclusionsCorrupted = false;
+      this.#rawCorruptedPrivacyExclusions = undefined;
+    }
+    if (options?.clearPointChatQuickActionsCorrupted) {
+      this.#pointChatQuickActionsCorrupted = false;
+      this.#rawCorruptedQuickActions = undefined;
+    }
     // Defaults must never replace settings that could not be read.
     if (this.#unreadable) return this.#value;
+    // Preserve damaged raw exclusion/action arrays on disk across unrelated
+    // writes (e.g. opacity or cardSize) so fail-closed protection survives
+    // restarts until the user explicitly saves a clean list.
+    let toPersist: Record<string, unknown> = this.#value;
+    if (
+      (this.#pointChatPrivacyExclusionsCorrupted ||
+        this.#pointChatQuickActionsCorrupted) &&
+      this.#value.pointChat
+    ) {
+      toPersist = {
+        ...this.#value,
+        pointChat: {
+          ...this.#value.pointChat,
+          ...(this.#pointChatPrivacyExclusionsCorrupted
+            ? { privacyExclusions: this.#rawCorruptedPrivacyExclusions }
+            : {}),
+          ...(this.#pointChatQuickActionsCorrupted
+            ? { quickActions: this.#rawCorruptedQuickActions }
+            : {}),
+        },
+      };
+    }
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });
     const staged = `${this.#file}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, `${JSON.stringify(this.#value, null, 2)}\n`, {
+    writeFileSync(staged, `${JSON.stringify(toPersist, null, 2)}\n`, {
       mode: 0o600,
     });
     renameSync(staged, this.#file);

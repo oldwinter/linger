@@ -383,6 +383,10 @@
         background: var(--error);
       }
 
+      .privacy-dot[data-tone="muted"] {
+        background: var(--secondary);
+      }
+
       .icon-btn {
         display: inline-flex;
         align-items: center;
@@ -582,6 +586,12 @@
         background: var(--error-bg);
         border: 1px solid var(--error-border);
         color: var(--error);
+      }
+
+      .privacy-badge[data-tone="muted"] {
+        background: var(--badge-bg);
+        border: 1px solid var(--divider);
+        color: var(--secondary);
       }
 
       .header-btn {
@@ -1218,9 +1228,60 @@
         align-items: center;
         flex-wrap: wrap;
         gap: 6px;
+        max-height: 112px;
+        overflow-y: auto;
+      }
+
+      /* ── Draft Override & Undo Pill Bar ── */
+      .draft-meta-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--secondary);
+      }
+
+      .draft-meta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 22px;
+        padding: 0 7px;
+        border: 1px solid var(--divider);
+        border-radius: 999px;
+        background: var(--surface-soft);
+        color: var(--ink);
+        font-size: 11px;
+      }
+
+      .draft-meta-pill[data-tone="danger"] {
+        border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
+      .draft-meta-btn {
+        border: 0;
+        padding: 0 3px;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--secondary);
+        font-family: var(--font-sans);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .draft-meta-btn:hover {
+        background: var(--row-hover);
+        color: var(--ink);
       }
 
       .quick-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
         height: 24px;
         padding: 0 9px;
         border: 1px solid var(--divider);
@@ -1237,6 +1298,15 @@
           border-color 100ms var(--ease);
       }
 
+      .quick-chip svg {
+        flex: none;
+        opacity: 0.85;
+      }
+
+      .quick-chip[data-local="true"] {
+        border-color: var(--ok-border);
+      }
+
       .quick-chip:hover:not(:disabled) {
         background: var(--row-selected);
         border-color: var(--panel-border-strong);
@@ -1246,6 +1316,76 @@
       .quick-chip:disabled {
         opacity: 0.42;
         cursor: not-allowed;
+      }
+
+      /* ── Pin button active state ── */
+      .icon-btn[data-pinned="true"] {
+        background: var(--row-selected);
+        color: var(--accent);
+      }
+
+      /* ── Stage 1 Compact Mode (sleek pill + icon-only actions) ── */
+      main.panel[data-stage="composer"][data-compact="true"] .context-strip {
+        min-height: 28px;
+        padding: 4px 7px 3px 9px;
+      }
+
+      main.panel[data-stage="composer"][data-compact="true"] .toggle-pill {
+        display: none;
+      }
+
+      main.panel[data-stage="composer"][data-compact="true"] .composer-dock {
+        padding: 6px 8px 7px;
+        gap: 5px;
+      }
+
+      main.panel[data-stage="composer"][data-compact="true"] .quick-actions {
+        gap: 4px;
+        max-height: 88px;
+      }
+
+      main.panel[data-stage="composer"][data-compact="true"] .quick-chip {
+        width: 26px;
+        height: 24px;
+        padding: 0;
+        justify-content: center;
+        border-radius: 7px;
+      }
+
+      main.panel[data-stage="composer"][data-compact="true"] .quick-chip-label {
+        display: none;
+      }
+
+      /* ── Stage 2 Resizable Grip Indicator ── */
+      .resize-grip {
+        position: absolute;
+        right: 4px;
+        bottom: 4px;
+        width: 10px;
+        height: 10px;
+        pointer-events: none;
+        opacity: 0.38;
+        background: linear-gradient(
+          135deg,
+          transparent 45%,
+          var(--muted) 45%,
+          var(--muted) 56%,
+          transparent 56%,
+          transparent 72%,
+          var(--muted) 72%,
+          var(--muted) 83%,
+          transparent 83%
+        );
+      }
+
+      main.panel[data-stage="composer"] .resize-grip {
+        display: none;
+      }
+
+      .popover-sep {
+        height: 1px;
+        margin: 4px 6px;
+        background: var(--divider);
       }
 
       /* ── Floating Popovers (Agent Switcher & Overflow Menu) ── */
@@ -1423,6 +1563,25 @@
           ></span>
           <button
             class="icon-btn"
+            id="btn-composer-pin"
+            type="button"
+            aria-pressed="true"
+            data-pinned="true"
+            data-t-aria-label="pinOnTop"
+            data-t-title="pinOnTop"
+          ></button>
+          <button
+            class="icon-btn"
+            id="btn-composer-more"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="more-popover"
+            data-t-aria-label="moreActions"
+            data-t-title="moreActions"
+          ></button>
+          <button
+            class="icon-btn"
             id="btn-composer-close"
             type="button"
             data-t-aria-label="close"
@@ -1472,6 +1631,15 @@
           <button class="header-btn" id="btn-open-main" type="button">
             <span data-t="openInMain"></span>
           </button>
+          <button
+            class="icon-btn"
+            id="btn-chat-pin"
+            type="button"
+            aria-pressed="true"
+            data-pinned="true"
+            data-t-aria-label="pinOnTop"
+            data-t-title="pinOnTop"
+          ></button>
           <button
             class="icon-btn"
             id="btn-more"
@@ -1562,6 +1730,8 @@
           ></button>
         </div>
 
+        <div class="draft-meta-bar" id="draft-meta-bar" hidden></div>
+
         <div class="quick-actions" id="quick-actions"></div>
       </div>
 
@@ -1588,6 +1758,7 @@
         aria-live="polite"
         hidden
       ></div>
+      <div class="resize-grip" aria-hidden="true"></div>
     </main>
 
     <script>
@@ -1595,6 +1766,7 @@
       const COMPOSER_WIDTH = 424;
       const CHAT_WIDTH = 448;
       const MIN_COMPOSER_HEIGHT = 112;
+      const MIN_COMPACT_BAR_HEIGHT = 82;
       const MAX_COMPOSER_HEIGHT = 440;
       const CHAT_HEIGHT = 480;
       const MAX_RECORDING_SECONDS = 60;
@@ -1614,6 +1786,8 @@
       const composerPrivacyDot = document.getElementById(
         "composer-privacy-dot",
       );
+      const btnComposerPin = document.getElementById("btn-composer-pin");
+      const btnComposerMore = document.getElementById("btn-composer-more");
       const btnComposerClose = document.getElementById("btn-composer-close");
       const contextInspector = document.getElementById("context-inspector");
 
@@ -1624,6 +1798,7 @@
       const chatAgentName = document.getElementById("chat-agent-name");
       const chatPrivacyBadge = document.getElementById("chat-privacy-badge");
       const btnOpenMain = document.getElementById("btn-open-main");
+      const btnChatPin = document.getElementById("btn-chat-pin");
       const btnMore = document.getElementById("btn-more");
 
       const guardBanner = document.getElementById("guard-banner");
@@ -1641,6 +1816,7 @@
       const promptInput = document.getElementById("prompt-input");
       const btnMic = document.getElementById("btn-mic");
       const btnSend = document.getElementById("btn-send");
+      const draftMetaBar = document.getElementById("draft-meta-bar");
       const quickActions = document.getElementById("quick-actions");
       const agentPopover = document.getElementById("agent-popover");
       const morePopover = document.getElementById("more-popover");
@@ -1659,6 +1835,14 @@
         screenRecordingGranted: true,
         screenRecordingRelaunchRequired: false,
         voiceAvailable: false,
+        compactMode: false,
+        pinned: true,
+        opacity: 1,
+        opaqueOnHover: true,
+        opacitySupported: true,
+        reasoningEffort: "low",
+        quickActions: null,
+        smartActionOrdering: true,
         capture: null,
         includeScreenshot: true,
         includeSurrounding: true,
@@ -1684,11 +1868,20 @@
       let resizeRaf = 0;
       let lastRenderedStreamKey = "";
       let lastRenderedMsgCount = 0;
+      let isHovered = false;
+      let isWindowFocused = true;
+      let lastInteractionKey = "";
       const cachedSummaryMedia = new Map();
 
       // Voice recording state
       let isRecording = false;
+      let isStartingVoice = false;
       let isTranscribing = false;
+      let localNoteInFlight = false;
+      let draftRevision = 0;
+      let draftOverride = null;
+      let draftUndoSnapshot = null;
+      let lastPrivacyRulesVersion = 0;
       let audioStream = null;
       let audioCtx = null;
       let audioSource = null;
@@ -1741,6 +1934,86 @@
             "path",
             {
               d: "M18 14V17.5C18 18.3 17.3 19 16.5 19H6.5C5.7 19 5 18.3 5 17.5V7.5C5 6.7 5.7 6 6.5 6H10",
+            },
+          ],
+        ],
+        pin: [
+          ["path", { d: "M12 17V22" }],
+          [
+            "path",
+            {
+              d: "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z",
+            },
+          ],
+        ],
+        sparkles: [
+          [
+            "path",
+            {
+              d: "M12 3L13.8 8.2L19 10L13.8 11.8L12 17L10.2 11.8L5 10L10.2 8.2L12 3Z",
+            },
+          ],
+          [
+            "path",
+            {
+              d: "M19 16L19.8 18.2L22 19L19.8 19.8L19 22L18.2 19.8L16 19L18.2 18.2L19 16Z",
+            },
+          ],
+        ],
+        list: [
+          ["path", { d: "M8 6H20" }],
+          ["path", { d: "M8 12H20" }],
+          ["path", { d: "M8 18H20" }],
+          ["circle", { cx: "4", cy: "6", r: "1" }],
+          ["circle", { cx: "4", cy: "12", r: "1" }],
+          ["circle", { cx: "4", cy: "18", r: "1" }],
+        ],
+        translate: [
+          ["path", { d: "M4 5H14" }],
+          ["path", { d: "M9 3V5" }],
+          ["path", { d: "M6 5C6.5 9 9.5 12.5 13 14" }],
+          ["path", { d: "M12 5C11 9.5 8 13 4 15" }],
+          ["path", { d: "M14 20L17.5 11L21 20" }],
+          ["path", { d: "M15.2 17H19.8" }],
+        ],
+        wrench: [
+          [
+            "path",
+            {
+              d: "M14.7 6.3A4 4 0 0 0 9.4 11.6L4.5 16.5A1.8 1.8 0 0 0 7 19L11.9 14.1A4 4 0 0 0 17.2 8.8L15 11L12.5 8.5L14.7 6.3Z",
+            },
+          ],
+        ],
+        note: [
+          ["rect", { x: "5", y: "4", width: "14", height: "16", rx: "2" }],
+          ["path", { d: "M9 9H15" }],
+          ["path", { d: "M9 13H15" }],
+          ["path", { d: "M9 17H12" }],
+        ],
+        code: [
+          ["path", { d: "M8 9L4 12L8 15" }],
+          ["path", { d: "M16 9L20 12L16 15" }],
+          ["path", { d: "M13.5 6L10.5 18" }],
+        ],
+        search: [
+          ["circle", { cx: "11", cy: "11", r: "6.5" }],
+          ["path", { d: "M16 16L20 20" }],
+        ],
+        shield: [
+          [
+            "path",
+            {
+              d: "M12 3L19 6V11.5C19 16 16 19.6 12 21C8 19.6 5 16 5 11.5V6L12 3Z",
+            },
+          ],
+        ],
+        bolt: [["path", { d: "M13 3L5 14H12L11 21L19 10H12L13 3Z" }]],
+        settings: [
+          ["circle", { cx: "12", cy: "12", r: "3" }],
+          [
+            "path",
+            {
+              d: "M19.4 15A1.65 1.65 0 0 0 19.73 16.82L19.79 16.88A2 2 0 1 1 16.96 19.71L16.9 19.65A1.65 1.65 0 0 0 15.08 19.32A1.65 1.65 0 0 0 14.08 20.83V21A2 2 0 1 1 10.08 21V20.91A1.65 1.65 0 0 0 9 19.4A1.65 1.65 0 0 0 7.18 19.73L7.12 19.79A2 2 0 1 1 4.29 16.96L4.35 16.9A1.65 1.65 0 0 0 4.68 15.08A1.65 1.65 0 0 0 3.17 14.08H3A2 2 0 1 1 3 10.08H3.09A1.65 1.65 0 0 0 4.6 9A1.65 1.65 0 0 0 4.27 7.18L4.21 7.12A2 2 0 1 1 7.04 4.29L7.1 4.35A1.65 1.65 0 0 0 8.92 4.68H9A1.65 1.65 0 0 0 10 3.17V3A2 2 0 1 1 14 3V3.09A1.65 1.65 0 0 0 15 4.6A1.65 1.65 0 0 0 16.82 4.27L16.88 4.21A2 2 0 1 1 19.71 7.04L19.65 7.1A1.65 1.65 0 0 0 19.32 8.92V9A1.65 1.65 0 0 0 20.83 10H21A2 2 0 1 1 21 14H20.91A1.65 1.65 0 0 0 19.4 15Z",
             },
           ],
         ],
@@ -1829,11 +2102,11 @@
 
       const selectedAgent = () => {
         const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        if (cardState.selectedAgentActorId === "another-me") {
+          return list.find((a) => a.isAnotherMe) || null;
+        }
         return (
-          list.find((a) => a.actorId === cardState.selectedAgentActorId) ||
-          list.find((a) => a.isAnotherMe) ||
-          list[0] ||
-          null
+          list.find((a) => a.actorId === cardState.selectedAgentActorId) || null
         );
       };
 
@@ -1842,8 +2115,131 @@
         return list.find((a) => a.isLocal && !a.blockedByAirgap) || null;
       };
 
+      const isAgentsCatalogLoading = () =>
+        cardState.agentsLoaded === false &&
+        cardState.connected !== false &&
+        cardState.signedIn !== false;
+
+      const isAgentsCatalogLoaded = () => {
+        if (typeof cardState.agentsLoaded === "boolean") {
+          return cardState.agentsLoaded;
+        }
+        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        return list.length > 0;
+      };
+
+      const resolveEffectiveTarget = (overrideTargetId) => {
+        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const loadingCatalog = isAgentsCatalogLoading();
+        const rawOverride =
+          overrideTargetId !== undefined
+            ? overrideTargetId
+            : draftOverride?.targetAgentActorId;
+        const targetId =
+          typeof rawOverride === "string" ? rawOverride.trim() : "";
+        if (targetId) {
+          const found =
+            targetId === "another-me"
+              ? list.find((a) => a.isAnotherMe) || null
+              : list.find((a) => a.actorId === targetId) || null;
+          return {
+            agent: found,
+            actorId: found?.actorId || targetId,
+            missingOverride: !loadingCatalog && !found,
+            missingTarget: !loadingCatalog && !found,
+            loadingCatalog,
+          };
+        }
+        const selectedId =
+          typeof cardState.selectedAgentActorId === "string"
+            ? cardState.selectedAgentActorId.trim()
+            : "";
+        const fallback = selectedAgent();
+        const catalogLoaded = isAgentsCatalogLoaded();
+        const missingSelected = Boolean(
+          catalogLoaded &&
+          !fallback &&
+          cardState.connected !== false &&
+          cardState.signedIn !== false &&
+          (selectedId || list.length === 0),
+        );
+        return {
+          agent: fallback,
+          actorId: fallback?.actorId || selectedId,
+          missingOverride: false,
+          missingTarget: missingSelected,
+          loadingCatalog,
+        };
+      };
+
+      const resolveEffectiveSubmitPlan = (options = {}) => {
+        const preserveDraft = Boolean(options.preserveDraft);
+        const overrideTargetId =
+          options.targetAgentActorId !== undefined
+            ? options.targetAgentActorId
+            : preserveDraft
+              ? ""
+              : draftOverride?.targetAgentActorId;
+        const requestedEffort =
+          options.reasoningEffort !== undefined
+            ? options.reasoningEffort
+            : preserveDraft
+              ? undefined
+              : draftOverride?.reasoningEffort;
+        const effectiveEffort = requestedEffort ?? cardState.reasoningEffort;
+        const target = resolveEffectiveTarget(overrideTargetId);
+        const willSwitchAgent = Boolean(
+          cardState.sideChatId &&
+          cardState.sideChatAgentActorId &&
+          target.actorId &&
+          target.actorId !== cardState.sideChatAgentActorId,
+        );
+        const willSwitchEffort = Boolean(
+          cardState.sideChatId &&
+          requestedEffort !== undefined &&
+          cardState.sideChatReasoningEffort &&
+          effectiveEffort !== cardState.sideChatReasoningEffort,
+        );
+        const willStartNewSideChat =
+          !cardState.sideChatId || willSwitchAgent || willSwitchEffort;
+        const willIncludeCapture =
+          willStartNewSideChat || Boolean(cardState.pendingTurnCapture);
+        const blockedByPrivacy = Boolean(
+          cardState.capture?.privacyExclusionPolicy === "block_all" &&
+          willIncludeCapture,
+        );
+        const blockedByAirgap = Boolean(
+          (cardState.airgapEnabled &&
+            (!target.agent ||
+              target.agent.blockedByAirgap ||
+              !target.agent.isLocal)) ||
+          target.agent?.blockedByAirgap,
+        );
+        return {
+          target,
+          requestedEffort,
+          effectiveEffort,
+          willSwitchAgent,
+          willSwitchEffort,
+          willStartNewSideChat,
+          willIncludeCapture,
+          blockedByPrivacy,
+          blockedByAirgap,
+        };
+      };
+
       const privacyDescriptor = () => {
-        const agent = selectedAgent();
+        const { agent, missingOverride, missingTarget, loadingCatalog } =
+          resolveEffectiveTarget();
+        if (loadingCatalog) {
+          return { tone: "muted", label: t("agentsLoadingLabel") };
+        }
+        if (missingOverride) {
+          return { tone: "danger", label: t("draftTargetAgentUnavailable") };
+        }
+        if (missingTarget) {
+          return { tone: "danger", label: t("agentUnavailableLabel") };
+        }
         if (cardState.airgapEnabled) {
           if (!agent || agent.blockedByAirgap || !agent.isLocal) {
             return { tone: "danger", label: t("privacyBlockedAirgap") };
@@ -1862,20 +2258,65 @@
         return { tone: "warn", label: t("privacyCloud") };
       };
 
-      const canSubmitPrompt = () => {
-        const agent = selectedAgent();
+      const canSubmitPrompt = (options = {}) => {
         if (submitting || isTranscribing) return false;
         if (cardState.signedIn === false || cardState.connected === false) {
           return false;
         }
-        if (
-          cardState.airgapEnabled &&
-          (!agent || agent.blockedByAirgap || !agent.isLocal)
-        ) {
+        const plan = resolveEffectiveSubmitPlan(options);
+        if (plan.target.loadingCatalog) return false;
+        if (plan.target.missingOverride || plan.target.missingTarget) {
           return false;
         }
-        if (agent?.blockedByAirgap) return false;
+        if (plan.blockedByPrivacy) return false;
+        if (plan.blockedByAirgap) return false;
         return true;
+      };
+
+      const cloneOverride = (ov) =>
+        ov && (ov.targetAgentActorId || ov.reasoningEffort)
+          ? {
+              ...(ov.targetAgentActorId
+                ? { targetAgentActorId: ov.targetAgentActorId }
+                : {}),
+              ...(ov.reasoningEffort
+                ? { reasoningEffort: ov.reasoningEffort }
+                : {}),
+            }
+          : null;
+
+      const mutateDraftText = (nextText, opts = {}) => {
+        const prevText = promptInput.value;
+        const prevOverride = cloneOverride(draftOverride);
+        if (!opts.alreadyAssigned) {
+          promptInput.value = nextText;
+        }
+        draftRevision += 1;
+        if (opts.fromFill) {
+          if (prevText.trim().length > 0 || prevOverride !== null) {
+            draftUndoSnapshot = {
+              text: prevText,
+              override: prevOverride,
+            };
+          } else {
+            draftUndoSnapshot = null;
+          }
+          draftOverride = cloneOverride(opts.nextOverride);
+        } else if (opts.fromUndo) {
+          draftOverride = cloneOverride(opts.nextOverride);
+          draftUndoSnapshot = null;
+        } else if (opts.clearAfterSubmit) {
+          draftOverride = null;
+          draftUndoSnapshot = null;
+        } else {
+          // Any direct user edit (typing, paste, voice transcript) invalidates
+          // the previous fill undo snapshot so clicking Undo can never erase
+          // newly entered text.
+          draftUndoSnapshot = null;
+          if (promptInput.value.trim().length === 0) {
+            draftOverride = null;
+          }
+        }
       };
 
       const showToast = (message) => {
@@ -2249,10 +2690,14 @@
       };
 
       const toggleVoiceRecording = async () => {
-        if (!cardState.voiceAvailable || isTranscribing) return;
+        if (!cardState.voiceAvailable || isTranscribing || isStartingVoice) {
+          return;
+        }
         if (!isRecording) {
           localError = null;
           localErrorMicAction = false;
+          isStartingVoice = true;
+          pushInteractionState();
           try {
             const media = navigator.mediaDevices?.getUserMedia;
             if (typeof media !== "function") {
@@ -2322,6 +2767,9 @@
             }
             renderMicButton();
             renderGuardBanner();
+          } finally {
+            isStartingVoice = false;
+            pushInteractionState();
           }
           return;
         }
@@ -2333,11 +2781,13 @@
         cleanupAudioCapture();
         if (chunks.length === 0) {
           renderMicButton();
+          pushInteractionState();
           return;
         }
 
         isTranscribing = true;
         renderMicButton();
+        pushInteractionState();
         try {
           const audioWavBase64 = encodeWavPcm16Mono(chunks, rate);
           const result = await api()?.transcribeWav?.({
@@ -2354,8 +2804,14 @@
                   : "";
           if (transcript.trim()) {
             const sep = promptInput.value.trim() ? " " : "";
-            promptInput.value = `${promptInput.value}${sep}${transcript.trim()}`;
+            mutateDraftText(`${promptInput.value}${sep}${transcript.trim()}`, {
+              fromUserEdit: true,
+            });
             syncTextareaHeight();
+            renderDraftMetaBar();
+            renderAgentIdentity();
+            renderTopStrip();
+            renderGuardBanner();
             updateSendEnabled();
             promptInput.focus();
           } else if (result && result.ok === false) {
@@ -2375,7 +2831,18 @@
           isTranscribing = false;
           renderMicButton();
           renderGuardBanner();
+          pushInteractionState();
         }
+      };
+
+      const localizeProtectedLabel = (rawLabel, capture) => {
+        if (capture?.privacyExclusionPolicy === "block_all") {
+          return t("protectedContentLabel");
+        }
+        if (capture?.isSecure) {
+          return t("protectedFieldLabel");
+        }
+        return String(rawLabel || "").trim();
       };
 
       // ── Context Inspector & Top Strip ──
@@ -2383,7 +2850,10 @@
         if (!capture) return t("contextEmptyTarget");
         const app = capture.appName || "";
         const target =
-          capture.label || capture.windowTitle || capture.role || "";
+          localizeProtectedLabel(capture.label, capture) ||
+          capture.windowTitle ||
+          capture.role ||
+          "";
         if (app && target && target !== app) return `${app} · ${target}`;
         return app || target || t("contextEmptyTarget");
       };
@@ -2467,11 +2937,13 @@
           const reasonLabel =
             reason === "text_only_model"
               ? t("screenshotLockedTextOnly")
-              : reason === "capture_failed"
-                ? t("screenshotCaptureFailed")
-                : reason === "permission_denied"
-                  ? t("screenshotPermissionNeeded")
-                  : reason || t("screenshotPermissionNeeded");
+              : reason === "privacy_exclusion"
+                ? t("screenshotLockedExclusion")
+                : reason === "capture_failed"
+                  ? t("screenshotCaptureFailed")
+                  : reason === "permission_denied"
+                    ? t("screenshotPermissionNeeded")
+                    : reason || t("screenshotPermissionNeeded");
           textSpan.textContent = cardState.screenRecordingRelaunchRequired
             ? t("screenshotRelaunchNeeded")
             : reasonLabel;
@@ -2560,10 +3032,14 @@
         }
         stripContextLabel.textContent = buildContextSummaryText(cap);
 
-        const agent = selectedAgent();
+        const agent = resolveEffectiveTarget().agent;
         const textOnly = agent?.supportsVision === false;
         const isSecure = Boolean(cap?.isSecure);
-        const screenshotLockedOff = textOnly || isSecure;
+        const isExclusionBlocked =
+          cap?.privacyExclusionPolicy === "no_screenshot" ||
+          cap?.privacyExclusionPolicy === "block_all" ||
+          cap?.screenshotUnavailableReason === "privacy_exclusion";
+        const screenshotLockedOff = textOnly || isSecure || isExclusionBlocked;
         const screenshotOn =
           !screenshotLockedOff && Boolean(cardState.includeScreenshot);
         btnToggleScreenshot.disabled = screenshotLockedOff;
@@ -2574,9 +3050,21 @@
         btnToggleScreenshot.textContent = `${t("toggleScreenshot")} ${screenshotOn ? "✓" : "×"}`;
         btnToggleScreenshot.title = isSecure
           ? t("screenshotLockedSecure")
-          : textOnly
-            ? t("screenshotLockedTextOnly")
-            : t("actionToggleScreenshot");
+          : isExclusionBlocked
+            ? t("screenshotLockedExclusion")
+            : textOnly
+              ? t("screenshotLockedTextOnly")
+              : t("actionToggleScreenshot");
+
+        const pinned = cardState.pinned !== false;
+        const pinLabel = pinned ? t("unpinWindow") : t("pinOnTop");
+        for (const pinBtn of [btnComposerPin, btnChatPin]) {
+          if (!pinBtn) continue;
+          pinBtn.dataset.pinned = pinned ? "true" : "false";
+          pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+          pinBtn.title = pinLabel;
+          pinBtn.setAttribute("aria-label", pinLabel);
+        }
 
         const contextOn = Boolean(cardState.includeSurrounding);
         btnToggleContext.setAttribute(
@@ -2594,7 +3082,7 @@
 
       const renderGuardBanner = () => {
         guardBanner.textContent = "";
-        const agent = selectedAgent();
+        const plan = resolveEffectiveSubmitPlan();
 
         if (cardState.signedIn === false) {
           guardBanner.hidden = false;
@@ -2618,11 +3106,28 @@
           return;
         }
 
-        if (
-          (cardState.airgapEnabled &&
-            (!agent || agent.blockedByAirgap || !agent.isLocal)) ||
-          agent?.blockedByAirgap
-        ) {
+        if (plan.blockedByPrivacy) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("privacyExclusionBlockedBanner");
+          return;
+        }
+
+        if (plan.target.missingOverride) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("draftTargetAgentUnavailable");
+          return;
+        }
+
+        if (plan.target.missingTarget) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("agentUnavailableLabel");
+          return;
+        }
+
+        if (plan.blockedByAirgap) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
           const local = availableLocalAgent();
@@ -2639,6 +3144,8 @@
               name: local.displayName,
             });
             btn.addEventListener("click", () => {
+              draftOverride = null;
+              draftUndoSnapshot = null;
               api()?.selectAgent?.(local.actorId);
             });
             guardBanner.appendChild(btn);
@@ -2646,12 +3153,26 @@
           return;
         }
 
-        const stateErr =
+        const stateErrCode =
+          cardState.error &&
+          typeof cardState.error === "object" &&
+          typeof cardState.error.code === "string"
+            ? cardState.error.code
+            : "";
+        const stateErrMsg =
           typeof cardState.error === "string"
             ? cardState.error
             : cardState.error && typeof cardState.error === "object"
               ? cardState.error.message || cardState.error.code || ""
               : "";
+        const stateErr =
+          stateErrCode || stateErrMsg
+            ? resolveStructuredErrorText(
+                stateErrCode,
+                stateErrMsg,
+                "submitFailed",
+              )
+            : "";
         const errText = localError || stateErr;
         if (errText) {
           guardBanner.hidden = false;
@@ -2676,9 +3197,22 @@
       };
 
       const renderAgentIdentity = () => {
-        const agent = selectedAgent();
-        const name = agent?.displayName || t("agentLabel");
-        const initial = name.trim().charAt(0).toUpperCase() || "A";
+        const { agent, missingTarget, loadingCatalog } =
+          resolveEffectiveTarget();
+        const name = loadingCatalog
+          ? t("agentsLoadingLabel")
+          : agent
+            ? agent.displayName
+            : missingTarget
+              ? t("agentUnavailableLabel")
+              : t("agentLabel");
+        const initial = loadingCatalog
+          ? "…"
+          : agent
+            ? name.trim().charAt(0).toUpperCase() || "A"
+            : missingTarget
+              ? "!"
+              : "A";
         composerAgentAvatar.textContent = initial;
         chatAgentAvatar.textContent = initial;
         chatAgentName.textContent = name;
@@ -2689,26 +3223,421 @@
         chatPrivacyBadge.title = privacy.label;
       };
 
+      const BUILT_IN_ACTION_I18N = {
+        explain: {
+          label: "quickActionExplain",
+          prompt: "quickActionExplainPrompt",
+          icon: "sparkles",
+        },
+        summarize: {
+          label: "quickActionSummarize",
+          prompt: "quickActionSummarizePrompt",
+          icon: "list",
+        },
+        translate: {
+          label: "quickActionTranslate",
+          prompt: "quickActionTranslatePrompt",
+          icon: "translate",
+        },
+        fix: {
+          label: "quickActionFix",
+          prompt: "quickActionFixPrompt",
+          icon: "wrench",
+        },
+        copy_capture: {
+          label: "quickActionCopyCapture",
+          icon: "copy",
+        },
+        save_note: {
+          label: "quickActionSaveNote",
+          icon: "note",
+        },
+      };
+
+      const FALLBACK_QUICK_ACTIONS = [
+        {
+          id: "explain",
+          kind: "prompt",
+          label: "",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+        {
+          id: "summarize",
+          kind: "prompt",
+          label: "",
+          icon: "list",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+        {
+          id: "translate",
+          kind: "prompt",
+          label: "",
+          icon: "translate",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+        {
+          id: "fix",
+          kind: "prompt",
+          label: "",
+          icon: "wrench",
+          enabled: true,
+          builtIn: true,
+          prompt: "",
+          submitMode: "send",
+        },
+      ];
+
+      const resolveQuickActionLabel = (action) => {
+        const custom = String(action.label || "").trim();
+        if (custom) return custom;
+        const meta = BUILT_IN_ACTION_I18N[action.id];
+        return meta?.label ? t(meta.label) : action.id;
+      };
+
+      const resolveQuickActionPrompt = (action) => {
+        const custom = String(action.prompt || "").trim();
+        if (custom) return custom;
+        const meta = BUILT_IN_ACTION_I18N[action.id];
+        return meta?.prompt ? t(meta.prompt) : "";
+      };
+
+      const resolveLocalActionErrorText = (res) => {
+        const code = res?.errorCode;
+        if (code === "PRIVACY_BLOCKED") return t("localActionPrivacyBlocked");
+        if (code === "NO_COPYABLE_CONTENT") return t("localActionNoCopyable");
+        if (code === "NO_CAPTURE") return t("localActionNoCapture");
+        if (code === "COPY_FAILED") return t("localActionCopyFailed");
+        if (code === "NOTE_UNAVAILABLE") return t("localActionNoteUnavailable");
+        if (code === "NOTE_IN_FLIGHT") return t("localActionNoteBusy");
+        if (code === "NOTE_SAVE_FAILED") return t("localActionNoteSaveFailed");
+        if (typeof res?.error === "string" && res.error.trim()) {
+          return res.error.trim();
+        }
+        return t("localActionFailed");
+      };
+
+      const resolveStructuredErrorText = (
+        code,
+        fallbackMessage,
+        defaultKey,
+      ) => {
+        if (code === "PRIVACY_EXCLUSION_BLOCKED") {
+          return t("privacyExclusionBlockedBanner");
+        }
+        if (code === "AIRGAP_CLOUD_BLOCKED") {
+          return t("airgapBlockedBanner");
+        }
+        if (code === "AGENT_UNAVAILABLE") {
+          return t("draftTargetAgentUnavailable");
+        }
+        if (code === "NO_CAPTURE") {
+          return t("localActionNoCapture");
+        }
+        if (typeof fallbackMessage === "string" && fallbackMessage.trim()) {
+          return fallbackMessage.trim();
+        }
+        return t(defaultKey);
+      };
+
+      const resolveSubmitErrorText = (res) => {
+        const resCode =
+          res && typeof res === "object" && typeof res.code === "string"
+            ? res.code
+            : "";
+        const stateCode =
+          cardState.error &&
+          typeof cardState.error === "object" &&
+          typeof cardState.error.code === "string"
+            ? cardState.error.code
+            : "";
+        const errMsg =
+          typeof res?.error === "string"
+            ? res.error.trim()
+            : res?.error && typeof res.error === "object"
+              ? String(res.error.message || res.error.code || "").trim()
+              : "";
+        return resolveStructuredErrorText(
+          resCode || stateCode,
+          errMsg,
+          "submitFailed",
+        );
+      };
+
+      const renderDraftMetaBar = () => {
+        if (!draftMetaBar) return;
+        const hasOverride = Boolean(
+          draftOverride &&
+          (draftOverride.targetAgentActorId || draftOverride.reasoningEffort),
+        );
+        const hasUndo = draftUndoSnapshot !== null;
+        draftMetaBar.hidden = !hasOverride && !hasUndo;
+        if (draftMetaBar.hidden) return;
+        draftMetaBar.textContent = "";
+
+        if (hasOverride) {
+          const pill = document.createElement("span");
+          pill.className = "draft-meta-pill";
+          pill.dataset.draftOverride = "true";
+          const parts = [];
+          if (draftOverride.targetAgentActorId) {
+            const resolved = resolveEffectiveTarget(
+              draftOverride.targetAgentActorId,
+            );
+            if (resolved.agent) {
+              parts.push(resolved.agent.displayName);
+            } else if (resolved.loadingCatalog) {
+              parts.push(t("agentsLoadingLabel"));
+            } else {
+              pill.dataset.tone = "danger";
+              parts.push(t("agentUnavailableLabel"));
+            }
+          }
+          if (draftOverride.reasoningEffort) {
+            const effortKey =
+              draftOverride.reasoningEffort === "low"
+                ? "draftOverrideEffortLow"
+                : draftOverride.reasoningEffort === "medium"
+                  ? "draftOverrideEffortMedium"
+                  : draftOverride.reasoningEffort === "high"
+                    ? "draftOverrideEffortHigh"
+                    : "draftOverrideEffortDefault";
+            parts.push(t(effortKey));
+          }
+          const labelSpan = document.createElement("span");
+          labelSpan.textContent = parts.join(" · ");
+          pill.appendChild(labelSpan);
+
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "draft-meta-btn";
+          clearBtn.id = "btn-clear-draft-override";
+          clearBtn.setAttribute("aria-label", t("draftOverrideClear"));
+          clearBtn.title = t("draftOverrideClear");
+          clearBtn.textContent = "×";
+          clearBtn.addEventListener("click", () => {
+            draftOverride = null;
+            renderDraftMetaBar();
+            renderTopStrip();
+            renderAgentIdentity();
+            renderGuardBanner();
+            updateSendEnabled();
+            scheduleResize();
+          });
+          pill.appendChild(clearBtn);
+          draftMetaBar.appendChild(pill);
+        }
+
+        if (hasUndo) {
+          const undoBtn = document.createElement("button");
+          undoBtn.type = "button";
+          undoBtn.className = "draft-meta-pill draft-meta-btn";
+          undoBtn.id = "btn-undo-draft-fill";
+          undoBtn.textContent = t("undoDraftFill");
+          undoBtn.addEventListener("click", () => {
+            if (draftUndoSnapshot === null) return;
+            const snap = draftUndoSnapshot;
+            mutateDraftText(snap.text, {
+              fromUndo: true,
+              nextOverride: snap.override,
+            });
+            syncTextareaHeight();
+            renderDraftMetaBar();
+            renderTopStrip();
+            renderAgentIdentity();
+            renderGuardBanner();
+            updateSendEnabled();
+            pushInteractionState();
+            promptInput.focus();
+            scheduleResize();
+          });
+          draftMetaBar.appendChild(undoBtn);
+        }
+      };
+
+      const runLocalQuickAction = async (kind) => {
+        if (kind === "local_note" && localNoteInFlight) return;
+        localError = null;
+        localErrorMicAction = false;
+        if (kind === "local_note") {
+          localNoteInFlight = true;
+          renderQuickActions();
+        }
+        try {
+          const res = await api()?.runLocalAction?.({ kind });
+          if (res && res.ok) {
+            if (kind === "local_copy") {
+              showToast(
+                res.copiedKind === "image"
+                  ? t("copiedCaptureImage")
+                  : t("copiedCaptureText"),
+              );
+            } else {
+              showToast(t("savedToPocketNote"));
+            }
+          } else {
+            localError = resolveLocalActionErrorText(res);
+            renderGuardBanner();
+            scheduleResize();
+          }
+        } catch {
+          localError = t("localActionFailed");
+          renderGuardBanner();
+          scheduleResize();
+        } finally {
+          if (kind === "local_note") {
+            localNoteInFlight = false;
+            renderQuickActions();
+          }
+        }
+      };
+
       const renderQuickActions = () => {
         const showChips = cardState.stage !== "chat";
-        quickActions.hidden = !showChips;
-        if (!showChips) return;
+        const configured = Array.isArray(cardState.quickActions)
+          ? cardState.quickActions.filter((a) => a && a.enabled !== false)
+          : FALLBACK_QUICK_ACTIONS;
+        quickActions.hidden = !showChips || configured.length === 0;
+        if (quickActions.hidden) return;
         quickActions.textContent = "";
-        const disabled = !canSubmitPrompt();
-        const actions = [
-          ["quickActionExplain", "quickActionExplainPrompt"],
-          ["quickActionSummarize", "quickActionSummarizePrompt"],
-          ["quickActionTranslate", "quickActionTranslatePrompt"],
-          ["quickActionFix", "quickActionFixPrompt"],
-        ];
-        for (const [labelKey, promptKey] of actions) {
+        const promptDisabled = !canSubmitPrompt();
+        const cap = cardState.capture;
+        const isCompact = Boolean(cardState.compactMode);
+
+        for (const action of configured) {
+          const isLocalCopy = action.kind === "local_copy";
+          const isLocalNote = action.kind === "local_note";
+          const isLocalTool = isLocalCopy || isLocalNote;
+          const labelText = resolveQuickActionLabel(action);
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "quick-chip";
-          chip.textContent = t(labelKey);
-          chip.disabled = disabled;
+          chip.dataset.actionId = action.id;
+          if (isLocalTool) chip.dataset.local = "true";
+          chip.title = labelText;
+          chip.setAttribute("aria-label", labelText);
+
+          if (isLocalCopy) {
+            const hasCopyable = Boolean(
+              cap &&
+              !cap.isSecure &&
+              cap.privacyExclusionPolicy !== "block_all" &&
+              ((cap.selectedText || cap.text || "").trim() ||
+                (cap.screenshotDataUrl &&
+                  cap.privacyExclusionPolicy !== "no_screenshot")),
+            );
+            chip.disabled = !hasCopyable;
+          } else if (isLocalNote) {
+            chip.disabled =
+              localNoteInFlight ||
+              !cap ||
+              Boolean(cap.isSecure) ||
+              cap.privacyExclusionPolicy === "block_all" ||
+              cardState.signedIn === false ||
+              cardState.connected === false;
+          } else {
+            chip.disabled =
+              action.submitMode === "fill"
+                ? false
+                : !canSubmitPrompt({
+                    preserveDraft: true,
+                    ...(action.targetAgentActorId
+                      ? { targetAgentActorId: action.targetAgentActorId }
+                      : {}),
+                    ...(action.reasoningEffort
+                      ? { reasoningEffort: action.reasoningEffort }
+                      : {}),
+                  });
+          }
+
+          if (isCompact || isLocalTool || action.icon) {
+            const iconName =
+              action.icon ||
+              BUILT_IN_ACTION_I18N[action.id]?.icon ||
+              "sparkles";
+            chip.appendChild(createIcon(iconName, 12));
+          }
+          const span = document.createElement("span");
+          span.className = "quick-chip-label";
+          span.textContent = labelText;
+          chip.appendChild(span);
+
           chip.addEventListener("click", () => {
-            void submitPromptText(t(promptKey));
+            if (isLocalCopy) {
+              void runLocalQuickAction("local_copy");
+              return;
+            }
+            if (isLocalNote) {
+              void runLocalQuickAction("local_note");
+              return;
+            }
+            const promptText = resolveQuickActionPrompt(action);
+            if (!promptText) return;
+            if (action.submitMode === "fill") {
+              const existing = promptInput.value;
+              let nextValue = promptText;
+              let nextCursor = null;
+              if (existing.trim().length > 0) {
+                const start = promptInput.selectionStart;
+                const end = promptInput.selectionEnd;
+                const hasSelectionRange =
+                  document.activeElement === promptInput &&
+                  typeof start === "number" &&
+                  typeof end === "number";
+                if (hasSelectionRange) {
+                  nextValue = `${existing.slice(0, start)}${promptText}${existing.slice(end)}`;
+                  nextCursor = start + promptText.length;
+                } else {
+                  nextValue = `${existing}\n${promptText}`;
+                }
+              }
+              const nextOverride =
+                action.targetAgentActorId || action.reasoningEffort
+                  ? {
+                      ...(action.targetAgentActorId
+                        ? { targetAgentActorId: action.targetAgentActorId }
+                        : {}),
+                      ...(action.reasoningEffort
+                        ? { reasoningEffort: action.reasoningEffort }
+                        : {}),
+                    }
+                  : null;
+              mutateDraftText(nextValue, {
+                fromFill: true,
+                nextOverride,
+              });
+              if (nextCursor !== null) {
+                promptInput.setSelectionRange?.(nextCursor, nextCursor);
+              }
+              syncTextareaHeight();
+              renderDraftMetaBar();
+              renderTopStrip();
+              renderAgentIdentity();
+              renderGuardBanner();
+              updateSendEnabled();
+              pushInteractionState();
+              promptInput.focus();
+              scheduleResize();
+              return;
+            }
+            void submitPromptText(promptText, {
+              preserveDraft: true,
+              ...(action.targetAgentActorId
+                ? { targetAgentActorId: action.targetAgentActorId }
+                : {}),
+              ...(action.reasoningEffort
+                ? { reasoningEffort: action.reasoningEffort }
+                : {}),
+            });
           });
           quickActions.appendChild(chip);
         }
@@ -3071,6 +4000,7 @@
           });
           item.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            draftOverride = null;
             closePopovers();
             api()?.selectAgent?.(agent.actorId);
           });
@@ -3084,8 +4014,13 @@
           "aria-expanded",
           morePopoverOpen ? "true" : "false",
         );
+        btnComposerMore?.setAttribute(
+          "aria-expanded",
+          morePopoverOpen ? "true" : "false",
+        );
         if (!morePopoverOpen) return;
 
+        morePopover.style.top = cardState.stage === "chat" ? "48px" : "38px";
         morePopover.textContent = "";
         const items = [
           {
@@ -3105,7 +4040,9 @@
             checked: Boolean(cardState.includeScreenshot),
             disabled:
               selectedAgent()?.supportsVision === false ||
-              Boolean(cardState.capture?.isSecure),
+              Boolean(cardState.capture?.isSecure) ||
+              cardState.capture?.privacyExclusionPolicy === "no_screenshot" ||
+              cardState.capture?.privacyExclusionPolicy === "block_all",
             run: () =>
               api()?.toggleOption?.({
                 includeScreenshot: !cardState.includeScreenshot,
@@ -3119,9 +4056,22 @@
                 includeSurrounding: !cardState.includeSurrounding,
               }),
           },
+          { separator: true },
+          {
+            label: t("actionOpenSettings"),
+            icon: "settings",
+            run: () => api()?.openSettings?.(),
+          },
         ];
 
         for (const entry of items) {
+          if (entry.separator) {
+            const sep = document.createElement("div");
+            sep.className = "popover-sep";
+            sep.setAttribute("role", "separator");
+            morePopover.appendChild(sep);
+            continue;
+          }
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "popover-item";
@@ -3132,6 +4082,8 @@
           btn.appendChild(span);
           if (entry.checked) {
             btn.appendChild(createIcon("check", 14));
+          } else if (entry.icon) {
+            btn.appendChild(createIcon(entry.icon, 13));
           }
           btn.addEventListener("click", (ev) => {
             ev.stopPropagation();
@@ -3142,11 +4094,32 @@
         }
       };
 
+      const readCurrentInteractionState = () => ({
+        hasDraft: promptInput.value.trim().length > 0,
+        popoverOpen: Boolean(
+          inspectorOpen || agentPopoverOpen || morePopoverOpen,
+        ),
+        recording: Boolean(isRecording || isStartingVoice || isTranscribing),
+        hovered: isHovered,
+        focused: isWindowFocused,
+      });
+
+      const pushInteractionState = () => {
+        const fn = api()?.setInteractionState;
+        if (typeof fn !== "function") return;
+        const state = readCurrentInteractionState();
+        const key = `${state.hasDraft ? 1 : 0}${state.popoverOpen ? 1 : 0}${state.recording ? 1 : 0}${state.hovered ? 1 : 0}${state.focused ? 1 : 0}`;
+        if (key === lastInteractionKey) return;
+        lastInteractionKey = key;
+        fn(state);
+      };
+
       const closePopovers = () => {
         agentPopoverOpen = false;
         morePopoverOpen = false;
         renderAgentPopover();
         renderMorePopover();
+        pushInteractionState();
         scheduleResize();
       };
 
@@ -3163,17 +4136,32 @@
 
       const computeDesiredSize = () => {
         if (cardState.stage === "chat") {
-          return { width: CHAT_WIDTH, height: CHAT_HEIGHT };
+          return null;
         }
+        const isCompact = Boolean(cardState.compactMode);
+        const minHeight = isCompact
+          ? MIN_COMPACT_BAR_HEIGHT
+          : MIN_COMPOSER_HEIGHT;
+        const quickActionsHeight = quickActions.hidden
+          ? 0
+          : Math.min(
+              isCompact ? 88 : 112,
+              quickActions.scrollHeight || (isCompact ? 26 : 32),
+            );
+        const draftMetaHeight =
+          draftMetaBar && !draftMetaBar.hidden
+            ? draftMetaBar.offsetHeight || 24
+            : 0;
         const measured =
-          (contextStrip.offsetHeight || 36) +
+          (contextStrip.offsetHeight || (isCompact ? 28 : 36)) +
           (contextInspector.hidden
             ? 0
             : Math.min(256, contextInspector.scrollHeight || 180)) +
           (guardBanner.hidden ? 0 : guardBanner.offsetHeight || 36) +
           (promptInput.offsetHeight || 28) +
-          (quickActions.hidden ? 0 : 32) +
-          28;
+          draftMetaHeight +
+          quickActionsHeight +
+          (isCompact ? 18 : 28);
         const popoverTop =
           Number.parseInt(agentPopover.style.top || "80", 10) || 80;
         const popoverMaxHeight =
@@ -3182,10 +4170,12 @@
           ? popoverTop +
             Math.min(popoverMaxHeight, agentPopover.scrollHeight || 168) +
             12
-          : MIN_COMPOSER_HEIGHT;
+          : morePopoverOpen
+            ? 230
+            : minHeight;
         const height = Math.min(
           MAX_COMPOSER_HEIGHT,
-          Math.max(popoverBottom, Math.round(measured)),
+          Math.max(minHeight, popoverBottom, Math.round(measured)),
         );
         return { width: COMPOSER_WIDTH, height };
       };
@@ -3195,7 +4185,9 @@
         if (typeof resizeFn !== "function") return;
         const apply = () => {
           resizeRaf = 0;
-          const { width, height } = computeDesiredSize();
+          const desired = computeDesiredSize();
+          if (!desired) return;
+          const { width, height } = desired;
           if (
             width !== lastResizeWidth ||
             Math.abs(height - lastResizeHeight) >= 2
@@ -3217,6 +4209,8 @@
         applySurfaceAndTheme();
         const isChat = cardState.stage === "chat";
         panelEl.dataset.stage = isChat ? "chat" : "composer";
+        panelEl.dataset.compact =
+          !isChat && cardState.compactMode ? "true" : "false";
 
         contextStrip.hidden = isChat;
         chatHeader.hidden = !isChat;
@@ -3232,18 +4226,29 @@
         renderGuardBanner();
         renderChatStream();
         renderActivityRow();
+        renderDraftMetaBar();
         renderQuickActions();
         renderMicButton();
         renderAgentPopover();
         renderMorePopover();
         syncTextareaHeight();
         updateSendEnabled();
+        pushInteractionState();
         scheduleResize();
       };
 
-      const submitPromptText = async (rawText) => {
+      const submitPromptText = async (rawText, options = {}) => {
         const prompt = String(rawText || "").trim();
-        if (!prompt || !canSubmitPrompt()) return;
+        if (!prompt || !canSubmitPrompt(options)) return;
+        const preserveDraft = Boolean(options.preserveDraft);
+        const sentRevision = draftRevision;
+        const sentInputValue = promptInput.value;
+        const effectiveTargetAgent =
+          options.targetAgentActorId ??
+          (!preserveDraft ? draftOverride?.targetAgentActorId : undefined);
+        const effectiveEffort =
+          options.reasoningEffort ??
+          (!preserveDraft ? draftOverride?.reasoningEffort : undefined);
         closePopovers();
         inspectorOpen = false;
         localError = null;
@@ -3251,19 +4256,22 @@
         submitting = true;
         updateSendEnabled();
         try {
-          const result = await api()?.submit?.({ prompt });
+          const payload = {
+            prompt,
+            ...(effectiveTargetAgent
+              ? { targetAgentActorId: effectiveTargetAgent }
+              : {}),
+            ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+          };
+          const result = await api()?.submit?.(payload);
           if (result && result.ok === false) {
-            const errMsg =
-              typeof result.error === "string"
-                ? result.error.trim()
-                : result.error && typeof result.error === "object"
-                  ? String(
-                      result.error.message || result.error.code || "",
-                    ).trim()
-                  : "";
-            localError = errMsg || t("submitFailed");
-          } else {
-            promptInput.value = "";
+            localError = resolveSubmitErrorText(result);
+          } else if (
+            !preserveDraft &&
+            draftRevision === sentRevision &&
+            promptInput.value === sentInputValue
+          ) {
+            mutateDraftText("", { clearAfterSubmit: true });
             syncTextareaHeight();
           }
         } catch {
@@ -3277,7 +4285,10 @@
 
       // Static chrome icons
       btnOpenMain.appendChild(createIcon("external", 12));
+      btnComposerPin?.appendChild(createIcon("pin", 13));
+      btnComposerMore?.appendChild(createIcon("more", 14));
       btnComposerClose.appendChild(createIcon("close", 14));
+      btnChatPin?.appendChild(createIcon("pin", 13));
       btnChatClose.appendChild(createIcon("close", 14));
       btnMore.appendChild(createIcon("more", 15));
       btnSend.appendChild(createIcon("send", 15));
@@ -3299,8 +4310,29 @@
         closePopovers();
         inspectorOpen = !inspectorOpen;
         renderContextInspector();
+        pushInteractionState();
         scheduleResize();
       });
+
+      const handlePinToggle = () => {
+        const nextPinned = cardState.pinned === false;
+        cardState = { ...cardState, pinned: nextPinned };
+        renderTopStrip();
+        void api()?.setPinned?.(nextPinned);
+      };
+      btnComposerPin?.addEventListener("click", handlePinToggle);
+      btnChatPin?.addEventListener("click", handlePinToggle);
+
+      const toggleMorePopover = (ev) => {
+        ev.stopPropagation();
+        agentPopoverOpen = false;
+        morePopoverOpen = !morePopoverOpen;
+        renderAgentPopover();
+        renderMorePopover();
+        pushInteractionState();
+        scheduleResize();
+      };
+      btnComposerMore?.addEventListener("click", toggleMorePopover);
 
       btnToggleScreenshot.addEventListener("click", () => {
         if (btnToggleScreenshot.disabled) return;
@@ -3357,19 +4389,14 @@
         agentFocusIdx = currentIdx >= 0 ? currentIdx : 0;
         renderAgentPopover();
         renderMorePopover();
+        pushInteractionState();
         scheduleResize();
       };
 
       btnComposerAgent.addEventListener("click", toggleAgentPopover);
       btnChatAgent.addEventListener("click", toggleAgentPopover);
 
-      btnMore.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        agentPopoverOpen = false;
-        morePopoverOpen = !morePopoverOpen;
-        renderAgentPopover();
-        renderMorePopover();
-      });
+      btnMore.addEventListener("click", toggleMorePopover);
 
       document.addEventListener("click", (ev) => {
         if (
@@ -3383,15 +4410,42 @@
         if (
           morePopoverOpen &&
           !morePopover.contains(ev.target) &&
-          !btnMore.contains(ev.target)
+          !btnMore.contains(ev.target) &&
+          !btnComposerMore?.contains(ev.target)
         ) {
           closePopovers();
         }
       });
 
+      panelEl.addEventListener("pointerenter", () => {
+        isHovered = true;
+        pushInteractionState();
+      });
+      panelEl.addEventListener("pointerleave", () => {
+        isHovered = false;
+        pushInteractionState();
+      });
+      window.addEventListener("focus", () => {
+        isWindowFocused = true;
+        pushInteractionState();
+      });
+      window.addEventListener("blur", () => {
+        isWindowFocused = false;
+        pushInteractionState();
+      });
+
       promptInput.addEventListener("input", () => {
+        mutateDraftText(promptInput.value, {
+          fromUserEdit: true,
+          alreadyAssigned: true,
+        });
+        renderDraftMetaBar();
+        renderTopStrip();
+        renderAgentIdentity();
+        renderGuardBanner();
         syncTextareaHeight();
         updateSendEnabled();
+        pushInteractionState();
         scheduleResize();
       });
 
@@ -3410,6 +4464,7 @@
           if (inspectorOpen) {
             inspectorOpen = false;
             renderContextInspector();
+            pushInteractionState();
             scheduleResize();
             promptInput.focus();
             return;
@@ -3472,6 +4527,7 @@
           if (count > 0 && event.key === "Enter") {
             event.preventDefault();
             const picked = cardState.agents[agentFocusIdx];
+            draftOverride = null;
             closePopovers();
             if (picked) api()?.selectAgent?.(picked.actorId);
             promptInput.focus();
@@ -3499,8 +4555,18 @@
         const prevStage = cardState.stage;
         const prevSideChatId = cardState.sideChatId;
         const prevCaptureId = cardState.capture?.captureId ?? null;
+        const prevPrivacyVersion = lastPrivacyRulesVersion;
         cardState = { ...cardState, ...next };
         const nextCaptureId = cardState.capture?.captureId ?? null;
+        const nextPrivacyVersion =
+          typeof cardState.privacyRulesVersion === "number"
+            ? cardState.privacyRulesVersion
+            : prevPrivacyVersion;
+        if (nextPrivacyVersion !== prevPrivacyVersion) {
+          lastPrivacyRulesVersion = nextPrivacyVersion;
+          cachedSummaryMedia.clear();
+          lastRenderedStreamKey = "";
+        }
         if (
           cardState.stage === "composer" ||
           cardState.stage === "idle" ||
@@ -3515,6 +4581,16 @@
           cardState.stage !== prevStage ||
           cardState.sideChatId !== prevSideChatId ||
           nextCaptureId !== prevCaptureId;
+        if (cardState.stage === "idle") {
+          mutateDraftText("", { clearAfterSubmit: true });
+        } else if (
+          sessionChanged &&
+          nextCaptureId !== prevCaptureId &&
+          promptInput.value.trim().length === 0
+        ) {
+          draftOverride = null;
+          draftUndoSnapshot = null;
+        }
         if (
           sessionChanged ||
           cardState.stage === "idle" ||
@@ -3559,6 +4635,7 @@
 
       api()?.onState?.(applyState);
       api()?.onLanguageChanged?.(applyLanguagePayload);
+      api()?.onQueryInteractionState?.(readCurrentInteractionState);
       applySurfaceAndTheme();
       renderAll();
       void api()

@@ -1450,4 +1450,56 @@ describe("QuickNoteModule", () => {
     expect(win5.close).not.toHaveBeenCalled();
     await host5.stop("quit");
   });
+
+  it("Round 3 P1-4: savePocketNote aborts before PUT when beforeWrite rejects after GET", async () => {
+    let putCount = 0;
+    let blocked = false;
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      if (
+        (!init?.method || init.method === "GET") &&
+        url.pathname === `/v0/tenants/${TENANT}/me/pocket-notes`
+      ) {
+        // Flip privacy rule while GET is completing
+        blocked = true;
+        return new Response(
+          JSON.stringify({ today: "2026-12-21", items: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (init?.method === "PUT") {
+        putCount += 1;
+        return new Response(
+          JSON.stringify({ date: "2026-12-21", updated_at: "u1" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const mod = new QuickNoteModule({
+      preload: "/preload/quick-note.cjs",
+      sessionCookie: vi.fn(async () => COOKIE),
+      openInMainWindow: vi.fn(),
+      fetcher,
+    });
+    const host = testHost(
+      [stubModule("Config"), language, mod],
+      { serverUrl: SERVER, tenantId: TENANT, computerId: "computer-1" },
+      new EventBus(),
+    );
+    await host.start();
+
+    const res = await mod.savePocketNote("Secret capture body", {
+      beforeWrite: () =>
+        blocked
+          ? { allow: false, message: "Blocked by privacy" }
+          : { allow: true },
+    });
+    expect(res).toEqual({ ok: false, message: "Blocked by privacy" });
+    expect(putCount).toBe(0);
+
+    await host.stop("quit");
+  });
 });

@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
 
-import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
+import {
+  AIRGAP_ERROR_CODE,
+  AirgapBlockedError,
+  isAirgapPermittedUrl,
+} from "@linger/service-kit/airgap";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type {
   PointChatActivityKind,
   PointChatAgentOption,
   PointChatEnvelopeV1,
+  PointChatReasoningEffort,
   PointChatTurnMessage,
 } from "../../shared/point-chat.js";
 import { parseSse } from "../imessage-teamhub.js";
@@ -43,6 +48,9 @@ type LocalModelsView = Schemas["LocalModelsView"];
 type MessageAttachmentUpload = Schemas["MessageAttachmentUpload"];
 type MessageCreateRequest = Schemas["MessageCreateRequest"];
 type MessagePage = Schemas["MessagePage"];
+type PocketNote = Schemas["PocketNote"];
+type PocketNotePage = Schemas["PocketNotePage"];
+type PocketNoteUpdateRequest = Schemas["PocketNoteUpdateRequest"];
 type Room = Schemas["Room"];
 type RoomEventPage = Schemas["RoomEventPage"];
 type RoomRunStatus = Schemas["RoomRunStatus"];
@@ -99,7 +107,202 @@ export interface PointChatActiveRunInfo {
 export interface PointChatWatchSnapshot {
   readonly messages: readonly PointChatTurnMessage[];
   readonly activeRun: PointChatActiveRunInfo | null;
+  readonly activeRunKnown?: boolean;
   readonly error: { readonly code: string; readonly message: string } | null;
+}
+
+const SOFT_DEGRADABLE_UPLOAD_HTTP_STATUSES = new Set([
+  400, 408, 413, 415, 422, 429,
+]);
+
+function isSoftDegradableUploadHttpStatus(status: number): boolean {
+  return (
+    SOFT_DEGRADABLE_UPLOAD_HTTP_STATUSES.has(status) ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function isSecurityErrorCode(code: unknown): boolean {
+  if (typeof code !== "string") return false;
+  const upper = code.trim().toUpperCase();
+  if (!upper) return false;
+  return (
+    upper === AIRGAP_ERROR_CODE ||
+    upper.startsWith("AIRGAP_") ||
+    upper.startsWith("PRIVACY_") ||
+    upper.startsWith("AUTH_") ||
+    upper.startsWith("SESSION_") ||
+    upper.startsWith("POLICY_") ||
+    upper === "FORBIDDEN" ||
+    upper === "UNAUTHORIZED"
+  );
+}
+
+const MAX_ERROR_CAUSE_DEPTH = 8;
+
+function inspectErrorSecurityChain(error: unknown): {
+  readonly securityBlocked: boolean;
+  readonly truncated: boolean;
+} {
+  const visited = new Set<unknown>();
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
+    { value: error, depth: 0 },
+  ];
+  let truncated = false;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const val = current.value;
+    if (val === null || val === undefined) continue;
+    if (current.depth > MAX_ERROR_CAUSE_DEPTH) {
+      truncated = true;
+      continue;
+    }
+    if (typeof val === "object") {
+      if (visited.has(val)) continue;
+      visited.add(val);
+    }
+    if (val instanceof AirgapBlockedError) {
+      return { securityBlocked: true, truncated };
+    }
+    if (val instanceof Error && val.name === "AirgapBlockedError") {
+      return { securityBlocked: true, truncated };
+    }
+    if (typeof val === "object") {
+      try {
+        const rec = val as Record<string, unknown>;
+        if (isSecurityErrorCode(rec.code)) {
+          return { securityBlocked: true, truncated };
+        }
+        if (
+          typeof rec.error === "object" &&
+          rec.error !== null &&
+          isSecurityErrorCode((rec.error as Record<string, unknown>).code)
+        ) {
+          return { securityBlocked: true, truncated };
+        }
+        if ("cause" in rec && rec.cause !== undefined) {
+          stack.push({ value: rec.cause, depth: current.depth + 1 });
+        }
+        if (Array.isArray(rec.errors)) {
+          for (const child of rec.errors) {
+            stack.push({ value: child, depth: current.depth + 1 });
+          }
+        }
+      } catch {
+        truncated = true;
+      }
+    }
+  }
+  return { securityBlocked: false, truncated };
+}
+
+function isAirgapOrSecurityError(error: unknown): boolean {
+  return inspectErrorSecurityChain(error).securityBlocked;
+}
+
+function isSoftDegradableUploadTransportError(error: unknown): boolean {
+  const chain = inspectErrorSecurityChain(error);
+  // Fail-closed whenever any node in the cause chain is a security/Air-Gap
+  // error OR traversal hits the depth cap before reaching the end of the chain.
+  if (chain.securityBlocked || chain.truncated) return false;
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return false;
+  }
+  // Whitelist ONLY standard Fetch API network TypeErrors and timeout/abort errors
+  // with a completely verified non-security cause chain.
+  if (error instanceof TypeError) return true;
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function inspectNonOkUploadResponse(res: Response): Promise<{
+  readonly abortTurn: boolean;
+  readonly code: string;
+  readonly error: string;
+}> {
+  if (res.status === 401) {
+    return {
+      abortTurn: true,
+      code: "SESSION_EXPIRED",
+      error: "Your LingerX session expired. Sign in again.",
+    };
+  }
+  if (res.status === 403) {
+    return {
+      abortTurn: true,
+      code: "ATTACHMENT_UPLOAD_FORBIDDEN",
+      error: "Screenshot upload was denied (403).",
+    };
+  }
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch (readErr) {
+    const airgapBlocked = isAirgapOrSecurityError(readErr);
+    return {
+      abortTurn: true,
+      code: airgapBlocked
+        ? "AIRGAP_CLOUD_BLOCKED"
+        : "ATTACHMENT_UPLOAD_ABORTED",
+      error: airgapBlocked
+        ? "Blocked by Air-Gapped Mode."
+        : "Could not read upload error response.",
+    };
+  }
+  if (rawText.trim()) {
+    try {
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const topCode = parsed?.code;
+      const nestedError =
+        typeof parsed?.error === "object" && parsed.error !== null
+          ? (parsed.error as Record<string, unknown>)
+          : undefined;
+      const nestedCode = nestedError?.code;
+      const matchedCode = isSecurityErrorCode(topCode)
+        ? String(topCode)
+        : isSecurityErrorCode(nestedCode)
+          ? String(nestedCode)
+          : undefined;
+      if (matchedCode) {
+        const upper = matchedCode.trim().toUpperCase();
+        const message =
+          typeof nestedError?.message === "string" && nestedError.message.trim()
+            ? nestedError.message.trim()
+            : typeof parsed?.message === "string" && parsed.message.trim()
+              ? parsed.message.trim()
+              : `Screenshot upload blocked (${matchedCode}).`;
+        return {
+          abortTurn: true,
+          code:
+            upper === AIRGAP_ERROR_CODE || upper.startsWith("AIRGAP_")
+              ? "AIRGAP_CLOUD_BLOCKED"
+              : upper,
+          error: message,
+        };
+      }
+    } catch {
+      // Non-JSON error body on a whitelisted upload failure status (e.g. proxy
+      // 502 HTML or plain text 413) falls through to the HTTP status whitelist.
+    }
+  }
+  if (!isSoftDegradableUploadHttpStatus(res.status)) {
+    return {
+      abortTurn: true,
+      code: "ATTACHMENT_UPLOAD_FAILED",
+      error: `Screenshot upload failed (${res.status}).`,
+    };
+  }
+  return {
+    abortTurn: false,
+    code: "ATTACHMENT_UPLOAD_FAILED",
+    error: `Screenshot upload failed (${res.status}).`,
+  };
 }
 
 export interface PointChatAttachmentPayload {
@@ -143,6 +346,7 @@ type AuthOutcome =
 
 interface CachedAgentsEntry {
   readonly key: string;
+  readonly version: number;
   readonly expiresAt: number;
   readonly context: PointChatAgentsContext;
 }
@@ -154,6 +358,7 @@ export class PointChatService {
   readonly #uuid: () => string;
   readonly #pollIntervalMs: number;
   readonly #agentCacheTtlMs: number;
+  #agentsCacheVersion = 0;
   #agentsCache: CachedAgentsEntry | undefined;
   readonly #directRoomCache = new Map<string, string>();
 
@@ -167,6 +372,7 @@ export class PointChatService {
   }
 
   invalidateCache(): void {
+    this.#agentsCacheVersion += 1;
     this.#agentsCache = undefined;
     this.#directRoomCache.clear();
   }
@@ -176,7 +382,24 @@ export class PointChatService {
   }
 
   async #resolveAuth(): Promise<AuthOutcome> {
-    const { serverUrl, tenantId } = this.#options.resolveConfig();
+    let serverUrl: string | undefined;
+    let tenantId: string | undefined;
+    try {
+      const cfg = this.#options.resolveConfig();
+      serverUrl = cfg.serverUrl;
+      tenantId = cfg.tenantId;
+    } catch (error) {
+      this.#options.log?.warn("point_chat.resolve_config_failed", {
+        error: String(error),
+      });
+      return {
+        ok: false,
+        connected: false,
+        signedIn: false,
+        code: "NOT_CONNECTED",
+        message: "Connect this computer to LingerX first.",
+      };
+    }
     if (!serverUrl || !tenantId) {
       return {
         ok: false,
@@ -195,7 +418,21 @@ export class PointChatService {
         message: "Air-Gapped Mode blocks remote servers.",
       };
     }
-    const cookie = await this.#options.sessionCookie(serverUrl);
+    let cookie: string | undefined;
+    try {
+      cookie = await this.#options.sessionCookie(serverUrl);
+    } catch (error) {
+      this.#options.log?.warn("point_chat.session_cookie_failed", {
+        error: String(error),
+      });
+      return {
+        ok: false,
+        connected: true,
+        signedIn: false,
+        code: "AUTH_FAILED",
+        message: "Could not read your LingerX session credentials.",
+      };
+    }
     if (!cookie) {
       return {
         ok: false,
@@ -222,7 +459,7 @@ export class PointChatService {
   ): Promise<Response> {
     const url = new URL(pathname, auth.serverUrl);
     if (this.#isAirgapEnabled() && !isAirgapPermittedUrl(url.toString())) {
-      throw new Error("Blocked by Air-Gapped Mode");
+      throw new AirgapBlockedError();
     }
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -254,6 +491,7 @@ export class PointChatService {
   async resolveAgents(
     options: { readonly forceRefresh?: boolean } = {},
   ): Promise<PointChatAgentsContext> {
+    const requestVersion = this.#agentsCacheVersion;
     const airgapEnabled = this.#isAirgapEnabled();
     const authResult = await this.#resolveAuth();
     if (!authResult.ok) {
@@ -271,6 +509,7 @@ export class PointChatService {
       !options.forceRefresh &&
       this.#agentsCache &&
       this.#agentsCache.key === cacheKey &&
+      this.#agentsCache.version === requestVersion &&
       this.#agentsCache.expiresAt > this.#now()
     ) {
       return this.#agentsCache.context;
@@ -300,12 +539,23 @@ export class PointChatService {
         };
       }
 
+      if (!agentsRes.ok || (airgapEnabled && !computersRes.ok)) {
+        return {
+          connected: true,
+          signedIn: true,
+          airgapEnabled,
+          agents: [],
+          error: {
+            code: "AGENTS_LOAD_FAILED",
+            message: "Could not load available agents.",
+          },
+        };
+      }
+
       const anotherMe = anotherMeRes.ok
         ? ((await anotherMeRes.json()) as Partial<AnotherMe>)
         : undefined;
-      const agentsPage = agentsRes.ok
-        ? ((await agentsRes.json()) as Partial<TenantAgentPage>)
-        : undefined;
+      const agentsPage = (await agentsRes.json()) as Partial<TenantAgentPage>;
       const computersPage = computersRes.ok
         ? ((await computersRes.json()) as Partial<LocalComputerPage>)
         : undefined;
@@ -371,21 +621,39 @@ export class PointChatService {
         ...(anotherMe?.room_id ? { anotherMeRoomId: anotherMe.room_id } : {}),
         agents,
       };
-      this.#agentsCache = {
-        key: cacheKey,
-        expiresAt: this.#now() + this.#agentCacheTtlMs,
-        context,
-      };
+      let configStillMatches = false;
+      try {
+        const latestCfg = this.#options.resolveConfig();
+        const latestKey = `${latestCfg.serverUrl ?? ""}|${latestCfg.tenantId ?? ""}|${this.#isAirgapEnabled() ? "1" : "0"}`;
+        configStillMatches = latestKey === cacheKey;
+      } catch {
+        configStillMatches = false;
+      }
+      if (this.#agentsCacheVersion === requestVersion && configStillMatches) {
+        this.#agentsCache = {
+          key: cacheKey,
+          version: requestVersion,
+          expiresAt: this.#now() + this.#agentCacheTtlMs,
+          context,
+        };
+      }
       return context;
     } catch (error) {
       this.#options.log?.warn("point_chat.resolve_agents_failed", {
         error: String(error),
       });
+      const canFallbackToCache =
+        !options.forceRefresh &&
+        !airgapEnabled &&
+        this.#agentsCache !== undefined &&
+        this.#agentsCache.key === cacheKey &&
+        this.#agentsCache.version === requestVersion &&
+        this.#agentsCache.expiresAt > this.#now();
       return {
         connected: true,
         signedIn: true,
         airgapEnabled,
-        agents: this.#agentsCache?.context.agents ?? [],
+        agents: canFallbackToCache ? this.#agentsCache!.context.agents : [],
         error: {
           code: "AGENTS_LOAD_FAILED",
           message: "Could not load available agents.",
@@ -394,7 +662,91 @@ export class PointChatService {
     }
   }
 
-  async resolveParentRoomId(actorId: string): Promise<
+  #resolveExecutionTarget(
+    context: PointChatAgentsContext,
+    requestedActorId: string,
+  ): {
+    readonly resolvedActorId: string;
+    readonly selectedAgent: PointChatAgentOption | undefined;
+  } {
+    const trimmed = requestedActorId.trim();
+    if (!trimmed) {
+      return { resolvedActorId: "", selectedAgent: undefined };
+    }
+    if (trimmed === "another-me") {
+      if (context.anotherMeActorId) {
+        const selectedAgent = context.agents.find(
+          (a) => a.actorId === context.anotherMeActorId,
+        );
+        return {
+          resolvedActorId: selectedAgent ? context.anotherMeActorId : "",
+          selectedAgent,
+        };
+      }
+      const selectedAgent = context.agents.find((a) => a.isAnotherMe);
+      return {
+        resolvedActorId: selectedAgent?.actorId ?? "",
+        selectedAgent,
+      };
+    }
+    const selectedAgent = context.agents.find((a) => a.actorId === trimmed);
+    return {
+      resolvedActorId: selectedAgent ? selectedAgent.actorId : "",
+      selectedAgent,
+    };
+  }
+
+  async #verifyLiveAirgapBeforeWrite(params: {
+    readonly resolvedActorId: string;
+    readonly initialAgent: PointChatAgentOption;
+  }): Promise<
+    | { readonly allow: true; readonly selectedAgent: PointChatAgentOption }
+    | { readonly allow: false; readonly code: string; readonly error: string }
+  > {
+    if (!this.#isAirgapEnabled()) {
+      return { allow: true, selectedAgent: params.initialAgent };
+    }
+    // Always fetch a fresh catalog before EVERY Air-Gap write (createSideChat,
+    // uploadAttachment, postMessage) and fail closed on any refresh error.
+    const freshContext = await this.resolveAgents({ forceRefresh: true });
+    if (!freshContext.connected || !freshContext.signedIn) {
+      return {
+        allow: false,
+        code: freshContext.error?.code ?? "NOT_SIGNED_IN",
+        error: freshContext.error?.message ?? "Sign in to LingerX first.",
+      };
+    }
+    if (freshContext.error) {
+      return {
+        allow: false,
+        code: "AIRGAP_CLOUD_BLOCKED",
+        error:
+          "Air-Gapped Mode could not verify that the selected Agent is still local.",
+      };
+    }
+    const freshTarget = this.#resolveExecutionTarget(
+      freshContext,
+      params.resolvedActorId,
+    );
+    if (
+      !freshTarget.selectedAgent ||
+      freshTarget.selectedAgent.blockedByAirgap ||
+      !freshTarget.selectedAgent.isLocal
+    ) {
+      return {
+        allow: false,
+        code: "AIRGAP_CLOUD_BLOCKED",
+        error:
+          "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
+      };
+    }
+    return { allow: true, selectedAgent: freshTarget.selectedAgent };
+  }
+
+  async resolveParentRoomId(
+    actorId: string,
+    preResolvedContext?: PointChatAgentsContext,
+  ): Promise<
     | {
         readonly ok: true;
         readonly roomId: string;
@@ -402,138 +754,323 @@ export class PointChatService {
       }
     | { readonly ok: false; readonly code: string; readonly error: string }
   > {
-    const authResult = await this.#resolveAuth();
-    if (!authResult.ok) {
-      return { ok: false, code: authResult.code, error: authResult.message };
-    }
-    const { auth } = authResult;
-    const context = await this.resolveAgents();
-    const resolvedActorId =
-      actorId === "another-me"
-        ? (context.anotherMeActorId ?? context.agents[0]?.actorId ?? "")
-        : actorId;
-    if (!resolvedActorId) {
-      return {
-        ok: false,
-        code: "AGENT_UNAVAILABLE",
-        error: "No agent is available for Point & Chat.",
-      };
-    }
+    try {
+      const authResult = await this.#resolveAuth();
+      if (!authResult.ok) {
+        return { ok: false, code: authResult.code, error: authResult.message };
+      }
+      const { auth } = authResult;
+      const context = preResolvedContext ?? (await this.resolveAgents());
+      const { resolvedActorId, selectedAgent } = this.#resolveExecutionTarget(
+        context,
+        actorId,
+      );
+      if (!resolvedActorId) {
+        return {
+          ok: false,
+          code: "AGENT_UNAVAILABLE",
+          error: "No agent is available for Point & Chat.",
+        };
+      }
 
-    if (
-      resolvedActorId === context.anotherMeActorId &&
-      context.anotherMeRoomId
-    ) {
-      return {
-        ok: true,
-        roomId: context.anotherMeRoomId,
-        resolvedActorId,
-      };
-    }
+      if (
+        resolvedActorId === context.anotherMeActorId &&
+        context.anotherMeRoomId
+      ) {
+        return {
+          ok: true,
+          roomId: context.anotherMeRoomId,
+          resolvedActorId,
+        };
+      }
 
-    const cacheKey = `${auth.tenantId}:${resolvedActorId}`;
-    const cachedRoomId = this.#directRoomCache.get(cacheKey);
-    if (cachedRoomId) {
-      return { ok: true, roomId: cachedRoomId, resolvedActorId };
-    }
+      const cacheKey = `${auth.tenantId}:${resolvedActorId}`;
+      const cachedRoomId = this.#directRoomCache.get(cacheKey);
+      if (cachedRoomId) {
+        return { ok: true, roomId: cachedRoomId, resolvedActorId };
+      }
 
-    const res = await this.#request(
-      auth,
-      `/v0/tenants/${encodeURIComponent(auth.tenantId)}/direct-rooms`,
-      {
-        method: "POST",
-        body: { peer_actor_id: resolvedActorId },
-      },
-    );
-    if (res.status === 401) {
-      return {
-        ok: false,
-        code: "SESSION_EXPIRED",
-        error: "Your LingerX session expired. Sign in again.",
-      };
-    }
-    if (!res.ok) {
+      if (this.#isAirgapEnabled() && selectedAgent) {
+        const airgapCheck = await this.#verifyLiveAirgapBeforeWrite({
+          resolvedActorId,
+          initialAgent: selectedAgent,
+        });
+        if (!airgapCheck.allow) {
+          return {
+            ok: false,
+            code: airgapCheck.code,
+            error: airgapCheck.error,
+          };
+        }
+      }
+
+      const res = await this.#request(
+        auth,
+        `/v0/tenants/${encodeURIComponent(auth.tenantId)}/direct-rooms`,
+        {
+          method: "POST",
+          body: { peer_actor_id: resolvedActorId },
+        },
+      );
+      if (res.status === 401) {
+        return {
+          ok: false,
+          code: "SESSION_EXPIRED",
+          error: "Your LingerX session expired. Sign in again.",
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          code: "DIRECT_ROOM_FAILED",
+          error: `Failed to open direct room (${res.status}).`,
+        };
+      }
+      const room = (await res.json()) as Partial<Room>;
+      if (!room.id) {
+        return {
+          ok: false,
+          code: "DIRECT_ROOM_INVALID",
+          error: "TeamHub returned an invalid direct room.",
+        };
+      }
+      this.#directRoomCache.set(cacheKey, room.id);
+      return { ok: true, roomId: room.id, resolvedActorId };
+    } catch (error) {
+      this.#options.log?.warn("point_chat.resolve_parent_room_failed", {
+        error: String(error),
+      });
       return {
         ok: false,
         code: "DIRECT_ROOM_FAILED",
-        error: `Failed to open direct room (${res.status}).`,
+        error: "Failed to open direct room.",
       };
     }
-    const room = (await res.json()) as Partial<Room>;
-    if (!room.id) {
-      return {
-        ok: false,
-        code: "DIRECT_ROOM_INVALID",
-        error: "TeamHub returned an invalid direct room.",
-      };
-    }
-    this.#directRoomCache.set(cacheKey, room.id);
-    return { ok: true, roomId: room.id, resolvedActorId };
   }
 
   async uploadAttachment(
     sideChatId: string,
     attachment: PointChatAttachmentPayload,
+    beforeUpload?: () =>
+      | Promise<
+          | { readonly allow: true }
+          | {
+              readonly allow: false;
+              readonly code: string;
+              readonly error: string;
+            }
+        >
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        },
   ): Promise<
     | { readonly ok: true; readonly uploadId: string }
-    | { readonly ok: false; readonly code: string; readonly error: string }
+    | {
+        readonly ok: false;
+        readonly code: string;
+        readonly error: string;
+        readonly abortTurn?: boolean;
+      }
   > {
-    const authResult = await this.#resolveAuth();
-    if (!authResult.ok) {
-      return { ok: false, code: authResult.code, error: authResult.message };
+    // Phase 1: Complete ALL pre-upload security, auth, config, catalog,
+    // privacy, and Air-Gap checks before entering upload transport. Any
+    // failure or exception here MUST hard-abort the turn (abortTurn: true).
+    let auth: ResolvedAuth;
+    let uploadUrl: URL;
+    try {
+      const authResult = await this.#resolveAuth();
+      if (!authResult.ok) {
+        return {
+          ok: false,
+          code: authResult.code,
+          error: authResult.message,
+          abortTurn: true,
+        };
+      }
+      auth = authResult.auth;
+      if (beforeUpload) {
+        const verdict = await beforeUpload();
+        if (!verdict.allow) {
+          return {
+            ok: false,
+            code: verdict.code,
+            error: verdict.error,
+            abortTurn: true,
+          };
+        }
+      }
+      uploadUrl = new URL(
+        `/v0/rooms/${encodeURIComponent(sideChatId)}/message-attachment-uploads`,
+        auth.serverUrl,
+      );
+      if (
+        this.#isAirgapEnabled() &&
+        !isAirgapPermittedUrl(uploadUrl.toString())
+      ) {
+        return {
+          ok: false,
+          code: "AIRGAP_REMOTE_SERVER",
+          error: "Air-Gapped Mode blocks remote servers.",
+          abortTurn: true,
+        };
+      }
+    } catch (error) {
+      this.#options.log?.warn("point_chat.attachment_precheck_threw", {
+        sideChatId,
+        error: String(error),
+      });
+      let airgapOn: boolean;
+      try {
+        airgapOn = this.#isAirgapEnabled();
+      } catch {
+        airgapOn = true;
+      }
+      return {
+        ok: false,
+        code:
+          airgapOn || isAirgapOrSecurityError(error)
+            ? "AIRGAP_CLOUD_BLOCKED"
+            : "UPLOAD_PRECHECK_FAILED",
+        error:
+          airgapOn || isAirgapOrSecurityError(error)
+            ? "Air-Gapped Mode could not verify local model availability."
+            : "Pre-upload verification failed.",
+        abortTurn: true,
+      };
     }
-    const { auth } = authResult;
-    const formData = new FormData();
-    formData.set("filename", attachment.filename);
-    formData.set("media_type", attachment.mediaType);
-    const copied = new Uint8Array(attachment.bytes.byteLength);
-    copied.set(attachment.bytes);
-    formData.set(
-      "content",
-      new Blob([copied], { type: attachment.mediaType }),
-      attachment.filename,
-    );
 
-    const res = await this.#request(
-      auth,
-      `/v0/rooms/${encodeURIComponent(sideChatId)}/message-attachment-uploads`,
-      {
+    // Phase 2a: Prepare local multipart body OUTSIDE the soft-degrade fetch
+    // catch so any local error (e.g. detached ArrayBuffer TypeError) hard-aborts.
+    let formData: FormData;
+    let idempotencyKey: string;
+    let timeoutSignal: AbortSignal;
+    try {
+      formData = new FormData();
+      formData.set("filename", attachment.filename);
+      formData.set("media_type", attachment.mediaType);
+      const copied = new Uint8Array(attachment.bytes.byteLength);
+      copied.set(attachment.bytes);
+      formData.set(
+        "content",
+        new Blob([copied], { type: attachment.mediaType }),
+        attachment.filename,
+      );
+      idempotencyKey = this.#uuid();
+      timeoutSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    } catch (error) {
+      this.#options.log?.warn("point_chat.attachment_prepare_threw", {
+        sideChatId,
+        error: String(error),
+      });
+      return {
+        ok: false,
+        code: "ATTACHMENT_PREPARE_FAILED",
+        error: "Could not prepare screenshot attachment.",
+        abortTurn: true,
+      };
+    }
+
+    // Phase 2b: Narrow soft-degrade catch strictly around the actual fetch call.
+    // Default to abortTurn: true; ONLY whitelisted fetch transport errors with a
+    // fully verified non-security cause chain may softly degrade to text-only.
+    let res: Response;
+    try {
+      res = await this.#fetch(uploadUrl, {
         method: "POST",
-        formData,
-        headers: { "idempotency-key": this.#uuid() },
-      },
-    );
-    if (res.status === 401) {
+        headers: {
+          accept: "application/json",
+          cookie: auth.cookie,
+          "idempotency-key": idempotencyKey,
+        },
+        redirect: "error",
+        signal: timeoutSignal,
+        body: formData,
+      });
+    } catch (error) {
+      this.#options.log?.warn("point_chat.attachment_upload_threw", {
+        sideChatId,
+        error: String(error),
+      });
+      if (isSoftDegradableUploadTransportError(error)) {
+        return {
+          ok: false,
+          code: "ATTACHMENT_UPLOAD_FAILED",
+          error: "Screenshot upload failed.",
+          abortTurn: false,
+        };
+      }
+      if (isAirgapOrSecurityError(error)) {
+        return {
+          ok: false,
+          code: "AIRGAP_CLOUD_BLOCKED",
+          error: "Blocked by Air-Gapped Mode.",
+          abortTurn: true,
+        };
+      }
       return {
         ok: false,
-        code: "SESSION_EXPIRED",
-        error: "Your LingerX session expired. Sign in again.",
+        code: "ATTACHMENT_UPLOAD_ABORTED",
+        error: "Screenshot upload aborted.",
+        abortTurn: true,
       };
     }
+
     if (!res.ok) {
+      const inspected = await inspectNonOkUploadResponse(res);
       return {
         ok: false,
-        code: "ATTACHMENT_UPLOAD_FAILED",
-        error: `Screenshot upload failed (${res.status}).`,
+        code: inspected.code,
+        error: inspected.error,
+        abortTurn: inspected.abortTurn,
       };
     }
-    const uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
-    if (!uploaded.id) {
+    let uploaded: Partial<MessageAttachmentUpload>;
+    try {
+      uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
+    } catch (readErr) {
+      const airgapBlocked = isAirgapOrSecurityError(readErr);
+      return {
+        ok: false,
+        code: airgapBlocked
+          ? "AIRGAP_CLOUD_BLOCKED"
+          : "ATTACHMENT_UPLOAD_INVALID",
+        error: airgapBlocked
+          ? "Blocked by Air-Gapped Mode."
+          : "Screenshot upload returned an unreadable response.",
+        abortTurn: true,
+      };
+    }
+    if (typeof uploaded?.id !== "string" || !uploaded.id.trim()) {
       return {
         ok: false,
         code: "ATTACHMENT_UPLOAD_INVALID",
         error: "Screenshot upload response lacked an upload ID.",
+        abortTurn: true,
       };
     }
-    return { ok: true, uploadId: uploaded.id };
+    return { ok: true, uploadId: uploaded.id.trim() };
   }
 
   async startSideChatTurn(input: {
     readonly actorId: string;
+    readonly explicitTarget?: boolean;
     readonly prompt: string;
     readonly envelope: PointChatEnvelopeV1;
     readonly attachment?: PointChatAttachmentPayload;
     readonly title?: string;
+    readonly reasoningEffort?: PointChatReasoningEffort;
+    readonly beforeStep?: (
+      step: "create_side_chat" | "upload_attachment" | "post_message",
+    ) =>
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        };
   }): Promise<PointChatStartTurnResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
@@ -543,51 +1080,109 @@ export class PointChatService {
         error: "Enter a question first.",
       };
     }
-    const agentsContext = await this.resolveAgents();
-    if (!agentsContext.connected || !agentsContext.signedIn) {
-      return {
-        ok: false,
-        code: agentsContext.error?.code ?? "NOT_SIGNED_IN",
-        error: agentsContext.error?.message ?? "Sign in to LingerX first.",
-      };
-    }
-    const selectedAgent =
-      input.actorId === "another-me"
-        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
-          agentsContext.agents[0])
-        : agentsContext.agents.find((a) => a.actorId === input.actorId);
-    if (
-      agentsContext.airgapEnabled &&
-      (!selectedAgent || selectedAgent.blockedByAirgap)
-    ) {
-      return {
-        ok: false,
-        code: "AIRGAP_CLOUD_BLOCKED",
-        error:
-          "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
-      };
-    }
-
-    const parentResult = await this.resolveParentRoomId(input.actorId);
-    if (!parentResult.ok) {
-      return { ok: false, code: parentResult.code, error: parentResult.error };
-    }
-    const authResult = await this.#resolveAuth();
-    if (!authResult.ok) {
-      return { ok: false, code: authResult.code, error: authResult.message };
-    }
-    const { auth } = authResult;
 
     try {
+      const liveAirgapAtStart = this.#isAirgapEnabled();
+      const trimmedActorId = input.actorId.trim();
+      const isExplicitTarget =
+        input.explicitTarget === true ||
+        (Boolean(trimmedActorId) && trimmedActorId !== "another-me");
+      const forceFreshCatalog = liveAirgapAtStart || isExplicitTarget;
+      const agentsContext = await this.resolveAgents({
+        forceRefresh: forceFreshCatalog,
+      });
+      if (!agentsContext.connected || !agentsContext.signedIn) {
+        return {
+          ok: false,
+          code: agentsContext.error?.code ?? "NOT_SIGNED_IN",
+          error: agentsContext.error?.message ?? "Sign in to LingerX first.",
+        };
+      }
+      if (agentsContext.error) {
+        const airgapActive =
+          agentsContext.airgapEnabled || this.#isAirgapEnabled();
+        return {
+          ok: false,
+          code: airgapActive ? "AIRGAP_CLOUD_BLOCKED" : "AGENT_UNAVAILABLE",
+          error: airgapActive
+            ? "Air-Gapped Mode could not verify local model availability."
+            : agentsContext.error.message,
+        };
+      }
+      const { resolvedActorId, selectedAgent } = this.#resolveExecutionTarget(
+        agentsContext,
+        input.actorId,
+      );
+      if (
+        (agentsContext.airgapEnabled || this.#isAirgapEnabled()) &&
+        (!resolvedActorId ||
+          !selectedAgent ||
+          selectedAgent.blockedByAirgap ||
+          !selectedAgent.isLocal)
+      ) {
+        return {
+          ok: false,
+          code: "AIRGAP_CLOUD_BLOCKED",
+          error:
+            "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
+        };
+      }
+      if (!resolvedActorId || !selectedAgent) {
+        return {
+          ok: false,
+          code: "AGENT_UNAVAILABLE",
+          error: "The selected Agent is no longer available.",
+        };
+      }
+
+      const parentResult = await this.resolveParentRoomId(
+        resolvedActorId,
+        agentsContext,
+      );
+      if (!parentResult.ok) {
+        return {
+          ok: false,
+          code: parentResult.code,
+          error: parentResult.error,
+        };
+      }
+      const authResult = await this.#resolveAuth();
+      if (!authResult.ok) {
+        return { ok: false, code: authResult.code, error: authResult.message };
+      }
+      const { auth } = authResult;
+
+      const airgapBeforeCreate = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+      });
+      if (!airgapBeforeCreate.allow) {
+        return {
+          ok: false,
+          code: airgapBeforeCreate.code,
+          error: airgapBeforeCreate.error,
+        };
+      }
+      const preCreate = input.beforeStep?.("create_side_chat");
+      if (preCreate && !preCreate.allow) {
+        return { ok: false, code: preCreate.code, error: preCreate.error };
+      }
       // Create an ephemeral standard Side Chat WITHOUT initial_prompt so the
       // screenshot attachment can be uploaded before Turn 1 is posted. Standard
       // Direct Room Side Chats inherit their peer Agent from `parentResult.roomId`
       // and MUST omit `target_agent_actor_id` (TeamHub rejects it on non-/btw).
       const trimmedTitle = input.title?.trim();
+      const effortOverride =
+        input.reasoningEffort && input.reasoningEffort !== "default"
+          ? input.reasoningEffort
+          : undefined;
       const createBody: SideChatCreateRequest = {
         ephemeral: true,
         ...(trimmedTitle
           ? { title: truncateCodePoints(trimmedTitle, 120) }
+          : {}),
+        ...(effortOverride
+          ? { reasoning_effort_override: effortOverride }
           : {}),
       };
       const createRes = await this.#request(
@@ -620,20 +1215,76 @@ export class PointChatService {
 
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
-      if (input.attachment && selectedAgent?.supportsVision !== false) {
+      if (input.attachment && selectedAgent.supportsVision !== false) {
+        const preUpload = input.beforeStep?.("upload_attachment");
+        if (preUpload && !preUpload.allow) {
+          return {
+            ok: false,
+            sideChatId: created.id,
+            parentRoomId: parentResult.roomId,
+            resolvedActorId: parentResult.resolvedActorId,
+            code: preUpload.code,
+            error: preUpload.error,
+          };
+        }
         const uploaded = await this.uploadAttachment(
           created.id,
           input.attachment,
+          async () => {
+            const airgapBeforeUpload = await this.#verifyLiveAirgapBeforeWrite({
+              resolvedActorId,
+              initialAgent: selectedAgent,
+            });
+            if (!airgapBeforeUpload.allow) return airgapBeforeUpload;
+            const postAuthGuard = input.beforeStep?.("upload_attachment");
+            if (postAuthGuard && !postAuthGuard.allow) return postAuthGuard;
+            return { allow: true };
+          },
         );
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
+        } else if (uploaded.abortTurn !== false) {
+          return {
+            ok: false,
+            sideChatId: created.id,
+            parentRoomId: parentResult.roomId,
+            resolvedActorId: parentResult.resolvedActorId,
+            code: uploaded.code,
+            error: uploaded.error,
+          };
         } else {
           this.#options.log?.warn("point_chat.attachment_upload_failed", {
             sideChatId: created.id,
             code: uploaded.code,
           });
         }
+      }
+
+      const airgapBeforePost = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+      });
+      if (!airgapBeforePost.allow) {
+        return {
+          ok: false,
+          sideChatId: created.id,
+          parentRoomId: parentResult.roomId,
+          resolvedActorId: parentResult.resolvedActorId,
+          code: airgapBeforePost.code,
+          error: airgapBeforePost.error,
+        };
+      }
+      const prePost = input.beforeStep?.("post_message");
+      if (prePost && !prePost.allow) {
+        return {
+          ok: false,
+          sideChatId: created.id,
+          parentRoomId: parentResult.roomId,
+          resolvedActorId: parentResult.resolvedActorId,
+          code: prePost.code,
+          error: prePost.error,
+        };
       }
 
       const finalEnvelope: PointChatEnvelopeV1 = {
@@ -679,9 +1330,17 @@ export class PointChatService {
   async sendFollowUpTurn(input: {
     readonly sideChatId: string;
     readonly actorId: string;
+    readonly explicitTarget?: boolean;
     readonly prompt: string;
     readonly envelope?: PointChatEnvelopeV1;
     readonly attachment?: PointChatAttachmentPayload;
+    readonly beforeStep?: (step: "upload_attachment" | "post_message") =>
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        };
   }): Promise<PointChatSendFollowUpResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
@@ -691,47 +1350,106 @@ export class PointChatService {
         error: "Enter a message first.",
       };
     }
-    const agentsContext = await this.resolveAgents();
-    if (!agentsContext.connected || !agentsContext.signedIn) {
-      return {
-        ok: false,
-        code: agentsContext.error?.code ?? "NOT_SIGNED_IN",
-        error: agentsContext.error?.message ?? "Sign in to LingerX first.",
-      };
-    }
-    const selectedAgent =
-      input.actorId === "another-me"
-        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
-          agentsContext.agents[0])
-        : agentsContext.agents.find((a) => a.actorId === input.actorId);
-    if (
-      agentsContext.airgapEnabled &&
-      (!selectedAgent || selectedAgent.blockedByAirgap)
-    ) {
-      return {
-        ok: false,
-        code: "AIRGAP_CLOUD_BLOCKED",
-        error:
-          "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
-      };
-    }
-    const authResult = await this.#resolveAuth();
-    if (!authResult.ok) {
-      return { ok: false, code: authResult.code, error: authResult.message };
-    }
-    const { auth } = authResult;
     try {
+      const liveAirgapAtStart = this.#isAirgapEnabled();
+      const trimmedActorId = input.actorId.trim();
+      const isExplicitTarget =
+        input.explicitTarget === true ||
+        (Boolean(trimmedActorId) && trimmedActorId !== "another-me");
+      const forceFreshCatalog = liveAirgapAtStart || isExplicitTarget;
+      const agentsContext = await this.resolveAgents({
+        forceRefresh: forceFreshCatalog,
+      });
+      if (!agentsContext.connected || !agentsContext.signedIn) {
+        return {
+          ok: false,
+          code: agentsContext.error?.code ?? "NOT_SIGNED_IN",
+          error: agentsContext.error?.message ?? "Sign in to LingerX first.",
+        };
+      }
+      if (agentsContext.error) {
+        const airgapActive =
+          agentsContext.airgapEnabled || this.#isAirgapEnabled();
+        return {
+          ok: false,
+          code: airgapActive ? "AIRGAP_CLOUD_BLOCKED" : "AGENT_UNAVAILABLE",
+          error: airgapActive
+            ? "Air-Gapped Mode could not verify local model availability."
+            : agentsContext.error.message,
+        };
+      }
+      const { resolvedActorId, selectedAgent } = this.#resolveExecutionTarget(
+        agentsContext,
+        input.actorId,
+      );
+      if (
+        (agentsContext.airgapEnabled || this.#isAirgapEnabled()) &&
+        (!resolvedActorId ||
+          !selectedAgent ||
+          selectedAgent.blockedByAirgap ||
+          !selectedAgent.isLocal)
+      ) {
+        return {
+          ok: false,
+          code: "AIRGAP_CLOUD_BLOCKED",
+          error:
+            "Air-Gapped Mode blocks cloud agents. Choose a local model agent instead.",
+        };
+      }
+      if (!resolvedActorId || !selectedAgent) {
+        return {
+          ok: false,
+          code: "AGENT_UNAVAILABLE",
+          error: "The selected Agent is no longer available.",
+        };
+      }
+      const authResult = await this.#resolveAuth();
+      if (!authResult.ok) {
+        return { ok: false, code: authResult.code, error: authResult.message };
+      }
+      const { auth } = authResult;
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
-      if (input.attachment && selectedAgent?.supportsVision !== false) {
+      if (input.attachment && selectedAgent.supportsVision !== false) {
+        const preUpload = input.beforeStep?.("upload_attachment");
+        if (preUpload && !preUpload.allow) {
+          return { ok: false, code: preUpload.code, error: preUpload.error };
+        }
         const uploaded = await this.uploadAttachment(
           input.sideChatId,
           input.attachment,
+          async () => {
+            const airgapBeforeUpload = await this.#verifyLiveAirgapBeforeWrite({
+              resolvedActorId,
+              initialAgent: selectedAgent,
+            });
+            if (!airgapBeforeUpload.allow) return airgapBeforeUpload;
+            const postAuthGuard = input.beforeStep?.("upload_attachment");
+            if (postAuthGuard && !postAuthGuard.allow) return postAuthGuard;
+            return { allow: true };
+          },
         );
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
+        } else if (uploaded.abortTurn !== false) {
+          return { ok: false, code: uploaded.code, error: uploaded.error };
         }
+      }
+      const airgapBeforePost = await this.#verifyLiveAirgapBeforeWrite({
+        resolvedActorId,
+        initialAgent: selectedAgent,
+      });
+      if (!airgapBeforePost.allow) {
+        return {
+          ok: false,
+          code: airgapBeforePost.code,
+          error: airgapBeforePost.error,
+        };
+      }
+      const prePost = input.beforeStep?.("post_message");
+      if (prePost && !prePost.allow) {
+        return { ok: false, code: prePost.code, error: prePost.error };
       }
       const rawMessage = input.envelope
         ? formatPointChatTurnBody(
@@ -937,7 +1655,9 @@ export class PointChatService {
 
     const [messagesRes, statusesRes] = await Promise.all([
       this.#request(auth, `/v0/rooms/${encodedRoom}/messages`, { signal }),
-      this.#request(auth, `/v0/rooms/${encodedRoom}/run-statuses`, { signal }),
+      this.#request(auth, `/v0/rooms/${encodedRoom}/run-statuses`, {
+        signal,
+      }).catch(() => null),
     ]);
 
     let messages: PointChatTurnMessage[] = [];
@@ -949,57 +1669,65 @@ export class PointChatService {
     }
 
     let activeRun: PointChatActiveRunInfo | null = null;
+    let activeRunKnown = false;
     let error: { readonly code: string; readonly message: string } | null =
       null;
 
-    if (statusesRes.ok) {
-      const list = (await statusesRes.json()) as Partial<RoomRunStatusList>;
-      const runs = list.items ?? [];
-      const current = runs.find(
-        (run) => !run.replied && run.status === "active",
-      );
-      if (current) {
-        const prevActivity = activityByRun.get(current.run_id) ?? {
-          kind: "thinking" as const,
-          label: current.queued
-            ? "Queued\u2026"
-            : current.visibility_title?.trim() ||
-              ACTIVITY_DEFAULT_LABELS.thinking,
-        };
-        const updatedActivity = await this.#pollRuntimePresentationEvents(
-          auth,
-          sideChatId,
-          current,
-          ordinalByRun,
-          prevActivity,
-          signal,
-        );
-        activityByRun.set(current.run_id, updatedActivity);
-        activeRun = {
-          runId: current.run_id,
-          status: current.queued ? "queued" : "running",
-          activityKind: updatedActivity.kind,
-          activityLabel: updatedActivity.label,
-        };
-      } else {
-        const latest = selectLatestRun(runs);
-        if (
-          latest &&
-          (latest.status === "aborted" || Boolean(latest.failure)) &&
-          latest.failure
-        ) {
-          error = {
-            code: latest.failure.code || "RUN_FAILED",
-            message:
-              latest.failure.detail ||
-              latest.failure.code ||
-              "Agent run failed.",
-          };
+    if (statusesRes && statusesRes.ok) {
+      try {
+        const list = (await statusesRes.json()) as Partial<RoomRunStatusList>;
+        if (Array.isArray(list.items)) {
+          activeRunKnown = true;
+          const runs = list.items;
+          const current = runs.find(
+            (run) => !run.replied && run.status === "active",
+          );
+          if (current) {
+            const prevActivity = activityByRun.get(current.run_id) ?? {
+              kind: "thinking" as const,
+              label: current.queued
+                ? "Queued\u2026"
+                : current.visibility_title?.trim() ||
+                  ACTIVITY_DEFAULT_LABELS.thinking,
+            };
+            const updatedActivity = await this.#pollRuntimePresentationEvents(
+              auth,
+              sideChatId,
+              current,
+              ordinalByRun,
+              prevActivity,
+              signal,
+            );
+            activityByRun.set(current.run_id, updatedActivity);
+            activeRun = {
+              runId: current.run_id,
+              status: current.queued ? "queued" : "running",
+              activityKind: updatedActivity.kind,
+              activityLabel: updatedActivity.label,
+            };
+          } else {
+            const latest = selectLatestRun(runs);
+            if (
+              latest &&
+              (latest.status === "aborted" || Boolean(latest.failure)) &&
+              latest.failure
+            ) {
+              error = {
+                code: latest.failure.code || "RUN_FAILED",
+                message:
+                  latest.failure.detail ||
+                  latest.failure.code ||
+                  "Agent run failed.",
+              };
+            }
+          }
         }
+      } catch {
+        activeRunKnown = false;
       }
     }
 
-    return { messages, activeRun, error };
+    return { messages, activeRun, activeRunKnown, error };
   }
 
   async #pollRuntimePresentationEvents(
@@ -1081,7 +1809,10 @@ export class PointChatService {
         );
         if (snap && !signal.aborted) {
           onUpdate(snap);
-          lastActive = snap.activeRun !== null || isExpectingRun?.() === true;
+          lastActive =
+            snap.activeRunKnown === false ||
+            snap.activeRun !== null ||
+            isExpectingRun?.() === true;
         }
       } catch {
         // Transient network hiccup retried on next SSE event or poll tick.
@@ -1209,5 +1940,158 @@ export class PointChatService {
     };
 
     return streamLoop().finally(cleanup);
+  }
+
+  /**
+   * Fallback Pocket Note persistence when QuickNoteModule is not mounted.
+   * Calls TeamHub's `/v0/tenants/{tenantId}/me/pocket-notes/today` with
+   * optimistic concurrency retries and never fakes success when offline or
+   * unauthenticated.
+   */
+  async appendPocketNote(
+    rawNote: string,
+    beforeWrite?: () =>
+      | { readonly allow: true }
+      | { readonly allow: false; readonly error?: string },
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly tenantId: string;
+        readonly date: string;
+        readonly updatedAt?: string;
+      }
+    | {
+        readonly ok: false;
+        readonly code?: string;
+        readonly error: string;
+      }
+  > {
+    const note = rawNote.trim();
+    if (!note) {
+      return { ok: false, error: "Nothing to save." };
+    }
+    const preAuthCheck = beforeWrite?.();
+    if (preAuthCheck && !preAuthCheck.allow) {
+      return {
+        ok: false,
+        code: "PRIVACY_BLOCKED",
+        error:
+          preAuthCheck.error ||
+          "Protected content is blocked by local privacy guardrails.",
+      };
+    }
+    const authResult = await this.#resolveAuth();
+    if (!authResult.ok) {
+      return { ok: false, error: authResult.message };
+    }
+    const { auth } = authResult;
+    const base = `/v0/tenants/${encodeURIComponent(auth.tenantId)}/me/pocket-notes`;
+    const MAX_RETRIES = 2;
+    const MAX_NOTE_LENGTH = 50_000;
+    try {
+      for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+        const preGetCheck = beforeWrite?.();
+        if (preGetCheck && !preGetCheck.allow) {
+          return {
+            ok: false,
+            code: "PRIVACY_BLOCKED",
+            error:
+              preGetCheck.error ||
+              "Protected content is blocked by local privacy guardrails.",
+          };
+        }
+        const pageRes = await this.#request(auth, base);
+        if (pageRes.status === 401) {
+          return {
+            ok: false,
+            error: "Your LingerX session expired. Sign in again.",
+          };
+        }
+        if (!pageRes.ok) {
+          return { ok: false, error: "Could not read today's Pocket Note." };
+        }
+        const page = (await pageRes.json()) as Partial<PocketNotePage>;
+        if (typeof page.today !== "string" || !Array.isArray(page.items)) {
+          return { ok: false, error: "Could not read today's Pocket Note." };
+        }
+        const todayItem = page.items.find((item) => item.date === page.today);
+        const todayText = todayItem?.text ?? "";
+        const expectedUpdatedAt =
+          !todayItem || todayText === ""
+            ? ""
+            : todayItem.updated_at || undefined;
+        const text = todayText ? `${todayText.trimEnd()}\n\n${note}` : note;
+        if (text.length > MAX_NOTE_LENGTH) {
+          return {
+            ok: false,
+            error: "Today's Pocket Note is too long to append.",
+          };
+        }
+        const prePutCheck = beforeWrite?.();
+        if (prePutCheck && !prePutCheck.allow) {
+          return {
+            ok: false,
+            code: "PRIVACY_BLOCKED",
+            error:
+              prePutCheck.error ||
+              "Protected content is blocked by local privacy guardrails.",
+          };
+        }
+        const updateBody: PocketNoteUpdateRequest = {
+          text,
+          ...(expectedUpdatedAt !== undefined
+            ? { expected_updated_at: expectedUpdatedAt }
+            : {}),
+        };
+        const savedRes = await this.#request(auth, `${base}/today`, {
+          method: "PUT",
+          body: updateBody,
+        });
+        if (savedRes.status === 401) {
+          return {
+            ok: false,
+            error: "Your LingerX session expired. Sign in again.",
+          };
+        }
+        if (savedRes.status === 409) {
+          if (attempt < MAX_RETRIES) continue;
+          return {
+            ok: false,
+            error: "Pocket Note changed concurrently. Try again.",
+          };
+        }
+        if (!savedRes.ok) {
+          return { ok: false, error: "Could not save to Pocket Note." };
+        }
+        let savedDate = page.today;
+        let updatedAt: string | undefined;
+        try {
+          const saved = (await savedRes.json()) as Partial<PocketNote>;
+          if (typeof saved.date === "string" && saved.date) {
+            savedDate = saved.date;
+          }
+          if (typeof saved.updated_at === "string" && saved.updated_at) {
+            updatedAt = saved.updated_at;
+          }
+        } catch {
+          // Responses without JSON body still saved successfully.
+        }
+        return {
+          ok: true,
+          tenantId: auth.tenantId,
+          date: savedDate,
+          ...(updatedAt ? { updatedAt } : {}),
+        };
+      }
+      return {
+        ok: false,
+        error: "Pocket Note changed concurrently. Try again.",
+      };
+    } catch (error) {
+      this.#options.log?.warn("point_chat.pocket_note_failed", {
+        error: String(error),
+      });
+      return { ok: false, error: "Could not save to Pocket Note." };
+    }
   }
 }

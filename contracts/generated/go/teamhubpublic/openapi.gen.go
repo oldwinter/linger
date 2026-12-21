@@ -5425,16 +5425,16 @@ func (e HubSearchResultHub) Valid() bool {
 
 // Defines values for IMChannelBindingRegion.
 const (
-	Feishu IMChannelBindingRegion = "feishu"
-	Lark   IMChannelBindingRegion = "lark"
+	IMChannelBindingRegionFeishu IMChannelBindingRegion = "feishu"
+	IMChannelBindingRegionLark   IMChannelBindingRegion = "lark"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelBindingRegion enum.
 func (e IMChannelBindingRegion) Valid() bool {
 	switch e {
-	case Feishu:
+	case IMChannelBindingRegionFeishu:
 		return true
-	case Lark:
+	case IMChannelBindingRegionLark:
 		return true
 	default:
 		return false
@@ -11754,6 +11754,7 @@ func (e RoomBackgroundTaskStatus) Valid() bool {
 const (
 	RoomChannelDingtalk   RoomChannel = "dingtalk"
 	RoomChannelDiscord    RoomChannel = "discord"
+	RoomChannelFeishu     RoomChannel = "feishu"
 	RoomChannelImessage   RoomChannel = "imessage"
 	RoomChannelMatrix     RoomChannel = "matrix"
 	RoomChannelMattermost RoomChannel = "mattermost"
@@ -11768,6 +11769,8 @@ func (e RoomChannel) Valid() bool {
 	case RoomChannelDingtalk:
 		return true
 	case RoomChannelDiscord:
+		return true
+	case RoomChannelFeishu:
 		return true
 	case RoomChannelImessage:
 		return true

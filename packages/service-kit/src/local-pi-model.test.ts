@@ -3,6 +3,7 @@ import {
   findRuntimeModelMatch,
   managedPiModelSource,
   normalizeLocalPiModel,
+  resolveVerifiedLocalModelMatch,
   sameLocalPiModel,
 } from "./local-pi-model.js";
 
@@ -128,5 +129,168 @@ describe("findRuntimeModelMatch", () => {
     expect(managedPiModelSource("localmodels/localmodels-byok")).toBe("byok");
     expect(managedPiModelSource("localmodels-byok/gpt-5")).toBe("byok");
     expect(managedPiModelSource("anthropic/claude-sonnet-4")).toBeUndefined();
+  });
+});
+
+describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
+  const localCatalog = [
+    {
+      id: "qwen3-8b",
+      name: "Qwen3 8B",
+      vision: false,
+      usedByAgentIds: ["actor-bound-local"],
+    },
+  ] as const;
+
+  it("never classifies localmodels-byok/<same-name> or cloud provider/<same-name> as local", () => {
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "localmodels-byok/qwen3-8b",
+        actorId: "actor-remote-byok",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "openai/qwen3-8b",
+        actorId: "actor-openai",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Even if stale used_by existed, explicit BYOK selector stays non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "localmodels-byok/qwen3-8b",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+  });
+
+  it("classifies managed local library, ollama, lmstudio, and bound local agents as local", () => {
+    const lib = resolveVerifiedLocalModelMatch({
+      modelId: "localmodels-lib-qwen/qwen3-8b",
+      actorId: "actor-any",
+      localModels: localCatalog,
+    });
+    expect(lib.isLocal).toBe(true);
+    expect(lib.matchedLocal?.id).toBe("qwen3-8b");
+
+    const bound = resolveVerifiedLocalModelMatch({
+      modelId: "qwen3-8b",
+      runtimeType: "pi",
+      actorId: "actor-bound-local",
+      localModels: localCatalog,
+    });
+    expect(bound.isLocal).toBe(true);
+    expect(bound.matchedLocal?.id).toBe("qwen3-8b");
+
+    const ollama = resolveVerifiedLocalModelMatch({
+      modelId: "ollama/qwen3-8b",
+      actorId: "actor-ollama",
+      localModels: localCatalog,
+    });
+    expect(ollama.isLocal).toBe(true);
+    expect(ollama.matchedLocal?.id).toBe("qwen3-8b");
+  });
+
+  it("Round 2 P1-7: rejects ollama/lmstudio prefixes on empty or non-matching catalog, unresolved runtime defaults, and stale used_by mismatches", () => {
+    // Empty local catalog: ollama/distant and lmstudio/distant MUST NOT pass as local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "ollama/distant",
+        actorId: "actor-1",
+        localModels: [],
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "lmstudio/distant",
+        actorId: "actor-2",
+        localModels: [],
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Populated catalog without "distant": still rejected
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "ollama/distant",
+        actorId: "actor-1",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + pi-default resolved to BYOK -> MUST be non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "pi-default",
+        resolvedModelId: "localmodels-byok/gpt-5",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + unresolved pi-default -> fail-closed non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "pi-default",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + unrelated bare model -> fail-closed non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "claude-sonnet-4-5",
+        runtimeType: "claude",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+  });
+
+  it("Round 3 P1-7: restricts used_by local certification strictly to Pi runtime", () => {
+    // Non-Pi runtimes (antigravity, claude) or unknown runtime with matching
+    // bare model name + stale used_by MUST NOT be classified as local.
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "antigravity",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "claude",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Same computer + Pi runtime + matching model + used_by -> verified local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "qwen3-8b",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toMatchObject({ isLocal: true, matchedLocal: { id: "qwen3-8b" } });
   });
 });

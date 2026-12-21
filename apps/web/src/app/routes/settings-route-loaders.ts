@@ -11,11 +11,13 @@ export type SettingsRouteKey =
   | "my-rules"
   | "skills"
   | "shortcuts"
+  | "point-chat"
   | "recovery"
   | "rule-changes"
   | "computer-can-do"
   | "computers"
   | "models"
+  | "gateway"
   | "system-models"
   | "phones"
   | "voice"
@@ -26,6 +28,9 @@ export type SettingsRouteKey =
   | "enterprise"
   | "modules"
   | "knowledge-vaults"
+  | "mcp"
+  | "tools-layout"
+  | "tools-detail"
   | "labs"
   | "about";
 
@@ -85,6 +90,12 @@ export async function loadSettingsRoute(
         Component: (await import("@/features/settings/shortcuts-settings-page"))
           .ShortcutsSettingsPage,
       };
+    case "point-chat":
+      return {
+        Component: (
+          await import("@/features/settings/point-chat-settings-page")
+        ).PointChatSettingsPage,
+      };
     case "recovery":
       return {
         Component: (
@@ -111,6 +122,12 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/local-models/local-models-page"))
           .ModelsPage,
+      };
+    case "gateway":
+      return {
+        Component: (
+          await import("@/features/unified-gateway/unified-gateway-page")
+        ).UnifiedGatewayPage,
       };
     case "system-models":
       return {
@@ -168,6 +185,24 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/local-vaults/local-vaults-settings-page")
         ).LocalVaultsSettingsPage,
+      };
+    case "mcp":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-mcp-page")
+        ).SettingsMcpPage,
+      };
+    case "tools-layout":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-tools-layout")
+        ).SettingsToolsLayout,
+      };
+    case "tools-detail":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/settings-tool-detail-page")
+        ).SettingsToolDetailPage,
       };
     case "labs":
       return {
