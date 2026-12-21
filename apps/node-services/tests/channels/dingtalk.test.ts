@@ -20,7 +20,10 @@ import {
   sendDingTalkOutboundMedia,
   testDingTalkConnection,
 } from "../../src/channels/providers/dingtalk/rest.js";
-import { DingTalkStreamClient } from "../../src/channels/providers/dingtalk/stream-client.js";
+import {
+  DingTalkStreamClient,
+  type DingTalkWebSocketLike,
+} from "../../src/channels/providers/dingtalk/stream-client.js";
 import { DingTalkAdapter } from "../../src/channels/providers/dingtalk/adapter.js";
 import {
   buildDingTalkInteractiveCard,
@@ -226,20 +229,7 @@ describe("DingTalk Stream provider", () => {
         { status: 200 },
       );
     });
-    const sockets: Array<{
-      onopen: ((event: unknown) => void) | null;
-      onmessage: ((event: { readonly data: unknown }) => void) | null;
-      onclose:
-        | ((event: {
-            readonly code?: number;
-            readonly reason?: string;
-          }) => void)
-        | null;
-      onerror: ((event: unknown) => void) | null;
-      readyState: number;
-      send: (value: string) => void;
-      close: ReturnType<typeof vi.fn>;
-    }> = [];
+    const sockets: DingTalkWebSocketLike[] = [];
     const delays: number[] = [];
     const abort = new AbortController();
     const client = new DingTalkStreamClient({
@@ -256,7 +246,7 @@ describe("DingTalk Stream provider", () => {
         }
       },
       webSocketFactory: () => {
-        const socket = {
+        const socket: DingTalkWebSocketLike = {
           onopen: null,
           onmessage: null,
           onclose: null,
