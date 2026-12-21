@@ -526,7 +526,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Tier:                    ActionTierA,
 		ReadOnlySweepAllowed:    true,
 		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
+		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
 
