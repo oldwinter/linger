@@ -1532,4 +1532,182 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("propagates controller resourceSnapshotSeq from direct refreshResourceState() so stale in-flight IPC A cannot revert topbar or resources page (Round-7 P1)", async () => {
+    const tmpRoot = mkdtempSync(
+      path.join(os.tmpdir(), "linger-gw-page-r7-seq-"),
+    );
+    try {
+      const home = path.join(tmpRoot, "home");
+      const instRoot = instanceRoot({ name: "desktop", home });
+      mkdirSync(path.join(instRoot, "native", "processes"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      writeFileSync(
+        path.join(instRoot, "instance.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          name: "desktop",
+          mode: "source-native",
+          root: instRoot,
+          project: composeProject(instRoot, "desktop"),
+          origin: "http://localhost:3000",
+          port: 3000,
+          releaseDir: "/source",
+          computerConfig: path.join(instRoot, "computer", "config.json"),
+          computerExecutable: "linger-computer",
+        }),
+        { mode: 0o600 },
+      );
+      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+      const realBridge = new ResourceManagerBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        getAppMetrics: () => [
+          {
+            pid: 6161,
+            type: "Browser",
+            cpu: { percentCPUUsage: 0.4 },
+            memory: { workingSetSize: 350 * 1024 },
+          },
+        ],
+        resolveLocalServerHome: () => home,
+        homeDir: home,
+      });
+
+      const config = new ConfigStore(path.join(tmpRoot, "config.json"), {
+        appMode: "gateway",
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const ctrl = new GatewayModeController({
+        resourceManager: realBridge,
+        resolveTargets: () => ({}),
+        now: () => "2026-12-22T02:15:00.000Z",
+      });
+      await ctrl.start(ctx);
+
+      let ipcCallCount = 0;
+      let releaseDelayedIpcA!: () => void;
+      const delayedIpcAGate = new Promise<void>((resolve) => {
+        releaseDelayedIpcA = resolve;
+      });
+      const gatedBridge = {
+        getHealth: () => realBridge.getHealth(),
+        getSnapshot: async () => {
+          ipcCallCount += 1;
+          const myCall = ipcCallCount;
+          const snap = await realBridge.getSnapshot();
+          if (myCall === 2) {
+            await delayedIpcAGate;
+          }
+          return snap;
+        },
+        runAction: realBridge.runAction.bind(realBridge),
+        getPolicy: realBridge.getPolicy.bind(realBridge),
+        setPolicy: realBridge.setPolicy.bind(realBridge),
+        exportSnapshot: realBridge.exportSnapshot.bind(realBridge),
+      } as unknown as ResourceManagerBridge;
+
+      const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+      registerResourceManagerIpcHandlers(
+        (channel, handler) => {
+          ipcHandlers.set(channel, handler);
+        },
+        (v) => v,
+        gatedBridge,
+        {
+          begin: () => ctrl.beginResourceSnapshotSync(),
+          apply: (snapshot, seq) => {
+            ctrl.syncResourceSnapshot(snapshot, seq);
+          },
+        },
+      );
+      const invokeGetSnapshot = ipcHandlers.get(IPC.resourcesGetSnapshot)!;
+
+      const mounted = await mountGatewayConsoleScript({
+        language: "zh-CN",
+        gatewayModeState: ctrl.getState() as unknown as Record<string, unknown>,
+        resourcesSnapshot: async () => invokeGetSnapshot(),
+      });
+      bus.on("gateway-mode.changed", () => {
+        mounted.emitGatewayModeState(
+          ctrl.getState() as unknown as Record<string, unknown>,
+        );
+      });
+
+      // 1. Healthy startup: 6/6, 720 MB.
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("720 MB");
+
+      // 2. Renderer initiates IPC snapshot A (healthy 6/6) which delays.
+      await mounted.navItems.get("resources")!.dispatch("click");
+      await vi.waitFor(() => expect(ipcCallCount).toBe(2));
+      await new Promise((r) => setTimeout(r, 20));
+
+      // 3. Truncate teamhub.json to 0 bytes and run DIRECT controller refreshResourceState()
+      // (bypassing IPC!) -> controller advances resourceSnapshotSeq and broadcasts state!
+      writeFileSync(
+        path.join(instRoot, "native", "processes", "teamhub.json"),
+        "",
+        { mode: 0o600 },
+      );
+      const refreshedState = await ctrl.refreshResourceState();
+      expect(refreshedState.stoppedServicesCount).toBe(5);
+      expect(refreshedState.estimatedSavedBytes).toBe(600 * 1024 * 1024);
+      expect(refreshedState.resourceSnapshotSeq).toBeGreaterThan(0);
+
+      // Page immediately reflects controller's newer 5/6 + 1 unknown (600 MB).
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+
+      // 4. Release stale delayed IPC A (lower snapshotSeq < controller's resourceSnapshotSeq) ->
+      // MUST be dropped by BOTH controller AND gateway.html!
+      releaseDelayedIpcA();
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(ctrl.getState().stoppedServicesCount).toBe(5);
+      expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("res-saved-mem")!.textContent).not.toContain(
+        "720 MB",
+      );
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        zhCN.gatewayConsole.memoryCapsulePartial
+          .replace("{used}", "350 MB")
+          .replace("{saved}", "600 MB")
+          .replace("{stopped}", "5")
+          .replace("{total}", "6"),
+      );
+      expect(
+        mounted.byId.get("memory-capsule-text")!.textContent,
+      ).not.toContain("720 MB");
+      const teamhubTile = mounted.byId
+        .get("stopped-services-grid")!
+        .children.find((el) =>
+          collectText(el).includes(zhCN.gatewayConsole.serviceTeamhub),
+        );
+      expect(collectText(teamhubTile!)).toContain(
+        zhCN.gatewayConsole.resourcesUnknownBadge,
+      );
+      expect(collectText(teamhubTile!)).not.toContain(
+        zhCN.gatewayConsole.resourcesStoppedBadge,
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

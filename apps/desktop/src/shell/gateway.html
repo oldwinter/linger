@@ -2222,12 +2222,33 @@
           // ownership could not be verified, never claim services are stopped
           // based on an unverified fallback instance directory!
           const reconcileUnverified = gm?.serviceReconcileVerified === false;
+          // When a direct controller refresh (refreshResourceState) has already
+          // advanced past the renderer's cached resource snapshot, never trust
+          // stale stopped rows that are absent from controller.stoppedServices.
+          const snapOlderThanController =
+            typeof snap?.snapshotSeq === "number" &&
+            typeof gm?.resourceSnapshotSeq === "number" &&
+            snap.snapshotSeq < gm.resourceSnapshotSeq;
+          const controllerStoppedSet =
+            snapOlderThanController && Array.isArray(gm?.stoppedServices)
+              ? new Set(gm.stoppedServices)
+              : null;
           let stoppedCount = 0;
           let runningCount = 0;
           let unknownCount = 0;
           const perService = new Map();
           for (const svc of FULL_MODE_SERVICES) {
             const live = coreMap.get(svc.id);
+            if (controllerStoppedSet) {
+              if (!reconcileUnverified && controllerStoppedSet.has(svc.id)) {
+                stoppedCount += 1;
+                perService.set(svc.id, { status: "stopped", memoryBytes: 0 });
+              } else {
+                unknownCount += 1;
+                perService.set(svc.id, { status: "unknown", memoryBytes: 0 });
+              }
+              continue;
+            }
             if (
               !live ||
               live.status === "unknown" ||
@@ -3113,17 +3134,48 @@
 
         let resourceSnapshotSeq = 0;
         let latestAppliedResourceSeq = 0;
+        let latestAppliedServerSeq = 0;
+        let latestControllerSnapshotSeq = 0;
+
+        function syncControllerSnapshotSeq(gm) {
+          if (
+            typeof gm?.resourceSnapshotSeq === "number" &&
+            Number.isFinite(gm.resourceSnapshotSeq) &&
+            gm.resourceSnapshotSeq > latestControllerSnapshotSeq
+          ) {
+            latestControllerSnapshotSeq = gm.resourceSnapshotSeq;
+          }
+        }
 
         async function refreshResources() {
-          const seq = ++resourceSnapshotSeq;
+          const localSeq = ++resourceSnapshotSeq;
           try {
             const snapshot = await api.resources.getSnapshot();
-            if (seq <= latestAppliedResourceSeq) return;
-            latestAppliedResourceSeq = seq;
+            const serverSeq =
+              typeof snapshot?.snapshotSeq === "number" &&
+              Number.isFinite(snapshot.snapshotSeq)
+                ? snapshot.snapshotSeq
+                : null;
+            if (serverSeq !== null) {
+              if (
+                serverSeq <= latestAppliedServerSeq ||
+                serverSeq < latestControllerSnapshotSeq
+              ) {
+                return;
+              }
+              latestAppliedServerSeq = serverSeq;
+              latestAppliedResourceSeq = Math.max(
+                latestAppliedResourceSeq,
+                localSeq,
+              );
+            } else {
+              if (localSeq <= latestAppliedResourceSeq) return;
+              latestAppliedResourceSeq = localSeq;
+            }
             state.resources = snapshot;
             state.resourcesAttempted = true;
           } catch {
-            if (seq <= latestAppliedResourceSeq) return;
+            if (localSeq <= latestAppliedResourceSeq) return;
             state.resourcesAttempted = true;
             // Keep prior snapshot when daemon is restarting.
           }
@@ -3138,6 +3190,7 @@
             api.airgap.getState(),
           ]);
           state.gatewayMode = gm;
+          syncControllerSnapshotSeq(gm);
           state.settings = settings;
           state.airgap = airgap;
           renderSettingsSection();
@@ -3434,6 +3487,7 @@
         // Live push subscriptions
         api.gatewayMode.onState((next) => {
           state.gatewayMode = next;
+          syncControllerSnapshotSeq(next);
           renderTopBar();
           renderResourcesSection();
         });

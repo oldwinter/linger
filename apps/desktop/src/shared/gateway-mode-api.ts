@@ -65,6 +65,7 @@ export interface DesktopGatewayModeState {
   readonly stoppedServicesCount: number;
   readonly stoppedServices: readonly string[];
   readonly serviceReconcileVerified?: boolean;
+  readonly resourceSnapshotSeq?: number;
   readonly estimatedSavedBytes: number;
   readonly memoryBaselineBytes?: number;
   readonly lastError?: string;

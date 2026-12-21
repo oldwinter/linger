@@ -130,7 +130,7 @@ export function registerResourceManagerIpcHandlers(
       latestAppliedSnapshotSeq = seq;
       onSnapshot.apply(snapshot, seq);
     }
-    return snapshot;
+    return { ...snapshot, snapshotSeq: seq };
   });
   handleMainFrame(IPC.resourcesRunAction, (request) => {
     const parsed = actionRequestSchema.parse(rejectForbiddenKeys(request));

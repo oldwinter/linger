@@ -184,6 +184,7 @@ export interface DesktopResourcePolicy {
 
 export interface DesktopResourceSnapshot {
   readonly sampledAtMs: number;
+  readonly snapshotSeq?: number;
   readonly daemonReachable: boolean;
   readonly host: DesktopResourceHostMetrics;
   readonly summary: DesktopResourceSummary;

@@ -1678,4 +1678,194 @@ describe("GatewayModeController", () => {
     expect(ctrl.getState().stoppedServices).not.toContain("teamhub");
     expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
   });
+
+  it("never lets a timed-out cold-boot probe block an earlier valid IPC snapshot, adopts newer snapshots arriving mid-cold-boot, and preserves stats on failed/timed-out refreshResourceState (Round-7 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r7-seq-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+
+    // Scenario 1: Cold-boot probe times out (1500ms) while an earlier valid IPC
+    // snapshot (5/6, 600 MiB) was already in flight -> timed-out cold-boot probe
+    // MUST NOT advance latestAppliedResourceSnapshotSeq and block the earlier IPC!
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const { ctx: ctx1 } = createTestContext("gateway");
+    const fake1 = createFakeTargets();
+    let releaseHungColdBoot!: () => void;
+    const hungColdBoot = new Promise<never>(() => {
+      releaseHungColdBoot = () => undefined;
+    });
+    const ctrl1 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => hungColdBoot,
+      },
+      resolveTargets: () => fake1.targets,
+      now: () => "2026-12-22T02:10:00.000Z",
+    });
+
+    // Earlier IPC allocates seq=1 before cold-boot probe allocates seq=2 and times out.
+    const earlierIpcSeq = ctrl1.beginResourceSnapshotSync();
+    const earlierIpcSnap = await realBridge.getSnapshot();
+    await ctrl1.start(ctx1);
+    releaseHungColdBoot();
+
+    // Cold boot timed out -> fallback 6/6, 720 MiB without advancing seq.
+    expect(ctrl1.getState().phase).toBe("gateway");
+    expect(ctrl1.getState().resourceSnapshotSeq).toBeUndefined();
+
+    // Earlier valid IPC snapshot (seq=1, 5/6 + 1 unknown, 600 MiB) now resolves ->
+    // MUST apply cleanly instead of being dropped by the timed-out cold-boot seq!
+    ctrl1.syncResourceSnapshot(earlierIpcSnap, earlierIpcSeq);
+    expect(ctrl1.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl1.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl1.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl1.getState().resourceSnapshotSeq).toBe(earlierIpcSeq);
+
+    // Scenario 2: During cold boot (phase still "full"), cold-boot probe A (seq=1)
+    // captures stale healthy 6/6 and pauses, then teamhub.json is truncated and
+    // newer IPC B (seq=2) completes with 5/6, 600 MiB BEFORE cold boot finishes ->
+    // cold boot MUST adopt B instead of reverting to stale A!
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    const { ctx: ctx2 } = createTestContext("gateway");
+    const fake2 = createFakeTargets();
+    let releaseColdBootProbeA!: () => void;
+    const coldBootProbeAGate = new Promise<void>((resolve) => {
+      releaseColdBootProbeA = resolve;
+    });
+    let markColdBootProbeStarted!: () => void;
+    const coldBootProbeStarted = new Promise<void>((resolve) => {
+      markColdBootProbeStarted = resolve;
+    });
+
+    const ctrl2 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: async () => {
+          const snap = await realBridge.getSnapshot();
+          markColdBootProbeStarted();
+          await coldBootProbeAGate;
+          return snap;
+        },
+      },
+      resolveTargets: () => fake2.targets,
+      now: () => "2026-12-22T02:11:00.000Z",
+    });
+
+    const startPromise2 = ctrl2.start(ctx2);
+    await coldBootProbeStarted;
+    // Cold boot is mid-flight (phase still "full"). Truncate teamhub.json and
+    // deliver newer IPC snapshot B (seq=2) before cold-boot probe A (seq=1) finishes.
+    expect(ctrl2.getState().phase).toBe("full");
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const newerIpcSeq = ctrl2.beginResourceSnapshotSync();
+    const newerIpcSnap = await realBridge.getSnapshot();
+    ctrl2.syncResourceSnapshot(newerIpcSnap, newerIpcSeq);
+
+    // Now let stale cold-boot probe A finish and converge cold boot.
+    releaseColdBootProbeA();
+    await startPromise2;
+
+    expect(ctrl2.getState().phase).toBe("gateway");
+    expect(ctrl2.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl2.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl2.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl2.getState().resourceSnapshotSeq).toBe(newerIpcSeq);
+
+    // Scenario 3: refreshResourceState() rejection or timeout MUST NOT clear
+    // existing valid stats and MUST NOT advance latestAppliedResourceSnapshotSeq
+    // to block an earlier in-flight IPC snapshot.
+    rmSync(path.join(instRoot, "native", "processes", "teamhub.json"), {
+      force: true,
+    });
+    const { ctx: ctx3 } = createTestContext("gateway");
+    const fake3 = createFakeTargets();
+    let probeMode: "ok" | "reject" | "timeout" = "ok";
+    const ctrl3 = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => {
+          if (probeMode === "reject") {
+            return Promise.reject(new Error("daemon snapshot error"));
+          }
+          if (probeMode === "timeout") {
+            return new Promise<never>(() => {});
+          }
+          return realBridge.getSnapshot();
+        },
+      },
+      resolveTargets: () => fake3.targets,
+      now: () => "2026-12-22T02:12:00.000Z",
+    });
+    await ctrl3.start(ctx3);
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    const initialSeq3 = ctrl3.getState().resourceSnapshotSeq!;
+
+    // Earlier IPC starts while teamhub.json becomes 0-byte.
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+    const inflightIpcSeq = ctrl3.beginResourceSnapshotSync();
+    const inflightIpcSnap = await realBridge.getSnapshot();
+
+    // Direct refreshResourceState() rejects -> MUST preserve 6/6, 720 MiB and initialSeq3.
+    probeMode = "reject";
+    await ctrl3.refreshResourceState();
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(initialSeq3);
+
+    // Direct refreshResourceState() times out -> MUST still preserve 6/6, 720 MiB and initialSeq3.
+    probeMode = "timeout";
+    await ctrl3.refreshResourceState();
+    expect(ctrl3.getState().stoppedServicesCount).toBe(6);
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(720 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(initialSeq3);
+
+    // Earlier in-flight IPC (inflightIpcSeq < failed/timed-out refreshResourceState seqs)
+    // now resolves -> MUST STILL APPLY because neither failure advanced latestApplied!
+    ctrl3.syncResourceSnapshot(inflightIpcSnap, inflightIpcSeq);
+    expect(ctrl3.getState().stoppedServicesCount).toBe(5);
+    expect(ctrl3.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrl3.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrl3.getState().resourceSnapshotSeq).toBe(inflightIpcSeq);
+  });
 });
