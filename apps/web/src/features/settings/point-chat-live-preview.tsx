@@ -87,6 +87,11 @@ export function PointChatLivePreview({
   const agentInitial = agentName.trim().charAt(0).toUpperCase() || "A";
   const textOnly = selectedAgent?.supportsVision === false;
   const showScreenshotOn = settings.includeScreenshot && !textOnly;
+  const airgapBlocked =
+    airgapEnabled &&
+    Boolean(
+      !selectedAgent || selectedAgent.blockedByAirgap || !selectedAgent.isLocal,
+    );
   const savedWidth = settings.cardSize?.width ?? 448;
   const savedHeight = settings.cardSize?.height ?? 480;
 
@@ -207,19 +212,16 @@ export function PointChatLivePreview({
                 <span>RFC</span>
               </div>
               <div className="rounded-md border border-primary/50 bg-primary/5 px-2.5 py-1.5 text-xs text-foreground">
-                Every Point &amp; Chat capture passes through four on-device
-                privacy layers before formatting the prompt envelope.
+                {t(m.previewWebHeadline)}
               </div>
               <p className="line-clamp-2 text-[11px] opacity-65">
-                Layer 1 strips secure inputs and excluded apps, Layer 2 scrubs
-                secrets and URL tokens, Layer 3 neutralizes injection tags, and
-                Layer 4 enforces the 4 KB cap.
+                {t(m.previewWebBody)}
               </p>
             </div>
           ) : (
             <div className="space-y-2 font-sans">
               <div className="flex items-center justify-between text-[10px] text-muted-foreground">
-                <span>P95 Latency Breakdown (ms)</span>
+                <span>{t(m.previewRegionChartTitle)}</span>
                 <span>420 × 260 px</span>
               </div>
               <div className="grid grid-cols-5 items-end gap-2 rounded-md border border-dashed border-primary/60 bg-primary/5 px-3 py-2.5">
@@ -318,6 +320,15 @@ export function PointChatLivePreview({
                     settings.compactMode ? "py-2" : "py-2.5",
                   )}
                 >
+                  {airgapBlocked ? (
+                    <div
+                      className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1 text-[11px] font-medium text-(--app-status-danger-text)"
+                      data-testid="preview-airgap-blocked-banner"
+                    >
+                      {t(m.previewAirgapBlockedBadge)}
+                    </div>
+                  ) : null}
+
                   <div className="flex items-center gap-2">
                     <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">
                       {agentInitial}
@@ -382,14 +393,19 @@ export function PointChatLivePreview({
                     <span
                       className={cn(
                         "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                        selectedAgent?.isLocal || airgapEnabled
-                          ? "bg-(--app-status-success-surface) text-app-success"
-                          : "bg-muted text-muted-foreground",
+                        airgapBlocked
+                          ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                          : selectedAgent?.isLocal
+                            ? "bg-(--app-status-success-surface) text-app-success"
+                            : "bg-muted text-muted-foreground",
                       )}
+                      data-testid="preview-stage2-agent-badge"
                     >
-                      {selectedAgent?.isLocal || airgapEnabled
-                        ? t(m.agentBadgeLocal)
-                        : selectedAgent?.modelLabel || t(m.agentBadgeCloud)}
+                      {airgapBlocked
+                        ? t(m.previewAirgapBlockedBadge)
+                        : selectedAgent?.isLocal
+                          ? t(m.agentBadgeLocal)
+                          : selectedAgent?.modelLabel || t(m.agentBadgeCloud)}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">

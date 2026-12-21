@@ -7,6 +7,7 @@ import {
   Shield01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { resolveVerifiedLocalModelMatch } from "@linger/service-kit/local-pi-model";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useInRouterContext, useParams } from "react-router";
 
@@ -184,21 +185,14 @@ function EnrichedTenantAgentsLoader({
         const mapped: PointChatAgentOption[] = rawAgents
           .map((item) => {
             const modelId = item.runtime?.model?.trim() || undefined;
-            const matchedLocal = localModels.find(
-              (lm) =>
-                lm.usedByAgentIds.includes(item.actor.id) ||
-                (item.agent_management_id &&
-                  lm.usedByAgentIds.includes(item.agent_management_id)) ||
-                (modelId &&
-                  (lm.id === modelId ||
-                    modelId.endsWith(`/${lm.id}`) ||
-                    modelId.startsWith(`localmodels-lib-${lm.id}/`))),
-            );
-            const looksLocal =
-              Boolean(matchedLocal) ||
-              Boolean(modelId?.startsWith("localmodels-lib-")) ||
-              Boolean(modelId?.startsWith("ollama/")) ||
-              Boolean(modelId?.startsWith("lmstudio/"));
+            const resolvedLocal = resolveVerifiedLocalModelMatch({
+              modelId,
+              actorId: item.actor.id,
+              agentManagementId: item.agent_management_id,
+              localModels,
+            });
+            const matchedLocal = resolvedLocal.matchedLocal;
+            const looksLocal = resolvedLocal.isLocal;
             const supportsVision: boolean | "unknown" = matchedLocal
               ? matchedLocal.vision
               : "unknown";
@@ -249,6 +243,7 @@ export function PointChatSettingsPage({
 
   const [settingsState, setSettingsState] =
     useState<DesktopPointChatSettingsState | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [loadedAgents, setLoadedAgents] = useState<
     readonly PointChatAgentOption[]
   >([]);
@@ -263,17 +258,38 @@ export function PointChatSettingsPage({
 
   const agents = agentsProp ?? loadedAgents;
 
-  useEffect(() => {
+  const loadSettings = useCallback(() => {
     if (!inDesktop || !bridge) return;
-    let active = true;
+    setLoadError(false);
     void bridge
       .getSettings()
       .then((next) => {
-        if (active) setSettingsState(next);
+        setSettingsState(next);
+        setLoadError(false);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        setLoadError(true);
+      });
+  }, [bridge, inDesktop]);
+
+  useEffect(() => {
+    if (!inDesktop || !bridge) return;
+    let active = true;
+    setLoadError(false);
+    void bridge
+      .getSettings()
+      .then((next) => {
+        if (!active) return;
+        setSettingsState(next);
+        setLoadError(false);
+      })
+      .catch(() => {
+        if (active) setLoadError(true);
+      });
     const unsubscribe = bridge.onSettingsChanged?.((next) => {
-      if (active) setSettingsState(next);
+      if (!active) return;
+      setSettingsState(next);
+      setLoadError(false);
     });
     return () => {
       active = false;
@@ -300,15 +316,17 @@ export function PointChatSettingsPage({
   }, [bridge, inDesktop, permissionsBridge, refreshPermissions]);
 
   const applyPatch = useCallback(
-    async (patch: DesktopPointChatSettingsPatch) => {
-      if (!bridge) return;
+    async (patch: DesktopPointChatSettingsPatch): Promise<boolean> => {
+      if (!bridge) return false;
       setSaving(true);
       setError(null);
       try {
         const next = await bridge.updateSettings(patch);
         setSettingsState(next);
+        return true;
       } catch {
         setError(t(m.saveFailed));
+        return false;
       } finally {
         setSaving(false);
       }
@@ -379,6 +397,41 @@ export function PointChatSettingsPage({
   }
 
   if (!settingsState) {
+    if (loadError) {
+      return (
+        <SettingsPage
+          data-testid="point-chat-settings-load-error"
+          title={t(m.title)}
+        >
+          <SettingsCard className="p-6" divided={false}>
+            <div className="flex items-start gap-3">
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-(--app-status-danger-surface) text-(--app-status-danger-text)">
+                <Icon icon={Alert02Icon} size={18} />
+              </span>
+              <div className="min-w-0 flex-1 space-y-2">
+                <h2 className="text-sm font-medium text-foreground">
+                  {t(m.loadFailedTitle)}
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  {t(m.loadFailedDescription)}
+                </p>
+                <div className="pt-1">
+                  <Button
+                    data-testid="point-chat-settings-retry"
+                    onClick={loadSettings}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={RefreshIcon} size={13} />
+                    <span>{t(m.loadFailedRetry)}</span>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </SettingsCard>
+        </SettingsPage>
+      );
+    }
     return (
       <SettingsPage
         aria-busy="true"
@@ -624,6 +677,7 @@ export function PointChatSettingsPage({
               {t(m.usageGuideTitle)}
             </h2>
             <Button
+              data-voice-close
               onClick={() => setGuideOpen(false)}
               size="compact"
               tone="ghost"
@@ -781,6 +835,7 @@ export function PointChatSettingsPage({
                     })}
                   </span>
                   <Button
+                    data-voice-risk="confirm"
                     disabled={saving}
                     onClick={() => void applyPatch({ cardSize: null })}
                     size="compact"
@@ -1041,7 +1096,7 @@ export function PointChatSettingsPage({
         onToggleSmartOrdering={(next) =>
           void applyPatch({ smartActionOrdering: next })
         }
-        onUpdateActions={(next) => void applyPatch({ quickActions: next })}
+        onUpdateActions={(next) => applyPatch({ quickActions: next })}
         saving={saving}
         smartOrdering={normalized.smartActionOrdering}
       />

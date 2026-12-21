@@ -9,6 +9,8 @@ import { neutralizeFenceTags } from "@linger/service-kit/prompt-fence";
 import {
   POINT_CHAT_CONTEXT_PREFIX,
   POINT_CHAT_CONTEXT_SUFFIX,
+  normalizeAndValidatePointChatExclusionPattern,
+  strictestPointChatPrivacyPolicy,
   type PointChatBounds,
   type PointChatCaptureMode,
   type PointChatEnvelopeV1,
@@ -25,6 +27,8 @@ export const POINT_CHAT_MAX_SURROUNDING_CHARS = 2000;
 export const POINT_CHAT_MAX_WINDOW_TITLE_CHARS = 240;
 export const POINT_CHAT_MAX_URL_CHARS = 512;
 export const POINT_CHAT_MAX_ENVELOPE_BYTES = 4096;
+export const POINT_CHAT_BLOCKED_LABEL = "Protected content";
+export const POINT_CHAT_SECURE_LABEL = "Protected field";
 
 const SECURE_ROLES = new Set([
   "axsecuretextfield",
@@ -185,14 +189,17 @@ export function matchCustomPrivacyExclusion(
 
   let matched: PointChatPrivacyExclusionPolicy | null = null;
   for (const rule of exclusions) {
-    const rawPattern = normalizeMatchToken(rule.pattern);
-    const pattern = stripAppExtension(rawPattern);
-    if (!pattern) continue;
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      rule.pattern,
+    );
+    if (!validated.ok) continue;
+    const { rawNormalized: rawPattern, normalized: pattern } = validated;
+    const useExactOnly = Array.from(pattern).length <= 3;
     const isHit = candidates.some(
       (candidate) =>
         candidate === rawPattern ||
         candidate === pattern ||
-        candidate.includes(pattern) ||
+        (!useExactOnly && candidate.includes(pattern)) ||
         (bundleId !== "" && bundleId.startsWith(`${pattern}.`)),
     );
     if (!isHit) continue;
@@ -414,14 +421,19 @@ export function sanitizePointChatCapture(
   input: RawPointChatCaptureInput,
   options?: {
     readonly privacyExclusions?: readonly PointChatPrivacyExclusion[];
+    readonly inheritedExclusionPolicy?: PointChatPrivacyExclusionPolicy | null;
   },
 ): SanitizedPointChatCaptureFields {
-  const exclusionPolicy = matchCustomPrivacyExclusion(
+  const matchedPolicy = matchCustomPrivacyExclusion(
     input,
     options?.privacyExclusions,
   );
-  const isSecure =
-    isSecureFieldIndicator(input) || exclusionPolicy === "block_all";
+  const exclusionPolicy = strictestPointChatPrivacyPolicy(
+    matchedPolicy,
+    options?.inheritedExclusionPolicy,
+  );
+  const isBlockedAll = exclusionPolicy === "block_all";
+  const isSecure = isSecureFieldIndicator(input) || isBlockedAll;
   let redactedFieldCount = 0;
   let secretPatternsRedacted = 0;
 
@@ -434,40 +446,53 @@ export function sanitizePointChatCapture(
   const bundleIdResult = sanitizeTextField(input.bundleId, 160);
   secretPatternsRedacted += bundleIdResult.redactions;
 
-  const windowTitleResult = sanitizeTextField(
-    input.windowTitle,
-    POINT_CHAT_MAX_WINDOW_TITLE_CHARS,
-  );
-  secretPatternsRedacted += windowTitleResult.redactions;
-
-  const urlResult = input.browserUrl
-    ? sanitizeBrowserUrl(input.browserUrl)
-    : { value: "", redactions: 0 };
-  secretPatternsRedacted += urlResult.redactions;
-
   const roleResult = sanitizeTextField(input.role, 80);
   const subroleResult = sanitizeTextField(input.subrole, 80);
 
-  const labelResult = sanitizeTextField(
-    input.label || appNameResult.value || "Selected item",
-    POINT_CHAT_MAX_LABEL_CHARS,
-  );
-  secretPatternsRedacted += labelResult.redactions;
-
+  let windowTitle: string | undefined;
+  let browserUrl: string | undefined;
+  let label: string;
   let text: string | undefined;
   let selectedText: string | undefined;
   let surrounding: string | undefined;
 
   if (isSecure) {
-    // Layer 1: fail-closed strip of secure input contents.
+    // Layer 1: fail-closed strip of secure input contents AND echoing metadata
+    // (windowTitle, browserUrl, AX label/description) so protected text never
+    // leaks into hover pills, envelopes, or Side Chat titles.
     if (input.text?.trim()) redactedFieldCount += 1;
     if (input.selectedText?.trim()) redactedFieldCount += 1;
     if (input.surrounding?.trim()) redactedFieldCount += 1;
+    if (input.windowTitle?.trim()) redactedFieldCount += 1;
+    if (input.browserUrl?.trim()) redactedFieldCount += 1;
     if (redactedFieldCount === 0) redactedFieldCount = 1;
+    label = isBlockedAll ? POINT_CHAT_BLOCKED_LABEL : POINT_CHAT_SECURE_LABEL;
     text = "";
     selectedText = "";
     surrounding = undefined;
+    windowTitle = undefined;
+    browserUrl = undefined;
   } else {
+    const windowTitleResult = sanitizeTextField(
+      input.windowTitle,
+      POINT_CHAT_MAX_WINDOW_TITLE_CHARS,
+    );
+    secretPatternsRedacted += windowTitleResult.redactions;
+    windowTitle = windowTitleResult.value;
+
+    const urlResult = input.browserUrl
+      ? sanitizeBrowserUrl(input.browserUrl)
+      : { value: "", redactions: 0 };
+    secretPatternsRedacted += urlResult.redactions;
+    browserUrl = urlResult.value || undefined;
+
+    const labelResult = sanitizeTextField(
+      input.label || appNameResult.value || "Selected item",
+      POINT_CHAT_MAX_LABEL_CHARS,
+    );
+    secretPatternsRedacted += labelResult.redactions;
+    label = labelResult.value || appNameResult.value || "Selected item";
+
     const textResult = sanitizeTextField(input.text, POINT_CHAT_MAX_TEXT_CHARS);
     secretPatternsRedacted += textResult.redactions;
     text = textResult.value;
@@ -490,13 +515,13 @@ export function sanitizePointChatCapture(
   return {
     appName: appNameResult.value || "Screen",
     ...(bundleIdResult.value ? { bundleId: bundleIdResult.value } : {}),
-    ...(windowTitleResult.value
-      ? { windowTitle: windowTitleResult.value }
+    ...(windowTitle ? { windowTitle } : {}),
+    ...(browserUrl ? { browserUrl } : {}),
+    ...(!isBlockedAll && roleResult.value ? { role: roleResult.value } : {}),
+    ...(!isBlockedAll && subroleResult.value
+      ? { subrole: subroleResult.value }
       : {}),
-    ...(urlResult.value ? { browserUrl: urlResult.value } : {}),
-    ...(roleResult.value ? { role: roleResult.value } : {}),
-    ...(subroleResult.value ? { subrole: subroleResult.value } : {}),
-    label: labelResult.value || appNameResult.value || "Selected item",
+    label,
     ...(text !== undefined ? { text } : {}),
     ...(selectedText !== undefined ? { selectedText } : {}),
     ...(surrounding !== undefined ? { surrounding } : {}),

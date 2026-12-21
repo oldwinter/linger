@@ -3,6 +3,7 @@ import {
   findRuntimeModelMatch,
   managedPiModelSource,
   normalizeLocalPiModel,
+  resolveVerifiedLocalModelMatch,
   sameLocalPiModel,
 } from "./local-pi-model.js";
 
@@ -128,5 +129,69 @@ describe("findRuntimeModelMatch", () => {
     expect(managedPiModelSource("localmodels/localmodels-byok")).toBe("byok");
     expect(managedPiModelSource("localmodels-byok/gpt-5")).toBe("byok");
     expect(managedPiModelSource("anthropic/claude-sonnet-4")).toBeUndefined();
+  });
+});
+
+describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
+  const localCatalog = [
+    {
+      id: "qwen3-8b",
+      name: "Qwen3 8B",
+      vision: false,
+      usedByAgentIds: ["actor-bound-local"],
+    },
+  ] as const;
+
+  it("never classifies localmodels-byok/<same-name> or cloud provider/<same-name> as local", () => {
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "localmodels-byok/qwen3-8b",
+        actorId: "actor-remote-byok",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "openai/qwen3-8b",
+        actorId: "actor-openai",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Even if stale used_by existed, explicit BYOK selector stays non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "localmodels-byok/qwen3-8b",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+  });
+
+  it("classifies managed local library, ollama, lmstudio, and bound local agents as local", () => {
+    const lib = resolveVerifiedLocalModelMatch({
+      modelId: "localmodels-lib-qwen/qwen3-8b",
+      actorId: "actor-any",
+      localModels: localCatalog,
+    });
+    expect(lib.isLocal).toBe(true);
+    expect(lib.matchedLocal?.id).toBe("qwen3-8b");
+
+    const bound = resolveVerifiedLocalModelMatch({
+      modelId: "qwen3-8b",
+      actorId: "actor-bound-local",
+      localModels: localCatalog,
+    });
+    expect(bound.isLocal).toBe(true);
+    expect(bound.matchedLocal?.id).toBe("qwen3-8b");
+
+    const ollama = resolveVerifiedLocalModelMatch({
+      modelId: "ollama/qwen3-8b",
+      actorId: "actor-ollama",
+      localModels: localCatalog,
+    });
+    expect(ollama.isLocal).toBe(true);
+    expect(ollama.matchedLocal?.id).toBe("qwen3-8b");
   });
 });

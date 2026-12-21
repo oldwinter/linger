@@ -426,4 +426,118 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
       zhCN.pointChatSettings.permissionActionFailed,
     );
   });
+
+  it("Round 1 P2-10/P2-16/P2-17/P2-18: retries failed initial load, keeps quick-action editor open on save failure, blocks invalid/IME exclusions, and shows Air-Gap blocked preview for cloud agents", async () => {
+    const bridge = createStatefulPointChatBridge();
+    bridge.getSettings
+      .mockRejectedValueOnce(new Error("BRIDGE_TIMEOUT"))
+      .mockResolvedValueOnce({
+        settings: {
+          enabled: true,
+          shortcut: "CommandOrControl+Alt+Shift+Space",
+          includeScreenshot: true,
+          includeSurroundingContext: true,
+          defaultAgentActorId: "agent-cloud",
+          compactMode: false,
+          rememberWindowSize: true,
+          autoPin: true,
+          autoCloseOnBlur: "off",
+          opacity: 1,
+          opaqueOnHover: true,
+          reasoningEffort: "low",
+          smartActionOrdering: true,
+          quickActions: [
+            {
+              id: "explain",
+              kind: "prompt",
+              label: "",
+              icon: "sparkles",
+              enabled: true,
+              builtIn: true,
+              prompt: "",
+              submitMode: "send",
+            },
+          ],
+          privacyExclusions: [],
+        },
+        shortcutRegistered: true,
+        coreModuleSuspended: false,
+      });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      pointChat: bridge,
+    };
+
+    renderPage({
+      airgapEnabled: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "localmodels-byok/qwen3-8b",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: true,
+        },
+      ],
+    });
+
+    expect(
+      await screen.findByTestId("point-chat-settings-load-error"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByTestId("point-chat-settings-retry"));
+    expect(await screen.findByTestId("point-chat-settings-page")).toBeVisible();
+
+    // P2-17: live preview shows Air-Gap blocked banner in Stage 1 and danger badge in Stage 2 (never Local · 0 B)
+    expect(
+      screen.getByTestId("preview-airgap-blocked-banner"),
+    ).toHaveTextContent("Air-Gap blocked · switch to local model");
+    fireEvent.click(screen.getByTestId("preview-stage-chat"));
+    const stage2Badge = screen.getByTestId("preview-stage2-agent-badge");
+    expect(stage2Badge).toHaveTextContent(
+      "Air-Gap blocked · switch to local model",
+    );
+    expect(stage2Badge).not.toHaveTextContent("Local · 0 B");
+
+    // P2-18: failed save keeps quick-action editor open with draft preserved
+    bridge.updateSettings.mockRejectedValueOnce(new Error("DISK_FULL"));
+    fireEvent.click(screen.getByTestId("point-chat-add-action"));
+    fireEvent.change(screen.getByTestId("point-chat-action-name-input"), {
+      target: { value: "Keep Draft" },
+    });
+    fireEvent.change(screen.getByTestId("point-chat-action-prompt-input"), {
+      target: { value: "Do not discard this template." },
+    });
+    fireEvent.click(screen.getByTestId("point-chat-action-save"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("point-chat-action-editor")).toBeVisible(),
+    );
+    expect(screen.getByTestId("point-chat-action-name-input")).toHaveValue(
+      "Keep Draft",
+    );
+    expect(screen.getByTestId("point-chat-action-prompt-input")).toHaveValue(
+      "Do not discard this template.",
+    );
+
+    // P2-10: bare ".app" and single-character patterns are rejected cleanly
+    const exclInput = screen.getByTestId("point-chat-exclusion-input");
+    fireEvent.change(exclInput, { target: { value: ".app" } });
+    fireEvent.click(screen.getByTestId("point-chat-exclusion-add"));
+    expect(
+      screen.getByText(
+        "Enter at least 2 valid characters (bare .app or .exe suffixes are not allowed).",
+      ),
+    ).toBeVisible();
+
+    // P2-16: IME composition Enter does not submit exclusion
+    bridge.updateSettings.mockClear();
+    fireEvent.change(exclInput, {
+      target: { value: "\u62db\u5546\u94f6\u884c" },
+    });
+    fireEvent.keyDown(exclInput, { key: "Enter", keyCode: 229 });
+    expect(bridge.updateSettings).not.toHaveBeenCalled();
+  });
 });

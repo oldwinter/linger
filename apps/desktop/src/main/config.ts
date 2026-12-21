@@ -28,6 +28,7 @@ import {
   POINT_CHAT_QUICK_ACTION_KINDS,
   POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
   POINT_CHAT_REASONING_EFFORTS,
+  normalizeAndValidatePointChatExclusionPattern,
 } from "../shared/point-chat.js";
 import { isUploadUrl } from "./diagnostics-upload.js";
 import type { Logger } from "./log.js";
@@ -109,11 +110,90 @@ const pointChatQuickActionConfig = z.object({
   reasoningEffort: z.enum(POINT_CHAT_REASONING_EFFORTS).optional(),
 });
 
-const pointChatPrivacyExclusionConfig = z.object({
-  id: z.string().trim().min(1).max(64),
-  pattern: z.string().trim().min(1).max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
-  policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
-});
+const pointChatPrivacyExclusionConfig = z
+  .object({
+    id: z.string().trim().min(1).max(64),
+    pattern: z
+      .string()
+      .trim()
+      .min(1)
+      .max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
+    policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
+  })
+  .superRefine((item, ctx) => {
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      item.pattern,
+    );
+    if (!validated.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pattern"],
+        message: "Invalid privacy exclusion pattern",
+      });
+    }
+  });
+
+type ParsedQuickAction = z.infer<typeof pointChatQuickActionConfig>;
+type ParsedPrivacyExclusion = z.infer<typeof pointChatPrivacyExclusionConfig>;
+
+function defaultPointChatQuickActionsCopy(): ParsedQuickAction[] {
+  return DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item }));
+}
+
+function parseResilientQuickActions(raw: unknown): {
+  readonly items: ParsedQuickAction[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  const items: ParsedQuickAction[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_QUICK_ACTIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_QUICK_ACTIONS) break;
+    const parsed = pointChatQuickActionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  if (items.length === 0 && raw.length > 0) {
+    return { items: defaultPointChatQuickActionsCopy(), corrupted: true };
+  }
+  return { items, corrupted };
+}
+
+function parseResilientPrivacyExclusions(raw: unknown): {
+  readonly items: ParsedPrivacyExclusion[];
+  readonly corrupted: boolean;
+} {
+  if (raw === undefined) {
+    return { items: [], corrupted: false };
+  }
+  if (!Array.isArray(raw)) {
+    return { items: [], corrupted: true };
+  }
+  const items: ParsedPrivacyExclusion[] = [];
+  const seen = new Set<string>();
+  let corrupted = raw.length > POINT_CHAT_MAX_PRIVACY_EXCLUSIONS;
+  for (const entry of raw) {
+    if (items.length >= POINT_CHAT_MAX_PRIVACY_EXCLUSIONS) break;
+    const parsed = pointChatPrivacyExclusionConfig.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.id)) {
+      corrupted = true;
+      continue;
+    }
+    seen.add(parsed.data.id);
+    items.push(parsed.data);
+  }
+  return { items, corrupted };
+}
 
 const pointChatConfig = z.object({
   enabled: z.boolean().default(true).catch(true),
@@ -153,19 +233,17 @@ const pointChatConfig = z.object({
     .enum(POINT_CHAT_REASONING_EFFORTS)
     .default("low")
     .catch("low"),
-  quickActions: z
-    .array(pointChatQuickActionConfig)
-    .max(POINT_CHAT_MAX_QUICK_ACTIONS)
-    .default(() =>
-      DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item })),
-    )
-    .catch(() => DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item }))),
+  quickActions: z.preprocess(
+    (raw) => parseResilientQuickActions(raw).items,
+    z.array(pointChatQuickActionConfig).max(POINT_CHAT_MAX_QUICK_ACTIONS),
+  ),
   smartActionOrdering: z.boolean().default(true).catch(true),
-  privacyExclusions: z
-    .array(pointChatPrivacyExclusionConfig)
-    .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS)
-    .default([])
-    .catch([]),
+  privacyExclusions: z.preprocess(
+    (raw) => parseResilientPrivacyExclusions(raw).items,
+    z
+      .array(pointChatPrivacyExclusionConfig)
+      .max(POINT_CHAT_MAX_PRIVACY_EXCLUSIONS),
+  ),
 });
 export type PointChatConfig = z.infer<typeof pointChatConfig>;
 
@@ -573,6 +651,8 @@ export interface UnreadableConfig {
 export class ConfigStore {
   readonly #file: string;
   readonly #unreadable: UnreadableConfig | undefined;
+  #pointChatPrivacyExclusionsCorrupted = false;
+  #pointChatQuickActionsCorrupted = false;
   #value: DesktopConfig;
 
   constructor(file: string, defaults: Partial<DesktopConfig> = {}) {
@@ -586,6 +666,21 @@ export class ConfigStore {
       stored = readJson(file);
     } catch (error) {
       reason = error instanceof Error ? error.message : String(error);
+    }
+    const rawPointChat =
+      stored.pointChat &&
+      typeof stored.pointChat === "object" &&
+      !Array.isArray(stored.pointChat)
+        ? (stored.pointChat as Record<string, unknown>)
+        : undefined;
+    if (rawPointChat) {
+      this.#pointChatPrivacyExclusionsCorrupted =
+        parseResilientPrivacyExclusions(
+          rawPointChat.privacyExclusions,
+        ).corrupted;
+      this.#pointChatQuickActionsCorrupted = parseResilientQuickActions(
+        rawPointChat.quickActions,
+      ).corrupted;
     }
     const parsed = desktopConfig.safeParse({ ...defaults, ...stored });
     if (!reason && !parsed.success)
@@ -604,6 +699,19 @@ export class ConfigStore {
     return this.#unreadable;
   }
 
+  /**
+   * True when `pointChat.privacyExclusions` in config.json contained damaged
+   * or non-array entries on load so Point & Chat can log and fail closed on
+   * unverified screenshots until the user saves a clean exclusion list.
+   */
+  pointChatPrivacyExclusionsCorrupted(): boolean {
+    return this.#pointChatPrivacyExclusionsCorrupted;
+  }
+
+  pointChatQuickActionsCorrupted(): boolean {
+    return this.#pointChatQuickActionsCorrupted;
+  }
+
   get(): DesktopConfig {
     return this.#value;
   }
@@ -617,6 +725,12 @@ export class ConfigStore {
 
   update(patch: Partial<DesktopConfig>): DesktopConfig {
     this.#value = desktopConfig.parse({ ...this.#value, ...patch });
+    if (patch.pointChat?.privacyExclusions !== undefined) {
+      this.#pointChatPrivacyExclusionsCorrupted = false;
+    }
+    if (patch.pointChat?.quickActions !== undefined) {
+      this.#pointChatQuickActionsCorrupted = false;
+    }
     // Defaults must never replace settings that could not be read.
     if (this.#unreadable) return this.#value;
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });

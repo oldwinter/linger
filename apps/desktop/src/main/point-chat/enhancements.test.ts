@@ -8,6 +8,7 @@ import {
   POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
   POINT_CHAT_MAX_QUICK_ACTIONS,
   clampPointChatOpacity,
+  normalizeAndValidatePointChatExclusionPattern,
   orderPointChatQuickActions,
   type PointChatQuickAction,
 } from "../../shared/point-chat.js";
@@ -16,11 +17,14 @@ import type { Logger } from "../log.js";
 import { EventBus, ModuleHost, type Module } from "../modules.js";
 import { tempDirectory } from "../test-support.js";
 import {
+  POINT_CHAT_BLOCKED_LABEL,
+  POINT_CHAT_SECURE_LABEL,
   formatPointChatCaptureForPocketNote,
   matchCustomPrivacyExclusion,
   projectCaptureForCardState,
   sanitizePointChatCapture,
 } from "./context-envelope.js";
+import { resolveAgentOption } from "./service-helpers.js";
 import {
   POINT_CHAT_BLUR_DISMISS_GRACE_MS,
   POINT_CHAT_CARD_EXPANDED_MAX_WIDTH,
@@ -1081,8 +1085,695 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
     const noteRes = await mockState.ipcHandlers.get(
       POINT_CHAT_IPC.cardRunLocalAction,
     )!(cardEvent, { kind: "local_note" });
-    expect(noteRes).toEqual({ ok: false, error: "Offline" });
+    expect(noteRes).toEqual({
+      ok: false,
+      errorCode: "NOTE_SAVE_FAILED",
+      error: "Offline",
+    });
 
     await h.host.stop("quit");
+  });
+
+  it("Round 1 P1-1..P1-5 + P2-11..P2-19: blocks block_all metadata & submit, enforces multi-point region & on-demand privacy, preserves hover appPath policy on inspect timeout, live-invalidates active captures on rule updates, preserves session overrides, flushes debounced resize, and guards blur/IPC", async () => {
+    const dir = tempDirectory();
+    const config = new ConfigStore(path.join(dir, "config.json"), {
+      serverUrl: "http://127.0.0.1:8080",
+      tenantId: "tenant-1",
+    });
+    const bus = new EventBus();
+    let nowMs = 20_000;
+    const startSideChatTurn = vi.fn(async () => ({
+      ok: true as const,
+      sideChatId: "side-r1",
+      parentRoomId: "room-1",
+      resolvedActorId: "actor-local",
+      messageId: "msg-r1",
+    }));
+    const noteGate: {
+      resolve?: (val: { ok: boolean; message?: string }) => void;
+    } = {};
+    const savePocketNote = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; message?: string }>((resolve) => {
+          noteGate.resolve = resolve;
+        }),
+    );
+
+    const hitTest = vi.fn();
+    const inspect = vi.fn();
+    const windowAt = vi.fn();
+    const fakeImg = {
+      getSize: () => ({ width: 300, height: 100 }),
+      isEmpty: () => false,
+      crop: () => fakeImg,
+      resize: () => fakeImg,
+      toPNG: () => Buffer.from([137, 80, 78, 71, 1, 2, 3]),
+      toJPEG: () => Buffer.from([255, 216, 255]),
+    };
+    const getSources = vi.fn(async () => [
+      {
+        id: "screen:1",
+        display_id: "1",
+        thumbnail: fakeImg,
+      },
+    ]);
+
+    const controller = new PointChatController({
+      overlayPreload: "/preload/overlay.cjs",
+      cardPreload: "/preload/card.cjs",
+      sessionCookie: async () => "cookie=1",
+      platform: "darwin",
+      captureHideDelayMs: 0,
+      blurDismissGraceMs: 350,
+      resizePersistDebounceMs: 5000,
+      now: () => nowMs,
+      clipboard: {
+        writeText: vi.fn(),
+        writeImageBuffer: vi.fn(),
+      },
+      screenCropDeps: {
+        getAllDisplays: () => [
+          {
+            id: 1,
+            bounds: { x: 0, y: 0, width: 1440, height: 900 },
+            scaleFactor: 1,
+          },
+        ],
+        getDisplayMatching: () => ({
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          scaleFactor: 1,
+        }),
+        getPrimaryDisplay: () => ({
+          id: 1,
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          scaleFactor: 1,
+        }),
+        getSources,
+      },
+      permissions: {
+        permissions: {
+          status: () => [
+            {
+              id: "accessibility",
+              state: "granted",
+              prompt: "settings_only",
+              relaunch_required: false,
+            },
+            {
+              id: "screen_recording",
+              state: "granted",
+              prompt: "settings_only",
+              relaunch_required: false,
+            },
+          ],
+          prompt: vi.fn(),
+          openSettings: vi.fn(),
+        },
+      } as never,
+      nativeBridge: {
+        hitTest,
+        adjustScope: async () => null,
+        inspect,
+        windowAt,
+      },
+      service: {
+        invalidateCache: vi.fn(),
+        resolveAgents: async () => ({
+          connected: true,
+          signedIn: true,
+          airgapEnabled: false,
+          anotherMeActorId: "actor-local",
+          agents: [
+            {
+              actorId: "actor-local",
+              displayName: "Another Me",
+              isAnotherMe: true,
+              modelLabel: "Qwen3-VL",
+              isLocal: true,
+              supportsVision: true,
+              blockedByAirgap: false,
+            },
+          ],
+        }),
+        startSideChatTurn,
+        sendFollowUpTurn: vi.fn(async () => ({ ok: true as const })),
+        cancelRun: vi.fn(async () => true),
+        promoteSideChat: vi.fn(async () => ({ ok: true as const })),
+        watchSideChat: vi.fn(async () => undefined),
+        transcribeWav: vi.fn(async () => ({ ok: false as const, error: "no" })),
+        appendPocketNote: vi.fn(async () => ({
+          ok: false as const,
+          error: "no",
+        })),
+      } as never,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        stubLanguageModule(),
+        {
+          name: "QuickNote",
+          dependsOn: [],
+          start: () => undefined,
+          stop: () => undefined,
+          savePocketNote,
+        } as unknown as Module,
+        controller,
+      ],
+      { config, log: stubLog, bus },
+    );
+    await host.start();
+
+    // P1-1: block_all strips hover & capture label/windowTitle/browserUrl/text and hard-rejects cardSubmit
+    controller.updateSettings({
+      privacyExclusions: [
+        { id: "ex_bank", pattern: "SecureBank", policy: "block_all" },
+        { id: "ex_vault", pattern: "vault-helper", policy: "no_screenshot" },
+      ],
+    });
+    hitTest.mockResolvedValue({
+      found: true,
+      mode: "element",
+      token: "tok-bank",
+      bounds: { x: 100, y: 100, width: 200, height: 50 },
+      appName: "SecureBank",
+      windowTitle: "Account #998877 Balance $42,000",
+      label: "Transfer $5000",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+    inspect.mockResolvedValueOnce({
+      found: true,
+      mode: "element",
+      token: "tok-bank",
+      bounds: { x: 100, y: 100, width: 200, height: 50 },
+      appName: "SecureBank",
+      windowTitle: "Account #998877 Balance $42,000",
+      browserUrl: "https://bank.example/accounts/998877/transfer",
+      label: "Transfer $5000",
+      text: "Account 998877 secret balance",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+
+    await controller.startSession();
+    const overlay1 = mockState.createdWindows.at(-1)!;
+    const ovEv1 = {
+      sender: overlay1.webContents,
+      senderFrame: overlay1.webContents.mainFrame,
+    };
+    const hoverRes = (await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.overlayHover,
+    )!(ovEv1, { x: 120, y: 120 })) as {
+      label: string;
+      windowTitle?: string;
+      isSecure: boolean;
+    };
+    expect(hoverRes.isSecure).toBe(true);
+    expect(hoverRes.label).toBe(POINT_CHAT_BLOCKED_LABEL);
+    expect(hoverRes.windowTitle).toBeUndefined();
+
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      ovEv1,
+      {
+        token: "tok-bank",
+        x: 120,
+        y: 120,
+        bounds: { x: 100, y: 100, width: 200, height: 50 },
+        mode: "element",
+      },
+    );
+    const bankCard = mockState.createdWindows.at(-1)!;
+    const bankCardEv = {
+      sender: bankCard.webContents,
+      senderFrame: bankCard.webContents.mainFrame,
+    };
+    const bankCap = controller.getCardState().capture!;
+    expect(bankCap.label).toBe(POINT_CHAT_BLOCKED_LABEL);
+    expect(bankCap.windowTitle).toBeUndefined();
+    expect(bankCap.browserUrl).toBeUndefined();
+    expect(bankCap.text).toBe("");
+    const bankSubmit = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(bankCardEv, { prompt: "Summarize this" });
+    expect(bankSubmit).toMatchObject({ ok: false });
+    expect(startSideChatTurn).not.toHaveBeenCalled();
+
+    // P1-3: hover hits no_screenshot solely by appPath, inspect times out (null) in window mode -> NO screenshot
+    controller.cancelSession();
+    getSources.mockClear();
+    hitTest.mockResolvedValue({
+      found: true,
+      mode: "window",
+      token: "tok-vault",
+      bounds: { x: 100, y: 100, width: 300, height: 200 },
+      appName: "GenericApp",
+      appPath: "/opt/tools/vault-helper.exe",
+      label: "Window",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    });
+    inspect.mockResolvedValueOnce(null);
+    await controller.startSession();
+    const ov2 = mockState.createdWindows.at(-1)!;
+    const ovEv2 = {
+      sender: ov2.webContents,
+      senderFrame: ov2.webContents.mainFrame,
+    };
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayHover)!(ovEv2, {
+      x: 150,
+      y: 150,
+    });
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      ovEv2,
+      {
+        token: "tok-vault",
+        x: 150,
+        y: 150,
+        bounds: { x: 100, y: 100, width: 300, height: 200 },
+        mode: "window",
+      },
+    );
+    expect(controller.getCardState().capture?.privacyExclusionPolicy).toBe(
+      "no_screenshot",
+    );
+    expect(getSources).not.toHaveBeenCalled();
+
+    // P1-2: region straddling allowed Safari at center + excluded SecureBank at corner -> blocks screenshot & marks block_all
+    controller.cancelSession();
+    hitTest.mockResolvedValue(null);
+    getSources.mockClear();
+    windowAt.mockImplementation(async (x: number) => {
+      if (x <= 110) {
+        return {
+          found: true,
+          mode: "window",
+          bounds: { x: 0, y: 0, width: 150, height: 300 },
+          appName: "SecureBank",
+          label: "SecureBank",
+          isSecure: false,
+          scopeDepth: 0,
+          maxScopeDepth: 0,
+        };
+      }
+      return {
+        found: true,
+        mode: "window",
+        bounds: { x: 150, y: 0, width: 500, height: 300 },
+        appName: "Safari",
+        label: "Docs",
+        isSecure: false,
+        scopeDepth: 0,
+        maxScopeDepth: 0,
+      };
+    });
+    await controller.startSession();
+    const ov3 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ov3.webContents, senderFrame: ov3.webContents.mainFrame },
+      { bounds: { x: 100, y: 100, width: 300, height: 150 } },
+    );
+    expect(controller.getCardState().capture?.privacyExclusionPolicy).toBe(
+      "block_all",
+    );
+    expect(getSources).not.toHaveBeenCalled();
+
+    // P1-2: region with empty/unverified windowAt -> Fail-Closed blocks desktop crop
+    controller.cancelSession();
+    windowAt.mockImplementation(async () => null);
+    await controller.startSession();
+    const ov4 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ov4.webContents, senderFrame: ov4.webContents.mainFrame },
+      { bounds: { x: 100, y: 100, width: 200, height: 120 } },
+    );
+    expect(
+      controller.getCardState().capture?.screenshotDataUrl,
+    ).toBeUndefined();
+    expect(getSources).not.toHaveBeenCalled();
+
+    // P1-2 on-demand recheck: capture with includeScreenshot=false, then an excluded window moves into the region before enabling screenshot
+    controller.cancelSession();
+    controller.updateSettings({ includeScreenshot: false });
+    windowAt.mockImplementation(async () => ({
+      found: true,
+      mode: "window",
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+      appName: "Ghostty",
+      bundleId: "com.mitchellh.ghostty",
+      label: "Terminal",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    }));
+    inspect.mockResolvedValueOnce({
+      found: true,
+      mode: "element",
+      bounds: { x: 200, y: 200, width: 300, height: 80 },
+      appName: "Ghostty",
+      bundleId: "com.mitchellh.ghostty",
+      label: "Build log",
+      text: "pnpm test passed",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+    await controller.startSession();
+    const ovOnDemand = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      {
+        sender: ovOnDemand.webContents,
+        senderFrame: ovOnDemand.webContents.mainFrame,
+      },
+      {
+        x: 220,
+        y: 220,
+        bounds: { x: 200, y: 200, width: 300, height: 80 },
+        mode: "element",
+      },
+    );
+    const odCard = mockState.createdWindows.at(-1)!;
+    const odEv = {
+      sender: odCard.webContents,
+      senderFrame: odCard.webContents.mainFrame,
+    };
+    expect(
+      controller.getCardState().capture?.screenshotDataUrl,
+    ).toBeUndefined();
+    getSources.mockClear();
+    windowAt.mockImplementation(async () => ({
+      found: true,
+      mode: "window",
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+      appName: "SecureBank",
+      label: "SecureBank",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    }));
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardToggleOption)!(odEv, {
+      includeScreenshot: true,
+    });
+    expect(
+      controller.getCardState().capture?.screenshotDataUrl,
+    ).toBeUndefined();
+    expect(getSources).not.toHaveBeenCalled();
+
+    // P1-4 + P1-5 + P2-11 + P2-12 + P2-13 + P2-15 + P2-19 on active normal Ghostty capture
+    controller.cancelSession();
+    controller.updateSettings({ includeScreenshot: true });
+    windowAt.mockImplementation(async () => ({
+      found: true,
+      mode: "window",
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+      appName: "Ghostty",
+      bundleId: "com.mitchellh.ghostty",
+      label: "Terminal",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    }));
+    inspect.mockResolvedValueOnce({
+      found: true,
+      mode: "element",
+      bounds: { x: 200, y: 200, width: 300, height: 80 },
+      appName: "Ghostty",
+      bundleId: "com.mitchellh.ghostty",
+      label: "Build log",
+      text: "pnpm test passed",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    });
+    await controller.startSession();
+    const ov5 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      { sender: ov5.webContents, senderFrame: ov5.webContents.mainFrame },
+      {
+        x: 220,
+        y: 220,
+        bounds: { x: 200, y: 200, width: 300, height: 80 },
+        mode: "element",
+      },
+    );
+    const ghosttyCard = mockState.createdWindows.at(-1)!;
+    const gEv = {
+      sender: ghosttyCard.webContents,
+      senderFrame: ghosttyCard.webContents.mainFrame,
+    };
+    expect(controller.getCardState().capture?.screenshotDataUrl).toBeDefined();
+
+    // P1-5: user disables screenshot & surrounding in card; unrelated opacity change MUST NOT re-enable them
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardToggleOption)!(gEv, {
+      includeScreenshot: false,
+      includeSurrounding: false,
+    });
+    controller.updateSettings({ opacity: 0.85, compactMode: true });
+    expect(controller.getCardState().includeScreenshot).toBe(false);
+    expect(controller.getCardState().includeSurrounding).toBe(false);
+
+    // P2-19: forbidden prototype keys rejected cleanly on cardSubmit and cardRunLocalAction
+    const forgedSubmit = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(gEv, JSON.parse('{"prompt":"hi","__proto__":{"polluted":true}}'));
+    expect(forgedSubmit).toMatchObject({ ok: false });
+    const forgedLocal = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(gEv, JSON.parse('{"kind":"local_copy","constructor":{}}'));
+    expect(forgedLocal).toMatchObject({ ok: false });
+
+    // P2-15: concurrent local_note double-click is serialized (second call returns NOTE_IN_FLIGHT)
+    const noteP1 = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(gEv, { kind: "local_note" });
+    const noteP2 = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(gEv, { kind: "local_note" });
+    expect(noteP2).toMatchObject({ ok: false, errorCode: "NOTE_IN_FLIGHT" });
+    noteGate.resolve?.({ ok: true });
+    expect(await noteP1).toEqual({ ok: true });
+    expect(savePocketNote).toHaveBeenCalledTimes(1);
+
+    // P2-11: armDictation protects card from auto-closing on blur while microphone is starting
+    controller.updateSettings({
+      autoCloseOnBlur: "idle-stage1",
+      autoPin: false,
+    });
+    expect(
+      mockState.ipcHandlers.get(POINT_CHAT_IPC.cardArmDictation)!(gEv),
+    ).toBe(true);
+    nowMs += 1000; // past 350ms blur grace, within 4000ms dictation startup guard
+    ghosttyCard.emit("blur");
+    expect(ghosttyCard.destroyed).toBe(false);
+
+    // P2-12: manually pin, then disable autoPin via settings -> clears manuallyPinned so idle blur closes
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSetPinned)!(gEv, true);
+    controller.updateSettings({ autoPin: false });
+    for (const fn of mockState.ipcListeners.get(
+      POINT_CHAT_IPC.cardSetInteractionState,
+    ) ?? []) {
+      fn(gEv, { recording: false, hasDraft: false, popoverOpen: false });
+    }
+    nowMs += 5000;
+
+    // P1-4: dynamically adding Ghostty to block_all while card is open immediately strips capture & bumps privacyRulesVersion
+    const versionBefore = controller.getCardState().privacyRulesVersion ?? 0;
+    controller.updateSettings({
+      privacyExclusions: [
+        { id: "ex_g", pattern: "Ghostty", policy: "block_all" },
+      ],
+    });
+    const afterLiveRule = controller.getCardState();
+    expect(afterLiveRule.privacyRulesVersion).toBeGreaterThan(versionBefore);
+    expect(afterLiveRule.capture?.privacyExclusionPolicy).toBe("block_all");
+    expect(afterLiveRule.capture?.screenshotDataUrl).toBeUndefined();
+    expect(afterLiveRule.capture?.text).toBe("");
+    const blockedCopy = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(gEv, { kind: "local_copy" });
+    expect(blockedCopy).toMatchObject({
+      ok: false,
+      errorCode: "PRIVACY_BLOCKED",
+    });
+
+    // Trigger blur now that manuallyPinned was cleared by autoPin: false -> closes cleanly
+    ghosttyCard.emit("blur");
+    expect(ghosttyCard.destroyed).toBe(true);
+
+    // P2-13: debounced resize flushes immediately on cancelSession (even with 5000ms debounce)
+    controller.updateSettings({
+      privacyExclusions: [],
+      rememberWindowSize: true,
+    });
+    inspect.mockResolvedValueOnce({
+      found: true,
+      mode: "element",
+      bounds: { x: 200, y: 200, width: 300, height: 80 },
+      appName: "Ghostty",
+      label: "Log",
+      text: "ok",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    });
+    await controller.startSession();
+    const ov6 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      { sender: ov6.webContents, senderFrame: ov6.webContents.mainFrame },
+      {
+        x: 220,
+        y: 220,
+        bounds: { x: 200, y: 200, width: 300, height: 80 },
+        mode: "element",
+      },
+    );
+    const resizeCard = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(
+      {
+        sender: resizeCard.webContents,
+        senderFrame: resizeCard.webContents.mainFrame,
+      },
+      { prompt: "Enter stage 2" },
+    );
+    resizeCard.bounds = { x: 100, y: 100, width: 610, height: 530 };
+    resizeCard.emit("resize");
+    // Before 5000ms timer fires, cancelSession flushes the pending resize immediately!
+    controller.cancelSession();
+    expect(controller.getSettings().settings.cardSize).toEqual({
+      width: 610,
+      height: 530,
+    });
+
+    await host.stop("quit");
+  });
+
+  it("Round 1 P1-7 + P2-9 + P2-10 + P2-13: blocks BYOK same-name Air-Gap bypass, recovers valid config exclusions on sibling corruption, validates exclusion patterns, and clamps tiny 320x220 workArea", () => {
+    // P1-7: local qwen3-8b installed, remote BYOK localmodels-byok/qwen3-8b MUST remain cloud & Air-Gap blocked
+    const modelsByComputer = new Map([
+      [
+        "comp-1",
+        [
+          {
+            model: { id: "qwen3-8b", name: "Qwen3 8B", vision: false },
+            used_by: [],
+          },
+        ],
+      ],
+    ]);
+    const byokAgent = resolveAgentOption(
+      {
+        actor: { id: "actor-byok", display_name: "Remote BYOK", kind: "agent" },
+        agent_management_id: "mgmt-byok",
+        runtime: {
+          model: "localmodels-byok/qwen3-8b",
+          placement: { computer_id: "comp-1", runtime_type: "pi" },
+        },
+      } as never,
+      undefined,
+      [],
+      modelsByComputer as never,
+      true,
+    );
+    expect(byokAgent.isLocal).toBe(false);
+    expect(byokAgent.blockedByAirgap).toBe(true);
+
+    const localLibAgent = resolveAgentOption(
+      {
+        actor: { id: "actor-lib", display_name: "Local Lib", kind: "agent" },
+        agent_management_id: "mgmt-lib",
+        runtime: {
+          model: "localmodels-lib-qwen/qwen3-8b",
+          placement: { computer_id: "comp-1", runtime_type: "pi" },
+        },
+      } as never,
+      undefined,
+      [],
+      modelsByComputer as never,
+      true,
+    );
+    expect(localLibAgent.isLocal).toBe(true);
+    expect(localLibAgent.blockedByAirgap).toBe(false);
+
+    // P2-9: single corrupted exclusion entry preserves sibling valid block_all rule and flags corruption
+    const dir = tempDirectory();
+    const cfgPath = path.join(dir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:8080",
+        pointChat: {
+          privacyExclusions: [
+            { id: "valid-1", pattern: "com.bank.secure", policy: "block_all" },
+            { id: "broken-2", pattern: ".app", policy: "not_a_policy" },
+          ],
+        },
+      }),
+    );
+    const store = new ConfigStore(cfgPath);
+    expect(store.pointChatPrivacyExclusionsCorrupted()).toBe(true);
+    expect(store.get().pointChat?.privacyExclusions).toEqual([
+      { id: "valid-1", pattern: "com.bank.secure", policy: "block_all" },
+    ]);
+
+    // P2-10: exclusion pattern validator rejects .app / .exe / 1-char and uses exact match for <=3-char tokens
+    expect(normalizeAndValidatePointChatExclusionPattern(".app").ok).toBe(
+      false,
+    );
+    expect(normalizeAndValidatePointChatExclusionPattern(".exe").ok).toBe(
+      false,
+    );
+    expect(normalizeAndValidatePointChatExclusionPattern("a").ok).toBe(false);
+    expect(normalizeAndValidatePointChatExclusionPattern("Arc").ok).toBe(true);
+    const shortExcl = [
+      { id: "arc", pattern: "arc", policy: "no_screenshot" as const },
+    ];
+    expect(
+      matchCustomPrivacyExclusion({ appName: "Search" }, shortExcl),
+    ).toBeNull();
+    expect(
+      matchCustomPrivacyExclusion({ appName: "Archive Utility" }, shortExcl),
+    ).toBeNull();
+    expect(matchCustomPrivacyExclusion({ appName: "Arc" }, shortExcl)).toBe(
+      "no_screenshot",
+    );
+
+    // P1-1: secure field sanitization clears windowTitle & browserUrl and sets safe label
+    const sec = sanitizePointChatCapture({
+      mode: "element",
+      appName: "Safari",
+      role: "AXSecureTextField",
+      windowTitle: "Secret Vault Title",
+      browserUrl: "https://vault.example/secret-path",
+      label: "My Secret Input",
+      text: "pw123",
+    });
+    expect(sec.isSecure).toBe(true);
+    expect(sec.label).toBe(POINT_CHAT_SECURE_LABEL);
+    expect(sec.windowTitle).toBeUndefined();
+    expect(sec.browserUrl).toBeUndefined();
+
+    // P2-13: tiny 320x220 workArea converges min/max without exceeding workArea
+    const tinyWork = { x: 0, y: 0, width: 320, height: 220 };
+    const tinyLimits = computeStage2WindowSizeBounds(tinyWork, 0);
+    expect(tinyLimits.minWidth).toBeLessThanOrEqual(tinyLimits.maxWidth);
+    expect(tinyLimits.maxWidth).toBeLessThanOrEqual(tinyWork.width);
+    expect(tinyLimits.minHeight).toBeLessThanOrEqual(tinyLimits.maxHeight);
+    expect(tinyLimits.maxHeight).toBeLessThanOrEqual(tinyWork.height);
+    const tinyClamped = clampResizableChatCardSize(
+      { width: 900, height: 900 },
+      tinyWork,
+    );
+    expect(tinyClamped.width).toBeLessThanOrEqual(tinyWork.width);
+    expect(tinyClamped.height).toBeLessThanOrEqual(tinyWork.height);
   });
 });

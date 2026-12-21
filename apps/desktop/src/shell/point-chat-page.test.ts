@@ -1734,4 +1734,258 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     chatPin.click();
     expect(setPinned).toHaveBeenCalledWith(true);
   });
+
+  it("Round 1 P1-1/P1-4/P1-6/P1-8/P2-11/P2-15: blocks block_all submit, binds & clears fill overrides, preserves drafts on send & fill with undo, guards local_note double-click, and syncs Escape inspector state", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    const submitGate: { resolve?: (v: { ok: boolean }) => void } = {};
+    const submit = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          submitGate.resolve = resolve;
+        }),
+    );
+    const noteGate: { resolve?: (v: { ok: boolean }) => void } = {};
+    const runLocalAction = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          noteGate.resolve = resolve;
+        }),
+    );
+    const setInteractionState = vi.fn();
+
+    const baseState = {
+      stage: "composer",
+      theme: "light",
+      platform: "darwin",
+      surface: "solid",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: false,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: true,
+      compactMode: false,
+      pinned: true,
+      opacity: 1,
+      opaqueOnHover: true,
+      opacitySupported: true,
+      reasoningEffort: "low",
+      smartActionOrdering: false,
+      privacyRulesVersion: 1,
+      quickActions: [
+        {
+          id: "fill-local",
+          kind: "prompt",
+          label: "Deep local fill",
+          icon: "code",
+          enabled: true,
+          builtIn: false,
+          prompt: "Audit security:",
+          submitMode: "fill",
+          targetAgentActorId: "agent-local",
+          reasoningEffort: "high",
+        },
+        {
+          id: "send-fast",
+          kind: "prompt",
+          label: "Quick explain",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: false,
+          prompt: "Explain quickly.",
+          submitMode: "send",
+        },
+        {
+          id: "save_note",
+          kind: "local_note",
+          label: "",
+          icon: "note",
+          enabled: true,
+          builtIn: true,
+        },
+      ],
+      capture: {
+        captureId: "cap-r1-1",
+        mode: "element",
+        bounds: { x: 100, y: 100, width: 220, height: 60 },
+        appName: "Ghostty",
+        label: "Terminal",
+        text: "npm run test",
+        isSecure: false,
+        redactedFieldCount: 0,
+        secretPatternsRedacted: 0,
+      },
+      includeScreenshot: false,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "gpt-5.4",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+        {
+          actorId: "agent-local",
+          displayName: "Local Qwen",
+          isAnotherMe: false,
+          modelLabel: "qwen3-8b",
+          isLocal: true,
+          supportsVision: false,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-cloud",
+      sideChatId: null,
+      messages: [],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "solid",
+        shadowInset: 0,
+        getState: vi.fn(async () => baseState),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        selectAgent: vi.fn(),
+        toggleOption: vi.fn(),
+        setPinned: vi.fn(async () => undefined),
+        setInteractionState,
+        runLocalAction,
+        openSettings: vi.fn(),
+        submit,
+        cancelRun: vi.fn(),
+        repoint: vi.fn(),
+        openInMain: vi.fn(async () => ({ ok: true })),
+        signIn: vi.fn(),
+        openPermission: vi.fn(),
+        armDictation: vi.fn(async () => true),
+        openExternalUrl: vi.fn(async () => true),
+        transcribeWav: vi.fn(async () => ({ ok: false })),
+        resize: vi.fn(),
+        close: vi.fn(),
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawCard, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const input = document.getElementById(
+      "prompt-input",
+    ) as HTMLTextAreaElement;
+
+    // P1-8: user writes draft, clicks "fill" -> appends non-destructively & shows Undo + override pill
+    input.value = "My unsent notes";
+    input.dispatchEvent(new Event("input"));
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-local"]',
+      )!
+      .click();
+    expect(input.value).toContain("My unsent notes");
+    expect(input.value).toContain("Audit security:");
+    expect(document.getElementById("draft-meta-bar")?.hidden).toBe(false);
+    expect(document.getElementById("draft-meta-bar")?.textContent).toContain(
+      "Local Qwen",
+    );
+    expect(document.getElementById("draft-meta-bar")?.textContent).toContain(
+      "High effort",
+    );
+
+    // Clicking Undo restores original draft cleanly
+    document.getElementById("btn-undo-draft-fill")!.click();
+    expect(input.value).toBe("My unsent notes");
+
+    // P1-8: clicking one-click "send" quick action preserves user's existing draft!
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="send-fast"]',
+      )!
+      .click();
+    submitGate.resolve?.({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledWith({ prompt: "Explain quickly." });
+    expect(input.value).toBe("My unsent notes");
+
+    // P1-6: fill on empty input binds override and normal Send forwards targetAgentActorId + reasoningEffort
+    input.value = "";
+    input.dispatchEvent(new Event("input"));
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-local"]',
+      )!
+      .click();
+    document.getElementById("btn-send")!.click();
+    expect(submit).toHaveBeenLastCalledWith({
+      prompt: "Audit security:",
+      targetAgentActorId: "agent-local",
+      reasoningEffort: "high",
+    });
+    // Typing while submit is in flight is preserved after submit resolves
+    input.value = "Edited while sending";
+    input.dispatchEvent(new Event("input"));
+    submitGate.resolve?.({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(input.value).toBe("Edited while sending");
+
+    // P2-15: double-clicking save_note while pending only triggers one IPC call
+    const noteChip = document.querySelector<HTMLButtonElement>(
+      '.quick-chip[data-action-id="save_note"]',
+    )!;
+    noteChip.click();
+    noteChip.click();
+    expect(runLocalAction).toHaveBeenCalledTimes(1);
+    noteGate.resolve?.({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // P2-11: Escape closing context inspector pushes popoverOpen: false
+    document.getElementById("context-chip-btn")!.click();
+    setInteractionState.mockClear();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(setInteractionState).toHaveBeenCalledWith(
+      expect.objectContaining({ popoverOpen: false }),
+    );
+
+    // P1-1 & P1-4: live upgrade to block_all disables send, shows banner, and preserves unsent draft
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 2,
+      capture: {
+        ...baseState.capture,
+        isSecure: true,
+        privacyExclusionPolicy: "block_all",
+        text: "",
+      },
+    });
+    expect(input.value).toBe("Edited while sending");
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+    expect(document.getElementById("guard-banner")?.textContent).toContain(
+      "privacy exclusion list",
+    );
+  });
 });

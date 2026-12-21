@@ -1,7 +1,6 @@
 import {
   findRuntimeModelMatch,
-  managedPiModelSource,
-  normalizeLocalPiModel,
+  resolveVerifiedLocalModelMatch,
 } from "@linger/service-kit/local-pi-model";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
@@ -144,37 +143,46 @@ export function toPointChatTurnMessage(msg: Message): PointChatTurnMessage {
   };
 }
 
-function matchLocalModelForAgent(
+function resolveLocalModelForAgent(
   agent: TenantAgent,
   modelsByComputer: ReadonlyMap<string, readonly LocalModelView[]>,
-): LocalModelView | undefined {
+): {
+  readonly isLocal: boolean;
+  readonly matchedLocalView: LocalModelView | undefined;
+} {
   const computerId = agent.runtime?.placement?.computer_id;
   const modelId = agent.runtime?.model?.trim() ?? "";
-  const normalized = normalizeLocalPiModel(modelId) ?? "";
   const candidates: readonly LocalModelView[] = computerId
     ? (modelsByComputer.get(computerId) ?? [])
     : [...modelsByComputer.values()].flat();
 
-  const byUser = candidates.find((entry) =>
-    entry.used_by?.some(
-      (u) =>
-        u.agent_id === agent.actor.id ||
-        u.agent_id === agent.agent_management_id,
-    ),
-  );
-  if (byUser) return byUser;
-
-  if (!normalized) return undefined;
-  return candidates.find((entry) => {
-    const id = entry.model?.id;
-    if (!id) return false;
-    return (
-      id === modelId ||
-      id === normalized ||
-      normalized.endsWith(`/${id}`) ||
-      normalized.startsWith(`localmodels-lib-${id}/`)
-    );
+  const mapped = candidates.flatMap((entry) => {
+    const id = entry.model?.id?.trim();
+    if (!id) return [];
+    return [
+      {
+        id,
+        name: entry.model?.name,
+        vision: Boolean(entry.model?.vision),
+        usedByAgentIds: (entry.used_by ?? [])
+          .map((u) => u.agent_id)
+          .filter((aid): aid is string => Boolean(aid)),
+        entry,
+      },
+    ];
   });
+
+  const resolved = resolveVerifiedLocalModelMatch({
+    modelId,
+    actorId: agent.actor.id,
+    agentManagementId: agent.agent_management_id,
+    localModels: mapped,
+  });
+
+  return {
+    isLocal: resolved.isLocal,
+    matchedLocalView: resolved.matchedLocal?.entry,
+  };
 }
 
 export function resolveAgentOption(
@@ -198,9 +206,10 @@ export function resolveAgentOption(
       ? findRuntimeModelMatch(matchedRuntime?.models, runtimeType, modelId)
       : undefined;
 
-  const matchedLocalView = matchLocalModelForAgent(agent, modelsByComputer);
-  const piSource = managedPiModelSource(modelId);
-  const isLocal = piSource === "local" || matchedLocalView !== undefined;
+  const { isLocal, matchedLocalView } = resolveLocalModelForAgent(
+    agent,
+    modelsByComputer,
+  );
   const supportsVision: boolean | "unknown" =
     matchedLocalView?.model !== undefined
       ? Boolean(matchedLocalView.model.vision)

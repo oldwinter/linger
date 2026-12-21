@@ -1218,6 +1218,48 @@
         align-items: center;
         flex-wrap: wrap;
         gap: 6px;
+        max-height: 112px;
+        overflow-y: auto;
+      }
+
+      /* ── Draft Override & Undo Pill Bar ── */
+      .draft-meta-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--secondary);
+      }
+
+      .draft-meta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 22px;
+        padding: 0 7px;
+        border: 1px solid var(--divider);
+        border-radius: 999px;
+        background: var(--surface-soft);
+        color: var(--ink);
+        font-size: 11px;
+      }
+
+      .draft-meta-btn {
+        border: 0;
+        padding: 0 3px;
+        border-radius: 4px;
+        background: transparent;
+        color: var(--secondary);
+        font-family: var(--font-sans);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+
+      .draft-meta-btn:hover {
+        background: var(--row-hover);
+        color: var(--ink);
       }
 
       .quick-chip {
@@ -1283,6 +1325,7 @@
 
       main.panel[data-stage="composer"][data-compact="true"] .quick-actions {
         gap: 4px;
+        max-height: 88px;
       }
 
       main.panel[data-stage="composer"][data-compact="true"] .quick-chip {
@@ -1671,6 +1714,8 @@
           ></button>
         </div>
 
+        <div class="draft-meta-bar" id="draft-meta-bar" hidden></div>
+
         <div class="quick-actions" id="quick-actions"></div>
       </div>
 
@@ -1755,6 +1800,7 @@
       const promptInput = document.getElementById("prompt-input");
       const btnMic = document.getElementById("btn-mic");
       const btnSend = document.getElementById("btn-send");
+      const draftMetaBar = document.getElementById("draft-meta-bar");
       const quickActions = document.getElementById("quick-actions");
       const agentPopover = document.getElementById("agent-popover");
       const morePopover = document.getElementById("more-popover");
@@ -1813,7 +1859,13 @@
 
       // Voice recording state
       let isRecording = false;
+      let isStartingVoice = false;
       let isTranscribing = false;
+      let localNoteInFlight = false;
+      let draftRevision = 0;
+      let draftOverride = null;
+      let draftUndoBackup = null;
+      let lastPrivacyRulesVersion = 0;
       let audioStream = null;
       let audioCtx = null;
       let audioSource = null;
@@ -2067,10 +2119,28 @@
         return { tone: "warn", label: t("privacyCloud") };
       };
 
+      const effectiveSubmitAgent = () => {
+        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        if (draftOverride?.targetAgentActorId) {
+          const overrideId = draftOverride.targetAgentActorId;
+          if (overrideId === "another-me") {
+            return list.find((a) => a.isAnotherMe) || list[0] || null;
+          }
+          return list.find((a) => a.actorId === overrideId) || null;
+        }
+        return selectedAgent();
+      };
+
       const canSubmitPrompt = () => {
-        const agent = selectedAgent();
+        const agent = effectiveSubmitAgent();
         if (submitting || isTranscribing) return false;
         if (cardState.signedIn === false || cardState.connected === false) {
+          return false;
+        }
+        if (
+          cardState.capture?.privacyExclusionPolicy === "block_all" &&
+          !cardState.sideChatId
+        ) {
           return false;
         }
         if (
@@ -2454,10 +2524,14 @@
       };
 
       const toggleVoiceRecording = async () => {
-        if (!cardState.voiceAvailable || isTranscribing) return;
+        if (!cardState.voiceAvailable || isTranscribing || isStartingVoice) {
+          return;
+        }
         if (!isRecording) {
           localError = null;
           localErrorMicAction = false;
+          isStartingVoice = true;
+          pushInteractionState();
           try {
             const media = navigator.mediaDevices?.getUserMedia;
             if (typeof media !== "function") {
@@ -2512,7 +2586,6 @@
             }, MAX_RECORDING_SECONDS * 1000);
             renderMicButton();
             renderGuardBanner();
-            pushInteractionState();
           } catch (err) {
             cleanupAudioCapture();
             isRecording = false;
@@ -2528,6 +2601,9 @@
             }
             renderMicButton();
             renderGuardBanner();
+          } finally {
+            isStartingVoice = false;
+            pushInteractionState();
           }
           return;
         }
@@ -2539,6 +2615,7 @@
         cleanupAudioCapture();
         if (chunks.length === 0) {
           renderMicButton();
+          pushInteractionState();
           return;
         }
 
@@ -2820,7 +2897,7 @@
 
       const renderGuardBanner = () => {
         guardBanner.textContent = "";
-        const agent = selectedAgent();
+        const agent = effectiveSubmitAgent();
 
         if (cardState.signedIn === false) {
           guardBanner.hidden = false;
@@ -2845,6 +2922,16 @@
         }
 
         if (
+          cardState.capture?.privacyExclusionPolicy === "block_all" &&
+          !cardState.sideChatId
+        ) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("privacyExclusionBlockedBanner");
+          return;
+        }
+
+        if (
           (cardState.airgapEnabled &&
             (!agent || agent.blockedByAirgap || !agent.isLocal)) ||
           agent?.blockedByAirgap
@@ -2865,6 +2952,7 @@
               name: local.displayName,
             });
             btn.addEventListener("click", () => {
+              draftOverride = null;
               api()?.selectAgent?.(local.actorId);
             });
             guardBanner.appendChild(btn);
@@ -3003,9 +3091,111 @@
         return meta?.prompt ? t(meta.prompt) : "";
       };
 
+      const resolveLocalActionErrorText = (res) => {
+        const code = res?.errorCode;
+        if (code === "PRIVACY_BLOCKED") return t("localActionPrivacyBlocked");
+        if (code === "NO_COPYABLE_CONTENT") return t("localActionNoCopyable");
+        if (code === "NOTE_UNAVAILABLE") return t("localActionNoteUnavailable");
+        if (code === "NOTE_IN_FLIGHT") return t("localActionNoteBusy");
+        if (typeof res?.error === "string" && res.error.trim()) {
+          return res.error.trim();
+        }
+        return t("localActionFailed");
+      };
+
+      const renderDraftMetaBar = () => {
+        if (!draftMetaBar) return;
+        const hasOverride = Boolean(
+          draftOverride &&
+          (draftOverride.targetAgentActorId || draftOverride.reasoningEffort),
+        );
+        const hasUndo = draftUndoBackup !== null;
+        draftMetaBar.hidden = !hasOverride && !hasUndo;
+        if (draftMetaBar.hidden) return;
+        draftMetaBar.textContent = "";
+
+        if (hasOverride) {
+          const pill = document.createElement("span");
+          pill.className = "draft-meta-pill";
+          pill.dataset.draftOverride = "true";
+          const parts = [];
+          if (draftOverride.targetAgentActorId) {
+            const list = Array.isArray(cardState.agents)
+              ? cardState.agents
+              : [];
+            const match =
+              draftOverride.targetAgentActorId === "another-me"
+                ? list.find((a) => a.isAnotherMe) || list[0]
+                : list.find(
+                    (a) => a.actorId === draftOverride.targetAgentActorId,
+                  );
+            parts.push(match?.displayName || draftOverride.targetAgentActorId);
+          }
+          if (draftOverride.reasoningEffort) {
+            const effortKey =
+              draftOverride.reasoningEffort === "low"
+                ? "draftOverrideEffortLow"
+                : draftOverride.reasoningEffort === "medium"
+                  ? "draftOverrideEffortMedium"
+                  : draftOverride.reasoningEffort === "high"
+                    ? "draftOverrideEffortHigh"
+                    : "draftOverrideEffortDefault";
+            parts.push(t(effortKey));
+          }
+          const labelSpan = document.createElement("span");
+          labelSpan.textContent = parts.join(" · ");
+          pill.appendChild(labelSpan);
+
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "draft-meta-btn";
+          clearBtn.id = "btn-clear-draft-override";
+          clearBtn.setAttribute("aria-label", t("draftOverrideClear"));
+          clearBtn.title = t("draftOverrideClear");
+          clearBtn.textContent = "×";
+          clearBtn.addEventListener("click", () => {
+            draftOverride = null;
+            renderDraftMetaBar();
+            renderGuardBanner();
+            updateSendEnabled();
+            scheduleResize();
+          });
+          pill.appendChild(clearBtn);
+          draftMetaBar.appendChild(pill);
+        }
+
+        if (hasUndo) {
+          const undoBtn = document.createElement("button");
+          undoBtn.type = "button";
+          undoBtn.className = "draft-meta-pill draft-meta-btn";
+          undoBtn.id = "btn-undo-draft-fill";
+          undoBtn.textContent = t("undoDraftFill");
+          undoBtn.addEventListener("click", () => {
+            if (draftUndoBackup === null) return;
+            promptInput.value = draftUndoBackup;
+            draftUndoBackup = null;
+            draftOverride = null;
+            draftRevision += 1;
+            syncTextareaHeight();
+            renderDraftMetaBar();
+            renderGuardBanner();
+            updateSendEnabled();
+            pushInteractionState();
+            promptInput.focus();
+            scheduleResize();
+          });
+          draftMetaBar.appendChild(undoBtn);
+        }
+      };
+
       const runLocalQuickAction = async (kind) => {
+        if (kind === "local_note" && localNoteInFlight) return;
         localError = null;
         localErrorMicAction = false;
+        if (kind === "local_note") {
+          localNoteInFlight = true;
+          renderQuickActions();
+        }
         try {
           const res = await api()?.runLocalAction?.({ kind });
           if (res && res.ok) {
@@ -3019,7 +3209,7 @@
               showToast(t("savedToPocketNote"));
             }
           } else {
-            localError = String(res?.error || t("localActionFailed"));
+            localError = resolveLocalActionErrorText(res);
             renderGuardBanner();
             scheduleResize();
           }
@@ -3027,6 +3217,11 @@
           localError = t("localActionFailed");
           renderGuardBanner();
           scheduleResize();
+        } finally {
+          if (kind === "local_note") {
+            localNoteInFlight = false;
+            renderQuickActions();
+          }
         }
       };
 
@@ -3061,11 +3256,13 @@
               !cap.isSecure &&
               cap.privacyExclusionPolicy !== "block_all" &&
               ((cap.selectedText || cap.text || "").trim() ||
-                cap.screenshotDataUrl),
+                (cap.screenshotDataUrl &&
+                  cap.privacyExclusionPolicy !== "no_screenshot")),
             );
             chip.disabled = !hasCopyable;
           } else if (isLocalNote) {
             chip.disabled =
+              localNoteInFlight ||
               !cap ||
               Boolean(cap.isSecure) ||
               cap.privacyExclusionPolicy === "block_all" ||
@@ -3100,8 +3297,41 @@
             const promptText = resolveQuickActionPrompt(action);
             if (!promptText) return;
             if (action.submitMode === "fill") {
-              promptInput.value = promptText;
+              const existing = promptInput.value;
+              if (existing.trim().length > 0) {
+                draftUndoBackup = existing;
+                const start = promptInput.selectionStart;
+                const end = promptInput.selectionEnd;
+                const hasSelectionRange =
+                  document.activeElement === promptInput &&
+                  typeof start === "number" &&
+                  typeof end === "number";
+                if (hasSelectionRange) {
+                  promptInput.value = `${existing.slice(0, start)}${promptText}${existing.slice(end)}`;
+                  const nextCursor = start + promptText.length;
+                  promptInput.setSelectionRange?.(nextCursor, nextCursor);
+                } else {
+                  promptInput.value = `${existing}\n${promptText}`;
+                }
+              } else {
+                draftUndoBackup = null;
+                promptInput.value = promptText;
+              }
+              draftRevision += 1;
+              draftOverride =
+                action.targetAgentActorId || action.reasoningEffort
+                  ? {
+                      ...(action.targetAgentActorId
+                        ? { targetAgentActorId: action.targetAgentActorId }
+                        : {}),
+                      ...(action.reasoningEffort
+                        ? { reasoningEffort: action.reasoningEffort }
+                        : {}),
+                    }
+                  : null;
               syncTextareaHeight();
+              renderDraftMetaBar();
+              renderGuardBanner();
               updateSendEnabled();
               pushInteractionState();
               promptInput.focus();
@@ -3109,6 +3339,7 @@
               return;
             }
             void submitPromptText(promptText, {
+              preserveDraft: true,
               ...(action.targetAgentActorId
                 ? { targetAgentActorId: action.targetAgentActorId }
                 : {}),
@@ -3478,6 +3709,7 @@
           });
           item.addEventListener("click", (ev) => {
             ev.stopPropagation();
+            draftOverride = null;
             closePopovers();
             api()?.selectAgent?.(agent.actorId);
           });
@@ -3579,7 +3811,7 @@
           popoverOpen: Boolean(
             inspectorOpen || agentPopoverOpen || morePopoverOpen,
           ),
-          recording: Boolean(isRecording || isTranscribing),
+          recording: Boolean(isRecording || isStartingVoice || isTranscribing),
           hovered: isHovered,
           focused: isWindowFocused,
         };
@@ -3617,6 +3849,16 @@
         const minHeight = isCompact
           ? MIN_COMPACT_BAR_HEIGHT
           : MIN_COMPOSER_HEIGHT;
+        const quickActionsHeight = quickActions.hidden
+          ? 0
+          : Math.min(
+              isCompact ? 88 : 112,
+              quickActions.scrollHeight || (isCompact ? 26 : 32),
+            );
+        const draftMetaHeight =
+          draftMetaBar && !draftMetaBar.hidden
+            ? draftMetaBar.offsetHeight || 24
+            : 0;
         const measured =
           (contextStrip.offsetHeight || (isCompact ? 28 : 36)) +
           (contextInspector.hidden
@@ -3624,7 +3866,8 @@
             : Math.min(256, contextInspector.scrollHeight || 180)) +
           (guardBanner.hidden ? 0 : guardBanner.offsetHeight || 36) +
           (promptInput.offsetHeight || 28) +
-          (quickActions.hidden ? 0 : isCompact ? 26 : 32) +
+          draftMetaHeight +
+          quickActionsHeight +
           (isCompact ? 18 : 28);
         const popoverTop =
           Number.parseInt(agentPopover.style.top || "80", 10) || 80;
@@ -3690,6 +3933,7 @@
         renderGuardBanner();
         renderChatStream();
         renderActivityRow();
+        renderDraftMetaBar();
         renderQuickActions();
         renderMicButton();
         renderAgentPopover();
@@ -3703,6 +3947,14 @@
       const submitPromptText = async (rawText, options = {}) => {
         const prompt = String(rawText || "").trim();
         if (!prompt || !canSubmitPrompt()) return;
+        const preserveDraft = Boolean(options.preserveDraft);
+        const sentRevision = draftRevision;
+        const effectiveTargetAgent =
+          options.targetAgentActorId ??
+          (!preserveDraft ? draftOverride?.targetAgentActorId : undefined);
+        const effectiveEffort =
+          options.reasoningEffort ??
+          (!preserveDraft ? draftOverride?.reasoningEffort : undefined);
         closePopovers();
         inspectorOpen = false;
         localError = null;
@@ -3712,12 +3964,10 @@
         try {
           const payload = {
             prompt,
-            ...(options.targetAgentActorId
-              ? { targetAgentActorId: options.targetAgentActorId }
+            ...(effectiveTargetAgent
+              ? { targetAgentActorId: effectiveTargetAgent }
               : {}),
-            ...(options.reasoningEffort
-              ? { reasoningEffort: options.reasoningEffort }
-              : {}),
+            ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
           };
           const result = await api()?.submit?.(payload);
           if (result && result.ok === false) {
@@ -3730,8 +3980,10 @@
                     ).trim()
                   : "";
             localError = errMsg || t("submitFailed");
-          } else {
+          } else if (!preserveDraft && draftRevision === sentRevision) {
             promptInput.value = "";
+            draftOverride = null;
+            draftUndoBackup = null;
             syncTextareaHeight();
           }
         } catch {
@@ -3895,6 +4147,13 @@
       });
 
       promptInput.addEventListener("input", () => {
+        draftRevision += 1;
+        if (promptInput.value.trim().length === 0) {
+          draftOverride = null;
+          draftUndoBackup = null;
+          renderDraftMetaBar();
+          renderGuardBanner();
+        }
         syncTextareaHeight();
         updateSendEnabled();
         pushInteractionState();
@@ -3916,6 +4175,7 @@
           if (inspectorOpen) {
             inspectorOpen = false;
             renderContextInspector();
+            pushInteractionState();
             scheduleResize();
             promptInput.focus();
             return;
@@ -3978,6 +4238,7 @@
           if (count > 0 && event.key === "Enter") {
             event.preventDefault();
             const picked = cardState.agents[agentFocusIdx];
+            draftOverride = null;
             closePopovers();
             if (picked) api()?.selectAgent?.(picked.actorId);
             promptInput.focus();
@@ -4005,8 +4266,18 @@
         const prevStage = cardState.stage;
         const prevSideChatId = cardState.sideChatId;
         const prevCaptureId = cardState.capture?.captureId ?? null;
+        const prevPrivacyVersion = lastPrivacyRulesVersion;
         cardState = { ...cardState, ...next };
         const nextCaptureId = cardState.capture?.captureId ?? null;
+        const nextPrivacyVersion =
+          typeof cardState.privacyRulesVersion === "number"
+            ? cardState.privacyRulesVersion
+            : prevPrivacyVersion;
+        if (nextPrivacyVersion !== prevPrivacyVersion) {
+          lastPrivacyRulesVersion = nextPrivacyVersion;
+          cachedSummaryMedia.clear();
+          lastRenderedStreamKey = "";
+        }
         if (
           cardState.stage === "composer" ||
           cardState.stage === "idle" ||
@@ -4021,6 +4292,10 @@
           cardState.stage !== prevStage ||
           cardState.sideChatId !== prevSideChatId ||
           nextCaptureId !== prevCaptureId;
+        if (sessionChanged && nextCaptureId !== prevCaptureId) {
+          draftOverride = null;
+          draftUndoBackup = null;
+        }
         if (
           sessionChanged ||
           cardState.stage === "idle" ||

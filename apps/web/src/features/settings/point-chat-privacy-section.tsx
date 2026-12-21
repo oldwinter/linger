@@ -21,6 +21,7 @@ import { cn } from "@/lib/cn";
 import { pointChatSettingsMessages as m } from "./point-chat-settings.messages";
 import {
   createSafeItemId,
+  normalizeAndValidateExclusionPattern,
   POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS,
   POINT_CHAT_MAX_PRIVACY_EXCLUSIONS,
 } from "./point-chat-settings-model";
@@ -63,6 +64,11 @@ export function PointChatPrivacySection({
       .trim()
       .slice(0, POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS);
     if (!trimmed) return;
+    const validated = normalizeAndValidateExclusionPattern(trimmed);
+    if (!validated.ok) {
+      setError(t(m.privacyExclusionInvalidPattern));
+      return;
+    }
     if (atLimit) {
       setError(
         t(m.privacyExclusionLimitReached, {
@@ -71,9 +77,13 @@ export function PointChatPrivacySection({
       );
       return;
     }
-    const lower = trimmed.toLowerCase();
     if (
-      exclusions.some((item) => item.pattern.trim().toLowerCase() === lower)
+      exclusions.some((item) => {
+        const existing = normalizeAndValidateExclusionPattern(item.pattern);
+        return existing.ok
+          ? existing.normalized === validated.normalized
+          : item.pattern.trim().toLowerCase() === validated.rawNormalized;
+      })
     ) {
       setError(t(m.privacyExclusionDuplicate));
       return;
@@ -194,6 +204,13 @@ export function PointChatPrivacySection({
               if (error) setError(null);
             }}
             onKeyDown={(ev) => {
+              if (
+                ev.nativeEvent.isComposing ||
+                ev.keyCode === 229 ||
+                ev.repeat
+              ) {
+                return;
+              }
               if (ev.key === "Enter") {
                 ev.preventDefault();
                 handleAddExclusion();
@@ -216,7 +233,7 @@ export function PointChatPrivacySection({
             <SelectItem value="no_screenshot">
               {t(m.privacyPolicyNoScreenshot)}
             </SelectItem>
-            <SelectItem value="block_all">
+            <SelectItem data-voice-risk="confirm" value="block_all">
               {t(m.privacyPolicyBlockAll)}
             </SelectItem>
           </Select>
@@ -272,13 +289,14 @@ export function PointChatPrivacySection({
                   <SelectItem value="no_screenshot">
                     {t(m.privacyPolicyNoScreenshot)}
                   </SelectItem>
-                  <SelectItem value="block_all">
+                  <SelectItem data-voice-risk="confirm" value="block_all">
                     {t(m.privacyPolicyBlockAll)}
                   </SelectItem>
                 </Select>
                 <button
                   aria-label={t(m.privacyRemoveExclusion)}
                   className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-(--app-status-danger-surface) hover:text-app-danger disabled:opacity-35"
+                  data-voice-risk="never"
                   disabled={saving}
                   onClick={() => handleRemove(item.id)}
                   title={t(m.privacyRemoveExclusion)}

@@ -339,16 +339,17 @@ function firstNonEmpty(
 }
 
 function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
-  const label =
-    firstNonEmpty(
-      hit.title,
-      hit.isSecure ? undefined : hit.valuePreview,
-      hit.description,
-      hit.windowTitle,
-      hit.roleDescription,
-      hit.role,
-      hit.appName,
-    ) ?? "Selected item";
+  const label = hit.isSecure
+    ? "Protected field"
+    : (firstNonEmpty(
+        hit.title,
+        hit.valuePreview,
+        hit.description,
+        hit.windowTitle,
+        hit.roleDescription,
+        hit.role,
+        hit.appName,
+      ) ?? "Selected item");
   return {
     found: hit.found,
     mode: hit.kind === "window_fallback" ? "window" : "element",
@@ -361,7 +362,9 @@ function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
     ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
     ...(hit.appPath ? { appPath: hit.appPath } : {}),
     ...(hit.pid !== undefined ? { pid: hit.pid } : {}),
-    ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    ...(!hit.isSecure && hit.windowTitle
+      ? { windowTitle: hit.windowTitle }
+      : {}),
     ...(hit.role ? { role: hit.role } : {}),
     ...(hit.subrole ? { subrole: hit.subrole } : {}),
     label,
@@ -389,15 +392,16 @@ function mapContextToInspect(
       maxScopeDepth: depthMeta?.maxScopeDepth ?? 0,
     };
   }
-  const label =
-    firstNonEmpty(
-      ctx.title,
-      ctx.description,
-      ctx.windowTitle,
-      ctx.roleDescription,
-      ctx.role,
-      ctx.appName,
-    ) ?? "Selected element";
+  const label = ctx.isSecure
+    ? "Protected field"
+    : (firstNonEmpty(
+        ctx.title,
+        ctx.description,
+        ctx.windowTitle,
+        ctx.roleDescription,
+        ctx.role,
+        ctx.appName,
+      ) ?? "Selected element");
   const text = ctx.isSecure
     ? undefined
     : firstNonEmpty(ctx.value, ctx.title, ctx.description);
@@ -424,8 +428,10 @@ function mapContextToInspect(
     ...(ctx.bundleId ? { bundleId: ctx.bundleId } : {}),
     ...(ctx.appPath ? { appPath: ctx.appPath } : {}),
     ...(ctx.pid !== undefined ? { pid: ctx.pid } : {}),
-    ...(ctx.windowTitle ? { windowTitle: ctx.windowTitle } : {}),
-    ...(ctx.browserUrl ? { browserUrl: ctx.browserUrl } : {}),
+    ...(!ctx.isSecure && ctx.windowTitle
+      ? { windowTitle: ctx.windowTitle }
+      : {}),
+    ...(!ctx.isSecure && ctx.browserUrl ? { browserUrl: ctx.browserUrl } : {}),
     ...(ctx.role ? { role: ctx.role } : {}),
     ...(ctx.subrole ? { subrole: ctx.subrole } : {}),
     label,

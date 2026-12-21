@@ -174,6 +174,41 @@ export function clampPointChatOpacity(value: number | undefined): number {
   );
 }
 
+export function strictestPointChatPrivacyPolicy(
+  a: PointChatPrivacyExclusionPolicy | null | undefined,
+  b: PointChatPrivacyExclusionPolicy | null | undefined,
+): PointChatPrivacyExclusionPolicy | null {
+  if (a === "block_all" || b === "block_all") return "block_all";
+  if (a === "no_screenshot" || b === "no_screenshot") return "no_screenshot";
+  return null;
+}
+
+export function normalizeAndValidatePointChatExclusionPattern(raw: string):
+  | {
+      readonly ok: true;
+      readonly rawNormalized: string;
+      readonly normalized: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "empty" | "too_short" | "too_long";
+    } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  if (trimmed.length > POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS) {
+    return { ok: false, reason: "too_long" };
+  }
+  const rawNormalized = trimmed.toLowerCase();
+  const normalized = rawNormalized.replace(/\.(?:app|exe)$/u, "").trim();
+  if (!normalized) return { ok: false, reason: "empty" };
+  // Reject bare punctuation or single-character tokens that would over-match apps.
+  const stripped = normalized.replace(/[\s._-]+/gu, "");
+  if (Array.from(stripped).length < 2) {
+    return { ok: false, reason: "too_short" };
+  }
+  return { ok: true, rawNormalized, normalized };
+}
+
 const CODE_OR_TERMINAL_APP_PATTERNS = [
   /terminal/iu,
   /iterm/iu,
@@ -509,6 +544,14 @@ export interface PointChatCardInteractionState {
 export interface PointChatLocalActionResult {
   readonly ok: boolean;
   readonly copiedKind?: "text" | "image";
+  readonly errorCode?:
+    | "NO_CAPTURE"
+    | "PRIVACY_BLOCKED"
+    | "NO_COPYABLE_CONTENT"
+    | "COPY_FAILED"
+    | "NOTE_IN_FLIGHT"
+    | "NOTE_UNAVAILABLE"
+    | "NOTE_SAVE_FAILED";
   readonly error?: string;
 }
 
@@ -533,6 +576,7 @@ export interface PointChatCardState {
   readonly reasoningEffort: PointChatReasoningEffort;
   readonly quickActions: readonly PointChatQuickAction[];
   readonly smartActionOrdering: boolean;
+  readonly privacyRulesVersion?: number;
   readonly capture: PointChatTargetCapture | null;
   readonly includeScreenshot: boolean;
   readonly includeSurrounding: boolean;

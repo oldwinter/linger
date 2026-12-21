@@ -66,7 +66,13 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   previewContextPill: "Context",
   previewTerminalTarget: "Ghostty · TypeError stack trace",
   previewWebTarget: "Browser · Architecture RFC",
+  previewWebHeadline:
+    "Every Point & Chat capture passes through four on-device privacy layers before formatting the prompt envelope.",
+  previewWebBody:
+    "Layer 1 strips secure inputs and excluded apps, Layer 2 scrubs secrets and URL tokens, Layer 3 neutralizes injection tags, and Layer 4 enforces the 4 KB cap.",
   previewRegionTarget: "420 × 260 region · Latency chart",
+  previewRegionChartTitle: "P95 Latency Breakdown (ms)",
+  previewAirgapBlockedBadge: "Air-Gap blocked · switch to local model",
 
   // Floating Window & Toolbar
   windowSectionTitle: "Floating window & toolbar",
@@ -141,6 +147,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   actionKindPromptSend: "One-click send",
   actionKindPromptFill: "Fill input",
   actionKindLocalZeroToken: "Local · 0 tokens",
+  actionKindWorkspaceNote: "0 tokens · Workspace Pocket Note",
   actionMoveUp: "Move up",
   actionMoveDown: "Move down",
   actionEdit: "Edit",
@@ -203,9 +210,11 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   privacyOpenAirlock: "Privacy Airlock",
   privacyExclusionsTitle: "Custom sensitive app exclusions",
   privacyExclusionsDescription:
-    "Enforced inside Layer 1 alongside built-in password manager rules. Matches app name, bundle ID, or process name.",
+    "Enforced inside Layer 1 alongside built-in password manager rules. Matches app name, bundle ID, or process name on macOS/Windows, and window or app display name on Linux.",
   privacyExclusionPlaceholder:
     "App name or bundle ID (e.g. Banking, com.apple.mail, Slack)",
+  privacyExclusionInvalidPattern:
+    "Enter at least 2 valid characters (bare .app or .exe suffixes are not allowed).",
   privacyPolicyNoScreenshot: "No screenshot (keep redacted text)",
   privacyPolicyBlockAll: "Block all capture",
   privacyAddExclusion: "Add exclusion",
@@ -235,4 +244,8 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   permissionActionFailed:
     "Could not update macOS permissions. Open System Settings and try again.",
   saveFailed: "Could not update Point & Chat settings.",
+  loadFailedTitle: "Could not load Point & Chat settings",
+  loadFailedDescription:
+    "The desktop bridge did not return your current Point & Chat configuration. Try reloading.",
+  loadFailedRetry: "Retry",
 });

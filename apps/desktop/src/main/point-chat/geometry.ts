@@ -175,19 +175,25 @@ export function clampResizableChatCardSize(
   requested: Partial<PointChatCardSize>,
   workArea: PointChatBounds,
 ): PointChatCardSize {
+  const workWidth = Math.max(120, Math.floor(workArea.width));
+  const workHeight = Math.max(120, Math.floor(workArea.height));
+  const availWidth = Math.max(
+    120,
+    Math.min(workWidth, workWidth - POINT_CHAT_EDGE_MARGIN * 2),
+  );
+  const availHeight = Math.max(
+    120,
+    Math.min(workHeight, workHeight - POINT_CHAT_EDGE_MARGIN * 2),
+  );
+  const minWidth = Math.min(POINT_CHAT_CARD_EXPANDED_MIN_WIDTH, availWidth);
+  const minHeight = Math.min(POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT, availHeight);
   const maxWidth = Math.max(
-    POINT_CHAT_CARD_EXPANDED_MIN_WIDTH,
-    Math.min(
-      POINT_CHAT_CARD_EXPANDED_MAX_WIDTH,
-      Math.floor(workArea.width - POINT_CHAT_EDGE_MARGIN * 2),
-    ),
+    minWidth,
+    Math.min(POINT_CHAT_CARD_EXPANDED_MAX_WIDTH, availWidth),
   );
   const maxHeight = Math.max(
-    POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT,
-    Math.min(
-      POINT_CHAT_CARD_EXPANDED_RESIZE_MAX_HEIGHT,
-      Math.floor(workArea.height - POINT_CHAT_EDGE_MARGIN * 2),
-    ),
+    minHeight,
+    Math.min(POINT_CHAT_CARD_EXPANDED_RESIZE_MAX_HEIGHT, availHeight),
   );
   const rawWidth =
     requested.width !== undefined && Number.isFinite(requested.width)
@@ -198,14 +204,8 @@ export function clampResizableChatCardSize(
       ? Math.round(requested.height)
       : POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT;
   return {
-    width: Math.min(
-      maxWidth,
-      Math.max(POINT_CHAT_CARD_EXPANDED_MIN_WIDTH, rawWidth),
-    ),
-    height: Math.min(
-      maxHeight,
-      Math.max(POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT, rawHeight),
-    ),
+    width: Math.min(maxWidth, Math.max(minWidth, rawWidth)),
+    height: Math.min(maxHeight, Math.max(minHeight, rawHeight)),
   };
 }
 
@@ -219,6 +219,13 @@ export function computeStage2WindowSizeBounds(
   readonly maxHeight: number;
 } {
   const inset = Math.max(0, Math.round(shadowInset));
+  const minVisible = clampResizableChatCardSize(
+    {
+      width: POINT_CHAT_CARD_EXPANDED_MIN_WIDTH,
+      height: POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT,
+    },
+    workArea,
+  );
   const maxVisible = clampResizableChatCardSize(
     {
       width: POINT_CHAT_CARD_EXPANDED_MAX_WIDTH,
@@ -227,8 +234,8 @@ export function computeStage2WindowSizeBounds(
     workArea,
   );
   return {
-    minWidth: POINT_CHAT_CARD_EXPANDED_MIN_WIDTH + inset * 2,
-    minHeight: POINT_CHAT_CARD_EXPANDED_MIN_HEIGHT + inset * 2,
+    minWidth: minVisible.width + inset * 2,
+    minHeight: minVisible.height + inset * 2,
     maxWidth: maxVisible.width + inset * 2,
     maxHeight: maxVisible.height + inset * 2,
   };

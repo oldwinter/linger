@@ -60,7 +60,7 @@ export interface PointChatQuickActionsSectionProps {
   readonly saving: boolean;
   readonly onUpdateActions: (
     next: readonly DesktopPointChatQuickAction[],
-  ) => void;
+  ) => Promise<boolean> | boolean | void;
   readonly onToggleSmartOrdering: (next: boolean) => void;
 }
 
@@ -114,7 +114,7 @@ export function PointChatQuickActionsSection({
     });
   }
 
-  function handleSaveEditor() {
+  async function handleSaveEditor() {
     if (!editor) return;
     const trimmedLabel = editor.label
       .trim()
@@ -159,7 +159,11 @@ export function PointChatQuickActionsSection({
         ...(targetAgentActorId ? { targetAgentActorId } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
       };
-      onUpdateActions([...actions, created]);
+      const saved = await onUpdateActions([...actions, created]);
+      if (saved === false) {
+        setValidationError(t(m.saveFailed));
+        return;
+      }
       setEditor(null);
       setValidationError(null);
       return;
@@ -223,7 +227,11 @@ export function PointChatQuickActionsSection({
       }
       return out as unknown as DesktopPointChatQuickAction;
     });
-    onUpdateActions(cleaned);
+    const saved = await onUpdateActions(cleaned);
+    if (saved === false) {
+      setValidationError(t(m.saveFailed));
+      return;
+    }
     setEditor(null);
     setValidationError(null);
   }
@@ -242,11 +250,11 @@ export function PointChatQuickActionsSection({
     const [moved] = copy.splice(fromIndex, 1);
     if (!moved) return;
     copy.splice(toIndex, 0, moved);
-    onUpdateActions(copy);
+    void onUpdateActions(copy);
   }
 
   function toggleAction(id: string) {
-    onUpdateActions(
+    void onUpdateActions(
       actions.map((item) =>
         item.id === id ? { ...item, enabled: !item.enabled } : item,
       ),
@@ -254,12 +262,12 @@ export function PointChatQuickActionsSection({
   }
 
   function deleteAction(id: string) {
-    onUpdateActions(actions.filter((item) => item.id !== id));
+    void onUpdateActions(actions.filter((item) => item.id !== id));
     if (editor?.actionId === id) setEditor(null);
   }
 
   function handleResetDefaults() {
-    onUpdateActions(
+    void onUpdateActions(
       DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item })),
     );
     setConfirmingReset(false);
@@ -275,6 +283,7 @@ export function PointChatQuickActionsSection({
             <>
               <Button
                 data-testid="point-chat-reset-actions-confirm"
+                data-voice-risk="confirm"
                 disabled={saving}
                 onClick={handleResetDefaults}
                 size="compact"
@@ -294,6 +303,7 @@ export function PointChatQuickActionsSection({
           ) : (
             <Button
               data-testid="point-chat-reset-actions"
+              data-voice-risk="confirm"
               disabled={saving}
               onClick={() => setConfirmingReset(true)}
               size="compact"
@@ -358,11 +368,14 @@ export function PointChatQuickActionsSection({
           const boundAgent = action.targetAgentActorId
             ? agents.find((a) => a.actorId === action.targetAgentActorId)
             : undefined;
-          const kindBadge = isLocalTool
-            ? t(m.actionKindLocalZeroToken)
-            : action.submitMode === "fill"
-              ? t(m.actionKindPromptFill)
-              : t(m.actionKindPromptSend);
+          const kindBadge =
+            action.kind === "local_copy"
+              ? t(m.actionKindLocalZeroToken)
+              : action.kind === "local_note"
+                ? t(m.actionKindWorkspaceNote)
+                : action.submitMode === "fill"
+                  ? t(m.actionKindPromptFill)
+                  : t(m.actionKindPromptSend);
 
           return (
             <div
@@ -457,6 +470,7 @@ export function PointChatQuickActionsSection({
                   <button
                     aria-label={t(m.actionDelete)}
                     className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-(--app-status-danger-surface) hover:text-app-danger disabled:opacity-35"
+                    data-voice-risk="never"
                     disabled={saving}
                     onClick={() => deleteAction(action.id)}
                     title={t(m.actionDelete)}
@@ -584,7 +598,7 @@ export function PointChatQuickActionsSection({
                       value={editor.submitMode}
                       variant="field"
                     >
-                      <SelectItem value="send">
+                      <SelectItem data-voice-risk="never" value="send">
                         {t(m.actionFieldSubmitSend)}
                       </SelectItem>
                       <SelectItem value="fill">
@@ -671,7 +685,7 @@ export function PointChatQuickActionsSection({
               <Button
                 data-testid="point-chat-action-save"
                 disabled={saving}
-                onClick={handleSaveEditor}
+                onClick={() => void handleSaveEditor()}
                 size="compact"
                 tone="primary"
               >

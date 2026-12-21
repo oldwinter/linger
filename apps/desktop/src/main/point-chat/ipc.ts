@@ -16,6 +16,7 @@ import {
   POINT_CHAT_QUICK_ACTION_KINDS,
   POINT_CHAT_QUICK_ACTION_SUBMIT_MODES,
   POINT_CHAT_REASONING_EFFORTS,
+  normalizeAndValidatePointChatExclusionPattern,
   type PointChatBounds,
   type PointChatCardInteractionState,
   type PointChatCardState,
@@ -138,7 +139,19 @@ const privacyExclusionSchema = z
       .max(POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS),
     policy: z.enum(POINT_CHAT_PRIVACY_EXCLUSION_POLICIES),
   })
-  .strict();
+  .strict()
+  .superRefine((item, ctx) => {
+    const validated = normalizeAndValidatePointChatExclusionPattern(
+      item.pattern,
+    );
+    if (!validated.ok) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["pattern"],
+        message: "Exclusion pattern must be at least 2 valid characters.",
+      });
+    }
+  });
 
 export const pointChatSettingsPatchSchema = z
   .object({
@@ -371,6 +384,17 @@ export function registerPointChatWindowIpc(
     if (!host.isCardSender(event)) throw new Error("Not allowed");
   };
 
+  const safeParsePayload = <T>(
+    schema: z.ZodType<T>,
+    raw: unknown,
+  ): z.ZodSafeParseResult<T> => {
+    try {
+      return schema.safeParse(rejectForbiddenKeys(raw));
+    } catch {
+      return schema.safeParse(Symbol("forbidden-key"));
+    }
+  };
+
   ipcMain.handle(POINT_CHAT_IPC.overlayGetState, (event) => {
     requireOverlay(event);
     const state = host.getOverlayStateForSender(event);
@@ -380,7 +404,7 @@ export function registerPointChatWindowIpc(
 
   ipcMain.handle(POINT_CHAT_IPC.overlayHover, (event, rawInput: unknown) => {
     requireOverlay(event);
-    const parsed = pointInputSchema.safeParse(rawInput);
+    const parsed = safeParsePayload(pointInputSchema, rawInput);
     if (!parsed.success) return null;
     return host.hoverAt(parsed.data);
   });
@@ -389,7 +413,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.overlayScopeDelta,
     (event, rawInput: unknown) => {
       requireOverlay(event);
-      const parsed = scopeDeltaSchema.safeParse(rawInput);
+      const parsed = safeParsePayload(scopeDeltaSchema, rawInput);
       if (!parsed.success) return null;
       return host.adjustScope(parsed.data);
     },
@@ -399,7 +423,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.overlayCommitElement,
     (event, rawInput: unknown) => {
       requireOverlay(event);
-      const parsed = commitElementSchema.safeParse(rawInput);
+      const parsed = safeParsePayload(commitElementSchema, rawInput);
       if (!parsed.success) {
         return { ok: false, error: "Invalid selection bounds." };
       }
@@ -411,7 +435,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.overlayCommitRegion,
     (event, rawInput: unknown) => {
       requireOverlay(event);
-      const parsed = commitRegionSchema.safeParse(rawInput);
+      const parsed = safeParsePayload(commitRegionSchema, rawInput);
       if (!parsed.success) {
         return { ok: false, error: "Invalid region bounds." };
       }
@@ -454,7 +478,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.cardToggleOption,
     (event, rawPatch: unknown) => {
       requireCard(event);
-      const parsed = toggleOptionSchema.safeParse(rawPatch);
+      const parsed = safeParsePayload(toggleOptionSchema, rawPatch);
       if (!parsed.success) return;
       return host.toggleOption(parsed.data);
     },
@@ -469,7 +493,7 @@ export function registerPointChatWindowIpc(
 
   ipcMain.handle(POINT_CHAT_IPC.cardSubmit, (event, rawInput: unknown) => {
     requireCard(event);
-    const parsed = submitSchema.safeParse(rawInput);
+    const parsed = safeParsePayload(submitSchema, rawInput);
     if (!parsed.success) {
       return { ok: false, error: "Enter a question first." };
     }
@@ -480,7 +504,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.cardRunLocalAction,
     (event, rawInput: unknown) => {
       requireCard(event);
-      const parsed = localActionSchema.safeParse(rawInput);
+      const parsed = safeParsePayload(localActionSchema, rawInput);
       if (!parsed.success) {
         return { ok: false, error: "Invalid quick action." };
       }
@@ -553,13 +577,13 @@ export function registerPointChatWindowIpc(
     rawState: unknown,
   ): void => {
     if (!host.isCardSender(event)) return;
-    const parsed = interactionStateSchema.safeParse(rawState);
+    const parsed = safeParsePayload(interactionStateSchema, rawState);
     if (!parsed.success) return;
     host.setInteractionState(parsed.data);
   };
   const onCardResize = (event: IpcMainEvent, rawSize: unknown): void => {
     if (!host.isCardSender(event)) return;
-    const parsed = resizeSchema.safeParse(rawSize);
+    const parsed = safeParsePayload(resizeSchema, rawSize);
     if (!parsed.success) return;
     host.resizeCard(parsed.data);
   };

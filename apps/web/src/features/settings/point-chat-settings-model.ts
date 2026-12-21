@@ -379,3 +379,28 @@ export function createSafeItemId(prefix: string): string {
   const random = Math.random().toString(36).slice(2, 8);
   return `${prefix}_${Date.now().toString(36)}_${random}`;
 }
+
+export function normalizeAndValidateExclusionPattern(raw: string):
+  | {
+      readonly ok: true;
+      readonly rawNormalized: string;
+      readonly normalized: string;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "empty" | "too_short" | "too_long";
+    } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  if (trimmed.length > POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS) {
+    return { ok: false, reason: "too_long" };
+  }
+  const rawNormalized = trimmed.toLowerCase();
+  const normalized = rawNormalized.replace(/\.(?:app|exe)$/u, "").trim();
+  if (!normalized) return { ok: false, reason: "empty" };
+  const stripped = normalized.replace(/[\s._-]+/gu, "");
+  if (Array.from(stripped).length < 2) {
+    return { ok: false, reason: "too_short" };
+  }
+  return { ok: true, rawNormalized, normalized };
+}

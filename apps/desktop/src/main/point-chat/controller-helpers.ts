@@ -19,6 +19,7 @@ import {
   POINT_CHAT_IPC,
   clampPointChatOpacity,
   orderPointChatQuickActions,
+  strictestPointChatPrivacyPolicy,
   type PointChatAgentOption,
   type PointChatBounds,
   type PointChatCaptureMode,
@@ -47,6 +48,8 @@ import { currentShellColors } from "../shell-theme.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import type { WindowManagerModule } from "../window-manager.js";
 import {
+  POINT_CHAT_BLOCKED_LABEL,
+  POINT_CHAT_SECURE_LABEL,
   buildPointChatEnvelope,
   buildTargetCaptureRecord,
   isSecureFieldIndicator,
@@ -504,8 +507,12 @@ export function reconcileActiveCardDisplays(params: {
   const win = params.cardWindow;
   if (!win || win.isDestroyed() || typeof win.getBounds !== "function") return;
   const currentBounds = win.getBounds();
+  // Use the card's current display when already open so cross-monitor drags
+  // stay clamped to the active monitor rather than snapping back to capture display.
   const targetDisplay = pickTargetDisplay(
-    params.capture?.bounds ?? currentBounds,
+    params.stage === "chat"
+      ? currentBounds
+      : (params.capture?.bounds ?? currentBounds),
     displays,
   );
   const nextWorkArea = { ...targetDisplay.workArea };
@@ -600,6 +607,17 @@ export function buildHoverPayload(
     },
     privacyExclusions,
   );
+  const isBlockedAll = excludedPolicy === "block_all";
+  const isSecure =
+    isBlockedAll ||
+    isSecureFieldIndicator({
+      isSecure: hit.isSecure,
+      ...(hit.role ? { role: hit.role } : {}),
+      ...(hit.subrole ? { subrole: hit.subrole } : {}),
+      appName: hit.appName,
+      ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+      ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    });
   return {
     found: hit.found,
     mode: hit.mode ?? "element",
@@ -611,11 +629,202 @@ export function buildHoverPayload(
     appName: hit.appName || "Screen",
     ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
     ...(appIconDataUrl ? { appIconDataUrl } : {}),
+    ...(!isSecure && hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    ...(!isBlockedAll && hit.role ? { role: hit.role } : {}),
+    label: isBlockedAll
+      ? POINT_CHAT_BLOCKED_LABEL
+      : isSecure
+        ? POINT_CHAT_SECURE_LABEL
+        : hit.label || hit.appName || "Selected item",
+    isSecure,
+    scopeDepth: hit.scopeDepth,
+    maxScopeDepth: hit.maxScopeDepth,
+  };
+}
+
+export interface HoverIdentityRecord {
+  readonly appName: string;
+  readonly bundleId?: string;
+  readonly appPath?: string;
+  readonly windowTitle?: string;
+  readonly role?: string;
+  readonly subrole?: string;
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly isSecure: boolean;
+  readonly exclusionPolicy: PointChatPrivacyExclusionPolicy | null;
+}
+
+export function buildHoverIdentityRecord(
+  hit: NativePointHit,
+  privacyExclusions?: readonly PointChatPrivacyExclusion[],
+): HoverIdentityRecord {
+  const exclusionPolicy = matchCustomPrivacyExclusion(
+    {
+      appName: hit.appName,
+      ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+      ...(hit.appPath ? { appPath: hit.appPath } : {}),
+    },
+    privacyExclusions,
+  );
+  const isSecure =
+    exclusionPolicy === "block_all" ||
+    isSecureFieldIndicator({
+      isSecure: hit.isSecure,
+      ...(hit.role ? { role: hit.role } : {}),
+      ...(hit.subrole ? { subrole: hit.subrole } : {}),
+      appName: hit.appName,
+      ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+      ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+    });
+  return {
+    appName: hit.appName || "Screen",
+    ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+    ...(hit.appPath ? { appPath: hit.appPath } : {}),
     ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
     ...(hit.role ? { role: hit.role } : {}),
-    label: hit.label || hit.appName || "Selected item",
-    isSecure:
-      excludedPolicy === "block_all" ||
+    ...(hit.subrole ? { subrole: hit.subrole } : {}),
+    ...(hit.windowId !== undefined ? { windowId: hit.windowId } : {}),
+    ...(hit.pid !== undefined ? { pid: hit.pid } : {}),
+    isSecure,
+    exclusionPolicy,
+  };
+}
+
+/**
+ * Computes deduplicated probe points across a bounding rectangle (center first,
+ * then inset corners and edge midpoints) so region capture and desktop-crop
+ * fallbacks inspect every visible window intersecting the crop rectangle.
+ */
+export function buildRegionProbePoints(
+  bounds: PointChatBounds,
+): readonly { readonly x: number; readonly y: number }[] {
+  const x0 = Math.round(bounds.x);
+  const y0 = Math.round(bounds.y);
+  const w = Math.max(1, Math.round(bounds.width));
+  const h = Math.max(1, Math.round(bounds.height));
+  const insetX = Math.min(4, Math.floor((w - 1) / 4));
+  const insetY = Math.min(4, Math.floor((h - 1) / 4));
+  const left = x0 + insetX;
+  const right = x0 + Math.max(insetX, w - 1 - insetX);
+  const top = y0 + insetY;
+  const bottom = y0 + Math.max(insetY, h - 1 - insetY);
+  const cx = x0 + Math.floor(w / 2);
+  const cy = y0 + Math.floor(h / 2);
+
+  // Center first (preserves primary focus window and single-probe test fixtures),
+  // followed by all four corners and edge midpoints.
+  const raw = [
+    { x: cx, y: cy },
+    { x: left, y: top },
+    { x: right, y: top },
+    { x: left, y: bottom },
+    { x: right, y: bottom },
+    { x: cx, y: top },
+    { x: cx, y: bottom },
+    { x: left, y: cy },
+    { x: right, y: cy },
+  ];
+  const seen = new Set<string>();
+  const out: { readonly x: number; readonly y: number }[] = [];
+  for (const pt of raw) {
+    const key = `${pt.x},${pt.y}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(pt);
+  }
+  return out;
+}
+
+export interface RegionPrivacyProbeResult {
+  readonly primaryHit: NativePointHit | null;
+  readonly probedCount: number;
+  readonly resolvedCount: number;
+  readonly anySecure: boolean;
+  readonly strictestPolicy: PointChatPrivacyExclusionPolicy | null;
+  readonly unverified: boolean;
+}
+
+/**
+ * Shared fail-closed multi-point window privacy probe for marquee regions,
+ * on-demand screenshot retries, and desktop-crop fallbacks. Any intersecting
+ * sensitive or excluded window upgrades the verdict to the strictest policy;
+ * when window identity cannot be verified at all (empty/null probe responses
+ * or corrupted exclusion config), `unverified` is true so callers fail closed.
+ */
+export async function probeRegionWindowPrivacy(params: {
+  readonly bounds: PointChatBounds;
+  readonly windowAt?: (
+    x: number,
+    y: number,
+    opts?: {
+      readonly excludePid?: number;
+      readonly excludePids?: readonly number[];
+    },
+  ) => Promise<NativePointHit | null>;
+  readonly privacyExclusions?: readonly PointChatPrivacyExclusion[];
+  readonly exclusionsCorrupted?: boolean;
+  readonly excludePid?: number;
+  readonly excludePids?: readonly number[];
+}): Promise<RegionPrivacyProbeResult> {
+  if (params.exclusionsCorrupted) {
+    return {
+      primaryHit: null,
+      probedCount: 0,
+      resolvedCount: 0,
+      anySecure: false,
+      strictestPolicy: "no_screenshot",
+      unverified: true,
+    };
+  }
+  if (!params.windowAt) {
+    return {
+      primaryHit: null,
+      probedCount: 0,
+      resolvedCount: 0,
+      anySecure: false,
+      strictestPolicy: null,
+      unverified: true,
+    };
+  }
+
+  const points = buildRegionProbePoints(params.bounds);
+  const opts = {
+    ...(params.excludePid !== undefined
+      ? { excludePid: params.excludePid }
+      : {}),
+    ...(params.excludePids ? { excludePids: params.excludePids } : {}),
+  };
+
+  let primaryHit: NativePointHit | null = null;
+  let resolvedCount = 0;
+  let anySecure = false;
+  let strictestPolicy: PointChatPrivacyExclusionPolicy | null = null;
+
+  for (const pt of points) {
+    let hit: NativePointHit | null;
+    try {
+      hit = await params.windowAt(pt.x, pt.y, opts);
+    } catch {
+      hit = null;
+    }
+    if (!hit || !hit.found) continue;
+    resolvedCount += 1;
+    if (!primaryHit) primaryHit = hit;
+    const hitPolicy = matchCustomPrivacyExclusion(
+      {
+        appName: hit.appName,
+        ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+        ...(hit.appPath ? { appPath: hit.appPath } : {}),
+      },
+      params.privacyExclusions,
+    );
+    strictestPolicy = strictestPointChatPrivacyPolicy(
+      strictestPolicy,
+      hitPolicy,
+    );
+    const hitSecure =
+      hitPolicy === "block_all" ||
       isSecureFieldIndicator({
         isSecure: hit.isSecure,
         ...(hit.role ? { role: hit.role } : {}),
@@ -623,9 +832,29 @@ export function buildHoverPayload(
         appName: hit.appName,
         ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
         ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
-      }),
-    scopeDepth: hit.scopeDepth,
-    maxScopeDepth: hit.maxScopeDepth,
+      });
+    if (hitSecure) {
+      anySecure = true;
+      if (hitPolicy === "block_all") {
+        // Short-circuit: block_all is the strictest possible verdict.
+        primaryHit = hit;
+        break;
+      }
+      if (!primaryHit || !primaryHit.isSecure) {
+        primaryHit = hit;
+      }
+    } else if (hitPolicy === "no_screenshot" && !anySecure) {
+      primaryHit = hit;
+    }
+  }
+
+  return {
+    primaryHit,
+    probedCount: points.length,
+    resolvedCount,
+    anySecure,
+    strictestPolicy,
+    unverified: resolvedCount === 0,
   };
 }
 
@@ -650,24 +879,48 @@ export function focusOverlayAtPoint(
 export function sanitizeInspectedElement(params: {
   readonly inspected: NativePointInspectResult | null | undefined;
   readonly matchedHover: PointChatHoverPayload | null | undefined;
+  readonly matchedHoverIdentity?: HoverIdentityRecord | null | undefined;
   readonly mode: PointChatCaptureMode;
   readonly isSecure: boolean;
   readonly privacyExclusions?: readonly PointChatPrivacyExclusion[];
 }): SanitizedPointChatCaptureFields {
-  const { inspected, matchedHover, mode, isSecure } = params;
-  const bundleId = inspected?.bundleId ?? matchedHover?.bundleId;
-  const windowTitle = inspected?.windowTitle ?? matchedHover?.windowTitle;
-  const role = inspected?.role ?? matchedHover?.role;
+  const { inspected, matchedHover, matchedHoverIdentity, mode, isSecure } =
+    params;
+  const bundleId =
+    inspected?.bundleId ??
+    matchedHoverIdentity?.bundleId ??
+    matchedHover?.bundleId;
+  const appPath = inspected?.appPath ?? matchedHoverIdentity?.appPath;
+  const windowTitle =
+    inspected?.windowTitle ??
+    matchedHoverIdentity?.windowTitle ??
+    matchedHover?.windowTitle;
+  const role =
+    inspected?.role ?? matchedHoverIdentity?.role ?? matchedHover?.role;
+  const subrole = inspected?.subrole ?? matchedHoverIdentity?.subrole;
+  const inheritedExclusionPolicy = strictestPointChatPrivacyPolicy(
+    matchedHoverIdentity?.exclusionPolicy,
+    matchedHoverIdentity
+      ? matchCustomPrivacyExclusion(
+          matchedHoverIdentity,
+          params.privacyExclusions,
+        )
+      : null,
+  );
   return sanitizePointChatCapture(
     {
       mode,
-      appName: inspected?.appName ?? matchedHover?.appName ?? "Screen",
-      ...(inspected?.appPath ? { appPath: inspected.appPath } : {}),
+      appName:
+        inspected?.appName ??
+        matchedHoverIdentity?.appName ??
+        matchedHover?.appName ??
+        "Screen",
+      ...(appPath ? { appPath } : {}),
       ...(bundleId ? { bundleId } : {}),
       ...(windowTitle ? { windowTitle } : {}),
       ...(inspected?.browserUrl ? { browserUrl: inspected.browserUrl } : {}),
       ...(role ? { role } : {}),
-      ...(inspected?.subrole ? { subrole: inspected.subrole } : {}),
+      ...(subrole ? { subrole } : {}),
       label:
         inspected?.label ??
         inspected?.appName ??
@@ -678,9 +931,12 @@ export function sanitizeInspectedElement(params: {
         ? { selectedText: inspected.selectedText }
         : {}),
       ...(inspected?.surrounding ? { surrounding: inspected.surrounding } : {}),
-      isSecure,
+      isSecure: isSecure || matchedHoverIdentity?.isSecure === true,
     },
-    { privacyExclusions: params.privacyExclusions },
+    {
+      privacyExclusions: params.privacyExclusions,
+      inheritedExclusionPolicy,
+    },
   );
 }
 
@@ -688,6 +944,10 @@ export function sanitizeRegionCaptureHint(
   hint: NativePointHit | null | undefined,
   bounds: PointChatBounds,
   privacyExclusions?: readonly PointChatPrivacyExclusion[],
+  inherited?: {
+    readonly anySecure?: boolean;
+    readonly strictestPolicy?: PointChatPrivacyExclusionPolicy | null;
+  },
 ): SanitizedPointChatCaptureFields {
   return sanitizePointChatCapture(
     {
@@ -699,9 +959,12 @@ export function sanitizeRegionCaptureHint(
       ...(hint?.role ? { role: hint.role } : {}),
       ...(hint?.subrole ? { subrole: hint.subrole } : {}),
       label: `${Math.round(bounds.width)} \u00D7 ${Math.round(bounds.height)} region`,
-      isSecure: hint?.isSecure === true,
+      isSecure: hint?.isSecure === true || inherited?.anySecure === true,
     },
-    { privacyExclusions },
+    {
+      privacyExclusions,
+      inheritedExclusionPolicy: inherited?.strictestPolicy,
+    },
   );
 }
 
@@ -993,6 +1256,16 @@ export async function captureCommitScreenshot(params: {
   readonly targetOverlay?: OverlayEntry;
   readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
+  readonly verifyDesktopFallback?: () => Promise<
+    | { readonly safe: true }
+    | {
+        readonly safe: false;
+        readonly reason:
+          | "secure_field"
+          | "privacy_exclusion"
+          | "capture_failed";
+      }
+  >;
   readonly isAborted: () => boolean;
 }): Promise<{
   readonly screenshot: CroppedScreenshot | null;
@@ -1027,6 +1300,15 @@ export async function captureCommitScreenshot(params: {
   }
   if (nativeShot) {
     return { screenshot: nativeShot };
+  }
+  if (params.verifyDesktopFallback) {
+    const verdict = await params.verifyDesktopFallback();
+    if (params.isAborted()) {
+      return { screenshot: null, unavailableReason: "capture_failed" };
+    }
+    if (!verdict.safe) {
+      return { screenshot: null, unavailableReason: verdict.reason };
+    }
   }
   const screenshot = await captureScreenRegionHidingWindows({
     bounds: params.bounds,
@@ -1274,6 +1556,7 @@ export function buildPointChatCardState(params: {
   readonly reasoningEffort: PointChatReasoningEffort;
   readonly quickActions: readonly PointChatQuickAction[];
   readonly smartActionOrdering: boolean;
+  readonly privacyRulesVersion?: number;
   readonly capture: PointChatTargetCapture | null;
   readonly isTextOnly: boolean;
   readonly includeScreenshot: boolean;
@@ -1323,6 +1606,9 @@ export function buildPointChatCardState(params: {
     reasoningEffort: params.reasoningEffort,
     quickActions: orderedActions,
     smartActionOrdering: params.smartActionOrdering,
+    ...(params.privacyRulesVersion !== undefined
+      ? { privacyRulesVersion: params.privacyRulesVersion }
+      : {}),
     capture,
     includeScreenshot:
       params.isTextOnly || screenshotBlockedByPolicy
@@ -1397,6 +1683,7 @@ export function buildNativeWindowCaptureTarget(params: {
 export function resolveCommitElementFields(params: {
   readonly inspected: NativePointInspectResult | null | undefined;
   readonly matchedHover: PointChatHoverPayload | null | undefined;
+  readonly matchedHoverIdentity?: HoverIdentityRecord | null | undefined;
   readonly inputMode: "element" | "window";
   readonly inputBounds: PointChatBounds;
   readonly hoverWasSecure: boolean;
@@ -1411,14 +1698,17 @@ export function resolveCommitElementFields(params: {
   readonly pid?: number;
   readonly suppressScreenshotReason?: PointChatTargetCapture["screenshotUnavailableReason"];
 } {
-  const { inspected, matchedHover } = params;
+  const { inspected, matchedHover, matchedHoverIdentity } = params;
   const mode: PointChatCaptureMode = inspected?.mode ?? params.inputMode;
   const isSecure = inspected
-    ? inspected.isSecure || params.hoverWasSecure
-    : params.hoverWasSecure;
+    ? inspected.isSecure ||
+      params.hoverWasSecure ||
+      matchedHoverIdentity?.isSecure === true
+    : params.hoverWasSecure || matchedHoverIdentity?.isSecure === true;
   const sanitized = sanitizeInspectedElement({
     inspected,
     matchedHover,
+    matchedHoverIdentity,
     mode,
     isSecure,
     privacyExclusions: params.privacyExclusions,
@@ -1430,10 +1720,16 @@ export function resolveCommitElementFields(params: {
     suppressScreenshotReason = "secure_field";
   } else if (sanitized.privacyExclusionPolicy === "no_screenshot") {
     suppressScreenshotReason = "privacy_exclusion";
-  } else if (!inspected && mode === "element") {
+  } else if (!inspected) {
+    // Fail-closed for BOTH element and window modes whenever inspect() fails/times out
+    // so an unverified window can never be fallback-cropped into a screenshot.
     suppressScreenshotReason = "capture_failed";
   }
-  const windowId = inspected?.windowId ?? matchedHover?.windowId;
+  const windowId =
+    inspected?.windowId ??
+    matchedHoverIdentity?.windowId ??
+    matchedHover?.windowId;
+  const pid = inspected?.pid ?? matchedHoverIdentity?.pid;
   return {
     mode,
     bounds: inspected?.bounds ?? params.inputBounds,
@@ -1441,7 +1737,7 @@ export function resolveCommitElementFields(params: {
     scopeDepth: inspected?.scopeDepth ?? matchedHover?.scopeDepth ?? 0,
     maxScopeDepth: inspected?.maxScopeDepth ?? matchedHover?.maxScopeDepth ?? 0,
     ...(windowId !== undefined ? { windowId } : {}),
-    ...(inspected?.pid !== undefined ? { pid: inspected.pid } : {}),
+    ...(pid !== undefined ? { pid } : {}),
     ...(suppressScreenshotReason ? { suppressScreenshotReason } : {}),
   };
 }
@@ -1524,10 +1820,23 @@ export async function captureScreenshotOnDemandForCard(params: {
   readonly cardRestoreOpacity?: number;
   readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
+  readonly verifyDesktopFallback?: () => Promise<
+    | { readonly safe: true }
+    | {
+        readonly safe: false;
+        readonly reason:
+          | "secure_field"
+          | "privacy_exclusion"
+          | "capture_failed";
+      }
+  >;
   readonly isAborted: () => boolean;
 }): Promise<
   | { readonly kind: "permission_denied" }
-  | { readonly kind: "blocked_by_policy" }
+  | {
+      readonly kind: "blocked_by_policy";
+      readonly reason?: "secure_field" | "privacy_exclusion" | "capture_failed";
+    }
   | { readonly kind: "captured"; readonly shot: CroppedScreenshot | null }
 > {
   if (
@@ -1535,7 +1844,13 @@ export async function captureScreenshotOnDemandForCard(params: {
     params.capture.privacyExclusionPolicy === "block_all" ||
     params.capture.privacyExclusionPolicy === "no_screenshot"
   ) {
-    return { kind: "blocked_by_policy" };
+    return {
+      kind: "blocked_by_policy",
+      reason:
+        params.capture.privacyExclusionPolicy === "no_screenshot"
+          ? "privacy_exclusion"
+          : "secure_field",
+    };
   }
   if (params.platform === "darwin" && !params.screenRecordingGranted) {
     return { kind: "permission_denied" };
@@ -1548,6 +1863,15 @@ export async function captureScreenshotOnDemandForCard(params: {
   });
   if (nativeShot) {
     return { kind: "captured", shot: nativeShot };
+  }
+  if (params.verifyDesktopFallback) {
+    const verdict = await params.verifyDesktopFallback();
+    if (params.isAborted()) {
+      return { kind: "captured", shot: null };
+    }
+    if (!verdict.safe) {
+      return { kind: "blocked_by_policy", reason: verdict.reason };
+    }
   }
   const shot = await captureScreenRegionHidingWindows({
     bounds: params.capture.bounds,
