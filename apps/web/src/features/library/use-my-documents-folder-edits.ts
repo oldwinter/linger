@@ -3,7 +3,11 @@ import { useRef, useState } from "react";
 
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
+import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
+import type {
+  TeamHubCurrentIdentity,
+  TeamHubDocumentPlacementNode,
+} from "@/features/teamhub/teamhub-types";
 import { showToast } from "@/components/ui/toast-store";
 import { useT } from "@/i18n/use-translation";
 
@@ -12,6 +16,7 @@ import {
   libraryTrashQueryKey,
 } from "./library-queries";
 import { libraryMessages as m } from "./library.messages";
+import { removeRecentDocument } from "./recent-documents";
 
 import {
   myDocumentTreeQueryKey,
@@ -161,6 +166,12 @@ export function useMyDocumentsFolderEdits({
             },
           ),
         );
+        const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
+          teamHubIdentityQueryKey,
+        )?.account.id;
+        for (const docId of result?.trashed_document_ids ?? []) {
+          removeRecentDocument(accountId, tenantId, docId);
+        }
         await Promise.all([
           onChanged(),
           queryClient.invalidateQueries({

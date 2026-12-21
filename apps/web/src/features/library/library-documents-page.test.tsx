@@ -3068,7 +3068,12 @@ describe("Library Documents", () => {
 
     await waitFor(() =>
       expect(purgeSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ body: { purge_all: true } }),
+        expect.objectContaining({
+          body: expect.objectContaining({
+            expected_snapshot_token: expect.any(String),
+            purge_all: true,
+          }),
+        }),
       ),
     );
     clearToasts();
@@ -3162,7 +3167,7 @@ describe("Library Documents", () => {
     expect(await within(dialog).findByText(/1 folder, 2 files/i)).toBeVisible();
     expect(
       within(dialog).getByRole("radio", {
-        name: /Delete folder and move my deletable assistant files to Trash/i,
+        name: /Delete folder and removable files inside/i,
       }),
     ).toBeChecked();
     fireEvent.click(
@@ -3221,6 +3226,931 @@ describe("Library Documents", () => {
     );
     expect(files).toHaveTextContent("Huge Video Export.md");
     expect(files).not.toHaveTextContent("Small Note.md");
+  });
+
+  it("paginates 205 Trash items via next_cursor, chunks purge into 200-item slices, and reports skipped_documents", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const totalItems = 205;
+    const allTrashItems = Array.from({ length: totalItems }, (_, idx) => ({
+      format: "plain_text" as const,
+      id: `trash-doc-${idx + 1}`,
+      owner: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human" as const,
+        tenant_id: "tenant-northstar",
+      },
+      representation_format: "markdown",
+      size_bytes: 1_000,
+      title: `Trash File ${idx + 1}`,
+      trashed_at: `2026-10-01T10:00:${String(idx % 60).padStart(2, "0")}.000Z`,
+    }));
+    const listSpy = vi.fn(({ query }: { query: URLSearchParams }) => {
+      const limit = Number(query.get("limit") ?? "50");
+      const offset = Number(query.get("cursor") ?? "0");
+      const slice = allTrashItems.slice(offset, offset + limit);
+      const nextOffset = offset + slice.length;
+      const hasMore = nextOffset < allTrashItems.length;
+      return {
+        items: slice,
+        logical_size_bytes: totalItems * 1_000,
+        page: {
+          has_more: hasMore,
+          next_cursor: hasMore ? String(nextOffset) : undefined,
+        },
+        snapshot_token: "trash_snap_205",
+        total_count: allTrashItems.length,
+        total_size_bytes: 150_000,
+      };
+    });
+    const purgeSlices: string[][] = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", listSpy);
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      ({ body }: { body: unknown }) => {
+        const ids =
+          (body as { document_ids?: string[] } | undefined)?.document_ids ?? [];
+        purgeSlices.push(ids);
+        // Second slice skips 2 in-use files to verify partial receipt feedback.
+        const skipped = purgeSlices.length === 2 ? 2 : 0;
+        const purged = ids.length - skipped;
+        return {
+          freed_bytes: purged * 1_000,
+          purged_documents: purged,
+          skipped_documents: skipped,
+        };
+      },
+    );
+    renderPage(runtime);
+
+    const trashButton = await screen.findByTestId("library-trash-button");
+    await waitFor(() => expect(trashButton).toHaveTextContent("205"));
+    fireEvent.click(trashButton);
+
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Showing 50 of 205")).toBeVisible();
+    // Shows deduplicated reclaimable vs logical summary when they differ.
+    expect(drawer).toHaveTextContent(/reclaimable/i);
+
+    // Load all remaining pages (50 -> 100 -> 150 -> 200 -> 205).
+    for (const expected of [
+      "Showing 100 of 205",
+      "Showing 150 of 205",
+      "Showing 200 of 205",
+    ]) {
+      fireEvent.click(
+        within(drawer).getByRole("button", { name: "Load more" }),
+      );
+      expect(await within(drawer).findByText(expected)).toBeVisible();
+    }
+    fireEvent.click(within(drawer).getByRole("button", { name: "Load more" }));
+    await waitFor(() =>
+      expect(
+        within(drawer).queryByRole("button", { name: "Load more" }),
+      ).toBeNull(),
+    );
+
+    // Select all 205 loaded items and purge selected -> must chunk 200 + 5.
+    fireEvent.click(
+      within(drawer).getByRole("checkbox", { name: "Select all" }),
+    );
+    fireEvent.click(
+      within(drawer).getByRole("button", {
+        name: "Delete permanently (205)",
+      }),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete selected files permanently?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: "Delete permanently",
+      }),
+    );
+
+    await waitFor(() => expect(purgeSlices.length).toBe(2));
+    expect(purgeSlices[0]?.length).toBe(200);
+    expect(purgeSlices[1]?.length).toBe(5);
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some((toast) =>
+          /Skipped 2 file\(s\) still in use or protected/i.test(toast.message),
+        ),
+      ).toBe(true),
+    );
+    clearToasts();
+  });
+
+  it("handles 409 LIBRARY_TRASH_CHANGED on Empty Trash by refreshing and requiring re-confirmation", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    let version = 1;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/trash", () => ({
+      items: [
+        {
+          format: "plain_text",
+          id: "trash-item-1",
+          owner: {
+            display_name: "Jenny",
+            id: "actor-jenny",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+          representation_format: "markdown",
+          size_bytes: 2_000_000,
+          title: "Old Draft",
+          trashed_at: "2026-10-01T10:00:00.000Z",
+        },
+        ...(version >= 2
+          ? [
+              {
+                format: "plain_text",
+                id: "trash-item-2",
+                owner: {
+                  display_name: "Jenny",
+                  id: "actor-jenny",
+                  kind: "human",
+                  tenant_id: "tenant-northstar",
+                },
+                representation_format: "markdown",
+                size_bytes: 3_000_000,
+                title: "Newly Trashed Elsewhere",
+                trashed_at: "2026-10-01T10:05:00.000Z",
+              },
+            ]
+          : []),
+      ],
+      logical_size_bytes: version >= 2 ? 5_000_000 : 2_000_000,
+      page: { has_more: false },
+      snapshot_token: version >= 2 ? "trash_snap_v2" : "trash_snap_v1",
+      total_count: version >= 2 ? 2 : 1,
+      total_size_bytes: version >= 2 ? 5_000_000 : 2_000_000,
+    }));
+    const purgeSpy = vi.fn(({ body }: { body: unknown }) => {
+      const payload = body as
+        | { expected_snapshot_token?: string; purge_all?: boolean }
+        | undefined;
+      if (payload?.expected_snapshot_token === "trash_snap_v1") {
+        version = 2;
+        return teamHubErrorResponse(
+          409,
+          "LIBRARY_TRASH_CHANGED",
+          "Trash changed since you opened it",
+        );
+      }
+      return {
+        freed_bytes: 5_000_000,
+        purged_documents: 2,
+        skipped_documents: 0,
+      };
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/library/trash/purge",
+      purgeSpy,
+    );
+    renderPage(runtime);
+
+    fireEvent.click(await screen.findByTestId("library-trash-button"));
+    const drawer = await screen.findByRole("dialog", { name: "Trash" });
+    expect(await within(drawer).findByText("Old Draft")).toBeVisible();
+
+    // First attempt with stale v1 snapshot returns 409 and refreshes drawer.
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: /Empty Trash/i }),
+    );
+    const confirm1 = await screen.findByRole("dialog", {
+      name: "Empty Trash permanently?",
+    });
+    fireEvent.click(
+      within(confirm1).getByRole("button", { name: "Delete permanently" }),
+    );
+
+    expect(await within(drawer).findByRole("alert")).toHaveTextContent(
+      /Trash changed while this dialog was open/i,
+    );
+    expect(
+      await within(drawer).findByText("Newly Trashed Elsewhere"),
+    ).toBeVisible();
+
+    // Re-confirming now sends the refreshed v2 snapshot token and succeeds.
+    fireEvent.click(
+      within(drawer).getByRole("button", { name: /Empty Trash/i }),
+    );
+    const confirm2 = await screen.findByRole("dialog", {
+      name: "Empty Trash permanently?",
+    });
+    fireEvent.click(
+      within(confirm2).getByRole("button", { name: "Delete permanently" }),
+    );
+    await waitFor(() => expect(purgeSpy).toHaveBeenCalledTimes(2));
+    expect(purgeSpy.mock.calls[0]?.[0].body).toEqual({
+      expected_snapshot_token: "trash_snap_v1",
+      purge_all: true,
+    });
+    expect(purgeSpy.mock.calls[1]?.[0].body).toEqual({
+      expected_snapshot_token: "trash_snap_v2",
+      purge_all: true,
+    });
+    clearToasts();
+  });
+
+  it("clears hidden folder selection when quick filters activate so hidden folders cannot be bulk-deleted", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "folder-hidden-guard", {
+      name: "Archive Folder",
+    });
+    const largeDoc = seedNativeDocument(runtime, "doc-visible-large");
+    largeDoc.title = "Large Deck";
+    largeDoc.size_bytes = 10 * 1024 * 1024;
+    showDocument(runtime, largeDoc);
+    const deleteFolderSpy = vi.fn(() => ({
+      deleted_folders: 1,
+      kept_documents: 0,
+      trashed_document_ids: [],
+      trashed_documents: 0,
+    }));
+    const batchTrashSpy = vi.fn(() => ({
+      failed: [],
+      succeeded: [largeDoc.id],
+    }));
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+      deleteFolderSpy,
+    );
+    runtime.server.on("POST", "/v0/documents/batch-trash", batchTrashSpy);
+    renderPage(runtime);
+
+    const files = await screen.findByLabelText("My pages documents");
+    // Select folder while unfiltered.
+    fireEvent.click(
+      within(files).getByRole("checkbox", { name: "Select Archive Folder" }),
+    );
+    expect(screen.getByTestId("library-floating-bulk-bar")).toHaveTextContent(
+      "1 folder",
+    );
+
+    // Activating Large files (>5 MB) hides folders AND clears hidden selection.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Large files (>5 MB)" }),
+    );
+    expect(screen.queryByTestId("library-floating-bulk-bar")).toBeNull();
+    expect(folder.id).toBeTruthy();
+
+    // Selecting visible large doc and deleting only deletes the doc, never the hidden folder.
+    fireEvent.click(
+      within(files).getByRole("checkbox", {
+        name: selectFile("Large Deck.md"),
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Delete" },
+      ),
+    );
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete Document?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() => expect(batchTrashSpy).toHaveBeenCalledTimes(1));
+    expect(deleteFolderSpy).not.toHaveBeenCalled();
+    clearToasts();
+  });
+
+  it("folds overlapping folders and supports dual-option bulk delete in Shared with me", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const parentFolder: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "sh-folder-parent",
+      name: "Shared Parent",
+      node_kind: "folder",
+      sort_key: "a",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const childFolder: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "sh-folder-child",
+      name: "Shared Child",
+      node_kind: "folder",
+      parent_id: parentFolder.id,
+      sort_key: "b",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const nestedDoc = seedNativeDocument(runtime, "sh-nested-overlap");
+    nestedDoc.title = "Shared Nested Note";
+    nestedDoc.size_bytes = 500_000;
+    nestedDoc.owner = {
+      display_name: "Helper Agent",
+      id: "actor-agent-overlap",
+      kind: "agent",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, nestedDoc);
+    let sharedItems: TeamHubDocumentPlacementNode[] = [
+      parentFolder,
+      childFolder,
+      {
+        created_at: nestedDoc.created_at,
+        document: {
+          can_edit_native_content: false,
+          capabilities: nestedDoc.capabilities,
+          format: nestedDoc.format,
+          id: nestedDoc.id,
+          owner: nestedDoc.owner,
+          representation_format: nestedDoc.representation_format,
+          size_bytes: nestedDoc.size_bytes,
+          status: "active",
+          title: nestedDoc.title,
+          updated_at: nestedDoc.updated_at,
+        },
+        document_id: nestedDoc.id,
+        id: "sh-doc-pl-overlap",
+        node_kind: "document",
+        parent_id: childFolder.id,
+        sort_key: "c",
+        updated_at: nestedDoc.updated_at,
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: sharedItems }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      () => ({
+        deletable_document_count: 1,
+        document_count: 1,
+        folder_count: 1,
+        total_size_bytes: 500_000,
+      }),
+    );
+    const deleteSharedFolderSpy = vi.fn(
+      ({
+        params,
+        query,
+      }: {
+        params: Record<string, string>;
+        query: URLSearchParams;
+      }) => {
+        sharedItems = sharedItems.filter(
+          (item) => item.node_kind === "document",
+        );
+        return {
+          deleted_folders: 2,
+          kept_documents: query.get("mode") === "folder_only" ? 1 : 0,
+          trashed_document_ids: [],
+          trashed_documents: 0,
+          _folderId: params.folderId,
+        };
+      },
+    );
+    const batchTrashSpy = vi.fn(() => ({ failed: [], succeeded: [] }));
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      deleteSharedFolderSpy,
+    );
+    runtime.server.on("POST", "/v0/documents/batch-trash", batchTrashSpy);
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Shared with me" }),
+    );
+    // Search "Shared" flattens parentFolder, childFolder, and nestedDoc into one visible list.
+    fireEvent.change(
+      screen.getByRole("searchbox", { name: "Search documents and folders" }),
+      { target: { value: "Shared" } },
+    );
+    const list = await screen.findByLabelText("Shared with me documents");
+    expect(
+      await within(list).findByRole("checkbox", {
+        name: "Select Shared Parent",
+      }),
+    ).toBeVisible();
+    expect(
+      within(list).getByRole("checkbox", { name: "Select Shared Child" }),
+    ).toBeVisible();
+
+    // Select all selects parentFolder + childFolder + nestedDoc.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Delete" },
+      ),
+    );
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete selected items?",
+    });
+    // Pick "Delete folder only and keep files at the top level".
+    const folderOnlyRadio = await within(dialog).findByRole("radio", {
+      name: /Delete folder only and keep files at the top level/i,
+    });
+    fireEvent.click(folderOnlyRadio);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    // Only parentFolder should be deleted (childFolder is folded under parentFolder),
+    // and mode must be folder_only.
+    await waitFor(() => expect(deleteSharedFolderSpy).toHaveBeenCalledTimes(1));
+    expect(deleteSharedFolderSpy.mock.calls[0]?.[0].params.folderId).toBe(
+      "sh-folder-parent",
+    );
+    expect(deleteSharedFolderSpy.mock.calls[0]?.[0].query.get("mode")).toBe(
+      "folder_only",
+    );
+    clearToasts();
+  });
+
+  it("bulk-moves Shared with me files using shared folders and PUT shared-documents endpoint", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    seedFolder(runtime, "personal-folder-wrong", { name: "Personal Only" });
+    const sharedTarget: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "shared-target-folder",
+      name: "Team Archive",
+      node_kind: "folder",
+      sort_key: "a",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const sharedDoc = seedNativeDocument(runtime, "shared-bulk-move-doc");
+    sharedDoc.title = "Shared Spec";
+    sharedDoc.owner = {
+      display_name: "Bob",
+      id: "actor-bob",
+      kind: "human",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, sharedDoc);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({
+        items: [
+          sharedTarget,
+          {
+            created_at: sharedDoc.created_at,
+            document: {
+              can_edit_native_content: false,
+              capabilities: sharedDoc.capabilities,
+              format: sharedDoc.format,
+              id: sharedDoc.id,
+              owner: sharedDoc.owner,
+              representation_format: sharedDoc.representation_format,
+              size_bytes: 1_000,
+              status: "active",
+              title: sharedDoc.title,
+              updated_at: sharedDoc.updated_at,
+            },
+            document_id: sharedDoc.id,
+            id: "shared-pl-move-1",
+            node_kind: "document",
+            sort_key: "b",
+            updated_at: sharedDoc.updated_at,
+          },
+        ],
+      }),
+    );
+    const personalPatchSpy = vi.fn();
+    const sharedPutSpy = vi.fn(
+      (_request: { body: unknown; params: Record<string, string> }) => ({
+        created_at: sharedDoc.created_at,
+        document_id: sharedDoc.id,
+        id: "shared-pl-move-1",
+        node_kind: "document",
+        parent_id: sharedTarget.id,
+        sort_key: "b",
+        updated_at: sharedDoc.updated_at,
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+      personalPatchSpy,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/me/shared-documents/{documentId}",
+      sharedPutSpy,
+    );
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Shared with me" }),
+    );
+    const list = await screen.findByLabelText("Shared with me documents");
+    fireEvent.click(
+      await within(list).findByRole("checkbox", {
+        name: selectFile("Shared Spec.md"),
+      }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("library-floating-bulk-bar")).getByRole(
+        "button",
+        { name: "Move to folder" },
+      ),
+    );
+    const picker = await screen.findByRole("dialog", {
+      name: "Move 1 document to…",
+    });
+    expect(within(picker).getByText("Team Archive")).toBeVisible();
+    expect(within(picker).queryByText("Personal Only")).toBeNull();
+    fireEvent.click(within(picker).getByText("Team Archive"));
+    fireEvent.click(within(picker).getByRole("button", { name: "Move here" }));
+
+    await waitFor(() => expect(sharedPutSpy).toHaveBeenCalledTimes(1));
+    expect(sharedPutSpy.mock.calls[0]?.[0].params.documentId).toBe(
+      sharedDoc.id,
+    );
+    expect(sharedPutSpy.mock.calls[0]?.[0].body).toEqual({
+      parent_id: sharedTarget.id,
+    });
+    expect(personalPatchSpy).not.toHaveBeenCalled();
+    clearToasts();
+  });
+
+  it("requires non-restorable confirmation and hides Undo for non-owner manager quick-delete", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const mgrDoc = seedNativeDocument(runtime, "shared-manager-doc");
+    mgrDoc.title = "Bob Managed Plan";
+    mgrDoc.owner = {
+      display_name: "Bob",
+      id: "actor-bob",
+      kind: "human",
+      tenant_id: "tenant-northstar",
+    };
+    mgrDoc.capabilities = {
+      ...mgrDoc.capabilities,
+      can_restore: false,
+      delete: true,
+    };
+    showDocument(runtime, mgrDoc);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({
+        items: [
+          {
+            created_at: mgrDoc.created_at,
+            document: {
+              can_edit_native_content: true,
+              capabilities: mgrDoc.capabilities,
+              format: mgrDoc.format,
+              id: mgrDoc.id,
+              owner: mgrDoc.owner,
+              representation_format: mgrDoc.representation_format,
+              size_bytes: 2_000,
+              status: "active",
+              title: mgrDoc.title,
+              updated_at: mgrDoc.updated_at,
+            },
+            document_id: mgrDoc.id,
+            id: "shared-mgr-pl",
+            node_kind: "document",
+            sort_key: "a",
+            updated_at: mgrDoc.updated_at,
+          },
+        ],
+      }),
+    );
+    const trashSpy = declareTrashResponse(runtime, mgrDoc);
+    renderPage(runtime);
+
+    fireEvent.click(
+      await screen.findByRole("link", { name: "Shared with me" }),
+    );
+    const quickDel = await screen.findByRole("button", {
+      name: "Move Bob Managed Plan.md to Trash",
+    });
+    fireEvent.click(quickDel);
+
+    // Must NOT delete immediately; must show explicit non-restorable confirmation dialog.
+    expect(trashSpy).not.toHaveBeenCalled();
+    const dialog = await screen.findByRole("dialog", {
+      name: "Delete Document?",
+    });
+    expect(dialog).toHaveTextContent(
+      /cannot undo this action or restore it from your Trash/i,
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(trashSpy).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.message === "Deleted Bob Managed Plan.md." &&
+            toast.action === undefined,
+        ),
+      ).toBe(true),
+    );
+    clearToasts();
+  });
+
+  it("merges 4 rapid quick-deletes into one Undo-all toast that restores all 4 files", async () => {
+    clearToasts();
+    const runtime = await signedInRuntime();
+    const docs = [1, 2, 3, 4].map((n) => {
+      const doc = seedNativeDocument(runtime, `rapid-del-${n}`);
+      doc.title = `Rapid Note ${n}`;
+      showDocument(runtime, doc);
+      return doc;
+    });
+    runtime.server.on(
+      "DELETE",
+      "/v0/documents/{documentId}",
+      ({ params }: { params: Record<string, string> }) => {
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "trashed" });
+      },
+    );
+    const restoredIds: string[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/documents/{documentId}/restore",
+      ({ params }: { params: Record<string, string> }) => {
+        restoredIds.push(params.documentId!);
+        const existing = documentSeeds(runtime).documents.get(
+          params.documentId!,
+        );
+        if (existing) showDocument(runtime, { ...existing, status: "active" });
+      },
+    );
+    renderPage(runtime);
+
+    for (const doc of docs) {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: `Move ${doc.title}.md to Trash`,
+        }),
+      );
+    }
+
+    await waitFor(() =>
+      expect(
+        getToastsSnapshot().some(
+          (toast) =>
+            toast.message === "Moved 4 files to Trash" &&
+            toast.action?.label === "Undo all",
+        ),
+      ).toBe(true),
+    );
+    const mergedToast = getToastsSnapshot().find(
+      (toast) => toast.action?.label === "Undo all",
+    )!;
+    act(() => {
+      mergedToast.action!.onClick();
+    });
+
+    await waitFor(() => expect(restoredIds.length).toBe(4));
+    expect(new Set(restoredIds)).toEqual(new Set(docs.map((d) => d.id)));
+    clearToasts();
+  });
+
+  it("uses recursive delete in sidebar folder trees and prunes trashed_document_ids from Recently opened", async () => {
+    clearToasts();
+    localStorage.clear();
+    const runtime = await signedInRuntime();
+    const folder = seedFolder(runtime, "sidebar-rec-folder", {
+      name: "Sidebar Dump",
+    });
+    const trashedDoc = seedNativeDocument(runtime, "sidebar-rec-doc-trashed", {
+      parent_id: folder.id,
+    });
+    trashedDoc.title = "Dump Note";
+    const keptDoc = seedNativeDocument(runtime, "sidebar-rec-doc-kept");
+    keptDoc.title = "Kept Note";
+    showDocument(runtime, trashedDoc);
+    showDocument(runtime, keptDoc);
+    localStorage.setItem(
+      "library-recent-documents.v1:account-jenny.tenant-northstar",
+      JSON.stringify([
+        {
+          formatLabel: "md",
+          id: trashedDoc.id,
+          name: trashedDoc.title,
+          openedAt: "2026-10-01T10:00:00Z",
+        },
+        {
+          formatLabel: "md",
+          id: keptDoc.id,
+          name: keptDoc.title,
+          openedAt: "2026-10-01T10:01:00Z",
+        },
+      ]),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}/summary",
+      () => ({
+        deletable_document_count: 1,
+        document_count: 1,
+        folder_count: 0,
+        total_size_bytes: 1_024,
+      }),
+    );
+    const deleteFolderSpy = vi.fn((_request: { query: URLSearchParams }) => {
+      documentSeeds(runtime).tree.items = documentSeeds(
+        runtime,
+      ).tree.items.filter(
+        (item) =>
+          item.id !== folder.id &&
+          (item.node_kind !== "document" || item.document_id !== trashedDoc.id),
+      );
+      return {
+        deleted_folders: 1,
+        kept_documents: 0,
+        trashed_document_ids: [trashedDoc.id],
+        trashed_documents: 1,
+      };
+    });
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+      deleteFolderSpy,
+    );
+    renderPage(runtime);
+
+    // Confirm both recent links appear before recursive sidebar delete.
+    const strip = screen.getByRole("region", { name: "Recently opened" });
+    expect(within(strip).getByText("Dump Note")).toBeVisible();
+    expect(within(strip).getByText("Kept Note")).toBeVisible();
+
+    // Expand Owned by Me sidebar tree and delete Sidebar Dump from the sidebar menu.
+    const sidebar = await screen.findByRole("complementary", {
+      name: "Library sidebar",
+    });
+    const expandOwned = within(sidebar).queryByRole("button", {
+      name: "Expand Owned by Me",
+    });
+    if (expandOwned) fireEvent.click(expandOwned);
+    const sidebarFolderBtn = await within(sidebar).findByRole("button", {
+      name: "Actions for Sidebar Dump",
+    });
+    fireEvent.click(sidebarFolderBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Delete folder" });
+    expect(await within(dialog).findByText(/1 file/i)).toBeVisible();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    );
+
+    await waitFor(() => expect(deleteFolderSpy).toHaveBeenCalledTimes(1));
+    expect(deleteFolderSpy.mock.calls[0]?.[0].query.get("recursive")).toBe(
+      "true",
+    );
+    // Trashed doc pruned from Recently opened; kept doc preserved!
+    await waitFor(() =>
+      expect(within(strip).queryByText("Dump Note")).toBeNull(),
+    );
+    expect(within(strip).getByText("Kept Note")).toBeVisible();
+    clearToasts();
+  });
+
+  it("uses recursive dual-option delete in Shared with me sidebar tree and keeps folder_only docs in Recently opened", async () => {
+    clearToasts();
+    localStorage.clear();
+    const runtime = await signedInRuntime();
+    const sharedFolder: TeamHubDocumentPlacementNode = {
+      created_at: "2026-10-01T10:00:00.000Z",
+      id: "sh-sidebar-folder",
+      name: "Shared Sidebar Folder",
+      node_kind: "folder",
+      sort_key: "a",
+      updated_at: "2026-10-02T10:00:00.000Z",
+    };
+    const sharedDoc = seedNativeDocument(runtime, "sh-sidebar-doc-kept");
+    sharedDoc.title = "Kept Shared Spec";
+    sharedDoc.owner = {
+      display_name: "Helper Agent",
+      id: "actor-agent-side",
+      kind: "agent",
+      tenant_id: "tenant-northstar",
+    };
+    showDocument(runtime, sharedDoc);
+    localStorage.setItem(
+      "library-recent-documents.v1:account-jenny.tenant-northstar",
+      JSON.stringify([
+        {
+          formatLabel: "md",
+          id: sharedDoc.id,
+          name: sharedDoc.title,
+          openedAt: "2026-10-01T10:00:00Z",
+        },
+      ]),
+    );
+    let sharedItems: TeamHubDocumentPlacementNode[] = [
+      sharedFolder,
+      {
+        created_at: sharedDoc.created_at,
+        document: {
+          can_edit_native_content: false,
+          capabilities: sharedDoc.capabilities,
+          format: sharedDoc.format,
+          id: sharedDoc.id,
+          owner: sharedDoc.owner,
+          representation_format: sharedDoc.representation_format,
+          size_bytes: 2_048,
+          status: "active",
+          title: sharedDoc.title,
+          updated_at: sharedDoc.updated_at,
+        },
+        document_id: sharedDoc.id,
+        id: "sh-sidebar-doc-pl",
+        node_kind: "document",
+        parent_id: sharedFolder.id,
+        sort_key: "b",
+        updated_at: sharedDoc.updated_at,
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: sharedItems }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}/summary",
+      () => ({
+        deletable_document_count: 1,
+        document_count: 1,
+        folder_count: 0,
+        total_size_bytes: 2_048,
+      }),
+    );
+    const deleteSharedSidebarSpy = vi.fn(
+      (_request: { query: URLSearchParams }) => {
+        sharedItems = sharedItems.filter(
+          (item) => item.node_kind === "document",
+        );
+        return {
+          deleted_folders: 1,
+          kept_documents: 1,
+          trashed_document_ids: [],
+          trashed_documents: 0,
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      deleteSharedSidebarSpy,
+    );
+    renderPage(runtime);
+
+    const strip = screen.getByRole("region", { name: "Recently opened" });
+    expect(within(strip).getByText("Kept Shared Spec")).toBeVisible();
+
+    const sidebar = await screen.findByRole("complementary", {
+      name: "Library sidebar",
+    });
+    const expandShared = within(sidebar).queryByRole("button", {
+      name: "Expand Shared with me",
+    });
+    if (expandShared) fireEvent.click(expandShared);
+    const sharedMenuBtn = await within(sidebar).findByRole("button", {
+      name: "Actions for shared folder Shared Sidebar Folder",
+    });
+    fireEvent.click(sharedMenuBtn);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Delete folder" });
+    fireEvent.click(
+      await within(dialog).findByRole("radio", {
+        name: /Delete folder only and keep files at the top level/i,
+      }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Delete folder" }),
+    );
+
+    await waitFor(() =>
+      expect(deleteSharedSidebarSpy).toHaveBeenCalledTimes(1),
+    );
+    expect(
+      deleteSharedSidebarSpy.mock.calls[0]?.[0].query.get("recursive"),
+    ).toBe("true");
+    expect(deleteSharedSidebarSpy.mock.calls[0]?.[0].query.get("mode")).toBe(
+      "folder_only",
+    );
+    // folder_only kept doc stays in Recently opened!
+    expect(within(strip).getByText("Kept Shared Spec")).toBeVisible();
+    clearToasts();
   });
 });
 

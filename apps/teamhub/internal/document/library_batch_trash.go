@@ -2,14 +2,14 @@ package document
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"os"
-	"sort"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 )
 
 const (
@@ -54,9 +54,9 @@ const documentSizeBytesExprSQL = `(
 	)
 )`
 
-// trashDocumentSizeBytesExprSQL computes the stored payload footprint across
-// distinct version objects, non-deleted assets, and native body bytes for a
-// trashed `documents` row aliased as `document`.
+// trashDocumentSizeBytesExprSQL computes the logical stored payload footprint
+// across distinct version objects, non-deleted assets, and native body bytes
+// for a trashed `documents` row aliased as `document`.
 const trashDocumentSizeBytesExprSQL = `(
 	COALESCE(
 		(SELECT SUM(v_dedup.size_bytes)::bigint
@@ -78,6 +78,71 @@ const trashDocumentSizeBytesExprSQL = `(
 	)
 )`
 
+// validOpaqueID enforces contracts/openapi/components/common.yaml#/components/schemas/Id:
+// 1..64 bytes matching ^[A-Za-z0-9][A-Za-z0-9_-]*$ with no silent whitespace trimming.
+func validOpaqueID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validSnapshotToken(token string) bool {
+	if len(token) == 0 || len(token) > 128 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if i == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && b != '_' && b != '-' && b != ':' {
+			return false
+		}
+	}
+	return true
+}
+
+type trashSnapshotEntry struct {
+	ID        string
+	TrashedAt time.Time
+}
+
+// computeTrashSnapshotToken computes a deterministic token over the sorted
+// (id, trashed_at_utc_micros) pairs matching the SQL expression in ListTrash.
+func computeTrashSnapshotToken(entries []trashSnapshotEntry) string {
+	var b strings.Builder
+	for i, entry := range entries {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		utc := entry.TrashedAt.UTC()
+		b.WriteString(entry.ID)
+		b.WriteByte('@')
+		b.WriteString(utc.Format("20060102150405"))
+		fmt.Fprintf(&b, "%06d", utc.Nanosecond()/1000)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return "trash_" + hex.EncodeToString(sum[:])
+}
+
 // FolderSummary reports active descendant folder and Document counts and bytes under a Folder.
 type FolderSummary struct {
 	FolderCount            int
@@ -86,11 +151,13 @@ type FolderSummary struct {
 	TotalSizeBytes         int64
 }
 
-// DeleteFolderResult summarizes folders deleted and Documents trashed or kept at root.
+// DeleteFolderResult summarizes folders deleted, Documents trashed or kept at root,
+// and the exact IDs of Documents moved to Trash during the operation.
 type DeleteFolderResult struct {
-	DeletedFolders   int
-	TrashedDocuments int
-	KeptDocuments    int
+	DeletedFolders     int
+	TrashedDocuments   int
+	KeptDocuments      int
+	TrashedDocumentIDs []string
 }
 
 // SharedFolderDeleteMode selects how recursive deletion handles Documents in a shared Folder.
@@ -145,21 +212,27 @@ type ListTrashInput struct {
 	Limit                       int
 }
 
-// TrashPage returns a page of trashed Documents plus overall Trash count and reclaimable size.
+// TrashPage returns a page of trashed Documents plus overall Trash count,
+// deduplicated reclaimable bytes, logical bytes, and an exact snapshot token.
 type TrashPage struct {
-	Items          []TrashDocument
-	TotalCount     int
-	TotalSizeBytes int64
-	NextCursor     string
-	HasMore        bool
+	Items            []TrashDocument
+	TotalCount       int
+	TotalSizeBytes   int64
+	LogicalSizeBytes int64
+	SnapshotToken    string
+	NextCursor       string
+	HasMore          bool
 }
 
-// PurgeTrashInput selects specific trashed Documents or all Trash entries to purge.
+// PurgeTrashInput selects specific trashed Documents or all Trash entries
+// matching ExpectedSnapshotToken to purge permanently.
 type PurgeTrashInput struct {
-	AccountID   string
-	TenantID    string
-	DocumentIDs []string
-	PurgeAll    bool
+	AccountID             string
+	TenantID              string
+	DocumentIDs           []string
+	DocumentIDsPresent    bool
+	PurgeAll              bool
+	ExpectedSnapshotToken string
 }
 
 // PurgeTrashResult reports how many trashed Documents were purged, skipped, and bytes reclaimed.
@@ -172,8 +245,8 @@ type PurgeTrashResult struct {
 // GetFolderSummary counts active descendant folders, active Documents,
 // deletable Documents, and total bytes under a personal Folder.
 func (s *Service) GetFolderSummary(ctx context.Context, input FolderSummaryInput) (FolderSummary, error) {
-	if input.AccountID == "" || input.TenantID == "" || input.PlacementID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.PlacementID) {
+	if input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		!validOpaqueID(input.TenantID) || !validOpaqueID(input.PlacementID) {
 		return FolderSummary{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -308,7 +381,7 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 		if err := tx.Commit(ctx); err != nil {
 			return DeleteFolderResult{}, treeWriteError(err)
 		}
-		return DeleteFolderResult{DeletedFolders: 1}, nil
+		return DeleteFolderResult{DeletedFolders: 1, TrashedDocumentIDs: []string{}}, nil
 	}
 
 	folderIDs, err := listPersonalSubtreeFolderIDs(ctx, tx, tenantID, actorID, item.ID)
@@ -319,7 +392,10 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 	if err != nil {
 		return DeleteFolderResult{}, err
 	}
-	result := DeleteFolderResult{DeletedFolders: len(folderIDs)}
+	result := DeleteFolderResult{
+		DeletedFolders:     len(folderIDs),
+		TrashedDocumentIDs: make([]string, 0, len(activeDocIDs)),
+	}
 	for _, docID := range activeDocIDs {
 		docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID)
 		if errors.Is(lockErr, ErrNotFound) {
@@ -334,6 +410,7 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 				return DeleteFolderResult{}, err
 			}
 			result.TrashedDocuments++
+			result.TrashedDocumentIDs = append(result.TrashedDocumentIDs, docID)
 		}
 	}
 	// Move every child Document placement (both kept and trashed) to root before
@@ -346,21 +423,16 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 	`, tenantID, actorID, folderIDs); err != nil {
 		return DeleteFolderResult{}, treeWriteError(err)
 	}
-	// Detach folder self-references inside the deleted subtree before removing rows.
-	if _, err := tx.Exec(ctx, `
-		UPDATE document_placements
-		SET parent_id=NULL, updated_at=clock_timestamp()
-		WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
-		  AND node_kind='folder' AND deleted_at IS NULL AND id=ANY($3::text[]) AND parent_id=ANY($3::text[])
-	`, tenantID, actorID, folderIDs); err != nil {
-		return DeleteFolderResult{}, treeWriteError(err)
-	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM document_placements
-		WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
-		  AND node_kind='folder' AND deleted_at IS NULL AND id=ANY($3::text[])
-	`, tenantID, actorID, folderIDs); err != nil {
-		return DeleteFolderResult{}, treeWriteError(err)
+	// Delete folders strictly bottom-up (folderIDs is ordered by depth DESC)
+	// without reparenting subfolders to root, avoiding unique root folder-name collisions.
+	for _, folderID := range folderIDs {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM document_placements
+			WHERE tenant_id=$1 AND scope_kind='personal' AND owner_human_actor_id=$2
+			  AND node_kind='folder' AND deleted_at IS NULL AND id=$3
+		`, tenantID, actorID, folderID); err != nil {
+			return DeleteFolderResult{}, treeWriteError(err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return DeleteFolderResult{}, treeWriteError(err)
@@ -428,8 +500,8 @@ func listPersonalSubtreeActiveDocumentIDs(ctx context.Context, tx pgx.Tx, tenant
 // GetSharedFolderSummary counts active descendant folders, visible shared
 // Documents, deletable Documents, and total bytes under a shared-view Folder.
 func (s *Service) GetSharedFolderSummary(ctx context.Context, input SharedFolderSummaryInput) (FolderSummary, error) {
-	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) {
+	if input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		!validOpaqueID(input.TenantID) || !validOpaqueID(input.FolderID) {
 		return FolderSummary{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
@@ -437,7 +509,7 @@ func (s *Service) GetSharedFolderSummary(ctx context.Context, input SharedFolder
 		return FolderSummary{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
+	_, actorID, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
 	if err != nil {
 		return FolderSummary{}, err
 	}
@@ -543,7 +615,7 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, input.AccountID+"|"+input.TenantID+"|shared-tree"); err != nil {
 		return DeleteFolderResult{}, err
 	}
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
+	_, actorID, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
 	if err != nil {
 		return DeleteFolderResult{}, err
 	}
@@ -596,7 +668,7 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 		if err := tx.Commit(ctx); err != nil {
 			return DeleteFolderResult{}, treeWriteError(err)
 		}
-		return DeleteFolderResult{DeletedFolders: 1}, nil
+		return DeleteFolderResult{DeletedFolders: 1, TrashedDocumentIDs: []string{}}, nil
 	}
 
 	folderIDs, err := listSharedSubtreeFolderIDs(ctx, tx, input.TenantID, actorID, item.ID)
@@ -607,7 +679,10 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 	if err != nil {
 		return DeleteFolderResult{}, err
 	}
-	result := DeleteFolderResult{DeletedFolders: len(folderIDs)}
+	result := DeleteFolderResult{
+		DeletedFolders:     len(folderIDs),
+		TrashedDocumentIDs: make([]string, 0, len(visibleDocIDs)),
+	}
 	if input.Mode == SharedFolderDeleteFolderOnly {
 		result.KeptDocuments = len(visibleDocIDs)
 	} else {
@@ -625,6 +700,7 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 					return DeleteFolderResult{}, err
 				}
 				result.TrashedDocuments++
+				result.TrashedDocumentIDs = append(result.TrashedDocumentIDs, docID)
 			}
 		}
 	}
@@ -636,20 +712,15 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 	`, input.TenantID, actorID, folderIDs); err != nil {
 		return DeleteFolderResult{}, treeWriteError(err)
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE document_placements
-		SET parent_id=NULL, updated_at=clock_timestamp()
-		WHERE tenant_id=$1 AND scope_kind='shared' AND owner_human_actor_id=$2
-		  AND node_kind='folder' AND deleted_at IS NULL AND id=ANY($3::text[]) AND parent_id=ANY($3::text[])
-	`, input.TenantID, actorID, folderIDs); err != nil {
-		return DeleteFolderResult{}, treeWriteError(err)
-	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM document_placements
-		WHERE tenant_id=$1 AND scope_kind='shared' AND owner_human_actor_id=$2
-		  AND node_kind='folder' AND deleted_at IS NULL AND id=ANY($3::text[])
-	`, input.TenantID, actorID, folderIDs); err != nil {
-		return DeleteFolderResult{}, treeWriteError(err)
+	// Delete folders strictly bottom-up without reparenting subfolders to root.
+	for _, folderID := range folderIDs {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM document_placements
+			WHERE tenant_id=$1 AND scope_kind='shared' AND owner_human_actor_id=$2
+			  AND node_kind='folder' AND deleted_at IS NULL AND id=$3
+		`, input.TenantID, actorID, folderID); err != nil {
+			return DeleteFolderResult{}, treeWriteError(err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return DeleteFolderResult{}, treeWriteError(err)
@@ -732,9 +803,8 @@ func (s *Service) BatchTrash(ctx context.Context, input BatchTrashInput) (BatchT
 	}
 	unique := make([]string, 0, len(input.DocumentIDs))
 	seen := make(map[string]struct{}, len(input.DocumentIDs))
-	for _, raw := range input.DocumentIDs {
-		id := strings.TrimSpace(raw)
-		if id == "" || invalidDocumentText(id) {
+	for _, id := range input.DocumentIDs {
+		if !validOpaqueID(id) {
 			return BatchTrashResult{}, ErrInvalidInput
 		}
 		if _, exists := seen[id]; exists {
@@ -777,11 +847,11 @@ func batchTrashFailureReason(err error) (string, string) {
 }
 
 // ListTrash returns paginated trashed (unpurged) Documents owned directly by the
-// Human or by an Agent owned by the Human, along with overall trash count and
-// reclaimable byte total.
+// Human or by an Agent owned by the Human, along with overall trash count,
+// deduplicated reclaimable byte estimate, logical byte total, and snapshot token.
 func (s *Service) ListTrash(ctx context.Context, input ListTrashInput) (TrashPage, error) {
-	if input.AccountID == "" || input.TenantID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) ||
+	if input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		!validOpaqueID(input.TenantID) ||
 		input.Limit < 1 || input.Limit > 100 {
 		return TrashPage{}, ErrInvalidInput
 	}
@@ -803,15 +873,72 @@ func (s *Service) ListTrash(ctx context.Context, input ListTrashInput) (TrashPag
 	if err := tx.QueryRow(ctx, `
 		WITH principal AS (
 			SELECT $1::text AS id, $2::text AS tenant_id
+		), trashed_docs AS (
+			SELECT document.id, document.tenant_id,
+			       COALESCE(document.trashed_at, document.updated_at) AS trashed_at,
+			       `+trashDocumentSizeBytesExprSQL+` AS logical_size_bytes
+			FROM documents document
+			CROSS JOIN principal
+			WHERE document.tenant_id=principal.tenant_id
+			  AND document.status='trashed' AND document.purged_at IS NULL
+			  AND `+effectiveDocumentOwnerSQL+`
+		), trash_objects AS (
+			SELECT key, MAX(size_bytes)::bigint AS size_bytes
+			FROM (
+				SELECT v.content_object_id AS key, v.size_bytes
+				FROM document_versions v
+				JOIN trashed_docs td ON td.id=v.document_id AND td.tenant_id=v.tenant_id
+				UNION ALL
+				SELECT a.content_object_id AS key, a.size_bytes
+				FROM document_assets a
+				JOIN trashed_docs td ON td.id=a.document_id AND td.tenant_id=a.tenant_id
+				WHERE a.status <> 'deleted'
+				UNION ALL
+				SELECT p.content_object_id AS key, p.size_bytes
+				FROM document_latest_projections p
+				JOIN trashed_docs td ON td.id=p.document_id AND td.tenant_id=p.tenant_id
+			) raw_obj
+			WHERE key <> ''
+			GROUP BY key
+		), reclaimable_objects AS (
+			SELECT o.size_bytes
+			FROM trash_objects o
+			WHERE NOT EXISTS (
+				SELECT 1 FROM document_versions v
+				WHERE v.content_object_id=o.key
+				  AND NOT EXISTS (SELECT 1 FROM trashed_docs td WHERE td.id=v.document_id AND td.tenant_id=v.tenant_id)
+			)
+			  AND NOT EXISTS (
+				SELECT 1 FROM document_assets a
+				WHERE a.content_object_id=o.key
+				  AND NOT EXISTS (SELECT 1 FROM trashed_docs td WHERE td.id=a.document_id AND td.tenant_id=a.tenant_id)
+			)
+			  AND NOT EXISTS (
+				SELECT 1 FROM document_latest_projections p
+				WHERE p.content_object_id=o.key
+				  AND NOT EXISTS (SELECT 1 FROM trashed_docs td WHERE td.id=p.document_id AND td.tenant_id=p.tenant_id)
+			)
+			  AND NOT EXISTS (SELECT 1 FROM capture_media_outputs m WHERE m.object_key=o.key)
+			  AND NOT EXISTS (SELECT 1 FROM voice_media_epochs e WHERE e.playlist_object_key=o.key)
+			  AND NOT EXISTS (
+				SELECT 1 FROM skill_manifests sm, jsonb_array_elements(sm.files) AS f
+				WHERE f->>'object_key'=o.key
+			)
 		)
-		SELECT COUNT(*)::int,
-		       COALESCE(SUM(`+trashDocumentSizeBytesExprSQL+`), 0)::bigint
-		FROM documents document
-		CROSS JOIN principal
-		WHERE document.tenant_id=principal.tenant_id
-		  AND document.status='trashed' AND document.purged_at IS NULL
-		  AND `+effectiveDocumentOwnerSQL+`
-	`, actorID, tenantID).Scan(&page.TotalCount, &page.TotalSizeBytes); err != nil {
+		SELECT (SELECT COUNT(*)::int FROM trashed_docs),
+		       COALESCE((SELECT SUM(size_bytes)::bigint FROM reclaimable_objects), 0)
+		         + COALESCE((SELECT SUM(octet_length(b.state)::bigint)
+		                     FROM document_bodies b
+		                     JOIN trashed_docs td ON td.id=b.document_id), 0),
+		       COALESCE((SELECT SUM(logical_size_bytes)::bigint FROM trashed_docs), 0),
+		       'trash_' || encode(
+		           sha256(convert_to(
+		               COALESCE((SELECT string_agg(id || '@' || to_char(trashed_at AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS'), ',' ORDER BY id ASC) FROM trashed_docs), ''),
+		               'UTF8'
+		           )),
+		           'hex'
+		       )
+	`, actorID, tenantID).Scan(&page.TotalCount, &page.TotalSizeBytes, &page.LogicalSizeBytes, &page.SnapshotToken); err != nil {
 		return TrashPage{}, err
 	}
 	var cursorTrashed any
@@ -885,26 +1012,28 @@ type purgeObjectCandidate struct {
 
 // PurgeTrash permanently clears payloads of trashed Documents owned by the
 // Human (or their Agents) while keeping immutable root tombstones on
-// `documents`, then deletes only physical artifact objects with zero remaining
-// references anywhere in the database.
+// `documents`, persists detached object keys in a retryable GC queue inside the
+// same transaction, and synchronously drains physically unreferenced objects
+// under canonical object-key advisory locks.
 func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeTrashResult, error) {
-	if input.AccountID == "" || input.TenantID == "" ||
-		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) {
+	if input.AccountID == "" || invalidDocumentText(input.AccountID) || !validOpaqueID(input.TenantID) {
 		return PurgeTrashResult{}, ErrInvalidInput
 	}
-	if input.PurgeAll && len(input.DocumentIDs) > 0 {
-		return PurgeTrashResult{}, ErrInvalidInput
-	}
-	if !input.PurgeAll && (len(input.DocumentIDs) == 0 || len(input.DocumentIDs) > MaxBatchDocumentIDs) {
-		return PurgeTrashResult{}, ErrInvalidInput
+	if input.PurgeAll {
+		if input.DocumentIDsPresent || len(input.DocumentIDs) > 0 || !validSnapshotToken(input.ExpectedSnapshotToken) {
+			return PurgeTrashResult{}, ErrInvalidInput
+		}
+	} else {
+		if input.ExpectedSnapshotToken != "" || len(input.DocumentIDs) == 0 || len(input.DocumentIDs) > MaxBatchDocumentIDs {
+			return PurgeTrashResult{}, ErrInvalidInput
+		}
 	}
 	var requestedIDs []string
 	if !input.PurgeAll {
 		seen := make(map[string]struct{}, len(input.DocumentIDs))
 		requestedIDs = make([]string, 0, len(input.DocumentIDs))
-		for _, raw := range input.DocumentIDs {
-			id := strings.TrimSpace(raw)
-			if id == "" || invalidDocumentText(id) {
+		for _, id := range input.DocumentIDs {
+			if !validOpaqueID(id) {
 				return PurgeTrashResult{}, ErrInvalidInput
 			}
 			if _, ok := seen[id]; ok {
@@ -931,7 +1060,7 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	if input.PurgeAll {
 		candidateRows, err = tx.Query(ctx, `
 			WITH principal AS (SELECT $1::text AS id, $2::text AS tenant_id)
-			SELECT document.id
+			SELECT document.id, COALESCE(document.trashed_at, document.updated_at)
 			FROM documents document
 			CROSS JOIN principal
 			WHERE document.tenant_id=principal.tenant_id
@@ -943,7 +1072,7 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	} else {
 		candidateRows, err = tx.Query(ctx, `
 			WITH principal AS (SELECT $1::text AS id, $2::text AS tenant_id)
-			SELECT document.id
+			SELECT document.id, COALESCE(document.trashed_at, document.updated_at)
 			FROM documents document
 			CROSS JOIN principal
 			WHERE document.tenant_id=principal.tenant_id
@@ -958,19 +1087,29 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		return PurgeTrashResult{}, err
 	}
 	candidates := make([]string, 0)
+	snapshotEntries := make([]trashSnapshotEntry, 0)
 	for candidateRows.Next() {
 		var id string
-		if scanErr := candidateRows.Scan(&id); scanErr != nil {
+		var trashedAt time.Time
+		if scanErr := candidateRows.Scan(&id, &trashedAt); scanErr != nil {
 			candidateRows.Close()
 			return PurgeTrashResult{}, scanErr
 		}
 		candidates = append(candidates, id)
+		snapshotEntries = append(snapshotEntries, trashSnapshotEntry{ID: id, TrashedAt: trashedAt})
 	}
 	if err := candidateRows.Err(); err != nil {
 		candidateRows.Close()
 		return PurgeTrashResult{}, err
 	}
 	candidateRows.Close()
+
+	if input.PurgeAll {
+		currentToken := computeTrashSnapshotToken(snapshotEntries)
+		if currentToken != input.ExpectedSnapshotToken {
+			return PurgeTrashResult{}, ErrTrashSnapshotChanged
+		}
+	}
 
 	var result PurgeTrashResult
 	if !input.PurgeAll {
@@ -983,9 +1122,20 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		return result, nil
 	}
 
+	// Lock associated document_assets in deterministic order so in-flight upload
+	// leases cannot transition concurrently with purge eligibility checks.
+	if _, err := tx.Exec(ctx, `
+		SELECT id FROM document_assets
+		WHERE tenant_id=$1 AND document_id=ANY($2::text[])
+		ORDER BY id ASC
+		FOR UPDATE
+	`, tenantID, candidates); err != nil {
+		return PurgeTrashResult{}, err
+	}
+
 	// Exclude any Document still referenced by an active execution context,
-	// active run, wiki binding/source, meeting capture artifact, or an external
-	// Document Version base_version_id reference.
+	// active run, in-flight asset upload lease, wiki binding/source, meeting
+	// capture artifact, or an external Document Version base_version_id.
 	purgeable, protectedCount, err := filterPurgeableDocumentIDs(ctx, tx, tenantID, candidates)
 	if err != nil {
 		return PurgeTrashResult{}, err
@@ -1007,16 +1157,6 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		return PurgeTrashResult{}, ErrObjectStoreUnavailable
 	}
 
-	// Lock object keys in canonical ascending order to prevent concurrent races.
-	sort.Slice(objectCandidates, func(i, j int) bool {
-		return objectCandidates[i].Key < objectCandidates[j].Key
-	})
-	for _, candidate := range objectCandidates {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "artifact-object|"+candidate.Key); err != nil {
-			return PurgeTrashResult{}, err
-		}
-	}
-
 	// Enable retention deletion scope for immutable child tables inside this tx.
 	if _, err := tx.Exec(ctx, `SELECT set_config('teamhub.document_retention', 'on', true)`); err != nil {
 		return PurgeTrashResult{}, err
@@ -1036,12 +1176,32 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		return PurgeTrashResult{}, err
 	}
 
-	// Clear nullable comment anchor version links and self-referencing version
-	// parent links before removing versions and revisions.
+	// Delete comment reactions, comments, and comment threads belonging to the
+	// permanently purged Documents in FK-safe order before removing versions.
+	// This avoids violating room_document_comment_threads_anchor_shape_check on
+	// document_version-anchored comment threads.
 	if _, err := tx.Exec(ctx, `
-		UPDATE room_document_comment_threads
-		SET anchor_document_version_id=NULL
-		WHERE tenant_id=$1 AND document_id=ANY($2::text[]) AND anchor_document_version_id IS NOT NULL
+		DELETE FROM room_document_comment_reactions
+		WHERE tenant_id=$1 AND document_id=ANY($2::text[])
+	`, tenantID, purgeable); err != nil {
+		return PurgeTrashResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE room_document_comments
+		SET parent_comment_id=NULL
+		WHERE tenant_id=$1 AND document_id=ANY($2::text[]) AND parent_comment_id IS NOT NULL
+	`, tenantID, purgeable); err != nil {
+		return PurgeTrashResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM room_document_comments
+		WHERE tenant_id=$1 AND document_id=ANY($2::text[])
+	`, tenantID, purgeable); err != nil {
+		return PurgeTrashResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM room_document_comment_threads
+		WHERE tenant_id=$1 AND document_id=ANY($2::text[])
 	`, tenantID, purgeable); err != nil {
 		return PurgeTrashResult{}, err
 	}
@@ -1072,9 +1232,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		}
 	}
 
-	// Determine which candidate object keys have zero remaining references across
-	// every artifact-referencing table in the database.
-	unreferenced, err := filterUnreferencedObjectCandidates(ctx, tx, objectCandidates)
+	// Persist candidate object keys into the retryable GC queue + River within
+	// the same transaction so crashes, cancellations, or disk errors never lose them.
+	enqueuedKeys, err := s.enqueuePurgedObjectsTx(ctx, tx, objectCandidates)
 	if err != nil {
 		return PurgeTrashResult{}, err
 	}
@@ -1084,25 +1244,10 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	}
 	result.PurgedDocuments = len(purgeable)
 
-	// Re-verify zero references after commit (in case a concurrent PutIfAbsent
-	// committed a new reference before disk deletion), then physically delete.
-	if len(unreferenced) > 0 && s.objects != nil {
-		stillUnreferenced, verifyErr := filterUnreferencedObjectCandidatesPool(ctx, s.pool, unreferenced)
-		if verifyErr != nil {
-			return result, nil
-		}
-		for _, obj := range stillUnreferenced {
-			sizeBytes := obj.Size
-			head, headErr := s.objects.Head(ctx, obj.Key)
-			if headErr == nil && head.Size >= 0 {
-				sizeBytes = head.Size
-			} else if errors.Is(headErr, os.ErrNotExist) {
-				sizeBytes = 0
-			}
-			if delErr := artifactstore.DeleteDetached(ctx, s.objects, obj.Key); delErr == nil {
-				result.FreedBytes += sizeBytes
-			}
-		}
+	// Best-effort synchronous reclamation under canonical object-key locks.
+	// FreedBytes only sums objects whose physical DeleteDetached actually succeeded.
+	if len(enqueuedKeys) > 0 && s.objects != nil {
+		result.FreedBytes = s.DrainPurgedObjectGC(ctx, enqueuedKeys)
 	}
 	return result, nil
 }
@@ -1121,6 +1266,13 @@ func filterPurgeableDocumentIDs(ctx context.Context, tx pgx.Tx, tenantID string,
 			          WHERE r.context_key=aec.context_key AND r.status IN ('queued', 'running')
 			      )
 			  )
+		)
+		  AND NOT EXISTS (
+			SELECT 1 FROM document_assets a
+			WHERE a.tenant_id=$1 AND a.document_id=d.id
+			  AND a.status IN ('planned', 'stored')
+			  AND a.upload_attempt_id IS NOT NULL
+			  AND (a.upload_lease_expires_at IS NULL OR a.upload_lease_expires_at >= clock_timestamp())
 		)
 		  AND NOT EXISTS (
 			SELECT 1 FROM document_context_bindings b
@@ -1197,52 +1349,4 @@ func collectDocumentObjectCandidates(ctx context.Context, tx pgx.Tx, tenantID st
 		result = append(result, c)
 	}
 	return result, rows.Err()
-}
-
-type queryRowsRunner interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-}
-
-const unreferencedObjectsSQL = `
-	SELECT c.key
-	FROM unnest($1::text[]) AS c(key)
-	WHERE NOT EXISTS (SELECT 1 FROM document_versions v WHERE v.content_object_id=c.key)
-	  AND NOT EXISTS (SELECT 1 FROM document_assets a WHERE a.content_object_id=c.key)
-	  AND NOT EXISTS (SELECT 1 FROM document_latest_projections p WHERE p.content_object_id=c.key)
-	  AND NOT EXISTS (SELECT 1 FROM capture_media_outputs m WHERE m.object_key=c.key)
-	  AND NOT EXISTS (SELECT 1 FROM voice_media_epochs e WHERE e.playlist_object_key=c.key)
-	  AND NOT EXISTS (
-		  SELECT 1 FROM skill_manifests sm, jsonb_array_elements(sm.files) AS f
-		  WHERE f->>'object_key'=c.key
-	  )
-`
-
-func filterUnreferencedObjectCandidates(ctx context.Context, runner queryRowsRunner, candidates []purgeObjectCandidate) ([]purgeObjectCandidate, error) {
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-	keys := make([]string, len(candidates))
-	sizeByKey := make(map[string]int64, len(candidates))
-	for i, c := range candidates {
-		keys[i] = c.Key
-		sizeByKey[c.Key] = c.Size
-	}
-	rows, err := runner.Query(ctx, unreferencedObjectsSQL, keys)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]purgeObjectCandidate, 0, len(candidates))
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		out = append(out, purgeObjectCandidate{Key: key, Size: sizeByKey[key]})
-	}
-	return out, rows.Err()
-}
-
-func filterUnreferencedObjectCandidatesPool(ctx context.Context, pool queryRowsRunner, candidates []purgeObjectCandidate) ([]purgeObjectCandidate, error) {
-	return filterUnreferencedObjectCandidates(ctx, pool, candidates)
 }

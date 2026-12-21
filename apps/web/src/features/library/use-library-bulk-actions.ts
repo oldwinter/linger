@@ -11,29 +11,26 @@ import { translate } from "@/i18n/language";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
-  folderDescendantDocuments,
   type LibraryFolder,
+  folderDescendantDocuments,
 } from "./library-folder-browser";
-import { libraryMessages as m } from "./library.messages";
+import {
+  type SharedFolderDeleteMode,
+  collapseOverlappingFolders,
+} from "./library-folder-delete-dialog";
 import { selectedDocumentsMarkdown } from "./library-selection-links";
+import { libraryMessages as m } from "./library.messages";
 import { removeRecentDocument } from "./recent-documents";
 import { useRecentDocumentsAccountId } from "./use-recent-documents";
 
-export interface LibraryBulkOutcome {
-  /** Whether the action failed; the message says what happened. */
-  failed: boolean;
-  message: string;
-}
+const EMPTY_SELECTION: ReadonlySet<string> = new Set();
 
 export type LibrarySelectionKey = `folder:${string}` | `doc:${string}`;
 
-type BulkTargets =
-  | { documents: TeamHubDocumentTreeSummary[]; kind: "move" }
-  | {
-      documents: TeamHubDocumentTreeSummary[];
-      folders: LibraryFolder[];
-      kind: "trash";
-    };
+export interface LibraryBulkOutcome {
+  failed: boolean;
+  message: string;
+}
 
 interface LibraryBulkActionsInput {
   client: TeamHubClient;
@@ -41,20 +38,26 @@ interface LibraryBulkActionsInput {
   folders?: readonly LibraryFolder[];
   items: readonly TeamHubDocumentPlacementNode[];
   onChanged: () => Promise<unknown>;
-  /** The open folder level; a new level starts with an empty selection. */
+  /** Selection resets whenever this key changes (tab, folder, search, filters, sort). */
   resetKey: string;
   scope?: "owned" | "shared";
   tenantId: string;
-  /** Use POST /v0/documents/batch-trash when deleting documents. */
+  /** Opt into POST /v0/documents/batch-trash (with 404/405 fallback). */
   useBatchTrash?: boolean;
 }
 
-const EMPTY_SELECTION: ReadonlySet<string> = new Set();
+type BulkTarget =
+  | { documents: TeamHubDocumentTreeSummary[]; kind: "move" }
+  | {
+      documents: TeamHubDocumentTreeSummary[];
+      folders: LibraryFolder[];
+      kind: "trash";
+    };
 
 /**
- * Multi-select over one Library folder level. Supports documents and folders,
- * Shift-click range selection, Select-All, and batch trash with partial-failure
- * preservation.
+ * Selection and bulk Move, Delete and Copy links for the visible Library rows.
+ * Only checked rows move, delete or copy; folders in the same level can also
+ * be checked for recursive batch deletion.
  */
 export function useLibraryBulkActions({
   client,
@@ -72,11 +75,11 @@ export function useLibraryBulkActions({
     documentIds: ReadonlySet<string>;
     folderIds: ReadonlySet<string>;
     key: string;
-  }>(() => ({
+  }>({
     documentIds: EMPTY_SELECTION,
     folderIds: EMPTY_SELECTION,
     key: resetKey,
-  }));
+  });
   const selectedIds =
     selection.key === resetKey ? selection.documentIds : EMPTY_SELECTION;
   const selectedFolderIds =
@@ -84,7 +87,7 @@ export function useLibraryBulkActions({
   const anchorRef = useRef<{ key: string; target: LibrarySelectionKey } | null>(
     null,
   );
-  const [targets, setTargets] = useState<BulkTargets | null>(null);
+  const [targets, setTargets] = useState<BulkTarget | null>(null);
   const [pending, setPending] = useState(false);
   const runningRef = useRef(false);
   const [outcome, setOutcome] = useState<LibraryBulkOutcome | null>(null);
@@ -226,11 +229,13 @@ export function useLibraryBulkActions({
   }, [resetKey]);
 
   function beginMove() {
+    if (selected.length === 0 || selectedFolders.length > 0) return;
     setOutcome(null);
     setTargets({ documents: selected, kind: "move" });
   }
 
   function beginTrash() {
+    if (selected.length === 0 && selectedFolders.length === 0) return;
     setOutcome(null);
     setTargets({
       documents: selected,
@@ -242,12 +247,36 @@ export function useLibraryBulkActions({
   async function moveTo(parentId: string) {
     const active = targets;
     if (!active || active.kind !== "move" || runningRef.current) return;
+    const visibleDocIds = new Set(documents.map((doc) => doc.id));
+    const docsToMove = active.documents.filter((doc) =>
+      visibleDocIds.has(doc.id),
+    );
+    if (docsToMove.length === 0) {
+      setTargets(null);
+      return;
+    }
     runningRef.current = true;
     setTargets(null);
     setPending(true);
     try {
+      const moveBody =
+        parentId === "__root__"
+          ? ({ move_to_root: true } as const)
+          : { parent_id: parentId };
       const results = await Promise.allSettled(
-        active.documents.map(async (document) => {
+        docsToMove.map(async (document) => {
+          if (scope === "shared") {
+            await teamHubData(
+              client.api.PUT(
+                "/v0/tenants/{tenantId}/me/shared-documents/{documentId}",
+                {
+                  params: { path: { documentId: document.id, tenantId } },
+                  body: moveBody,
+                },
+              ),
+            );
+            return document;
+          }
           const placementId = placements.get(document.id);
           if (!placementId) {
             throw new Error(
@@ -259,21 +288,18 @@ export function useLibraryBulkActions({
               "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
               {
                 params: { path: { tenantId, placementId } },
-                body:
-                  parentId === "__root__"
-                    ? { move_to_root: true }
-                    : { parent_id: parentId },
+                body: moveBody,
               },
             ),
           );
           return document;
         }),
       );
-      const failed = active.documents.filter(
+      const failed = docsToMove.filter(
         (_document, index) => results[index]?.status === "rejected",
       );
       const succeeded = new Set(
-        active.documents.flatMap((document, index) =>
+        docsToMove.flatMap((document, index) =>
           results[index]?.status === "fulfilled" ? [document.id] : [],
         ),
       );
@@ -289,7 +315,7 @@ export function useLibraryBulkActions({
           current.key === resetKey ? current.folderIds : EMPTY_SELECTION,
         key: resetKey,
       }));
-      setOutcome(describeOutcome("move", active.documents.length, failed));
+      setOutcome(describeOutcome("move", docsToMove.length, failed));
       await onChanged();
     } finally {
       runningRef.current = false;
@@ -376,63 +402,140 @@ export function useLibraryBulkActions({
     return { failed, succeeded };
   }
 
-  async function trash() {
+  async function trash(options?: {
+    sharedFolderMode?: SharedFolderDeleteMode;
+  }) {
     const active = targets;
     if (!active || active.kind !== "trash" || runningRef.current) return;
+    // Intersection guard: never act on items hidden by active filters/search.
+    const visibleDocIds = new Set(documents.map((doc) => doc.id));
+    const visibleFolderIds = new Set(folders.map((folder) => folder.id));
+    const visibleDocs = active.documents.filter((doc) =>
+      visibleDocIds.has(doc.id),
+    );
+    const visibleFolders = active.folders.filter((folder) =>
+      visibleFolderIds.has(folder.id),
+    );
+    if (visibleDocs.length === 0 && visibleFolders.length === 0) {
+      setTargets(null);
+      return;
+    }
     runningRef.current = true;
     setTargets(null);
     setPending(true);
     try {
+      // Collapse overlapping ancestor/descendant folders so flat-search bulk
+      // deletes never issue redundant concurrent deletes on nested subtrees.
+      const foldedFolders = collapseOverlappingFolders(items, visibleFolders);
+      const effectiveSharedMode: SharedFolderDeleteMode =
+        scope === "shared"
+          ? (options?.sharedFolderMode ?? "include_deletable_documents")
+          : "include_deletable_documents";
+
+      // When deleting folders along with their contents, drop selected docs
+      // already inside a folded folder so they are trashed once by the folder.
+      const coveredDocIds = new Set<string>();
+      if (effectiveSharedMode !== "folder_only") {
+        for (const folder of foldedFolders) {
+          for (const descendant of folderDescendantDocuments(
+            items,
+            folder.id,
+          )) {
+            coveredDocIds.add(descendant.id);
+          }
+        }
+      }
+      const standaloneDocs = visibleDocs.filter(
+        (doc) => !coveredDocIds.has(doc.id),
+      );
+
       const docOutcome =
-        active.documents.length > 0
+        standaloneDocs.length > 0
           ? useBatchTrash
-            ? await trashDocumentsViaBatch(active.documents)
-            : await trashDocumentsSingle(active.documents)
+            ? await trashDocumentsViaBatch(standaloneDocs)
+            : await trashDocumentsSingle(standaloneDocs)
           : {
               failed: [] as TeamHubDocumentTreeSummary[],
               succeeded: new Set<string>(),
             };
 
       const folderResults = await Promise.allSettled(
-        active.folders.map(async (folder) => {
-          if (scope === "shared") {
-            await teamHubData(
-              client.api.DELETE(
-                "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
-                {
-                  params: {
-                    path: { folderId: folder.id, tenantId },
-                    query: {
-                      mode: "include_deletable_documents",
-                      recursive: true,
+        foldedFolders.map(async (folder) => {
+          const result =
+            scope === "shared"
+              ? await teamHubData(
+                  client.api.DELETE(
+                    "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+                    {
+                      params: {
+                        path: { folderId: folder.id, tenantId },
+                        query: {
+                          mode: effectiveSharedMode,
+                          recursive: true,
+                        },
+                      },
                     },
-                  },
-                },
-              ),
-            );
-          } else {
-            await teamHubData(
-              client.api.DELETE(
-                "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
-                {
-                  params: {
-                    path: { placementId: folder.id, tenantId },
-                    query: { recursive: true },
-                  },
-                },
-              ),
-            );
+                  ),
+                )
+              : await teamHubData(
+                  client.api.DELETE(
+                    "/v0/tenants/{tenantId}/me/document-folders/{placementId}",
+                    {
+                      params: {
+                        path: { placementId: folder.id, tenantId },
+                        query: { recursive: true },
+                      },
+                    },
+                  ),
+                );
+          for (const trashedId of result?.trashed_document_ids ?? []) {
+            removeRecentDocument(accountId, tenantId, trashedId);
           }
-          return folder;
+          return { folder, result };
         }),
       );
+
       const succeededFolderIds = new Set<string>();
       const failedFolders: LibraryFolder[] = [];
-      active.folders.forEach((folder, index) => {
-        if (folderResults[index]?.status === "fulfilled")
+      let totalDeletedFolders = 0;
+      let totalFolderTrashedDocs = 0;
+      let totalFolderKeptDocs = 0;
+
+      foldedFolders.forEach((folder, index) => {
+        const settled = folderResults[index];
+        if (settled?.status === "fulfilled") {
           succeededFolderIds.add(folder.id);
-        else failedFolders.push(folder);
+          totalDeletedFolders += settled.value.result?.deleted_folders ?? 1;
+          totalFolderTrashedDocs +=
+            settled.value.result?.trashed_documents ?? 0;
+          totalFolderKeptDocs += settled.value.result?.kept_documents ?? 0;
+        } else {
+          failedFolders.push(folder);
+        }
       });
+
+      // Clear succeeded folders, any collapsed descendants of succeeded folders,
+      // and succeeded or folder-covered documents from selection.
+      const clearedFolderIds = new Set<string>(succeededFolderIds);
+      for (const folder of visibleFolders) {
+        if (!succeededFolderIds.has(folder.id)) {
+          const remaining = collapseOverlappingFolders(items, [
+            ...foldedFolders.filter((f) => succeededFolderIds.has(f.id)),
+            folder,
+          ]);
+          if (!remaining.some((f) => f.id === folder.id)) {
+            clearedFolderIds.add(folder.id);
+          }
+        }
+      }
+      const clearedDocIds = new Set<string>(docOutcome.succeeded);
+      if (effectiveSharedMode !== "folder_only") {
+        for (const folderId of succeededFolderIds) {
+          for (const descendant of folderDescendantDocuments(items, folderId)) {
+            clearedDocIds.add(descendant.id);
+          }
+        }
+      }
 
       setSelection((current) => ({
         documentIds: new Set(
@@ -440,28 +543,31 @@ export function useLibraryBulkActions({
             ...(current.key === resetKey
               ? current.documentIds
               : EMPTY_SELECTION),
-          ].filter((id) => !docOutcome.succeeded.has(id)),
+          ].filter((id) => !clearedDocIds.has(id)),
         ),
         folderIds: new Set(
           [
             ...(current.key === resetKey ? current.folderIds : EMPTY_SELECTION),
-          ].filter((id) => !succeededFolderIds.has(id)),
+          ].filter((id) => !clearedFolderIds.has(id)),
         ),
         key: resetKey,
       }));
 
-      if (active.folders.length === 0) {
+      if (foldedFolders.length === 0) {
         setOutcome(
-          describeOutcome("trash", active.documents.length, docOutcome.failed),
+          describeOutcome("trash", standaloneDocs.length, docOutcome.failed),
         );
       } else {
         setOutcome(
-          describeMixedTrashOutcome(
-            active.folders.length,
-            active.documents.length,
+          describeMixedTrashOutcome({
+            deletedFolders: totalDeletedFolders,
+            failedDocs: docOutcome.failed,
             failedFolders,
-            docOutcome.failed,
-          ),
+            folderTotal: foldedFolders.length,
+            keptDocs: totalFolderKeptDocs,
+            standaloneDocTotal: standaloneDocs.length,
+            trashedDocs: totalFolderTrashedDocs + docOutcome.succeeded.size,
+          }),
         );
       }
       await onChanged();
@@ -496,7 +602,9 @@ export function useLibraryBulkActions({
   const totalSelectedCount = selected.length + selectedFolders.length;
   const canMove =
     selectedFolders.length === 0 &&
-    selected.some((document) => placements.has(document.id));
+    (scope === "shared"
+      ? selected.length > 0
+      : selected.some((document) => placements.has(document.id)));
   const canTrash =
     selectedFolders.length > 0 ||
     selected.some((document) => Boolean(document.capabilities?.delete));
@@ -556,28 +664,64 @@ function describeOutcome(
   };
 }
 
-function describeMixedTrashOutcome(
-  folderTotal: number,
-  docTotal: number,
-  failedFolders: readonly LibraryFolder[],
-  failedDocs: readonly TeamHubDocumentTreeSummary[],
-): LibraryBulkOutcome {
+function describeMixedTrashOutcome({
+  deletedFolders,
+  failedDocs,
+  failedFolders,
+  folderTotal,
+  keptDocs,
+  standaloneDocTotal,
+  trashedDocs,
+}: {
+  deletedFolders: number;
+  failedDocs: readonly TeamHubDocumentTreeSummary[];
+  failedFolders: readonly LibraryFolder[];
+  folderTotal: number;
+  keptDocs: number;
+  standaloneDocTotal: number;
+  trashedDocs: number;
+}): LibraryBulkOutcome {
   const failedCount = failedFolders.length + failedDocs.length;
+  if (failedCount === 0) {
+    const foldersLabel = translate(m.selectedFolderCount, {
+      count: deletedFolders,
+    });
+    const trashedLabel = translate(m.selectedFileCount, {
+      count: trashedDocs,
+    });
+    if (keptDocs > 0) {
+      return {
+        failed: false,
+        message: translate(m.bulkDeleteMixedReceiptPartial, {
+          folders: foldersLabel,
+          kept: keptDocs,
+          trashed: trashedLabel,
+        }),
+      };
+    }
+    if (trashedDocs > 0) {
+      return {
+        failed: false,
+        message: translate(m.bulkDeleteMixedReceipt, {
+          folders: foldersLabel,
+          trashed: trashedLabel,
+        }),
+      };
+    }
+    return {
+      failed: false,
+      message: translate(m.bulkDeletedWithFolders, { items: foldersLabel }),
+    };
+  }
   const parts: string[] = [];
   if (folderTotal > 0) {
     parts.push(translate(m.selectedFolderCount, { count: folderTotal }));
   }
-  if (docTotal > 0) {
-    parts.push(translate(m.selectedFileCount, { count: docTotal }));
+  if (standaloneDocTotal > 0) {
+    parts.push(translate(m.selectedFileCount, { count: standaloneDocTotal }));
   }
   const itemsLabel = parts.join(", ");
-  if (failedCount === 0) {
-    return {
-      failed: false,
-      message: translate(m.bulkDeletedWithFolders, { items: itemsLabel }),
-    };
-  }
-  const total = folderTotal + docTotal;
+  const total = folderTotal + standaloneDocTotal;
   const names = [
     ...failedFolders.map((folder) => folder.name),
     ...failedDocs.map((doc) => doc.title),

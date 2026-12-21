@@ -119,29 +119,40 @@ func (pruner *WikiVersionPruner) prune(ctx context.Context, documentID string, k
 }
 
 // deleteUnusedObjects deletes stored content no Version, asset or latest
-// download still names. A failed delete leaves only an unreferenced object.
+// download still names, holding the canonical object-key advisory lock across
+// the reference check and deletion so concurrent publishers cannot race it.
 func (pruner *WikiVersionPruner) deleteUnusedObjects(ctx context.Context, objectIDs []string) error {
 	if pruner.documents.objects == nil {
 		return nil
 	}
 	var errs []error
 	for _, objectID := range objectIDs {
-		var used bool
-		if err := pruner.documents.pool.QueryRow(ctx, `SELECT
-			EXISTS(SELECT 1 FROM document_versions WHERE content_object_id=$1)
-			OR EXISTS(SELECT 1 FROM document_assets WHERE content_object_id=$1)
-			OR EXISTS(SELECT 1 FROM document_latest_projections WHERE content_object_id=$1)`, objectID).Scan(&used); err != nil {
+		if err := pruner.deleteUnusedObjectLocked(ctx, objectID); err != nil {
 			errs = append(errs, err)
-			continue
-		}
-		if used {
-			continue
-		}
-		if err := pruner.documents.objects.Delete(ctx, objectID); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("delete Wiki page Version content %s: %w", objectID, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (pruner *WikiVersionPruner) deleteUnusedObjectLocked(ctx context.Context, objectID string) error {
+	tx, err := pruner.documents.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockArtifactObjectTx(ctx, tx, objectID); err != nil {
+		return err
+	}
+	used, err := objectStillReferencedInTx(ctx, tx, objectID)
+	if err != nil {
+		return err
+	}
+	if !used {
+		if err := pruner.documents.objects.Delete(ctx, objectID); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("delete Wiki page Version content %s: %w", objectID, err)
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // prunableWikiVersionsSQL lists the Versions of page $1 older than its newest

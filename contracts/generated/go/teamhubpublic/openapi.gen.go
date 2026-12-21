@@ -21781,9 +21781,10 @@ type DocumentFolderCreateRequest struct {
 
 // DocumentFolderDeleteResult defines model for DocumentFolderDeleteResult.
 type DocumentFolderDeleteResult struct {
-	DeletedFolders   int `json:"deleted_folders"`
-	KeptDocuments    int `json:"kept_documents"`
-	TrashedDocuments int `json:"trashed_documents"`
+	DeletedFolders     int   `json:"deleted_folders"`
+	KeptDocuments      int   `json:"kept_documents"`
+	TrashedDocumentIds *[]Id `json:"trashed_document_ids,omitempty"`
+	TrashedDocuments   int   `json:"trashed_documents"`
 }
 
 // DocumentFolderSummary defines model for DocumentFolderSummary.
@@ -24686,16 +24687,23 @@ type LibraryTrashDocument struct {
 
 // LibraryTrashPage defines model for LibraryTrashPage.
 type LibraryTrashPage struct {
-	Items          []LibraryTrashDocument `json:"items"`
-	Page           PageMeta               `json:"page"`
-	TotalCount     int                    `json:"total_count"`
-	TotalSizeBytes int64                  `json:"total_size_bytes"`
+	Items            []LibraryTrashDocument `json:"items"`
+	LogicalSizeBytes *int64                 `json:"logical_size_bytes,omitempty"`
+	Page             PageMeta               `json:"page"`
+	SnapshotToken    string                 `json:"snapshot_token"`
+	TotalCount       int                    `json:"total_count"`
+	TotalSizeBytes   int64                  `json:"total_size_bytes"`
 }
 
-// LibraryTrashPurgeRequest defines model for LibraryTrashPurgeRequest.
+// LibraryTrashPurgeAllRequest defines model for LibraryTrashPurgeAllRequest.
+type LibraryTrashPurgeAllRequest struct {
+	ExpectedSnapshotToken string `json:"expected_snapshot_token"`
+	PurgeAll              bool   `json:"purge_all"`
+}
+
+// LibraryTrashPurgeRequest Purge either a specific list of trashed Documents (`document_ids`) or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The two modes are mutually exclusive.
 type LibraryTrashPurgeRequest struct {
-	DocumentIds *[]Id `json:"document_ids,omitempty"`
-	PurgeAll    *bool `json:"purge_all,omitempty"`
+	union json.RawMessage
 }
 
 // LibraryTrashPurgeResult defines model for LibraryTrashPurgeResult.
@@ -24703,6 +24711,11 @@ type LibraryTrashPurgeResult struct {
 	FreedBytes       int64 `json:"freed_bytes"`
 	PurgedDocuments  int   `json:"purged_documents"`
 	SkippedDocuments int   `json:"skipped_documents"`
+}
+
+// LibraryTrashPurgeSelectedRequest defines model for LibraryTrashPurgeSelectedRequest.
+type LibraryTrashPurgeSelectedRequest struct {
+	DocumentIds []Id `json:"document_ids"`
 }
 
 // LifeAlchemyOverviewResponse defines model for LifeAlchemyOverviewResponse.
@@ -34390,14 +34403,15 @@ type UnifiedDocumentActor = ActorRef
 
 // UnifiedDocumentCapabilities defines model for UnifiedDocumentCapabilities.
 type UnifiedDocumentCapabilities struct {
-	Comment      bool `json:"comment"`
-	Delete       bool `json:"delete"`
-	Duplicate    bool `json:"duplicate"`
-	Export       bool `json:"export"`
-	Manage       bool `json:"manage"`
-	Read         bool `json:"read"`
-	UseAsContext bool `json:"use_as_context"`
-	Write        bool `json:"write"`
+	CanRestore   *bool `json:"can_restore,omitempty"`
+	Comment      bool  `json:"comment"`
+	Delete       bool  `json:"delete"`
+	Duplicate    bool  `json:"duplicate"`
+	Export       bool  `json:"export"`
+	Manage       bool  `json:"manage"`
+	Read         bool  `json:"read"`
+	UseAsContext bool  `json:"use_as_context"`
+	Write        bool  `json:"write"`
 }
 
 // UnifiedDocumentFrom defines model for UnifiedDocumentFrom.
@@ -41951,6 +41965,68 @@ func (t DocumentPlacementNode) MarshalJSON() ([]byte, error) {
 }
 
 func (t *DocumentPlacementNode) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsLibraryTrashPurgeSelectedRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeSelectedRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeSelectedRequest() (LibraryTrashPurgeSelectedRequest, error) {
+	var body LibraryTrashPurgeSelectedRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeSelectedRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeSelectedRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeSelectedRequest(v LibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeSelectedRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeSelectedRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeSelectedRequest(v LibraryTrashPurgeSelectedRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsLibraryTrashPurgeAllRequest returns the union data inside the LibraryTrashPurgeRequest as a LibraryTrashPurgeAllRequest
+func (t LibraryTrashPurgeRequest) AsLibraryTrashPurgeAllRequest() (LibraryTrashPurgeAllRequest, error) {
+	var body LibraryTrashPurgeAllRequest
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromLibraryTrashPurgeAllRequest overwrites any union data inside the LibraryTrashPurgeRequest as the provided LibraryTrashPurgeAllRequest
+func (t *LibraryTrashPurgeRequest) FromLibraryTrashPurgeAllRequest(v LibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeLibraryTrashPurgeAllRequest performs a merge with any union data inside the LibraryTrashPurgeRequest, using the provided LibraryTrashPurgeAllRequest
+func (t *LibraryTrashPurgeRequest) MergeLibraryTrashPurgeAllRequest(v LibraryTrashPurgeAllRequest) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t LibraryTrashPurgeRequest) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *LibraryTrashPurgeRequest) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

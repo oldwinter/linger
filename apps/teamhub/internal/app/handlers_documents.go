@@ -944,9 +944,11 @@ func (a *App) listDocumentAgentMentionCandidates(c *gin.Context) {
 }
 
 func documentCapabilitiesModel(value document.Capabilities) httpapi.UnifiedDocumentCapabilities {
+	canRestore := value.CanRestore
 	return httpapi.UnifiedDocumentCapabilities{
 		Read: value.Read, Write: value.Write, Manage: value.Manage, Delete: value.Delete,
-		Duplicate: value.Duplicate, Export: value.Export, Comment: value.Comment,
+		CanRestore: &canRestore,
+		Duplicate:  value.Duplicate, Export: value.Export, Comment: value.Comment,
 		UseAsContext: value.UseAsContext,
 	}
 }
@@ -1028,13 +1030,14 @@ func documentPlacementModel(value document.Placement) (httpapi.DocumentPlacement
 }
 
 func documentTreeSummaryModel(value document.PlacementDocumentSummary) httpapi.DocumentTreeSummary {
+	canRestore := value.Capabilities.CanRestore
 	model := httpapi.DocumentTreeSummary{
 		Id: value.ID, Title: value.Title, Format: value.Format,
 		RepresentationFormat: value.RepresentationFormat,
 		Status:               httpapi.UnifiedDocumentStatus(value.Status), Owner: unifiedDocumentActorModel(value.Owner),
 		Capabilities: httpapi.UnifiedDocumentCapabilities{
 			Read: value.Capabilities.Read, Write: value.Capabilities.Write, Manage: value.Capabilities.Manage,
-			Delete: value.Capabilities.Delete, Duplicate: value.Capabilities.Duplicate,
+			Delete: value.Capabilities.Delete, CanRestore: &canRestore, Duplicate: value.Capabilities.Duplicate,
 			Export: value.Capabilities.Export, Comment: value.Capabilities.Comment,
 			UseAsContext: value.Capabilities.UseAsContext,
 		},
@@ -1076,6 +1079,8 @@ func (a *App) writeUnifiedDocumentError(c *gin.Context, action string, err error
 		a.writeError(c, http.StatusConflict, "DOCUMENT_FOLDER_NOT_EMPTY", "Document Folder is not empty")
 	case errors.Is(err, document.ErrFolderNameTaken):
 		a.writeError(c, http.StatusConflict, "DOCUMENT_FOLDER_NAME_TAKEN", "A folder with this name already exists here")
+	case errors.Is(err, document.ErrTrashSnapshotChanged):
+		a.writeError(c, http.StatusConflict, "LIBRARY_TRASH_CHANGED", "Trash changed since you opened it; refresh and confirm again")
 	case errors.Is(err, document.ErrConflict):
 		a.writeError(c, http.StatusConflict, "DOCUMENT_TREE_CONFLICT", "Document tree changed concurrently")
 	case errors.Is(err, document.ErrLatestProjectionNotReady):

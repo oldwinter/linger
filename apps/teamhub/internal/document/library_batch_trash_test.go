@@ -17,6 +17,9 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 	if _, err := svc.GetFolderSummary(ctx, FolderSummaryInput{AccountID: "a1", TenantID: "t1", PlacementID: "p\x001"}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("GetFolderSummary nul placement err=%v want ErrInvalidInput", err)
 	}
+	if _, err := svc.GetFolderSummary(ctx, FolderSummaryInput{AccountID: "a1", TenantID: " t1", PlacementID: "p1"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("GetFolderSummary whitespace-padded tenant err=%v want ErrInvalidInput", err)
+	}
 	if _, err := svc.GetSharedFolderSummary(ctx, SharedFolderSummaryInput{AccountID: "a1", TenantID: "", FolderID: "f1"}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("GetSharedFolderSummary empty tenant err=%v want ErrInvalidInput", err)
 	}
@@ -35,8 +38,23 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 	if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: tooMany}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("BatchTrash >200 ids err=%v want ErrInvalidInput", err)
 	}
-	if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: []string{"doc\x00evil"}}); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("BatchTrash nul id err=%v want ErrInvalidInput", err)
+	for _, badID := range []string{
+		"",
+		" doc_1",
+		"doc_1 ",
+		" doc_1 ",
+		"-leading_dash",
+		"_leading_underscore",
+		"doc/slash",
+		"doc\x00evil",
+		"d" + strings.Repeat("a", 64), // 65 bytes > 64 max
+	} {
+		if _, err := svc.BatchTrash(ctx, BatchTrashInput{AccountID: "a1", DocumentIDs: []string{badID}}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("BatchTrash bad id %q err=%v want ErrInvalidInput", badID, err)
+		}
+		if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", DocumentIDs: []string{badID}, DocumentIDsPresent: true}); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("PurgeTrash bad id %q err=%v want ErrInvalidInput", badID, err)
+		}
 	}
 	if _, err := svc.ListTrash(ctx, ListTrashInput{AccountID: "a1", TenantID: "t1", Limit: 0}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("ListTrash limit=0 err=%v want ErrInvalidInput", err)
@@ -47,8 +65,20 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1"}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PurgeTrash neither ids nor purge_all err=%v want ErrInvalidInput", err)
 	}
-	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true, DocumentIDs: []string{"doc_1"}}); !errors.Is(err, ErrInvalidInput) {
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash purge_all without snapshot token err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true, ExpectedSnapshotToken: " trash_bad"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash purge_all invalid snapshot token err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true, ExpectedSnapshotToken: "trash_abc", DocumentIDs: []string{"doc_1"}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PurgeTrash both purge_all and ids err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", PurgeAll: true, ExpectedSnapshotToken: "trash_abc", DocumentIDsPresent: true}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash purge_all with empty document_ids key present err=%v want ErrInvalidInput", err)
+	}
+	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", DocumentIDs: []string{"doc_1"}, ExpectedSnapshotToken: "trash_abc"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("PurgeTrash selected ids with snapshot token err=%v want ErrInvalidInput", err)
 	}
 	if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: "a1", TenantID: "t1", DocumentIDs: tooMany}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PurgeTrash >200 ids err=%v want ErrInvalidInput", err)

@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -90,30 +92,69 @@ func (a *App) listLibraryTrashDocuments(c *gin.Context) {
 			TrashedAt:            item.TrashedAt,
 		})
 	}
+	logicalSizeBytes := page.LogicalSizeBytes
 	c.JSON(http.StatusOK, httpapi.LibraryTrashPage{
-		Items:          items,
-		TotalCount:     page.TotalCount,
-		TotalSizeBytes: page.TotalSizeBytes,
-		Page:           documentPageMeta(page.NextCursor, page.HasMore),
+		Items:            items,
+		TotalCount:       page.TotalCount,
+		TotalSizeBytes:   page.TotalSizeBytes,
+		LogicalSizeBytes: &logicalSizeBytes,
+		SnapshotToken:    page.SnapshotToken,
+		Page:             documentPageMeta(page.NextCursor, page.HasMore),
 	})
 }
 
 func (a *App) purgeLibraryTrashDocuments(c *gin.Context) {
-	var request httpapi.LibraryTrashPurgeRequest
-	if decodeJSON(c, &request) != nil {
+	var raw map[string]json.RawMessage
+	if decodeJSON(c, &raw) != nil || raw == nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
 		return
 	}
-	var docIDs []string
-	if request.DocumentIds != nil {
-		docIDs = *request.DocumentIds
+	for key := range raw {
+		if key != "document_ids" && key != "purge_all" && key != "expected_snapshot_token" {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input contains an unknown field")
+			return
+		}
 	}
-	purgeAll := request.PurgeAll != nil && *request.PurgeAll
+	rawDocIDs, hasDocIDs := raw["document_ids"]
+	rawPurgeAll, hasPurgeAll := raw["purge_all"]
+	rawSnapshot, hasSnapshot := raw["expected_snapshot_token"]
+
+	var (
+		docIDs        []string
+		purgeAll      bool
+		snapshotToken string
+	)
+	if hasPurgeAll {
+		if hasDocIDs || !hasSnapshot || bytes.Equal(bytes.TrimSpace(rawPurgeAll), []byte("null")) || bytes.Equal(bytes.TrimSpace(rawSnapshot), []byte("null")) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
+			return
+		}
+		if err := json.Unmarshal(rawPurgeAll, &purgeAll); err != nil || !purgeAll {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
+			return
+		}
+		if err := json.Unmarshal(rawSnapshot, &snapshotToken); err != nil || snapshotToken == "" {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
+			return
+		}
+	} else {
+		if !hasDocIDs || hasSnapshot || bytes.Equal(bytes.TrimSpace(rawDocIDs), []byte("null")) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
+			return
+		}
+		if err := json.Unmarshal(rawDocIDs, &docIDs); err != nil || len(docIDs) == 0 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Library Trash purge input is invalid")
+			return
+		}
+	}
+
 	result, err := a.documents.PurgeTrash(c.Request.Context(), document.PurgeTrashInput{
-		AccountID:   currentPrincipal(c).Session.AccountID,
-		TenantID:    c.Param("tenantId"),
-		DocumentIDs: docIDs,
-		PurgeAll:    purgeAll,
+		AccountID:             currentPrincipal(c).Session.AccountID,
+		TenantID:              c.Param("tenantId"),
+		DocumentIDs:           docIDs,
+		DocumentIDsPresent:    hasDocIDs,
+		PurgeAll:              purgeAll,
+		ExpectedSnapshotToken: snapshotToken,
 	})
 	if a.writeUnifiedDocumentError(c, "purge Library Trash Documents", err) {
 		return
@@ -135,9 +176,14 @@ func documentFolderSummaryModel(value document.FolderSummary) httpapi.DocumentFo
 }
 
 func documentFolderDeleteResultModel(value document.DeleteFolderResult) httpapi.DocumentFolderDeleteResult {
+	trashedIDs := value.TrashedDocumentIDs
+	if trashedIDs == nil {
+		trashedIDs = []string{}
+	}
 	return httpapi.DocumentFolderDeleteResult{
-		DeletedFolders:   value.DeletedFolders,
-		TrashedDocuments: value.TrashedDocuments,
-		KeptDocuments:    value.KeptDocuments,
+		DeletedFolders:     value.DeletedFolders,
+		TrashedDocuments:   value.TrashedDocuments,
+		KeptDocuments:      value.KeptDocuments,
+		TrashedDocumentIds: &trashedIDs,
 	}
 }

@@ -20950,6 +20950,7 @@ export interface components {
       write: boolean;
       manage: boolean;
       delete: boolean;
+      can_restore?: boolean;
       duplicate: boolean;
       export: boolean;
       comment: boolean;
@@ -21098,6 +21099,7 @@ export interface components {
       deleted_folders: number;
       trashed_documents: number;
       kept_documents: number;
+      trashed_document_ids?: components["schemas"]["Id"][];
     };
     DocumentFolderSummary: {
       folder_count: number;
@@ -21130,12 +21132,23 @@ export interface components {
       total_count: number;
       /** Format: int64 */
       total_size_bytes: number;
+      /** Format: int64 */
+      logical_size_bytes?: number;
+      snapshot_token: string;
       page: components["schemas"]["PageMeta"];
     };
-    LibraryTrashPurgeRequest: {
-      document_ids?: components["schemas"]["Id"][];
-      purge_all?: boolean;
+    LibraryTrashPurgeSelectedRequest: {
+      document_ids: components["schemas"]["Id"][];
     };
+    LibraryTrashPurgeAllRequest: {
+      /** @constant */
+      purge_all: true;
+      expected_snapshot_token: string;
+    };
+    /** @description Purge either a specific list of trashed Documents (`document_ids`) or all confirmed trashed Documents matching `expected_snapshot_token` (`purge_all: true`). The two modes are mutually exclusive. */
+    LibraryTrashPurgeRequest:
+      | components["schemas"]["LibraryTrashPurgeSelectedRequest"]
+      | components["schemas"]["LibraryTrashPurgeAllRequest"];
     LibraryTrashPurgeResult: {
       purged_documents: number;
       /** Format: int64 */
@@ -37038,6 +37051,8 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   moveMySharedDocument: {

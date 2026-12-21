@@ -109,7 +109,7 @@ export function filterLibraryDocuments(
     });
 }
 
-function filterLibraryFolders(
+export function filterLibraryFolders(
   folders: readonly LibraryFolder[],
   {
     filters,

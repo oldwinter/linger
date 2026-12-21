@@ -407,6 +407,20 @@ func (s *Service) commitWikiRefreshSettlementOnce(
 	if err := lockWikiRefreshDocuments(ctx, tx, refresh.tenantID, refresh.wikiID, refreshID); err != nil {
 		return WikiRefreshSettlementResult{}, err
 	}
+	// Coordinate with artifact GC under canonical object-key locks until commit.
+	objectWrites := make([]artifactObjectWrite, 0, len(objects))
+	for _, candidate := range input.Candidates {
+		if obj, stored := objects[candidate.PageKey]; stored {
+			objectWrites = append(objectWrites, artifactObjectWrite{
+				Key:      obj.Key,
+				Contents: candidate.Markdown,
+				Digest:   sha256.Sum256(candidate.Markdown),
+			})
+		}
+	}
+	if _, err := ensureArtifactObjectsUnderLock(ctx, tx, s.objects, objectWrites); err != nil {
+		return WikiRefreshSettlementResult{}, err
+	}
 	changedDocumentIDs, err := applyWikiPageCandidates(ctx, tx, input, objects, refresh)
 	if err != nil {
 		return WikiRefreshSettlementResult{}, err

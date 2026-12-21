@@ -17,10 +17,8 @@ import {
 } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
@@ -38,7 +36,6 @@ import {
   MeetingsPanel,
   MeetingsRangeControl,
 } from "@/features/memory/meetings-panel";
-import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
@@ -66,14 +63,18 @@ import { LibraryDocumentsHeader } from "./library-documents-header";
 import { LibraryFloatingBulkBar } from "./library-floating-bulk-bar";
 import {
   folderDescendantDocuments,
-  folderDescendantFolders,
   LibraryUploadSummary,
   NewFolderDialog,
   RenameFolderDialog,
 } from "./library-folder-browser";
-import { RecursiveDeleteFolderDialog } from "./library-folder-delete-dialog";
+import {
+  BulkRecursiveDeleteDialog,
+  localFolderSummary,
+  RecursiveDeleteFolderDialog,
+} from "./library-folder-delete-dialog";
 import {
   filterLibraryDocuments,
+  filterLibraryFolders,
   LibraryFolderListing,
   LibrarySortSelect,
 } from "./library-folder-listing";
@@ -228,17 +229,6 @@ export function LibraryDocumentsPage() {
     }
     return sizes;
   }, [browsedItems, openedFolder.folders]);
-  const bulk = useLibraryBulkActions({
-    client,
-    documents: levelDocuments,
-    folders: openedFolder.folders,
-    items: tab === "shared" ? browsedItems : treeItems,
-    onChanged: reload,
-    resetKey: `${tab}:${folderId ?? ""}`,
-    scope: tab === "shared" ? "shared" : "owned",
-    tenantId,
-    useBatchTrash: true,
-  });
   const toggleQuickFilter = useCallback((filter: LibraryQuickFilter) => {
     setQuickFilters((current) => {
       const next = new Set(current);
@@ -256,25 +246,39 @@ export function LibraryDocumentsPage() {
       }),
     [levelDocuments, quickFilters, searchQuery, sortBy],
   );
+  const visibleListingFolders = useMemo(
+    () =>
+      filterLibraryFolders(openedFolder.folders, {
+        filters: quickFilters,
+        folderSizesById,
+        query: searchQuery,
+        sortBy,
+      }),
+    [folderSizesById, openedFolder.folders, quickFilters, searchQuery, sortBy],
+  );
+  const filterSignature = useMemo(
+    () => [...quickFilters].sort().join(","),
+    [quickFilters],
+  );
+  const bulk = useLibraryBulkActions({
+    client,
+    documents: visibleListingDocuments,
+    folders: visibleListingFolders,
+    items: tab === "shared" ? browsedItems : treeItems,
+    onChanged: reload,
+    resetKey: `${tab}:${folderId ?? ""}:${searchQuery.trim()}:${filterSignature}:${sortBy}`,
+    scope: tab === "shared" ? "shared" : "owned",
+    tenantId,
+    useBatchTrash: true,
+  });
   // Copy links follows the rows the list shows, in its order.
   const copyDocuments = visibleListingDocuments.filter((document) =>
     bulk.selectedDocumentIds.has(document.id),
   );
-  const visibleFolderIdsForShortcuts = useMemo(() => {
-    if (quickFilters.size > 0) return [];
-    const terms = searchQuery
-      .trim()
-      .toLowerCase()
-      .split(/\s+/u)
-      .filter(Boolean);
-    return openedFolder.folders
-      .filter((folder) => {
-        if (terms.length === 0) return true;
-        const name = folder.name.toLowerCase();
-        return terms.every((term) => name.includes(term));
-      })
-      .map((folder) => folder.id);
-  }, [openedFolder.folders, quickFilters.size, searchQuery]);
+  const visibleFolderIdsForShortcuts = useMemo(
+    () => visibleListingFolders.map((folder) => folder.id),
+    [visibleListingFolders],
+  );
 
   // Keyboard shortcuts: Cmd/Ctrl+A selects visible rows; Delete/Backspace opens bulk delete.
   useEffect(() => {
@@ -562,6 +566,10 @@ export function LibraryDocumentsPage() {
       ) : null}
       {treeModel.trashingDocument ? (
         <DocumentDeleteDialog
+          canRestore={
+            treeModel.trashingDocument.capabilities?.can_restore ??
+            tab === "owned"
+          }
           error={treeModel.error}
           onCancel={treeModel.onTrashCancel}
           onConfirm={treeModel.onTrashConfirm}
@@ -571,61 +579,32 @@ export function LibraryDocumentsPage() {
       ) : null}
       {bulk.moving ? (
         <MoveFolderPickerDialog
-          currentParentId={ownedFolderId}
-          folders={treeFolders}
+          currentParentId={folderId}
+          folders={tab === "shared" ? sharedFolders : treeFolders}
           label={t(m.bulkDocumentCount, { count: bulk.moving.length })}
           onCancel={bulk.cancel}
           onMove={(parentId) => void bulk.moveTo(parentId)}
-          rootLabel={t(m.ownedByMe)}
+          rootLabel={tab === "shared" ? t(m.sharedWithMe) : t(m.ownedByMe)}
         />
       ) : null}
       {bulk.trashing || bulk.trashingFolders ? (
         (bulk.trashingFolders?.length ?? 0) > 0 ? (
-          <ModalDialog
-            closeOnBackdrop={!bulk.pending}
-            description={t(m.bulkDeleteMixedBody, {
-              items: [
-                ...(bulk.trashingFolders && bulk.trashingFolders.length > 0
-                  ? [
-                      t(m.selectedFolderCount, {
-                        count: bulk.trashingFolders.length,
-                      }),
-                    ]
-                  : []),
-                ...(bulk.trashing && bulk.trashing.length > 0
-                  ? [t(m.selectedFileCount, { count: bulk.trashing.length })]
-                  : []),
-              ].join(", "),
-            })}
-            footer={
-              <>
-                <Button
-                  disabled={bulk.pending}
-                  onClick={bulk.cancel}
-                  tone="secondary"
-                >
-                  {t(commonMessages.cancel)}
-                </Button>
-                <Button
-                  data-voice-risk="never"
-                  loading={bulk.pending}
-                  onClick={() => void bulk.trash()}
-                  tone="danger"
-                >
-                  {t(commonMessages.delete)}
-                </Button>
-              </>
-            }
-            onClose={() => {
-              if (!bulk.pending) bulk.cancel();
-            }}
-            size="sm"
-            title={t(m.bulkDeleteMixedTitle)}
-          >
-            {null}
-          </ModalDialog>
+          <BulkRecursiveDeleteDialog
+            client={client}
+            documents={bulk.trashing ?? []}
+            folders={bulk.trashingFolders ?? []}
+            items={tab === "shared" ? browsedItems : treeItems}
+            onCancel={bulk.cancel}
+            onConfirm={(options) => void bulk.trash(options)}
+            pending={bulk.pending}
+            scope={tab === "shared" ? "shared" : "owned"}
+            tenantId={tenantId}
+          />
         ) : bulk.trashing ? (
           <DocumentDeleteDialog
+            canRestore={bulk.trashing.every(
+              (doc) => doc.capabilities?.can_restore ?? tab === "owned",
+            )}
             onCancel={bulk.cancel}
             onConfirm={() => void bulk.trash()}
             pending={bulk.pending}
@@ -834,7 +813,15 @@ export function LibraryDocumentsPage() {
                   }}
                   onDismissFailedUpload={treeModel.onDismissFailedUpload}
                   onOpenFolder={openFolder}
-                  onQuickDelete={treeModel.onQuickTrashDocument}
+                  onQuickDelete={(document) => {
+                    const restorable =
+                      document.capabilities?.can_restore ?? tab === "owned";
+                    if (!restorable) {
+                      treeModel.onTrashDocument(document);
+                      return;
+                    }
+                    treeModel.onQuickTrashDocument(document);
+                  }}
                   onRetryAllFailedUploads={treeModel.onRetryAllFailedUploads}
                   onRetryFailedUpload={treeModel.onRetryFailedUpload}
                   onSearchQueryChange={setSearchQuery}
@@ -979,25 +966,6 @@ function copyDocumentLink(
         tone: "danger",
       });
     });
-}
-
-function localFolderSummary(
-  items: readonly import("@/features/teamhub/teamhub-types").TeamHubDocumentPlacementNode[],
-  folderId: string,
-) {
-  const descendantFolders = folderDescendantFolders(items, folderId);
-  const descendantDocs = folderDescendantDocuments(items, folderId);
-  return {
-    deletable_document_count: descendantDocs.filter((doc) =>
-      Boolean(doc.capabilities?.delete),
-    ).length,
-    document_count: descendantDocs.length,
-    folder_count: descendantFolders.length,
-    total_size_bytes: descendantDocs.reduce(
-      (sum, doc) => sum + (doc.size_bytes ?? 0),
-      0,
-    ),
-  };
 }
 
 export function MyDocumentsTree(props: MyDocumentsTreeProps) {

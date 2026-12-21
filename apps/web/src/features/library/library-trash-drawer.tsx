@@ -1,5 +1,9 @@
 import { Delete02Icon, RotateClockwiseIcon } from "@hugeicons/core-free-icons";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -10,7 +14,10 @@ import { showToast } from "@/components/ui/toast-store";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubLibraryTrashDocument } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLibraryTrashDocument,
+  TeamHubLibraryTrashPage,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -26,6 +33,10 @@ import {
 import { libraryMessages as m } from "./library.messages";
 import { WorkspaceFileIcon } from "./workspace-file-icon";
 
+const TRASH_PAGE_LIMIT = 50;
+const MAX_PURGE_CHUNK_SIZE = 200;
+const RESTORE_BATCH_CONCURRENCY = 10;
+
 export function useLibraryTrashQuery(
   client: TeamHubClient,
   tenantId: string,
@@ -36,13 +47,36 @@ export function useLibraryTrashQuery(
     queryFn: () =>
       teamHubData(
         client.api.GET("/v0/tenants/{tenantId}/library/trash", {
-          params: { path: { tenantId }, query: { limit: 100 } },
+          params: { path: { tenantId }, query: { limit: 1 } },
         }),
       ),
-    queryKey: libraryTrashQueryKey(tenantId),
+    queryKey: [...libraryTrashQueryKey(tenantId), "badge"] as const,
     staleTime: 30_000,
   });
 }
+
+function isTrashSnapshotConflict(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") return false;
+  const record = cause as { status?: unknown; code?: unknown };
+  return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
+}
+
+interface EmptyTrashConfirmState {
+  kind: "all";
+  snapshotToken: string;
+  totalCount: number;
+  totalSizeBytes: number;
+}
+
+interface SelectedPurgeConfirmState {
+  kind: "selected";
+  documentIds: readonly string[];
+}
+
+type PurgeConfirmState =
+  | EmptyTrashConfirmState
+  | SelectedPurgeConfirmState
+  | null;
 
 export function LibraryTrashDrawer({
   client,
@@ -58,19 +92,59 @@ export function LibraryTrashDrawer({
   const translation = useTranslation();
   const { t } = translation;
   const queryClient = useQueryClient();
-  const trash = useLibraryTrashQuery(client, tenantId, true);
-  const items = useMemo(() => trash.data?.items ?? [], [trash.data?.items]);
-  const totalCount = trash.data?.total_count ?? items.length;
-  const totalSizeBytes = trash.data?.total_size_bytes ?? 0;
+  const trash = useInfiniteQuery<
+    TeamHubLibraryTrashPage,
+    Error,
+    { pageParams: (string | undefined)[]; pages: TeamHubLibraryTrashPage[] },
+    readonly [...ReturnType<typeof libraryTrashQueryKey>, "pages"],
+    string | undefined
+  >({
+    getNextPageParam: (lastPage) =>
+      lastPage.page.has_more ? lastPage.page.next_cursor : undefined,
+    initialPageParam: undefined,
+    queryFn: ({ pageParam }): Promise<TeamHubLibraryTrashPage> =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/library/trash", {
+          params: {
+            path: { tenantId },
+            query: {
+              ...(pageParam ? { cursor: pageParam } : {}),
+              limit: TRASH_PAGE_LIMIT,
+            },
+          },
+        }),
+      ),
+    queryKey: [...libraryTrashQueryKey(tenantId), "pages"] as const,
+    refetchOnMount: "always",
+    staleTime: 0,
+  });
+
+  const items = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: TeamHubLibraryTrashDocument[] = [];
+    for (const page of trash.data?.pages ?? []) {
+      for (const item of page.items ?? []) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
+    }
+    return merged;
+  }, [trash.data?.pages]);
+
+  const firstPage = trash.data?.pages[0];
+  const totalCount = firstPage?.total_count ?? items.length;
+  const totalSizeBytes = firstPage?.total_size_bytes ?? 0;
+  const logicalSizeBytes = firstPage?.logical_size_bytes ?? totalSizeBytes;
+  const snapshotToken = firstPage?.snapshot_token ?? "";
 
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [confirmMode, setConfirmMode] = useState<"all" | "selected" | null>(
-    null,
-  );
+  const [confirmState, setConfirmState] = useState<PurgeConfirmState>(null);
   const [error, setError] = useState<string | null>(null);
 
   const selectedItems = useMemo(
@@ -142,18 +216,29 @@ export function LibraryTrashDrawer({
     setBulkBusy(true);
     setError(null);
     try {
-      const results = await Promise.allSettled(
-        selectedItems.map((item) =>
-          teamHubDone(
-            client.api.POST("/v0/documents/{documentId}/restore", {
-              params: { path: { documentId: item.id } },
-            }),
+      const restored: TeamHubLibraryTrashDocument[] = [];
+      for (
+        let offset = 0;
+        offset < selectedItems.length;
+        offset += RESTORE_BATCH_CONCURRENCY
+      ) {
+        const chunk = selectedItems.slice(
+          offset,
+          offset + RESTORE_BATCH_CONCURRENCY,
+        );
+        const results = await Promise.allSettled(
+          chunk.map((item) =>
+            teamHubDone(
+              client.api.POST("/v0/documents/{documentId}/restore", {
+                params: { path: { documentId: item.id } },
+              }),
+            ),
           ),
-        ),
-      );
-      const restored = selectedItems.filter(
-        (_item, index) => results[index]?.status === "fulfilled",
-      );
+        );
+        chunk.forEach((item, index) => {
+          if (results[index]?.status === "fulfilled") restored.push(item);
+        });
+      }
       setSelectedIds((prev) => {
         const next = new Set(prev);
         for (const item of restored) next.delete(item.id);
@@ -162,69 +247,136 @@ export function LibraryTrashDrawer({
       await invalidateAll();
       if (restored.length > 0) {
         showToast({
-          message: t(m.restoredToast, {
-            title:
-              restored.length === 1
-                ? restored[0]!.title
-                : t(m.selectedFileCount, { count: restored.length }),
-          }),
+          message:
+            restored.length === 1
+              ? t(m.restoredToast, { title: restored[0]!.title })
+              : t(m.restoredManyToast, { count: restored.length }),
           tone: "success",
         });
       }
       if (restored.length < selectedItems.length) {
-        setError(t(m.trashUnavailable));
+        setError(
+          t(m.restoreManyFailed, {
+            failed: selectedItems.length - restored.length,
+            restored: restored.length,
+            total: selectedItems.length,
+          }),
+        );
       }
     } finally {
       setBulkBusy(false);
     }
   }
 
-  async function executePurge(mode: "all" | "selected") {
+  async function executePurge(state: Exclude<PurgeConfirmState, null>) {
     if (bulkBusy) return;
     setBulkBusy(true);
     setError(null);
     try {
-      const result = await teamHubData(
-        client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
-          params: { path: { tenantId } },
-          body:
-            mode === "all"
-              ? { purge_all: true }
-              : { document_ids: selectedItems.map((item) => item.id) },
-        }),
-      );
-      setConfirmMode(null);
+      let purgedTotal = 0;
+      let freedTotal = 0;
+      let skippedTotal = 0;
+
+      if (state.kind === "all") {
+        const result = await teamHubData(
+          client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
+            params: { path: { tenantId } },
+            body: {
+              expected_snapshot_token: state.snapshotToken,
+              purge_all: true,
+            },
+          }),
+        );
+        purgedTotal = result.purged_documents;
+        freedTotal = result.freed_bytes;
+        skippedTotal = result.skipped_documents;
+      } else {
+        for (
+          let offset = 0;
+          offset < state.documentIds.length;
+          offset += MAX_PURGE_CHUNK_SIZE
+        ) {
+          const chunk = state.documentIds.slice(
+            offset,
+            offset + MAX_PURGE_CHUNK_SIZE,
+          );
+          const result = await teamHubData(
+            client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
+              params: { path: { tenantId } },
+              body: { document_ids: chunk },
+            }),
+          );
+          purgedTotal += result.purged_documents;
+          freedTotal += result.freed_bytes;
+          skippedTotal += result.skipped_documents;
+        }
+      }
+
+      setConfirmState(null);
       setSelectedIds(new Set());
       await invalidateAll();
-      showToast({
-        message: t(m.trashPurgedToast, {
-          count: result.purged_documents,
-          size: formatBytes(result.freed_bytes),
-        }),
-        tone: "success",
-      });
+
+      if (purgedTotal === 0 && skippedTotal > 0) {
+        showToast({
+          message: t(m.trashPurgedNoneSkippedToast, { count: skippedTotal }),
+          tone: "neutral",
+        });
+      } else if (skippedTotal > 0) {
+        showToast({
+          message: t(m.trashPurgedPartialToast, {
+            count: purgedTotal,
+            size: formatBytes(freedTotal),
+            skipped: skippedTotal,
+          }),
+          tone: "neutral",
+        });
+      } else {
+        showToast({
+          message: t(m.trashPurgedToast, {
+            count: purgedTotal,
+            size: formatBytes(freedTotal),
+          }),
+          tone: "success",
+        });
+      }
     } catch (cause) {
-      setConfirmMode(null);
-      setError(cause instanceof Error ? cause.message : t(m.trashPurgeFailed));
+      setConfirmState(null);
+      if (state.kind === "all" && isTrashSnapshotConflict(cause)) {
+        await queryClient.invalidateQueries({
+          queryKey: libraryTrashQueryKey(tenantId),
+        });
+        await trash.refetch();
+        setError(t(m.trashSnapshotChanged));
+      } else {
+        setError(
+          cause instanceof Error ? cause.message : t(m.trashPurgeFailed),
+        );
+      }
     } finally {
       setBulkBusy(false);
     }
   }
 
   const busy = bulkBusy || Boolean(restoringId);
+  const summaryDescription =
+    totalCount > 0
+      ? logicalSizeBytes > totalSizeBytes
+        ? t(m.trashSummaryWithLogical, {
+            count: totalCount,
+            logical: formatBytes(logicalSizeBytes),
+            size: formatBytes(totalSizeBytes),
+          })
+        : t(m.trashSummary, {
+            count: totalCount,
+            size: formatBytes(totalSizeBytes),
+          })
+      : undefined;
 
   return (
     <>
       <ModalDialog
         closeOnBackdrop={!busy}
-        description={
-          totalCount > 0
-            ? t(m.trashSummary, {
-                count: totalCount,
-                size: formatBytes(totalSizeBytes),
-              })
-            : undefined
-        }
+        description={summaryDescription}
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -242,7 +394,12 @@ export function LibraryTrashDrawer({
                   <Button
                     data-voice-risk="never"
                     disabled={busy}
-                    onClick={() => setConfirmMode("selected")}
+                    onClick={() =>
+                      setConfirmState({
+                        documentIds: selectedItems.map((item) => item.id),
+                        kind: "selected",
+                      })
+                    }
                     size="compact"
                     tone="danger"
                   >
@@ -256,8 +413,15 @@ export function LibraryTrashDrawer({
               {totalCount > 0 ? (
                 <Button
                   data-voice-risk="never"
-                  disabled={busy}
-                  onClick={() => setConfirmMode("all")}
+                  disabled={busy || !snapshotToken || trash.isFetching}
+                  onClick={() =>
+                    setConfirmState({
+                      kind: "all",
+                      snapshotToken,
+                      totalCount,
+                      totalSizeBytes,
+                    })
+                  }
                   tone="danger"
                 >
                   <Icon icon={Delete02Icon} size={14} />
@@ -320,95 +484,155 @@ export function LibraryTrashDrawer({
               </p>
             </div>
           ) : (
-            <ul className="divide-y divide-border/70">
-              {items.map((item) => {
-                const exactTitle = Number.isFinite(Date.parse(item.trashed_at))
-                  ? formatDateTime(
-                      item.trashed_at,
-                      undefined,
-                      formatLocale(translation.language),
-                    )
-                  : undefined;
-                const isRestoring = restoringId === item.id;
-                return (
-                  <li
-                    className="flex items-center gap-3 py-3 first:pt-0 last:pb-0"
-                    key={item.id}
-                  >
-                    <input
-                      aria-label={t(m.selectFile, { fileName: item.title })}
-                      checked={selectedIds.has(item.id)}
-                      className="size-4 shrink-0 accent-primary"
-                      disabled={busy}
-                      onChange={() => toggleItem(item.id)}
-                      type="checkbox"
-                    />
-                    <WorkspaceFileIcon filename={item.title} />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-app-ink">
-                        {item.title}
-                      </p>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-app-muted">
-                        <span className="inline-flex items-center gap-1">
-                          <ActorAvatar
-                            actorId={item.owner.id}
-                            kind={item.owner.kind}
-                            name={item.owner.display_name}
-                            size="micro"
-                          />
-                          <span>{item.owner.display_name}</span>
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">
-                          {formatBytes(item.size_bytes)}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <time dateTime={item.trashed_at} title={exactTitle}>
-                          {t(m.trashDeletedAt, {
-                            time: formatUpdatedAt(
-                              item.trashed_at,
-                              undefined,
-                              translation,
-                            ),
-                          })}
-                        </time>
+            <>
+              <div className="mb-3 flex items-center justify-between border-b border-border/70 pb-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-app-muted select-none">
+                  <input
+                    aria-label={t(m.selectAll)}
+                    checked={
+                      items.length > 0 && selectedItems.length === items.length
+                    }
+                    className="size-4 shrink-0 accent-primary"
+                    disabled={busy}
+                    onChange={() => {
+                      if (selectedItems.length === items.length) {
+                        setSelectedIds(new Set());
+                      } else {
+                        setSelectedIds(new Set(items.map((item) => item.id)));
+                      }
+                    }}
+                    ref={(el) => {
+                      if (el) {
+                        el.indeterminate =
+                          selectedItems.length > 0 &&
+                          selectedItems.length < items.length;
+                      }
+                    }}
+                    type="checkbox"
+                  />
+                  <span>{t(m.selectAll)}</span>
+                </label>
+                {selectedItems.length > 0 ? (
+                  <span className="text-xs tabular-nums text-app-muted">
+                    {t(m.selectedCount, { count: selectedItems.length })}
+                  </span>
+                ) : null}
+              </div>
+              <ul className="divide-y divide-border/70">
+                {items.map((item) => {
+                  const exactTitle = Number.isFinite(
+                    Date.parse(item.trashed_at),
+                  )
+                    ? formatDateTime(
+                        item.trashed_at,
+                        undefined,
+                        formatLocale(translation.language),
+                      )
+                    : undefined;
+                  const isRestoring = restoringId === item.id;
+                  return (
+                    <li
+                      className="flex items-center gap-3 py-3 first:pt-0 last:pb-0"
+                      key={item.id}
+                    >
+                      <input
+                        aria-label={t(m.selectFile, { fileName: item.title })}
+                        checked={selectedIds.has(item.id)}
+                        className="size-4 shrink-0 accent-primary"
+                        disabled={busy}
+                        onChange={() => toggleItem(item.id)}
+                        type="checkbox"
+                      />
+                      <WorkspaceFileIcon filename={item.title} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-app-ink">
+                          {item.title}
+                        </p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-app-muted">
+                          <span className="inline-flex items-center gap-1">
+                            <ActorAvatar
+                              actorId={item.owner.id}
+                              kind={item.owner.kind}
+                              name={item.owner.display_name}
+                              size="micro"
+                            />
+                            <span>{item.owner.display_name}</span>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">
+                            {formatBytes(item.size_bytes)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <time dateTime={item.trashed_at} title={exactTitle}>
+                            {t(m.trashDeletedAt, {
+                              time: formatUpdatedAt(
+                                item.trashed_at,
+                                undefined,
+                                translation,
+                              ),
+                            })}
+                          </time>
+                        </div>
                       </div>
-                    </div>
+                      <Button
+                        disabled={busy}
+                        loading={isRestoring}
+                        onClick={() => void restoreSingle(item)}
+                        size="compact"
+                        tone="secondary"
+                      >
+                        <Icon icon={RotateClockwiseIcon} size={13} />
+                        {t(m.trashRestore)}
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {trash.hasNextPage || items.length < totalCount ? (
+                <div className="mt-4 flex items-center justify-between border-t border-border/70 pt-3">
+                  <span className="text-xs tabular-nums text-app-muted">
+                    {t(m.trashShowingCount, {
+                      loaded: items.length,
+                      total: totalCount,
+                    })}
+                  </span>
+                  {trash.hasNextPage ? (
                     <Button
-                      disabled={busy}
-                      loading={isRestoring}
-                      onClick={() => void restoreSingle(item)}
+                      disabled={busy || trash.isFetchingNextPage}
+                      loading={trash.isFetchingNextPage}
+                      onClick={() => void trash.fetchNextPage()}
                       size="compact"
                       tone="secondary"
                     >
-                      <Icon icon={RotateClockwiseIcon} size={13} />
-                      {t(m.trashRestore)}
+                      {trash.isFetchingNextPage
+                        ? t(m.trashLoadingMore)
+                        : t(m.trashLoadMore)}
                     </Button>
-                  </li>
-                );
-              })}
-            </ul>
+                  ) : null}
+                </div>
+              ) : null}
+            </>
           )}
         </div>
       </ModalDialog>
-      {confirmMode ? (
+      {confirmState ? (
         <ModalDialog
           closeOnBackdrop={!bulkBusy}
           description={
-            confirmMode === "all"
+            confirmState.kind === "all"
               ? t(m.trashEmptyConfirmBody, {
-                  count: totalCount,
-                  size: formatBytes(totalSizeBytes),
+                  count: confirmState.totalCount,
+                  size: formatBytes(confirmState.totalSizeBytes),
                 })
               : t(m.trashPurgeSelectedConfirmBody, {
-                  count: selectedItems.length,
+                  count: confirmState.documentIds.length,
                 })
           }
           footer={
             <>
               <Button
                 disabled={bulkBusy}
-                onClick={() => setConfirmMode(null)}
+                onClick={() => setConfirmState(null)}
                 tone="secondary"
               >
                 {t(commonMessages.cancel)}
@@ -416,7 +640,7 @@ export function LibraryTrashDrawer({
               <Button
                 data-voice-risk="never"
                 loading={bulkBusy}
-                onClick={() => void executePurge(confirmMode)}
+                onClick={() => void executePurge(confirmState)}
                 tone="danger"
               >
                 {t(m.trashPurgeConfirmButton)}
@@ -424,11 +648,11 @@ export function LibraryTrashDrawer({
             </>
           }
           onClose={() => {
-            if (!bulkBusy) setConfirmMode(null);
+            if (!bulkBusy) setConfirmState(null);
           }}
           size="sm"
           title={
-            confirmMode === "all"
+            confirmState.kind === "all"
               ? t(m.trashEmptyConfirmTitle)
               : t(m.trashPurgeSelectedConfirmTitle)
           }

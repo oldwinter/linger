@@ -176,6 +176,12 @@ func lockTrashRequester(ctx context.Context, tx pgx.Tx, accountID, documentID st
         JOIN actors actor ON actor.tenant_id=document.tenant_id AND actor.account_id=$2 AND actor.kind='human'
         LEFT JOIN LATERAL resolve_human_document_access_v2($2,document.id) access ON true
         WHERE document.id=$1 AND document.purged_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM enterprise_memberships em
+              WHERE em.tenant_id=actor.tenant_id
+                AND em.account_id=actor.account_id
+                AND em.status IN ('suspended', 'offboarded')
+          )
           AND (document.owner_actor_id=actor.id OR access.content_role IN ('owner','manager'))
           AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
             WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
@@ -196,6 +202,12 @@ func lockLifecycleOwner(
 		FROM documents document
 		JOIN actors principal ON principal.tenant_id=document.tenant_id AND principal.account_id=$2 AND principal.kind='human'
 		WHERE document.id=$1 AND document.purged_at IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.account_id=principal.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )
 		  AND `+effectiveDocumentOwnerSQL+`
 		FOR UPDATE OF document`, documentID, accountID).Scan(&tenantID, &actorID, &ownerActorID, &status)
 	if errors.Is(err, pgx.ErrNoRows) {

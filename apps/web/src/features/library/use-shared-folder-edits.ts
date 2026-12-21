@@ -2,9 +2,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
+import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubCurrentIdentity,
+  TeamHubDocumentPlacementNode,
+} from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
 import type { LibraryFolder } from "./library-folder-browser";
@@ -15,6 +19,7 @@ import {
   sharedDocumentTreeQueryKey,
 } from "./library-queries";
 import { libraryMessages as m } from "./library.messages";
+import { removeRecentDocument } from "./recent-documents";
 
 export function useSharedFolderEdits({
   client,
@@ -131,6 +136,12 @@ export function useSharedFolderEdits({
             },
           ),
         );
+        const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
+          teamHubIdentityQueryKey,
+        )?.account.id;
+        for (const docId of result?.trashed_document_ids ?? []) {
+          removeRecentDocument(accountId, tenantId, docId);
+        }
         setDeletingFolder(null);
         await refresh();
         if (options.mode === "folder_only") {

@@ -191,16 +191,9 @@ func (s *Service) prepareWikiLintObjects(
 			return nil, "", err
 		}
 		objectKey := stableCreateID("object_", "wiki_page", tenantID, newSHA)
-		stored, _, err := s.objects.PutIfAbsent(ctx, objectKey, bytes.NewReader(upd.Markdown), int64(len(upd.Markdown)), digest)
-		if err != nil || stored.Key != objectKey || stored.Size != int64(len(upd.Markdown)) {
-			if err == nil {
-				err = ErrObjectStoreUnavailable
-			}
-			return nil, "", errors.Join(ErrObjectStoreUnavailable, err)
-		}
 		prepared = append(prepared, preparedWikiLintUpdate{
 			update:  upd,
-			object:  wikiPageObject{Key: objectKey, SHA256: newSHA, SizeBytes: stored.Size},
+			object:  wikiPageObject{Key: objectKey, SHA256: newSHA, SizeBytes: int64(len(upd.Markdown))},
 			changed: true,
 		})
 	}
@@ -276,6 +269,25 @@ func (s *Service) commitWikiLintWarningsOnce(
 
 	heads, err := loadWikiPageHeads(ctx, tx, tenantID, wikiID)
 	if err != nil {
+		return ApplyWikiLintWarningsResult{}, err
+	}
+
+	objectWrites := make([]artifactObjectWrite, 0, len(prepared))
+	for _, item := range prepared {
+		head, mapped := heads[item.update.PageKey]
+		if !item.changed || !mapped || head.BindingStatus != "active" ||
+			head.VersionID != item.update.ExpectedDocumentVersionID ||
+			head.SHA256 != item.update.ExpectedSHA256 ||
+			item.object.SHA256 == head.SHA256 {
+			continue
+		}
+		objectWrites = append(objectWrites, artifactObjectWrite{
+			Key:      item.object.Key,
+			Contents: item.update.Markdown,
+			Digest:   sha256.Sum256(item.update.Markdown),
+		})
+	}
+	if _, err := ensureArtifactObjectsUnderLock(ctx, tx, s.objects, objectWrites); err != nil {
 		return ApplyWikiLintWarningsResult{}, err
 	}
 

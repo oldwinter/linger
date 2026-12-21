@@ -51,9 +51,21 @@ export const libraryMessages = defineMessages("library", {
   moveToTrash: "Move to Trash",
   quickDeleteFile: "Move {name} to Trash",
   movedToTrashToast: "Moved {title} to Trash",
+  movedManyToTrashToast: {
+    one: "Moved {count} file to Trash",
+    other: "Moved {count} files to Trash",
+  },
+  movedToTrashNoUndoToast: "Deleted {title}.",
   undo: "Undo",
+  undoAll: "Undo all",
   restoredToast: "Restored {title}",
+  restoredManyToast: {
+    one: "Restored {count} file",
+    other: "Restored {count} files",
+  },
   restoreFailed: "Could not restore {title}.",
+  restoreManyFailed:
+    "Restored {restored} of {total} files; {failed} could not be restored.",
   trashButton: "Trash",
   trashTitle: "Trash",
   trashEmptyTitle: "Trash is empty",
@@ -63,6 +75,15 @@ export const libraryMessages = defineMessages("library", {
     one: "{count} file · {size}",
     other: "{count} files · {size}",
   },
+  trashSummaryWithLogical: {
+    one: "{count} file · up to {size} reclaimable ({logical} total)",
+    other: "{count} files · up to {size} reclaimable ({logical} total)",
+  },
+  trashShowingCount: "Showing {loaded} of {total}",
+  trashLoadMore: "Load more",
+  trashLoadingMore: "Loading more…",
+  trashSnapshotChanged:
+    "Trash changed while this dialog was open. Review the updated list and confirm again.",
   trashLoading: "Loading Trash…",
   trashUnavailable: "Trash is unavailable.",
   trashRestore: "Restore",
@@ -85,30 +106,40 @@ export const libraryMessages = defineMessages("library", {
     one: "Permanently cleared {count} file, freed {size}.",
     other: "Permanently cleared {count} files, freed {size}.",
   },
+  trashPurgedPartialToast: {
+    one: "Permanently cleared {count} file, freed {size}. Skipped {skipped} file(s) still in use or protected.",
+    other:
+      "Permanently cleared {count} files, freed {size}. Skipped {skipped} file(s) still in use or protected.",
+  },
+  trashPurgedNoneSkippedToast: {
+    one: "{count} file could not be permanently deleted because it is still in use or protected.",
+    other:
+      "{count} files could not be permanently deleted because they are still in use or protected.",
+  },
   trashPurgeFailed: "Could not clear Trash.",
   trashDeletedAt: "Deleted {time}",
   deleteFolderLoadingSummary: "Checking folder contents…",
   deleteFolderContains: "Contains {details} ({size})",
   deleteFolderOwnedRecursiveNote:
-    "All files inside will be moved to Trash and can be restored later.",
-  deleteSharedFolderOptionInclude:
-    "Delete folder and move my deletable assistant files to Trash",
+    "The folder structure will be removed permanently. All files inside will move to Trash and can be restored later.",
+  deleteSharedFolderOptionInclude: "Delete folder and removable files inside",
   deleteSharedFolderOptionIncludeAll: {
-    one: "{count} file ({size}) will move to Trash.",
-    other: "{count} files ({size}) will move to Trash.",
+    one: "Folder is removed permanently. {count} removable file ({size}) will be deleted; files owned by you or your assistants move to your Trash, while other shared files you manage cannot be restored from your Trash.",
+    other:
+      "Folder is removed permanently. {count} removable files ({size}) will be deleted; files owned by you or your assistants move to your Trash, while other shared files you manage cannot be restored from your Trash.",
   },
   deleteSharedFolderOptionIncludePartial:
-    "{deletable} of {total} files ({size}) will move to Trash; {kept} protected file(s) will stay at the top level.",
+    "Folder is removed permanently. {deletable} of {total} files ({size}) will be deleted (files owned by you or your assistants move to your Trash; other managed shared files cannot be restored from your Trash); {kept} protected file(s) will stay at the top level.",
   deleteSharedFolderOptionFolderOnly:
     "Delete folder only and keep files at the top level",
   deleteSharedFolderOptionFolderOnlyHint:
-    "Removes the folder structure without deleting any files inside.",
+    "Permanently removes the folder structure without deleting any files inside.",
   deleteFolderReceiptTrashed: {
     one: "Deleted folder and moved {count} file to Trash.",
     other: "Deleted folder and moved {count} files to Trash.",
   },
   deleteFolderReceiptPartial:
-    "Deleted folder, moved {trashed} file(s) to Trash, and kept {kept} at the top level.",
+    "Deleted folder, deleted {trashed} file(s), and kept {kept} at the top level.",
   deleteFolderReceiptFolderOnly: {
     one: "Deleted folder and kept {count} file at the top level.",
     other: "Deleted folder and kept {count} files at the top level.",
@@ -116,7 +147,12 @@ export const libraryMessages = defineMessages("library", {
   deleteFolderReceiptEmpty: "Deleted folder {name}.",
   bulkDeleteMixedTitle: "Delete selected items?",
   bulkDeleteMixedBody:
-    "Move {items} to Trash? Deletable files inside selected folders will also move to Trash.",
+    "Selected folders will be removed permanently ({items}). Removable files inside them and selected files will be deleted; files you or your assistants own move to Trash and can be restored.",
+  bulkDeleteMixedSharedNote:
+    "Selected folders will be removed permanently ({items}). Choose how to handle files inside those folders:",
+  bulkDeleteMixedReceipt: "Deleted {folders} and {trashed}.",
+  bulkDeleteMixedReceiptPartial:
+    "Deleted {folders}, deleted {trashed}, and kept {kept} at the top level.",
   bulkDeletedWithFolders: "Deleted {items}.",
   dismiss: "Dismiss",
   retryUpload: "Retry",
@@ -261,6 +297,8 @@ export const libraryMessages = defineMessages("library", {
   deleteDocumentTitle: "Delete Document?",
   deleteDocumentBody:
     "{title} will be deleted from all Rooms and shared locations. You can restore it from Trash or empty Trash to free space.",
+  deleteDocumentBodyNonRestorable:
+    "{title} will be removed for everyone in all Rooms and shared locations. Because you don't own this file, you cannot undo this action or restore it from your Trash.",
   copyToMyDocuments: "Copy to My Documents",
   copyToMyDocumentsDescription: "Save an independent copy to My pages",
   destination: "Destination",

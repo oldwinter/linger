@@ -28,16 +28,26 @@ import {
   isEditableContextMenuTarget,
 } from "@/components/ui/action-menu";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast-store";
 import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
-import { documentQueryKey } from "@/features/rooms/room-queries";
+import {
+  documentQueryKey,
+  teamHubIdentityQueryKey,
+} from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import {
   filterDocumentTreeItems,
   libraryDocumentsTenantQueryKey,
+  libraryTrashQueryKey,
   myDocumentTreeQueryKey,
   sharedDocumentTreeQueryKey,
 } from "./library-queries";
-import { DeleteFolderDialog } from "./library-folder-browser";
+import {
+  localFolderSummary,
+  RecursiveDeleteFolderDialog,
+  type SharedFolderDeleteMode,
+} from "./library-folder-delete-dialog";
+import { removeRecentDocument } from "./recent-documents";
 import {
   FolderRenameInput,
   revealCurrentTreeNode,
@@ -48,7 +58,9 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import { preloadUnifiedDocumentPage } from "@/features/rooms/documents/document-route-preload";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubCurrentIdentity,
   TeamHubDocumentPlacementNode,
   TeamHubDocumentTreeSummary,
 } from "@/features/teamhub/teamhub-types";
@@ -397,19 +409,88 @@ function useSharedDocumentsTreeModel({
     }
   }
 
-  async function deleteFolder(folderId: string) {
+  async function deleteFolder(
+    folderId: string,
+    options?: { recursive?: boolean; mode?: SharedFolderDeleteMode },
+  ) {
     if (deletingFolderId) return;
     setDeletingFolderId(folderId);
     setError(null);
+    const targetName =
+      folders.find((folder) => folder.id === folderId)?.name ?? "";
     try {
-      await teamHubDone(
-        client.api.DELETE(
-          "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
-          { params: { path: { tenantId, folderId } } },
-        ),
-      );
-      await refresh();
-      setConfirmingDeleteFolder(null);
+      if (options?.recursive) {
+        const result = await teamHubData(
+          client.api.DELETE(
+            "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+            {
+              params: {
+                path: { tenantId, folderId },
+                query: {
+                  mode: options.mode ?? "include_deletable_documents",
+                  recursive: true,
+                },
+              },
+            },
+          ),
+        );
+        const accountId = queryClient.getQueryData<TeamHubCurrentIdentity>(
+          teamHubIdentityQueryKey,
+        )?.account.id;
+        for (const docId of result?.trashed_document_ids ?? []) {
+          removeRecentDocument(accountId, tenantId, docId);
+        }
+        await Promise.all([
+          refresh(),
+          queryClient.invalidateQueries({
+            queryKey: libraryTrashQueryKey(tenantId),
+          }),
+        ]);
+        setConfirmingDeleteFolder(null);
+        if (options.mode === "folder_only") {
+          showToast({
+            message: t(m.deleteFolderReceiptFolderOnly, {
+              count: result?.kept_documents ?? 0,
+            }),
+            tone: "success",
+          });
+        } else if ((result?.kept_documents ?? 0) > 0) {
+          showToast({
+            message: t(m.deleteFolderReceiptPartial, {
+              kept: result?.kept_documents ?? 0,
+              trashed: result?.trashed_documents ?? 0,
+            }),
+            tone: "neutral",
+          });
+        } else {
+          showToast({
+            message: t(m.deleteFolderReceiptTrashed, {
+              count: result?.trashed_documents ?? 0,
+            }),
+            tone: "success",
+          });
+        }
+      } else {
+        await teamHubDone(
+          client.api.DELETE(
+            "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+            { params: { path: { tenantId, folderId } } },
+          ),
+        );
+        await Promise.all([
+          refresh(),
+          queryClient.invalidateQueries({
+            queryKey: libraryTrashQueryKey(tenantId),
+          }),
+        ]);
+        setConfirmingDeleteFolder(null);
+        if (targetName) {
+          showToast({
+            message: t(m.deleteFolderReceiptEmpty, { name: targetName }),
+            tone: "success",
+          });
+        }
+      }
     } catch (cause) {
       setError(sharedTreeError(cause, t(m.folderNotDeleted)));
     } finally {
@@ -475,6 +556,7 @@ function useSharedDocumentsTreeModel({
   }
 
   return {
+    client,
     trashingDocument,
     trashPending,
     onTrashDocument: setTrashingDocument,
@@ -511,9 +593,12 @@ function useSharedDocumentsTreeModel({
       if (deletingFolderId) return;
       setConfirmingDeleteFolder(null);
     },
-    onDeleteFolderConfirm: () => {
+    onDeleteFolderConfirm: (options?: {
+      recursive?: boolean;
+      mode?: SharedFolderDeleteMode;
+    }) => {
       if (!confirmingDeleteFolder) return;
-      void deleteFolder(confirmingDeleteFolder.id);
+      void deleteFolder(confirmingDeleteFolder.id, options);
     },
     onDragTargetChange: setDragTargetId,
     onFocusNode: setFocusedNodeId,
@@ -537,6 +622,7 @@ function useSharedDocumentsTreeModel({
 }
 
 function SharedDocumentsTreeSurface({
+  client,
   trashingDocument,
   trashPending,
   onTrashDocument,
@@ -578,6 +664,7 @@ function SharedDocumentsTreeSurface({
   treeError,
   treePending,
 }: {
+  client: TeamHubClient;
   trashingDocument: TeamHubDocumentTreeSummary | null;
   trashPending: boolean;
   onTrashDocument: (document: TeamHubDocumentTreeSummary) => void;
@@ -602,7 +689,10 @@ function SharedDocumentsTreeSurface({
   onCopyLink: (document: TeamHubDocumentTreeSummary) => void;
   onDeleteFolder: (folder: SharedFolder) => void;
   onDeleteFolderCancel: () => void;
-  onDeleteFolderConfirm: () => void;
+  onDeleteFolderConfirm: (options?: {
+    recursive?: boolean;
+    mode?: SharedFolderDeleteMode;
+  }) => void;
   onDragTargetChange: (folderId: string | null) => void;
   onFocusNode: (nodeId: string) => void;
   onExport: (document: TeamHubDocumentTreeSummary) => void;
@@ -635,6 +725,7 @@ function SharedDocumentsTreeSurface({
     <section aria-label={t(m.sharedTree)}>
       {trashingDocument ? (
         <DocumentDeleteDialog
+          canRestore={trashingDocument.capabilities?.can_restore ?? false}
           title={documentFileName(trashingDocument)}
           pending={trashPending}
           error={error}
@@ -643,12 +734,17 @@ function SharedDocumentsTreeSurface({
         />
       ) : null}
       {confirmingDeleteFolder ? (
-        <DeleteFolderDialog
+        <RecursiveDeleteFolderDialog
+          client={client}
           error={error}
+          folderId={confirmingDeleteFolder.id}
+          initialSummary={localFolderSummary(items, confirmingDeleteFolder.id)}
           name={confirmingDeleteFolder.name}
           onCancel={onDeleteFolderCancel}
-          onConfirm={onDeleteFolderConfirm}
+          onConfirm={(options) => onDeleteFolderConfirm(options)}
           pending={deletingFolderId === confirmingDeleteFolder.id}
+          scope="shared"
+          tenantId={tenantId}
         />
       ) : null}
       <div className="flex items-center gap-0.5">

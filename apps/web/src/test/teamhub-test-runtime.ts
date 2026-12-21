@@ -2248,14 +2248,34 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         total_size_bytes: 0,
       }),
     )
-    .on("GET", "/v0/tenants/{tenantId}/library/trash", ({ params }) => {
-      const trashed = [...seed.documents.values()].filter(
-        (document) =>
-          document.tenant_id === params.tenantId &&
-          document.status === "trashed",
+    .on("GET", "/v0/tenants/{tenantId}/library/trash", ({ params, query }) => {
+      const trashed = [...seed.documents.values()]
+        .filter(
+          (document) =>
+            document.tenant_id === params.tenantId &&
+            document.status === "trashed",
+        )
+        .sort((a, b) => {
+          const cmp = b.updated_at.localeCompare(a.updated_at);
+          return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+        });
+      const limit = Number(query.get("limit") ?? 50) || 50;
+      const cursorParam = query.get("cursor");
+      const offset = cursorParam ? Number(cursorParam) || 0 : 0;
+      const slice = trashed.slice(offset, offset + limit);
+      const hasMore = offset + slice.length < trashed.length;
+      const totalSizeBytes = trashed.reduce(
+        (sum, document) => sum + (document.size_bytes ?? 0),
+        0,
       );
+      const snapshotToken = `trash_test_${trashed.length}_${
+        trashed
+          .map((doc) => doc.id)
+          .join("_")
+          .slice(0, 64) || "empty"
+      }`;
       return {
-        items: trashed.map((document) => ({
+        items: slice.map((document) => ({
           format: document.format,
           id: document.id,
           owner: document.owner,
@@ -2264,12 +2284,13 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
           title: document.title,
           trashed_at: document.updated_at,
         })),
-        page: { has_more: false },
+        logical_size_bytes: totalSizeBytes,
+        page: hasMore
+          ? { has_more: true, next_cursor: String(offset + slice.length) }
+          : { has_more: false },
+        snapshot_token: snapshotToken,
         total_count: trashed.length,
-        total_size_bytes: trashed.reduce(
-          (sum, document) => sum + (document.size_bytes ?? 0),
-          0,
-        ),
+        total_size_bytes: totalSizeBytes,
       };
     })
     .on(

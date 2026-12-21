@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
-import { showToast } from "@/components/ui/toast-store";
+import { dismissToast, showToast } from "@/components/ui/toast-store";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
 import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clipboard-link";
 import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
@@ -30,12 +30,36 @@ import {
 } from "./my-documents-tree-helpers";
 import { removeRecentDocument } from "./recent-documents";
 
+const UNDO_TOAST_WINDOW_MS = 8_000;
+
+interface UndoQueueEntry {
+  id: string;
+  title: string;
+}
+
+interface UndoBatchState {
+  expiresAt: number;
+  items: UndoQueueEntry[];
+  timer: ReturnType<typeof setTimeout> | null;
+  toastId: string | null;
+}
+
 interface MyDocumentsDocumentActionsInput {
   activeDocumentId?: string;
   items: TeamHubDocumentPlacementNode[];
   onChanged: () => Promise<unknown>;
   setError: (error: string | null) => void;
   tenantId: string;
+}
+
+export function canRestoreDocument(
+  document: TeamHubDocumentTreeSummary,
+  defaultRestorable = true,
+): boolean {
+  if (typeof document.capabilities?.can_restore === "boolean") {
+    return document.capabilities.can_restore;
+  }
+  return defaultRestorable;
 }
 
 /** Copy link, Duplicate, Download and trash for Documents in the personal tree. */
@@ -53,8 +77,24 @@ export function useMyDocumentsDocumentActions({
   const [trashingDocument, setTrashingDocument] =
     useState<TeamHubDocumentTreeSummary | null>(null);
   const [trashPending, setTrashPending] = useState(false);
-  const trashPendingRef = useRef(false);
+  const deletingIdsRef = useRef<Set<string>>(new Set());
+  const undoBatchRef = useRef<UndoBatchState>({
+    expiresAt: 0,
+    items: [],
+    timer: null,
+    toastId: null,
+  });
   const treeQueryKey = myDocumentTreeQueryKey(tenantId);
+
+  useEffect(() => {
+    const batch = undoBatchRef.current;
+    return () => {
+      if (batch.timer !== null) {
+        clearTimeout(batch.timer);
+        batch.timer = null;
+      }
+    };
+  }, []);
 
   function copyLink(document: TeamHubDocumentTreeSummary) {
     const url = new URL(
@@ -119,13 +159,22 @@ export function useMyDocumentsDocumentActions({
     }
   }
 
-  async function restoreTrashedDocument(documentId: string, title: string) {
-    try {
-      await teamHubDone(
-        client.api.POST("/v0/documents/{documentId}/restore", {
-          params: { path: { documentId } },
-        }),
-      );
+  async function restoreTrashedBatch(entries: readonly UndoQueueEntry[]) {
+    if (entries.length === 0) return;
+    const results = await Promise.allSettled(
+      entries.map((entry) =>
+        teamHubDone(
+          client.api.POST("/v0/documents/{documentId}/restore", {
+            params: { path: { documentId: entry.id } },
+          }),
+        ),
+      ),
+    );
+    const restoredCount = results.filter(
+      (result) => result.status === "fulfilled",
+    ).length;
+    const failedCount = entries.length - restoredCount;
+    if (restoredCount > 0) {
       await Promise.all([
         onChanged(),
         queryClient.invalidateQueries({
@@ -141,25 +190,96 @@ export function useMyDocumentsDocumentActions({
           queryKey: libraryTrashQueryKey(tenantId),
         }),
       ]);
+    }
+    if (failedCount === 0) {
       showToast({
-        message: t(m.restoredToast, { title }),
+        message:
+          entries.length === 1
+            ? t(m.restoredToast, { title: entries[0]!.title })
+            : t(m.restoredManyToast, { count: restoredCount }),
         tone: "success",
       });
-    } catch {
+    } else if (restoredCount === 0 && entries.length === 1) {
       showToast({
-        message: t(m.restoreFailed, { title }),
+        message: t(m.restoreFailed, { title: entries[0]!.title }),
+        tone: "danger",
+      });
+    } else {
+      showToast({
+        message: t(m.restoreManyFailed, {
+          failed: failedCount,
+          restored: restoredCount,
+          total: entries.length,
+        }),
         tone: "danger",
       });
     }
+  }
+
+  function enqueueUndoToast(entry: UndoQueueEntry) {
+    const now = Date.now();
+    const batch = undoBatchRef.current;
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    if (batch.toastId !== null && batch.expiresAt > now) {
+      dismissToast(batch.toastId);
+    } else {
+      batch.items = [];
+    }
+    if (!batch.items.some((existing) => existing.id === entry.id)) {
+      batch.items = [...batch.items, entry];
+    }
+    const snapshot = [...batch.items];
+    const isBatch = snapshot.length > 1;
+    const toastId = showToast({
+      action: {
+        label: isBatch ? t(m.undoAll) : t(m.undo),
+        onClick: () => {
+          const current = undoBatchRef.current;
+          if (current.timer !== null) {
+            clearTimeout(current.timer);
+            current.timer = null;
+          }
+          const toRestore =
+            current.items.length > 0 ? [...current.items] : snapshot;
+          current.items = [];
+          current.expiresAt = 0;
+          if (current.toastId !== null) {
+            dismissToast(current.toastId);
+            current.toastId = null;
+          }
+          void restoreTrashedBatch(toRestore);
+        },
+      },
+      durationMs: UNDO_TOAST_WINDOW_MS,
+      message: isBatch
+        ? t(m.movedManyToTrashToast, { count: snapshot.length })
+        : t(m.movedToTrashToast, { title: snapshot[0]!.title }),
+      tone: "neutral",
+    });
+    batch.toastId = toastId;
+    batch.expiresAt = now + UNDO_TOAST_WINDOW_MS;
+    batch.timer = setTimeout(() => {
+      if (undoBatchRef.current.toastId === toastId) {
+        undoBatchRef.current.items = [];
+        undoBatchRef.current.toastId = null;
+        undoBatchRef.current.expiresAt = 0;
+        undoBatchRef.current.timer = null;
+      }
+    }, UNDO_TOAST_WINDOW_MS);
   }
 
   async function trashDocument(
     document: TeamHubDocumentTreeSummary,
     options?: { skipDialogReopen?: boolean },
   ) {
-    if (trashPendingRef.current || trashPending) return;
-    trashPendingRef.current = true;
-    setTrashPending(true);
+    if (deletingIdsRef.current.has(document.id)) return;
+    deletingIdsRef.current.add(document.id);
+    if (!options?.skipDialogReopen) {
+      setTrashPending(true);
+    }
     setError(null);
     // Deleting the open Document moves on to its neighbour in the tree instead
     // of leaving the reader on a page that no longer exists.
@@ -208,15 +328,14 @@ export function useMyDocumentsDocumentActions({
         }),
       ]);
       const displayName = documentFileName(document);
-      showToast({
-        action: {
-          label: t(m.undo),
-          onClick: () => void restoreTrashedDocument(document.id, displayName),
-        },
-        durationMs: 8_000,
-        message: t(m.movedToTrashToast, { title: displayName }),
-        tone: "neutral",
-      });
+      if (canRestoreDocument(document)) {
+        enqueueUndoToast({ id: document.id, title: displayName });
+      } else {
+        showToast({
+          message: t(m.movedToTrashNoUndoToast, { title: displayName }),
+          tone: "neutral",
+        });
+      }
     } catch (trashError) {
       rollback();
       if (!options?.skipDialogReopen) {
@@ -228,17 +347,26 @@ export function useMyDocumentsDocumentActions({
           : t(m.documentNotTrashed),
       );
     } finally {
-      trashPendingRef.current = false;
-      setTrashPending(false);
+      deletingIdsRef.current.delete(document.id);
+      if (deletingIdsRef.current.size === 0) {
+        setTrashPending(false);
+      }
     }
+  }
+
+  function quickTrashDocument(document: TeamHubDocumentTreeSummary) {
+    if (!canRestoreDocument(document)) {
+      setTrashingDocument(document);
+      return Promise.resolve();
+    }
+    return trashDocument(document, { skipDialogReopen: true });
   }
 
   return {
     copyLink,
     duplicateDocument,
     exportDocument,
-    quickTrashDocument: (document: TeamHubDocumentTreeSummary) =>
-      trashDocument(document, { skipDialogReopen: true }),
+    quickTrashDocument,
     setTrashingDocument,
     trashDocument,
     trashingDocument,

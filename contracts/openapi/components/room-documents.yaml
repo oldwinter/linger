@@ -192,6 +192,7 @@ components:
         write: { type: boolean }
         manage: { type: boolean }
         delete: { type: boolean }
+        can_restore: { type: boolean }
         duplicate: { type: boolean }
         export: { type: boolean }
         comment: { type: boolean }
@@ -874,6 +875,10 @@ components:
         kept_documents:
           type: integer
           minimum: 0
+        trashed_document_ids:
+          type: array
+          items:
+            $ref: "./common.yaml#/components/schemas/Id"
     DocumentBatchTrashRequest:
       type: object
       additionalProperties: false
@@ -952,7 +957,7 @@ components:
     LibraryTrashPage:
       type: object
       additionalProperties: false
-      required: [items, total_count, total_size_bytes, page]
+      required: [items, total_count, total_size_bytes, snapshot_token, page]
       properties:
         items:
           type: array
@@ -965,11 +970,21 @@ components:
           type: integer
           format: int64
           minimum: 0
+        logical_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
         page:
           $ref: "./common.yaml#/components/schemas/PageMeta"
-    LibraryTrashPurgeRequest:
+    LibraryTrashPurgeSelectedRequest:
       type: object
       additionalProperties: false
+      required: [document_ids]
       properties:
         document_ids:
           type: array
@@ -977,8 +992,27 @@ components:
           maxItems: 200
           items:
             $ref: "./common.yaml#/components/schemas/Id"
+    LibraryTrashPurgeAllRequest:
+      type: object
+      additionalProperties: false
+      required: [purge_all, expected_snapshot_token]
+      properties:
         purge_all:
           type: boolean
+          const: true
+        expected_snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
+    LibraryTrashPurgeRequest:
+      description: >-
+        Purge either a specific list of trashed Documents (`document_ids`) or all
+        confirmed trashed Documents matching `expected_snapshot_token`
+        (`purge_all: true`). The two modes are mutually exclusive.
+      oneOf:
+        - $ref: "#/components/schemas/LibraryTrashPurgeSelectedRequest"
+        - $ref: "#/components/schemas/LibraryTrashPurgeAllRequest"
     LibraryTrashPurgeResult:
       type: object
       additionalProperties: false

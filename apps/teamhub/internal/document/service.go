@@ -35,6 +35,8 @@ var (
 	ErrAssetQuarantined       = errors.New("Document Asset quarantined")
 	ErrAssetQuotaExceeded     = errors.New("Document Asset quota exceeded")
 	ErrAssetStorageCapacity   = errors.New("Document Asset storage capacity exhausted")
+	// ErrTrashSnapshotChanged indicates Library Trash changed since the caller's snapshot.
+	ErrTrashSnapshotChanged = errors.New("Library Trash changed since snapshot")
 )
 
 type View string
@@ -58,7 +60,7 @@ type VersionRef struct {
 }
 
 type Capabilities struct {
-	Read, Write, Manage, Delete, Duplicate, Export, Comment, UseAsContext bool
+	Read, Write, Manage, Delete, CanRestore, Duplicate, Export, Comment, UseAsContext bool
 }
 
 type Source struct {
@@ -184,6 +186,10 @@ type Service struct {
 	materializeProjection func(ctx context.Context, tenantID string, candidate latestProjectionCandidate) (bool, error)
 	nativeImportMu        sync.Mutex
 	nativeImportInFlight  map[string]struct{}
+	testHooks             struct {
+		beforePurgeGCLock   func(objectKey string)
+		beforePurgeGCDelete func(objectKey string)
+	}
 }
 
 type cursorState struct {

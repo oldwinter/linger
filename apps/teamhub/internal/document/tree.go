@@ -121,7 +121,7 @@ func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]
 			item.Document = &PlacementDocumentSummary{
 				ID: item.DocumentID, Title: title, Format: format, RepresentationFormat: representation,
 				Status: status, Owner: Actor{ID: ownerID, TenantID: tenantID, Kind: ownerKind, DisplayName: ownerName},
-				Capabilities: Capabilities{Read: true, Write: active, Manage: true, Delete: active,
+				Capabilities: Capabilities{Read: true, Write: active, Manage: true, Delete: active, CanRestore: active,
 					Duplicate: active, Export: active, Comment: active, UseAsContext: active},
 				CanEditNativeContent: format == "blocknote" && draftAvailable, SizeBytes: sizeBytes, UpdatedAt: documentUpdatedAt,
 			}
@@ -377,7 +377,13 @@ func personalTreePrincipal(ctx context.Context, tx treeQuerier, accountID, tenan
 	var actorID string
 	err := tx.QueryRow(ctx, `SELECT actor.id
 		FROM actors actor
-		WHERE actor.account_id=$1 AND actor.kind='human' AND actor.tenant_id=$2`, accountID, tenantID).Scan(&actorID)
+		WHERE actor.account_id=$1 AND actor.kind='human' AND actor.tenant_id=$2
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=actor.tenant_id
+		        AND em.account_id=actor.account_id
+		        AND em.status IN ('suspended', 'offboarded')
+		  )`, accountID, tenantID).Scan(&actorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrNotFound
 	}

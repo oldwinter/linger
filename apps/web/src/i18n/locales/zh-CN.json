@@ -8149,6 +8149,7 @@
     "defaultFolderName": "新建文件夹",
     "defaultFolderNameNumbered": "新建文件夹 {index}",
     "deleteDocumentBody": "{title} 将从所有 Room 和共享位置中移入回收站。你可以随时恢复，或清空回收站以释放磁盘空间。",
+    "deleteDocumentBodyNonRestorable": "{title} 将从所有 Room 和共享位置为所有成员移除。由于你不是该文件的所有者，此操作无法撤销，也无法从你的回收站恢复。",
     "deleteDocumentTitle": "删除文档？",
     "deleteFolderBody": "确定删除 <name>{name}</name>？此操作无法撤销。",
     "deleteFolderBodyNonEmpty": "确定删除 <name>{name}</name>？",
@@ -8336,26 +8337,51 @@
     },
     "trashPurgeFailed": "清理回收站失败。",
     "trashDeletedAt": "删除于 {time}",
+    "movedManyToTrashToast": {
+      "other": "已将 {count} 个文件移入回收站"
+    },
+    "movedToTrashNoUndoToast": "已删除 {title}。",
+    "undoAll": "全部撤销",
+    "restoredManyToast": {
+      "other": "已恢复 {count} 个文件"
+    },
+    "restoreManyFailed": "已恢复 {restored} / {total} 个文件，另有 {failed} 个恢复失败。",
+    "trashSummaryWithLogical": {
+      "other": "{count} 个文件 · 预计可释放 {size}（逻辑体积共 {logical}）"
+    },
+    "trashShowingCount": "已加载 {loaded} / {total}",
+    "trashLoadMore": "加载更多",
+    "trashLoadingMore": "正在加载更多…",
+    "trashSnapshotChanged": "回收站内容在你打开期间发生了变化，已刷新列表，请核对后重新确认。",
+    "trashPurgedPartialToast": {
+      "other": "已彻底清理 {count} 个文件，释放 {size}；另有 {skipped} 个文件因仍在使用或受保护而被跳过。"
+    },
+    "trashPurgedNoneSkippedToast": {
+      "other": "{count} 个文件因仍在使用或受保护，暂时无法彻底清理。"
+    },
     "deleteFolderLoadingSummary": "正在统计文件夹内容…",
     "deleteFolderContains": "内含 {details}（共 {size}）",
-    "deleteFolderOwnedRecursiveNote": "文件夹内的全部文件都会移入回收站，随时可以恢复。",
-    "deleteSharedFolderOptionInclude": "删除文件夹并将我可删的助手文件一并移入回收站",
+    "deleteFolderOwnedRecursiveNote": "文件夹结构本身会永久移除；文件夹内的全部文件将移入回收站，随时可以恢复。",
+    "deleteSharedFolderOptionInclude": "删除文件夹并同时删除其中我可删除的文件",
     "deleteSharedFolderOptionIncludeAll": {
-      "other": "共 {count} 个文件（{size}）将移入回收站。"
+      "other": "文件夹本身会永久移除。其中 {count} 个可删文件（{size}）将被删除：属于你或你助手的文件会移入你的回收站，其他由你管理的共享文件将直接移除且不可从你的回收站恢复。"
     },
-    "deleteSharedFolderOptionIncludePartial": "{deletable} / {total} 个文件（{size}）将移入回收站，其余 {kept} 个无权删除的文件将安全保留在根目录。",
+    "deleteSharedFolderOptionIncludePartial": "文件夹本身会永久移除。其中 {deletable} / {total} 个可删文件（{size}）将被删除（你和助手的文件会移入你的回收站，其他由你管理的共享文件不可从你的回收站恢复），其余 {kept} 个受保护文件将安全保留在根目录。",
     "deleteSharedFolderOptionFolderOnly": "仅删除文件夹，里面的文件保留到根目录",
-    "deleteSharedFolderOptionFolderOnlyHint": "仅移除文件夹归类，不会删除里面的任何文件。",
+    "deleteSharedFolderOptionFolderOnlyHint": "仅永久移除文件夹归类，不会删除里面的任何文件。",
     "deleteFolderReceiptTrashed": {
       "other": "已删除文件夹，并将 {count} 个文件移入回收站。"
     },
-    "deleteFolderReceiptPartial": "已删除文件夹，{trashed} 个文件已移入回收站，{kept} 个文件保留在根目录。",
+    "deleteFolderReceiptPartial": "已删除文件夹，已删除 {trashed} 个文件，{kept} 个文件保留在根目录。",
     "deleteFolderReceiptFolderOnly": {
       "other": "已删除文件夹，{count} 个文件已保留在根目录。"
     },
     "deleteFolderReceiptEmpty": "已删除文件夹「{name}」。",
     "bulkDeleteMixedTitle": "删除已选项目？",
-    "bulkDeleteMixedBody": "确定将 {items} 移入回收站吗？所选文件夹内的可删文件也会一并移入回收站。",
+    "bulkDeleteMixedBody": "所选文件夹结构会永久移除（{items}）；其中的可删文件与已选文件将被删除（属于你或你助手的文件会移入回收站，可随时恢复）。",
+    "bulkDeleteMixedSharedNote": "所选文件夹结构会永久移除（{items}）。请选择如何处理这些文件夹内的文件：",
+    "bulkDeleteMixedReceipt": "已删除 {folders}，并删除了 {trashed}。",
+    "bulkDeleteMixedReceiptPartial": "已删除 {folders}，已删除 {trashed}，另有 {kept} 个文件保留在根目录。",
     "bulkDeletedWithFolders": "已删除 {items}。"
   },
   "libraryGuides": {

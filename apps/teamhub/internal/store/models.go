@@ -1090,6 +1090,15 @@ type DocumentPublicationGroupItem struct {
 	Excerpt            string `json:"excerpt"`
 }
 
+type DocumentPurgeObjectGc struct {
+	ObjectKey         string             `json:"object_key"`
+	ExpectedSizeBytes int64              `json:"expected_size_bytes"`
+	EnqueuedAt        pgtype.Timestamptz `json:"enqueued_at"`
+	Attempts          int32              `json:"attempts"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LastError         pgtype.Text        `json:"last_error"`
+}
+
 type DocumentRecentOpen struct {
 	TenantID     string             `json:"tenant_id"`
 	DocumentID   string             `json:"document_id"`

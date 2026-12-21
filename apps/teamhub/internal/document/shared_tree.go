@@ -51,6 +51,17 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       CASE WHEN document.format='blocknote' THEN coalesce(document.native_representation_format,'markdown') ELSE document.format END representation_format,
 			       document.status,owner.id owner_id,owner.kind owner_kind,owner.display_name owner_name,
 			       access.can_read,access.can_write,access.can_manage,access.can_read AS can_comment,
+			       (access.content_role IN ('owner','manager')
+			        AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
+			          WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
+			            AND page.binding_kind='wiki_page')) AS can_delete,
+			       (`+effectiveDocumentOwnerSQL+`
+			        AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
+			          WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
+			            AND page.binding_kind='wiki_page')) AS can_restore,
+			       NOT EXISTS (SELECT 1 FROM document_context_bindings page
+			         WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
+			           AND page.binding_kind='wiki_page') AS can_duplicate,
 			       access.access_sources,
 			       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id) draft_available,
 			       `+documentSizeBytesExprSQL+` size_bytes,
@@ -69,6 +80,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       ''::text title,''::text format,''::text representation_format,''::text status,
 			       ''::text owner_id,''::text owner_kind,''::text owner_name,
 			       false can_read,false can_write,false can_manage,false can_comment,
+			       false can_delete,false can_restore,false can_duplicate,
 			       '[]'::jsonb access_sources,
 			       false draft_available,0::bigint size_bytes,folder.updated_at document_updated_at
 			FROM document_placements folder JOIN principal ON principal.id=folder.owner_human_actor_id AND principal.tenant_id=folder.tenant_id
@@ -80,6 +92,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       accessible.title,accessible.format,accessible.representation_format,accessible.status,
 			       accessible.owner_id,accessible.owner_kind,accessible.owner_name,
 			       accessible.can_read,accessible.can_write,accessible.can_manage,accessible.can_comment,
+			       accessible.can_delete,accessible.can_restore,accessible.can_duplicate,
 			       accessible.access_sources,
 			       accessible.draft_available,accessible.size_bytes,accessible.document_updated_at
 			FROM accessible JOIN documents document ON document.id=accessible.id AND document.tenant_id=accessible.tenant_id
@@ -89,7 +102,8 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 		)
 		SELECT id,node_kind,name,document_id,parent_id,sort_key,created_at,updated_at,
 		       title,format,representation_format,status,owner_id,owner_kind,owner_name,
-		       can_read,can_write,can_manage,can_comment,access_sources,draft_available,size_bytes,document_updated_at FROM nodes
+		       can_read,can_write,can_manage,can_comment,can_delete,can_restore,can_duplicate,
+		       access_sources,draft_available,size_bytes,document_updated_at FROM nodes
 		ORDER BY coalesce(parent_id,''),sort_key,id`, accountID, tenantID)
 	if err != nil {
 		return nil, err
@@ -99,13 +113,14 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 	for rows.Next() {
 		var item Placement
 		var title, format, representation, status, ownerID, ownerKind, ownerName string
-		var canRead, canWrite, canManage, canComment, draftAvailable bool
+		var canRead, canWrite, canManage, canComment, canDelete, canRestore, canDuplicate, draftAvailable bool
 		var accessSourcesJSON []byte
 		var sizeBytes int64
 		var documentUpdatedAt time.Time
 		if err := rows.Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt,
 			&title, &format, &representation, &status, &ownerID, &ownerKind, &ownerName,
-			&canRead, &canWrite, &canManage, &canComment, &accessSourcesJSON, &draftAvailable, &sizeBytes, &documentUpdatedAt); err != nil {
+			&canRead, &canWrite, &canManage, &canComment, &canDelete, &canRestore, &canDuplicate,
+			&accessSourcesJSON, &draftAvailable, &sizeBytes, &documentUpdatedAt); err != nil {
 			return nil, err
 		}
 		if item.NodeKind == "document" {
@@ -117,8 +132,10 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			item.Document = &PlacementDocumentSummary{
 				ID: item.DocumentID, Title: title, Format: format, RepresentationFormat: representation,
 				Status: status, Owner: Actor{ID: ownerID, TenantID: tenantID, Kind: ownerKind, DisplayName: ownerName},
-				Capabilities: Capabilities{Read: canRead, Write: canWrite, Manage: canManage, Delete: active && canManage,
-					Duplicate: active && canRead, Export: active && canRead, Comment: canComment, UseAsContext: active && canRead},
+				Capabilities: Capabilities{Read: canRead, Write: canWrite, Manage: canManage,
+					Delete: active && canDelete, CanRestore: active && canRestore,
+					Duplicate: active && canRead && canDuplicate, Export: active && canRead,
+					Comment: canComment, UseAsContext: active && canRead},
 				CanEditNativeContent: format == "blocknote" && draftAvailable,
 				AccessSources:        accessSources, SizeBytes: sizeBytes, UpdatedAt: documentUpdatedAt,
 			}
