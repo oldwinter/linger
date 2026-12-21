@@ -567,11 +567,12 @@ type WorkspaceVoiceSettings struct {
 
 // WorkspaceSystemModelRoute holds one background workload model route without host-bound computer IDs.
 type WorkspaceSystemModelRoute struct {
-	WorkloadKind           string `json:"workload_kind"`
-	Mode                   string `json:"mode"`
-	LocalRuntimeType       string `json:"local_runtime_type,omitempty"`
-	RuntimeModel           string `json:"runtime_model,omitempty"`
-	RuntimeReasoningEffort string `json:"runtime_reasoning_effort,omitempty"`
+	WorkloadKind           string   `json:"workload_kind"`
+	Mode                   string   `json:"mode"`
+	LocalRuntimeType       string   `json:"local_runtime_type,omitempty"`
+	RuntimeModel           string   `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort string   `json:"runtime_reasoning_effort,omitempty"`
+	RuntimeTemperature     *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // WorkspacePrivacyPolicy holds non-secret Privacy Airlock sensitivity rules.

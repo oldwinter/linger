@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,8 @@ type modelInvokeRequest struct {
 	WorkspaceFiles            []provider.ModelInvokeFile `json:"workspace_files"`
 	TimeoutMS                 int64                      `json:"timeout_ms"`
 	MaxOutputChars            int                        `json:"max_output_chars"`
+	Temperature               *float64                   `json:"temperature,omitempty"`
+	MaxTokens                 int                        `json:"max_tokens,omitempty"`
 	SessionKey                string                     `json:"session_key"`
 	ExpectedSessionInstanceID string                     `json:"expected_session_instance_id,omitempty"`
 	WakeLocalModel            *bool                      `json:"wake_local_model,omitempty"`
@@ -190,6 +193,15 @@ func invalidModelInvokeRequest(request modelInvokeRequest) string {
 	}
 	if request.Input == "" {
 		return "Model invocation input is empty"
+	}
+	if request.Temperature != nil {
+		t := *request.Temperature
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+			return "Model invocation temperature must be between 0 and 2"
+		}
+	}
+	if request.MaxTokens < 0 || request.MaxTokens > 131072 {
+		return "Model invocation max_tokens is out of range"
 	}
 	return ""
 }
@@ -342,6 +354,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 	}
 	piNativeJSONSchema := d.piSupportsNativeJSONSchema(command.RuntimeType, model, request.StreamDeltas)
 	reasoningEffort, reasoningBudget := d.resolveModelInvokeThinkingLevel(command.RuntimeType, model, request.Mode, request.ReasoningEffort, request.StreamDeltas, piNativeJSONSchema)
+	piDisableThinking := d.piShouldDisableThinking(command.RuntimeType, model, request.ReasoningEffort, reasoningEffort)
 	timeout := time.Duration(request.TimeoutMS) * time.Millisecond
 	invokeCtx, cancelInvoke := context.WithTimeout(ctx, provider.ModelInvokeTimeout(timeout))
 	var (
@@ -397,6 +410,9 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		SessionKey: request.SessionKey, ExpectedSessionInstanceID: request.ExpectedSessionInstanceID, MaxOutputChars: request.MaxOutputChars,
 		PiNativeJSONSchema:      piNativeJSONSchema,
 		PiReasoningBudgetTokens: reasoningBudget,
+		Temperature:             request.Temperature,
+		MaxTokens:               request.MaxTokens,
+		PiDisableThinking:       piDisableThinking,
 		LocalEngine:             d.resolveLocalPiEngine(command.RuntimeType, model),
 		Environment:             envOverrides,
 		StreamDeltas:            request.StreamDeltas,

@@ -1,6 +1,7 @@
 import {
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
+  isFastBackgroundCall,
   isModelCallKind,
   RunPriority,
   type ModelLease,
@@ -1573,7 +1574,11 @@ export class ModelQueue {
           ? this.botDesiredConcurrency
           : Infinity;
       const excess = state.active - Math.min(waiterCap(limit, waiter), botCap);
-      if (priority <= INTERACTIVE_PRIORITY && excess >= 0) {
+      if (
+        (priority <= INTERACTIVE_PRIORITY ||
+          isFastBackgroundCall(waiter.kind)) &&
+        excess >= 0
+      ) {
         this.onInteractiveWait(state.endpoint, priority, excess + 1);
         return;
       }

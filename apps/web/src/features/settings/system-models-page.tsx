@@ -1,4 +1,12 @@
-import { Activity01Icon, ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
+import {
+  Activity01Icon,
+  ArrowUpRight01Icon,
+  RotateClockwiseIcon,
+} from "@hugeicons/core-free-icons";
+import {
+  normalizeTemperature,
+  resolveEffectiveTemperature,
+} from "@linger/service-kit/local-model-sampling";
 import { useQuery } from "@tanstack/react-query";
 import { useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
@@ -9,6 +17,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import type { LocalComputer } from "@/features/rooms/members/agent-move-target";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -33,6 +42,11 @@ import {
   useUpdateSystemModelRoute,
 } from "./system-model-routes-queries";
 import {
+  formatEffortLabel,
+  formatSamplingRationale,
+  formatTemperatureSourceBadge,
+  formatTemperatureSummary,
+  formatTemperatureValue,
   resolveRuntimeSelectOptions,
   RUNTIME_DEFAULT_SENTINEL,
   WORKLOAD_COPY,
@@ -54,6 +68,7 @@ const EFFORT_OPTIONS: readonly {
 
 interface DraftRoute {
   computerId: string;
+  customTemperature: number | null;
   effort: string;
   mode: TeamHubSystemModelRouteMode;
   model: string;
@@ -114,6 +129,8 @@ function initialDraft(
     "codex";
   return {
     computerId: selectedComputer?.computer_id ?? preferredComputerId,
+    customTemperature:
+      normalizeTemperature(item.configured?.runtime_temperature) ?? null,
     effort:
       item.configured?.runtime_reasoning_effort ?? TASK_DEFAULT_EFFORT_SENTINEL,
     mode: item.mode,
@@ -132,11 +149,14 @@ function isDraftDirty(
     item.configured?.runtime_model ?? RUNTIME_DEFAULT_SENTINEL;
   const configuredEffort =
     item.configured?.runtime_reasoning_effort ?? TASK_DEFAULT_EFFORT_SENTINEL;
+  const configuredTemperature =
+    normalizeTemperature(item.configured?.runtime_temperature) ?? null;
   return (
     draft.computerId !== (item.configured?.computer_id ?? "") ||
     draft.runtimeType !== item.configured?.local_runtime_type ||
     draft.model !== configuredModel ||
-    draft.effort !== configuredEffort
+    draft.effort !== configuredEffort ||
+    draft.customTemperature !== configuredTemperature
   );
 }
 
@@ -389,6 +409,7 @@ function routeServerSignature(item: TeamHubSystemModelRouteItem): string {
     item.configured?.local_runtime_type ?? "",
     item.configured?.runtime_model ?? "",
     item.configured?.runtime_reasoning_effort ?? "",
+    item.configured?.runtime_temperature ?? "",
   ].join("|");
 }
 
@@ -406,11 +427,15 @@ function WorkloadRouteCard({
   saving: boolean;
 }) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isSimple = Boolean(interfaceMode?.simple);
   const fieldIdPrefix = useId();
   const computerSelectId = `${fieldIdPrefix}-computer`;
   const runtimeSelectId = `${fieldIdPrefix}-runtime`;
   const modelSelectId = `${fieldIdPrefix}-model`;
   const effortSelectId = `${fieldIdPrefix}-effort`;
+  const temperatureInputId = `${fieldIdPrefix}-temperature`;
+  const temperatureSliderId = `${fieldIdPrefix}-temperature-slider`;
   const [pendingAction, setPendingAction] = useState<"reset" | "save" | null>(
     null,
   );
@@ -465,6 +490,32 @@ function WorkloadRouteCard({
   const hasSelectedModel =
     draft.model === RUNTIME_DEFAULT_SENTINEL ||
     discoveredModels.some((model) => model.id === draft.model);
+  const selectedModelMeta =
+    draft.model !== RUNTIME_DEFAULT_SENTINEL
+      ? discoveredModels.find((model) => model.id === draft.model)
+      : (discoveredModels.find((model) => model.is_default) ??
+        discoveredModels[0]);
+  const draftModelId =
+    draft.model !== RUNTIME_DEFAULT_SENTINEL
+      ? draft.model
+      : selectedModelMeta?.id;
+  const draftModelLabel =
+    selectedModelMeta?.label?.trim() ||
+    draftModelId ||
+    t(m.runtimeDefaultModel);
+
+  const draftTemperatureResolution = resolveEffectiveTemperature({
+    configuredTemperature: draft.customTemperature,
+    modelId: draftModelId,
+    modelLabel: selectedModelMeta?.label,
+    workloadKind: item.workload_kind,
+  });
+  const activeEffectiveModelId = item.effective?.runtime_model;
+  const activeTemperatureResolution = resolveEffectiveTemperature({
+    configuredTemperature: item.effective?.runtime_temperature,
+    modelId: activeEffectiveModelId,
+    workloadKind: item.workload_kind,
+  });
 
   const isFollowingDefault =
     item.mode === "follow_another_me" &&
@@ -568,6 +619,9 @@ function WorkloadRouteCard({
                 draft.effort as TeamHubSystemModelReasoningEffort,
             }
           : {}),
+        ...(draft.customTemperature !== null
+          ? { runtime_temperature: draft.customTemperature }
+          : {}),
       });
     } finally {
       actionInFlightRef.current = false;
@@ -624,6 +678,25 @@ function WorkloadRouteCard({
             {t(m.effectiveTargetLabel)}
           </span>
           <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
+          <StatusPill
+            tone={
+              activeTemperatureResolution.source === "custom"
+                ? "warning"
+                : activeTemperatureResolution.source === "model_recommended"
+                  ? "info"
+                  : "neutral"
+            }
+          >
+            {formatTemperatureSummary(activeTemperatureResolution, t)}
+          </StatusPill>
+          <span className="rounded-md bg-muted/65 px-2 py-0.5 text-[11px] text-muted-foreground">
+            {t(m.effortSummaryPill, {
+              effort: formatEffortLabel(
+                item.effective?.runtime_reasoning_effort,
+                t,
+              ),
+            })}
+          </span>
           {item.effective?.source === "another_me_fallback" ? (
             <span className="text-warning-foreground">
               {t(m.fallbackComputerRemoved)}
@@ -723,7 +796,7 @@ function WorkloadRouteCard({
               className="text-xs font-medium text-muted-foreground"
               htmlFor={effortSelectId}
             >
-              {t(m.effortFieldLabel)}
+              {isSimple ? t(m.effortFieldLabelSimple) : t(m.effortFieldLabel)}
             </label>
             <Select
               aria-label={t(m.effortLabel, { workload: workloadTitle })}
@@ -744,6 +817,144 @@ function WorkloadRouteCard({
                 </SelectItem>
               ))}
             </Select>
+          </div>
+
+          <div
+            className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/25 p-3 sm:col-span-2"
+            data-testid="workload-temperature-panel"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  className="text-xs font-medium text-foreground"
+                  htmlFor={temperatureInputId}
+                >
+                  {isSimple
+                    ? t(m.temperatureFieldLabelSimple)
+                    : t(m.temperatureFieldLabel)}
+                </label>
+                <StatusPill
+                  tone={
+                    draftTemperatureResolution.source === "custom"
+                      ? "warning"
+                      : draftTemperatureResolution.source ===
+                          "model_recommended"
+                        ? "info"
+                        : "neutral"
+                  }
+                >
+                  {formatTemperatureSourceBadge(draftTemperatureResolution, t)}
+                </StatusPill>
+              </div>
+              {draft.customTemperature !== null ? (
+                <Button
+                  data-testid="workload-temperature-reset"
+                  disabled={busy}
+                  onClick={() =>
+                    setDraft((previous) => ({
+                      ...previous,
+                      customTemperature: null,
+                    }))
+                  }
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={RotateClockwiseIcon} size={12} />
+                  <span>
+                    {t(m.temperatureResetAction, {
+                      temp: formatTemperatureValue(
+                        draftTemperatureResolution.recommendedTemperature,
+                      ),
+                    })}
+                  </span>
+                </Button>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                aria-label={t(m.temperatureSliderLabel, {
+                  workload: workloadTitle,
+                })}
+                className="h-2 min-w-36 flex-1 cursor-pointer accent-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={busy}
+                id={temperatureSliderId}
+                max={2}
+                min={0}
+                onChange={(event) => {
+                  const parsed = Number.parseFloat(event.target.value);
+                  const normalized = normalizeTemperature(parsed);
+                  if (normalized === undefined) return;
+                  setDraft((previous) => ({
+                    ...previous,
+                    customTemperature: normalized,
+                  }));
+                }}
+                step={0.05}
+                type="range"
+                value={draftTemperatureResolution.temperature}
+              />
+              <input
+                aria-label={t(m.temperatureInputLabel, {
+                  workload: workloadTitle,
+                })}
+                className="h-8 w-20 rounded-lg border border-border bg-card px-2 text-right font-mono text-xs tabular-nums text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                data-testid="workload-temperature-input"
+                disabled={busy}
+                id={temperatureInputId}
+                max={2}
+                min={0}
+                onChange={(event) => {
+                  const raw = event.target.value.trim();
+                  if (raw === "") {
+                    setDraft((previous) => ({
+                      ...previous,
+                      customTemperature: null,
+                    }));
+                    return;
+                  }
+                  const parsed = Number.parseFloat(raw);
+                  const normalized = normalizeTemperature(parsed);
+                  if (normalized === undefined) return;
+                  setDraft((previous) => ({
+                    ...previous,
+                    customTemperature: normalized,
+                  }));
+                }}
+                step={0.05}
+                type="number"
+                value={formatTemperatureValue(
+                  draftTemperatureResolution.temperature,
+                )}
+              />
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {isSimple
+                ? t(m.temperatureModelHintSimple, {
+                    temp: formatTemperatureValue(
+                      draftTemperatureResolution.recommendedTemperature,
+                    ),
+                  })
+                : t(m.temperatureModelHint, {
+                    chatTemp: formatTemperatureValue(
+                      draftTemperatureResolution.profile.chatDefaultTemperature,
+                    ),
+                    model: draftModelLabel,
+                    temp: formatTemperatureValue(
+                      draftTemperatureResolution.recommendedTemperature,
+                    ),
+                  })}
+            </p>
+            {!isSimple ? (
+              <p className="text-[11px] leading-relaxed text-muted-foreground/85">
+                {formatSamplingRationale(
+                  draftTemperatureResolution.profile.rationaleCode,
+                  t,
+                )}
+              </p>
+            ) : null}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 sm:col-span-2">

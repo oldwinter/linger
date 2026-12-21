@@ -400,11 +400,14 @@ func classifyLlamaPropsThinkingControl(doc map[string]any) string {
 	if template == "" {
 		return ""
 	}
-	if strings.Contains(template, "reasoning_effort") {
-		return piThinkingControlReasoningEffortNone
-	}
+	// Check enable_thinking before reasoning_effort: templates like Spark-X2.6
+	// define both (enable_thinking gates thinking on/off while reasoning_effort
+	// only accepts 'high'/'low' and raises a Jinja exception on 'none').
 	if strings.Contains(template, "enable_thinking") {
 		return piThinkingControlQwenChatTemplate
+	}
+	if strings.Contains(template, "reasoning_effort") {
+		return piThinkingControlReasoningEffortNone
 	}
 	return ""
 }

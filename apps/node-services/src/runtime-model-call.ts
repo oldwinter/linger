@@ -5,6 +5,10 @@ import {
   findRuntimeModelMatch,
   managedPiModelSource,
 } from "@linger/service-kit/local-pi-model";
+import {
+  resolveEffectiveTemperature,
+  resolveLocalBackgroundMaxTokens,
+} from "@linger/service-kit/local-model-sampling";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   LocalModelsSnapshot,
@@ -36,6 +40,7 @@ import { redactSensitiveText } from "./sensitive-text.js";
 import { truncateUtf16 } from "./text-truncate.js";
 import {
   isBackgroundModelCall,
+  isOfflineBatchModelCall,
   modelCallPolicies,
   type ModelCallKind,
 } from "./model-tasks.js";
@@ -450,6 +455,8 @@ export interface RuntimeModelGateway {
       readonly expectedSessionInstanceId?: string;
       readonly timeoutMs: number;
       readonly maxOutputChars?: number;
+      readonly temperature?: number;
+      readonly maxTokens?: number;
       readonly callLease?: ModelLease;
       readonly queue: ModelQueueWork & { readonly runOperationId?: string };
       readonly signal: AbortSignal;
@@ -1457,6 +1464,25 @@ async function invokeAttempt(
       if (call.budget?.spent)
         throw new ModelBudgetSpentError("The model step's budget is spent");
       stopBudget = call.budget?.run();
+      const targetModelId = targetModel?.id ?? wireModel ?? placement.model;
+      const isLocalPiTarget =
+        runtimeType === "pi" &&
+        (targetModel
+          ? isLocalPiModel(targetModel)
+          : managedPiModelSource(targetModelId) === "local");
+      const effectiveTemperature =
+        placement.temperature !== undefined
+          ? placement.temperature
+          : isLocalPiTarget
+            ? resolveEffectiveTemperature({
+                modelId: targetModelId,
+                workloadKind: call.target.workloadKind ?? call.kind,
+              }).temperature
+            : undefined;
+      const effectiveMaxTokens =
+        isLocalPiTarget && call.mode !== "workspace"
+          ? resolveLocalBackgroundMaxTokens(call.kind)
+          : undefined;
       outcome = await state.options.gateway.invokeModel(placement.computerId, {
         tenantId: placement.tenantId,
         ownerActorId: placement.ownerActorId,
@@ -1469,6 +1495,12 @@ async function invokeAttempt(
           policy.interactive,
           targetModel,
         ),
+        ...(effectiveTemperature !== undefined
+          ? { temperature: effectiveTemperature }
+          : {}),
+        ...(effectiveMaxTokens !== undefined
+          ? { maxTokens: effectiveMaxTokens }
+          : {}),
         ...(call.instructions ? { instructions: call.instructions } : {}),
         input,
         ...(call.outputSchema
@@ -1551,13 +1583,17 @@ async function invokeAttempt(
       runtimeType === "pi" &&
       managedPiModelSource(targetModel?.id ?? wireModel) === "local";
     const failure = outcomeFailure(outcome);
-    if (
-      failure?.kind === "local_model_standby" &&
+    const shouldReactiveFallback =
+      (failure?.kind === "local_model_standby" ||
+        (runtimeType === "pi" &&
+          isOfflineBatchModelCall(call.kind) &&
+          (failure?.kind === "runtime_unavailable" ||
+            failure?.kind === "timed_out"))) &&
       !signal.aborted &&
       !policy.interactive &&
       !entry.chain &&
-      !fallbackApplied
-    ) {
+      !fallbackApplied;
+    if (shouldReactiveFallback) {
       const reactive = pickFallback(
         runtimeType,
         wireModel,

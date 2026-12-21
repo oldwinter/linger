@@ -62,17 +62,26 @@ func invokePiModel(
 	extensionFile := ""
 	prompt := request.Input
 	isOMLX := native.IsOMLXPiModel(request.Model) || native.IsOMLXLocalEngine(request.LocalEngine)
+	reqOpts := native.PiRequestOptions{
+		ReasoningBudgetTokens: request.PiReasoningBudgetTokens,
+		Temperature:           request.Temperature,
+		MaxTokens:             request.MaxTokens,
+		DisableThinking:       request.PiDisableThinking,
+	}
 	if request.Mode == ModelInvokeStructured {
 		if request.PiNativeJSONSchema {
-			extensionFile, err = native.WritePiStructuredOutputExtension(scratch, request.OutputSchema, request.PiReasoningBudgetTokens)
-			if err != nil {
-				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi structured output extension"}
-			}
-			if isOMLX {
-				environment[native.PiOMLXCacheStoreOffEnvKey] = "1"
-			}
+			reqOpts.Schema = request.OutputSchema
 		} else {
 			prompt = structuredModelInvokeInput(request)
+		}
+	}
+	if reqOpts.NeedsExtension() {
+		extensionFile, err = native.WritePiRequestOptionsExtension(scratch, reqOpts)
+		if err != nil {
+			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi request options extension"}
+		}
+		if isOMLX {
+			environment[native.PiOMLXCacheStoreOffEnvKey] = "1"
 		}
 	}
 	if extensionFile == "" && isOMLX {

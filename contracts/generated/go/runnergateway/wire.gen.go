@@ -5297,6 +5297,8 @@ type ModelInvoke struct {
 	StreamDeltas              *bool             `json:"stream_deltas,omitempty"`
 	ExpectedSessionInstanceID string            `json:"expected_session_instance_id,omitempty"`
 	QueueWaitMs               *uint64           `json:"queue_wait_ms,omitempty"`
+	Temperature               *float64          `json:"temperature,omitempty"`
+	MaxTokens                 *uint64           `json:"max_tokens,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ModelInvoke.

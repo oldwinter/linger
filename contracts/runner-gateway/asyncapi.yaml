@@ -288,6 +288,9 @@ info:
     user-level Runtime Skill directory into a bounded ZIP payload for import
     into TeamHub. The service sends skills_package only to Computer 0.85.0 and
     later so older Computers never close their connection on an unknown kind.
+    Optional temperature (0.0 to 2.0) and max_tokens (1 to 131072) on
+    execute:model_invoke travel only to Computer 0.86.0 and later so older
+    Computers never reject unknown fields on model_invoke.
 x-frame-limits:
   maxBytes: 4194304
   maxDepth: 32

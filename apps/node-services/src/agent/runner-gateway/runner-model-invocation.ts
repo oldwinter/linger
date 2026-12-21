@@ -64,6 +64,8 @@ export interface RunnerModelInvokeRequest {
   readonly expectedSessionInstanceId?: ModelInvoke["expected_session_instance_id"];
   readonly timeoutMs: number;
   readonly maxOutputChars?: ModelInvoke["max_output_chars"];
+  readonly temperature?: number;
+  readonly maxTokens?: number;
   readonly callLease?: ModelLease;
   readonly queue: ModelWork & {
     /** A one-shot call's priority is its kind's and never changes. */
@@ -257,6 +259,7 @@ export class RunnerModelInvocation {
       const wakeLocalModel = shouldWakeLocalModel(
         request.queue.kind,
         connection.localModelsSnapshot,
+        request.model,
       );
       const queueWaitMs =
         request.callLease?.queuedMs ??
@@ -434,6 +437,24 @@ export class RunnerModelInvocation {
       computerId,
       connectionEpoch,
     );
+    const supportsSamplingFields = connections.supportsModelInvokeSampling(
+      computerId,
+      connectionEpoch,
+    );
+    const temperature =
+      supportsSamplingFields &&
+      request.temperature !== undefined &&
+      Number.isFinite(request.temperature) &&
+      request.temperature >= 0 &&
+      request.temperature <= 2
+        ? Math.round(request.temperature * 100) / 100
+        : undefined;
+    const includeMaxTokens =
+      supportsSamplingFields &&
+      request.maxTokens !== undefined &&
+      Number.isInteger(request.maxTokens) &&
+      request.maxTokens >= 1 &&
+      request.maxTokens <= 131_072;
     const includeStreamDeltas =
       request.onDelta !== undefined && supportsDeltaFields;
     const includeExpectedSessionInstance =
@@ -475,6 +496,8 @@ export class RunnerModelInvocation {
       ...(request.maxOutputChars === undefined
         ? {}
         : { max_output_chars: request.maxOutputChars }),
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(includeMaxTokens ? { max_tokens: request.maxTokens } : {}),
     });
     if (command.type !== "execute" || command.kind !== "model_invoke") {
       throw new RunnerGatewayProtocolError("Invalid model invocation command");

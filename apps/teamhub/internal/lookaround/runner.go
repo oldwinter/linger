@@ -198,15 +198,17 @@ func ValidateLookAroundRuntime(runtimeType string) error {
 }
 
 type liveDispatchTarget struct {
-	agentID            string
-	runtimeType        string
-	modelID            string
-	modelOverride      string
-	reasoningEffort    string
-	workspaceGrantID   string
-	assignmentRevision int64
-	ownerActorID       string
-	computerID         string
+	agentID                 string
+	runtimeType             string
+	runtimeOverride         string
+	modelID                 string
+	modelOverride           string
+	reasoningEffort         string
+	reasoningEffortOverride string
+	workspaceGrantID        string
+	assignmentRevision      int64
+	ownerActorID            string
+	computerID              string
 }
 
 // LiveRunner dispatches read-only Look Around sweeps to the live Agent Service
@@ -218,7 +220,7 @@ type LiveRunner struct {
 	httpClient        *http.Client
 	logger            *slog.Logger
 	resolveTarget     func(ctx context.Context, req SweepDispatchRequest) (liveDispatchTarget, error)
-	resolveModelRoute func(ctx context.Context, tenantID, ownerActorID, computerID, runtimeType, defaultModel string) (string, bool)
+	resolveModelRoute func(ctx context.Context, tenantID, ownerActorID, computerID, runtimeType, defaultModel string) (lookAroundRouteOverride, bool)
 	callTimeoutFn     func(maxDurationSec int) time.Duration
 }
 
@@ -254,17 +256,19 @@ func NewLiveRunner(
 }
 
 type nodeServicesLookAroundRequest struct {
-	RunID              string `json:"run_id"`
-	AgentID            string `json:"agent_id"`
-	RuntimeType        string `json:"runtime_type"`
-	ModelID            string `json:"model_id"`
-	ModelOverride      string `json:"model_override,omitempty"`
-	ReasoningEffort    string `json:"reasoning_effort,omitempty"`
-	WorkspaceGrantID   string `json:"workspace_grant_id"`
-	AssignmentRevision int64  `json:"assignment_revision"`
-	PolicyMode         string `json:"policy_mode"`
-	Prompt             string `json:"prompt"`
-	MaxDurationSec     int    `json:"max_duration_sec"`
+	RunID                   string `json:"run_id"`
+	AgentID                 string `json:"agent_id"`
+	RuntimeType             string `json:"runtime_type"`
+	RuntimeOverride         string `json:"runtime_override,omitempty"`
+	ModelID                 string `json:"model_id"`
+	ModelOverride           string `json:"model_override,omitempty"`
+	ReasoningEffort         string `json:"reasoning_effort,omitempty"`
+	ReasoningEffortOverride string `json:"reasoning_effort_override,omitempty"`
+	WorkspaceGrantID        string `json:"workspace_grant_id"`
+	AssignmentRevision      int64  `json:"assignment_revision"`
+	PolicyMode              string `json:"policy_mode"`
+	Prompt                  string `json:"prompt"`
+	MaxDurationSec          int    `json:"max_duration_sec"`
 }
 
 type nodeServicesErrorEnvelope struct {
@@ -313,14 +317,16 @@ func (r *LiveRunner) Run(ctx context.Context, req SweepDispatchRequest) error {
 	}
 
 	payload := nodeServicesLookAroundRequest{
-		RunID:              req.RunID,
-		AgentID:            target.agentID,
-		RuntimeType:        target.runtimeType,
-		ModelID:            target.modelID,
-		ModelOverride:      target.modelOverride,
-		ReasoningEffort:    target.reasoningEffort,
-		WorkspaceGrantID:   target.workspaceGrantID,
-		AssignmentRevision: target.assignmentRevision,
+		RunID:                   req.RunID,
+		AgentID:                 target.agentID,
+		RuntimeType:             target.runtimeType,
+		RuntimeOverride:         target.runtimeOverride,
+		ModelID:                 target.modelID,
+		ModelOverride:           target.modelOverride,
+		ReasoningEffort:         target.reasoningEffort,
+		ReasoningEffortOverride: target.reasoningEffortOverride,
+		WorkspaceGrantID:        target.workspaceGrantID,
+		AssignmentRevision:      target.assignmentRevision,
 		// Strictly enforce read_only_sweep; never downgrade or omit.
 		PolicyMode:     PolicyModeReadOnlySweep,
 		Prompt:         BuildSweepPrompt(req),
@@ -448,26 +454,28 @@ func (r *LiveRunner) lookupDispatchTarget(ctx context.Context, req SweepDispatch
 	if modelID == "" {
 		modelID = runtimeType + "-default"
 	}
-	var modelOverride string
+	var routeOverride lookAroundRouteOverride
 	if r.resolveModelRoute != nil {
 		if routed, ok := r.resolveModelRoute(ctx, req.TenantID, placement.OwnerActorID, placement.ComputerID, runtimeType, modelID); ok {
-			modelOverride = routed
+			routeOverride = routed
 		}
 	} else {
-		if routed, ok := resolveLookAroundModelOverride(ctx, queries, req.TenantID, placement.OwnerActorID, placement.ComputerID, runtimeType, modelID, r.logger); ok {
-			modelOverride = routed
+		if routed, ok := resolveLookAroundRouteOverride(ctx, queries, req.TenantID, placement.OwnerActorID, placement.ComputerID, runtimeType, modelID, r.logger); ok {
+			routeOverride = routed
 		}
 	}
 	return liveDispatchTarget{
-		agentID:            strings.TrimSpace(reg.AgentManagementID.String),
-		runtimeType:        runtimeType,
-		modelID:            modelID,
-		modelOverride:      modelOverride,
-		reasoningEffort:    strings.TrimSpace(reg.RuntimeReasoningEffort.String),
-		workspaceGrantID:   strings.TrimSpace(reg.WorkspaceGrantID.String),
-		assignmentRevision: reg.AssignmentRevision,
-		ownerActorID:       placement.OwnerActorID,
-		computerID:         placement.ComputerID,
+		agentID:                 strings.TrimSpace(reg.AgentManagementID.String),
+		runtimeType:             runtimeType,
+		runtimeOverride:         routeOverride.RuntimeOverride,
+		modelID:                 modelID,
+		modelOverride:           routeOverride.ModelOverride,
+		reasoningEffort:         strings.TrimSpace(reg.RuntimeReasoningEffort.String),
+		reasoningEffortOverride: routeOverride.ReasoningEffortOverride,
+		workspaceGrantID:        strings.TrimSpace(reg.WorkspaceGrantID.String),
+		assignmentRevision:      reg.AssignmentRevision,
+		ownerActorID:            placement.OwnerActorID,
+		computerID:              placement.ComputerID,
 	}, nil
 }
 

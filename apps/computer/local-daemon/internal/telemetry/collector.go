@@ -24,6 +24,7 @@ const (
 	defaultCacheWalkTTL    = 30 * time.Second
 	loopbackHTTPTimeout    = 1500 * time.Millisecond
 	omlxScrapeTimeout      = 800 * time.Millisecond
+	llamaAuthBackoffTTL    = 60 * time.Second
 	maxMetricsResponseSize = 256 << 10
 	maxSlotsResponseSize   = 8 << 20
 	maxDeployFileSize      = 1 << 20
@@ -92,6 +93,11 @@ type Options struct {
 	SampleCacheTTL time.Duration
 }
 
+type llamaAuthBackoffEntry struct {
+	failedKey string
+	until     time.Time
+}
+
 type metricsObservation struct {
 	counters                LlamaCounters
 	observedAt              time.Time
@@ -129,6 +135,7 @@ type Collector struct {
 	lastSampleAt          time.Time
 	lastHistoryAt         time.Time
 	prevMetrics           map[string]metricsObservation
+	llamaAuthBackoff      map[string]llamaAuthBackoffEntry
 	omlxClients           map[string]*omlxClient
 	cachedModelBytes      *uint64
 	cachedModelAt         time.Time
@@ -208,6 +215,7 @@ func NewCollector(options Options) *Collector {
 		host:                    newHostSampler(),
 		sampleCacheTTL:          ttl,
 		prevMetrics:             make(map[string]metricsObservation),
+		llamaAuthBackoff:        make(map[string]llamaAuthBackoffEntry),
 		omlxClients:             make(map[string]*omlxClient),
 		prevOMLXStalled:         make(map[string]bool),
 		prevModelOOMRetries:     make(map[string]uint64),
@@ -1038,17 +1046,58 @@ func (c *Collector) sampleInference(
 		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
 			if baseURL, ok := loopbackRootURL(model.Endpoint.BaseURL); ok {
 				apiKey := c.loopbackAPIKey(model)
-				var llamaWG sync.WaitGroup
-				llamaWG.Add(2)
-				go func() {
-					defer llamaWG.Done()
-					out.llamaCounters, out.hasLlamaCounters = c.fetchLlamaMetrics(ctx, baseURL, apiKey)
-				}()
-				go func() {
-					defer llamaWG.Done()
-					out.polledSlots, out.hasPolledSlots = c.fetchLlamaSlots(ctx, baseURL, apiKey, model.ID)
-				}()
-				llamaWG.Wait()
+				if !c.isLlamaAuthBackedOff(baseURL, apiKey, now) {
+					var (
+						metricsStatus int
+						slotsStatus   int
+						llamaWG       sync.WaitGroup
+					)
+					llamaWG.Add(2)
+					go func() {
+						defer llamaWG.Done()
+						out.llamaCounters, metricsStatus, out.hasLlamaCounters = c.fetchLlamaMetricsWithStatus(ctx, baseURL, apiKey)
+					}()
+					go func() {
+						defer llamaWG.Done()
+						out.polledSlots, slotsStatus, out.hasPolledSlots = c.fetchLlamaSlotsWithStatus(ctx, baseURL, apiKey, model.ID)
+					}()
+					llamaWG.Wait()
+					if metricsStatus == http.StatusUnauthorized || slotsStatus == http.StatusUnauthorized {
+						// Invalidate cached key and retry once if the key rotated on disk;
+						// otherwise back off scraping this endpoint to prevent 401 storms.
+						if c.apiKeys != nil {
+							c.apiKeys.invalidate()
+						}
+						refreshedKey := c.loopbackAPIKey(model)
+						if refreshedKey != "" && refreshedKey != apiKey {
+							var retryWG sync.WaitGroup
+							if metricsStatus == http.StatusUnauthorized {
+								retryWG.Add(1)
+								go func() {
+									defer retryWG.Done()
+									out.llamaCounters, metricsStatus, out.hasLlamaCounters = c.fetchLlamaMetricsWithStatus(ctx, baseURL, refreshedKey)
+								}()
+							}
+							if slotsStatus == http.StatusUnauthorized {
+								retryWG.Add(1)
+								go func() {
+									defer retryWG.Done()
+									out.polledSlots, slotsStatus, out.hasPolledSlots = c.fetchLlamaSlotsWithStatus(ctx, baseURL, refreshedKey, model.ID)
+								}()
+							}
+							retryWG.Wait()
+							if metricsStatus == http.StatusUnauthorized || slotsStatus == http.StatusUnauthorized {
+								c.recordLlamaAuthBackoff(baseURL, refreshedKey, now)
+							} else {
+								c.clearLlamaAuthBackoff(baseURL)
+							}
+						} else {
+							c.recordLlamaAuthBackoff(baseURL, refreshedKey, now)
+						}
+					} else if out.hasLlamaCounters || out.hasPolledSlots {
+						c.clearLlamaAuthBackoff(baseURL)
+					}
+				}
 			}
 		}
 		scrapes[slot] = out
@@ -1326,45 +1375,90 @@ func (c *Collector) sampleInference(
 	return inf, weightsBytes, kvBytes, computeBytes
 }
 
-func (c *Collector) fetchLlamaMetrics(ctx context.Context, baseURL, apiKey string) (LlamaCounters, bool) {
-	body, ok := c.loopbackGet(ctx, baseURL+"/metrics", apiKey, maxMetricsResponseSize)
+func (c *Collector) isLlamaAuthBackedOff(baseURL, currentKey string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.llamaAuthBackoff[baseURL]
 	if !ok {
-		return LlamaCounters{}, false
+		return false
 	}
-	return ParseLlamaMetrics(string(body))
+	if entry.failedKey != currentKey || !now.Before(entry.until) {
+		delete(c.llamaAuthBackoff, baseURL)
+		return false
+	}
+	return true
+}
+
+func (c *Collector) recordLlamaAuthBackoff(baseURL, failedKey string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.llamaAuthBackoff == nil {
+		c.llamaAuthBackoff = make(map[string]llamaAuthBackoffEntry)
+	}
+	c.llamaAuthBackoff[baseURL] = llamaAuthBackoffEntry{
+		failedKey: failedKey,
+		until:     now.Add(llamaAuthBackoffTTL),
+	}
+}
+
+func (c *Collector) clearLlamaAuthBackoff(baseURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.llamaAuthBackoff, baseURL)
+}
+
+func (c *Collector) fetchLlamaMetricsWithStatus(ctx context.Context, baseURL, apiKey string) (LlamaCounters, int, bool) {
+	body, status, ok := c.loopbackGetWithStatus(ctx, baseURL+"/metrics", apiKey, maxMetricsResponseSize)
+	if !ok {
+		return LlamaCounters{}, status, false
+	}
+	counters, parsed := ParseLlamaMetrics(string(body))
+	return counters, status, parsed
 }
 
 func (c *Collector) fetchLlamaSlots(ctx context.Context, baseURL, apiKey, modelID string) ([]wire.SystemTelemetrySlot, bool) {
-	body, ok := c.loopbackGet(ctx, baseURL+"/slots", apiKey, maxSlotsResponseSize)
+	slots, _, ok := c.fetchLlamaSlotsWithStatus(ctx, baseURL, apiKey, modelID)
+	return slots, ok
+}
+
+func (c *Collector) fetchLlamaSlotsWithStatus(ctx context.Context, baseURL, apiKey, modelID string) ([]wire.SystemTelemetrySlot, int, bool) {
+	body, status, ok := c.loopbackGetWithStatus(ctx, baseURL+"/slots", apiKey, maxSlotsResponseSize)
 	if !ok {
-		return nil, false
+		return nil, status, false
 	}
-	return ParseLlamaSlots(body, modelID)
+	slots, parsed := ParseLlamaSlots(body, modelID)
+	return slots, status, parsed
 }
 
 func (c *Collector) loopbackGet(ctx context.Context, rawURL, apiKey string, limit int64) ([]byte, bool) {
+	body, _, ok := c.loopbackGetWithStatus(ctx, rawURL, apiKey, limit)
+	return body, ok
+}
+
+func (c *Collector) loopbackGetWithStatus(ctx context.Context, rawURL, apiKey string, limit int64) ([]byte, int, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, loopbackHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, false
+		return nil, 0, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, false
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, resp.StatusCode, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || int64(len(body)) > limit {
-		return nil, false
+		return nil, resp.StatusCode, false
 	}
-	return body, true
+	return body, resp.StatusCode, true
 }
 
 func (c *Collector) modelCacheBytes(now time.Time) *uint64 {

@@ -198,28 +198,29 @@ function createHarness(options: {
 }
 
 describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () => {
-  it("proactively reroutes background calls, chains, and contextWindow to a ready non-Pi runtime when Pi local model is on standby", async () => {
+  it("proactively falls back real-time triage while waking healthy standby local Pi for offline batch calls and chains", async () => {
     const snap = makeSnapshot({});
     const h = createHarness({
       readyRuntimes: ["pi", "antigravity"],
       snapshot: () => snap,
     });
     try {
-      const windowTokens = await h.modelCall.contextWindow!({
+      // Real-time triage proactively falls back to a ready non-Pi runtime for low latency.
+      const triageWindowTokens = await h.modelCall.contextWindow!({
         placement: piPlacement,
-        workloadKind: "agent_memory",
+        workloadKind: "triage",
       });
-      expect(windowTokens).toBe(200_000);
+      expect(triageWindowTokens).toBe(200_000);
 
-      const structured = await h.modelCall.call({
-        kind: "memory",
-        key: "memory.facts:1",
+      const triage = await h.modelCall.call({
+        kind: "triage",
+        key: "triage:realtime:1",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
-        input: "Extract session facts",
-        schemaName: "facts",
+        input: "Pre-filter event",
+        schemaName: "triage",
         outputSchema: schema,
       });
-      expect(structured).toEqual({
+      expect(triage).toEqual({
         output: { ok: true },
         model: "gemini-2.5-pro",
       });
@@ -235,7 +236,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
           level: "info",
           event: "model_call.standby_fallback",
           fields: expect.objectContaining({
-            kind: "memory",
+            kind: "triage",
             from_runtime: "pi",
             to_runtime: "antigravity",
             trigger: "proactive",
@@ -243,7 +244,34 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         }),
       );
 
-      // Chain admission (used by wiki/memory pipelines) also acquires on the fallback runtime.
+      // Offline batch workloads (memory, agent_memory, wiki) stay on healthy standby Pi to wake on demand.
+      const batchWindowTokens = await h.modelCall.contextWindow!({
+        placement: piPlacement,
+        workloadKind: "agent_memory",
+      });
+      expect(batchWindowTokens).toBe(32_768);
+
+      const structured = await h.modelCall.call({
+        kind: "memory",
+        key: "memory.facts:1",
+        owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
+        input: "Extract session facts",
+        schemaName: "facts",
+        outputSchema: schema,
+      });
+      expect(structured).toEqual({
+        output: { ok: true },
+        model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+      });
+      expect(h.invokeModel).toHaveBeenLastCalledWith(
+        "computer-1",
+        expect.objectContaining({
+          runtimeType: "pi",
+          model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
+        }),
+      );
+
+      // Chain admission (used by wiki/memory pipelines) also stays on Pi when healthy standby is wakeable.
       await h.modelCall.chain(
         {
           kind: "wiki",
@@ -256,13 +284,13 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         },
       );
       expect(h.acquiredEndpoints).toEqual([
-        { computerId: "computer-1", runtimeType: "antigravity" },
+        { computerId: "computer-1", runtimeType: "pi" },
       ]);
       expect(h.invokeModel).toHaveBeenLastCalledWith(
         "computer-1",
         expect.objectContaining({
-          runtimeType: "antigravity",
-          model: "gemini-2.5-pro",
+          runtimeType: "pi",
+          model: "localmodels-lib-qwen/qwen3-8b:Q4_K_M",
         }),
       );
 
@@ -563,11 +591,11 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
       },
     });
     try {
-      // First two standby fallback calls hit claude and trip claude's background breaker.
+      // First two real-time standby fallback calls hit claude and trip claude's background breaker.
       for (const key of ["bg:1", "bg:2"]) {
         await expect(
           h.modelCall.text({
-            kind: "memory",
+            kind: "triage",
             key,
             owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
             input: key,
@@ -579,7 +607,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
 
       // Third call skips breaker-open claude and routes directly to healthy codex.
       const recovered = await h.modelCall.text({
-        kind: "memory",
+        kind: "triage",
         key: "bg:3",
         owner: { tenantId: "tenant-1", ownerActorId: "owner-alice" },
         input: "bg:3",
@@ -777,10 +805,13 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
           frame.type === "execute" && frame.kind === "model_invoke",
       );
 
-    const runBackground = async (key: string): Promise<ModelInvoke> => {
+    const runBackground = async (
+      key: string,
+      kind: "memory" | "triage" = "memory",
+    ): Promise<ModelInvoke> => {
       const before = sentModelInvokes().length;
       const pending = modelCall.text({
-        kind: "memory",
+        kind,
         key,
         owner: { tenantId: "tenant-acme", ownerActorId: "actor-alice" },
         input: `work:${key}`,
@@ -805,7 +836,7 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
     };
 
     try {
-      // 1. Local model idle with unset standby_policy -> routes to ready antigravity.
+      // 1a. Local model idle with unset standby_policy: real-time triage falls back to antigravity.
       await connection.receive({
         type: "runner.local_models",
         protocol_version: "2",
@@ -814,9 +845,14 @@ describe("RuntimeModelCall Issue #944 standby fallback routing and backoff", () 
         revision: 1,
         local_models: makeSnapshot({}),
       });
-      const cmdFallback = await runBackground("e2e-1");
+      const cmdFallback = await runBackground("e2e-1-triage", "triage");
       expect(cmdFallback.runtime_type).toBe("antigravity");
       expect(cmdFallback.model).toBe("gemini-2.5-pro");
+
+      // 1b. Offline batch (memory) on healthy standby Pi wakes local Pi on demand.
+      const cmdBatchWake = await runBackground("e2e-1-memory", "memory");
+      expect(cmdBatchWake.runtime_type).toBe("pi");
+      expect(cmdBatchWake.wake_local_model).toBe(true);
 
       // 2. Local model loads -> automatically returns to local Pi.
       await connection.receive({

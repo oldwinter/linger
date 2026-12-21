@@ -255,12 +255,12 @@ func (f fakeModelRouteLister) ListActiveSystemModelRouteOverrides(
 	return f.rows, f.err
 }
 
-func TestResolveLookAroundModelOverrideAndFallbacks(t *testing.T) {
+func TestResolveLookAroundRouteOverrideAndFallbacks(t *testing.T) {
 	t.Parallel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// Matching custom look_around route -> returns override.
-	override, ok := resolveLookAroundModelOverride(
+	// Matching custom look_around route (same runtime) -> returns model override.
+	override, ok := resolveLookAroundRouteOverride(
 		context.Background(),
 		fakeModelRouteLister{rows: []store.ListActiveSystemModelRouteOverridesRow{{
 			WorkloadKind:     string(httpapi.LookAround),
@@ -270,12 +270,32 @@ func TestResolveLookAroundModelOverrideAndFallbacks(t *testing.T) {
 		}}},
 		"ten_1", "owner_1", "comp_1", "codex", "gpt-5.4", logger,
 	)
-	if !ok || override != "gpt-5.4-mini" {
-		t.Fatalf("matching route = (%q, %v), want (gpt-5.4-mini, true)", override, ok)
+	if !ok || override.RuntimeOverride != "" || override.ModelOverride != "gpt-5.4-mini" {
+		t.Fatalf("matching route = (%+v, %v), want model=gpt-5.4-mini", override, ok)
+	}
+
+	// Heterogeneous custom look_around route on the same Computer (e.g. antigravity -> pi)
+	// passes ValidateLookAroundRuntime and returns runtime + model + effort override.
+	heterogeneous, ok := resolveLookAroundRouteOverride(
+		context.Background(),
+		fakeModelRouteLister{rows: []store.ListActiveSystemModelRouteOverridesRow{{
+			WorkloadKind:           string(httpapi.LookAround),
+			ComputerID:             "comp_1",
+			LocalRuntimeType:       "pi",
+			RuntimeModel:           "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m/Spark-X2.6-4B-Q4_K_M",
+			RuntimeReasoningEffort: "low",
+		}}},
+		"ten_1", "owner_1", "comp_1", "antigravity", "gemini-4-neon", logger,
+	)
+	if !ok ||
+		heterogeneous.RuntimeOverride != "pi" ||
+		heterogeneous.ModelOverride != "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m/Spark-X2.6-4B-Q4_K_M" ||
+		heterogeneous.ReasoningEffortOverride != "low" {
+		t.Fatalf("heterogeneous route = (%+v, %v), want pi + Spark + low", heterogeneous, ok)
 	}
 
 	// follow_another_me (no row for look_around) -> graceful fallback.
-	if got, ok := resolveLookAroundModelOverride(
+	if got, ok := resolveLookAroundRouteOverride(
 		context.Background(),
 		fakeModelRouteLister{rows: []store.ListActiveSystemModelRouteOverridesRow{{
 			WorkloadKind:     "room_title",
@@ -284,11 +304,11 @@ func TestResolveLookAroundModelOverrideAndFallbacks(t *testing.T) {
 			RuntimeModel:     "gpt-5.4-mini",
 		}}},
 		"ten_1", "owner_1", "comp_1", "codex", "gpt-5.4", logger,
-	); ok || got != "" {
-		t.Fatalf("follow_another_me = (%q, %v), want empty fallback", got, ok)
+	); ok || got != (lookAroundRouteOverride{}) {
+		t.Fatalf("follow_another_me = (%+v, %v), want empty fallback", got, ok)
 	}
 
-	// Unsupported runtime (gemini), computer mismatch, runtime mismatch, same model, and DB error all fall back cleanly.
+	// Unsupported runtime (gemini), computer mismatch, identical same-runtime model, and DB error all fall back cleanly.
 	cases := []struct {
 		name string
 		rows []store.ListActiveSystemModelRouteOverridesRow
@@ -307,13 +327,7 @@ func TestResolveLookAroundModelOverrideAndFallbacks(t *testing.T) {
 			}},
 		},
 		{
-			name: "runtime mismatch",
-			rows: []store.ListActiveSystemModelRouteOverridesRow{{
-				WorkloadKind: string(httpapi.LookAround), ComputerID: "comp_1", LocalRuntimeType: "claude", RuntimeModel: "claude-haiku-4-5",
-			}},
-		},
-		{
-			name: "identical to default model",
+			name: "identical to default model on same runtime",
 			rows: []store.ListActiveSystemModelRouteOverridesRow{{
 				WorkloadKind: string(httpapi.LookAround), ComputerID: "comp_1", LocalRuntimeType: "codex", RuntimeModel: "gpt-5.4",
 			}},
@@ -325,13 +339,13 @@ func TestResolveLookAroundModelOverrideAndFallbacks(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := resolveLookAroundModelOverride(
+			got, ok := resolveLookAroundRouteOverride(
 				context.Background(),
 				fakeModelRouteLister{rows: tc.rows, err: tc.err},
 				"ten_1", "owner_1", "comp_1", "codex", "gpt-5.4", logger,
 			)
-			if ok || got != "" {
-				t.Fatalf("%s: got (%q, %v), want graceful fallback", tc.name, got, ok)
+			if ok || got != (lookAroundRouteOverride{}) {
+				t.Fatalf("%s: got (%+v, %v), want graceful fallback", tc.name, got, ok)
 			}
 		})
 	}

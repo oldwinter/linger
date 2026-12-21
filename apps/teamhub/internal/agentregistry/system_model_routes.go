@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -158,6 +159,11 @@ func (s *Service) UpdateSystemModelRoute(
 			params.RuntimeModel = textValue(model)
 		}
 		params.RuntimeReasoningEffort = effort
+		temp, err := normalizeSystemModelTemperature(request.RuntimeTemperature)
+		if err != nil {
+			return httpapi.SystemModelRouteItem{}, err
+		}
+		params.RuntimeTemperature = temp
 	}
 
 	saved, err := s.queries.UpsertSystemModelRoute(ctx, params)
@@ -197,13 +203,20 @@ func (s *Service) ApplySystemModelRoutePreset(
 	if err != nil {
 		return httpapi.ApplySystemModelRoutePresetResponse{}, err
 	}
+	resetWorkloads, err := resolveResetWorkloads(request.ResetWorkloads, workloads)
+	if err != nil {
+		return httpapi.ApplySystemModelRoutePresetResponse{}, err
+	}
 
 	var (
-		mode             = string(httpapi.SystemModelRouteModeFollowAnotherMe)
-		targetComputerID pgtype.Text
-		targetRuntime    pgtype.Text
-		targetModel      pgtype.Text
-		targetEffort     pgtype.Text
+		mode                = string(httpapi.SystemModelRouteModeFollowAnotherMe)
+		targetComputerID    pgtype.Text
+		targetRuntime       pgtype.Text
+		targetModel         pgtype.Text
+		targetEffort        pgtype.Text
+		targetTemperature   pgtype.Float8
+		perWorkloadEfforts  map[httpapi.SystemWorkloadKind]pgtype.Text
+		resolvedComputerRaw []byte
 	)
 
 	if request.Preset == httpapi.TokenSaving {
@@ -229,6 +242,7 @@ func (s *Service) ApplySystemModelRoutePreset(
 				computer.Status == "removed" || computer.RemovedAt.Valid {
 				return httpapi.ApplySystemModelRoutePresetResponse{}, ErrSystemModelRouteComputerNotFound
 			}
+			resolvedComputerRaw = computer.RuntimeDiagnostics
 			var model string
 			if request.RuntimeModel != nil {
 				model = strings.TrimSpace(*request.RuntimeModel)
@@ -238,21 +252,38 @@ func (s *Service) ApplySystemModelRoutePreset(
 			}
 			var effort pgtype.Text
 			if request.RuntimeReasoningEffort != nil {
-				if !request.RuntimeReasoningEffort.Valid() {
-					return httpapi.ApplySystemModelRoutePresetResponse{}, ErrInvalidSystemModelRoute
-				}
-				requestedEffort := httpapi.AgentReasoningEffort(*request.RuntimeReasoningEffort)
-				if resolved := resolveRegistrationReasoningEffort(
+				resolvedEffort, effortErr := normalizeSystemModelEffort(
 					computer.RuntimeDiagnostics,
 					string(runtimeType),
 					model,
-					&requestedEffort,
-				); resolved != nil {
-					if normalized, ok := toSystemModelReasoningEffort(*resolved); ok {
-						effort = textValue(string(normalized))
+					*request.RuntimeReasoningEffort,
+				)
+				if effortErr != nil {
+					return httpapi.ApplySystemModelRoutePresetResponse{}, effortErr
+				}
+				effort = resolvedEffort
+			}
+			temp, tempErr := normalizeSystemModelTemperature(request.RuntimeTemperature)
+			if tempErr != nil {
+				return httpapi.ApplySystemModelRoutePresetResponse{}, tempErr
+			}
+			if request.WorkloadEfforts != nil && len(*request.WorkloadEfforts) > 0 {
+				perWorkloadEfforts = make(map[httpapi.SystemWorkloadKind]pgtype.Text, len(*request.WorkloadEfforts))
+				for rawKind, requestedEffort := range *request.WorkloadEfforts {
+					kind := httpapi.SystemWorkloadKind(rawKind)
+					if !kind.Valid() {
+						return httpapi.ApplySystemModelRoutePresetResponse{}, ErrInvalidSystemModelRoute
 					}
-				} else {
-					effort = textValue(string(*request.RuntimeReasoningEffort))
+					resolvedEffort, effortErr := normalizeSystemModelEffort(
+						resolvedComputerRaw,
+						string(runtimeType),
+						model,
+						requestedEffort,
+					)
+					if effortErr != nil {
+						return httpapi.ApplySystemModelRoutePresetResponse{}, effortErr
+					}
+					perWorkloadEfforts[kind] = resolvedEffort
 				}
 			}
 			mode = string(httpapi.SystemModelRouteModeCustom)
@@ -262,6 +293,7 @@ func (s *Service) ApplySystemModelRoutePreset(
 				targetModel = textValue(model)
 			}
 			targetEffort = effort
+			targetTemperature = temp
 		} else {
 			computers, err := s.queries.ListOwnedLocalComputers(ctx, store.ListOwnedLocalComputersParams{
 				TenantID:     tenantID,
@@ -282,12 +314,17 @@ func (s *Service) ApplySystemModelRoutePreset(
 					Routes:           routes,
 				}, nil
 			}
+			temp, tempErr := normalizeSystemModelTemperature(request.RuntimeTemperature)
+			if tempErr != nil {
+				return httpapi.ApplySystemModelRoutePresetResponse{}, tempErr
+			}
 			mode = string(httpapi.SystemModelRouteModeCustom)
 			targetComputerID = textValue(autoComputerID)
 			targetRuntime = textValue(string(autoRuntime))
 			if autoModel != "" {
 				targetModel = textValue(autoModel)
 			}
+			targetTemperature = temp
 		}
 	}
 
@@ -299,6 +336,10 @@ func (s *Service) ApplySystemModelRoutePreset(
 	txQueries := s.queries.WithTx(tx)
 
 	for _, kind := range workloads {
+		effortForKind := targetEffort
+		if specific, ok := perWorkloadEfforts[kind]; ok {
+			effortForKind = specific
+		}
 		if _, err := txQueries.UpsertSystemModelRoute(ctx, store.UpsertSystemModelRouteParams{
 			TenantID:               tenantID,
 			OwnerActorID:           human.ID,
@@ -307,7 +348,18 @@ func (s *Service) ApplySystemModelRoutePreset(
 			ComputerID:             targetComputerID,
 			LocalRuntimeType:       targetRuntime,
 			RuntimeModel:           targetModel,
-			RuntimeReasoningEffort: targetEffort,
+			RuntimeReasoningEffort: effortForKind,
+			RuntimeTemperature:     targetTemperature,
+		}); err != nil {
+			return httpapi.ApplySystemModelRoutePresetResponse{}, err
+		}
+	}
+	for _, kind := range resetWorkloads {
+		if _, err := txQueries.UpsertSystemModelRoute(ctx, store.UpsertSystemModelRouteParams{
+			TenantID:     tenantID,
+			OwnerActorID: human.ID,
+			WorkloadKind: string(kind),
+			Mode:         string(httpapi.SystemModelRouteModeFollowAnotherMe),
 		}); err != nil {
 			return httpapi.ApplySystemModelRoutePresetResponse{}, err
 		}
@@ -482,6 +534,14 @@ func projectSystemModelRouteItem(
 		if effort, ok := toSystemModelReasoningEffort(saved.RuntimeReasoningEffort); ok {
 			configured.RuntimeReasoningEffort = &effort
 		}
+		if saved.RuntimeTemperature.Valid &&
+			!math.IsNaN(saved.RuntimeTemperature.Float64) &&
+			!math.IsInf(saved.RuntimeTemperature.Float64, 0) &&
+			saved.RuntimeTemperature.Float64 >= 0 &&
+			saved.RuntimeTemperature.Float64 <= 2 {
+			temp := math.Round(saved.RuntimeTemperature.Float64*100) / 100
+			configured.RuntimeTemperature = &temp
+		}
 		item.Configured = &configured
 
 		if computer, ok := computersByID[saved.ComputerID]; ok {
@@ -490,6 +550,7 @@ func projectSystemModelRouteItem(
 				LocalRuntimeType:       configured.LocalRuntimeType,
 				RuntimeModel:           configured.RuntimeModel,
 				RuntimeReasoningEffort: configured.RuntimeReasoningEffort,
+				RuntimeTemperature:     configured.RuntimeTemperature,
 				Source:                 httpapi.SystemModelRouteSourceCustom,
 			}
 			if name := strings.TrimSpace(computer.DisplayName); name != "" {
@@ -532,6 +593,69 @@ func effectiveFromAnotherMe(
 func toSystemModelReasoningEffort(raw string) (httpapi.SystemModelReasoningEffort, bool) {
 	effort := httpapi.SystemModelReasoningEffort(strings.TrimSpace(raw))
 	return effort, effort.Valid()
+}
+
+func normalizeSystemModelEffort(
+	diagnostics []byte,
+	runtimeType, model string,
+	requested httpapi.SystemModelReasoningEffort,
+) (pgtype.Text, error) {
+	if !requested.Valid() {
+		return pgtype.Text{}, ErrInvalidSystemModelRoute
+	}
+	requestedEffort := httpapi.AgentReasoningEffort(requested)
+	if resolved := resolveRegistrationReasoningEffort(
+		diagnostics,
+		runtimeType,
+		model,
+		&requestedEffort,
+	); resolved != nil {
+		if normalized, ok := toSystemModelReasoningEffort(*resolved); ok {
+			return textValue(string(normalized)), nil
+		}
+	}
+	return textValue(string(requested)), nil
+}
+
+func normalizeSystemModelTemperature(value *float64) (pgtype.Float8, error) {
+	if value == nil {
+		return pgtype.Float8{}, nil
+	}
+	v := *value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 2 {
+		return pgtype.Float8{}, ErrInvalidSystemModelRoute
+	}
+	rounded := math.Round(v*100) / 100
+	return pgtype.Float8{Float64: rounded, Valid: true}, nil
+}
+
+func resolveResetWorkloads(
+	requested *[]httpapi.SystemWorkloadKind,
+	routed []httpapi.SystemWorkloadKind,
+) ([]httpapi.SystemWorkloadKind, error) {
+	if requested == nil || len(*requested) == 0 {
+		return nil, nil
+	}
+	routedSet := make(map[httpapi.SystemWorkloadKind]struct{}, len(routed))
+	for _, kind := range routed {
+		routedSet[kind] = struct{}{}
+	}
+	seen := make(map[httpapi.SystemWorkloadKind]struct{}, len(*requested))
+	out := make([]httpapi.SystemWorkloadKind, 0, len(*requested))
+	for _, kind := range *requested {
+		if !kind.Valid() {
+			return nil, ErrInvalidSystemModelRoute
+		}
+		if _, inRouted := routedSet[kind]; inRouted {
+			continue
+		}
+		if _, dup := seen[kind]; dup {
+			continue
+		}
+		seen[kind] = struct{}{}
+		out = append(out, kind)
+	}
+	return out, nil
 }
 
 func hasControlRunes(value string) bool {

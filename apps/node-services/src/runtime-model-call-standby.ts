@@ -6,13 +6,18 @@ import type {
   LocalModelsSnapshot,
   ModelInvoke,
 } from "@linger/wire-contracts/runner-gateway/types";
-import { isBackgroundModelCall, type ModelCallKind } from "./model-tasks.js";
+import {
+  isBackgroundModelCall,
+  isOfflineBatchModelCall,
+  type ModelCallKind,
+} from "./model-tasks.js";
 import type {
   LocalRuntimeType,
   SystemWorkloadKind,
 } from "./runtime-model-call-teamhub.js";
 import {
   isLocalPiModelOnStandby,
+  isLocalPiModelWakeableStandby,
   loadedLocalPiModels,
   localStandbyFingerprint,
   resolveStandbyPolicy,
@@ -477,6 +482,24 @@ export function resolveStandbyFallbackTarget<
   }
 
   if (options.localOnly) return undefined;
+
+  // Offline async batch work wakes a healthy standby local model on demand
+  // instead of silently spilling to cloud runtimes. Real-time triage, reactive
+  // recovery after a failed wake, and unhealthy/missing local models still fall
+  // back to ready non-Pi runtimes.
+  const isOfflineBatch =
+    options.kind !== undefined
+      ? isOfflineBatchModelCall(options.kind)
+      : options.workloadKind !== undefined &&
+        options.workloadKind !== "triage" &&
+        isBackgroundWorkloadKind(options.workloadKind);
+  if (
+    !options.reactive &&
+    isOfflineBatch &&
+    isLocalPiModelWakeableStandby(snapshot, targetModelRef)
+  ) {
+    return undefined;
+  }
 
   const readyCandidates: Array<{
     readonly runtimeType: LocalRuntimeType;

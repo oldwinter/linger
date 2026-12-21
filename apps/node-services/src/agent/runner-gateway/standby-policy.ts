@@ -4,7 +4,10 @@ import type {
   ModelInvoked,
 } from "@linger/wire-contracts/runner-gateway/types";
 import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";
-import { isBackgroundModelCall } from "../../model-tasks.js";
+import {
+  isBackgroundModelCall,
+  isOfflineBatchModelCall,
+} from "../../model-tasks.js";
 
 export type LocalModelStandbyPolicy = NonNullable<
   LocalModelsSnapshot["standby_policy"]
@@ -90,16 +93,65 @@ export function resolveStandbyPolicy(
 }
 
 /**
+ * Returns true when the addressed local Pi model (or at least one downloaded
+ * local model when unnamed/aliased) is in healthy wakeable standby (`idle` or
+ * `loading`, not `loaded`, `failed`, `absent`, or `downloading`).
+ */
+export function isLocalPiModelWakeableStandby(
+  snapshot: Partial<LocalModelsSnapshot> | undefined,
+  model?: string,
+): boolean {
+  if (!snapshot?.available || !Array.isArray(snapshot.models)) return false;
+  const normalized = model ? normalizeLocalPiModel(model) : "";
+  if (normalized && normalized !== "localmodels/localmodels-agent") {
+    const target = snapshot.models.find(
+      (entry) =>
+        entry.pi_model !== undefined &&
+        normalizeLocalPiModel(entry.pi_model) === normalized,
+    );
+    return (
+      target !== undefined &&
+      (target.state === "idle" || target.state === "loading")
+    );
+  }
+  if (snapshot.models.some((entry) => entry.state === "loaded")) {
+    return false;
+  }
+  return snapshot.models.some(
+    (entry) =>
+      Boolean(entry.pi_model) &&
+      (entry.state === "idle" || entry.state === "loading"),
+  );
+}
+
+/**
  * Decides whether a model invocation may wake a standby local model on demand.
- * Interactive work always wakes; background work wakes only when the cached
- * LocalModelsSnapshot.standby_policy is explicitly set to wake_on_demand.
+ * - Interactive work always wakes.
+ * - Explicit `wake_on_demand` wakes all background calls; `skip_when_standby`
+ *   never wakes background calls.
+ * - Under default `fallback_route`, real-time background work (`triage`) stays
+ *   non-waking so it immediately falls back for low latency, while offline
+ *   async batch work (`agent_memory`, `memory`, `wiki`, `profile`, `insight`)
+ *   wakes a healthy standby (`idle`/`loading`) local model on demand when no
+ *   other local model is already loaded.
  */
 export function shouldWakeLocalModel(
   kind: string,
-  snapshot?: Pick<LocalModelsSnapshot, "standby_policy">,
+  snapshot?: Partial<LocalModelsSnapshot>,
+  model?: string,
 ): boolean {
   if (!isBackgroundModelCall(kind)) return true;
-  return resolveStandbyPolicy(snapshot) === "wake_on_demand";
+  const policy = resolveStandbyPolicy(snapshot);
+  if (policy === "wake_on_demand") return true;
+  if (policy === "skip_when_standby") return false;
+  if (
+    isOfflineBatchModelCall(kind) &&
+    isLocalPiModelWakeableStandby(snapshot, model) &&
+    loadedLocalPiModels(snapshot).length === 0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -147,9 +199,9 @@ export function isLocalPiModelOnStandby(
  * Computer's snapshot, preserving snapshot order.
  */
 export function loadedLocalPiModels(
-  snapshot: LocalModelsSnapshot | undefined,
+  snapshot: Partial<LocalModelsSnapshot> | undefined,
 ): readonly string[] {
-  if (!snapshot?.available) return [];
+  if (!snapshot?.available || !Array.isArray(snapshot.models)) return [];
   const loaded: string[] = [];
   for (const entry of snapshot.models) {
     if (entry.state === "loaded" && entry.pi_model) {

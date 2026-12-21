@@ -47,6 +47,7 @@ export interface WorkloadRouteOverride {
   readonly runtimeType: LocalRuntimeType;
   readonly model?: string;
   readonly reasoningEffort?: WorkloadReasoningEffort;
+  readonly temperature?: number;
 }
 
 /** Where an Agent runs; the Daemon refuses a call for a locally stopped Agent. */
@@ -59,6 +60,8 @@ export interface ModelPlacement extends ModelOwner {
   readonly model?: string;
   /** Optional reasoning effort configured on a custom workload route. */
   readonly reasoningEffort?: WorkloadReasoningEffort;
+  /** Optional explicit sampling temperature configured on a custom workload route. */
+  readonly temperature?: number;
   /** The Another Me's own actor; TeamHub placements always carry it. */
   readonly agentActorId?: string;
   /** Optional per-workload routing overrides configured by the Human. */
@@ -295,11 +298,19 @@ function parseWorkloadOverrides(
     )
       ? raw.runtime_reasoning_effort
       : undefined;
+    const temperature =
+      typeof raw.runtime_temperature === "number" &&
+      Number.isFinite(raw.runtime_temperature) &&
+      raw.runtime_temperature >= 0 &&
+      raw.runtime_temperature <= 2
+        ? Math.round(raw.runtime_temperature * 100) / 100
+        : undefined;
     parsed[key as SystemWorkloadKind] = {
       computerId: raw.computer_id,
       runtimeType: raw.local_runtime_type,
       ...(model ? { model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(temperature !== undefined ? { temperature } : {}),
     };
     count += 1;
   }

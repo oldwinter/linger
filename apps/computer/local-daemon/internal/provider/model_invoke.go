@@ -162,6 +162,14 @@ type ModelInvokeRequest struct {
 	// PiReasoningBudgetTokens bounds automatic reasoning before the first
 	// streamed reply. Zero leaves the engine's own policy unchanged.
 	PiReasoningBudgetTokens int
+	// Temperature overrides the sampling temperature forwarded to Pi local
+	// models when non-nil (0.0 to 2.0).
+	Temperature *float64
+	// MaxTokens caps generated tokens forwarded to Pi local models when > 0.
+	MaxTokens int
+	// PiDisableThinking forces chat_template_kwargs.enable_thinking=false (and
+	// drops conflicting reasoning_effort) on local Pi enable_thinking models.
+	PiDisableThinking bool
 	// LocalEngine names the structured local serving engine ("polystrata",
 	// "omlx", "mlx", or "llama.cpp") resolved from the local model catalog for
 	// telemetry and cache-isolation hooks.

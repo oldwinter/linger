@@ -719,7 +719,7 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 		if scan.fromRuntimeIndex {
 			basis = EngineTelemetryBasisRuntimeIndex
 		}
-		raw = append(raw, buildEngineTelemetryTarget(
+		target := buildEngineTelemetryTarget(
 			rec.ID,
 			rec.Engine,
 			rec.Pool,
@@ -729,7 +729,13 @@ func resolveEngineTelemetryTargets(stateDir string) []engineTelemetryTarget {
 			rec.SlotsURL,
 			rec.MetricsURL,
 			rec.APIKeyFile,
-		))
+		)
+		if target.apiKey == "" && target.skipReason == "" && stateDir != "" {
+			if _, fallbackKey := lookupDeployAuth(stateDir, rec.ID, rec.BaseURL); fallbackKey != "" {
+				target.apiKey = fallbackKey
+			}
+		}
+		raw = append(raw, target)
 	}
 	if len(raw) > maxEngineTelemetryModels {
 		raw = raw[:maxEngineTelemetryModels]

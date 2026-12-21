@@ -27,9 +27,12 @@ const (
 	concurrencyProbeSchema     = "linger.local-models-concurrency-probes/v1"
 	concurrencyProbeFileName   = "concurrency-probes.json"
 	concurrencyProbeTempPrefix = ".concurrency-probes-"
-	// concurrencyProbeVersion invalidates cached v1 entries written by older
+	// concurrencyProbeVersion invalidates cached entries written by older
 	// probe logic without changing the file schema.
-	concurrencyProbeVersion = uint64(2)
+	// v3 calibrates the slowdown threshold for unified-memory prefill contention
+	// (1.6x slowdown / 1.85x deadline, lighter unified prompt) while still
+	// rejecting serialized ~2.0x single-slot engines as 1.
+	concurrencyProbeVersion = uint64(3)
 
 	maxProbedConcurrency     = uint64(2)
 	maxLocalModelConcurrency = uint64(64) // Runner Gateway LocalModel.concurrency
@@ -41,8 +44,8 @@ const (
 	defaultProbeReadinessTimeout      = 10 * time.Second
 	defaultProbeReadinessPollInterval = 200 * time.Millisecond
 	defaultProbeBaselineTimeout       = 30 * time.Second
-	defaultProbeMaxSlowdownRatio      = 1.3
-	defaultProbeDeadlineRatio         = 1.5
+	defaultProbeMaxSlowdownRatio      = 1.6
+	defaultProbeDeadlineRatio         = 1.85
 	defaultProbeMinOverheadMargin     = 100 * time.Millisecond
 	defaultProbeNoiseAllowance        = 10 * time.Millisecond
 	defaultProbePromptWords           = 450
@@ -1059,7 +1062,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			continue
 		}
 		promptWords := l.prober.cfg.promptWords
-		if unifiedBudget.Constrained24GB {
+		if unifiedBudget.Constrained24GB || model.Pool == "unified" {
 			promptWords = min(promptWords, unifiedLightProbePromptWords)
 		}
 		desired[model.ID] = pendingTarget{

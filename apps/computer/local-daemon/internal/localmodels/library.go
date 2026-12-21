@@ -1277,6 +1277,11 @@ func (l *Library) enrichLocalSpecsThinkingControl(ctx context.Context, specs []D
 			l.thinkingControls[key] = detected
 			l.mu.Unlock()
 			out[i].ThinkingControl = detected
+			if detected == piThinkingControlQwenChatTemplate &&
+				LocalModelSupportsEnableThinkingToggle(out[i].Model, out[i].Family, out[i].Name) &&
+				!specAllowsThinkingLevel(out[i].Efforts, "off") {
+				out[i].Efforts = append([]string{"none"}, out[i].Efforts...)
+			}
 		}
 	}
 	return out

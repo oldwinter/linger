@@ -1,10 +1,20 @@
-import { FlashIcon, RotateClockwiseIcon } from "@hugeicons/core-free-icons";
+import {
+  Alert02Icon,
+  FlashIcon,
+  RotateClockwiseIcon,
+} from "@hugeicons/core-free-icons";
+import {
+  resolveEffectiveTemperature,
+  resolveTieredPresetPlan,
+  type BackgroundPresetStrategy,
+} from "@linger/service-kit/local-model-sampling";
 import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import {
   runtimeLabels,
   type LocalComputer,
@@ -13,6 +23,7 @@ import type {
   TeamHubApplySystemModelRoutePresetRequest,
   TeamHubApplySystemModelRoutePresetResponse,
   TeamHubLocalRuntimeType,
+  TeamHubSystemModelReasoningEffort,
   TeamHubSystemModelRouteItem,
   TeamHubSystemWorkloadKind,
 } from "@/features/teamhub/teamhub-types";
@@ -24,6 +35,13 @@ import {
   TOKEN_SAVING_BACKGROUND_WORKLOADS,
 } from "./system-model-routes-queries";
 import {
+  formatEffortLabel,
+  formatParameterSizeLabel,
+  formatParameterTierBadge,
+  formatSamplingRationale,
+  formatTemperatureSummary,
+  formatTemperatureValue,
+  isLocalPiTarget,
   resolveRuntimeSelectOptions,
   RUNTIME_DEFAULT_SENTINEL,
   WORKLOAD_COPY,
@@ -87,8 +105,9 @@ export interface TokenSavingPresetCardProps {
 }
 
 /**
- * One-click control to route all 9 background workloads to a lower-cost cloud
- * or local (oMLX / Ollama / LM Studio) Runtime target, or reset to Another Me.
+ * Capability-tiered one-click preset card that routes background workloads to
+ * a local or lower-cost model with explicit per-model recommended temperature
+ * and thinking effort controls, or resets everything to follow Another Me.
  */
 export function TokenSavingPresetCard({
   computers,
@@ -98,12 +117,18 @@ export function TokenSavingPresetCard({
   pending,
 }: TokenSavingPresetCardProps) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const isSimple = Boolean(interfaceMode?.simple);
   const idPrefix = useId();
   const computerFieldId = `${idPrefix}-preset-computer`;
   const runtimeFieldId = `${idPrefix}-preset-runtime`;
   const modelFieldId = `${idPrefix}-preset-model`;
 
   const [customDraft, setCustomDraft] = useState<PresetDraft | null>(null);
+  const [strategyOverride, setStrategyOverride] = useState<{
+    readonly modelKey: string;
+    readonly strategy: BackgroundPresetStrategy;
+  } | null>(null);
   const [pendingAction, setPendingAction] = useState<"apply" | "reset" | null>(
     null,
   );
@@ -139,6 +164,49 @@ export function TokenSavingPresetCard({
   const hasSelectedModel =
     draft.model === RUNTIME_DEFAULT_SENTINEL ||
     discoveredModels.some((model) => model.id === draft.model);
+  const selectedModelMeta =
+    draft.model !== RUNTIME_DEFAULT_SENTINEL
+      ? discoveredModels.find((model) => model.id === draft.model)
+      : (discoveredModels.find((model) => model.is_default) ??
+        discoveredModels[0]);
+  const effectiveModelId =
+    draft.model !== RUNTIME_DEFAULT_SENTINEL
+      ? draft.model
+      : selectedModelMeta?.id;
+  const effectiveModelLabel =
+    selectedModelMeta?.label?.trim() ||
+    effectiveModelId ||
+    t(m.runtimeDefaultModel);
+  const localModelSelected = isLocalPiTarget(
+    draft.runtimeType,
+    effectiveModelId,
+    selectedModelMeta?.link,
+  );
+  const modelKey = `${draft.computerId}|${draft.runtimeType}|${effectiveModelId ?? ""}`;
+
+  const defaultPlan = resolveTieredPresetPlan({
+    allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
+    isLocalModel: localModelSelected,
+    modelId: effectiveModelId,
+    modelLabel: selectedModelMeta?.label,
+    strategy: "smart_tiered",
+  });
+  const activeStrategy: BackgroundPresetStrategy =
+    strategyOverride?.modelKey === modelKey
+      ? strategyOverride.strategy
+      : defaultPlan.recommendedStrategy;
+  const plan = resolveTieredPresetPlan({
+    allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
+    isLocalModel: localModelSelected,
+    modelId: effectiveModelId,
+    modelLabel: selectedModelMeta?.label,
+    strategy: activeStrategy,
+  });
+  const temperatureResolution = resolveEffectiveTemperature({
+    modelId: effectiveModelId,
+    modelLabel: selectedModelMeta?.label,
+    workloadKind: "triage",
+  });
 
   const routeByKind = new Map<
     TeamHubSystemWorkloadKind,
@@ -167,6 +235,19 @@ export function TokenSavingPresetCard({
           total: TOKEN_SAVING_BACKGROUND_WORKLOADS.length,
         })
       : t(m.presetBadgeFollowing);
+
+  const plannedLocalSet = new Set<TeamHubSystemWorkloadKind>(
+    plan.routedWorkloads as readonly TeamHubSystemWorkloadKind[],
+  );
+  const showTieredStrategyToggle = localModelSelected;
+  const sizeLabel = formatParameterSizeLabel(plan.profile) ?? "<=6B";
+  const smartDescription = isSimple
+    ? t(m.presetStrategySmartSimpleDesc)
+    : plan.profile.parameterTier === "small"
+      ? t(m.presetStrategySmartSmallDesc)
+      : plan.profile.parameterTier === "medium"
+        ? t(m.presetStrategySmartMediumDesc)
+        : t(m.presetStrategySmartLargeDesc);
 
   function handleComputerChange(nextComputerId: string) {
     const nextComputer = computers.find(
@@ -212,6 +293,22 @@ export function TokenSavingPresetCard({
     setFeedback(null);
     setPendingAction("apply");
     try {
+      const targetWorkloads = [
+        ...(plan.routedWorkloads as readonly TeamHubSystemWorkloadKind[]),
+      ];
+      const resetWorkloads = [
+        ...(plan.keptOnAnotherMeWorkloads as readonly TeamHubSystemWorkloadKind[]),
+      ];
+      const workloadEfforts: Record<string, TeamHubSystemModelReasoningEffort> =
+        {};
+      if (localModelSelected) {
+        for (const kind of targetWorkloads) {
+          const effort = plan.perWorkloadEffort[kind];
+          if (effort) {
+            workloadEfforts[kind] = effort;
+          }
+        }
+      }
       const response = await onApplyPreset({
         computer_id: draft.computerId,
         local_runtime_type: draft.runtimeType,
@@ -219,7 +316,13 @@ export function TokenSavingPresetCard({
         ...(draft.model !== RUNTIME_DEFAULT_SENTINEL
           ? { runtime_model: draft.model }
           : {}),
-        workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+        workloads: targetWorkloads,
+        ...(resetWorkloads.length > 0
+          ? { reset_workloads: resetWorkloads }
+          : {}),
+        ...(Object.keys(workloadEfforts).length > 0
+          ? { workload_efforts: workloadEfforts }
+          : {}),
       });
       const updatedCount = Array.isArray(response.updated_workloads)
         ? response.updated_workloads.length
@@ -239,12 +342,22 @@ export function TokenSavingPresetCard({
             t(m.runtimeDefaultModel),
             { includeComputer: true },
           ) ?? runtimeLabels[draft.runtimeType];
-        setFeedback({
-          text: t(m.presetAppliedNotice, {
-            count: updatedCount,
-            target: targetText,
-          }),
-        });
+        if (resetWorkloads.length > 0) {
+          setFeedback({
+            text: t(m.presetAppliedTieredNotice, {
+              kept: resetWorkloads.length,
+              routed: targetWorkloads.length,
+              target: targetText,
+            }),
+          });
+        } else {
+          setFeedback({
+            text: t(m.presetAppliedNotice, {
+              count: updatedCount,
+              target: targetText,
+            }),
+          });
+        }
       }
     } catch {
       setFeedback({ error: true, text: t(m.presetApplyFailed) });
@@ -290,12 +403,12 @@ export function TokenSavingPresetCard({
               className="text-sm font-medium text-foreground"
               id="token-saving-preset-heading"
             >
-              {t(m.presetHeading)}
+              {isSimple ? t(m.presetHeadingSimple) : t(m.presetHeading)}
             </h2>
             <StatusPill tone={badgeTone}>{badgeText}</StatusPill>
           </div>
           <p className="text-xs text-muted-foreground">
-            {t(m.presetDescription)}
+            {isSimple ? t(m.presetDescriptionSimple) : t(m.presetDescription)}
           </p>
         </div>
       </div>
@@ -352,7 +465,10 @@ export function TokenSavingPresetCard({
           </Select>
         </div>
 
-        <div className="flex min-w-0 flex-col gap-1.5">
+        <div
+          className="flex min-w-0 flex-col gap-1.5"
+          data-testid="preset-model-select"
+        >
           <label
             className="text-xs font-medium text-muted-foreground"
             htmlFor={modelFieldId}
@@ -384,11 +500,181 @@ export function TokenSavingPresetCard({
         </div>
       </div>
 
+      {/* Explicit per-model recommended temperature & thinking profile banner */}
+      <div
+        className="flex flex-col gap-1.5 rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2.5"
+        data-testid="preset-sampling-profile"
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill tone="neutral">
+            {formatParameterTierBadge(plan.profile, t)}
+          </StatusPill>
+          <StatusPill
+            tone={
+              temperatureResolution.source === "generic_default"
+                ? "neutral"
+                : "info"
+            }
+          >
+            {formatTemperatureSummary(temperatureResolution, t)}
+          </StatusPill>
+          {localModelSelected ? (
+            <span className="rounded-md bg-muted/65 px-2 py-0.5 text-[11px] text-muted-foreground">
+              {isSimple
+                ? t(m.effortLightSynthesisSummarySimple, {
+                    light: formatEffortLabel(
+                      plan.profile.recommendedEffortLight,
+                      t,
+                    ),
+                    synthesis: formatEffortLabel(
+                      plan.profile.recommendedEffortSynthesis,
+                      t,
+                    ),
+                  })
+                : t(m.effortLightSynthesisSummary, {
+                    light: formatEffortLabel(
+                      plan.profile.recommendedEffortLight,
+                      t,
+                    ),
+                    synthesis: formatEffortLabel(
+                      plan.profile.recommendedEffortSynthesis,
+                      t,
+                    ),
+                  })}
+            </span>
+          ) : null}
+        </div>
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          {isSimple
+            ? t(m.temperatureModelHintSimple, {
+                temp: formatTemperatureValue(
+                  temperatureResolution.recommendedTemperature,
+                ),
+              })
+            : t(m.temperatureModelHint, {
+                chatTemp: formatTemperatureValue(
+                  plan.profile.chatDefaultTemperature,
+                ),
+                model: effectiveModelLabel,
+                temp: formatTemperatureValue(
+                  temperatureResolution.recommendedTemperature,
+                ),
+              })}
+        </p>
+        {!isSimple ? (
+          <p className="text-[11px] leading-relaxed text-muted-foreground/90">
+            {formatSamplingRationale(plan.profile.rationaleCode, t)}
+          </p>
+        ) : null}
+      </div>
+
+      {showTieredStrategyToggle ? (
+        <div
+          className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+          data-testid="preset-strategy-selector"
+        >
+          <button
+            aria-pressed={activeStrategy === "smart_tiered"}
+            className={cn(
+              "flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              activeStrategy === "smart_tiered"
+                ? "border-foreground/45 bg-muted/45 text-foreground"
+                : "border-border/70 bg-card text-muted-foreground hover:border-border-hover hover:bg-muted/20",
+            )}
+            data-testid="preset-strategy-smart-tiered"
+            disabled={busy}
+            onClick={() =>
+              setStrategyOverride({ modelKey, strategy: "smart_tiered" })
+            }
+            type="button"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground">
+                {isSimple
+                  ? t(m.presetStrategySmartTitleSimple)
+                  : t(m.presetStrategySmartTitle)}
+              </span>
+              {plan.recommendedStrategy === "smart_tiered" ? (
+                <StatusPill tone="success">
+                  {t(m.presetRecommendedBadge)}
+                </StatusPill>
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {smartDescription}
+            </p>
+          </button>
+
+          <button
+            aria-pressed={activeStrategy === "all_local"}
+            className={cn(
+              "flex flex-col items-start gap-1.5 rounded-xl border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              activeStrategy === "all_local"
+                ? "border-foreground/45 bg-muted/45 text-foreground"
+                : "border-border/70 bg-card text-muted-foreground hover:border-border-hover hover:bg-muted/20",
+            )}
+            data-testid="preset-strategy-all-local"
+            disabled={busy}
+            onClick={() =>
+              setStrategyOverride({ modelKey, strategy: "all_local" })
+            }
+            type="button"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-foreground">
+                {isSimple
+                  ? t(m.presetStrategyAllTitleSimple)
+                  : t(m.presetStrategyAllTitle)}
+              </span>
+              {plan.recommendedStrategy === "all_local" ? (
+                <StatusPill tone="success">
+                  {t(m.presetRecommendedBadge)}
+                </StatusPill>
+              ) : null}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {isSimple
+                ? t(m.presetStrategyAllSimpleDesc)
+                : t(m.presetStrategyAllDesc)}
+            </p>
+          </button>
+        </div>
+      ) : null}
+
+      {plan.showSmallModelAllLocalWarning ? (
+        <div
+          className="flex items-start gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3 py-2 text-xs leading-relaxed text-foreground"
+          data-testid="preset-small-model-warning"
+          role="note"
+        >
+          <Icon
+            className="mt-0.5 shrink-0 text-warning-foreground"
+            icon={Alert02Icon}
+            size={14}
+          />
+          <span>
+            {isSimple
+              ? t(m.presetSmallModelAllWarningSimple, { size: sizeLabel })
+              : t(m.presetSmallModelAllWarning, {
+                  size: sizeLabel,
+                  temp: formatTemperatureValue(
+                    temperatureResolution.recommendedTemperature,
+                  ),
+                })}
+          </span>
+        </div>
+      ) : null}
+
       <div className="flex flex-col gap-2 border-t border-border/60 pt-3">
         <span className="text-[11px] font-medium text-muted-foreground">
-          {t(m.presetWorkloadsLabel, {
-            count: TOKEN_SAVING_BACKGROUND_WORKLOADS.length,
-          })}
+          {plan.keptOnAnotherMeWorkloads.length > 0
+            ? t(m.presetWorkloadsLabel, {
+                kept: plan.keptOnAnotherMeWorkloads.length,
+                routed: plan.routedWorkloads.length,
+              })
+            : t(m.presetWorkloadsAllLabel, {
+                count: TOKEN_SAVING_BACKGROUND_WORKLOADS.length,
+              })}
         </span>
         <ul
           className="flex flex-wrap gap-1.5"
@@ -396,14 +682,17 @@ export function TokenSavingPresetCard({
         >
           {TOKEN_SAVING_BACKGROUND_WORKLOADS.map((kind) => {
             const routed = routeByKind.get(kind)?.mode === "custom";
+            const plannedLocal = plannedLocalSet.has(kind);
+            const plannedEffort = plan.perWorkloadEffort[kind];
             return (
               <li
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px]",
-                  routed
+                  plannedLocal
                     ? "border-border-hover bg-muted/60 text-foreground"
-                    : "border-border/70 bg-muted/25 text-muted-foreground",
+                    : "border-border/60 bg-muted/20 text-muted-foreground",
                 )}
+                data-planned-local={plannedLocal ? "true" : "false"}
                 data-preset-workload={kind}
                 data-routed={routed ? "true" : "false"}
                 key={kind}
@@ -412,10 +701,24 @@ export function TokenSavingPresetCard({
                   aria-hidden="true"
                   className={cn(
                     "inline-block size-1.5 shrink-0 rounded-full",
-                    routed ? "bg-telemetry-ok" : "bg-muted-foreground/45",
+                    routed
+                      ? "bg-telemetry-ok"
+                      : plannedLocal
+                        ? "bg-foreground/50"
+                        : "bg-muted-foreground/35",
                   )}
                 />
                 <span>{t(WORKLOAD_COPY[kind].title)}</span>
+                {localModelSelected ? (
+                  <span className="text-[10px] text-muted-foreground">
+                    ·{" "}
+                    {plannedLocal
+                      ? t(m.presetWorkloadTagLocal, {
+                          effort: formatEffortLabel(plannedEffort, t),
+                        })
+                      : t(m.presetWorkloadTagAnotherMe)}
+                  </span>
+                ) : null}
               </li>
             );
           })}
@@ -440,9 +743,14 @@ export function TokenSavingPresetCard({
             <Icon icon={FlashIcon} size={13} />
           )}
           <span>
-            {t(m.presetApplyAction, {
-              count: TOKEN_SAVING_BACKGROUND_WORKLOADS.length,
-            })}
+            {plan.keptOnAnotherMeWorkloads.length > 0
+              ? t(m.presetApplySmartAction, {
+                  kept: plan.keptOnAnotherMeWorkloads.length,
+                  routed: plan.routedWorkloads.length,
+                })
+              : t(m.presetApplyAction, {
+                  count: plan.routedWorkloads.length,
+                })}
           </span>
         </Button>
         <Button

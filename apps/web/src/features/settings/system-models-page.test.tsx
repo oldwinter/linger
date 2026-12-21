@@ -10,6 +10,7 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setThemePreference } from "@/app/theme";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubApplySystemModelRoutePresetRequest,
@@ -279,6 +280,7 @@ function renderSystemModelsPage(
     ) => unknown;
     readonly onReferenceModel?: (modelId: string) => unknown;
     readonly routes?: TeamHubSystemModelRouteList;
+    readonly simple?: boolean;
   },
 ) {
   const runtime = createTestTeamHubRuntime();
@@ -338,10 +340,23 @@ function renderSystemModelsPage(
     ],
     { initialEntries: ["/t/tenant-northstar/settings/system-models"] },
   );
+  const content = options?.simple ? (
+    <InterfaceContext.Provider
+      value={
+        {
+          simple: true,
+        } as unknown as NonNullable<React.ContextType<typeof InterfaceContext>>
+      }
+    >
+      <RouterProvider router={router} />
+    </InterfaceContext.Provider>
+  ) : (
+    <RouterProvider router={router} />
+  );
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <RouterProvider router={router} />
+        {content}
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
@@ -886,25 +901,52 @@ describe("SystemModelsPage", () => {
     );
     expect(resetBtn).toBeDisabled();
 
-    // Apply preset -> POST /system-model-routes/preset with local Pi oMLX target.
+    // Apply default Smart Tiered preset for 8B local model -> 6 local + 3 reset to Another Me.
+    expect(
+      within(presetCard).getByText("Temp 0.4 (Qwen3 / Qwen4 recommended)"),
+    ).toBeVisible();
     fireEvent.click(
       within(presetCard).getByTestId("apply-token-saving-preset-btn"),
     );
 
     expect(
       await within(presetCard).findByText(
+        /Applied smart tiered preset: 6 local \(Mac Studio · Pi · localmodels\/qwen3-8b-omlx\), 3 kept on Another Me\./u,
+      ),
+    ).toBeVisible();
+    expect(presetSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        computer_id: "comp_studio",
+        local_runtime_type: "pi",
+        preset: "token_saving",
+        reset_workloads: ["wiki", "wiki_lint", "look_around"],
+        runtime_model: "localmodels/qwen3-8b-omlx",
+        workloads: [
+          "triage",
+          "approval",
+          "agent_memory",
+          "memory",
+          "profile_insight",
+          "routine_default",
+        ],
+      }),
+    );
+    expect(within(presetCard).getByText("6/9 routed")).toBeVisible();
+    expect(resetBtn).toBeEnabled();
+
+    // Switch strategy to All Local (all 9 tasks) and apply -> all 9 routed.
+    fireEvent.click(
+      within(presetCard).getByTestId("preset-strategy-all-local"),
+    );
+    fireEvent.click(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    );
+    expect(
+      await within(presetCard).findByText(
         /Routed 9 background workloads to Mac Studio · Pi · localmodels\/qwen3-8b-omlx\./u,
       ),
     ).toBeVisible();
-    expect(presetSpy).toHaveBeenCalledWith({
-      computer_id: "comp_studio",
-      local_runtime_type: "pi",
-      preset: "token_saving",
-      runtime_model: "localmodels/qwen3-8b-omlx",
-      workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
-    });
     expect(within(presetCard).getByText("Preset active")).toBeVisible();
-    expect(resetBtn).toBeEnabled();
 
     // Switch to a low-cost cloud model (Codex + GPT-5.4 Mini), simulate error first, then succeed.
     await selectOption("Runtime for token-saving preset", "Codex");
@@ -1103,5 +1145,231 @@ describe("SystemModelsPage", () => {
       ).toBeVisible(),
     );
     expect(putSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates explicit per-model recommended temperature live, warns on <=6B All Local, saves custom temperature overrides, and adapts to Simple mode", async () => {
+    const computersWithFamilies: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  id: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                  is_default: true,
+                  label: "Spark-X2.6 4B (Q4_K_M)",
+                },
+                {
+                  id: "localmodels-lib-qwen/Qwen3.5-9B-Q4_K_M",
+                  label: "Qwen3.5 9B (Q4_K_M)",
+                },
+                {
+                  id: "localmodels-lib-deepseek/DeepSeek-R1-Distill-14B",
+                  label: "DeepSeek-R1 Distill 14B",
+                },
+                {
+                  id: "localmodels-lib-custom/MyCustomLocal",
+                  label: "MyCustomLocal",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+            ...computersFixture.items[0]!.runtimes,
+          ],
+        },
+      ],
+    };
+
+    const putSpy = vi.fn(
+      (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
+        configured:
+          body.mode === "custom"
+            ? {
+                computer_id: body.computer_id!,
+                local_runtime_type: body.local_runtime_type!,
+                ...(body.runtime_model
+                  ? { runtime_model: body.runtime_model }
+                  : {}),
+                ...(body.runtime_reasoning_effort
+                  ? { runtime_reasoning_effort: body.runtime_reasoning_effort }
+                  : {}),
+                ...(body.runtime_temperature !== undefined
+                  ? { runtime_temperature: body.runtime_temperature }
+                  : {}),
+              }
+            : undefined,
+        effective: {
+          computer_id: body.computer_id ?? "comp_studio",
+          computer_name: "Mac Studio",
+          local_runtime_type: body.local_runtime_type ?? "antigravity",
+          ...(body.runtime_model ? { runtime_model: body.runtime_model } : {}),
+          ...(body.runtime_reasoning_effort
+            ? { runtime_reasoning_effort: body.runtime_reasoning_effort }
+            : {}),
+          ...(body.runtime_temperature !== undefined
+            ? { runtime_temperature: body.runtime_temperature }
+            : {}),
+          source: body.mode === "custom" ? "custom" : "another_me",
+        },
+        mode: body.mode,
+        updated_at: "2026-12-22T01:00:00Z",
+        workload_kind: workloadKind,
+      }),
+    );
+
+    const baseRoutes = allTenRoutesFixture();
+    const routesWithSparkTriage: TeamHubSystemModelRouteList = {
+      ...baseRoutes,
+      items: baseRoutes.items.map((item) =>
+        item.workload_kind === "triage"
+          ? {
+              ...item,
+              configured: {
+                computer_id: "comp_studio",
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                runtime_reasoning_effort: "none",
+              },
+              effective: {
+                computer_id: "comp_studio",
+                computer_name: "Mac Studio",
+                local_runtime_type: "pi",
+                runtime_model: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                runtime_reasoning_effort: "none",
+                source: "custom",
+              },
+              mode: "custom",
+            }
+          : item,
+      ),
+    };
+
+    renderSystemModelsPage(putSpy, {
+      computers: computersWithFamilies,
+      routes: routesWithSparkTriage,
+    });
+
+    const presetCard = await screen.findByRole("region", {
+      name: "Token-saving preset",
+    });
+
+    // Spark-X2.6 4B defaults to Smart Tiered (3 local, 6 Another Me) and Temp 0.2.
+    expect(
+      within(presetCard).getByText("Temp 0.2 (Spark-X2.6 recommended)"),
+    ).toBeVisible();
+    expect(
+      within(presetCard).getByText(/Different local models work best/u),
+    ).toBeVisible();
+    expect(
+      within(presetCard).getByTestId("preset-strategy-smart-tiered"),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(presetCard).queryByTestId("preset-small-model-warning"),
+    ).toBeNull();
+
+    // Selecting All Local on <=6B Spark-X2.6 surfaces the gentle compact-model warning.
+    fireEvent.click(
+      within(presetCard).getByTestId("preset-strategy-all-local"),
+    );
+    expect(
+      within(presetCard).getByTestId("preset-small-model-warning"),
+    ).toBeVisible();
+
+    // Switching models updates recommended temperature live across model families.
+    await selectOption(
+      "Target model for token-saving preset",
+      "Qwen3.5 9B (Q4_K_M)",
+    );
+    expect(
+      within(presetCard).getByText("Temp 0.4 (Qwen3 / Qwen4 recommended)"),
+    ).toBeVisible();
+
+    await selectOption(
+      "Target model for token-saving preset",
+      "DeepSeek-R1 Distill 14B",
+    );
+    expect(
+      within(presetCard).getByText("Temp 0.5 (DeepSeek-R1 recommended)"),
+    ).toBeVisible();
+
+    await selectOption("Target model for token-saving preset", "MyCustomLocal");
+    expect(
+      within(presetCard).getByText("Temp 0.3 (General default)"),
+    ).toBeVisible();
+
+    // Per-workload temperature editor: override temperature, save, then reset to recommended.
+    const triageCard = screen
+      .getByRole("region", { name: "System & background workers" })
+      .querySelector('[data-workload-kind="triage"]') as HTMLElement;
+    expect(
+      within(triageCard).getByText("Temp 0.2 (Spark-X2.6 recommended)"),
+    ).toBeVisible();
+    expect(within(triageCard).getByText("Thinking: Off")).toBeVisible();
+
+    const tempInput = within(triageCard).getByTestId(
+      "workload-temperature-input",
+    );
+    fireEvent.change(tempInput, { target: { value: "0.45" } });
+    expect(
+      within(triageCard).getByTestId("workload-temperature-reset"),
+    ).toBeVisible();
+
+    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(putSpy).toHaveBeenCalledWith(
+        "triage",
+        expect.objectContaining({
+          mode: "custom",
+          runtime_temperature: 0.45,
+        }),
+      ),
+    );
+    expect(
+      await within(triageCard).findByText("Temp 0.45 (Custom)"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(triageCard).getByTestId("workload-temperature-reset"),
+    );
+    fireEvent.click(within(triageCard).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(2));
+    expect(putSpy.mock.calls[1]![1]).not.toHaveProperty("runtime_temperature");
+  });
+
+  it("renders plain-human labels for temperature and tiered preset in Simple mode", async () => {
+    const computersWithSpark: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  id: "localmodels-lib-spark/Spark-X2.6-4B-Q4_K_M",
+                  is_default: true,
+                  label: "Spark-X2.6 4B (Q4_K_M)",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+            ...computersFixture.items[0]!.runtimes,
+          ],
+        },
+      ],
+    };
+    renderSystemModelsPage(undefined, {
+      computers: computersWithSpark,
+      routes: allTenRoutesFixture(),
+      simple: true,
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Smart local model preset" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Each local model works best at a slightly different/u),
+    ).toBeVisible();
   });
 });

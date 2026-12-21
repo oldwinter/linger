@@ -1,15 +1,157 @@
 import {
+  type BackgroundReasoningEffort,
+  type EffectiveTemperatureResolution,
+  type ModelSamplingProfile,
+  type SamplingRationaleCode,
+} from "@linger/service-kit/local-model-sampling";
+import { managedPiModelSource } from "@linger/service-kit/local-pi-model";
+import {
   runtimeLabels,
   type LocalComputer,
 } from "@/features/rooms/members/agent-move-target";
 import type {
   TeamHubLocalRuntimeType,
+  TeamHubSystemModelReasoningEffort,
   TeamHubSystemWorkloadKind,
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
 import { systemModelsMessages as m } from "./system-models.messages";
+
+export function formatTemperatureValue(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return Number.isInteger(rounded) ? rounded.toFixed(1) : String(rounded);
+}
+
+export function isLocalPiTarget(
+  runtimeType: TeamHubLocalRuntimeType | undefined,
+  modelId: string | undefined,
+  modelLink?: string,
+): boolean {
+  if (runtimeType !== "pi") return false;
+  if (modelLink === "subscription") return false;
+  const trimmed = modelId?.trim() ?? "";
+  if (!trimmed || trimmed === RUNTIME_DEFAULT_SENTINEL) return true;
+  const source = managedPiModelSource(trimmed);
+  if (source === "byok") return false;
+  if (source === "local") return true;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith("localmodels-library/") ||
+    lower.startsWith("localmodels/") ||
+    lower.startsWith("local/") ||
+    lower.includes("omlx") ||
+    lower.includes("ollama") ||
+    lower.includes("q4_") ||
+    lower.includes("q8_") ||
+    lower.includes("gguf")
+  );
+}
+
+export function formatEffortLabel(
+  effort:
+    | BackgroundReasoningEffort
+    | TeamHubSystemModelReasoningEffort
+    | undefined,
+  t: Translate,
+): string {
+  switch (effort) {
+    case "none":
+      return t(m.effortNone);
+    case "low":
+      return t(m.effortLow);
+    case "medium":
+      return t(m.effortMedium);
+    case "high":
+      return t(m.effortHigh);
+    default:
+      return t(m.taskDefaultEffort);
+  }
+}
+
+export function formatTemperatureSummary(
+  resolution: EffectiveTemperatureResolution,
+  t: Translate,
+): string {
+  const temp = formatTemperatureValue(resolution.temperature);
+  if (resolution.source === "custom") {
+    return t(m.temperatureSummaryCustom, { temp });
+  }
+  if (resolution.source === "generic_default") {
+    return t(m.temperatureSummaryGeneric, { temp });
+  }
+  return t(m.temperatureSummaryRecommended, {
+    family: resolution.profile.familyLabel,
+    temp,
+  });
+}
+
+export function formatTemperatureSourceBadge(
+  resolution: EffectiveTemperatureResolution,
+  t: Translate,
+): string {
+  if (resolution.source === "custom") {
+    return t(m.temperatureBadgeCustom);
+  }
+  if (resolution.source === "generic_default") {
+    return t(m.temperatureBadgeGeneric);
+  }
+  return t(m.temperatureBadgeRecommended, {
+    family: resolution.profile.familyLabel,
+  });
+}
+
+export function formatSamplingRationale(
+  code: SamplingRationaleCode,
+  t: Translate,
+): string {
+  switch (code) {
+    case "spark_structured_low":
+      return t(m.temperatureRationaleSpark);
+    case "qwen_anti_collapse":
+      return t(m.temperatureRationaleQwen);
+    case "deepseek_anti_collapse":
+      return t(m.temperatureRationaleDeepSeek);
+    case "gemma_structured_low":
+      return t(m.temperatureRationaleGemma);
+    case "instruct_deterministic":
+      return t(m.temperatureRationaleInstruct);
+    case "lfm_low_temp":
+      return t(m.temperatureRationaleLfm);
+    case "thinking_balanced":
+      return t(m.temperatureRationaleThinkingBalanced);
+    default:
+      return t(m.temperatureRationaleGeneric);
+  }
+}
+
+export function formatParameterSizeLabel(
+  profile: ModelSamplingProfile,
+): string | undefined {
+  if (profile.parameterBillions === undefined) return undefined;
+  const rounded = Math.round(profile.parameterBillions * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded}B`;
+}
+
+export function formatParameterTierBadge(
+  profile: ModelSamplingProfile,
+  t: Translate,
+): string {
+  const size = formatParameterSizeLabel(profile);
+  if (size) {
+    if (profile.parameterTier === "small") {
+      return t(m.tierSmallBadge, { size });
+    }
+    if (profile.parameterTier === "medium") {
+      return t(m.tierMediumBadge, { size });
+    }
+    if (profile.parameterTier === "large") {
+      return t(m.tierLargeBadge, { size });
+    }
+  }
+  return t(m.tierUnknownBadge);
+}
 
 export const RUNTIME_DEFAULT_SENTINEL = "__runtime_default__";
 

@@ -7523,6 +7523,9 @@ type SystemModelRouteOverride struct {
 	LocalRuntimeType       LocalRuntimeType            `json:"local_runtime_type"`
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+
+	// RuntimeTemperature Optional explicit sampling temperature override in [0.0, 2.0]. Omitted/null follows the selected model family's recommended background temperature.
+	RuntimeTemperature *float64 `json:"runtime_temperature,omitempty"`
 }
 
 // TaskAttemptPolicyV1 defines model for TaskAttemptPolicyV1.

@@ -4,6 +4,9 @@ const {
   schema,
   messages,
   reasoning_budget_tokens: budget,
+  temperature,
+  max_tokens: maxTokens,
+  disable_thinking: disableThinking,
 } = JSON.parse(
   readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
 );
@@ -22,18 +25,41 @@ export default function registerStructuredOutputExtension(pi) {
     if (!event?.payload || typeof event.payload !== "object") {
       return undefined;
     }
-    return {
+    const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
       ...(budget ? { reasoning_budget_tokens: budget } : {}),
-      response_format: {
+      ...(typeof temperature === "number" && Number.isFinite(temperature)
+        ? { temperature }
+        : {}),
+      ...(typeof maxTokens === "number" && maxTokens > 0
+        ? { max_tokens: maxTokens }
+        : {}),
+    };
+    if (disableThinking === true) {
+      const existingKwargs =
+        nextPayload.chat_template_kwargs &&
+        typeof nextPayload.chat_template_kwargs === "object" &&
+        !Array.isArray(nextPayload.chat_template_kwargs)
+          ? nextPayload.chat_template_kwargs
+          : {};
+      nextPayload.chat_template_kwargs = {
+        ...existingKwargs,
+        enable_thinking: false,
+      };
+      nextPayload.enable_thinking = false;
+      delete nextPayload.reasoning_effort;
+    }
+    if (schema && typeof schema === "object") {
+      nextPayload.response_format = {
         type: "json_schema",
         json_schema: {
           name: "structured_output",
           strict: true,
           schema,
         },
-      },
-    };
+      };
+    }
+    return nextPayload;
   });
 }

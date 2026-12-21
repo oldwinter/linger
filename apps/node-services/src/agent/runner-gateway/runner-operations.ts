@@ -19,6 +19,7 @@ import {
   LocalComputerOfflineError,
   resolveOperationModel,
 } from "./local-computer-management.js";
+import { runtimeRegistrationId } from "./local-computer-registry.js";
 import {
   resolveQueueEndpoint,
   sameModelEndpoint,
@@ -217,17 +218,23 @@ export class RunnerOperations {
       const runtimeCatalog = this.owners
         .preparation()
         .runtimeModelsForComputer(target.runnerId);
+      const effectiveQueueRuntimeType =
+        target.runtimeOverride ?? target.request.runtime.type;
       const queuedOverrideModel = target.modelOverride
         ? findRuntimeModelOverride(
             runtimeCatalog,
-            target.request.runtime.type,
+            effectiveQueueRuntimeType,
             target.modelOverride,
           )
         : undefined;
       const endpoint = resolveQueueEndpoint(
         target.runnerId,
-        target.request.runtime.type,
-        queuedOverrideModel?.id ?? target.request.runtime.model,
+        effectiveQueueRuntimeType,
+        queuedOverrideModel?.id ??
+          (target.runtimeOverride &&
+          target.runtimeOverride !== target.request.runtime.type
+            ? undefined
+            : target.request.runtime.model),
         runtimeCatalog,
       );
       const lease = await this.owners.queue().acquire(
@@ -362,7 +369,87 @@ export class RunnerOperations {
       model,
     );
     let resolvedTarget = baseResolvedTarget;
-    if (target.modelOverride && target.modelOverride.trim().length > 0) {
+    let effectiveRegistrationId = desiredRunner.registrationId;
+    const connection = this.owners
+      .connections()
+      .getConnection(resolvedTarget.runnerId);
+    if (!isServingConnection(connection)) {
+      throw new RunnerGatewayError(
+        `Runner "${resolvedTarget.runnerId}" is not ready`,
+      );
+    }
+    const ownerActorId = resolvedTarget.ownerActorId;
+    if (!ownerActorId) {
+      throw new RunnerGatewayError("Operation target lacks the Computer owner");
+    }
+    const overrideRuntime = target.runtimeOverride;
+    if (
+      overrideRuntime !== undefined &&
+      overrideRuntime !== target.request.runtime.type
+    ) {
+      const runtimeCatalog = this.owners
+        .preparation()
+        .runtimeModelsForComputer(target.runnerId);
+      const overrideReady = connection.hello.runtime_diagnostics.some(
+        ({ type, status }) => type === overrideRuntime && status === "ready",
+      );
+      const overrideModel = target.modelOverride?.trim()
+        ? findRuntimeModelOverride(
+            runtimeCatalog,
+            overrideRuntime,
+            target.modelOverride,
+          )
+        : (runtimeCatalog[overrideRuntime]?.find((entry) => entry.isDefault) ??
+          runtimeCatalog[overrideRuntime]?.[0]);
+      if (overrideReady && overrideModel) {
+        const overriddenRuntimeTarget: RunnerOperationTarget = {
+          ...target,
+          request: {
+            ...target.request,
+            runtime: {
+              type: overrideRuntime,
+              model: overrideModel.id,
+              ...(target.reasoningEffortOverride
+                ? { reasoning_effort: target.reasoningEffortOverride }
+                : {}),
+            },
+            session: overrideRuntime === "codex" ? { threadId: "" } : {},
+          },
+        };
+        resolvedTarget = resolveOperationModel(
+          overriddenRuntimeTarget,
+          overrideModel,
+        );
+        effectiveRegistrationId = runtimeRegistrationId(
+          {
+            tenantId: resolvedTarget.tenantId,
+            ownerActorId,
+          },
+          overrideRuntime,
+        );
+        logAgentEvent("info", "runner.operation.runtime_override_applied", {
+          runnerId: target.runnerId,
+          agentId: target.agentId,
+          runId: target.request.run_context.execution_run_ref,
+          primaryRuntimeType: target.request.runtime.type,
+          overrideRuntimeType: overrideRuntime,
+          requestedModelOverride: target.modelOverride ?? null,
+          resolvedModel:
+            resolvedTarget.request.runtime.model ?? overrideModel.id,
+        });
+      } else {
+        logAgentEvent("warn", "runner.operation.runtime_override_unavailable", {
+          runnerId: target.runnerId,
+          agentId: target.agentId,
+          runId: target.request.run_context.execution_run_ref,
+          primaryRuntimeType: target.request.runtime.type,
+          overrideRuntimeType: overrideRuntime,
+          overrideReady,
+          requestedModelOverride: target.modelOverride ?? null,
+          fallbackModel: baseResolvedTarget.request.runtime.model,
+        });
+      }
+    } else if (target.modelOverride && target.modelOverride.trim().length > 0) {
       const runtimeCatalog = this.owners
         .preparation()
         .runtimeModelsForComputer(target.runnerId);
@@ -372,7 +459,19 @@ export class RunnerOperations {
         target.modelOverride,
       );
       if (overrideModel) {
-        resolvedTarget = resolveOperationModel(target, overrideModel);
+        const modelTarget = target.reasoningEffortOverride
+          ? {
+              ...target,
+              request: {
+                ...target.request,
+                runtime: {
+                  ...target.request.runtime,
+                  reasoning_effort: target.reasoningEffortOverride,
+                },
+              },
+            }
+          : target;
+        resolvedTarget = resolveOperationModel(modelTarget, overrideModel);
         logAgentEvent("info", "runner.operation.model_override_applied", {
           runnerId: target.runnerId,
           agentId: target.agentId,
@@ -396,17 +495,6 @@ export class RunnerOperations {
         });
       }
     }
-    const connection = this.owners
-      .connections()
-      .getConnection(resolvedTarget.runnerId);
-    if (!isServingConnection(connection)) {
-      throw new RunnerGatewayError(
-        `Runner "${resolvedTarget.runnerId}" is not ready`,
-      );
-    }
-    if (!resolvedTarget.ownerActorId) {
-      throw new RunnerGatewayError("Operation target lacks the Computer owner");
-    }
     const reservation = this.#capacityReservations.get(capacityPermitId);
     if (!reservation)
       throw new RunnerGatewayError(
@@ -428,7 +516,7 @@ export class RunnerOperations {
       stoppedTaskGraceMs: this.context.stoppedTaskGraceMs,
       onSchedulingChange: () => this.#schedulingChanged(operation),
       runtimeAssignment: {
-        registrationId: desiredRunner.registrationId,
+        registrationId: effectiveRegistrationId,
         assignmentRevision: desiredRunner.assignmentRevision,
       },
     });
