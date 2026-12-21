@@ -123,87 +123,166 @@ export function createDaemonControlRequester(
     if (signal?.aborted) {
       throw new Error("Daemon control request aborted");
     }
-    const stateDir = resolveStateDirectory();
-    const socketPath = await resolveDaemonControlSocketPathAsync(
-      stateDir,
-      platform,
-    );
-    if (signal?.aborted) {
-      throw new Error("Daemon control request aborted");
-    }
     const bodyText = payload !== undefined ? JSON.stringify(payload) : "";
     const timeoutMs = options?.timeoutMs ?? CONTROL_TIMEOUT_MS;
     return await new Promise<DaemonControlHttpResult>((resolve, reject) => {
       let settled = false;
+      let activeReq: http.ClientRequest | undefined;
+      let activeRes: http.IncomingMessage | undefined;
+      let overallTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const destroyActive = (err: Error) => {
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy(err);
+        }
+        if (activeReq && !activeReq.destroyed) {
+          activeReq.destroy(err);
+        }
+      };
+
       const cleanup = () => {
+        if (overallTimer !== undefined) {
+          clearTimeout(overallTimer);
+          overallTimer = undefined;
+        }
         if (signal) {
           signal.removeEventListener("abort", onAbort);
         }
       };
+
       const finishResolve = (res: DaemonControlHttpResult) => {
         if (settled) return;
         settled = true;
         cleanup();
         resolve(res);
       };
+
       const finishReject = (err: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
         reject(err);
       };
-      const req = http.request(
-        {
-          socketPath,
-          path: requestPath,
-          method,
-          headers:
-            bodyText.length > 0
-              ? {
-                  "Content-Type": "application/json",
-                  "Content-Length": Buffer.byteLength(bodyText),
-                }
-              : {},
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let total = 0;
-          res.on("data", (chunk: Buffer) => {
-            total += chunk.length;
-            if (total > MAX_RESPONSE_BYTES) {
-              req.destroy(new Error("Daemon control response exceeded limit"));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            let decoded: unknown = null;
-            if (raw.trim().length > 0) {
-              try {
-                decoded = JSON.parse(raw);
-              } catch {
-                decoded = { raw };
-              }
-            }
-            finishResolve({ status: res.statusCode ?? 500, body: decoded });
-          });
-        },
-      );
-      const onAbort = () => {
-        req.destroy(new Error("Daemon control request aborted"));
+
+      const abortNow = (err: Error) => {
+        finishReject(err);
+        destroyActive(err);
       };
+
+      const onAbort = () => {
+        abortNow(new Error("Daemon control request aborted"));
+      };
+
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error("Timed out talking to Local Computer Daemon"));
-      });
-      req.on("error", finishReject);
-      if (bodyText.length > 0) {
-        req.write(bodyText);
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        overallTimer = setTimeout(() => {
+          abortNow(new Error("Timed out talking to Local Computer Daemon"));
+        }, timeoutMs);
+        overallTimer.unref?.();
       }
-      req.end();
+
+      void (async () => {
+        let socketPath: string;
+        try {
+          const stateDir = resolveStateDirectory();
+          socketPath = await resolveDaemonControlSocketPathAsync(
+            stateDir,
+            platform,
+          );
+        } catch (err) {
+          finishReject(err);
+          return;
+        }
+        if (settled || signal?.aborted) {
+          finishReject(new Error("Daemon control request aborted"));
+          return;
+        }
+
+        const req = http.request(
+          {
+            socketPath,
+            path: requestPath,
+            method,
+            headers:
+              bodyText.length > 0
+                ? {
+                    "Content-Type": "application/json",
+                    "Content-Length": Buffer.byteLength(bodyText),
+                  }
+                : {},
+          },
+          (res) => {
+            activeRes = res;
+            if (settled) {
+              res.on("error", () => {});
+              res.destroy();
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let total = 0;
+            res.on("data", (chunk: Buffer) => {
+              if (settled) return;
+              total += chunk.length;
+              if (total > MAX_RESPONSE_BYTES) {
+                abortNow(new Error("Daemon control response exceeded limit"));
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.on("error", (err) => {
+              finishReject(err);
+            });
+            res.on("aborted", () => {
+              finishReject(new Error("Daemon control response aborted"));
+            });
+            res.on("close", () => {
+              if (!settled && !res.complete) {
+                finishReject(
+                  new Error("Daemon control response closed prematurely"),
+                );
+              }
+            });
+            res.on("end", () => {
+              if (!res.complete) {
+                finishReject(
+                  new Error("Daemon control response ended prematurely"),
+                );
+                return;
+              }
+              const raw = Buffer.concat(chunks).toString("utf8");
+              let decoded: unknown = null;
+              if (raw.trim().length > 0) {
+                try {
+                  decoded = JSON.parse(raw);
+                } catch {
+                  decoded = { raw };
+                }
+              }
+              finishResolve({ status: res.statusCode ?? 500, body: decoded });
+            });
+          },
+        );
+        activeReq = req;
+        req.on("error", (err) => {
+          finishReject(err);
+        });
+        req.on("close", () => {
+          if (!settled && !activeRes) {
+            finishReject(
+              new Error("Daemon control connection closed before response"),
+            );
+          }
+        });
+        req.setTimeout(timeoutMs, () => {
+          abortNow(new Error("Timed out talking to Local Computer Daemon"));
+        });
+        if (bodyText.length > 0) {
+          req.write(bodyText);
+        }
+        req.end();
+      })();
     });
   };
 }

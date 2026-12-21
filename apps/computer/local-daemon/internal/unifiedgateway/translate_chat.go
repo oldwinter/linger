@@ -333,13 +333,37 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 				compTok = ct
 			}
 		}
-		if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
-			sawChoice = true
-			if first, ok := choices[0].(map[string]any); ok {
-				if fr, ok := first["finish_reason"].(string); ok && fr != "" {
-					finishReason = fr
+		if rawChoices, hasChoices := chunk["choices"]; hasChoices && rawChoices != nil {
+			choices, ok := rawChoices.([]any)
+			if !ok {
+				return errUpstreamMalformedJSON
+			}
+			for _, rawChoice := range choices {
+				if choiceObj, ok := rawChoice.(map[string]any); !ok || choiceObj == nil {
+					return errUpstreamMalformedJSON
 				}
-				if delta, ok := first["delta"].(map[string]any); ok {
+			}
+			if len(choices) > 0 {
+				first := choices[0].(map[string]any)
+				choiceProgress := false
+				if rawFR, hasFR := first["finish_reason"]; hasFR && rawFR != nil {
+					fr, ok := rawFR.(string)
+					if !ok {
+						return errUpstreamMalformedJSON
+					}
+					if strings.TrimSpace(fr) != "" {
+						finishReason = fr
+						choiceProgress = true
+					}
+				}
+				if rawDelta, hasDelta := first["delta"]; hasDelta && rawDelta != nil {
+					delta, ok := rawDelta.(map[string]any)
+					if !ok {
+						return errUpstreamMalformedJSON
+					}
+					if hasMeaningfulChatDeltaMap(delta) {
+						choiceProgress = true
+					}
 					// Normalize inline <think> tags when backend didn't separate reasoning_content.
 					if content, ok := delta["content"].(string); ok && content != "" {
 						if _, hasRC := delta["reasoning_content"]; !hasRC {
@@ -422,13 +446,20 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 							hasOtherDelta := hasNonEmptyString(delta["role"]) ||
 								hasNonEmptyString(delta["content"]) ||
 								hasNonEmptyString(delta["reasoning_content"]) ||
-								hasNonEmptyString(delta["reasoning"])
+								hasNonEmptyString(delta["reasoning"]) ||
+								hasNonEmptyString(delta["refusal"])
 							hasFinish := first["finish_reason"] != nil
 							if !hasOtherDelta && !hasFinish {
 								return nil
 							}
 						}
 					}
+				}
+				if choiceProgress {
+					sawChoice = true
+				} else if chunk["usage"] == nil {
+					// Suppress hollow choices:[{}] frames so an empty stream fails cleanly.
+					return nil
 				}
 				if first["finish_reason"] != nil {
 					if err := flushBufferedTools(true); err != nil {
@@ -516,13 +547,46 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 }
 
 var forbiddenChatMessageMediaKeys = []string{
-	"audio", "image", "image_url", "images", "file", "files", "document", "attachments", "media",
+	"audio", "input_audio", "image", "image_url", "images", "file", "files", "document", "attachments", "media", "video", "video_url",
+}
+
+func hasMeaningfulChatDeltaMap(delta map[string]any) bool {
+	if delta == nil {
+		return false
+	}
+	if role, ok := delta["role"].(string); ok && strings.TrimSpace(role) != "" {
+		return true
+	}
+	if hasNonEmptyString(delta["content"]) ||
+		hasNonEmptyString(delta["reasoning_content"]) ||
+		hasNonEmptyString(delta["reasoning"]) ||
+		hasNonEmptyString(delta["refusal"]) {
+		return true
+	}
+	if tcs, ok := delta["tool_calls"].([]any); ok {
+		for _, rawTC := range tcs {
+			tc, ok := rawTC.(map[string]any)
+			if !ok {
+				continue
+			}
+			if hasNonEmptyString(tc["id"]) || hasNonEmptyString(tc["type"]) {
+				return true
+			}
+			if fn, ok := tc["function"].(map[string]any); ok {
+				if hasNonEmptyString(fn["name"]) || hasNonEmptyString(fn["arguments"]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // normalizeChatMessages rewrites developer -> system roles (per pi_profile.go)
 // and strictly enforces the unified multimodal whitelist (only text and valid
 // inline base64 data:image/{png,jpeg,webp,gif} image_url blocks with matching
-// magic bytes; rejects message-level audio/media fields and object-shaped content).
+// magic bytes; rejects non-array/empty messages, extra media keys on text/image
+// blocks, message-level audio/media fields, and object-shaped content).
 func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 	if _, hasTopAudio := payload["audio"]; hasTopAudio && payload["audio"] != nil {
 		return false, errors.New("audio parameters are not supported by the local gateway")
@@ -535,12 +599,12 @@ func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 		}
 	}
 	rawMsgs, ok := payload["messages"].([]any)
-	if !ok {
-		return false, nil
+	if !ok || len(rawMsgs) == 0 {
+		return false, errors.New("field 'messages' must be a non-empty array of message objects")
 	}
 	for _, rawMsg := range rawMsgs {
 		msg, ok := rawMsg.(map[string]any)
-		if !ok {
+		if !ok || msg == nil {
 			return hasImages, errors.New("each item in 'messages' must be a JSON object")
 		}
 		for _, badKey := range forbiddenChatMessageMediaKeys {
@@ -562,36 +626,72 @@ func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 		case string:
 			continue
 		case []any:
+			cleanParts := make([]any, 0, len(content))
 			for _, rawPart := range content {
 				part, ok := rawPart.(map[string]any)
-				if !ok {
+				if !ok || part == nil {
 					return hasImages, errors.New("message content parts must be JSON objects")
 				}
 				partType, _ := part["type"].(string)
 				switch partType {
 				case "text":
-					if _, ok := part["text"].(string); !ok {
+					for k := range part {
+						if k != "type" && k != "text" {
+							return hasImages, fmt.Errorf("unsupported field %q inside text content part; local gateway allows text and inline base64 images only", k)
+						}
+					}
+					text, ok := part["text"].(string)
+					if !ok {
 						return hasImages, errors.New("text content part must include string field 'text'")
 					}
+					cleanParts = append(cleanParts, map[string]any{
+						"type": "text",
+						"text": text,
+					})
 				case "image_url":
 					if normRole == "tool" {
 						return true, errors.New("image content blocks inside tool messages are not supported by the local gateway")
 					}
+					for k := range part {
+						if k != "type" && k != "image_url" {
+							return true, fmt.Errorf("unsupported field %q inside image_url content part", k)
+						}
+					}
 					hasImages = true
 					imgObj, ok := part["image_url"].(map[string]any)
-					if !ok {
+					if !ok || imgObj == nil {
 						return true, errors.New("image_url content part must be an object with a base64 data URI")
 					}
-					urlStr, _ := imgObj["url"].(string)
+					for k := range imgObj {
+						if k != "url" && k != "detail" {
+							return true, fmt.Errorf("unsupported field %q inside image_url object", k)
+						}
+					}
+					urlStr, ok := imgObj["url"].(string)
+					if !ok {
+						return true, errors.New("image_url object must include string field 'url'")
+					}
 					normalizedURI, valErr := validateDataImageURL(urlStr)
 					if valErr != nil {
 						return true, valErr
 					}
-					imgObj["url"] = normalizedURI
+					cleanImg := map[string]any{"url": normalizedURI}
+					if detailVal, hasDetail := imgObj["detail"]; hasDetail && detailVal != nil {
+						detailStr, ok := detailVal.(string)
+						if !ok {
+							return true, errors.New("image_url field 'detail' must be a string")
+						}
+						cleanImg["detail"] = detailStr
+					}
+					cleanParts = append(cleanParts, map[string]any{
+						"type":      "image_url",
+						"image_url": cleanImg,
+					})
 				default:
 					return hasImages, fmt.Errorf("unsupported content block type %q; local gateway allows text and inline base64 images only", partType)
 				}
 			}
+			msg["content"] = cleanParts
 		default:
 			return hasImages, errors.New("message 'content' must be a string, null, or array of content parts")
 		}
@@ -600,31 +700,23 @@ func normalizeChatMessages(payload map[string]any) (hasImages bool, err error) {
 }
 
 func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, int, int, error) {
+	if err := validateNonStreamChoices(raw); err != nil {
+		return nil, 0, 0, err
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return nil, 0, 0, errors.New("upstream returned invalid JSON")
 	}
-	choices, ok := doc["choices"].([]any)
-	if !ok || len(choices) == 0 {
-		return nil, 0, 0, errors.New("upstream returned response with no choices")
-	}
+	choices := doc["choices"].([]any)
 	doc["model"] = exposedModelID
 	var promptTok, compTok int
 	if usage, ok := doc["usage"].(map[string]any); ok {
 		promptTok, _ = jsonNumberInt(usage["prompt_tokens"])
 		compTok, _ = jsonNumberInt(usage["completion_tokens"])
 	}
-	validMessageCount := 0
 	for _, rawChoice := range choices {
-		choice, ok := rawChoice.(map[string]any)
-		if !ok {
-			continue
-		}
-		msg, ok := choice["message"].(map[string]any)
-		if !ok {
-			continue
-		}
-		validMessageCount++
+		choice := rawChoice.(map[string]any)
+		msg := choice["message"].(map[string]any)
 		// Split inline <think> tags if reasoning_content wasn't already extracted.
 		if content, ok := msg["content"].(string); ok && content != "" {
 			if !hasNonEmptyString(msg["reasoning_content"]) && !hasNonEmptyString(msg["reasoning"]) {
@@ -644,9 +736,6 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 				}
 			}
 		}
-	}
-	if validMessageCount == 0 {
-		return nil, 0, 0, errors.New("upstream returned choices without a valid assistant message")
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {

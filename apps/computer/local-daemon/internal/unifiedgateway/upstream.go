@@ -432,32 +432,127 @@ func (ir *idleTimeoutReader) Stop() {
 	ir.mu.Unlock()
 }
 
+// openAIStreamDelta represents the delta payload of one streaming choice.
+type openAIStreamDelta struct {
+	Role             string `json:"role,omitempty"`
+	Content          string `json:"content,omitempty"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	Reasoning        string `json:"reasoning,omitempty"`
+	Refusal          string `json:"refusal,omitempty"`
+	ToolCalls        []struct {
+		Index    int    `json:"index"`
+		ID       string `json:"id,omitempty"`
+		Type     string `json:"type,omitempty"`
+		Function struct {
+			Name      string `json:"name,omitempty"`
+			Arguments string `json:"arguments,omitempty"`
+		} `json:"function"`
+	} `json:"tool_calls,omitempty"`
+}
+
+// openAIStreamChoice represents one choice entry inside a streaming chunk.
+// Using pointer elements in openAIStreamChunk.Choices ensures JSON `null`
+// entries (`choices: [null]`) decode to nil and are rejected fail-closed.
+type openAIStreamChoice struct {
+	Index        int                `json:"index"`
+	Delta        *openAIStreamDelta `json:"delta"`
+	FinishReason *string            `json:"finish_reason"`
+}
+
 // openAIStreamChunk represents one parsed OpenAI Chat Completions SSE data payload.
 type openAIStreamChunk struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	Model   string `json:"model"`
-	Choices []struct {
-		Index int `json:"index"`
-		Delta struct {
-			Role             string `json:"role,omitempty"`
-			Content          string `json:"content,omitempty"`
-			ReasoningContent string `json:"reasoning_content,omitempty"`
-			Reasoning        string `json:"reasoning,omitempty"`
-			ToolCalls        []struct {
-				Index    int    `json:"index"`
-				ID       string `json:"id,omitempty"`
-				Type     string `json:"type,omitempty"`
-				Function struct {
-					Name      string `json:"name,omitempty"`
-					Arguments string `json:"arguments,omitempty"`
-				} `json:"function"`
-			} `json:"tool_calls,omitempty"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage *openAIUsage `json:"usage,omitempty"`
+	ID      string                `json:"id"`
+	Object  string                `json:"object"`
+	Created int64                 `json:"created"`
+	Model   string                `json:"model"`
+	Choices []*openAIStreamChoice `json:"choices"`
+	Usage   *openAIUsage          `json:"usage,omitempty"`
+}
+
+func hasMeaningfulOpenAIDelta(d *openAIStreamDelta) bool {
+	if d == nil {
+		return false
+	}
+	if strings.TrimSpace(d.Role) != "" ||
+		d.Content != "" ||
+		d.ReasoningContent != "" ||
+		d.Reasoning != "" ||
+		d.Refusal != "" {
+		return true
+	}
+	for _, tc := range d.ToolCalls {
+		if tc.ID != "" || tc.Type != "" || tc.Function.Name != "" || tc.Function.Arguments != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMeaningfulStreamChoice(ch *openAIStreamChoice) bool {
+	if ch == nil {
+		return false
+	}
+	if ch.FinishReason != nil && strings.TrimSpace(*ch.FinishReason) != "" {
+		return true
+	}
+	return hasMeaningfulOpenAIDelta(ch.Delta)
+}
+
+func hasSubstantiveNonStreamMessage(msg map[string]any) bool {
+	if msg == nil {
+		return false
+	}
+	// Explicitly present string content (including legitimate empty string ""
+	// paired with finish_reason: "stop") counts as substantive structure.
+	if _, ok := msg["content"].(string); ok {
+		return true
+	}
+	if parts, ok := msg["content"].([]any); ok && len(parts) > 0 {
+		return true
+	}
+	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+		return true
+	}
+	if hasNonEmptyString(msg["reasoning_content"]) || hasNonEmptyString(msg["reasoning"]) {
+		return true
+	}
+	if hasNonEmptyString(msg["refusal"]) {
+		return true
+	}
+	return false
+}
+
+// validateNonStreamChoices enforces strict upstream response structure across
+// all three protocols so `choices: [null]`, `choices: [{}]`, and hollow
+// `choices: [{"message":{}}]` are rejected as 502 upstream errors rather than
+// reported as HTTP 200 success.
+func validateNonStreamChoices(raw []byte) error {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return errors.New("upstream returned invalid JSON")
+	}
+	rawChoices, exists := doc["choices"]
+	if !exists || rawChoices == nil {
+		return errors.New("upstream returned response with no choices")
+	}
+	choices, ok := rawChoices.([]any)
+	if !ok || len(choices) == 0 {
+		return errors.New("upstream returned response with no choices")
+	}
+	for _, rc := range choices {
+		choice, ok := rc.(map[string]any)
+		if !ok || choice == nil {
+			return errors.New("upstream returned malformed null or non-object choice")
+		}
+		msg, ok := choice["message"].(map[string]any)
+		if !ok || msg == nil {
+			return errors.New("upstream returned choice without a valid message object")
+		}
+		if !hasSubstantiveNonStreamMessage(msg) {
+			return errors.New("upstream returned empty assistant message without content, tool_calls, reasoning, or refusal")
+		}
+	}
+	return nil
 }
 
 type openAIUsage struct {

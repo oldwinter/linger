@@ -47,11 +47,22 @@ type ModelCatalog interface {
 	AcquireLease(piModel string) (release func(), ok bool)
 }
 
+func isValidCatalogModel(m ModelInfo) bool {
+	if !m.Installed {
+		return false
+	}
+	id := strings.TrimSpace(m.ID)
+	return id != "" && len(id) <= maxModelIDBytes
+}
+
 // MatchModelID reports whether candidate matches an exposed model by canonical
 // ID, served upstream ID, or Pi model selector (case-insensitive).
 func MatchModelID(model ModelInfo, requestedID string) bool {
+	if !isValidCatalogModel(model) {
+		return false
+	}
 	req := strings.TrimSpace(requestedID)
-	if req == "" {
+	if req == "" || len(req) > maxModelIDBytes {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(model.ID), req) {
@@ -66,10 +77,10 @@ func MatchModelID(model ModelInfo, requestedID string) bool {
 	return false
 }
 
-// FindCanonicalModel looks up an installed model strictly by its canonical ID
-// with NO alias fallback (PiModel/ServedModel are never consulted), failing
-// closed with ambiguous=true if more than one installed catalog row shares
-// that canonical ID.
+// FindCanonicalModel looks up an installed model strictly by its case-sensitive
+// canonical ID with NO alias fallback (PiModel/ServedModel are never consulted),
+// failing closed with ambiguous=true if more than one installed catalog row
+// shares that exact canonical ID.
 func FindCanonicalModel(models []ModelInfo, canonicalID string) (model ModelInfo, found bool, ambiguous bool) {
 	req := strings.TrimSpace(canonicalID)
 	if req == "" || len(req) > maxModelIDBytes {
@@ -78,10 +89,10 @@ func FindCanonicalModel(models []ModelInfo, canonicalID string) (model ModelInfo
 	var matched ModelInfo
 	count := 0
 	for _, m := range models {
-		if !m.Installed {
+		if !isValidCatalogModel(m) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(m.ID), req) {
+		if strings.TrimSpace(m.ID) == req {
 			matched = m
 			count++
 		}
@@ -95,12 +106,13 @@ func FindCanonicalModel(models []ModelInfo, canonicalID string) (model ModelInfo
 	return ModelInfo{}, false, false
 }
 
-// ResolveUniqueModel matches requestedID across installed models with strict
+// ResolveUniqueModel matches requestedID across valid installed models
+// (excluding rows whose canonical ID exceeds maxModelIDBytes) with strict
 // two-tier precedence:
-//  1. Canonical ID match (exact, unique).
-//  2. Combined deduplicated alias match across PiModel and ServedModel, failing
-//     closed (ambiguous=true) whenever more than one installed row matches
-//     either alias field so cross-tier alias collisions never misroute.
+//  1. Case-sensitive exact canonical ID match.
+//  2. Combined deduplicated alias match across case-insensitive ID, PiModel,
+//     and ServedModel, failing closed (ambiguous=true) whenever more than one
+//     installed row matches any alias field.
 func ResolveUniqueModel(models []ModelInfo, requestedID string) (model ModelInfo, found bool, ambiguous bool) {
 	req := strings.TrimSpace(requestedID)
 	if req == "" || len(req) > maxModelIDBytes {
@@ -112,12 +124,13 @@ func ResolveUniqueModel(models []ModelInfo, requestedID string) (model ModelInfo
 	var matched ModelInfo
 	count := 0
 	for _, m := range models {
-		if !m.Installed {
+		if !isValidCatalogModel(m) {
 			continue
 		}
+		idFoldMatch := strings.EqualFold(strings.TrimSpace(m.ID), req)
 		piMatch := m.PiModel != "" && strings.EqualFold(strings.TrimSpace(m.PiModel), req)
 		servedMatch := m.ServedModel != "" && strings.EqualFold(strings.TrimSpace(m.ServedModel), req)
-		if piMatch || servedMatch {
+		if idFoldMatch || piMatch || servedMatch {
 			matched = m
 			count++
 		}

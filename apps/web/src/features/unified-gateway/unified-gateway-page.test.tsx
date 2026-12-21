@@ -608,4 +608,68 @@ describe("UnifiedGatewayPage", () => {
     const banner = await screen.findByTestId("unified-gateway-error-banner");
     expect(banner).toHaveTextContent("canceled because the gateway stopped");
   });
+
+  it("invalidates stale revealed secret across same-second rotations via monotonic keyVersion", async () => {
+    const sameTimestamp = "2026-12-21T12:00:00Z";
+    const api = createMockBridge({
+      status: sampleStatus({
+        keyRotatedAt: sameTimestamp,
+        keyVersion: 1,
+        maskedApiKey: "sk-lx-same...mask",
+      }),
+    });
+    vi.mocked(api.getSecret).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        apiKey: "sk-lx-FirstSameSecondSecret0123456789abcdef01234",
+        maskedKey: "sk-lx-same...mask",
+        rotatedAt: sameTimestamp,
+        keyVersion: 1,
+      },
+    });
+    vi.mocked(api.rotateKey).mockResolvedValueOnce({
+      ok: true,
+      data: {
+        apiKey: "sk-lx-SecondSameSecondSecret0123456789abcdef9999",
+        maskedKey: "sk-lx-same...mask",
+        rotatedAt: sameTimestamp,
+        keyVersion: 2,
+      },
+    });
+    vi.mocked(api.getStatus).mockResolvedValueOnce(
+      sampleStatus({
+        keyRotatedAt: sameTimestamp,
+        keyVersion: 1,
+        maskedApiKey: "sk-lx-same...mask",
+      }),
+    );
+    vi.mocked(api.getStatus).mockResolvedValue(
+      sampleStatus({
+        keyRotatedAt: sameTimestamp,
+        keyVersion: 2,
+        maskedApiKey: "sk-lx-same...mask",
+      }),
+    );
+
+    renderGatewayPage();
+    await screen.findByTestId("unified-gateway-page");
+
+    // Reveal first secret.
+    fireEvent.click(screen.getByTestId("unified-gateway-advanced-toggle"));
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reveal"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-FirstSameSecondSecret"),
+    );
+
+    // Rotate within the exact same second (same rotatedAt & maskedKey, keyVersion 1 -> 2).
+    fireEvent.click(screen.getByTestId("unified-gateway-api-key-reset"));
+    fireEvent.click(screen.getByRole("button", { name: "Reset key" }));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("unified-gateway-api-key-value"),
+      ).toHaveTextContent("sk-lx-SecondSameSecondSecret"),
+    );
+  });
 });

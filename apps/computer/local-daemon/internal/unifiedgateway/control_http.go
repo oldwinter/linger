@@ -54,11 +54,12 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 				return
 			}
-			key, rotatedAt := s.SecretAPIKey()
+			key, rotatedAt, keyVer := s.SecretAPIKeyWithVersion()
 			writeControlOK(w, map[string]any{
-				"api_key":    key,
-				"masked_key": MaskAPIKey(key),
-				"rotated_at": rotatedAt,
+				"api_key":     key,
+				"masked_key":  MaskAPIKey(key),
+				"rotated_at":  rotatedAt,
+				"key_version": keyVer,
 			})
 
 		case "/v1/unified-gateway/start":
@@ -107,15 +108,16 @@ func (s *Service) ControlHTTPHandler() http.Handler {
 				writeControlError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Method not allowed")
 				return
 			}
-			key, rotatedAt, err := s.RotateAPIKey()
+			key, rotatedAt, keyVer, err := s.RotateAPIKeyWithVersion()
 			if err != nil {
 				writeControlError(w, http.StatusInternalServerError, "rotate_key_failed", err.Error())
 				return
 			}
 			writeControlOK(w, map[string]any{
-				"api_key":    key,
-				"masked_key": MaskAPIKey(key),
-				"rotated_at": rotatedAt,
+				"api_key":     key,
+				"masked_key":  MaskAPIKey(key),
+				"rotated_at":  rotatedAt,
+				"key_version": keyVer,
 			})
 
 		case "/v1/unified-gateway/models":

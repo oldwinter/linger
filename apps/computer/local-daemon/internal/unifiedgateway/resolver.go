@@ -227,6 +227,9 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 	}
 	canonicalID := strings.TrimSpace(model.ID)
 	expectedPiModel := strings.TrimSpace(model.PiModel)
+	expectedBaseURL := normalizeComparableBaseURL(model.BaseURL)
+	expectedServedModel := strings.TrimSpace(model.ServedModel)
+
 	if !s.Config().IsModelExposed(canonicalID) {
 		return nil, &resolutionError{
 			Status:       404,
@@ -242,8 +245,9 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		return nil, err
 	}
 
-	// lookupCanonical re-fetches ONLY by locked canonicalID (zero alias fallback)
-	// and enforces exposure on the actual matched catalog row + PiModel stability.
+	// lookupCanonical re-fetches ONLY by locked case-sensitive canonicalID (zero
+	// alias fallback) and enforces exposure plus strict stability of PiModel,
+	// normalized BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
 		refreshed, ok, amb := FindCanonicalModel(s.listCatalogModels(ctx), canonicalID)
 		if amb {
@@ -282,6 +286,24 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 				MetricTarget: "unknown",
 			}
 		}
+		if expectedBaseURL != "" && normalizeComparableBaseURL(refreshed.BaseURL) != expectedBaseURL {
+			return ModelInfo{}, &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_endpoint_changed",
+				Message:      fmt.Sprintf("Local model %q runtime endpoint changed while waiting; retry request.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
+		if expectedServedModel != "" && strings.TrimSpace(refreshed.ServedModel) != expectedServedModel {
+			return ModelInfo{}, &resolutionError{
+				Status:       503,
+				ErrType:      "api_error",
+				Code:         "model_identity_changed",
+				Message:      fmt.Sprintf("Local model %q served model identity changed while waiting; retry request.", canonicalID),
+				MetricTarget: "unknown",
+			}
+		}
 		return refreshed, nil
 	}
 
@@ -293,6 +315,16 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 		return nil, lookupErr
 	}
 	model = refreshed
+	// If the model was already loaded or populated runtime fields while idle, lock them now.
+	if expectedPiModel == "" && strings.TrimSpace(model.PiModel) != "" {
+		expectedPiModel = strings.TrimSpace(model.PiModel)
+	}
+	if expectedBaseURL == "" && model.State == "loaded" {
+		expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
+	}
+	if expectedServedModel == "" && model.State == "loaded" {
+		expectedServedModel = strings.TrimSpace(model.ServedModel)
+	}
 
 	if model.State != "loaded" {
 		if !cfg.AutoLoadIdle {
@@ -335,6 +367,25 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			}
 		}
 		model = loadedModel
+		// Lock runtime fields populated by cold-load before acquiring the lease.
+		if expectedPiModel == "" {
+			expectedPiModel = strings.TrimSpace(model.PiModel)
+		}
+		if expectedBaseURL == "" {
+			expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
+		}
+		if expectedServedModel == "" {
+			expectedServedModel = strings.TrimSpace(model.ServedModel)
+		}
+	}
+
+	// Lock runtime fields unconditionally before AcquireLease so any drift during
+	// lease acquisition is caught fail-closed.
+	if expectedBaseURL == "" {
+		expectedBaseURL = normalizeComparableBaseURL(model.BaseURL)
+	}
+	if expectedServedModel == "" {
+		expectedServedModel = strings.TrimSpace(model.ServedModel)
 	}
 
 	leaseKey := strings.TrimSpace(model.PiModel)
@@ -354,8 +405,8 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 	}
 
 	// Final post-lease verification strictly by canonicalID: if the model was
-	// removed, became ambiguous, was hidden, or its PiModel/leaseKey drifted
-	// during AcquireLease, release the lease immediately and fail closed.
+	// removed, became ambiguous, was hidden, or any of PiModel/BaseURL/ServedModel
+	// drifted during AcquireLease, release the lease immediately and fail closed.
 	postLease, postErr := lookupCanonical(s.Config())
 	if postErr != nil {
 		releaseLease()
@@ -422,6 +473,17 @@ func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onK
 			})
 		},
 	}, nil
+}
+
+func normalizeComparableBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if clean, err := validateLoopbackBaseURL(trimmed); err == nil {
+		return strings.ToLower(clean)
+	}
+	return strings.ToLower(trimmed)
 }
 
 func (s *Service) ensureModelLoadedWithKeepalive(ctx context.Context, modelID string, onKeepalive func()) error {

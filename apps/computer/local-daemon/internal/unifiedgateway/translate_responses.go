@@ -428,11 +428,24 @@ func convertResponsesContent(raw any, forbidImages bool) (any, bool, error) {
 			pt, _ := part["type"].(string)
 			switch pt {
 			case "input_text", "output_text", "text":
-				text, _ := part["text"].(string)
+				for k := range part {
+					if k != "type" && k != "text" && k != "annotations" && k != "logprobs" {
+						return nil, hasImages, fmt.Errorf("unsupported field %q inside Responses text part", k)
+					}
+				}
+				text, ok := part["text"].(string)
+				if !ok {
+					return nil, hasImages, errors.New("Responses text content part must include string field 'text'")
+				}
 				parts = append(parts, map[string]any{"type": "text", "text": text})
 			case "input_image":
 				if forbidImages {
 					return nil, true, errors.New("image content blocks inside tool messages are not supported by the local gateway")
+				}
+				for k := range part {
+					if k != "type" && k != "image_url" && k != "detail" {
+						return nil, true, fmt.Errorf("unsupported field %q inside Responses input_image part", k)
+					}
 				}
 				hasImages = true
 				imgURL, _ := part["image_url"].(string)
@@ -536,6 +549,9 @@ func responsesTerminalStatus(finishReason string) (status string, incompleteDeta
 }
 
 func buildNonStreamResponsesObject(raw []byte, modelID string, createdAt int64) (map[string]any, int, int, error) {
+	if err := validateNonStreamChoices(raw); err != nil {
+		return nil, 0, 0, err
+	}
 	var parsed struct {
 		Choices []struct {
 			Message struct {
@@ -934,6 +950,14 @@ func (s *Service) streamResponsesFromChatSSE(
 		if entry.callID == "" {
 			entry.callID = randomID("call_")
 		}
+		// Assign output_index strictly at emission time so every
+		// response.output_item.added fires contiguous indices (0, 1, 2, ...),
+		// matching official openai-node ResponseAccumulator invariants even
+		// when parallel tools receive IDs out of order.
+		if entry.outputIndex < 0 {
+			entry.outputIndex = nextOutputIdx
+			nextOutputIdx++
+		}
 		entry.added = true
 		if err := emit("response.output_item.added", map[string]any{
 			"output_index": entry.outputIndex,
@@ -978,12 +1002,24 @@ func (s *Service) streamResponsesFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
-		sawChoice = true
+		for _, c := range chunk.Choices {
+			if c == nil {
+				return errUpstreamMalformedJSON
+			}
+		}
 		ch := chunk.Choices[0]
+		if hasMeaningfulStreamChoice(ch) {
+			sawChoice = true
+		} else {
+			return nil
+		}
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
 		}
-		d := ch.Delta
+		if ch.Delta == nil {
+			return nil
+		}
+		d := *ch.Delta
 		rField := d.ReasoningContent
 		if rField == "" {
 			rField = d.Reasoning
@@ -1020,14 +1056,15 @@ func (s *Service) streamResponsesFromChatSSE(
 			}
 			entry, exists := toolsByIdx[tc.Index]
 			if !exists {
-				// Defer synthesizing callID until finalization so late real IDs are never lost.
+				// Defer both callID synthesis and outputIndex assignment until
+				// emission so late real IDs are preserved and emitted indices
+				// remain strictly contiguous (0, 1, 2, ...).
 				entry = &streamedToolCall{
-					outputIndex: nextOutputIdx,
+					outputIndex: -1,
 					itemID:      randomID("fc_"),
 					callID:      tc.ID,
 					name:        tc.Function.Name,
 				}
-				nextOutputIdx++
 				toolsByIdx[tc.Index] = entry
 			} else {
 				if tc.ID != "" && !entry.added && entry.callID == "" {

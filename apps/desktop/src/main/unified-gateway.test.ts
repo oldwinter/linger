@@ -1,6 +1,11 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it, vi } from "vitest";
 
 import { UNIFIED_GATEWAY_IPC } from "../shared/unified-gateway-api.js";
+import { AirgapController } from "./airgap-controller.js";
 import {
   parseUnifiedGatewayConfigPatch,
   registerUnifiedGatewayIpcHandlers,
@@ -56,6 +61,7 @@ describe("UnifiedGatewayBridge", () => {
               active_requests: 2,
               has_api_key: true,
               masked_api_key: "sk-lx-abcd...wxyz",
+              key_version: 4,
               model_count: 3,
               exposed_model_count: 2,
               loaded_model_count: 1,
@@ -73,6 +79,7 @@ describe("UnifiedGatewayBridge", () => {
               api_key: "sk-lx-testkey_0123456789abcdef0123456789abcdef",
               masked_key: "sk-lx-test...cdef",
               rotated_at: "2026-12-21T00:00:00Z",
+              key_version: 4,
             },
           },
         };
@@ -157,6 +164,7 @@ describe("UnifiedGatewayBridge", () => {
     expect(status.running).toBe(true);
     expect(status.airgapLanSuspended).toBe(true);
     expect(status.authRequiredEffective).toBe(true);
+    expect(status.keyVersion).toBe(4);
     expect(status.endpoints.anthropicMessages).toBe(
       "http://127.0.0.1:23333/v1/messages",
     );
@@ -166,6 +174,7 @@ describe("UnifiedGatewayBridge", () => {
     expect(secret.ok).toBe(true);
     if (secret.ok) {
       expect(secret.data?.apiKey).toContain("sk-lx-");
+      expect(secret.data?.keyVersion).toBe(4);
     }
 
     const models = await bridge.listModels();
@@ -313,6 +322,43 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
       expect(seenBodies[2]?.epoch).toBe(seenBodies[0]?.epoch);
 
       bridge.dispose();
+
+      // After dispose(), further setAirgapSuspended calls are ignored and no retry fires.
+      const callsAfterDispose = seenBodies.length;
+      await bridge.setAirgapSuspended(true, { timeoutMs: 3_000 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(seenBodies.length).toBe(callsAfterDispose);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dispose() cancels pending retry timer when called during an in-flight timed-out airgap sync", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const bridge = new UnifiedGatewayBridge({
+        requestDaemon: (_method, _path, _body, options) => {
+          calls += 1;
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              "abort",
+              () => reject(new Error("aborted")),
+              { once: true },
+            );
+          });
+        },
+      });
+
+      const pending = bridge.setAirgapSuspended(true, { timeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_050);
+      await pending;
+      expect(calls).toBe(1);
+
+      // Dispose before the 1s reconcile retry fires: retry MUST be canceled!
+      bridge.dispose();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toBe(1);
     } finally {
       vi.useRealTimers();
     }
@@ -358,5 +404,23 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     );
     expect(redacted).not.toContain(syntheticKey);
     expect(redacted).not.toContain("sk-lx-");
+  });
+
+  it("AirgapController.stop() disposes the unified gateway bridge during host shutdown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-ugw-stop-"));
+    try {
+      const disposeSpy = vi.fn();
+      const controller = new AirgapController({
+        homeDir: tmpDir,
+        resolveUnifiedGateway: () => ({
+          setAirgapSuspended: vi.fn(),
+          dispose: disposeSpy,
+        }),
+      });
+      await controller.stop();
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

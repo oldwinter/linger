@@ -53,6 +53,7 @@ interface RawStatus {
   readonly has_api_key?: unknown;
   readonly masked_api_key?: unknown;
   readonly key_rotated_at?: unknown;
+  readonly key_version?: unknown;
   readonly model_count?: unknown;
   readonly exposed_model_count?: unknown;
   readonly loaded_model_count?: unknown;
@@ -81,6 +82,7 @@ interface RawSecret {
   readonly api_key?: unknown;
   readonly masked_key?: unknown;
   readonly rotated_at?: unknown;
+  readonly key_version?: unknown;
 }
 
 interface RawMetric {
@@ -188,6 +190,12 @@ function mapStatus(
   );
   const bindAddress = asString(raw.bind_address);
   const keyRotatedAt = asString(raw.key_rotated_at);
+  const keyVersion =
+    typeof raw.key_version === "number" &&
+    Number.isFinite(raw.key_version) &&
+    raw.key_version > 0
+      ? raw.key_version
+      : undefined;
   const lastErrorCode = asString(raw.last_error_code);
   const lastError = asString(raw.last_error);
   const updatedAt = asString(raw.updated_at);
@@ -229,6 +237,7 @@ function mapStatus(
     hasApiKey: asBool(raw.has_api_key),
     maskedApiKey: asString(raw.masked_api_key),
     ...(keyRotatedAt ? { keyRotatedAt } : {}),
+    ...(keyVersion !== undefined ? { keyVersion } : {}),
     modelCount: asNumber(raw.model_count, 0),
     exposedModelCount: asNumber(raw.exposed_model_count, 0),
     loadedModelCount: asNumber(raw.loaded_model_count, 0),
@@ -241,10 +250,17 @@ function mapStatus(
 
 function mapSecret(raw: RawSecret | undefined): DesktopUnifiedGatewaySecret {
   const rotatedAt = asString(raw?.rotated_at);
+  const keyVersion =
+    typeof raw?.key_version === "number" &&
+    Number.isFinite(raw.key_version) &&
+    raw.key_version > 0
+      ? raw.key_version
+      : undefined;
   return {
     apiKey: asString(raw?.api_key),
     maskedKey: asString(raw?.masked_key),
     ...(rotatedAt ? { rotatedAt } : {}),
+    ...(keyVersion !== undefined ? { keyVersion } : {}),
   };
 }
 
@@ -320,6 +336,7 @@ export interface UnifiedGatewayBridgeOptions {
 export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   readonly #requestDaemon: DaemonControlRequester;
   readonly #airgapEpoch = randomUUID();
+  #disposed = false;
   #airgapSeq = 0;
   #lastDesiredAirgap: boolean | undefined;
   #pendingAirgapAbort: AbortController | null = null;
@@ -330,6 +347,9 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   }
 
   dispose(): void {
+    this.#disposed = true;
+    this.#airgapSeq += 1;
+    this.#lastDesiredAirgap = undefined;
     if (this.#reconcileTimer) {
       clearTimeout(this.#reconcileTimer);
       this.#reconcileTimer = null;
@@ -499,6 +519,9 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
     suspended: boolean,
     options?: { readonly timeoutMs?: number; readonly allowRetry?: boolean },
   ): Promise<void> {
+    if (this.#disposed) {
+      return;
+    }
     const version = ++this.#airgapSeq;
     this.#lastDesiredAirgap = suspended;
     if (this.#reconcileTimer) {
@@ -516,6 +539,7 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
       timedOut = true;
       controller.abort();
     }, timeoutMs);
+    timer.unref?.();
 
     try {
       const res = await this.#requestDaemon(
@@ -534,8 +558,9 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
       throw new Error(`airgap-sync returned HTTP ${String(res.status)}`);
     } catch {
       // Schedule a single bounded follow-up reconcile with a fresh version if
-      // this transition timed out and was not superseded by a newer toggle.
+      // this transition timed out and was not superseded or disposed.
       if (
+        !this.#disposed &&
         allowRetry &&
         timedOut &&
         this.#airgapSeq === version &&
@@ -543,13 +568,14 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
       ) {
         this.#reconcileTimer = setTimeout(() => {
           this.#reconcileTimer = null;
-          if (this.#lastDesiredAirgap === suspended) {
+          if (!this.#disposed && this.#lastDesiredAirgap === suspended) {
             void this.setAirgapSuspended(suspended, {
               timeoutMs,
               allowRetry: false,
             });
           }
         }, AIRGAP_RECONCILE_RETRY_MS);
+        this.#reconcileTimer.unref?.();
       }
     } finally {
       clearTimeout(timer);

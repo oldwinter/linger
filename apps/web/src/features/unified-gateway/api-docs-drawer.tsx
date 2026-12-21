@@ -50,7 +50,7 @@ export function ApiDocsDrawer({
   const openRef = useRef(open);
   const mountedRef = useRef(true);
   const secretReqSeqRef = useRef(0);
-  const keyVersion = status.keyRotatedAt ?? status.maskedApiKey;
+  const keyVersion = `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey}`;
   const keyVersionRef = useRef(keyVersion);
 
   useLayoutEffect(() => {

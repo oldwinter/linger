@@ -128,7 +128,7 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 	created := s.now().Unix()
 	data := make([]map[string]any, 0, len(all))
 	for _, m := range all {
-		if !m.Installed || !cfg.IsModelExposed(m.ID) {
+		if !isValidCatalogModel(m) || !cfg.IsModelExposed(m.ID) {
 			continue
 		}
 		data = append(data, openAIModelObject(m, created))

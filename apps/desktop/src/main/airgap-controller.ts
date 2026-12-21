@@ -37,6 +37,7 @@ export interface AirgapDaemonTarget {
 
 export interface AirgapSuspendableModule {
   setAirgapSuspended(suspended: boolean): Promise<void> | void;
+  dispose?(): void;
 }
 
 export interface AirgapWindowTarget {
@@ -206,6 +207,7 @@ export class AirgapController implements Module {
       this.#watcher.close();
       this.#watcher = undefined;
     }
+    this.#resolveUnifiedGateway()?.dispose?.();
     this.#ctx = undefined;
   }
 

@@ -40,6 +40,7 @@ export interface DesktopUnifiedGatewayStatus {
   readonly hasApiKey: boolean;
   readonly maskedApiKey: string;
   readonly keyRotatedAt?: string;
+  readonly keyVersion?: number;
   readonly modelCount: number;
   readonly exposedModelCount: number;
   readonly loadedModelCount: number;
@@ -53,6 +54,7 @@ export interface DesktopUnifiedGatewaySecret {
   readonly apiKey: string;
   readonly maskedKey: string;
   readonly rotatedAt?: string;
+  readonly keyVersion?: number;
 }
 
 export interface DesktopUnifiedGatewayModelEntry {

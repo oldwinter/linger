@@ -125,7 +125,9 @@ export function UnifiedGatewayPage() {
   const models = modelsQuery.data ?? EMPTY_MODELS;
   const metrics = metricsQuery.data;
 
-  const keyVersion = status ? (status.keyRotatedAt ?? status.maskedApiKey) : "";
+  const keyVersion = status
+    ? `${String(status.keyVersion ?? 0)}:${status.keyRotatedAt ?? ""}:${status.maskedApiKey}`
+    : "";
   const keyVersionRef = useRef(keyVersion);
 
   useLayoutEffect(() => {
@@ -264,6 +266,7 @@ export function UnifiedGatewayPage() {
           readonly ok: true;
           readonly maskedKey: string;
           readonly rotatedAt?: string;
+          readonly keyVersion?: number;
         }
       | {
           readonly ok: false;
@@ -279,7 +282,7 @@ export function UnifiedGatewayPage() {
       // Keep the raw rotated API key strictly inside ephemeral component state
       // so plaintext secrets never enter React Query's MutationCache, and
       // cancel/clear any in-flight getSecret spinner so Hide is never locked.
-      const nextVersion = res.data.rotatedAt ?? res.data.maskedKey;
+      const nextVersion = `${String(res.data.keyVersion ?? 0)}:${res.data.rotatedAt ?? ""}:${res.data.maskedKey}`;
       if (mountedRef.current) {
         secretReqSeqRef.current += 1;
         setLoadingSecret(false);
@@ -292,6 +295,9 @@ export function UnifiedGatewayPage() {
         ok: true,
         maskedKey: res.data.maskedKey,
         ...(res.data.rotatedAt ? { rotatedAt: res.data.rotatedAt } : {}),
+        ...(res.data.keyVersion !== undefined
+          ? { keyVersion: res.data.keyVersion }
+          : {}),
       };
     },
     onSuccess: (res) => {
@@ -307,6 +313,9 @@ export function UnifiedGatewayPage() {
                   hasApiKey: true,
                   maskedApiKey: res.maskedKey,
                   ...(res.rotatedAt ? { keyRotatedAt: res.rotatedAt } : {}),
+                  ...(res.keyVersion !== undefined
+                    ? { keyVersion: res.keyVersion }
+                    : {}),
                 }
               : prev,
         );

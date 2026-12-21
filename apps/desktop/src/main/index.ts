@@ -1484,6 +1484,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     // `--stop` or warm `/update` does not race local service teardown; explicit
     // `--quit` returns stopReason `"quit"` and tears down local models/services.
     stopHost: async (reason, budgetMs) => {
+      localVaultsHost.unifiedGateway?.dispose();
       await host.stop(
         reason,
         budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,

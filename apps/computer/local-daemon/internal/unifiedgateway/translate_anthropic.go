@@ -394,6 +394,9 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 	}
 	hasImages := false
 	for _, msg := range rawMessages {
+		if msg == nil {
+			return nil, hasImages, errors.New("each message must be a JSON object")
+		}
 		role, _ := msg["role"].(string)
 		switch role {
 		case "user":
@@ -408,7 +411,7 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 			userParts := make([]map[string]any, 0, len(blocks))
 			for _, rawBlock := range blocks {
 				block, ok := rawBlock.(map[string]any)
-				if !ok {
+				if !ok || block == nil {
 					return nil, hasImages, errors.New("user content blocks must be JSON objects")
 				}
 				bt, _ := block["type"].(string)
@@ -428,7 +431,15 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 						"content":      outContent,
 					})
 				case "text":
-					text, _ := block["text"].(string)
+					for k := range block {
+						if k != "type" && k != "text" && k != "cache_control" && k != "citations" {
+							return nil, hasImages, fmt.Errorf("unsupported field %q inside Anthropic user text block", k)
+						}
+					}
+					text, ok := block["text"].(string)
+					if !ok {
+						return nil, hasImages, errors.New("user text content block must include string field 'text'")
+					}
 					userParts = append(userParts, map[string]any{"type": "text", "text": text})
 				case "image":
 					hasImages = true
@@ -466,22 +477,28 @@ func convertAnthropicMessagesToChat(rawSystem json.RawMessage, rawMessages []map
 			}
 			blocks, ok := msg["content"].([]any)
 			if !ok {
-				messages = append(messages, map[string]any{"role": "assistant", "content": ""})
-				continue
+				return nil, hasImages, errors.New("assistant message content must be a string or array of content blocks")
 			}
 			var textParts []string
 			var toolCalls []map[string]any
 			for _, rawBlock := range blocks {
 				block, ok := rawBlock.(map[string]any)
-				if !ok {
+				if !ok || block == nil {
 					return nil, hasImages, errors.New("assistant content blocks must be JSON objects")
 				}
 				bt, _ := block["type"].(string)
 				switch bt {
 				case "text":
-					if text, ok := block["text"].(string); ok {
-						textParts = append(textParts, text)
+					for k := range block {
+						if k != "type" && k != "text" && k != "cache_control" && k != "citations" {
+							return nil, hasImages, fmt.Errorf("unsupported field %q inside Anthropic assistant text block", k)
+						}
 					}
+					text, ok := block["text"].(string)
+					if !ok {
+						return nil, hasImages, errors.New("assistant text content block must include string field 'text'")
+					}
+					textParts = append(textParts, text)
 				case "tool_use":
 					id, _ := block["id"].(string)
 					if id == "" {
@@ -580,9 +597,11 @@ func validateAnthropicToolResult(raw any) (string, error) {
 			if bt != "text" {
 				return "", fmt.Errorf("unsupported tool_result content block type %q; only text blocks are supported", bt)
 			}
-			if t, ok := obj["text"].(string); ok {
-				parts = append(parts, t)
+			t, ok := obj["text"].(string)
+			if !ok {
+				return "", errors.New("tool_result text block must include string field 'text'")
 			}
+			parts = append(parts, t)
 		}
 		return strings.Join(parts, "\n"), nil
 	default:
@@ -663,6 +682,9 @@ func parseToolArgumentsObject(raw string) map[string]any {
 }
 
 func buildNonStreamAnthropicMessage(raw []byte, modelID string) (map[string]any, int, int, error) {
+	if err := validateNonStreamChoices(raw); err != nil {
+		return nil, 0, 0, err
+	}
 	var parsed struct {
 		Choices []struct {
 			Message struct {
@@ -982,12 +1004,24 @@ func (s *Service) streamAnthropicFromChatSSE(
 		if len(chunk.Choices) == 0 {
 			return nil
 		}
-		sawChoice = true
+		for _, c := range chunk.Choices {
+			if c == nil {
+				return errUpstreamMalformedJSON
+			}
+		}
 		ch := chunk.Choices[0]
+		if hasMeaningfulStreamChoice(ch) {
+			sawChoice = true
+		} else {
+			return nil
+		}
 		if ch.FinishReason != nil && *ch.FinishReason != "" {
 			finishReason = *ch.FinishReason
 		}
-		d := ch.Delta
+		if ch.Delta == nil {
+			return nil
+		}
+		d := *ch.Delta
 		rField := d.ReasoningContent
 		if rField == "" {
 			rField = d.Reasoning
