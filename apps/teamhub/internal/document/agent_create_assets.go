@@ -11,6 +11,12 @@ import (
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 )
 
+// errAgentOrphanGuardMissing signals that a concurrent attempt cleared a
+// pre-registered document_purge_object_gc guard row before this transaction
+// locked the object keys; CreateAgentDocument rolls back and retries from
+// pre-registration so PutIfAbsent never runs without a durable GC guard row.
+var errAgentOrphanGuardMissing = errors.New("agent asset orphan guard row missing")
+
 // agentDocumentAsset is one embedded image of an Agent's Markdown, stored
 // under an Asset ID derived from the creation command.
 type agentDocumentAsset struct {
@@ -176,9 +182,12 @@ func purgeCandidateKeys(candidates []purgeObjectCandidate) []string {
 
 // storeAgentDocumentAssetsTx acquires canonical artifact-object advisory locks
 // inside the committing creation transaction (after idempotency replay checks
-// have already passed) and writes each embedded image before DB asset rows
-// commit. Returning the written object keys lets commitAgentDocumentCreation
-// enqueue compensating GC if the transaction rolls back.
+// have already passed), verifies under FOR UPDATE that every asset's
+// pre-registered document_purge_object_gc guard row still exists, and only then
+// writes each embedded image before DB asset rows commit. Returning
+// errAgentOrphanGuardMissing before any PutIfAbsent lets CreateAgentDocument
+// roll back and retry from pre-registration if a concurrent failed attempt
+// cleared the guard rows.
 func (s *Service) storeAgentDocumentAssetsTx(ctx context.Context, tx pgx.Tx, assets []agentDocumentAsset) ([]purgeObjectCandidate, error) {
 	if len(assets) == 0 {
 		return nil, nil
@@ -198,12 +207,47 @@ func (s *Service) storeAgentDocumentAssetsTx(ctx context.Context, tx pgx.Tx, ass
 		}
 		return 0
 	})
+	requiredKeys := make([]string, 0, len(ordered))
+	for _, asset := range ordered {
+		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
+		if len(requiredKeys) == 0 || requiredKeys[len(requiredKeys)-1] != objectKey {
+			requiredKeys = append(requiredKeys, objectKey)
+		}
+	}
+	for _, objectKey := range requiredKeys {
+		if err := lockArtifactObjectTx(ctx, tx, objectKey); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT object_key
+		FROM document_purge_object_gc
+		WHERE object_key = ANY($1)
+		ORDER BY object_key ASC
+		FOR UPDATE
+	`, requiredKeys)
+	if err != nil {
+		return nil, err
+	}
+	foundCount := 0
+	for rows.Next() {
+		var key string
+		if scanErr := rows.Scan(&key); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		foundCount++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if foundCount != len(requiredKeys) {
+		return nil, errAgentOrphanGuardMissing
+	}
 	written := make([]purgeObjectCandidate, 0, len(ordered))
 	for _, asset := range ordered {
 		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
-		if err := lockArtifactObjectTx(ctx, tx, objectKey); err != nil {
-			return written, err
-		}
 		expected := sha256.Sum256(asset.Contents)
 		obj, _, err := s.objects.PutIfAbsent(ctx, objectKey,
 			bytes.NewReader(asset.Contents), int64(len(asset.Contents)), expected)

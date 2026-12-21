@@ -2114,6 +2114,146 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 			t.Fatalf("multi-asset partial failure left %d residual guard row(s) in document_purge_object_gc", residualRows)
 		}
 	})
+
+	// 25. [Round 6 P2] Concurrent retry B skips pre-registration because attempt A
+	// already registered the guard rows; A then fails on asset 2 and clears both
+	// guard rows while B is paused at afterAgentOrphanGuardRegistered. When B
+	// resumes, storeAgentDocumentAssetsTx detects missing guard rows under FOR UPDATE,
+	// rolls back without calling PutIfAbsent, retries from pre-registration, verifies
+	// guard rows exist during PutIfAbsent, commits cleanly, and leaves zero residue.
+	t.Run("Round 6 P2 concurrent retry detects cleared guard rows, re-registers, and commits with zero orphans", func(t *testing.T) {
+		roomR6 := "room_ag_r6_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'R6GuardRetryRoom',$3)`, roomR6, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomR6, tenantID, actorAlice, actorAgent)
+		credR6 := "cred_ag_r6_" + suffix
+		credR6Hash := sha256.Sum256([]byte("cred-r6-" + suffix))
+		mustExec(`INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'r6-retry-test',clock_timestamp()+interval '1 hour')`,
+			credR6, credR6Hash[:], tenantID, actorAgent, agentMgmt)
+
+		png1 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII="
+		png2 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+		mdR6 := fmt.Sprintf("![one](data:image/png;base64,%s)\n\n![two](data:image/png;base64,%s)\n", png1, png2)
+		invR6 := "inv_r6_guard_retry_" + suffix
+		cmdR6 := stableCreateID("document_agent_creation_", actorAgent, invR6)
+		docR6 := stableCreateID("document_", actorAgent, invR6)
+		preparedR6, err := PrepareImport([]byte(mdR6))
+		if err != nil {
+			t.Fatalf("PrepareImport r6: %v", err)
+		}
+		_, plannedR6, err := svc.planAgentDocumentAssets(cmdR6, docR6, mdR6, preparedR6)
+		if err != nil || len(plannedR6) != 2 {
+			t.Fatalf("planAgentDocumentAssets r6=(%d, %v) want 2", len(plannedR6), err)
+		}
+		keysR6 := []string{
+			assetObjectID(plannedR6[0].Plan.IdempotencyKey),
+			assetObjectID(plannedR6[1].Plan.IdempotencyKey),
+		}
+		slices.Sort(keysR6)
+		secondKeyR6 := keysR6[1]
+
+		principalR6 := &agentcredential.Principal{
+			TenantID:     tenantID,
+			AgentActorID: actorAgent,
+			AgentID:      agentMgmt,
+			CredentialID: credR6,
+		}
+		inputR6 := CreateAgentDocumentInput{
+			Principal:          principalR6,
+			SourceInvocationID: invR6,
+			TargetKind:         "room",
+			TargetID:           roomR6,
+			Title:              "Concurrent Guard Retry",
+			Markdown:           mdR6,
+		}
+
+		// Synchronize attempt A (pre-registers -> lets B pre-register & skip -> A fails on asset 2 & clears guards -> releases B).
+		aRegistered := make(chan struct{})
+		bSkippedPreReg := make(chan struct{})
+		aFinishedCleanup := make(chan struct{})
+
+		putFailErr := errors.New("attempt A failed on second asset")
+		svcA := NewWithRuntime(pool, stubAgentImportRuntime{}, &failPutKeyObjectStore{
+			ObjectStore: objStore,
+			failKey:     secondKeyR6,
+			putErr:      putFailErr,
+		})
+		svcA.testHooks.afterAgentOrphanGuardRegistered = func(docID string) {
+			if docID == docR6 {
+				close(aRegistered)
+				<-bSkippedPreReg
+			}
+		}
+
+		var bPreRegCalls atomic.Int32
+		var guardCountAtBWrite atomic.Int32
+		svcB := NewWithRuntime(pool, stubAgentImportRuntime{}, objStore)
+		svcB.testHooks.afterAgentOrphanGuardRegistered = func(docID string) {
+			if docID != docR6 {
+				return
+			}
+			call := bPreRegCalls.Add(1)
+			if call == 1 {
+				// First attempt of B ran while A still held the guard rows (so B skipped inserting them).
+				close(bSkippedPreReg)
+				// Pause B until A fails on asset 2 and wipes both guard rows!
+				<-aFinishedCleanup
+			}
+		}
+		svcB.testHooks.afterAgentAssetsStored = func(docID string) error {
+			if docID == docR6 {
+				// Confirm BOTH guard rows exist on disk/DB when B writes assets!
+				var count int
+				if qErr := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key = ANY($1)`, keysR6).Scan(&count); qErr != nil {
+					return qErr
+				}
+				guardCountAtBWrite.Store(int32(count))
+			}
+			return nil
+		}
+
+		var (
+			wg   sync.WaitGroup
+			errA error
+			resB CreateAgentDocumentResult
+			errB error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, errA = svcA.CreateAgentDocument(ctx, inputR6)
+			close(aFinishedCleanup)
+		}()
+		go func() {
+			defer wg.Done()
+			<-aRegistered
+			resB, errB = svcB.CreateAgentDocument(ctx, inputR6)
+		}()
+		wg.Wait()
+
+		if !errors.Is(errA, putFailErr) {
+			t.Fatalf("attempt A err=%v want %v", errA, putFailErr)
+		}
+		if errB != nil || resB.DocumentID != docR6 || resB.Replayed {
+			t.Fatalf("attempt B=(%+v, %v) want committed doc %s", resB, errB, docR6)
+		}
+		if got := bPreRegCalls.Load(); got != 2 {
+			t.Fatalf("expected attempt B to retry pre-registration once after guard rows vanished, calls=%d want 2", got)
+		}
+		if got := guardCountAtBWrite.Load(); got != 2 {
+			t.Fatalf("expected both guard rows present during B's PutIfAbsent, got=%d want 2", got)
+		}
+		for _, k := range keysR6 {
+			if _, headErr := objStore.Head(ctx, k); headErr != nil {
+				t.Fatalf("expected committed asset %s on disk: %v", k, headErr)
+			}
+		}
+		var residual int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM document_purge_object_gc WHERE object_key = ANY($1)`, keysR6).Scan(&residual); err != nil || residual != 0 {
+			t.Fatalf("expected 0 residual guard rows after B committed: count=%d err=%v", residual, err)
+		}
+	})
 }
 
 type stubAgentImportRuntime struct {

@@ -86,7 +86,11 @@ func (s *Service) CreateAgentDocument(
 	for attempt := 0; attempt < 3; attempt++ {
 		result, err := s.commitAgentDocumentCreation(ctx, input, requestHash, authority,
 			commandID, documentID, assets, computed)
-		if !isDocumentSerializationFailure(err) || attempt == 2 {
+		retryable := isDocumentSerializationFailure(err) || errors.Is(err, errAgentOrphanGuardMissing)
+		if !retryable || attempt == 2 {
+			if errors.Is(err, errAgentOrphanGuardMissing) {
+				return CreateAgentDocumentResult{}, ErrConflict
+			}
 			return result, err
 		}
 	}
