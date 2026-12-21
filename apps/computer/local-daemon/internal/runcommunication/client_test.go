@@ -70,13 +70,13 @@ func TestRunCommunicationNeverReplaysAmbiguousWrite(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("X-TeamHub-Run-Grant") != "synthetic-grant" || r.Method != http.MethodPost || r.URL.Path != "/api/agent/v1/run-communication" || r.Header.Get("X-TeamHub-Expected-Agent-Id") != "test_agent" || r.Header.Get("X-TeamHub-Expected-Tenant-Id") != "test_tenant" {
 					t.Error("unexpected authority or transport")
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
 				var req Request
 				if json.NewDecoder(r.Body).Decode(&req) != nil {
 					t.Error("bad body")
-					w.WriteHeader(400)
+					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
 				if req.Action == "status" {
@@ -114,7 +114,7 @@ func TestRunCommunicationStatusNeverWrites(t *testing.T) {
 		if json.NewDecoder(r.Body).Decode(&req) != nil || req.Action != "status" || req.Text != "" {
 			t.Error("unexpected write")
 		}
-		w.WriteHeader(503)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
 	client := New(runTokenFixture(server.URL))
