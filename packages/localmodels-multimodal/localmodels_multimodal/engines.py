@@ -7,7 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import uuid
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -16,12 +16,18 @@ from .catalog import ENGINES, ENGINES_BY_ID, EngineSpec
 from .state import (
     RuntimePaths,
     TargetLock,
+    assert_no_symlink_in_tree,
+    atomic_swap_directory,
     atomic_write_json,
     clear_job_record,
     default_user_bin_dirs,
+    directory_size_bytes,
     ensure_private_dir,
+    is_platform_supported,
+    normalize_job_id,
     read_active_job,
     read_json_bounded,
+    recover_interrupted_swap,
     safe_rmtree,
     sanitized_subprocess_env,
     terminate_process_group,
@@ -33,10 +39,16 @@ EmitFn = Callable[[Dict[str, Any]], None]
 
 
 class MultimodalError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        transfers: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.transfers: List[Dict[str, Any]] = list(transfers) if transfers else []
 
 
 def _is_executable(path: Path) -> bool:
@@ -95,10 +107,14 @@ def _resolve_external_binary(spec: EngineSpec, home: Path, extra_path_dirs: Opti
 
 def _probe_managed_binary(spec: EngineSpec, paths: RuntimePaths) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     bin_dir = paths.engine_bin_dir(spec.id)
+    try:
+        assert_no_symlink_in_tree(bin_dir, paths.tools_dir)
+    except ValueError:
+        return None, None
     found = _find_in_dir(bin_dir, spec.executables)
     if found is None:
         return None, None
-    manifest = read_json_bounded(paths.engine_manifest(spec.id))
+    manifest = read_json_bounded(paths.engine_manifest(spec.id), trusted_root=paths.tools_dir)
     return found, manifest
 
 
@@ -157,7 +173,7 @@ def probe_engine(
         }
 
     busy = state in ("installing", "uninstalling")
-    supported = bool(platform_info.get("supported"))
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
     return {
         "id": spec.id,
         "name": spec.name,
@@ -166,6 +182,9 @@ def probe_engine(
         "origin": origin,
         "installed": installed,
         "running": False,
+        "supported": supported,
+        "unsupported_reason": unsupported_reason,
+        "supported_platforms": list(spec.supported_platforms),
         "can_install": supported and not installed and not busy,
         "can_uninstall": origin == "managed" and not busy,
         "supports_service_control": spec.supports_service_control,
@@ -200,15 +219,27 @@ def _find_uv(home: Path) -> Optional[str]:
 
 
 def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         argv,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        check=False,
     )
-    output = (proc.stdout or "").strip()
+    try:
+        stdout_text, _ = proc.communicate()
+    except BaseException:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+        except OSError:
+            pass
+        raise
+    output = (stdout_text or "").strip()
     if proc.returncode != 0:
         tail = output[-600:] if len(output) > 600 else output
         raise MultimodalError(
@@ -243,6 +274,21 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
     return ""
 
 
+def _resolve_install_host(pkg_spec: str, env: Dict[str, str]) -> str:
+    trimmed = pkg_spec.strip()
+    if trimmed.startswith("git+"):
+        parsed = urllib.parse.urlparse(trimmed[4:])
+        if parsed.hostname:
+            return parsed.hostname.lower()
+    for env_key in ("UV_DEFAULT_INDEX", "PIP_INDEX_URL"):
+        raw = env.get(env_key, "").strip()
+        if raw:
+            parsed = urllib.parse.urlparse(raw)
+            if parsed.hostname:
+                return parsed.hostname.lower()
+    return "pypi.org"
+
+
 def install_engine(
     engine_id: str,
     paths: RuntimePaths,
@@ -252,14 +298,16 @@ def install_engine(
     python_bin: Optional[str] = None,
     package_override: Optional[str] = None,
     disable_uv: bool = False,
+    job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     spec = ENGINES_BY_ID.get(engine_id)
     if spec is None:
         raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
-    if not platform_info.get("supported"):
+    supported, unsupported_reason = is_platform_supported(spec.supported_platforms, platform_info)
+    if not supported:
         raise MultimodalError(
             "PLATFORM_UNSUPPORTED",
-            f"Engine {spec.name} requires Apple Silicon macOS (arm64).",
+            f"Engine {spec.name} is not supported on this computer: {unsupported_reason}",
         )
 
     existing_managed, _ = _probe_managed_binary(spec, paths)
@@ -268,15 +316,57 @@ def install_engine(
         emit({"schema": SCHEMA_EVENT, "event": "result", "target_type": "engine", "target_id": spec.id, "engine": status})
         return status
 
+    try:
+        resolved_job_id = normalize_job_id(job_id, "eng")
+    except ValueError as exc:
+        raise MultimodalError("INVALID_JOB_ID", str(exc)) from exc
+
     lock = TargetLock(paths, "engine", spec.id)
-    if not lock.acquire():
+    try:
+        acquired = lock.acquire()
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Engine {spec.name} already has an active operation.")
 
-    job_id = f"eng-{uuid.uuid4().hex[:12]}"
+    job_id = resolved_job_id
     started_at = utc_now_iso()
-    ensure_private_dir(paths.multimodal_tools_root)
-    staging_root = paths.multimodal_tools_root / f".{spec.id}.tmp-{job_id}"
     final_root = paths.engine_root(spec.id)
+    staging_root = paths.multimodal_tools_root / f".{spec.id}.tmp-{job_id}"
+    trusted_tools_root = paths.trusted_root_for(final_root, paths.tools_dir)
+    try:
+        ensure_private_dir(paths.multimodal_tools_root, trusted_root=trusted_tools_root)
+        assert_no_symlink_in_tree(final_root, trusted_tools_root)
+        assert_no_symlink_in_tree(staging_root, trusted_tools_root)
+        recover_interrupted_swap(final_root, trusted_tools_root, spec.id)
+    except ValueError as exc:
+        lock.release()
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+    env = sanitized_subprocess_env()
+    pkg_spec = package_override or spec.package_spec
+    source_host = _resolve_install_host(pkg_spec, env)
+
+    def _emit_engine_transfer(status: str, est_bytes: int) -> List[Dict[str, Any]]:
+        transfers = [
+            {
+                "host": source_host,
+                "bytes_received": max(0, int(est_bytes)),
+                "status": status,
+                "estimated": True,
+            }
+        ]
+        emit(
+            {
+                "schema": SCHEMA_EVENT,
+                "event": "transfer_summary",
+                "target_type": "engine",
+                "target_id": spec.id,
+                "job_id": job_id,
+                "transfers": transfers,
+            }
+        )
+        return transfers
 
     def record_progress(phase: str, message: str) -> None:
         write_job_record(
@@ -308,6 +398,7 @@ def install_engine(
         )
 
     cancelled = False
+    install_attempted = False
 
     def handle_term(_signum: int, _frame: Any) -> None:
         nonlocal cancelled
@@ -317,24 +408,24 @@ def install_engine(
     prev_term = signal.signal(signal.SIGTERM, handle_term)
     try:
         record_progress("venv", f"Creating isolated Python environment for {spec.name}")
-        ensure_private_dir(staging_root)
+        ensure_private_dir(staging_root, trusted_root=paths.tools_dir)
         staging_venv = staging_root / "venv"
         venv_bin = staging_venv / ("Scripts" if os.name == "nt" else "bin")
         venv_python = venv_bin / ("python.exe" if os.name == "nt" else "python")
 
-        env = sanitized_subprocess_env()
         uv_path = None if disable_uv else _find_uv(paths.resolved_home())
         base_python = python_bin or sys.executable
-        pkg_spec = package_override or spec.package_spec
 
         if uv_path:
             _run_checked([uv_path, "venv", "--python", base_python, str(staging_venv)], env)
             record_progress("install", f"Installing {spec.name} via uv")
+            install_attempted = True
             _run_checked([uv_path, "pip", "install", "--python", str(venv_python), pkg_spec], env)
         else:
             _run_checked([base_python, "-m", "venv", str(staging_venv)], env)
             pip_bin = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
             record_progress("install", f"Installing {spec.name} via pip")
+            install_attempted = True
             _run_checked([str(pip_bin), "install", "--no-cache-dir", pkg_spec], env)
 
         record_progress("verify", f"Verifying {spec.name} CLI executables")
@@ -355,13 +446,21 @@ def install_engine(
                 "installer": "uv" if uv_path else "pip",
                 "installed_at": utc_now_iso(),
             },
+            trusted_root=paths.tools_dir,
         )
 
-        if final_root.exists():
-            safe_rmtree(final_root, paths.multimodal_tools_root)
-        os.replace(staging_root, final_root)
+        atomic_swap_directory(staging_root, final_root, trusted_tools_root, f".{spec.id}.bak-{job_id}")
         clear_job_record(paths, "engine", spec.id)
 
+        installed_bytes = directory_size_bytes(final_root)
+        transfers = [
+            {
+                "host": source_host,
+                "bytes_received": installed_bytes,
+                "status": "complete",
+                "estimated": True,
+            }
+        ]
         status = probe_engine(spec, paths, platform_info)
         emit(
             {
@@ -370,17 +469,33 @@ def install_engine(
                 "target_type": "engine",
                 "target_id": spec.id,
                 "job_id": job_id,
+                "source_host": source_host,
+                "transferred_bytes": installed_bytes,
+                "estimated": True,
+                "transfers": transfers,
                 "engine": status,
             }
         )
         return status
     except KeyboardInterrupt:
-        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
+        transfers = _emit_engine_transfer("cancelled", partial_bytes) if install_attempted else []
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         clear_job_record(paths, "engine", spec.id)
         code = "CANCELLED" if cancelled else "INTERRUPTED"
-        raise MultimodalError(code, f"Engine {spec.name} installation cancelled.")
+        raise MultimodalError(code, f"Engine {spec.name} installation cancelled.", transfers=transfers)
     except MultimodalError as exc:
-        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
+        transfers = exc.transfers or (
+            _emit_engine_transfer("failed", partial_bytes) if install_attempted else []
+        )
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "engine",
@@ -397,9 +512,15 @@ def install_engine(
                 "started_at": started_at,
             },
         )
+        exc.transfers = transfers
         raise
     except Exception as exc:
-        safe_rmtree(staging_root, paths.multimodal_tools_root)
+        partial_bytes = directory_size_bytes(staging_root) if staging_root.exists() else 0
+        transfers = _emit_engine_transfer("failed", partial_bytes) if install_attempted else []
+        try:
+            safe_rmtree(staging_root, trusted_tools_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "engine",
@@ -416,7 +537,7 @@ def install_engine(
                 "started_at": started_at,
             },
         )
-        raise MultimodalError("INSTALL_FAILED", str(exc)) from exc
+        raise MultimodalError("INSTALL_FAILED", str(exc), transfers=transfers) from exc
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         lock.release()
@@ -432,11 +553,17 @@ def uninstall_engine(
         raise MultimodalError("ENGINE_UNKNOWN", f"Unknown engine: {engine_id}")
 
     lock = TargetLock(paths, "engine", spec.id)
-    if not lock.acquire():
+    try:
+        acquired = lock.acquire()
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Engine {spec.name} already has an active operation.")
 
     try:
         managed_root = paths.engine_root(spec.id)
+        trusted_tools_root = paths.trusted_root_for(managed_root, paths.tools_dir)
+        recover_interrupted_swap(managed_root, trusted_tools_root, spec.id)
         if not managed_root.exists():
             status = probe_engine(spec, paths, platform_info)
             if status["origin"] == "external":
@@ -447,7 +574,7 @@ def uninstall_engine(
             clear_job_record(paths, "engine", spec.id)
             return probe_engine(spec, paths, platform_info)
 
-        safe_rmtree(managed_root, paths.multimodal_tools_root)
+        safe_rmtree(managed_root, paths.tools_dir)
         clear_job_record(paths, "engine", spec.id)
         return probe_engine(spec, paths, platform_info)
     finally:

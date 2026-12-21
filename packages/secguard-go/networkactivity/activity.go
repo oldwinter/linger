@@ -183,6 +183,64 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 	})
 }
 
+// RecordTransfer appends a bounded metadata-only transfer event (such as a
+// completed local model or engine download executed by a helper subprocess).
+// It never stores URLs, headers, payloads, or credentials.
+func (l *Ledger) RecordTransfer(
+	scope Scope,
+	source, kind, targetHost string,
+	sent, received int64,
+	estimated bool,
+	state string,
+) {
+	if l == nil {
+		return
+	}
+	if source == "" {
+		source = SourceModel
+	}
+	if kind == "" {
+		kind = "download"
+	}
+	if sent < 0 {
+		sent = 0
+	}
+	if received < 0 {
+		received = 0
+	}
+	switch state {
+	case "complete", "failed", "cancelled", "partial":
+	default:
+		state = "complete"
+	}
+	cleanedHost := target(targetHost)
+	b := "internet"
+	if cleanedHost == "localhost" {
+		b = "local"
+	} else if ip := net.ParseIP(cleanedHost); ip != nil {
+		switch {
+		case ip.IsLoopback():
+			b = "local"
+		case ip.IsPrivate() || ip.IsLinkLocalUnicast():
+			b = "lan"
+		}
+	}
+	l.record(Event{
+		ID:        newEventID(),
+		Source:    source,
+		Kind:      kind,
+		Target:    cleanedHost,
+		Boundary:  b,
+		Sent:      sent,
+		Received:  received,
+		Estimated: estimated,
+		State:     state,
+		Room:      scope.Room,
+		Turn:      scope.Turn,
+		owner:     scope.Owner,
+	})
+}
+
 func newEventID() string {
 	var nonce [12]byte
 	_, _ = rand.Read(nonce[:])
@@ -301,7 +359,7 @@ func isDiscordGatewayResumeHost(host string) bool {
 func target(host string) string {
 	host = strings.ToLower(host)
 	switch host {
-	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "api.github.com", "api.linear.app", "slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com", "backend.composio.dev", "huggingface.co", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "api.dingtalk.com", "oapi.dingtalk.com", "wss-open-connection.dingtalk.com":
+	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "api.github.com", "api.linear.app", "slack.com", "files.slack.com", "wss-primary.slack.com", "wss-backup.slack.com", "backend.composio.dev", "huggingface.co", "www.huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cdn-lfs-eu-1.huggingface.co", "cas-bridge.xethub.hf.co", "transfer.xethub.hf.co", "hf-mirror.com", "www.hf-mirror.com", "cdn-lfs.hf-mirror.com", "modelscope.cn", "www.modelscope.cn", "pypi.org", "files.pythonhosted.org", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "api.dingtalk.com", "oapi.dingtalk.com", "wss-open-connection.dingtalk.com":
 		return host
 	}
 	if isDiscordGatewayResumeHost(host) {

@@ -6593,6 +6593,81 @@ func (e LocalGatewayRuntimeTier) Valid() bool {
 	}
 }
 
+// Defines values for LocalHardwareAccelViewDetectedBackend.
+const (
+	LocalHardwareAccelBackendCoreml   LocalHardwareAccelViewDetectedBackend = "coreml"
+	LocalHardwareAccelBackendCpu      LocalHardwareAccelViewDetectedBackend = "cpu"
+	LocalHardwareAccelBackendCuda     LocalHardwareAccelViewDetectedBackend = "cuda"
+	LocalHardwareAccelBackendDirectml LocalHardwareAccelViewDetectedBackend = "directml"
+	LocalHardwareAccelBackendMetal    LocalHardwareAccelViewDetectedBackend = "metal"
+)
+
+// Valid indicates whether the value is a known member of the LocalHardwareAccelViewDetectedBackend enum.
+func (e LocalHardwareAccelViewDetectedBackend) Valid() bool {
+	switch e {
+	case LocalHardwareAccelBackendCoreml:
+		return true
+	case LocalHardwareAccelBackendCpu:
+		return true
+	case LocalHardwareAccelBackendCuda:
+		return true
+	case LocalHardwareAccelBackendDirectml:
+		return true
+	case LocalHardwareAccelBackendMetal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHardwareAccelViewEffectiveBackend.
+const (
+	LocalHardwareAccelEffectiveCoreml   LocalHardwareAccelViewEffectiveBackend = "coreml"
+	LocalHardwareAccelEffectiveCpu      LocalHardwareAccelViewEffectiveBackend = "cpu"
+	LocalHardwareAccelEffectiveCuda     LocalHardwareAccelViewEffectiveBackend = "cuda"
+	LocalHardwareAccelEffectiveDirectml LocalHardwareAccelViewEffectiveBackend = "directml"
+	LocalHardwareAccelEffectiveMetal    LocalHardwareAccelViewEffectiveBackend = "metal"
+)
+
+// Valid indicates whether the value is a known member of the LocalHardwareAccelViewEffectiveBackend enum.
+func (e LocalHardwareAccelViewEffectiveBackend) Valid() bool {
+	switch e {
+	case LocalHardwareAccelEffectiveCoreml:
+		return true
+	case LocalHardwareAccelEffectiveCpu:
+		return true
+	case LocalHardwareAccelEffectiveCuda:
+		return true
+	case LocalHardwareAccelEffectiveDirectml:
+		return true
+	case LocalHardwareAccelEffectiveMetal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalHardwareAccelViewSyncState.
+const (
+	LocalHardwareAccelSyncPartial          LocalHardwareAccelViewSyncState = "partial"
+	LocalHardwareAccelSyncPendingReconnect LocalHardwareAccelViewSyncState = "pending_reconnect"
+	LocalHardwareAccelSyncSynced           LocalHardwareAccelViewSyncState = "synced"
+)
+
+// Valid indicates whether the value is a known member of the LocalHardwareAccelViewSyncState enum.
+func (e LocalHardwareAccelViewSyncState) Valid() bool {
+	switch e {
+	case LocalHardwareAccelSyncPartial:
+		return true
+	case LocalHardwareAccelSyncPendingReconnect:
+		return true
+	case LocalHardwareAccelSyncSynced:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalHealthActionKind.
 const (
 	LocalHealthActionKindApplyTuning LocalHealthActionKind = "apply_tuning"
@@ -25884,6 +25959,39 @@ type LocalGatewayView struct {
 	ViewerIsOwner bool  `json:"viewer_is_owner"`
 }
 
+// LocalHardwareAccelUpdateRequest Toggle local hardware acceleration on or off for a Local Computer.
+type LocalHardwareAccelUpdateRequest struct {
+	Enabled bool `json:"enabled"`
+}
+
+// LocalHardwareAccelView Local hardware acceleration preference and detected backend for a Local Computer.
+type LocalHardwareAccelView struct {
+	AppliesTo          *[]string `json:"applies_to,omitempty"`
+	AvailableProviders []string  `json:"available_providers"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId        Id                                     `json:"computer_id"`
+	DaemonSynced      *bool                                  `json:"daemon_synced,omitempty"`
+	DetectedBackend   LocalHardwareAccelViewDetectedBackend  `json:"detected_backend"`
+	DeviceLabel       string                                 `json:"device_label"`
+	EffectiveBackend  LocalHardwareAccelViewEffectiveBackend `json:"effective_backend"`
+	Enabled           bool                                   `json:"enabled"`
+	ExcludedEngines   *[]string                              `json:"excluded_engines,omitempty"`
+	Online            bool                                   `json:"online"`
+	SyncState         *LocalHardwareAccelViewSyncState       `json:"sync_state,omitempty"`
+	UpdatedAt         *string                                `json:"updated_at,omitempty"`
+	VoiceUseGpuSynced *bool                                  `json:"voice_use_gpu_synced,omitempty"`
+}
+
+// LocalHardwareAccelViewDetectedBackend defines model for LocalHardwareAccelView.DetectedBackend.
+type LocalHardwareAccelViewDetectedBackend string
+
+// LocalHardwareAccelViewEffectiveBackend defines model for LocalHardwareAccelView.EffectiveBackend.
+type LocalHardwareAccelViewEffectiveBackend string
+
+// LocalHardwareAccelViewSyncState defines model for LocalHardwareAccelView.SyncState.
+type LocalHardwareAccelViewSyncState string
+
 // LocalHealthActionKind defines model for LocalHealthActionKind.
 type LocalHealthActionKind string
 
@@ -27151,8 +27259,9 @@ type LocalMultimodalArbiterStatus struct {
 
 // LocalMultimodalEngineView Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video).
 type LocalMultimodalEngineView struct {
-	CanInstall   bool `json:"can_install"`
-	CanUninstall bool `json:"can_uninstall"`
+	CanInstall   bool    `json:"can_install"`
+	CanUninstall bool    `json:"can_uninstall"`
+	Description  *string `json:"description,omitempty"`
 
 	// Error Structured terminal error recorded on one multimodal engine or model.
 	Error       *LocalMultimodalError       `json:"error,omitempty"`
@@ -27167,7 +27276,10 @@ type LocalMultimodalEngineView struct {
 	Origin                 LocalMultimodalEngineViewOrigin   `json:"origin"`
 	Running                bool                              `json:"running"`
 	State                  LocalMultimodalEngineViewState    `json:"state"`
+	Supported              *bool                             `json:"supported,omitempty"`
+	SupportedPlatforms     *[]string                         `json:"supported_platforms,omitempty"`
 	SupportsServiceControl bool                              `json:"supports_service_control"`
+	UnsupportedReason      *string                           `json:"unsupported_reason,omitempty"`
 	Version                *string                           `json:"version,omitempty"`
 }
 
@@ -27218,10 +27330,13 @@ type LocalMultimodalJobStatusStatus string
 
 // LocalMultimodalModelView Curated non-LLM local multimodal model managed by the companion package.
 type LocalMultimodalModelView struct {
-	CanDownload bool                           `json:"can_download"`
-	CanRemove   bool                           `json:"can_remove"`
-	DiskBytes   int64                          `json:"disk_bytes"`
-	Engine      LocalMultimodalModelViewEngine `json:"engine"`
+	ArtifactRepoId *string                        `json:"artifact_repo_id,omitempty"`
+	ArtifactsCount *int                           `json:"artifacts_count,omitempty"`
+	CanDownload    bool                           `json:"can_download"`
+	CanRemove      bool                           `json:"can_remove"`
+	Description    *string                        `json:"description,omitempty"`
+	DiskBytes      int64                          `json:"disk_bytes"`
+	Engine         LocalMultimodalModelViewEngine `json:"engine"`
 
 	// Error Structured terminal error recorded on one multimodal engine or model.
 	Error              *LocalMultimodalError `json:"error,omitempty"`
@@ -27242,7 +27357,11 @@ type LocalMultimodalModelView struct {
 	Resident               bool                             `json:"resident"`
 	Role                   string                           `json:"role"`
 	State                  LocalMultimodalModelViewState    `json:"state"`
+	Supported              *bool                            `json:"supported,omitempty"`
+	SupportedPlatforms     *[]string                        `json:"supported_platforms,omitempty"`
 	SupportsEdit           bool                             `json:"supports_edit"`
+	UnsupportedReason      *string                          `json:"unsupported_reason,omitempty"`
+	UpstreamRepoId         *string                          `json:"upstream_repo_id,omitempty"`
 }
 
 // LocalMultimodalModelViewEngine defines model for LocalMultimodalModelView.Engine.
@@ -38711,6 +38830,9 @@ type RunLocalHealthCheckupJSONRequestBody = RunLocalHealthCheckupRequest
 
 // SetLocalComputerDownloadSourceJSONRequestBody defines body for SetLocalComputerDownloadSource for application/json ContentType.
 type SetLocalComputerDownloadSourceJSONRequestBody = DownloadSourcePreferenceRequest
+
+// SetLocalComputerHardwareAccelJSONRequestBody defines body for SetLocalComputerHardwareAccel for application/json ContentType.
+type SetLocalComputerHardwareAccelJSONRequestBody = LocalHardwareAccelUpdateRequest
 
 // ActOnLocalComputerModelsKitUpdateJSONRequestBody defines body for ActOnLocalComputerModelsKitUpdate for application/json ContentType.
 type ActOnLocalComputerModelsKitUpdateJSONRequestBody = LocalModelsKitUpdateActionRequest

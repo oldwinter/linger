@@ -314,6 +314,7 @@ type App struct {
 	skillPackageAuditState     atomic.Int32
 	retention                  *retention.Sweeper
 	herdrCoreOps               herdrCoreOpCache
+	hardwareAccelPendingSync   hardwareAccelPendingStore
 }
 
 // Deps are the outside systems TeamHub calls, and the seams a test observes

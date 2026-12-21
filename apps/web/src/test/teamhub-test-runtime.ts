@@ -1504,6 +1504,65 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     )
     .on(
       "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          applies_to: ["voice_asr", "voice_tts", "onnx_extensions"],
+          available_providers: ["metal", "coreml", "cpu"],
+          computer_id: computer.computer_id,
+          daemon_synced: computer.status === "online",
+          detected_backend: "metal" as const,
+          device_label: "Apple Silicon · Metal / CoreML",
+          effective_backend: "metal" as const,
+          enabled: true,
+          excluded_engines: ["mflux", "mlx-video"],
+          online: computer.status === "online",
+          sync_state:
+            computer.status === "online"
+              ? ("synced" as const)
+              : ("pending_reconnect" as const),
+          voice_use_gpu_synced: true,
+        };
+      },
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const enabled =
+          typeof body === "object" &&
+          body !== null &&
+          "enabled" in body &&
+          Boolean(body.enabled);
+        return {
+          applies_to: ["voice_asr", "voice_tts", "onnx_extensions"],
+          available_providers: ["metal", "coreml", "cpu"],
+          computer_id: computer.computer_id,
+          daemon_synced: computer.status === "online",
+          detected_backend: "metal" as const,
+          device_label: "Apple Silicon · Metal / CoreML",
+          effective_backend: enabled ? "metal" : "cpu",
+          enabled,
+          excluded_engines: ["mflux", "mlx-video"],
+          online: computer.status === "online",
+          sync_state:
+            computer.status === "online"
+              ? ("synced" as const)
+              : ("pending_reconnect" as const),
+          voice_use_gpu_synced: true,
+        };
+      },
+    )
+    .on(
+      "GET",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech",
       ({ params }) => {
         const computer = seed.localComputers.find(

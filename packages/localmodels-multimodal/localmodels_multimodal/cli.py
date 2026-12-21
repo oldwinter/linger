@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,7 +23,13 @@ from .models import (
     probe_all_models,
     remove_model,
 )
-from .state import RuntimePaths, detect_platform, utc_now_iso
+from .state import (
+    RuntimePaths,
+    detect_hardware_accel,
+    detect_platform,
+    utc_now_iso,
+    write_hardware_accel_pref,
+)
 
 
 def _emit_json(payload: Dict[str, Any]) -> None:
@@ -30,12 +37,17 @@ def _emit_json(payload: Dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _lexical_abs_path(raw: str) -> Path:
+    """Expand ~ and normalize . / .. lexically without dereferencing symlinks."""
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
 def _build_paths(args: argparse.Namespace) -> RuntimePaths:
-    base_dir = Path(args.base_dir).expanduser().resolve()
-    state_dir = Path(args.state_dir).expanduser().resolve() if args.state_dir else (base_dir / "state")
-    tools_dir = Path(args.tools_dir).expanduser().resolve() if args.tools_dir else (state_dir.parent / "tools")
-    omlx_model_dir = Path(args.omlx_model_dir).expanduser().resolve() if args.omlx_model_dir else None
-    home_dir = Path(args.home_dir).expanduser().resolve() if args.home_dir else None
+    base_dir = _lexical_abs_path(args.base_dir)
+    state_dir = _lexical_abs_path(args.state_dir) if args.state_dir else (base_dir / "state")
+    tools_dir = _lexical_abs_path(args.tools_dir) if args.tools_dir else (state_dir.parent / "tools")
+    omlx_model_dir = _lexical_abs_path(args.omlx_model_dir) if args.omlx_model_dir else None
+    home_dir = _lexical_abs_path(args.home_dir) if args.home_dir else None
     return RuntimePaths(
         base_dir=base_dir,
         state_dir=state_dir,
@@ -55,6 +67,7 @@ def build_status_document(
         "version": VERSION,
         "observed_at": utc_now_iso(),
         "platform": platform_info,
+        "hardware_accel": detect_hardware_accel(paths, platform_info),
         "engines": probe_all_engines(paths, platform_info, extra_path_dirs),
         "models": probe_all_models(paths, platform_info),
     }
@@ -101,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--python-bin", default="")
             p.add_argument("--package-override", default="")
             p.add_argument("--disable-uv", action="store_true")
+            p.add_argument("--job-id", default="")
 
     model_cmd = sub.add_parser("model", help="Download, remove, or cancel a model.")
     model_sub = model_cmd.add_subparsers(dest="action", required=True)
@@ -111,6 +125,15 @@ def build_parser() -> argparse.ArgumentParser:
         if act == "download":
             p.add_argument("--region", default="")
             p.add_argument("--hf-endpoint", default="")
+            p.add_argument("--job-id", default="")
+
+    accel_cmd = sub.add_parser("hardware-accel", help="Get or set hardware acceleration preference.")
+    accel_sub = accel_cmd.add_subparsers(dest="action", required=True)
+    accel_get = accel_sub.add_parser("get")
+    _add_common_flags(accel_get)
+    accel_set = accel_sub.add_parser("set")
+    accel_set.add_argument("--enabled", required=True, choices=("true", "false"))
+    _add_common_flags(accel_set)
 
     return parser
 
@@ -137,6 +160,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     python_bin=args.python_bin or None,
                     package_override=args.package_override or None,
                     disable_uv=bool(args.disable_uv),
+                    job_id=args.job_id or None,
                 )
                 return 0
             if args.action == "uninstall":
@@ -175,6 +199,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     _emit_json,
                     region=args.region or None,
                     hf_endpoint=args.hf_endpoint or None,
+                    job_id=args.job_id or None,
                 )
                 return 0
             if args.action == "remove":
@@ -204,6 +229,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 return 0
 
+        if args.command == "hardware-accel":
+            if args.action == "get":
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "get",
+                        "hardware_accel": detect_hardware_accel(paths, platform_info),
+                    }
+                )
+                return 0
+            if args.action == "set":
+                write_hardware_accel_pref(paths, args.enabled == "true")
+                _emit_json(
+                    {
+                        "schema": SCHEMA_ACTION,
+                        "ok": True,
+                        "action": "set",
+                        "hardware_accel": detect_hardware_accel(paths, platform_info),
+                    }
+                )
+                return 0
+
         raise MultimodalError("INVALID_COMMAND", "Unsupported command.")
     except MultimodalError as exc:
         schema = SCHEMA_EVENT if getattr(args, "jsonl", False) else SCHEMA_ACTION
@@ -214,5 +262,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "code": exc.code,
             "message": exc.message,
         }
+        if exc.transfers:
+            payload["transfers"] = exc.transfers
         _emit_json(payload)
         return 1

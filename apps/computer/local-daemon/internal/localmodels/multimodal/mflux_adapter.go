@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -670,10 +671,14 @@ func (a *MFluxAdapter) runOneShotCLI(
 	outputPath := filepath.Join(tmpDir, "output.png")
 
 	localModelPath := a.resolveLocalModelPath(preset)
+	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
+		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, preset.ID)
+	}
 	args := buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, localModelPath, a.cfg.ExtraArgs)
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.Env = appendOfflineInferenceEnv(buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs))
 	cmd.Stdout = outputBuf
 	cmd.Stderr = outputBuf
 	if err := process.Start(cmd); err != nil {
@@ -869,14 +874,10 @@ func (a *MFluxAdapter) resolveLocalModelPath(preset ImagePreset) string {
 		return ""
 	}
 	candidate := filepath.Join(filepath.Clean(baseDir), "multimodal", "mflux", preset.ID)
-	info, err := os.Lstat(candidate)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if !verifyLocalModelWeightsDir(baseDir, candidate) {
 		return ""
 	}
-	if _, err := os.Stat(filepath.Join(candidate, ".complete.json")); err == nil {
-		return candidate
-	}
-	return ""
+	return candidate
 }
 
 func buildMFluxCLIArgs(
