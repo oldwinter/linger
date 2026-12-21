@@ -68,6 +68,7 @@ import { ActorAvatar } from "../../members/actor-avatar";
 import { AgentStatusDot } from "../../members/agent-status";
 import { RoomAvatar } from "../../members/room-avatar";
 import {
+  roomQueryOptions,
   roomRoutinesQueryKey,
   tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
@@ -209,8 +210,34 @@ export function AgentTaskSidebarPanel({
     setSelectedDecisionId(null);
     setFilter(DEFAULT_AGENT_SIDEBAR_FILTER);
     setClosedLimit(INITIAL_CLOSED_LIMIT);
+    setCreateDialogOpen(false);
     setRowError(null);
   }
+
+  // Clear open creation dialog state on transition into archived read-only mode
+  // so restoring later never ghost-reopens a stale dialog.
+  const [prevRoomArchived, setPrevRoomArchived] = useState(roomArchived);
+  if (prevRoomArchived !== roomArchived) {
+    setPrevRoomArchived(roomArchived);
+    if (roomArchived) {
+      setCreateDialogOpen(false);
+    }
+  }
+
+  const roomQuery = useQuery({
+    ...roomQueryOptions(client, tenantId, roomId),
+    enabled: !hidden && roomArchived && Boolean(roomId),
+    retry: false,
+  });
+  const assistantArchived = Boolean(
+    roomArchived && roomQuery.data?.direct_peer_archived,
+  );
+  const directPeerDeleted = Boolean(
+    roomArchived &&
+    isDirectRoom &&
+    roomQuery.data?.direct_peer_active === false &&
+    !roomQuery.data?.direct_peer_archived,
+  );
 
   const workItemsQuery = useRoomWorkItems({
     client,
@@ -602,7 +629,9 @@ export function AgentTaskSidebarPanel({
       disabled: roomArchived,
       icon: <Icon icon={PlusSignIcon} size={14} />,
       label: t(m.newWorkItem),
-      onSelect: () => setCreateDialogOpen(true),
+      onSelect: () => {
+        if (!roomArchived) setCreateDialogOpen(true);
+      },
     },
     {
       icon: <Icon icon={RefreshIcon} size={14} />,
@@ -689,7 +718,9 @@ export function AgentTaskSidebarPanel({
                     showTitle={false}
                     size="sm"
                   />
-                  {agentAvailability && !roomArchived ? (
+                  {agentAvailability &&
+                  !assistantArchived &&
+                  !directPeerDeleted ? (
                     <AgentStatusDot
                       availability={agentAvailability}
                       className="absolute -right-0.5 -bottom-0.5"
@@ -978,9 +1009,11 @@ export function AgentTaskSidebarPanel({
               </p>
               <p className="leading-4">
                 {roomArchived
-                  ? isDirectRoom
+                  ? assistantArchived
                     ? t(am.emptyArchivedAssistantBody, { name: headerName })
-                    : t(am.emptyArchivedRoomBody)
+                    : isDirectRoom
+                      ? t(am.emptyArchivedConversationBody)
+                      : t(am.emptyArchivedRoomBody)
                   : isDirectRoom
                     ? t(m.emptyNoItemsBody, { name: headerName })
                     : t(roomActionsMessages.roomWorkIdle)}
@@ -1141,6 +1174,7 @@ export function AgentTaskSidebarPanel({
           <AgentTaskAutomationsSection
             agentActorId={agentActor?.id}
             agentName={headerName}
+            assistantArchived={assistantArchived}
             isDirectRoom={isDirectRoom}
             mentionOptions={mentionOptions}
             nowMs={nowMs}

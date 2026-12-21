@@ -1,8 +1,10 @@
 {
   "agentTaskSidebarArchivedLingerx": {
     "automationsArchivedAssistantEmptyPrompt": "已归档助手不会运行自动化。如需为 {name} 安排新的自动化，请先恢复此助手。",
+    "automationsArchivedConversationEmptyPrompt": "此对话已归档，其中的自动化已暂停。如需安排新的自动化，请先恢复此对话。",
     "automationsArchivedRoomEmptyPrompt": "这个 Room 已归档，自动化已暂停。如需安排新的自动化，请先恢复此 Room。",
     "emptyArchivedAssistantBody": "{name} 已归档，当前为只读状态，不会接收新任务。如需安排新任务，请先恢复此助手。",
+    "emptyArchivedConversationBody": "此对话已归档，当前为只读状态。如需新建工作项，请先恢复此对话。",
     "emptyArchivedRoomBody": "这个 Room 已归档，当前为只读状态。如需新建工作项，请先恢复此 Room。",
     "emptyArchivedTitle": "暂无工作项",
     "tidyMemoryArchivedHint": "助手已归档，自动整理已暂停。点击可只读查看已有工作记忆。"

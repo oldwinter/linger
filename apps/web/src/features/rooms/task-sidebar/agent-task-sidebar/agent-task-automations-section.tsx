@@ -52,6 +52,7 @@ import { agentTaskSidebarMessages as m } from "./agent-task-sidebar.messages";
 interface AgentTaskAutomationsSectionProps {
   agentActorId?: string;
   agentName: string;
+  assistantArchived?: boolean;
   isDirectRoom: boolean;
   mentionOptions: readonly TeamHubActorRef[];
   nowMs: number;
@@ -76,6 +77,7 @@ function safeTrim(value: unknown): string {
 export function AgentTaskAutomationsSection({
   agentActorId,
   agentName,
+  assistantArchived = false,
   isDirectRoom,
   mentionOptions,
   nowMs,
@@ -92,6 +94,22 @@ export function AgentTaskAutomationsSection({
     null | "new" | TeamHubScheduledRoutine
   >(null);
   const [createSessionKey, setCreateSessionKey] = useState(0);
+
+  // Clear open routine dialog / editing target when the room becomes archived
+  // or switches rooms so restoring later never ghost-reopens a stale dialog.
+  const [prevDialogScope, setPrevDialogScope] = useState({
+    roomArchived,
+    roomId,
+  });
+  if (
+    prevDialogScope.roomArchived !== roomArchived ||
+    prevDialogScope.roomId !== roomId
+  ) {
+    setPrevDialogScope({ roomArchived, roomId });
+    if (roomArchived || prevDialogScope.roomId !== roomId) {
+      setDialogTarget(null);
+    }
+  }
 
   const memoryQuery = useQuery({
     ...agentMemoryQueryOptions(client, tenantId, agentActorId ?? ""),
@@ -180,7 +198,7 @@ export function AgentTaskAutomationsSection({
     ? t(m.tidyMemoryUpdated, {
         when: formatCompactRelativeTime(memoryUpdatedAt, nowMs, locale),
       })
-    : roomArchived
+    : assistantArchived
       ? t(m.routinePaused)
       : t(m.tidyMemoryAutoBadge);
 
@@ -223,7 +241,9 @@ export function AgentTaskAutomationsSection({
             data-voice-risk="never"
             onClick={onOpenMemory}
             title={t(
-              roomArchived ? am.tidyMemoryArchivedHint : m.tidyMemoryNightly,
+              assistantArchived
+                ? am.tidyMemoryArchivedHint
+                : m.tidyMemoryNightly,
             )}
             type="button"
           >
@@ -387,11 +407,13 @@ export function AgentTaskAutomationsSection({
             data-testid="agent-automations-empty-prompt"
           >
             {roomArchived
-              ? isDirectRoom
+              ? assistantArchived
                 ? t(am.automationsArchivedAssistantEmptyPrompt, {
                     name: agentName,
                   })
-                : t(am.automationsArchivedRoomEmptyPrompt)
+                : isDirectRoom
+                  ? t(am.automationsArchivedConversationEmptyPrompt)
+                  : t(am.automationsArchivedRoomEmptyPrompt)
               : isDirectRoom
                 ? t(m.automationsEmptyPrompt, { name: agentName })
                 : t(rm.emptyTitle)}
