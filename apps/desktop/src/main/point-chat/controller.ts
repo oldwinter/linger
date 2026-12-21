@@ -219,6 +219,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #signedIn = false;
   #agents: readonly PointChatAgentOption[] = [];
   #agentsLoaded = false;
+  #agentsRefreshEpoch = 0;
   #selectedAgentActorId = DEFAULT_POINT_CHAT_SETTINGS.defaultAgentActorId;
   #includeScreenshot = DEFAULT_POINT_CHAT_SETTINGS.includeScreenshot;
   #includeSurrounding = DEFAULT_POINT_CHAT_SETTINGS.includeSurroundingContext;
@@ -248,7 +249,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   readonly #localCapturePreviews: LocalCapturePreview[] = [];
   #messages: readonly PointChatTurnMessage[] = [];
   #activeRun: PointChatActiveRunInfo | null = null;
-  #watchSnapshotSeq = 0;
+  #watchRunObservedSeq = 0;
   #lastWatchActiveRun: PointChatActiveRunInfo | null = null;
   #error: { readonly code: string; readonly message: string } | null = null;
   #watchAbort: AbortController | undefined;
@@ -300,6 +301,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#includeScreenshot = saved.includeScreenshot;
     this.#includeSurrounding = saved.includeSurroundingContext;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#agentsRefreshEpoch += 1;
+    this.#agents = [];
     this.#agentsLoaded = false;
     this.#cardPinned = saved.autoPin;
 
@@ -411,12 +414,19 @@ export class PointChatController implements Module, PointChatDesktopHost {
         );
       }),
       ctx.bus.on("airgap.changed", () => {
+        this.#agentsRefreshEpoch += 1;
         this.#service?.invalidateCache();
         if (this.#stage !== "idle") void this.#refreshAgents(true);
       }),
       ctx.bus.on("server.changed", () => {
+        this.#agentsRefreshEpoch += 1;
+        this.#agents = [];
         this.#agentsLoaded = false;
         this.#service?.invalidateCache();
+        if (this.#stage !== "idle") {
+          this.#pushCardState();
+          void this.#refreshAgents(true);
+        }
       }),
       ctx.bus.on("quick-panel.shown", () => {
         if (this.#stage === "picking") this.cancelSession();
@@ -579,6 +589,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#sessionScreenshotOverridden = false;
     this.#sessionSurroundingOverridden = false;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#agentsRefreshEpoch += 1;
+    this.#agents = [];
     this.#agentsLoaded = false;
     this.#cardPinned = saved.autoPin;
     this.#manuallyPinned = false;
@@ -704,6 +716,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#pendingRunMinAgentMsgs = 0;
     this.#dictationArmedUntil = 0;
     if (stage === "idle") {
+      this.#agentsRefreshEpoch += 1;
       this.#agentsLoaded = false;
     }
     this.#localCapturePreviews.length = 0;
@@ -1688,6 +1701,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       },
       onBlur: (w) => this.#handleCardBlur(w),
       onMove: (w) => this.#handleCardMove(w),
+      onWillResize: (w) => this.#handleCardWillResize(w),
       onResize: (w) => this.#handleCardUserResize(w),
       onClosed: (w) => {
         if (this.#cardWindow !== w) return;
@@ -1763,10 +1777,17 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #matchesProgrammaticOuterSize(outer: PointChatBounds): boolean {
     const expected = this.#programmaticOuterSize;
     if (!expected) return false;
-    return (
-      Math.abs(outer.width - expected.width) <= 2 &&
-      Math.abs(outer.height - expected.height) <= 2
-    );
+    return outer.width === expected.width && outer.height === expected.height;
+  }
+
+  #handleCardWillResize(win: BrowserWindow): void {
+    if (this.#stopping || this.#cardWindow !== win || win.isDestroyed()) {
+      return;
+    }
+    // Electron emits `will-resize` strictly for interactive user drags (never
+    // programmatic `setBounds`), so clear any programmatic clamp marker before
+    // the ensuing `resize` callback fires.
+    this.#programmaticOuterSize = null;
   }
 
   #clearResizePersistTimer(): void {
@@ -2357,8 +2378,15 @@ export class PointChatController implements Module, PointChatDesktopHost {
   async #refreshAgents(forceRefresh: boolean): Promise<void> {
     if (!this.#service) return;
     const gen = this.#sessionGen;
+    const epoch = this.#agentsRefreshEpoch;
     const resolved = await this.#service.resolveAgents({ forceRefresh });
-    if (this.#stopping || gen !== this.#sessionGen) return;
+    if (
+      this.#stopping ||
+      gen !== this.#sessionGen ||
+      epoch !== this.#agentsRefreshEpoch
+    ) {
+      return;
+    }
     this.#connected = resolved.connected;
     this.#signedIn = resolved.signedIn;
     this.#agents = resolved.agents;
@@ -2685,7 +2713,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       sideChatReasoningEffort: this.#sideChatReasoningEffort,
       localCapturePreviews: [...this.#localCapturePreviews],
     };
-    const watchSeqAtSubmit = this.#watchSnapshotSeq;
+    const watchRunSeqAtSubmit = this.#watchRunObservedSeq;
     const optimisticLocalId = `local-${this.#uuid()}`;
 
     if (explicitTargetId) {
@@ -2784,7 +2812,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
             this.#messages.filter((m) => m.id !== optimisticLocalId),
           );
-          if (this.#watchSnapshotSeq !== watchSeqAtSubmit) {
+          if (this.#watchRunObservedSeq !== watchRunSeqAtSubmit) {
             this.#activeRun = this.#lastWatchActiveRun;
             this.#pendingRunSinceMs = null;
             this.#pendingRunMinAgentMsgs = this.#messages.filter(
@@ -3214,8 +3242,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
     ) {
       return;
     }
-    this.#watchSnapshotSeq += 1;
-    this.#lastWatchActiveRun = snapshot.activeRun;
+    if (snapshot.activeRunKnown !== false) {
+      this.#watchRunObservedSeq += 1;
+      this.#lastWatchActiveRun = snapshot.activeRun;
+    }
     if (snapshot.messages.length > 0) {
       this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
         ch.enrichMessagesWithLocalPreviews(

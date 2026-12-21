@@ -383,6 +383,10 @@
         background: var(--error);
       }
 
+      .privacy-dot[data-tone="muted"] {
+        background: var(--secondary);
+      }
+
       .icon-btn {
         display: inline-flex;
         align-items: center;
@@ -582,6 +586,12 @@
         background: var(--error-bg);
         border: 1px solid var(--error-border);
         color: var(--error);
+      }
+
+      .privacy-badge[data-tone="muted"] {
+        background: var(--badge-bg);
+        border: 1px solid var(--divider);
+        color: var(--secondary);
       }
 
       .header-btn {
@@ -2105,6 +2115,11 @@
         return list.find((a) => a.isLocal && !a.blockedByAirgap) || null;
       };
 
+      const isAgentsCatalogLoading = () =>
+        cardState.agentsLoaded === false &&
+        cardState.connected !== false &&
+        cardState.signedIn !== false;
+
       const isAgentsCatalogLoaded = () => {
         if (typeof cardState.agentsLoaded === "boolean") {
           return cardState.agentsLoaded;
@@ -2115,6 +2130,7 @@
 
       const resolveEffectiveTarget = (overrideTargetId) => {
         const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const loadingCatalog = isAgentsCatalogLoading();
         const rawOverride =
           overrideTargetId !== undefined
             ? overrideTargetId
@@ -2129,8 +2145,9 @@
           return {
             agent: found,
             actorId: found?.actorId || targetId,
-            missingOverride: !found,
-            missingTarget: !found,
+            missingOverride: !loadingCatalog && !found,
+            missingTarget: !loadingCatalog && !found,
+            loadingCatalog,
           };
         }
         const selectedId =
@@ -2151,6 +2168,7 @@
           actorId: fallback?.actorId || selectedId,
           missingOverride: false,
           missingTarget: missingSelected,
+          loadingCatalog,
         };
       };
 
@@ -2211,8 +2229,11 @@
       };
 
       const privacyDescriptor = () => {
-        const { agent, missingOverride, missingTarget } =
+        const { agent, missingOverride, missingTarget, loadingCatalog } =
           resolveEffectiveTarget();
+        if (loadingCatalog) {
+          return { tone: "muted", label: t("agentsLoadingLabel") };
+        }
         if (missingOverride) {
           return { tone: "danger", label: t("draftTargetAgentUnavailable") };
         }
@@ -2243,6 +2264,7 @@
           return false;
         }
         const plan = resolveEffectiveSubmitPlan(options);
+        if (plan.target.loadingCatalog) return false;
         if (plan.target.missingOverride || plan.target.missingTarget) {
           return false;
         }
@@ -3175,17 +3197,22 @@
       };
 
       const renderAgentIdentity = () => {
-        const { agent, missingTarget } = resolveEffectiveTarget();
-        const name = agent
-          ? agent.displayName
-          : missingTarget
-            ? t("agentUnavailableLabel")
-            : t("agentLabel");
-        const initial = agent
-          ? name.trim().charAt(0).toUpperCase() || "A"
-          : missingTarget
-            ? "!"
-            : "A";
+        const { agent, missingTarget, loadingCatalog } =
+          resolveEffectiveTarget();
+        const name = loadingCatalog
+          ? t("agentsLoadingLabel")
+          : agent
+            ? agent.displayName
+            : missingTarget
+              ? t("agentUnavailableLabel")
+              : t("agentLabel");
+        const initial = loadingCatalog
+          ? "…"
+          : agent
+            ? name.trim().charAt(0).toUpperCase() || "A"
+            : missingTarget
+              ? "!"
+              : "A";
         composerAgentAvatar.textContent = initial;
         chatAgentAvatar.textContent = initial;
         chatAgentName.textContent = name;
@@ -3368,6 +3395,8 @@
             );
             if (resolved.agent) {
               parts.push(resolved.agent.displayName);
+            } else if (resolved.loadingCatalog) {
+              parts.push(t("agentsLoadingLabel"));
             } else {
               pill.dataset.tone = "danger";
               parts.push(t("agentUnavailableLabel"));

@@ -1,3 +1,4 @@
+import { AirgapBlockedError } from "@linger/service-kit/airgap";
 import { describe, expect, it, vi } from "vitest";
 
 import type { PointChatEnvelopeV1 } from "../../shared/point-chat.js";
@@ -1634,6 +1635,229 @@ describe("PointChatService", () => {
     expect(
       postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
     ).toBe(true);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(true);
+  });
+
+  it("Round 6 closure: fetchSnapshot sets activeRunKnown=false on /run-statuses 503, and uploadAttachment uses whitelist soft-degrade (hard-aborts AirgapBlockedError, coded AIRGAP_BLOCKED, 403, and isAirgapEnabled throws)", async () => {
+    let airgap = true;
+    let throwAirgapCallbackOnce = false;
+    let runStatusesHttp = 503;
+    let uploadMode:
+      | "ok"
+      | "airgap_error"
+      | "coded_airgap"
+      | "http_403"
+      | "network_type_error" = "ok";
+    const postUrls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if ((init?.method ?? "GET") === "POST") postUrls.push(url);
+        if (url.endsWith("/another-me")) {
+          return jsonResponse({
+            agent_actor_id: "actor_a",
+            room_id: "room_am",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          return jsonResponse({
+            items: [
+              {
+                actor: { id: "actor_a", display_name: "Agent A" },
+                runtime: {
+                  model: "qwen3-8b",
+                  placement: { runtime_type: "pi", computer_id: "comp_1" },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [{ computer_id: "comp_1", status: "online", runtimes: [] }],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [{ agent_id: "actor_a", name: "Agent A" }],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_r6" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          if (uploadMode === "airgap_error") {
+            throw new AirgapBlockedError();
+          }
+          if (uploadMode === "coded_airgap") {
+            throw Object.assign(new Error("blocked"), {
+              code: "AIRGAP_BLOCKED",
+            });
+          }
+          if (uploadMode === "http_403") {
+            return jsonResponse({ error: "forbidden" }, 403);
+          }
+          if (uploadMode === "network_type_error") {
+            throw new TypeError("fetch failed");
+          }
+          return jsonResponse({ id: "upl_r6" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          if ((init?.method ?? "GET") === "GET") {
+            return jsonResponse({
+              items: [
+                {
+                  id: "m_1",
+                  message_kind: "conversation",
+                  sender_actor_type: "human",
+                  raw_message: "Hi",
+                  created_at: "2026-12-21T00:00:00Z",
+                },
+              ],
+            });
+          }
+          return jsonResponse({ id: "msg_r6" }, 201);
+        }
+        if (url.endsWith("/run-statuses")) {
+          if (runStatusesHttp !== 200) {
+            return jsonResponse({ error: "unavailable" }, runStatusesHttp);
+          }
+          return jsonResponse({ items: [] }, 200);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_r6",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => {
+        if (throwAirgapCallbackOnce) {
+          throwAirgapCallbackOnce = false;
+          throw new Error("airgap probe threw once");
+        }
+        return airgap;
+      },
+      fetcher,
+    });
+
+    // 1. P1-6: fetchSnapshot reports activeRunKnown=false when /run-statuses returns 503, true when 200
+    runStatusesHttp = 503;
+    const snap503 = await service.fetchSnapshot("sc_r6", new Map(), new Map());
+    expect(snap503?.activeRunKnown).toBe(false);
+    expect(snap503?.activeRun).toBeNull();
+    expect(snap503?.messages).toHaveLength(1);
+
+    runStatusesHttp = 200;
+    const snap200 = await service.fetchSnapshot("sc_r6", new Map(), new Map());
+    expect(snap200?.activeRunKnown).toBe(true);
+
+    const sampleAttachment = {
+      bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      filename: "cap.png",
+      mediaType: "image/png" as const,
+    };
+
+    // 2. P1-7: Single throw in final pre-upload Air-Gap check MUST hard-abort (0 upload POSTs, 0 /messages POSTs)
+    postUrls.length = 0;
+    const preAirgapThrowRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Pre-upload airgap throw",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          throwAirgapCallbackOnce = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(preAirgapThrowRes.ok).toBe(false);
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 3. P1-7: fetch throwing AirgapBlockedError during upload MUST hard-abort start & follow-up (0 /messages POSTs)
+    uploadMode = "airgap_error";
+    postUrls.length = 0;
+    const airgapErrStart = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Upload AirgapBlockedError",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(airgapErrStart).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const airgapErrFollow = await service.sendFollowUpTurn({
+      sideChatId: "sc_r6",
+      actorId: "actor_a",
+      prompt: "Follow-up AirgapBlockedError",
+      attachment: sampleAttachment,
+    });
+    expect(airgapErrFollow).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 4. P1-7: fetch throwing coded AIRGAP_BLOCKED or HTTP 403 MUST hard-abort (0 /messages POSTs)
+    uploadMode = "coded_airgap";
+    postUrls.length = 0;
+    const codedErrRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Upload coded AIRGAP_BLOCKED",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(codedErrRes.ok).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    uploadMode = "http_403";
+    postUrls.length = 0;
+    const http403Res = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Upload HTTP 403",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(http403Res).toMatchObject({
+      ok: false,
+      code: "ATTACHMENT_UPLOAD_FORBIDDEN",
+    });
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 5. Contrast: whitelisted standard fetch network TypeError after all prechecks pass degrades softly to /messages
+    airgap = false;
+    uploadMode = "network_type_error";
+    postUrls.length = 0;
+    const networkSoftRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Upload network TypeError degrades softly",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(networkSoftRes).toMatchObject({ ok: true, sideChatId: "sc_r6" });
     expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(true);
   });
 });

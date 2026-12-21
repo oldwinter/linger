@@ -2396,8 +2396,38 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       agentsLoaded: false,
       selectedAgentActorId: "another-me",
     });
-    // Still loading: must NOT flash unavailable error banner yet
+    // Round 6 New P2: Still loading (or post-server.changed + opacity tweak):
+    // MUST NOT flash unavailable error banner, MUST NOT display privacyCloud, and MUST disable submit!
     expect(document.getElementById("guard-banner")?.hidden).toBe(true);
+    expect(document.getElementById("chat-privacy-badge")?.dataset.tone).toBe(
+      "muted",
+    );
+    expect(document.getElementById("chat-privacy-badge")?.textContent).toBe(
+      "\u6b63\u5728\u52a0\u8f7d Agent\u2026",
+    );
+    expect(document.getElementById("chat-agent-name")?.textContent).toBe(
+      "\u6b63\u5728\u52a0\u8f7d Agent\u2026",
+    );
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Tweaking opacity while agentsLoaded=false keeps submit disabled & muted loading badge (never privacyCloud)
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 8,
+      airgapEnabled: false,
+      opacity: 0.85,
+      agents: [],
+      agentsLoaded: false,
+      selectedAgentActorId: "another-me",
+    });
+    expect(document.getElementById("chat-privacy-badge")?.dataset.tone).toBe(
+      "muted",
+    );
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
 
     // Once loaded with agents = [] (another-me missing), MUST show unavailable (never privacyCloud!) & disable send
     stateCb?.({

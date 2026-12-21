@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
+import {
+  AIRGAP_ERROR_CODE,
+  AirgapBlockedError,
+  isAirgapPermittedUrl,
+} from "@linger/service-kit/airgap";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type {
@@ -103,7 +107,60 @@ export interface PointChatActiveRunInfo {
 export interface PointChatWatchSnapshot {
   readonly messages: readonly PointChatTurnMessage[];
   readonly activeRun: PointChatActiveRunInfo | null;
+  readonly activeRunKnown?: boolean;
   readonly error: { readonly code: string; readonly message: string } | null;
+}
+
+const SOFT_DEGRADABLE_UPLOAD_HTTP_STATUSES = new Set([
+  400, 408, 413, 415, 422, 429,
+]);
+
+function isSoftDegradableUploadHttpStatus(status: number): boolean {
+  return (
+    SOFT_DEGRADABLE_UPLOAD_HTTP_STATUSES.has(status) ||
+    (status >= 500 && status <= 599)
+  );
+}
+
+function isAirgapOrSecurityError(error: unknown): boolean {
+  if (error instanceof AirgapBlockedError) return true;
+  if (error instanceof Error && error.name === "AirgapBlockedError") {
+    return true;
+  }
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+  if (typeof code === "string") {
+    const upper = code.toUpperCase();
+    if (
+      upper === AIRGAP_ERROR_CODE ||
+      upper.startsWith("AIRGAP_") ||
+      upper.startsWith("PRIVACY_") ||
+      upper.startsWith("AUTH_") ||
+      upper.startsWith("SESSION_")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSoftDegradableUploadTransportError(error: unknown): boolean {
+  if (isAirgapOrSecurityError(error)) return false;
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) return false;
+  }
+  // Whitelist ONLY standard Fetch API network TypeErrors and timeout/abort errors.
+  if (error instanceof TypeError) return true;
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface PointChatAttachmentPayload {
@@ -257,7 +314,7 @@ export class PointChatService {
   ): Promise<Response> {
     const url = new URL(pathname, auth.serverUrl);
     if (this.#isAirgapEnabled() && !isAirgapPermittedUrl(url.toString())) {
-      throw new Error("Blocked by Air-Gapped Mode");
+      throw new AirgapBlockedError();
     }
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -656,10 +713,11 @@ export class PointChatService {
         readonly abortTurn?: boolean;
       }
   > {
-    // Phase 1: Pre-upload auth, config, Air-Gap, catalog, and privacy gates.
-    // Any failure or thrown error here MUST hard-abort the turn (never degrade
-    // to skipping the attachment and continuing to POST /messages).
+    // Phase 1: Complete ALL pre-upload security, auth, config, catalog,
+    // privacy, and Air-Gap checks before entering upload transport. Any
+    // failure or exception here MUST hard-abort the turn (abortTurn: true).
     let auth: ResolvedAuth;
+    let uploadUrl: URL;
     try {
       const authResult = await this.#resolveAuth();
       if (!authResult.ok) {
@@ -682,25 +740,49 @@ export class PointChatService {
           };
         }
       }
+      uploadUrl = new URL(
+        `/v0/rooms/${encodeURIComponent(sideChatId)}/message-attachment-uploads`,
+        auth.serverUrl,
+      );
+      if (
+        this.#isAirgapEnabled() &&
+        !isAirgapPermittedUrl(uploadUrl.toString())
+      ) {
+        return {
+          ok: false,
+          code: "AIRGAP_REMOTE_SERVER",
+          error: "Air-Gapped Mode blocks remote servers.",
+          abortTurn: true,
+        };
+      }
     } catch (error) {
       this.#options.log?.warn("point_chat.attachment_precheck_threw", {
         sideChatId,
         error: String(error),
       });
-      const airgapOn = this.#isAirgapEnabled();
+      let airgapOn: boolean;
+      try {
+        airgapOn = this.#isAirgapEnabled();
+      } catch {
+        airgapOn = true;
+      }
       return {
         ok: false,
-        code: airgapOn ? "AIRGAP_CLOUD_BLOCKED" : "UPLOAD_PRECHECK_FAILED",
-        error: airgapOn
-          ? "Air-Gapped Mode could not verify local model availability."
-          : "Pre-upload verification failed.",
+        code:
+          airgapOn || isAirgapOrSecurityError(error)
+            ? "AIRGAP_CLOUD_BLOCKED"
+            : "UPLOAD_PRECHECK_FAILED",
+        error:
+          airgapOn || isAirgapOrSecurityError(error)
+            ? "Air-Gapped Mode could not verify local model availability."
+            : "Pre-upload verification failed.",
         abortTurn: true,
       };
     }
 
-    // Phase 2: All pre-upload security/auth checks passed. Pure attachment
-    // upload transport/HTTP errors (other than 401 session expiry or Air-Gap
-    // remote-server blocks) may degrade softly to text-only delivery.
+    // Phase 2: All pre-upload checks passed. Default to abortTurn: true; ONLY
+    // explicitly whitelisted non-auth/non-Air-Gap upload HTTP statuses or
+    // standard fetch network/timeout errors may softly degrade to text-only.
     try {
       const formData = new FormData();
       formData.set("filename", attachment.filename);
@@ -713,15 +795,17 @@ export class PointChatService {
         attachment.filename,
       );
 
-      const res = await this.#request(
-        auth,
-        `/v0/rooms/${encodeURIComponent(sideChatId)}/message-attachment-uploads`,
-        {
-          method: "POST",
-          formData,
-          headers: { "idempotency-key": this.#uuid() },
+      const res = await this.#fetch(uploadUrl, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          cookie: auth.cookie,
+          "idempotency-key": this.#uuid(),
         },
-      );
+        redirect: "error",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        body: formData,
+      });
       if (res.status === 401) {
         return {
           ok: false,
@@ -730,15 +814,33 @@ export class PointChatService {
           abortTurn: true,
         };
       }
+      if (res.status === 403) {
+        return {
+          ok: false,
+          code: "ATTACHMENT_UPLOAD_FORBIDDEN",
+          error: "Screenshot upload was denied (403).",
+          abortTurn: true,
+        };
+      }
       if (!res.ok) {
         return {
           ok: false,
           code: "ATTACHMENT_UPLOAD_FAILED",
           error: `Screenshot upload failed (${res.status}).`,
+          abortTurn: !isSoftDegradableUploadHttpStatus(res.status),
+        };
+      }
+      let uploaded: Partial<MessageAttachmentUpload>;
+      try {
+        uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
+      } catch {
+        return {
+          ok: false,
+          code: "ATTACHMENT_UPLOAD_INVALID",
+          error: "Screenshot upload returned invalid JSON.",
           abortTurn: false,
         };
       }
-      const uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
       if (!uploaded.id) {
         return {
           ok: false,
@@ -753,19 +855,27 @@ export class PointChatService {
         sideChatId,
         error: String(error),
       });
-      if (this.#isAirgapEnabled() && !isAirgapPermittedUrl(auth.serverUrl)) {
+      if (isSoftDegradableUploadTransportError(error)) {
         return {
           ok: false,
-          code: "AIRGAP_REMOTE_SERVER",
-          error: "Air-Gapped Mode blocks remote servers.",
+          code: "ATTACHMENT_UPLOAD_FAILED",
+          error: "Screenshot upload failed.",
+          abortTurn: false,
+        };
+      }
+      if (isAirgapOrSecurityError(error)) {
+        return {
+          ok: false,
+          code: "AIRGAP_CLOUD_BLOCKED",
+          error: "Blocked by Air-Gapped Mode.",
           abortTurn: true,
         };
       }
       return {
         ok: false,
-        code: "ATTACHMENT_UPLOAD_FAILED",
-        error: "Screenshot upload failed.",
-        abortTurn: false,
+        code: "ATTACHMENT_UPLOAD_ABORTED",
+        error: "Screenshot upload aborted.",
+        abortTurn: true,
       };
     }
   }
@@ -960,7 +1070,7 @@ export class PointChatService {
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
-        } else if (uploaded.abortTurn) {
+        } else if (uploaded.abortTurn !== false) {
           return {
             ok: false,
             sideChatId: created.id,
@@ -1148,7 +1258,7 @@ export class PointChatService {
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
-        } else if (uploaded.abortTurn) {
+        } else if (uploaded.abortTurn !== false) {
           return { ok: false, code: uploaded.code, error: uploaded.error };
         }
       }
@@ -1371,7 +1481,9 @@ export class PointChatService {
 
     const [messagesRes, statusesRes] = await Promise.all([
       this.#request(auth, `/v0/rooms/${encodedRoom}/messages`, { signal }),
-      this.#request(auth, `/v0/rooms/${encodedRoom}/run-statuses`, { signal }),
+      this.#request(auth, `/v0/rooms/${encodedRoom}/run-statuses`, {
+        signal,
+      }).catch(() => null),
     ]);
 
     let messages: PointChatTurnMessage[] = [];
@@ -1383,57 +1495,65 @@ export class PointChatService {
     }
 
     let activeRun: PointChatActiveRunInfo | null = null;
+    let activeRunKnown = false;
     let error: { readonly code: string; readonly message: string } | null =
       null;
 
-    if (statusesRes.ok) {
-      const list = (await statusesRes.json()) as Partial<RoomRunStatusList>;
-      const runs = list.items ?? [];
-      const current = runs.find(
-        (run) => !run.replied && run.status === "active",
-      );
-      if (current) {
-        const prevActivity = activityByRun.get(current.run_id) ?? {
-          kind: "thinking" as const,
-          label: current.queued
-            ? "Queued\u2026"
-            : current.visibility_title?.trim() ||
-              ACTIVITY_DEFAULT_LABELS.thinking,
-        };
-        const updatedActivity = await this.#pollRuntimePresentationEvents(
-          auth,
-          sideChatId,
-          current,
-          ordinalByRun,
-          prevActivity,
-          signal,
-        );
-        activityByRun.set(current.run_id, updatedActivity);
-        activeRun = {
-          runId: current.run_id,
-          status: current.queued ? "queued" : "running",
-          activityKind: updatedActivity.kind,
-          activityLabel: updatedActivity.label,
-        };
-      } else {
-        const latest = selectLatestRun(runs);
-        if (
-          latest &&
-          (latest.status === "aborted" || Boolean(latest.failure)) &&
-          latest.failure
-        ) {
-          error = {
-            code: latest.failure.code || "RUN_FAILED",
-            message:
-              latest.failure.detail ||
-              latest.failure.code ||
-              "Agent run failed.",
-          };
+    if (statusesRes && statusesRes.ok) {
+      try {
+        const list = (await statusesRes.json()) as Partial<RoomRunStatusList>;
+        if (Array.isArray(list.items)) {
+          activeRunKnown = true;
+          const runs = list.items;
+          const current = runs.find(
+            (run) => !run.replied && run.status === "active",
+          );
+          if (current) {
+            const prevActivity = activityByRun.get(current.run_id) ?? {
+              kind: "thinking" as const,
+              label: current.queued
+                ? "Queued\u2026"
+                : current.visibility_title?.trim() ||
+                  ACTIVITY_DEFAULT_LABELS.thinking,
+            };
+            const updatedActivity = await this.#pollRuntimePresentationEvents(
+              auth,
+              sideChatId,
+              current,
+              ordinalByRun,
+              prevActivity,
+              signal,
+            );
+            activityByRun.set(current.run_id, updatedActivity);
+            activeRun = {
+              runId: current.run_id,
+              status: current.queued ? "queued" : "running",
+              activityKind: updatedActivity.kind,
+              activityLabel: updatedActivity.label,
+            };
+          } else {
+            const latest = selectLatestRun(runs);
+            if (
+              latest &&
+              (latest.status === "aborted" || Boolean(latest.failure)) &&
+              latest.failure
+            ) {
+              error = {
+                code: latest.failure.code || "RUN_FAILED",
+                message:
+                  latest.failure.detail ||
+                  latest.failure.code ||
+                  "Agent run failed.",
+              };
+            }
+          }
         }
+      } catch {
+        activeRunKnown = false;
       }
     }
 
-    return { messages, activeRun, error };
+    return { messages, activeRun, activeRunKnown, error };
   }
 
   async #pollRuntimePresentationEvents(
@@ -1515,7 +1635,10 @@ export class PointChatService {
         );
         if (snap && !signal.aborted) {
           onUpdate(snap);
-          lastActive = snap.activeRun !== null || isExpectingRun?.() === true;
+          lastActive =
+            snap.activeRunKnown === false ||
+            snap.activeRun !== null ||
+            isExpectingRun?.() === true;
         }
       } catch {
         // Transient network hiccup retried on next SSE event or poll tick.

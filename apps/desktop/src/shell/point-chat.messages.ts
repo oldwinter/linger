@@ -129,6 +129,7 @@ export const pointChatMessages = defineMessages("pointChat", {
   youLabel: "You",
   agentLabel: "Agent",
   agentUnavailableLabel: "Target Agent unavailable",
+  agentsLoadingLabel: "Loading Agents…",
   activityReading: "Reading context…",
   activitySearching: "Searching…",
   activityThinking: "Thinking…",

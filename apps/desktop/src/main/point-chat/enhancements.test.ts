@@ -3508,6 +3508,15 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
       };
     });
 
+    const resolveAgentsFn = vi.fn(async () => ({
+      connected: true,
+      signedIn: true,
+      airgapEnabled: airgap,
+      anotherMeActorId: agentsList.find((a) => a.isAnotherMe)?.actorId,
+      anotherMeRoomId: "room-am",
+      agents: agentsList,
+    }));
+
     const controller = new PointChatController({
       overlayPreload: "/preload/overlay.cjs",
       cardPreload: "/preload/card.cjs",
@@ -3520,14 +3529,7 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
       loadElectron,
       service: {
         invalidateCache: vi.fn(),
-        resolveAgents: vi.fn(async () => ({
-          connected: true,
-          signedIn: true,
-          airgapEnabled: airgap,
-          anotherMeActorId: agentsList.find((a) => a.isAnotherMe)?.actorId,
-          anotherMeRoomId: "room-am",
-          agents: agentsList,
-        })),
+        resolveAgents: resolveAgentsFn,
         startSideChatTurn,
         sendFollowUpTurn,
         cancelRun: vi.fn(async () => true),
@@ -4160,6 +4162,189 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
     await Promise.resolve();
     expect(controller.getCardState().agentsLoaded).toBe(true);
     expect(controller.getCardState().agents).toEqual([]);
+
+    // ── Round 6 P1-6: /run-statuses HTTP 503 (activeRunKnown: false) MUST NOT clear run_live on follow-up AUTH_FAILED ──
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "m-am-1",
+          role: "human",
+          body: "First turn via another-me",
+          createdAt: "2026-12-21T00:00:00Z",
+        },
+      ],
+      activeRun: {
+        runId: "run_live",
+        status: "running",
+        activityKind: "thinking",
+        activityLabel: "Thinking…",
+      },
+      activeRunKnown: true,
+      error: null,
+    });
+    expect(controller.getCardState().activeRun?.runId).toBe("run_live");
+    const r6FollowGate: {
+      resolve?: (res: { ok: false; code: string; error: string }) => void;
+    } = {};
+    sendFollowUpTurn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          r6FollowGate.resolve = resolve;
+        }),
+    );
+    // Restore local agent for Air-Gap submit eligibility
+    agentsList = [
+      {
+        actorId: "agent-a",
+        displayName: "Agent A",
+        isAnotherMe: true,
+        modelLabel: "Qwen3-VL",
+        isLocal: true,
+        supportsVision: true,
+        blockedByAirgap: false,
+      },
+    ];
+    bus.emit("airgap.changed");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const r6FollowPromise = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(amEv, { prompt: "Follow-up during 503 status outage" });
+    await Promise.resolve();
+    // Simulate /run-statuses returning HTTP 503 (activeRun: null, activeRunKnown: false) while /messages returns partial update
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "m-am-1",
+          role: "human",
+          body: "First turn via another-me",
+          createdAt: "2026-12-21T00:00:00Z",
+        },
+        {
+          id: "m-am-partial",
+          role: "agent",
+          body: "Streaming chunk",
+          createdAt: "2026-12-21T00:00:03Z",
+        },
+      ],
+      activeRun: null,
+      activeRunKnown: false,
+      error: null,
+    });
+    r6FollowGate.resolve?.({
+      ok: false,
+      code: "AUTH_FAILED",
+      error: "Auth failed during 503",
+    });
+    expect(await r6FollowPromise).toMatchObject({ ok: false });
+    const after503Rollback = controller.getCardState();
+    expect(after503Rollback.activeRun?.runId).toBe("run_live");
+    expect(after503Rollback.messages).toHaveLength(2);
+    expect(after503Rollback.messages[1]?.id).toBe("m-am-partial");
+
+    // ── Round 6 P2-13: 15s delayed programmatic resize still preserves 524x410, while will-resize + 2px drag (480x360 -> 478x360) persists 446x328 ──
+    controller.updateSettings({
+      rememberWindowSize: true,
+      cardSize: { width: 524, height: 410 },
+    });
+    origGetDisplayNearest.mockReturnValue(smallDisplay as never);
+    amCard.bounds = { x: 0, y: 0, width: 556, height: 442 };
+    amCard.emit("move");
+    expect(amCard.bounds.width).toBe(480);
+    expect(amCard.bounds.height).toBe(360);
+    // Even 15 seconds later, programmatic resize at 480x360 does NOT overwrite 524x410
+    nowMs += 15_000;
+    amCard.emit("resize");
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 524,
+      height: 410,
+    });
+    // Interactive user drag of just 2px (480x360 -> 478x360) fires will-resize then resize -> MUST persist 446x328!
+    amCard.emit("will-resize");
+    amCard.bounds = { x: 0, y: 0, width: 478, height: 360 };
+    amCard.emit("resize");
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 446,
+      height: 328,
+    });
+
+    // ── Round 6 New P2: server.changed clears stale catalog, pushes agentsLoaded=false across opacity tweak, and discards stale epoch refresh ──
+    const staleGate: { resolve?: (val: unknown) => void } = {};
+    const freshGate: { resolve?: (val: unknown) => void } = {};
+    let resolveCall = 0;
+    resolveAgentsFn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCall += 1;
+          staleGate.resolve = resolve as (val: unknown) => void;
+        }),
+    );
+    resolveAgentsFn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCall += 1;
+          freshGate.resolve = resolve as (val: unknown) => void;
+        }),
+    );
+    // Start an old-server refresh (epoch N)
+    bus.emit("airgap.changed");
+    await Promise.resolve();
+    expect(resolveCall).toBe(1);
+    // Switch server (epoch N+1): MUST immediately clear agents, set agentsLoaded=false, push card state, and trigger new fetch!
+    bus.emit("server.changed", "http://127.0.0.1:4200");
+    expect(controller.getCardState().agentsLoaded).toBe(false);
+    expect(controller.getCardState().agents).toEqual([]);
+    // Adjusting opacity while loading MUST keep agentsLoaded=false and agents=[]
+    controller.updateSettings({ opacity: 0.85 });
+    expect(controller.getCardState().agentsLoaded).toBe(false);
+    expect(controller.getCardState().agents).toEqual([]);
+    // Stale old-server refresh resolves AFTER server.changed -> MUST be discarded by epoch guard!
+    staleGate.resolve?.({
+      connected: true,
+      signedIn: true,
+      airgapEnabled: airgap,
+      anotherMeActorId: "stale-old-actor",
+      agents: [
+        {
+          actorId: "stale-old-actor",
+          displayName: "Stale Old Server Agent",
+          isAnotherMe: true,
+          modelLabel: "Old",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.getCardState().agentsLoaded).toBe(false);
+    expect(controller.getCardState().agents).toEqual([]);
+    // Fresh new-server refresh resolves -> populates new catalog cleanly!
+    freshGate.resolve?.({
+      connected: true,
+      signedIn: true,
+      airgapEnabled: airgap,
+      anotherMeActorId: "fresh-new-actor",
+      agents: [
+        {
+          actorId: "fresh-new-actor",
+          displayName: "Fresh New Server Agent",
+          isAnotherMe: true,
+          modelLabel: "Qwen3-VL",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.getCardState().agentsLoaded).toBe(true);
+    expect(controller.getCardState().agents[0]?.displayName).toBe(
+      "Fresh New Server Agent",
+    );
 
     await host.stop("quit");
   });

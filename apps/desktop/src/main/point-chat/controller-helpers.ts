@@ -404,6 +404,7 @@ export function createPointChatCardWindow(params: {
   readonly onShown?: (win: BrowserWindow) => void;
   readonly onBlur?: (win: BrowserWindow) => void;
   readonly onMove?: (win: BrowserWindow) => void;
+  readonly onWillResize?: (win: BrowserWindow) => void;
   readonly onResize?: (win: BrowserWindow) => void;
   readonly onClosed: (win: BrowserWindow) => void;
 }): BrowserWindow {
@@ -464,6 +465,9 @@ export function createPointChatCardWindow(params: {
   }
   if (params.onMove) {
     win.on("move", () => params.onMove?.(win));
+  }
+  if (params.onWillResize) {
+    win.on("will-resize", () => params.onWillResize?.(win));
   }
   if (params.onResize) {
     win.on("resize", () => params.onResize?.(win));
@@ -1216,6 +1220,13 @@ export function reconcileWatchRunState(params: {
 } {
   const { snapshot, currentActiveRun, pendingRunMinAgentMsgs, agentMsgCount } =
     params;
+  if (snapshot.activeRunKnown === false) {
+    return {
+      activeRun: currentActiveRun,
+      pendingRunSinceMs: params.pendingRunSinceMs,
+      error: snapshot.error ?? params.currentError,
+    };
+  }
   let activeRun: PointChatActiveRunInfo | null = null;
   let pendingRunSinceMs: number | null = null;
 
