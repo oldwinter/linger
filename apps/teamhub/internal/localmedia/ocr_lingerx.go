@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -237,7 +238,7 @@ func (s *Service) RunOCR(ctx context.Context, scope OwnerScope, req OCRRequest) 
 
 	httpResp, err := s.client.Do(httpReq)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		if isOCRTimeoutError(callCtx, err) {
 			return OCRResult{}, &UpstreamError{
 				Sentinel: ErrTimeout,
 				Code:     "LOCAL_MEDIA_TIMEOUT",
@@ -253,11 +254,18 @@ func (s *Service) RunOCR(ctx context.Context, scope OwnerScope, req OCRRequest) 
 	defer func() { _ = httpResp.Body.Close() }()
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return OCRResult{}, parseDaemonOCRError(httpResp)
+		return OCRResult{}, parseDaemonOCRError(callCtx, httpResp)
 	}
 
 	var result OCRResult
 	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 4<<20)).Decode(&result); err != nil {
+		if isOCRTimeoutError(callCtx, err) {
+			return OCRResult{}, &UpstreamError{
+				Sentinel: ErrTimeout,
+				Code:     "LOCAL_MEDIA_TIMEOUT",
+				Message:  "Local OCR response timed out.",
+			}
+		}
 		return OCRResult{}, fmt.Errorf("%w: decode daemon OCR response", ErrUpstreamFailed)
 	}
 	if result.Lines == nil {
@@ -269,14 +277,32 @@ func (s *Service) RunOCR(ctx context.Context, scope OwnerScope, req OCRRequest) 
 	return result, nil
 }
 
-func parseDaemonOCRError(resp *http.Response) error {
+func isOCRTimeoutError(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func parseDaemonOCRError(ctx context.Context, resp *http.Response) error {
 	var envelope struct {
 		Error struct {
 			Code    string `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if readErr != nil && isOCRTimeoutError(ctx, readErr) {
+		return &UpstreamError{
+			Sentinel: ErrTimeout,
+			Code:     "LOCAL_MEDIA_TIMEOUT",
+			Message:  "Local OCR error response timed out.",
+		}
+	}
 	_ = json.Unmarshal(body, &envelope)
 	code := strings.TrimSpace(envelope.Error.Code)
 	msg := sanitizeUpstreamMessage(envelope.Error.Message)

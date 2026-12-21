@@ -3,7 +3,9 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -115,15 +117,54 @@ finally:
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
+	stubContent := []byte("stub")
+	stubSum := sha256.Sum256(stubContent)
+	stubSHA := hex.EncodeToString(stubSum[:])
+	stubSize := int64(len(stubContent))
 	for _, f := range []string{
 		filepath.Join(detDir, "inference.onnx"),
 		filepath.Join(detDir, "inference.yml"),
 		filepath.Join(recDir, "inference.onnx"),
 		filepath.Join(recDir, "inference.yml"),
 	} {
-		if err := os.WriteFile(f, []byte("stub"), 0o600); err != nil {
+		if err := os.WriteFile(f, stubContent, 0o600); err != nil {
 			t.Fatalf("write %s: %v", f, err)
 		}
+	}
+	manifestBytes, err := json.Marshal(map[string]any{
+		"schema_version": 2,
+		"file_count":     4,
+		"bytes_total":    stubSize * 4,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":      "det",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": stubSize * 2,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": stubSize, "sha256": stubSHA},
+					{"path": "inference.yml", "size": stubSize, "sha256": stubSHA},
+				},
+			},
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":      "rec",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": stubSize * 2,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": stubSize, "sha256": stubSHA},
+					{"path": "inference.yml", "size": stubSize, "sha256": stubSHA},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal pp-ocrv6 manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ocrRoot, ".complete.json"), manifestBytes, 0o600); err != nil {
+		t.Fatalf("write pp-ocrv6 .complete.json: %v", err)
 	}
 	return stateDir, baseDir, toolsDir, modDir, py
 }

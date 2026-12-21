@@ -97,5 +97,7 @@ post:
         $ref: "../components/agent-api-errors.yaml#/components/responses/TooManyRequests"
       "503":
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/GatewayTimeout"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

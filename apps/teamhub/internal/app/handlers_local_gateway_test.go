@@ -35,6 +35,8 @@ func TestMapLocalGatewayErrorStatusAndLegacySupportDetection(t *testing.T) {
 		{503, "SERVICE_UNAVAILABLE", http.StatusServiceUnavailable},
 		{504, "LOCAL_AI_CONTROL_TIMEOUT", http.StatusGatewayTimeout},
 		{504, "LOCAL_MEDIA_TIMEOUT", http.StatusGatewayTimeout},
+		{504, "HUB_SEARCH_TIMEOUT", http.StatusGatewayTimeout},
+		{504, "SERVICE_UNAVAILABLE", http.StatusGatewayTimeout},
 		{504, "UPSTREAM_GENERIC_TIMEOUT", http.StatusGatewayTimeout},
 		{403, "FORBIDDEN", http.StatusForbidden},
 		{502, "UNKNOWN_FAILURE", http.StatusBadGateway},

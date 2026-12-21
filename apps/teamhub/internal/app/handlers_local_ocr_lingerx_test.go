@@ -383,12 +383,24 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 		return runnerTargetComputer
 	}
 
-	localADaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	localADaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		stateMu.Lock()
 		localACalls++
 		mode := localAMode
 		stateMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if mode == "body_stall" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"text":"partial`))
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-time.After(320 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+			return
+		}
 		if mode == "airgap" {
 			// Deliberately unrelated prose (no "airgap" keyword) to verify structured code propagation.
 			w.WriteHeader(http.StatusConflict)
@@ -465,6 +477,24 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 				"error": map[string]any{
 					"code":    "UPSTREAM_TIMEOUT",
 					"message": "Upstream timed out.",
+				},
+			})
+			return
+		case "hub_search_504":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "HUB_SEARCH_TIMEOUT",
+					"message": "Hub search timed out.",
+				},
+			})
+			return
+		case "svc_unavail_504":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "SERVICE_UNAVAILABLE",
+					"message": "Gateway timed out while awaiting service.",
 				},
 			})
 			return
@@ -585,6 +615,8 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 		{"timeout", http.StatusGatewayTimeout, ""},
 		{"control_timeout", http.StatusGatewayTimeout, ""},
 		{"generic_504", http.StatusGatewayTimeout, ""},
+		{"hub_search_504", http.StatusGatewayTimeout, ""},
+		{"svc_unavail_504", http.StatusGatewayTimeout, ""},
 	} {
 		setRunnerMode(tc.mode)
 		rec = httptest.NewRecorder()
@@ -662,6 +694,19 @@ func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
 	}
 	if directErrEnv.Error.Code != "operation_forbidden" || directErrEnv.Error.Details == nil || directErrEnv.Error.Details.Reason != "AIRGAP_BLOCKED" {
 		t.Fatalf("direct local A airgap expected operation_forbidden + details.reason=AIRGAP_BLOCKED, got %+v (body=%s)", directErrEnv, rec.Body.String())
+	}
+
+	// 6. Direct loopback path on computer A: 200 OK + partial flushed JSON + 320ms stall under 150ms deadline MUST return HTTP 504 (not 502).
+	setLocalAMode("body_stall")
+	bodyStallCtx, bodyStallCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer bodyStallCancel()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON)).WithContext(bodyStallCtx)
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("direct local A body read timeout status=%d want 504 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -283,10 +284,12 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 		return false
 	}
 	if modelID == ONNXModelOCRID {
-		// Enforce parity with Python's v2 composite manifest verification when
-		// .complete.json is present: reject single-repo, partial, wrong-revision,
-		// or missing-sha256 manifests.
-		if !verifyCompositeManifestIfPresent(a.baseDir, candidate, []expectedCompositeArtifact{
+		// Enforce 1:1 parity with Python's v2 composite manifest verification
+		// (_probe_managed_model / _manifest_covers_artifacts): managed multi-repo
+		// models require a valid v2 .complete.json covering both det and rec
+		// repos with exact revision, required files, non-zero sizes, summary
+		// counts/bytes, and verified SHA-256 digests on small/config files.
+		if !verifyCompositeManifest(a.baseDir, candidate, []expectedCompositeArtifact{
 			{
 				RepoID:   "PaddlePaddle/PP-OCRv6_medium_det_onnx",
 				Subdir:   "det",
@@ -322,6 +325,8 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 	return true
 }
 
+const maxInlineSHA256VerifyBytes int64 = 4 << 20 // 4 MiB: verifies configs/vocabs/small fixtures without re-hashing multi-hundred-MB weights on every Status()
+
 type expectedCompositeArtifact struct {
 	RepoID   string
 	Subdir   string
@@ -344,12 +349,27 @@ func isValidSHA256Hex(raw string) bool {
 	return true
 }
 
-// verifyCompositeManifestIfPresent enforces that if a multi-repo model directory
-// has a .complete.json manifest, it must be a valid v2 manifest whose artifacts
-// array covers every expected (repo_id, subdir, revision, required files) component
-// with valid 64-hex sha256 digests and non-empty verified files (matching
+func fileMatchesSHA256Hex(path, expectedHex string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	return strings.EqualFold(actual, strings.TrimSpace(expectedHex))
+}
+
+// verifyCompositeManifest enforces that a multi-repo model directory has a
+// valid v2 .complete.json manifest whose artifacts array covers every expected
+// (repo_id, subdir, revision, required files) component with non-empty verified
+// sizes, exact summary counters/totals when present, and real SHA-256 digest
+// verification for files up to maxInlineSHA256VerifyBytes (matching
 // packages/localmodels-multimodal/models.py:_manifest_covers_artifacts).
-func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []expectedCompositeArtifact) bool {
+func verifyCompositeManifest(baseDir, candidateDir string, expected []expectedCompositeArtifact) bool {
 	if len(expected) == 0 {
 		return true
 	}
@@ -357,7 +377,7 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 	manifestPath := filepath.Join(cleanCandidate, ".complete.json")
 	mInfo, mErr := os.Lstat(manifestPath)
 	if mErr != nil {
-		return os.IsNotExist(mErr)
+		return false
 	}
 	if ensureNoSymlinkPath(baseDir, manifestPath) != nil || mInfo.Mode()&os.ModeSymlink != 0 || !mInfo.Mode().IsRegular() || mInfo.Size() <= 0 || mInfo.Size() > 256<<10 {
 		return false
@@ -367,14 +387,20 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 		return false
 	}
 	var manifest struct {
-		SchemaVersion int `json:"schema_version"`
+		SchemaVersion int    `json:"schema_version"`
+		FileCount     *int   `json:"file_count"`
+		BytesTotal    *int64 `json:"bytes_total"`
+		TotalBytes    *int64 `json:"total_bytes"`
 		Artifacts     []struct {
-			RepoID   string `json:"repo_id"`
-			Subdir   string `json:"subdir"`
-			Revision string `json:"revision"`
-			Files    []struct {
+			RepoID     string `json:"repo_id"`
+			Subdir     string `json:"subdir"`
+			Revision   string `json:"revision"`
+			FileCount  *int   `json:"file_count"`
+			BytesTotal *int64 `json:"bytes_total"`
+			TotalBytes *int64 `json:"total_bytes"`
+			Files      []struct {
 				Path   string `json:"path"`
-				Size   int64  `json:"size"`
+				Size   *int64 `json:"size"`
 				SHA256 string `json:"sha256"`
 			} `json:"files"`
 		} `json:"artifacts"`
@@ -394,6 +420,8 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 		expectedByKey[artKey{repoID: exp.RepoID, subdir: exp.Subdir}] = exp
 	}
 	found := make(map[artKey]bool, len(manifest.Artifacts))
+	totalListedFiles := 0
+	var totalListedBytes int64
 	for _, art := range manifest.Artifacts {
 		repo := strings.TrimSpace(art.RepoID)
 		sub := strings.TrimSpace(art.Subdir)
@@ -418,6 +446,7 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 		}
 		hasWeight := false
 		listedPaths := make(map[string]bool, len(art.Files))
+		var artifactBytes int64
 		for _, f := range art.Files {
 			relPath := strings.TrimSpace(f.Path)
 			if !isSafeRelModelPath(relPath) {
@@ -428,6 +457,9 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 				return false
 			}
 			if listedPaths[relPath] {
+				return false
+			}
+			if f.Size == nil || *f.Size <= 0 {
 				return false
 			}
 			if !isValidSHA256Hex(f.SHA256) {
@@ -444,16 +476,29 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 			if fErr != nil || fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() || fInfo.Size() <= 0 {
 				return false
 			}
-			if f.Size < 0 || (f.Size > 0 && fInfo.Size() != f.Size) {
+			if fInfo.Size() != *f.Size {
+				return false
+			}
+			if fInfo.Size() <= maxInlineSHA256VerifyBytes && !fileMatchesSHA256Hex(full, f.SHA256) {
 				return false
 			}
 			ext := strings.ToLower(filepath.Ext(relPath))
 			if ext == ".onnx" || ext == ".ort" || ext == ".safetensors" || ext == ".gguf" || ext == ".bin" {
 				hasWeight = true
 			}
+			artifactBytes += *f.Size
 			listedPaths[relPath] = true
 		}
 		if !hasWeight {
+			return false
+		}
+		if art.FileCount != nil && *art.FileCount != len(art.Files) {
+			return false
+		}
+		if art.BytesTotal != nil && *art.BytesTotal != artifactBytes {
+			return false
+		}
+		if art.TotalBytes != nil && *art.TotalBytes != artifactBytes {
 			return false
 		}
 		for _, reqFile := range exp.Files {
@@ -462,7 +507,18 @@ func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []e
 				return false
 			}
 		}
+		totalListedFiles += len(art.Files)
+		totalListedBytes += artifactBytes
 		found[k] = true
+	}
+	if manifest.FileCount != nil && *manifest.FileCount != totalListedFiles {
+		return false
+	}
+	if manifest.BytesTotal != nil && *manifest.BytesTotal != totalListedBytes {
+		return false
+	}
+	if manifest.TotalBytes != nil && *manifest.TotalBytes != totalListedBytes {
+		return false
 	}
 	for _, exp := range expected {
 		if !found[artKey{repoID: exp.RepoID, subdir: exp.Subdir}] {

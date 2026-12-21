@@ -14291,6 +14291,9 @@ type FileError struct {
 // Forbidden Standard failure envelope for every TeamHub Agent API operation.
 type Forbidden = AgentApiErrorEnvelope
 
+// GatewayTimeout Standard failure envelope for every TeamHub Agent API operation.
+type GatewayTimeout = AgentApiErrorEnvelope
+
 // InternalError Standard failure envelope for every TeamHub Agent API operation.
 type InternalError = AgentApiErrorEnvelope
 

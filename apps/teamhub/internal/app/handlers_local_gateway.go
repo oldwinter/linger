@@ -153,6 +153,9 @@ func (a *App) dispatchLocalGatewayControlWithTimeout(
 }
 
 func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
+	if upstreamStatus == http.StatusGatewayTimeout {
+		return http.StatusGatewayTimeout
+	}
 	switch code {
 	case "EXTGW_INVALID_REQUEST", "EXTGW_INVALID_PORT", "EXTGW_INVALID_RUNTIME",
 		"INVALID_REQUEST", "INVALID_INPUT", "INVALID_TARGET", "ENGINE_UNKNOWN", "MODEL_UNKNOWN", "ACTION_UNSUPPORTED",

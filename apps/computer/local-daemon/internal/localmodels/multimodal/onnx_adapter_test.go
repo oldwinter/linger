@@ -3,6 +3,8 @@ package multimodal
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"image"
@@ -170,6 +172,7 @@ finally:
 		if err := os.WriteFile(filepath.Join(recDir, "inference.yml"), []byte("PostProcess:\n  character_dict:\n  - A\n"), 0o600); err != nil {
 			t.Fatalf("write rec yml: %v", err)
 		}
+		writeValidPPOCRv6Manifest(t, filepath.Join(onnxRoot, onnxModelOCRDirName))
 	}
 	if withEmb {
 		embDir := filepath.Join(onnxRoot, onnxModelEmbeddingDirName, "onnx")
@@ -332,6 +335,66 @@ func TestONNXAdapterAirgapAndMissingWeightsRefusal(t *testing.T) {
 	}
 }
 
+func sha256AndSize(t *testing.T, path string) (string, int64) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), int64(len(raw))
+}
+
+func buildValidPPOCRv6ManifestDoc(t *testing.T, ocrDir string) map[string]any {
+	t.Helper()
+	detOnnxSHA, detOnnxSize := sha256AndSize(t, filepath.Join(ocrDir, "det", "inference.onnx"))
+	detYmlSHA, detYmlSize := sha256AndSize(t, filepath.Join(ocrDir, "det", "inference.yml"))
+	recOnnxSHA, recOnnxSize := sha256AndSize(t, filepath.Join(ocrDir, "rec", "inference.onnx"))
+	recYmlSHA, recYmlSize := sha256AndSize(t, filepath.Join(ocrDir, "rec", "inference.yml"))
+	detBytes := detOnnxSize + detYmlSize
+	recBytes := recOnnxSize + recYmlSize
+	return map[string]any{
+		"schema_version": 2,
+		"file_count":     4,
+		"bytes_total":    detBytes + recBytes,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":      "det",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": detBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
+				},
+			},
+			{
+				"repo_id":     "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":      "rec",
+				"revision":    "main",
+				"file_count":  2,
+				"bytes_total": recBytes,
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
+				},
+			},
+		},
+	}
+}
+
+func writeValidPPOCRv6Manifest(t *testing.T, ocrDir string) {
+	t.Helper()
+	raw, err := json.Marshal(buildValidPPOCRv6ManifestDoc(t, ocrDir))
+	if err != nil {
+		t.Fatalf("marshal pp-ocrv6 manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), raw, 0o600); err != nil {
+		t.Fatalf("write pp-ocrv6 manifest: %v", err)
+	}
+}
+
 func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, false, false)
 	adapter, err := NewONNXAdapter(ONNXConfig{
@@ -347,23 +410,11 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 	defer func() { _ = adapter.Close(context.Background()) }()
 
 	ocrDir := filepath.Join(baseDir, "multimodal", ONNXEngineID, onnxModelOCRDirName)
-	detInfo, err := os.Stat(filepath.Join(ocrDir, "det", "inference.onnx"))
-	if err != nil {
-		t.Fatalf("stat det: %v", err)
-	}
-	detYmlInfo, err := os.Stat(filepath.Join(ocrDir, "det", "inference.yml"))
-	if err != nil {
-		t.Fatalf("stat det yml: %v", err)
-	}
-	recInfo, err := os.Stat(filepath.Join(ocrDir, "rec", "inference.onnx"))
-	if err != nil {
-		t.Fatalf("stat rec: %v", err)
-	}
-	recYmlInfo, err := os.Stat(filepath.Join(ocrDir, "rec", "inference.yml"))
-	if err != nil {
-		t.Fatalf("stat rec yml: %v", err)
-	}
-	validSHA := strings.Repeat("a", 64)
+	detOnnxSHA, detOnnxSize := sha256AndSize(t, filepath.Join(ocrDir, "det", "inference.onnx"))
+	detYmlSHA, detYmlSize := sha256AndSize(t, filepath.Join(ocrDir, "det", "inference.yml"))
+	recOnnxSHA, recOnnxSize := sha256AndSize(t, filepath.Join(ocrDir, "rec", "inference.onnx"))
+	recYmlSHA, recYmlSize := sha256AndSize(t, filepath.Join(ocrDir, "rec", "inference.yml"))
+	pngBytes := makeTestPNGBytes(t)
 
 	writeManifest := func(doc map[string]any) {
 		t.Helper()
@@ -372,9 +423,21 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 			t.Fatalf("write manifest: %v", err)
 		}
 	}
+	assertRejectedNoSpawn := func(label string) {
+		t.Helper()
+		if adapter.ModelInstalled(ONNXModelOCRID) {
+			t.Fatalf("%s: ModelInstalled MUST return false", label)
+		}
+		_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: pngBytes})
+		if !errors.Is(ocrErr, ErrONNXModelNotInstalled) {
+			t.Fatalf("%s: OCR err = %v, want ErrONNXModelNotInstalled", label, ocrErr)
+		}
+		if adapter.Running() {
+			t.Fatalf("%s: worker must NOT be spawned when manifest verification fails", label)
+		}
+	}
 
-	// 1. A single-repo partial v2 manifest covering only det MUST be rejected as NOT installed,
-	// even though rec files happen to exist on disk.
+	// 1. A single-repo partial v2 manifest covering only det MUST be rejected.
 	writeManifest(map[string]any{
 		"schema_version": 2,
 		"artifacts": []map[string]any{
@@ -383,15 +446,13 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
 				},
 			},
 		},
 	})
-	if adapter.ModelInstalled(ONNXModelOCRID) {
-		t.Fatal("partial single-repo .complete.json for pp-ocrv6-medium must NOT be treated as installed")
-	}
+	assertRejectedNoSpawn("partial single-repo manifest")
 
 	// 2. Missing required det/inference.yml in manifest MUST be rejected.
 	writeManifest(map[string]any{
@@ -402,7 +463,7 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
 				},
 			},
 			{
@@ -410,15 +471,13 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "rec",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
 				},
 			},
 		},
 	})
-	if adapter.ModelInstalled(ONNXModelOCRID) {
-		t.Fatal("v2 manifest omitting required det/inference.yml MUST be rejected")
-	}
+	assertRejectedNoSpawn("missing det/inference.yml")
 
 	// 3. Wrong artifact revision (not matching expected "main") MUST be rejected.
 	writeManifest(map[string]any{
@@ -429,8 +488,8 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "legacy-v0",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
 				},
 			},
 			{
@@ -438,17 +497,15 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "rec",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
 				},
 			},
 		},
 	})
-	if adapter.ModelInstalled(ONNXModelOCRID) {
-		t.Fatal("v2 manifest with mismatched revision MUST be rejected")
-	}
+	assertRejectedNoSpawn("mismatched revision")
 
-	// 4. Missing or invalid sha256 digest on a listed file MUST be rejected.
+	// 4. Omitted size on a listed file MUST be rejected.
 	writeManifest(map[string]any{
 		"schema_version": 2,
 		"artifacts": []map[string]any{
@@ -457,8 +514,8 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size()},
-					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
 				},
 			},
 			{
@@ -466,17 +523,15 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "rec",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
 				},
 			},
 		},
 	})
-	if adapter.ModelInstalled(ONNXModelOCRID) {
-		t.Fatal("v2 manifest missing 64-hex sha256 MUST be rejected")
-	}
+	assertRejectedNoSpawn("omitted file size")
 
-	// 5. A full v2 composite manifest covering BOTH det (onnx+yml) and rec (onnx+yml) with valid revision & sha256 MUST pass.
+	// 5. Explicit size=0 on a listed file MUST be rejected.
 	writeManifest(map[string]any{
 		"schema_version": 2,
 		"artifacts": []map[string]any{
@@ -485,8 +540,8 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "det",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": detInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": detYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": 0, "sha256": detOnnxSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
 				},
 			},
 			{
@@ -494,14 +549,79 @@ func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
 				"subdir":   "rec",
 				"revision": "main",
 				"files": []map[string]any{
-					{"path": "inference.onnx", "size": recInfo.Size(), "sha256": validSHA},
-					{"path": "inference.yml", "size": recYmlInfo.Size(), "sha256": validSHA},
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
 				},
 			},
 		},
 	})
+	assertRejectedNoSpawn("zero file size")
+
+	// 6. Mismatched summary file_count=40 MUST be rejected.
+	badCountDoc := buildValidPPOCRv6ManifestDoc(t, ocrDir)
+	badCountDoc["file_count"] = 40
+	writeManifest(badCountDoc)
+	assertRejectedNoSpawn("mismatched file_count=40")
+
+	// 7. Wrong 64-hex sha256 (64x 'a') MUST be rejected by real file hash check.
+	wrongSHA := strings.Repeat("a", 64)
+	writeManifest(map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detOnnxSize, "sha256": wrongSHA},
+					{"path": "inference.yml", "size": detYmlSize, "sha256": detYmlSHA},
+				},
+			},
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":   "rec",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recOnnxSize, "sha256": recOnnxSHA},
+					{"path": "inference.yml", "size": recYmlSize, "sha256": recYmlSHA},
+				},
+			},
+		},
+	})
+	assertRejectedNoSpawn("wrong 64-hex sha256")
+
+	// 8. Missing .complete.json (manifestless composite directory) MUST be rejected.
+	if err := os.Remove(filepath.Join(ocrDir, ".complete.json")); err != nil {
+		t.Fatalf("remove .complete.json: %v", err)
+	}
+	assertRejectedNoSpawn("missing .complete.json")
+
+	// 9. Valid v2 composite manifest with real SHA-256 digests passes, then same-length
+	//    tampering of det/inference.yml on disk MUST immediately fail verification.
+	writeValidPPOCRv6Manifest(t, ocrDir)
 	if !adapter.ModelInstalled(ONNXModelOCRID) {
-		t.Fatal("complete v2 det+rec manifest for pp-ocrv6-medium must be recognized as installed")
+		t.Fatal("complete v2 det+rec manifest with genuine sha256 digests must be recognized as installed")
+	}
+	detYmlPath := filepath.Join(ocrDir, "det", "inference.yml")
+	origDetYml, err := os.ReadFile(detYmlPath)
+	if err != nil {
+		t.Fatalf("read det/inference.yml: %v", err)
+	}
+	tampered := bytes.Repeat([]byte("X"), len(origDetYml))
+	if bytes.Equal(tampered, origDetYml) {
+		tampered[0] = 'Y'
+	}
+	if err := os.WriteFile(detYmlPath, tampered, 0o600); err != nil {
+		t.Fatalf("tamper det/inference.yml: %v", err)
+	}
+	assertRejectedNoSpawn("same-length tampered det/inference.yml")
+
+	// Restore det/inference.yml and confirm positive verification again.
+	if err := os.WriteFile(detYmlPath, origDetYml, 0o600); err != nil {
+		t.Fatalf("restore det/inference.yml: %v", err)
+	}
+	if !adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("restored valid det+rec files must pass manifest verification")
 	}
 }
 

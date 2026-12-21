@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 var testPNGHeader = []byte{
@@ -238,5 +240,55 @@ func TestRunOCRStrictTargetComputerIDMatchOnDescriptor(t *testing.T) {
 	res, err := svc.RunOCR(context.Background(), OwnerScope{TenantID: "t1", AgentID: "a1", ComputerID: "comp_A"}, OCRRequest{ImageBytes: testPNGHeader})
 	if err != nil || res.Text != "Local A OK" || called != 1 {
 		t.Fatalf("expected direct local gateway A hit, res=%+v err=%v called=%d", res, err, called)
+	}
+}
+
+func TestRunOCRBodyReadTimeoutReturnsErrTimeoutAndMalformedJSONReturnsUpstreamFailed(t *testing.T) {
+	var mu sync.Mutex
+	mode := "stall_body"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		curMode := mode
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if curMode == "malformed" {
+			_, _ = w.Write([]byte(`{"text":`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"text":"partial`))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-time.After(320 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write([]byte(`","lines":[],"latency_ms":320,"provider":"CPUExecutionProvider","model":"pp-ocrv6-medium"}`))
+	}))
+	defer srv.Close()
+
+	svc := NewService(Config{
+		GatewayURL:   srv.URL,
+		GatewayToken: "ocr-token-timeout",
+	})
+	scope := OwnerScope{TenantID: "tenant_1", AgentID: "agent_1", ComputerID: "comp_1"}
+
+	// 1. 200 OK headers + partial flushed JSON + 320ms body stall with 150ms deadline -> ErrTimeout (504), NOT ErrUpstreamFailed (502).
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err := svc.RunOCR(ctx, scope, OCRRequest{ImageBytes: testPNGHeader})
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("body read timeout err = %v, want ErrTimeout", err)
+	}
+
+	// 2. Genuine malformed JSON (EOF without timeout) stays ErrUpstreamFailed (502).
+	mu.Lock()
+	mode = "malformed"
+	mu.Unlock()
+	_, err = svc.RunOCR(context.Background(), scope, OCRRequest{ImageBytes: testPNGHeader})
+	if !errors.Is(err, ErrUpstreamFailed) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("malformed JSON err = %v, want ErrUpstreamFailed (not ErrTimeout)", err)
 	}
 }
