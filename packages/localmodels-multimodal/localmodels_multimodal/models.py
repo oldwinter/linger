@@ -1387,12 +1387,21 @@ def _prior_v2_revisions(
     trusted_root: Path,
 ) -> Dict[Tuple[str, str], str]:
     """Return {(repo_id, subdir): revision} only for valid structured v2 manifests."""
-    if not final_dir.is_dir() or final_dir.is_symlink():
+    try:
+        final_st = final_dir.lstat()
+    except FileNotFoundError:
+        return {}
+    if stat.S_ISLNK(final_st.st_mode) or not stat.S_ISDIR(final_st.st_mode):
         return {}
     manifest_path = paths.model_manifest(final_dir)
-    if not os.path.lexists(str(manifest_path)):
-        return {}
-    manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
+    try:
+        manifest = read_json_bounded(
+            manifest_path,
+            trusted_root=trusted_root,
+            raise_on_io_error=True,
+        )
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
     if not isinstance(manifest, dict):
         return {}
     raw_artifacts = manifest.get("artifacts")
@@ -1415,13 +1424,18 @@ def _prior_managed_paths_and_legacy_flag(
     paths: RuntimePaths,
     trusted_root: Path,
 ) -> Tuple[set[str], bool]:
-    """Return (prior_managed_rel_paths, exclude_weight_suffixes) for an existing
-    final_dir so prior model-managed files are retired on update rather than
-    carried forward as unmanaged user files."""
+    """Return (prior_managed_rel_paths, backup_ambiguous_weights) for an existing
+    final_dir. Strictly propagates I/O errors (such as EIO) when reading
+    .complete.json instead of misclassifying an unreadable v2 manifest as missing."""
     manifest_path = paths.model_manifest(final_dir)
-    if not os.path.lexists(str(manifest_path)):
-        return set(), True
-    manifest = read_json_bounded(manifest_path, trusted_root=trusted_root)
+    try:
+        manifest = read_json_bounded(
+            manifest_path,
+            trusted_root=trusted_root,
+            raise_on_io_error=True,
+        )
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
     if not isinstance(manifest, dict):
         return set(), True
     raw_artifacts = manifest.get("artifacts")
@@ -1455,30 +1469,45 @@ def _preserve_unmanaged_files(
     managed_rel_paths: set[str],
     trusted_root: Path,
     paths: RuntimePaths,
-) -> None:
+    *,
+    backup_dir: Optional[Path] = None,
+    backup_trusted_root: Optional[Path] = None,
+) -> Optional[Path]:
     """Copy non-symlink, unmanaged user files (such as keep.txt) from an
-    existing final_dir into staging_dir before atomic swap so upgrades or
-    re-downloads never delete user-added files, while retiring prior managed
-    model files and aborting on any directory scan or I/O error."""
+    existing final_dir into staging_dir before atomic swap.
+
+    - With a valid v2 manifest: only files explicitly listed in prior manifest
+      files[] are retired; all other regular files (including unmanaged .npz/.bin
+      user data) stay in staging_dir -> final_dir.
+    - With a legacy manifest (no files[]) or no manifest: regular non-weight
+      user files stay in staging_dir -> final_dir, while ambiguous weight-suffix
+      files not in the new manifest are safely backed up outside final_dir under
+      backup_dir instead of being silently discarded.
+    - Any symlink traversal or filesystem I/O error (EIO) aborts immediately
+      before atomic_swap_directory so final_dir remains untouched."""
     try:
         final_st = final_dir.lstat()
     except FileNotFoundError:
-        return
+        return None
     if stat.S_ISLNK(final_st.st_mode):
         raise MultimodalError("SYMLINK_FORBIDDEN", f"refusing to traverse symlinked directory: {final_dir}")
     if not stat.S_ISDIR(final_st.st_mode):
-        return
+        return None
     try:
         assert_no_symlink_in_tree(final_dir, trusted_root)
     except ValueError as exc:
         raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
-    prior_managed_paths, exclude_weight_suffixes = _prior_managed_paths_and_legacy_flag(
+    prior_managed_paths, backup_ambiguous_weights = _prior_managed_paths_and_legacy_flag(
         final_dir,
         paths,
         trusted_root,
     )
     excluded_paths = managed_rel_paths | prior_managed_paths
+
+    resolved_backup_dir = backup_dir or (paths.base_dir / ".preserved-legacy" / f"{final_dir.name}-backup")
+    resolved_backup_root = backup_trusted_root or paths.trusted_root_for(resolved_backup_dir, paths.base_dir)
+    backed_up_any = False
 
     def _raise_walk_error(exc: OSError) -> None:
         raise exc
@@ -1504,8 +1533,18 @@ def _preserve_unmanaged_files(
                 rel_posix == ".complete.json"
                 or rel_posix in excluded_paths
                 or lower_name.endswith((".part", ".part.meta.json", ".reuse.tmp"))
-                or (exclude_weight_suffixes and lower_name.endswith(WEIGHT_FILE_SUFFIXES))
             ):
+                continue
+            if backup_ambiguous_weights and lower_name.endswith(WEIGHT_FILE_SUFFIXES):
+                bdest = resolved_backup_dir / rel
+                try:
+                    assert_no_symlink_in_tree(src, trusted_root)
+                    assert_no_symlink_in_tree(bdest, resolved_backup_root)
+                    ensure_private_dir(bdest.parent, trusted_root=resolved_backup_root)
+                except ValueError as exc:
+                    raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+                shutil.copy2(src, bdest)
+                backed_up_any = True
                 continue
             dest = staging_dir / rel
             try:
@@ -1520,6 +1559,7 @@ def _preserve_unmanaged_files(
             except ValueError as exc:
                 raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
             shutil.copy2(src, dest)
+    return resolved_backup_dir if backed_up_any else None
 
 
 def download_model(
@@ -1642,6 +1682,17 @@ def download_model(
         )
 
     cancelled = False
+    legacy_backup_dir = paths.base_dir / ".preserved-legacy" / f"{spec.engine}-{spec.dir_name}-{job_id}"
+    legacy_backup_trusted_root = paths.trusted_root_for(legacy_backup_dir, paths.base_dir)
+    activated_swap = False
+
+    def _cleanup_unactivated_legacy_backup() -> None:
+        if activated_swap:
+            return
+        try:
+            safe_rmtree(legacy_backup_dir, legacy_backup_trusted_root)
+        except (OSError, ValueError):
+            pass
 
     def handle_term(_signum: int, _frame: Any) -> None:
         nonlocal cancelled
@@ -1811,10 +1862,18 @@ def download_model(
                 "Refusing to activate staging directory with leftover .part files or symlinks.",
             )
         managed_bytes = sum(int(f["size"]) for art in manifest_artifacts for f in art["files"])
-        _preserve_unmanaged_files(final_dir, staging_dir, set(seen_targets.keys()), trusted_root, paths)
+        preserved_legacy_backup_dir = _preserve_unmanaged_files(
+            final_dir,
+            staging_dir,
+            set(seen_targets.keys()),
+            trusted_root,
+            paths,
+            backup_dir=legacy_backup_dir,
+            backup_trusted_root=legacy_backup_trusted_root,
+        )
         real_hosts = tracker.hosts() or source_hosts
         primary_host = real_hosts[0] if real_hosts else ""
-        manifest_payload = {
+        manifest_payload: Dict[str, Any] = {
             "schema_version": 2,
             "model_id": spec.id,
             "repo_id": spec.repo_id,
@@ -1831,6 +1890,8 @@ def download_model(
             "total_bytes": managed_bytes,
             "downloaded_at": utc_now_iso(),
         }
+        if preserved_legacy_backup_dir is not None:
+            manifest_payload["preserved_legacy_backup_dir"] = str(preserved_legacy_backup_dir)
         atomic_write_json(
             paths.model_manifest(staging_dir),
             manifest_payload,
@@ -1840,6 +1901,7 @@ def download_model(
             raise MultimodalError("DOWNLOAD_FAILED", "Staged model manifest failed completeness verification.")
 
         atomic_swap_directory(staging_dir, final_dir, trusted_root, f".{spec.dir_name}.bak-{job_id}")
+        activated_swap = True
         clear_job_record(paths, "model", spec.id)
 
         transfers = tracker.snapshot("complete", estimated=False)
@@ -1862,6 +1924,7 @@ def download_model(
         return status
     except KeyboardInterrupt:
         transfers = _emit_terminal_transfers("cancelled")
+        _cleanup_unactivated_legacy_backup()
         try:
             safe_rmtree(staging_dir, trusted_root)
         except (OSError, ValueError):
@@ -1871,6 +1934,7 @@ def download_model(
         raise MultimodalError(code, f"Download for {spec.name} cancelled.", transfers=transfers)
     except MultimodalError as exc:
         transfers = exc.transfers or _emit_terminal_transfers("failed")
+        _cleanup_unactivated_legacy_backup()
         try:
             safe_rmtree(staging_dir, trusted_root)
         except (OSError, ValueError):
@@ -1895,6 +1959,7 @@ def download_model(
         raise
     except Exception as exc:
         transfers = _emit_terminal_transfers("failed")
+        _cleanup_unactivated_legacy_backup()
         try:
             safe_rmtree(staging_dir, trusted_root)
         except (OSError, ValueError):

@@ -355,25 +355,48 @@ def read_json_bounded(
     path: Path,
     max_bytes: int = MAX_STATE_FILE_BYTES,
     trusted_root: Optional[Path] = None,
+    *,
+    raise_on_io_error: bool = False,
 ) -> Optional[Dict[str, Any]]:
     if trusted_root is not None:
         try:
             assert_no_symlink_in_tree(path, trusted_root)
         except ValueError:
+            if raise_on_io_error:
+                raise
+            return None
+        except OSError:
+            if raise_on_io_error:
+                raise
             return None
     try:
         st = path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return None
-    if not path.is_file() or path.is_symlink() or st.st_size > max_bytes:
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if raise_on_io_error:
+            raise ValueError(f"refusing to read symlinked JSON file: {path}")
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         return None
     try:
         raw = path.read_bytes()
-        if len(raw) > max_bytes:
-            return None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 

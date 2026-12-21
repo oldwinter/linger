@@ -2126,6 +2126,137 @@ class MultimodalManagerTests(unittest.TestCase):
         finally:
             srv2.close()
 
+    def test_preserve_stage_manifest_eio_aborts_without_swap_or_data_loss(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        v1_weights = b"V1_MANAGED_WEIGHTS" * 64
+        v2_weights = b"V2_MANAGED_WEIGHTS" * 64
+        v3_weights = b"V3_MANAGED_WEIGHTS" * 64
+        user_npz = b"NPZ_USER_EXPERIMENT_DATA_12345"
+
+        srv1 = MockHFServer({"model.safetensors": v1_weights}, spec.repo_id)
+        try:
+            res1 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv1.url)
+            self.assertEqual(res1["state"], "installed")
+        finally:
+            srv1.close()
+
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        npz_path = model_dir / "notes" / "test-run.npz"
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        npz_path.write_bytes(user_npz)
+
+        # 1. Normal v2 refresh with a readable v2 manifest retires old managed model.safetensors
+        # while keeping unmanaged notes/test-run.npz inside final_dir.
+        srv2 = MockHFServer({"new-model.safetensors": v2_weights}, spec.repo_id)
+        try:
+            res2 = download_model(spec.id, self.paths, self.platform_supported, lambda _e: None, hf_endpoint=srv2.url)
+            self.assertEqual(res2["state"], "installed")
+            self.assertFalse((model_dir / "model.safetensors").exists())
+            self.assertEqual((model_dir / "new-model.safetensors").read_bytes(), v2_weights)
+            self.assertEqual(npz_path.read_bytes(), user_npz)
+        finally:
+            srv2.close()
+
+        # 2. Inject EIO strictly on the preserve-stage read of final_dir/.complete.json:
+        # download MUST abort without swapping, preserving final_dir and notes/test-run.npz.
+        manifest_path = self.paths.model_manifest(model_dir)
+        real_read_bytes = Path.read_bytes
+        manifest_reads = {"count": 0}
+
+        def failing_preserve_manifest_read(path_self: Path) -> bytes:
+            if path_self == manifest_path:
+                manifest_reads["count"] += 1
+                # 1st read is _prior_v2_revisions; 2nd read is _prior_managed_paths_and_legacy_flag in preserve stage.
+                if manifest_reads["count"] == 2:
+                    raise OSError(errno.EIO, "simulated EIO reading v2 manifest during preserve stage")
+            return real_read_bytes(path_self)
+
+        srv3 = MockHFServer({"v3-model.safetensors": v3_weights}, spec.repo_id)
+        try:
+            with mock.patch.object(Path, "read_bytes", failing_preserve_manifest_read):
+                with mock.patch.object(mm_models, "atomic_swap_directory") as mock_swap:
+                    with self.assertRaises(MultimodalError) as ctx:
+                        download_model(
+                            spec.id,
+                            self.paths,
+                            self.platform_supported,
+                            lambda _e: None,
+                            hf_endpoint=srv3.url,
+                        )
+                    self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+                    mock_swap.assert_not_called()
+
+            self.assertEqual(manifest_reads["count"], 2)
+            self.assertEqual((model_dir / "new-model.safetensors").read_bytes(), v2_weights)
+            self.assertEqual(npz_path.read_bytes(), user_npz)
+        finally:
+            srv3.close()
+
+    def test_legacy_and_manifestless_refresh_backs_up_ambiguous_weights_outside_active_dir(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        old_weights = b"LEGACY_MODEL_WEIGHTS" * 64
+        new_weights = b"FRESH_NEW_WEIGHTS" * 64
+        user_npz = b"USER_CUSTOM_NPZ_RUN_PAYLOAD"
+        model_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+
+        for mode in ("legacy_manifest", "no_manifest"):
+            with self.subTest(mode=mode):
+                if model_dir.exists():
+                    import shutil
+
+                    shutil.rmtree(model_dir)
+                model_dir.mkdir(parents=True, exist_ok=True)
+                (model_dir / "model.safetensors").write_bytes(old_weights)
+                (model_dir / "keep.txt").write_text("user-keep-note", encoding="utf-8")
+                (model_dir / "notes").mkdir(parents=True, exist_ok=True)
+                (model_dir / "notes" / "test-run.npz").write_bytes(user_npz)
+
+                if mode == "legacy_manifest":
+                    atomic_write_json(
+                        self.paths.model_manifest(model_dir),
+                        {
+                            "model_id": spec.id,
+                            "repo_id": spec.repo_id,
+                            "engine": spec.engine,
+                            "source": "huggingface",
+                            "file_count": 1,
+                            "total_bytes": len(old_weights),
+                            "downloaded_at": "2026-11-15T08:00:00Z",
+                        },
+                    )
+
+                srv = MockHFServer({"new-model.safetensors": new_weights}, spec.repo_id)
+                try:
+                    res = download_model(
+                        spec.id,
+                        self.paths,
+                        self.platform_supported,
+                        lambda _e: None,
+                        hf_endpoint=srv.url,
+                    )
+                    self.assertEqual(res["state"], "installed")
+                    self.assertTrue(res["installed"])
+                    self.assertEqual((model_dir / "new-model.safetensors").read_bytes(), new_weights)
+                    self.assertEqual((model_dir / "keep.txt").read_text(encoding="utf-8"), "user-keep-note")
+                    # Active directory must not be polluted by ambiguous old weights.
+                    self.assertFalse((model_dir / "model.safetensors").exists())
+                    self.assertFalse((model_dir / "notes" / "test-run.npz").exists())
+
+                    # Ambiguous weight-suffix files (including user's notes/test-run.npz) must be
+                    # safely persisted in the recorded backup directory outside final_dir.
+                    new_manifest = json.loads(self.paths.model_manifest(model_dir).read_text(encoding="utf-8"))
+                    backup_dir_raw = str(new_manifest.get("preserved_legacy_backup_dir") or "")
+                    self.assertTrue(backup_dir_raw, "manifest must record preserved_legacy_backup_dir")
+                    backup_dir = Path(backup_dir_raw)
+                    self.assertTrue(backup_dir.is_dir())
+                    # Verify backup_dir is strictly outside final_dir.
+                    with self.assertRaises(ValueError):
+                        backup_dir.resolve().relative_to(model_dir.resolve())
+                    self.assertEqual((backup_dir / "notes" / "test-run.npz").read_bytes(), user_npz)
+                    self.assertEqual((backup_dir / "model.safetensors").read_bytes(), old_weights)
+                finally:
+                    srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()
