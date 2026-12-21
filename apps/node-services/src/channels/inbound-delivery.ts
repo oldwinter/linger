@@ -7,6 +7,7 @@ import {
 
 import type { InboundChannelMessage } from "./adapter.js";
 import {
+  acknowledgeRunCommandReplay,
   handleRunCommand,
   parseRunCommand,
   type CommandRunner,
@@ -47,7 +48,6 @@ export interface InboundDeliveryRunner extends CommandRunner {
 }
 
 export interface InboundDeliveryContext extends CommandContext {
-  readonly drainOutbound: () => Promise<void>;
   readonly resetRunnerForRoomSwitch: (newRoomId: string) => void;
   readonly rememberHandledCard: (externalId: string) => void;
   readonly setTypingBestEffort: (active: boolean) => void;
@@ -277,13 +277,26 @@ export async function handleInboundChannelMessage(
     return false;
   }
   const bound = runner.inboundIntents.get(msg.externalId);
-  if (bound?.kind === "command") return false;
+  if (bound?.kind === "command")
+    return acknowledgeRunCommandReplay(runner, msg, ctx);
+  if (runner.pendingCommandIds?.has(msg.externalId)) return false;
   if (!bound) {
     const command = parseRunCommand(msg, runner);
     if (command) {
-      return handleRunCommand(runner, msg, ctx, command, () => {
-        rememberInboundIntent(runner, msg.externalId, { kind: "command" });
-        return serializeInboundIntents(runner.inboundIntents);
+      return handleRunCommand(runner, msg, ctx, command, async (cursor) => {
+        // Stage the bounded snapshot without evicting a committed entry on failure.
+        const intent = { kind: "command" } as const;
+        const entries = serializeInboundIntents(runner.inboundIntents);
+        entries.push({ externalId: msg.externalId, intent });
+        const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+          touch_inbound: true,
+          adapter_state_patch: {
+            ...cursor,
+            inbound_intents: entries.slice(-MAX_INBOUND_INTENTS),
+          },
+        });
+        if (saved) rememberInboundIntent(runner, msg.externalId, intent, true);
+        return saved;
       });
     }
   }

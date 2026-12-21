@@ -999,32 +999,40 @@ function CodeDownloadButton({
     filename: codeBlockFilename(language),
   });
   return (
-    <button
-      aria-label={label}
-      className="message-code-action-btn"
-      data-copied={state === "downloaded" ? "true" : undefined}
-      onClick={() => {
-        try {
-          downloadCodeBlock(code, language);
-          setState("downloaded");
-        } catch {
-          setState("failed");
-        }
-      }}
-      title={label}
-      type="button"
-    >
-      <Icon
-        icon={
-          state === "downloaded"
-            ? Tick02Icon
-            : state === "failed"
-              ? Alert02Icon
-              : Download01Icon
-        }
-        size={14}
-      />
-    </button>
+    <>
+      {state === "failed" && (
+        <span className="sr-only" role="alert">
+          {label}
+        </span>
+      )}
+      <button
+        aria-label={label}
+        className="message-code-action-btn"
+        data-copied={state === "downloaded" ? "true" : undefined}
+        onClick={() => {
+          try {
+            downloadCodeBlock(code, language);
+            setState("downloaded");
+          } catch {
+            setState("failed");
+          }
+        }}
+        title={label}
+        type="button"
+      >
+        <Icon
+          className={state === "failed" ? "text-app-danger" : undefined}
+          icon={
+            state === "downloaded"
+              ? Tick02Icon
+              : state === "failed"
+                ? Alert02Icon
+                : Download01Icon
+          }
+          size={14}
+        />
+      </button>
+    </>
   );
 }
 

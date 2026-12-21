@@ -44,6 +44,12 @@ it("reports an unavailable download and allows retry", () => {
   const button = screen.getByRole("button", { name: "Download snippet.txt" });
   fireEvent.click(button);
   expect(button).toHaveAccessibleName("Could not download snippet.txt");
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Could not download snippet.txt",
+  );
+  expect(button.querySelector("svg")).toHaveClass("text-app-danger");
   fireEvent.click(button);
   expect(button).toHaveAccessibleName("Downloaded snippet.txt");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(button.querySelector("svg")).not.toHaveClass("text-app-danger");
 });

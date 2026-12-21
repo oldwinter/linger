@@ -7,13 +7,13 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
 import type { OutboundRunnerState } from "./outbound-delivery.js";
-import type { PersistedInboundIntentEntry } from "./pending-card-codec.js";
 import { constantTimeStringEqual } from "./reaction-approval-lingerx.js";
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 export interface CommandRunner extends OutboundRunnerState {
   readonly controller: AbortController;
   readonly persistedInboundIntentIds: Set<string>;
+  pendingCommandIds?: Set<string>;
   ownerExternalId?: string | undefined;
   readonly botUsername?: string;
   readonly botId?: string;
@@ -22,6 +22,7 @@ export interface CommandRunner extends OutboundRunnerState {
 export interface CommandContext {
   readonly teamHub: ChannelsTeamHubClient;
   readonly logger: JsonLogger;
+  readonly drainOutbound: () => Promise<void>;
   readonly sendNotice: (text: string) => Promise<void>;
 }
 
@@ -46,24 +47,52 @@ export function parseRunCommand(
   });
 }
 
+// An adapter may advance its cursor, never replace the owner or intent ledger.
+function commandCursor(msg: InboundChannelMessage): Record<string, unknown> {
+  const patch = { ...msg.adapterStatePatch };
+  delete patch.remote_user_id;
+  delete patch.inbound_intents;
+  return patch;
+}
+
+export async function acknowledgeRunCommandReplay(
+  runner: CommandRunner,
+  msg: InboundChannelMessage,
+  ctx: CommandContext,
+): Promise<boolean> {
+  if (!runner.persistedInboundIntentIds.has(msg.externalId)) return false;
+  const patch = commandCursor(msg);
+  if (!Object.keys(patch).length) return true;
+  try {
+    return await ctx.teamHub.reportStatus(runner.bindingId, {
+      adapter_state_patch: patch,
+    });
+  } catch {
+    ctx.logger.log("warn", "channels.run_command_cursor_failed", {
+      binding_id: runner.bindingId,
+    });
+    return false;
+  }
+}
+
 export async function handleRunCommand(
   runner: CommandRunner,
   msg: InboundChannelMessage,
   ctx: CommandContext,
   command: RunCommand,
-  remember: () => readonly PersistedInboundIntentEntry[],
+  persist: (cursor: Record<string, unknown>) => Promise<boolean>,
 ): Promise<boolean> {
   const owner = runner.ownerExternalId?.trim();
   const sender = msg.senderExternalId.trim();
   const room = runner.roomId;
   const epoch = runner.outboundRoomEpoch;
   const { signal } = runner.controller;
-  const current = () =>
+  const sameOwner = () =>
     !signal.aborted &&
     runner.isActive?.() !== false &&
-    room === runner.roomId &&
-    epoch === runner.outboundRoomEpoch &&
     owner === runner.ownerExternalId?.trim();
+  const current = () =>
+    sameOwner() && room === runner.roomId && epoch === runner.outboundRoomEpoch;
   if (
     !owner ||
     !sender ||
@@ -75,21 +104,14 @@ export async function handleRunCommand(
 
   // Fence redeliveries before dispatch. A timed-out stop must never be
   // reinterpreted as a request to cancel the next Run after a restart.
+  const pending = (runner.pendingCommandIds ??= new Set());
+  pending.add(msg.externalId);
   let saved = false;
+  let conflict = false;
   let notice = "Could not save the command. Please try again.";
   try {
-    // A command may advance the adapter cursor, never change the paired owner.
-    const patch = { ...msg.adapterStatePatch };
-    delete patch.remote_user_id;
-    saved = await ctx.teamHub.reportStatus(runner.bindingId, {
-      touch_inbound: true,
-      adapter_state_patch: {
-        ...patch,
-        inbound_intents: remember(),
-      },
-    });
+    saved = await persist(commandCursor(msg));
     if (saved) {
-      runner.persistedInboundIntentIds.add(msg.externalId);
       if (!current()) return true;
       notice =
         command === "stop"
@@ -109,9 +131,12 @@ export async function handleRunCommand(
       );
       if (result?.ok) notice = formatRunReceipt(command, result.value.runs);
       else if (result?.status === 403 || result?.status === 401) return true;
-      else if (result?.status === 409)
+      else if (result?.status === 409) {
+        if (!sameOwner()) return true;
+        conflict = true;
         notice = "The channel Room changed. Please send the command again.";
-      else if (!result || result.status === 404)
+        if (current()) await ctx.drainOutbound();
+      } else if (!result || result.status === 404)
         notice = "Run commands are unavailable for this channel.";
     }
   } catch {
@@ -119,8 +144,11 @@ export async function handleRunCommand(
       binding_id: runner.bindingId,
       command,
     });
+  } finally {
+    pending.delete(msg.externalId);
   }
-  if (current()) {
+  // Only the generic conflict notice can cross a Room refresh.
+  if (conflict ? sameOwner() : current()) {
     try {
       await ctx.sendNotice(notice);
     } catch {

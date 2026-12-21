@@ -3,9 +3,11 @@ package imchannel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -17,6 +19,8 @@ type commandRooms struct {
 	fakeCollab
 	runs          []httpapi.RoomRunStatus
 	reads         int
+	statusErr     error
+	controlErr    error
 	beforeControl func()
 	control       store.GetRoomRunForControlRow
 	calls         []roomagent.RunCancelCommand
@@ -28,7 +32,7 @@ func (c *commandRooms) RoomRunStatuses(_ context.Context, account, room string) 
 	if account != "acc_1" || room != "room_channel_wechat" {
 		return nil, ErrForbidden
 	}
-	return c.runs, nil
+	return c.runs, c.statusErr
 }
 
 func (c *commandRooms) RoomRunForControl(_ context.Context, account, room, run string) (store.GetRoomRunForControlRow, error) {
@@ -38,7 +42,7 @@ func (c *commandRooms) RoomRunForControl(_ context.Context, account, room, run s
 	if account != "acc_1" || room != "room_channel_wechat" || run != "run_1" {
 		return store.GetRoomRunForControlRow{}, ErrForbidden
 	}
-	return c.control, nil
+	return c.control, c.controlErr
 }
 
 func (c *commandRooms) CancelRun(_ context.Context, cmd roomagent.RunCancelCommand) (roomagent.RunCancelResult, error) {
@@ -106,6 +110,27 @@ func TestRunCommandOnlyUsesLivePairedOwnerAndRoom(t *testing.T) {
 			}
 			if tc != "rotated during lookup" && tc != "wrong context" && tc != "foreign agent" && c.reads != 0 {
 				t.Fatal("read before authorization")
+			}
+		})
+	}
+}
+
+func TestRunCommandMissingRowsConflictWithoutCancel(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"statuses", "control"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			svc, _, c, req := setupCommand()
+			missing := fmt.Errorf("read %s: %w", stage, pgx.ErrNoRows)
+			if stage == "statuses" {
+				req.Command = internalapi.IMRunStatus
+				c.statusErr = missing
+			} else {
+				c.controlErr = missing
+			}
+			runs, err := svc.ExecuteRunCommand(t.Context(), "binding", req, c)
+			if !errors.Is(err, ErrConflict) || len(runs) != 0 || len(c.calls) != 0 {
+				t.Fatalf("expected conflict without dispatch, got %v, %v, %v", runs, err, c.calls)
 			}
 		})
 	}

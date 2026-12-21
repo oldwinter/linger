@@ -9,6 +9,7 @@ import type {
 import { parseRunCommand } from "../../src/channels/inbound-commands-lingerx.js";
 import {
   handleInboundChannelMessage,
+  MAX_INBOUND_INTENTS,
   type InboundDeliveryContext,
   type InboundDeliveryRunner,
 } from "../../src/channels/inbound-delivery.js";
@@ -265,12 +266,127 @@ describe("inbound command delivery", () => {
     const patch = reportStatus.mock.calls[0]![1].adapter_state_patch;
     expect(patch?.update_offset).toBe(5);
     expect(patch).not.toHaveProperty("remote_user_id");
-    const next = setup();
-    for (const [id, intent] of parseInboundIntents(patch?.inbound_intents))
+    const next = setup("matrix");
+    for (const [id, intent] of parseInboundIntents(patch?.inbound_intents)) {
       next.runner.inboundIntents.set(id, intent);
-    await next.deliver("/stop");
+      next.runner.persistedInboundIntentIds.add(id);
+    }
+    expect(await next.deliver("/stop")).toBe(true);
+    expect(
+      await next.deliver("/stop", {
+        adapterStatePatch: { remote_user_id: "other" },
+      }),
+    ).toBe(true);
+    expect(next.reportStatus).not.toHaveBeenCalled();
+    const adapterStatePatch = { sync_since: "s2", remote_user_id: "other" };
+    expect(await next.deliver("/stop", { adapterStatePatch })).toBe(true);
+    expect(next.reportStatus).toHaveBeenCalledExactlyOnceWith("binding", {
+      adapter_state_patch: { sync_since: "s2" },
+    });
+    expect(adapterStatePatch.remote_user_id).toBe("other");
     expect(next.runCommand).not.toHaveBeenCalled();
     expect(next.ingestInbound).not.toHaveBeenCalled();
+    expect(next.sendNotice).not.toHaveBeenCalled();
+  });
+  it("retries only the cursor when a persisted command is replayed", async () => {
+    const { deliver, runCommand, reportStatus, ingestInbound, sendNotice } =
+      setup();
+    expect(await deliver("/stop")).toBe(true);
+    const patch = {
+      adapterStatePatch: { update_offset: 6, remote_user_id: "other" },
+    };
+    reportStatus
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("offline"));
+    expect(await deliver("/stop", patch)).toBe(false);
+    expect(await deliver("/stop", patch)).toBe(false);
+    expect(await deliver("/stop", patch)).toBe(true);
+    expect(reportStatus).toHaveBeenLastCalledWith("binding", {
+      adapter_state_patch: { update_offset: 6 },
+    });
+    expect(runCommand).toHaveBeenCalledOnce();
+    expect(ingestInbound).not.toHaveBeenCalled();
+    expect(sendNotice).toHaveBeenCalledOnce();
+  });
+  it.each(["false", "throw"])(
+    "keeps the same event retryable when the intent write returns %s",
+    async (failure) => {
+      const { runner, deliver, runCommand, reportStatus, ingestInbound } =
+        setup("matrix");
+      for (let i = 0; i < MAX_INBOUND_INTENTS; i++) {
+        runner.inboundIntents.set(String(i), { kind: "chat" });
+        runner.persistedInboundIntentIds.add(String(i));
+      }
+      if (failure === "false") reportStatus.mockResolvedValueOnce(false);
+      else reportStatus.mockRejectedValueOnce(new Error("offline"));
+      expect(await deliver("/stop")).toBe(false);
+      expect(runner.inboundIntents.has("event")).toBe(false);
+      expect(runner.persistedInboundIntentIds.has("event")).toBe(false);
+      expect(runner.inboundIntents.has("0")).toBe(true);
+      expect(runner.persistedInboundIntentIds.has("0")).toBe(true);
+      expect(runCommand).not.toHaveBeenCalled();
+      expect(await deliver("/stop")).toBe(true);
+      expect(await deliver("/stop")).toBe(true);
+      expect(runner.inboundIntents.get("event")).toEqual({ kind: "command" });
+      expect(runner.persistedInboundIntentIds.has("event")).toBe(true);
+      expect(runner.inboundIntents.has("0")).toBe(false);
+      expect(runner.persistedInboundIntentIds.has("0")).toBe(false);
+      expect(
+        reportStatus.mock.calls[1]![1].adapter_state_patch?.inbound_intents,
+      ).toHaveLength(MAX_INBOUND_INTENTS);
+      expect(runCommand).toHaveBeenCalledOnce();
+      expect(ingestInbound).not.toHaveBeenCalled();
+    },
+  );
+  it("does not expose a pending command to other intent snapshots", async () => {
+    const { runner, deliver, reportStatus, runCommand } = setup();
+    const original = deliver("/stop");
+    expect(runner.inboundIntents.has("event")).toBe(false);
+    const duplicate = deliver("/stop");
+    const edited = deliver("edited text");
+    expect(reportStatus).toHaveBeenCalledOnce();
+    expect(await Promise.all([original, duplicate, edited])).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect(runCommand).toHaveBeenCalledOnce();
+  });
+  it("refreshes a stale Room before inviting a fresh command without replaying the stop", async () => {
+    const { runner, deliver, ctx, runCommand, sendNotice } = setup();
+    runCommand.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      retryable: false,
+    });
+    vi.mocked(ctx.drainOutbound).mockImplementationOnce(async () => {
+      runner.roomId = "new-room";
+      runner.outboundRoomEpoch = 2;
+    });
+    expect(await deliver("/stop")).toBe(true);
+    expect(ctx.drainOutbound).toHaveBeenCalledOnce();
+    expect(sendNotice).toHaveBeenCalledWith(
+      expect.stringContaining("Room changed"),
+    );
+    expect(runCommand).toHaveBeenCalledOnce();
+    expect(await deliver("/stop", { externalId: "retry" })).toBe(true);
+    expect(runCommand.mock.calls[1]![1].expected_room_id).toBe("new-room");
+  });
+  it("contains refresh failures and suppresses conflict notices after owner rotation", async () => {
+    const { runner, deliver, ctx, runCommand, sendNotice } = setup();
+    runCommand.mockResolvedValue({ ok: false, status: 409, retryable: false });
+    vi.mocked(ctx.drainOutbound)
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(async () => {
+        runner.ownerExternalId = "different";
+      });
+    expect(await deliver("/status")).toBe(true);
+    expect(sendNotice).toHaveBeenCalledWith(
+      expect.stringContaining("Room changed"),
+    );
+    expect(await deliver("/status", { externalId: "retry" })).toBe(true);
+    expect(ctx.drainOutbound).toHaveBeenCalledTimes(2);
+    expect(sendNotice).toHaveBeenCalledOnce();
   });
   it("never dispatches after a failed intent write or after a Room switch", async () => {
     const { deliver, runCommand, reportStatus, runner } = setup();

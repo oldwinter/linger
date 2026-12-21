@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	internalapi "github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
@@ -61,6 +62,9 @@ func (s *Service) ExecuteRunCommand(ctx context.Context, bindingID string, req i
 		return nil, ErrUnavailable
 	}
 	runs, err := reader.RoomRunStatuses(ctx, target.account, target.room)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrConflict
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -86,6 +90,9 @@ func (s *Service) ExecuteRunCommand(ctx context.Context, bindingID string, req i
 	var row store.GetRoomRunForControlRow
 	if selected != nil {
 		row, err = reader.RoomRunForControl(ctx, target.account, target.room, selected.RunId)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrConflict
+		}
 		if err != nil {
 			return nil, err
 		}

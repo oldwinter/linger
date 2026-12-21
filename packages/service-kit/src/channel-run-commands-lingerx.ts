@@ -38,7 +38,7 @@ export function parseChannelRunCommand(
     return;
   if (
     suffix &&
-    (!bot.telegram || (username && username !== suffix.toLowerCase()))
+    (!bot.telegram || !username || username !== suffix.toLowerCase())
   )
     return;
   const command = verb?.toLowerCase();
