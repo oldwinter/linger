@@ -95,7 +95,7 @@ func publishOMLXRuntimeDescriptor(
 		return false, nil
 	}
 
-	encoded, encErr := json.MarshalIndent(descriptor, "", "  ") //nolint:gosec // G117: owner-only 0600 loopback descriptor matching OMLXRuntimeDescriptor v1 schema
+	encoded, encErr := json.MarshalIndent(descriptor, "", "  ")
 	if encErr != nil {
 		return false, encErr
 	}

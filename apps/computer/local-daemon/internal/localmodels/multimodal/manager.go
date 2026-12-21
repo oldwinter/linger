@@ -223,17 +223,17 @@ func (j *activeChildJob) markReapedAndKillGroup(forceKill bool) {
 // Manager executes non-LLM multimodal engine and model management commands via
 // the companion `localmodels_multimodal` package.
 type Manager struct {
-	cfg                ManagerConfig
-	stateDir           string
-	baseDir            string
-	toolsDir           string
-	omlxModelDir       string
-	extraPathDirs      []string
-	pythonPath         string
-	configuredModDir   string
-	extractOnce        sync.Once
-	extractedModuleDir string
-	extractErr         error
+	cfg                  ManagerConfig
+	stateDir             string
+	baseDir              string
+	toolsDir             string
+	omlxModelDir         string
+	extraPathDirs        []string
+	pythonPath           string
+	configuredModDir     string
+	extractOnce          sync.Once
+	extractedModuleDir   string
+	extractErr           error
 	mu                   sync.Mutex
 	closed               bool
 	airgapGen            uint64
