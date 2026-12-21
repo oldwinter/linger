@@ -73,7 +73,9 @@ export function isValidIsoDateOrTimestamp(value: string): boolean {
     return false;
   }
   const dayKey = `${match[1]}-${match[2]}-${match[3]}`;
-  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  // Avoid Date.UTC(year, ...), which maps years 0..99 to 1900..1999.
+  const utcDate = new Date(0);
+  utcDate.setUTCFullYear(year, month - 1, day);
   if (
     !Number.isFinite(utcDate.getTime()) ||
     utcDate.toISOString().slice(0, 10) !== dayKey

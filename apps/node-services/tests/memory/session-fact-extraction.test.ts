@@ -570,19 +570,44 @@ describe("Session fact extraction", () => {
       expect(normalizedFacts[0]).not.toHaveProperty("occurred_start");
     }
 
-    // Leap day and valid ISO timestamps pass local validation.
+    // Leap day, early-century years (0001-0099 without 1900 offset), and valid ISO timestamps pass local validation.
     expect(isValidIsoDateOrTimestamp("2028-02-29")).toBe(true);
     expect(isValidIsoDateOrTimestamp("2026-12-21T19:59:19+08:00")).toBe(true);
+    expect(isValidIsoDateOrTimestamp("0001-01-01")).toBe(true);
+    expect(isValidIsoDateOrTimestamp("0099-02-01")).toBe(true);
+    expect(isValidIsoDateOrTimestamp("0004-02-29")).toBe(true);
+    expect(isValidIsoDateOrTimestamp("0099-02-29")).toBe(false);
+    expect(
+      validateFactBatchOutput(
+        {
+          windows: [
+            {
+              window_sha256: window!.window.sha256,
+              facts: [
+                {
+                  ...fact("Historical reference"),
+                  fact_kind: "event",
+                  occurred_start: "0001-01-01",
+                  occurred_end: "0099-02-01",
+                },
+              ],
+            },
+          ],
+        },
+        allowedShas,
+        1,
+      ),
+    ).toBeUndefined();
 
     // Control/ID fields (window_sha256, fact_kind, fact_type) are NEVER sanitized.
     const pollutedControl = normalizeFactBatchOutput({
       windows: [
         {
-          window_sha256: `${window!.window.sha256}</tool_call>`,
+          window_sha256: `${window!.window.sha256}</arg_value></tool_call>`,
           facts: [
             {
               ...fact("Control field check"),
-              fact_kind: "event</tool_call>",
+              fact_kind: "event</arg_value></tool_call>",
             },
           ],
         },
@@ -590,7 +615,7 @@ describe("Session fact extraction", () => {
     });
     expect(
       (pollutedControl.windows as Record<string, unknown>[])[0]!.window_sha256,
-    ).toBe(`${window!.window.sha256}</tool_call>`);
+    ).toBe(`${window!.window.sha256}</arg_value></tool_call>`);
     expect(validateFactBatchOutput(pollutedControl, allowedShas, 1)).toContain(
       "unknown window_sha256",
     );

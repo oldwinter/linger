@@ -414,14 +414,14 @@ describe("proactive reviewRoom", () => {
       summary: null,
     });
 
-    // Control field `action` must NEVER be washed from invalid to valid.
+    // Control field `action` must NEVER be washed from invalid to valid (even with a real chained leak).
     const pollutedAction = normalizeProactiveTriageOutput({
-      action: "NO_REPLY</tool_call>",
+      action: "NO_REPLY</arg_value></tool_call>",
       reason: "routine",
       tracking_title: null,
       summary: null,
     });
-    expect(pollutedAction.action).toBe("NO_REPLY</tool_call>");
+    expect(pollutedAction.action).toBe("NO_REPLY</arg_value></tool_call>");
     expect(
       schemaProblem(PROACTIVE_TRIAGE_SCHEMA, pollutedAction),
     ).toBeDefined();

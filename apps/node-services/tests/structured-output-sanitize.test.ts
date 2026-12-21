@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
 import {
   isNullablePlaceholderString,
@@ -30,7 +31,7 @@ describe("structured-output-sanitize", () => {
     );
   });
 
-  it("strips high-confidence unclosed or mismatched protocol tails at EOF", () => {
+  it("strips high-confidence unclosed or chained protocol tails at EOF", () => {
     expect(
       sanitizeToolCallLeakText(
         'Keep strict mode enabled."}</arg_value></tool_call><tool_call>{"name":"read_file","arguments":{"path":"a.ts"',
@@ -47,22 +48,44 @@ describe("structured-output-sanitize", () => {
       sanitizeToolCallLeakText('No follow-up needed.<tool_call>{"x":1}').text,
     ).toBe("No follow-up needed.");
 
-    expect(sanitizeToolCallLeakText("Done.\n</tool_call>").text).toBe("Done.");
+    expect(sanitizeToolCallLeakText('Done."}</tool_call>').text).toBe("Done.");
+    expect(sanitizeToolCallLeakText("Done.</arg_value></tool_call>").text).toBe(
+      "Done.",
+    );
 
     expect(
       sanitizeToolCallLeakText('Done.<|tool_call|>{"name":"ping"}').text,
     ).toBe("Done.");
   });
 
-  it("preserves paired XML examples, 4-space indented code, trailing prose/rules, fenced code, inline backticks, and balanced JSON", () => {
-    // Balanced JSON right before a leaked stray closing tag keeps its closing brace.
-    const balancedJsonWithLeak =
-      'Example response: {"ok": true}</arg_value></tool_call>{';
-    expect(sanitizeToolCallLeakText(balancedJsonWithLeak).text).toBe(
-      'Example response: {"ok": true}',
-    );
+  it("preserves isolated literal tags, paired XML examples, 4-space indented code, trailing prose/rules, and valid JSON braces", () => {
+    // Balanced JSON (including string-embedded `}` and multi-line objects) keeps its closing brace.
+    expect(
+      sanitizeToolCallLeakText(
+        'Example response: {"ok": true}</arg_value></tool_call>{',
+      ).text,
+    ).toBe('Example response: {"ok": true}');
+
+    expect(
+      sanitizeToolCallLeakText('{"marker":"}"}</arg_value></tool_call>{').text,
+    ).toBe('{"marker":"}"}');
+
+    const multilineJson = '{\n  "ok": true\n}';
+    expect(
+      sanitizeToolCallLeakText(`${multilineJson}</arg_value></tool_call>{`)
+        .text,
+    ).toBe(multilineJson);
+    expect(
+      sanitizeToolCallLeakText(`${multilineJson}}]}</arg_value></tool_call>{`)
+        .text,
+    ).toBe(multilineJson);
 
     const untouchedCases = [
+      // Isolated literal closing or opening tags in prose must never be stripped.
+      "- Required closing token is </tool_call>",
+      "- Required closing token is </arg_value>",
+      "- Opening token is <tool_call>",
+      "Done.\n</tool_call>",
       // Paired XML tags at end of line or inside prose must never be truncated.
       'Example: <tool_call>{"x":1}</tool_call>',
       '* <tool_call>{"x":1}</tool_call>',
@@ -93,6 +116,25 @@ describe("structured-output-sanitize", () => {
     }
   });
 
+  it("runs in linear O(n) time on 650+ repeated protocol tags without cubic blowup", () => {
+    const cases = [
+      `${"<tool_call>".repeat(700)} trailing prose`,
+      `${"</tool_call>".repeat(700)} trailing prose`,
+      `${'<tool_call>{"a":"'.repeat(700)}\ntrailing prose`,
+      `Done.${"<tool_call>".repeat(700)}{"x":1}`,
+    ];
+    const start = performance.now();
+    const results = cases.map((sample) => sanitizeToolCallLeakText(sample));
+    const elapsedMs = performance.now() - start;
+
+    expect(results[0]!.stripped).toBe(false);
+    expect(results[1]!.stripped).toBe(false);
+    expect(results[2]!.stripped).toBe(false);
+    expect(results[3]!.stripped).toBe(true);
+    expect(results[3]!.text).toBe("Done.");
+    expect(elapsedMs).toBeLessThan(50);
+  });
+
   it("redacts tag attributes from matchedTags diagnostics (recording only fixed tag names and counts)", () => {
     const secretPayload =
       'Done.<tool_call api_key="sk-secret-value-999" user="alice">{"x":1}';
@@ -120,8 +162,8 @@ describe("structured-output-sanitize", () => {
 
   it("supports selective display-field allowlisting without mutating inputs or touching control/target fields", () => {
     const original = {
-      summary: "Index updated</tool_call>",
-      action: "NO_REPLY</tool_call>",
+      summary: "Index updated</arg_value></tool_call>",
+      action: "NO_REPLY</arg_value></tool_call>",
       edits: [
         {
           op: "replace",
@@ -132,7 +174,7 @@ describe("structured-output-sanitize", () => {
         {
           op: "forget",
           heading: "QA",
-          content: "* </tool_call>",
+          content: "* </arg_value></tool_call>",
         },
       ],
       ops: [],
@@ -149,15 +191,14 @@ describe("structured-output-sanitize", () => {
     expect(result.strippedCount).toBe(2);
     expect(result.removedBytes).toBeGreaterThan(20);
     expect(result.affectedFields).toEqual(["summary", "edits[0].content"]);
-    expect(result.matchedTags).toEqual(["tool_call", "arg_value"]);
+    expect(result.matchedTags).toEqual(["arg_value"]);
     expect(result.matchedTagCounts).toEqual({
-      tool_call: 1,
-      arg_value: 1,
+      arg_value: 2,
     });
     expect(result.value).toEqual({
       summary: "Index updated",
       // Control and forget target fields stay untouched.
-      action: "NO_REPLY</tool_call>",
+      action: "NO_REPLY</arg_value></tool_call>",
       edits: [
         {
           op: "replace",
@@ -167,7 +208,7 @@ describe("structured-output-sanitize", () => {
         {
           op: "forget",
           heading: "QA",
-          content: "* </tool_call>",
+          content: "* </arg_value></tool_call>",
         },
       ],
       ops: [],

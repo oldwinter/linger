@@ -373,7 +373,7 @@ describe("runDayRead", () => {
                   quote: "moving to Berlin next month",
                 },
               ],
-              change_note: "Moving.</tool_call>",
+              change_note: "Moving.</arg_value></tool_call>",
             },
           },
           {
@@ -446,8 +446,9 @@ describe("runDayRead", () => {
                     old: "",
                     text: 'Compare <tool_call>{"x":1}</tool_call> and moving to Berlin.',
                     source_ref: "room-alpha",
-                    // Control/quote field has leaked tail — must NOT be washed into a matching quote.
-                    quote: "moving to Berlin</tool_call>",
+                    // Control/quote field matches source verbatim ("move to Berlin") except for
+                    // leaked protocol tail — must NOT be washed into a matching quote.
+                    quote: "move to Berlin</arg_value></tool_call>",
                   },
                 ],
                 change_note: "Moving.",
@@ -496,5 +497,53 @@ describe("runDayRead", () => {
     );
     expect(report).toContain('Compare <tool_call>{"x":1} with v2');
     expect(report).toContain('<tool_call>{"ok":true}</tool_call>');
+
+    // Control group: identical proposal with clean verbatim quote "move to Berlin" applies 1 edit.
+    const controlStore = memoryStore();
+    answerWith([
+      {
+        actions: [
+          {
+            tool: "propose",
+            object: "memory.md",
+            target: "memory.md",
+            payload: {
+              edits: [
+                {
+                  op: "add",
+                  section: "profile",
+                  old: "",
+                  text: 'Compare <tool_call>{"x":1}</tool_call> and moving to Berlin.',
+                  source_ref: "room-alpha",
+                  quote: "move to Berlin",
+                },
+              ],
+              change_note: "Moving.",
+            },
+          },
+          {
+            tool: "propose",
+            object: "daily",
+            target: "daily",
+            payload: daily,
+          },
+          { tool: "finish", summary: "done" },
+        ],
+      },
+    ]);
+    const controlResult = await runDayRead(
+      { date, memoryRoot, memorySubjectKey: subjectKey, subject } as never,
+      collection,
+      controlStore.store,
+    );
+    expect(controlResult.memory).toMatchObject({
+      changed: true,
+      edits: 1,
+      dropped: 0,
+    });
+    expect(controlStore.saved[0]!.sections.profile).toContainEqual({
+      text: 'Compare <tool_call>{"x":1}</tool_call> and moving to Berlin.',
+      date,
+    });
   });
 });

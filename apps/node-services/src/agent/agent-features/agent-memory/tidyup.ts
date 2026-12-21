@@ -42,10 +42,16 @@ const SALVAGE_EXEMPTION_PATTERN =
   /\b(?:always|never|prefer(?:s|red)?|rule|policy|convention|invariant|guideline|standard|must(?:\s+not)?|do\s+not|don't|default\s+to|require(?:s|d)?|pinned?|forbidden|prohibited|redline)\b/iu;
 
 const EXPLICIT_PERMANENT_TAG_PATTERN =
-  /\[(?:permanent|pinned?|protected)\]|<!--\s*permanent\s*-->/iu;
+  /\[(?:permanent|pinned?|protected|keep|locked|immutable)\]|<!--\s*(?:permanent|pinned?|protected)\s*-->/iu;
+
+const EXPLICIT_PERMANENT_TAG_GLOBAL =
+  /\[(?:permanent|pinned?|protected|keep|locked|immutable)\]|<!--\s*(?:permanent|pinned?|protected)\s*-->/giu;
 
 const TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN =
-  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+|\b[A-Z][A-Z0-9_]{2,}=[^\s]+)/u;
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?|\b[A-Z][A-Z0-9_]{2,}=[^\s]+|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?\b|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?\b)/iu;
+
+const TOOLCHAIN_VERSION_OR_ENV_PIN_GLOBAL =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?|\b[A-Z][A-Z0-9_]{2,}=[^\s]+|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?\b|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?\b)/giu;
 
 // Structural ephemeral work-state markers inspired by Orca's Stage-0 salvage
 // detector. A line must match at least 2 distinct markers and carry no
@@ -174,9 +180,10 @@ export function countEphemeralStatusMarkers(line: string): number {
 /**
  * Reports whether a durable MEMORY.md line carries explicit permanent
  * protection markers (`[permanent]`, `[pinned]`, `<!-- permanent -->`),
- * structural version/env-var toolchain pins (`Node >=26.5.0`,
- * `GOTOOLCHAIN=go1.26.5`), or standing policy/requirement terms that must not
- * be auto-salvaged as ephemeral status or retired by scheduled Dream pruning.
+ * structural version/env-var toolchain pins (`Node >=26.5.0`, `Go 1.26.5`,
+ * `pnpm@10.5.3`, `GOTOOLCHAIN=go1.26.5`), or standing policy/requirement terms
+ * that must not be auto-salvaged as ephemeral status or removed/weakened by
+ * automated Dream pruning.
  */
 export function isProtectedPermanentMemoryLine(line: string): boolean {
   const trimmed = line.trim();
@@ -186,6 +193,77 @@ export function isProtectedPermanentMemoryLine(line: string): boolean {
     TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN.test(trimmed) ||
     SALVAGE_EXEMPTION_PATTERN.test(trimmed)
   );
+}
+
+function normalizeProtectedToken(token: string): string {
+  return token.trim().replace(/\s+/gu, " ").toLowerCase();
+}
+
+function extractProtectedStructuralTokens(line: string): string[] {
+  const tokens = new Set<string>();
+  for (const match of line.matchAll(EXPLICIT_PERMANENT_TAG_GLOBAL)) {
+    tokens.add(normalizeProtectedToken(match[0]));
+  }
+  for (const match of line.matchAll(TOOLCHAIN_VERSION_OR_ENV_PIN_GLOBAL)) {
+    tokens.add(normalizeProtectedToken(match[0]));
+  }
+  return [...tokens];
+}
+
+function extractProtectedContentTokens(line: string): string[] {
+  const stripped = line
+    .replace(EXPLICIT_PERMANENT_TAG_GLOBAL, " ")
+    .toLowerCase();
+  const tokens: string[] = [];
+  for (const match of stripped.matchAll(/[\p{L}\p{N}]+/gu)) {
+    const word = match[0];
+    // Split contiguous CJK runs into bigrams so non-English rules cannot be
+    // silently merged into unrelated lines.
+    if (
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+        word,
+      )
+    ) {
+      const chars = [...word];
+      if (chars.length <= 2) {
+        tokens.push(word);
+      } else {
+        for (let i = 0; i < chars.length - 1; i += 1) {
+          tokens.push(`${chars[i]}${chars[i + 1]}`);
+        }
+      }
+    } else if (word.length >= 2) {
+      tokens.push(word);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Reports whether `targetLine` provably preserves the permanent protection
+ * markers, toolchain/version/env pins, and core semantics of `sourceLine`
+ * (allowing true equivalent deduplication in Dream `merge` while blocking
+ * silent removal or semantic erosion of permanent rules).
+ */
+export function preservesProtectedRuleSemantics(
+  sourceLine: string,
+  targetLine: string,
+): boolean {
+  if (!isProtectedPermanentMemoryLine(targetLine)) return false;
+  const targetNormalized = normalizeProtectedToken(targetLine);
+  for (const requiredToken of extractProtectedStructuralTokens(sourceLine)) {
+    if (!targetNormalized.includes(requiredToken)) {
+      return false;
+    }
+  }
+  const srcTokens = extractProtectedContentTokens(sourceLine);
+  if (srcTokens.length === 0) return true;
+  const dstTokenSet = new Set(extractProtectedContentTokens(targetLine));
+  let matched = 0;
+  for (const token of srcTokens) {
+    if (dstTokenSet.has(token)) matched += 1;
+  }
+  return matched / srcTokens.length >= 0.8;
 }
 
 /** Reports whether a line qualifies for zero-LLM Stage-0 status-line salvage. */
@@ -568,9 +646,13 @@ export function applyMemoryLineOps(
     readonly expectedMemorySha256?: string;
     readonly nowMs?: number;
     readonly maxMergeRetireRatio?: number;
+    readonly protectPermanentRules?: boolean;
+    /** @deprecated alias for protectPermanentRules */
     readonly protectPermanentOnRetire?: boolean;
   } = {},
 ): ApplyMemoryLineOpsResult {
+  const protectPermanent =
+    options.protectPermanentRules ?? options.protectPermanentOnRetire ?? false;
   if (ops === undefined || ops === null) {
     return {
       markdown,
@@ -666,6 +748,7 @@ export function applyMemoryLineOps(
           `ops[${opIndex}]: merge op requires at least one drop line ref distinct from keep: ${keepEntry.ref}`,
         );
       }
+      let resultingKeepLine = keepEntry.normalizedLine;
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
@@ -683,7 +766,20 @@ export function applyMemoryLineOps(
             `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
-        if (normalizeMemoryLine(cleaned) !== keepEntry.normalizedLine) {
+        resultingKeepLine = normalizeMemoryLine(cleaned);
+        if (
+          protectPermanent &&
+          isProtectedPermanentMemoryLine(keepEntry.normalizedLine) &&
+          !preservesProtectedRuleSemantics(
+            keepEntry.normalizedLine,
+            resultingKeepLine,
+          )
+        ) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Dream cannot rewrite protected permanent rule (${keepEntry.ref}) in merge.merged_text without preserving its protection markers, version pins, and core rule semantics`,
+          );
+        }
+        if (resultingKeepLine !== keepEntry.normalizedLine) {
           replacements.set(keepEntry.lineNumber, cleaned);
           authorizedRemovedSectionLines.push({
             section: keepEntry.section,
@@ -696,6 +792,18 @@ export function applyMemoryLineOps(
         if (dropEntry.lineNumber === keepEntry.lineNumber) {
           throw new InvalidMemoryOutputError(
             `ops[${opIndex}]: Invalid merge op: ref ${keepEntry.ref} appears in both keep and drop — remove ${keepEntry.ref} from drop so drop lists only redundant lines to remove`,
+          );
+        }
+        if (
+          protectPermanent &&
+          isProtectedPermanentMemoryLine(dropEntry.normalizedLine) &&
+          !preservesProtectedRuleSemantics(
+            dropEntry.normalizedLine,
+            resultingKeepLine,
+          )
+        ) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless the kept line provably preserves its protection markers, version pins, and core rule semantics`,
           );
         }
         claim(dropEntry, "merge.drop");
@@ -745,11 +853,11 @@ export function applyMemoryLineOps(
         "retire.target",
       );
       if (
-        options.protectPermanentOnRetire &&
+        protectPermanent &&
         isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
       ) {
         throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate redundant rules, or omit this op)`,
+          `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate equivalent redundant rules, or omit this op)`,
         );
       }
       claim(targetEntry, "retire.target");
@@ -788,6 +896,14 @@ export function applyMemoryLineOps(
         record.target,
         "demote.target",
       );
+      if (
+        protectPermanent &&
+        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Dream cannot demote protected permanent rule/constraint (${targetEntry.ref}) to a monthly journal — keep permanent toolchain, environment, security, and standing policy lines in MEMORY.md`,
+        );
+      }
       claim(targetEntry, "demote.target");
       let monthKey = extractMonthKey(targetEntry.normalizedLine, fallbackMonth);
       if (record.month_key !== undefined && record.month_key !== null) {
@@ -880,6 +996,8 @@ export interface PurifyExtractedMemoryResult {
   readonly dedupedLines: number;
   readonly droppedEphemeralLines: number;
   readonly cappedToBudget: boolean;
+  /** True when non-empty durable rawMemory could not be represented within maxRawMemoryBytes. */
+  readonly unrepresentable?: boolean;
 }
 
 function utf8Length(value: string): number {
@@ -918,23 +1036,64 @@ function clipFencedBlockToUtf8Budget(
   if (!openState.isFenceLine || !openState.fence) {
     return clipTextToUtf8Budget(blockText, maxBytes);
   }
-  const closeLine = openState.fence;
-  const wrapper = `${openLine}\n${closeLine}`;
-  if (utf8Length(wrapper) > maxBytes) {
+  const fenceMarker = openState.fence;
+  const closeLine = fenceMarker;
+  const closeSuffix = `\n${closeLine}`;
+  const closeSuffixBytes = utf8Length(closeSuffix);
+  const markerBytes = utf8Length(fenceMarker);
+  if (markerBytes + closeSuffixBytes > maxBytes) {
     return "";
   }
+
   const innerLines = blockLines.slice(1);
   if (
     innerLines.length > 0 &&
-    nextFenceState(innerLines.at(-1)!, openState.fence).fence === undefined
+    nextFenceState(innerLines.at(-1)!, fenceMarker).fence === undefined
   ) {
     innerLines.pop();
   }
-  const kept: string[] = [];
+
   const ellipsis = "…";
   const closeBlock = `\n${ellipsis}\n${closeLine}`;
   const closeBlockBytes = utf8Length(closeBlock);
-  let usedBytes = utf8Length(openLine);
+
+  // If there are no inner lines (e.g. an oversized opening info string), clip
+  // the info string cleanly while preserving the opening & closing fence markers.
+  if (innerLines.length === 0) {
+    const maxOpenBytes = maxBytes - closeSuffixBytes;
+    if (utf8Length(openLine) <= maxOpenBytes) {
+      return `${openLine}${closeSuffix}`;
+    }
+    const infoBudget = maxOpenBytes - markerBytes;
+    const rawInfo = openLine.slice(fenceMarker.length);
+    const clippedInfo =
+      infoBudget > 0 ? clipTextToUtf8Budget(rawInfo, infoBudget) : "";
+    return `${fenceMarker}${clippedInfo}${closeSuffix}`;
+  }
+
+  // Ensure the opening fence line leaves room for either an ellipsis or at
+  // least one clipped inner line plus the closing fence.
+  let safeOpenLine = openLine;
+  const minInnerNeeded = Math.min(
+    closeBlockBytes,
+    closeSuffixBytes + 1 + utf8Length(ellipsis),
+  );
+  if (utf8Length(safeOpenLine) + minInnerNeeded > maxBytes) {
+    const maxOpenBytes = maxBytes - minInnerNeeded;
+    if (maxOpenBytes < markerBytes) {
+      // Fall back to empty closed fence if ellipsis + inner line won't fit.
+      return `${fenceMarker}${closeSuffix}`;
+    }
+    const infoBudget = maxOpenBytes - markerBytes;
+    const clippedInfo =
+      infoBudget > 0
+        ? clipTextToUtf8Budget(openLine.slice(fenceMarker.length), infoBudget)
+        : "";
+    safeOpenLine = `${fenceMarker}${clippedInfo}`;
+  }
+
+  const kept: string[] = [];
+  let usedBytes = utf8Length(safeOpenLine);
   for (const line of innerLines) {
     const candidateBytes = usedBytes + 1 + utf8Length(line) + closeBlockBytes;
     if (candidateBytes <= maxBytes) {
@@ -942,21 +1101,24 @@ function clipFencedBlockToUtf8Budget(
       usedBytes += 1 + utf8Length(line);
     } else {
       if (kept.length === 0) {
-        const remainingForLine =
-          maxBytes - usedBytes - 1 - utf8Length(`\n${closeLine}`);
+        const remainingForLine = maxBytes - usedBytes - 1 - closeSuffixBytes;
         if (remainingForLine > 0) {
           const clippedLine = clipTextToUtf8Budget(line, remainingForLine);
           if (clippedLine) {
-            return `${openLine}\n${clippedLine}\n${closeLine}`;
+            return `${safeOpenLine}\n${clippedLine}${closeSuffix}`;
           }
         }
       }
       break;
     }
   }
-  return kept.length > 0
-    ? `${openLine}\n${kept.join("\n")}${closeBlock}`
-    : `${openLine}\n${ellipsis}\n${closeLine}`;
+  if (kept.length > 0) {
+    return `${safeOpenLine}\n${kept.join("\n")}${closeBlock}`;
+  }
+  if (utf8Length(safeOpenLine) + closeBlockBytes <= maxBytes) {
+    return `${safeOpenLine}${closeBlock}`;
+  }
+  return `${safeOpenLine}${closeSuffix}`;
 }
 
 function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
@@ -1130,12 +1292,21 @@ export function purifyExtractedMemory(
   }
 
   let cappedToBudget = false;
+  let unrepresentable = false;
   if (
     options.maxRawMemoryBytes !== undefined &&
     utf8Length(nextRaw) > options.maxRawMemoryBytes
   ) {
-    nextRaw = compactRawMemoryToBudget(nextRaw, options.maxRawMemoryBytes);
-    cappedToBudget = true;
+    const compacted = compactRawMemoryToBudget(
+      nextRaw,
+      options.maxRawMemoryBytes,
+    );
+    if (!compacted && nextRaw.trim().length > 0) {
+      unrepresentable = true;
+    } else {
+      nextRaw = compacted;
+      cappedToBudget = true;
+    }
   }
 
   let nextSummary = sessionSummary;
@@ -1160,5 +1331,6 @@ export function purifyExtractedMemory(
     dedupedLines,
     droppedEphemeralLines,
     cappedToBudget,
+    ...(unrepresentable ? { unrepresentable: true } : {}),
   };
 }

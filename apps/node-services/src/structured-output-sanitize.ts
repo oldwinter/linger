@@ -28,14 +28,6 @@ function createProtocolTagGlobalRegex(): RegExp {
   return new RegExp(ANY_PROTOCOL_TAG_SOURCE, "giu");
 }
 
-function createProtocolTagStickyRegex(index: number): RegExp {
-  const re = new RegExp(ANY_PROTOCOL_TAG_SOURCE, "iyu");
-  re.lastIndex = index;
-  return re;
-}
-
-const TAIL_JSON_PUNCT_ONLY = /^[\s{}[\]"':,\\]*$/u;
-
 const NULLABLE_PLACEHOLDER_VALUES = new Set([
   "",
   "n/a",
@@ -56,6 +48,23 @@ interface ParsedProtocolTag {
   readonly name: ProtocolToolTagName;
   readonly pairKey: string;
 }
+
+interface ProtocolToken extends ParsedProtocolTag {
+  readonly absStart: number;
+  readonly absEnd: number;
+}
+
+interface TailValidity {
+  readonly valid: boolean;
+  readonly tokenCount: number;
+  readonly hasPayload: boolean;
+}
+
+const INVALID_TAIL: TailValidity = Object.freeze({
+  valid: false,
+  tokenCount: 0,
+  hasPayload: false,
+});
 
 export interface ToolCallLeakSanitizeResult {
   readonly text: string;
@@ -141,31 +150,6 @@ function advanceFenceState(
   return { fence: marker, isFenceLine: true };
 }
 
-/** Reports whether `column` on `line` lies inside an inline Markdown backtick span. */
-function isInsideInlineBackticks(line: string, column: number): boolean {
-  let openTickLen = 0;
-  let i = 0;
-  while (i < column) {
-    if (line[i] === "\\") {
-      i += 2;
-      continue;
-    }
-    if (line[i] === "`") {
-      let run = 0;
-      while (i + run < line.length && line[i + run] === "`") run += 1;
-      if (openTickLen === 0) {
-        openTickLen = run;
-      } else if (run === openTickLen) {
-        openTickLen = 0;
-      }
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return openTickLen > 0;
-}
-
 type JsonContainerFrame =
   | {
       type: "obj";
@@ -175,6 +159,21 @@ type JsonContainerFrame =
 
 function isJsonWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+function isJsonPunctChar(code: number): boolean {
+  // { } [ ] " ' : , \
+  return (
+    code === 0x7b ||
+    code === 0x7d ||
+    code === 0x5b ||
+    code === 0x5d ||
+    code === 0x22 ||
+    code === 0x27 ||
+    code === 0x3a ||
+    code === 0x2c ||
+    code === 0x5c
+  );
 }
 
 function isAsciiDigit(code: number): boolean {
@@ -192,7 +191,7 @@ function isHexDigit(code: number): boolean {
 /**
  * Validates whether `text` (from `startIndex`) begins with a JSON object or
  * array and parses strictly as valid JSON or a truncated JSON prefix up to EOF
- * (or up to the index returned in `endIndex` when `allowTrailingTag` is true).
+ * (or up to a trailing `<` tag start when `allowTrailingTag` is true).
  * Any unescaped newline inside a string, malformed token, or trailing natural
  * language prose returns `undefined`.
  */
@@ -217,7 +216,6 @@ function scanStrictJsonPrefix(
   i += 1;
 
   const parseString = (): boolean => {
-    // Expects text[i] === '"'
     i += 1;
     while (i < len) {
       const code = text.charCodeAt(i);
@@ -228,7 +226,7 @@ function scanStrictJsonPrefix(
       }
       if (code === 0x5c) {
         i += 1;
-        if (i >= len) return true; // truncated escape right at EOF
+        if (i >= len) return true;
         const esc = text[i]!;
         if (
           esc === '"' ||
@@ -246,7 +244,7 @@ function scanStrictJsonPrefix(
         if (esc === "u") {
           i += 1;
           for (let h = 0; h < 4; h += 1) {
-            if (i >= len) return true; // truncated \uXXXX right at EOF
+            if (i >= len) return true;
             if (!isHexDigit(text.charCodeAt(i))) return false;
             i += 1;
           }
@@ -256,7 +254,7 @@ function scanStrictJsonPrefix(
       }
       i += 1;
     }
-    return true; // truncated string right at EOF
+    return true;
   };
 
   const parseNumber = (): boolean => {
@@ -296,7 +294,7 @@ function scanStrictJsonPrefix(
 
   const parseLiteral = (expected: "true" | "false" | "null"): boolean => {
     for (let k = 0; k < expected.length; k += 1) {
-      if (i >= len) return true; // truncated literal right at EOF
+      if (i >= len) return true;
       if (text[i] !== expected[k]) return false;
       i += 1;
     }
@@ -305,7 +303,7 @@ function scanStrictJsonPrefix(
 
   while (stack.length > 0) {
     while (i < len && isJsonWhitespace(text.charCodeAt(i))) i += 1;
-    if (i >= len) return len; // valid truncated JSON prefix at EOF
+    if (i >= len) return len;
 
     const top = stack[stack.length - 1]!;
     const ch = text[i]!;
@@ -353,7 +351,6 @@ function scanStrictJsonPrefix(
         }
         return undefined;
       }
-      // top.state === "value"
       top.state = "comma_or_end";
     } else {
       if (top.state === "val_or_end" && ch === "]") {
@@ -374,7 +371,6 @@ function scanStrictJsonPrefix(
         }
         return undefined;
       }
-      // top.state === "val_or_end" || top.state === "val"
       top.state = "comma_or_end";
     }
 
@@ -405,217 +401,15 @@ function scanStrictJsonPrefix(
   return undefined;
 }
 
-function matchProtocolTagAt(
-  text: string,
-  index: number,
-): { readonly tag: ParsedProtocolTag; readonly end: number } | undefined {
-  const match = createProtocolTagStickyRegex(index).exec(text);
-  if (!match) return undefined;
-  return {
-    tag: parseProtocolTagMatch(match),
-    end: index + match[0].length,
-  };
-}
-
 /**
- * Checks whether `tail` starting at a mismatched/stray closing protocol tag
- * consists exclusively of leaked protocol tags and broken/strict JSON payload
- * through EOF, with zero normal prose resuming.
+ * Single-pass O(n) tokenization of all protocol tags outside fenced code
+ * blocks, 4-space/tab indented code blocks, and inline Markdown backticks.
  */
-function isMismatchedClosingTail(tail: string): boolean {
-  let pos = 0;
-  const len = tail.length;
-  // Consume one or more stray closing tags and interstitial JSON punctuation.
-  while (pos < len) {
-    const atTag = matchProtocolTagAt(tail, pos);
-    if (atTag && atTag.tag.kind === "close") {
-      pos = atTag.end;
-      continue;
-    }
-    const ch = tail[pos]!;
-    if (/[\s{}[\]"':,\\]/u.test(ch)) {
-      pos += 1;
-      continue;
-    }
-    break;
-  }
-  if (pos === len) return true;
-  if (tail[pos] !== "<") {
-    return false;
-  }
-  return isProtocolFragmentTailAfterCorruption(tail, pos);
-}
-
-/**
- * After a proven mismatched closing protocol tag, allows subsequent leaked
- * protocol fragments (e.g. `<tool_call>{...` or `<tool_call>{...}</tool_call>`)
- * ONLY when every non-tag segment is strictly JSON or JSON punctuation through EOF.
- */
-function isProtocolFragmentTailAfterCorruption(
-  tail: string,
-  startPos: number,
-): boolean {
-  let pos = startPos;
-  const len = tail.length;
-  while (pos < len) {
-    while (pos < len && isJsonWhitespace(tail.charCodeAt(pos))) pos += 1;
-    if (pos === len) return true;
-    const atTag = matchProtocolTagAt(tail, pos);
-    if (!atTag) {
-      return TAIL_JSON_PUNCT_ONLY.test(tail.slice(pos));
-    }
-    pos = atTag.end;
-    if (atTag.tag.kind === "close") {
-      continue;
-    }
-    while (pos < len && isJsonWhitespace(tail.charCodeAt(pos))) pos += 1;
-    if (pos === len) return true;
-    if (tail[pos] === "<") continue;
-    const nextPos = scanStrictJsonPrefix(tail, pos, true);
-    if (nextPos === undefined) return false;
-    pos = nextPos;
-  }
-  return true;
-}
-
-/**
- * Checks whether `tail` starting at an opening protocol tag is a high-confidence
- * UNCLOSED protocol leak right at the end of the string:
- * - Must NEVER be closed by a matching closing tag (paired examples like
- *   `<tool_call>{"x":1}</tool_call>` are always preserved).
- * - Everything after the opening tag through EOF must be empty/whitespace or
- *   strictly a JSON object/array (or truncated JSON prefix) with zero trailing
- *   natural language prose or subsequent Markdown lines.
- */
-function isUnclosedOpeningTail(
-  tail: string,
-  openingTag: ParsedProtocolTag,
-  openingEnd: number,
-): boolean {
-  const afterOpen = tail.slice(openingEnd);
-  // Preserve any paired tag example (e.g. `<tool_call>{"x":1}</tool_call>`).
-  for (const match of afterOpen.matchAll(createProtocolTagGlobalRegex())) {
-    const parsed = parseProtocolTagMatch(match);
-    if (parsed.kind === "close" && parsed.pairKey === openingTag.pairKey) {
-      return false;
-    }
-  }
-  let pos = openingEnd;
-  const len = tail.length;
-  while (pos < len) {
-    while (pos < len && isJsonWhitespace(tail.charCodeAt(pos))) pos += 1;
-    if (pos === len) return true;
-    if (tail[pos] === "<") {
-      const nextTag = matchProtocolTagAt(tail, pos);
-      if (!nextTag || nextTag.tag.kind !== "open") return false;
-      // Ensure chained opening tags are also unclosed.
-      for (const m of tail
-        .slice(nextTag.end)
-        .matchAll(createProtocolTagGlobalRegex())) {
-        const parsed = parseProtocolTagMatch(m);
-        if (parsed.kind === "close" && parsed.pairKey === nextTag.tag.pairKey) {
-          return false;
-        }
-      }
-      pos = nextTag.end;
-      continue;
-    }
-    const nextPos = scanStrictJsonPrefix(tail, pos, true);
-    if (nextPos === undefined) return false;
-    pos = nextPos;
-  }
-  return true;
-}
-
-function countChar(text: string, ch: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === ch) count += 1;
-  }
-  return count;
-}
-
-function countUnescapedQuotes(text: string): number {
-  let count = 0;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (ch === '"') count += 1;
-  }
-  return count;
-}
-
-/**
- * Trims stray unmatched JSON closer tokens (`"}`, `}]}` etc.) emitted right
- * before a leaked closing XML tag without disturbing balanced JSON or Markdown.
- */
-function trimUnmatchedJsonCloserBeforeLeak(prefix: string): string {
-  let trimmed = prefix.replace(/[ \t]+$/u, "");
-  const lineStart = trimmed.lastIndexOf("\n") + 1;
-  let line = trimmed.slice(lineStart);
-  let stripped = false;
-  while (line.length > 0) {
-    const last = line[line.length - 1]!;
-    if (last === "}" && countChar(line, "}") > countChar(line, "{")) {
-      line = line.slice(0, -1);
-      stripped = true;
-      continue;
-    }
-    if (last === "]" && countChar(line, "]") > countChar(line, "[")) {
-      line = line.slice(0, -1);
-      stripped = true;
-      continue;
-    }
-    if (last === '"') {
-      const escapedByBackslash =
-        line.length >= 2 &&
-        line[line.length - 2] === "\\" &&
-        (line.length < 3 || line[line.length - 3] !== "\\");
-      if (escapedByBackslash) {
-        line = line.slice(0, -2);
-        stripped = true;
-        continue;
-      }
-      if (countUnescapedQuotes(line) % 2 === 1) {
-        line = line.slice(0, -1);
-        stripped = true;
-        continue;
-      }
-    }
-    break;
-  }
-  trimmed = `${trimmed.slice(0, lineStart)}${line}`;
-  return stripped ? trimmed.replace(/[ \t]+$/u, "") : trimmed;
-}
-
-/**
- * Strips high-confidence small-model raw XML/sentinel tool-call protocol
- * fragments leaked at the very tail of a free-text string (e.g.
- * `"}]}</arg_value></tool_call><tool_call>{"`), while preserving:
- * - paired/balanced tags (`<tool_call>{"x":1}</tool_call>`)
- * - natural-language continuations or subsequent lines
- * - fenced code blocks, 4-space/tab indented code blocks, and inline backticks
- * - balanced JSON and standard HTML/Markdown tags.
- */
-export function sanitizeToolCallLeakText(
-  text: string,
-): ToolCallLeakSanitizeResult {
-  if (!text.includes("<")) {
-    return { text, stripped: false, removedBytes: 0 };
-  }
-
+function tokenizeProtocolTags(text: string): ProtocolToken[] {
+  const tokens: ProtocolToken[] = [];
   const lines = text.split("\n");
   let fence: string | undefined;
   let lineOffset = 0;
-  const openTagStack: string[] = [];
 
   for (const line of lines) {
     const state = advanceFenceState(line, fence);
@@ -624,44 +418,387 @@ export function sanitizeToolCallLeakText(
       state.isFenceLine || fence !== undefined || INDENTED_CODE_LINE.test(line);
 
     if (!isCodeLine && line.includes("<")) {
+      // Single forward pointer tracking inline backticks across the line in O(line.length).
+      let tickScan = 0;
+      let openTickLen = 0;
       for (const match of line.matchAll(createProtocolTagGlobalRegex())) {
         const col = match.index;
-        if (isInsideInlineBackticks(line, col)) continue;
-        const parsed = parseProtocolTagMatch(match);
-        const absIndex = lineOffset + col;
-        const tail = text.slice(absIndex);
-
-        if (parsed.kind === "close") {
-          const stackIndex = openTagStack.lastIndexOf(parsed.pairKey);
-          if (stackIndex >= 0) {
-            // Legitimately closes an earlier paired opening tag; never strip.
-            openTagStack.splice(stackIndex, 1);
+        while (tickScan < col) {
+          if (line[tickScan] === "\\") {
+            tickScan += 2;
             continue;
           }
-          if (!isMismatchedClosingTail(tail)) continue;
-        } else {
-          if (!isUnclosedOpeningTail(tail, parsed, match[0].length)) {
-            openTagStack.push(parsed.pairKey);
+          if (line[tickScan] === "`") {
+            let run = 0;
+            while (tickScan + run < line.length && line[tickScan + run] === "`")
+              run += 1;
+            if (openTickLen === 0) {
+              openTickLen = run;
+            } else if (run === openTickLen) {
+              openTickLen = 0;
+            }
+            tickScan += run;
             continue;
           }
+          tickScan += 1;
         }
-
-        const cleaned = trimUnmatchedJsonCloserBeforeLeak(
-          text.slice(0, absIndex),
-        ).replace(/\n+$/u, "");
-        const removedBytes = Math.max(
-          0,
-          Buffer.byteLength(text, "utf8") - Buffer.byteLength(cleaned, "utf8"),
-        );
-        return {
-          text: cleaned,
-          stripped: cleaned !== text,
-          removedBytes,
-          matchedTag: parsed.name,
-        };
+        if (openTickLen > 0) continue;
+        const parsed = parseProtocolTagMatch(match);
+        tokens.push({
+          ...parsed,
+          absStart: lineOffset + col,
+          absEnd: lineOffset + col + match[0].length,
+        });
       }
     }
     lineOffset += line.length + 1;
+  }
+
+  return tokens;
+}
+
+/**
+ * Strips stray unmatched JSON closer tokens (`"}`, `\" }`, `}]}`) right before
+ * a leaked protocol suffix in O(n) while respecting cross-line JSON objects,
+ * arrays, and double-quoted string literals (preserving valid JSON such as
+ * `{"marker":"}"}` and multi-line JSON objects).
+ */
+function trimUnmatchedJsonCloserBeforeLeak(prefix: string): {
+  readonly text: string;
+  readonly removedCloser: boolean;
+} {
+  const trimmedRight = prefix.replace(/[ \t]+$/u, "");
+  const len = trimmedRight.length;
+  if (len === 0) return { text: "", removedCloser: false };
+
+  const stack: ("{" | "[")[] = [];
+  const unmatchedCloser = new Uint8Array(len);
+  let inString = false;
+  let stringStart = -1;
+  let escaped = false;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = trimmedRight[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        stringStart = -1;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      stringStart = i;
+      escaped = false;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch);
+      continue;
+    }
+    if (ch === "}") {
+      if (stack.length > 0 && stack[stack.length - 1] === "{") {
+        stack.pop();
+      } else {
+        unmatchedCloser[i] = 1;
+      }
+      continue;
+    }
+    if (ch === "]") {
+      if (stack.length > 0 && stack[stack.length - 1] === "[") {
+        stack.pop();
+      } else {
+        unmatchedCloser[i] = 1;
+      }
+    }
+  }
+
+  let cutEnd = len;
+  let removedCloser = false;
+
+  if (inString && stringStart >= 0) {
+    // An unclosed `"` right at the end followed only by closer punctuation (`"}`, `"}]}`)
+    // is the leaked outer JSON wrapper closing the model's string argument.
+    const afterQuote = trimmedRight.slice(stringStart + 1);
+    if (/^[}\]\s]*$/u.test(afterQuote) && /[}\]]/u.test(afterQuote)) {
+      cutEnd = stringStart;
+      // Also strip a preceding single backslash in `\"` wrapper artifacts.
+      if (
+        cutEnd >= 1 &&
+        trimmedRight[cutEnd - 1] === "\\" &&
+        (cutEnd < 2 || trimmedRight[cutEnd - 2] !== "\\")
+      ) {
+        cutEnd -= 1;
+      }
+      removedCloser = true;
+    }
+  } else {
+    while (cutEnd > 0) {
+      const ch = trimmedRight[cutEnd - 1]!;
+      if (ch === " " || ch === "\t") {
+        cutEnd -= 1;
+        continue;
+      }
+      if (unmatchedCloser[cutEnd - 1] === 1) {
+        cutEnd -= 1;
+        removedCloser = true;
+        continue;
+      }
+      break;
+    }
+    if (removedCloser) {
+      // Strip a single trailing escaped quote `\"` immediately preceding stripped closers.
+      if (
+        cutEnd >= 2 &&
+        trimmedRight[cutEnd - 1] === '"' &&
+        trimmedRight[cutEnd - 2] === "\\" &&
+        (cutEnd < 3 || trimmedRight[cutEnd - 3] !== "\\")
+      ) {
+        cutEnd -= 2;
+      }
+    }
+  }
+
+  const next = trimmedRight.slice(0, cutEnd);
+  return {
+    text: removedCloser ? next.replace(/[ \t]+$/u, "") : trimmedRight,
+    removedCloser,
+  };
+}
+
+/**
+ * Strips high-confidence small-model raw XML/sentinel tool-call protocol
+ * fragments leaked at the very tail of a free-text string (e.g.
+ * `"}]}</arg_value></tool_call><tool_call>{"` or `<tool_call>{"x":1}`) in
+ * linear O(n) time, while preserving:
+ * - isolated literal tags in prose (`Required closing token is </tool_call>`,
+ *   `Opening token is <tool_call>`)
+ * - paired/balanced tags (`<tool_call>{"x":1}</tool_call>`)
+ * - natural-language continuations or subsequent lines
+ * - fenced code blocks, 4-space/tab indented code blocks, and inline backticks
+ * - balanced single-line and multi-line JSON (including `{"marker":"}"}`).
+ */
+export function sanitizeToolCallLeakText(
+  text: string,
+): ToolCallLeakSanitizeResult {
+  if (!text.includes("<")) {
+    return { text, stripped: false, removedBytes: 0 };
+  }
+
+  const tokens = tokenizeProtocolTags(text);
+  const m = tokens.length;
+  if (m === 0) {
+    return { text, stripped: false, removedBytes: 0 };
+  }
+
+  // O(m) lookup map from exact token start offset -> token index, plus last close per pairKey.
+  const tokenIndexByStart = new Map<number, number>();
+  const lastCloseByPairKey = new Map<string, number>();
+  for (let i = 0; i < m; i += 1) {
+    const tok = tokens[i]!;
+    tokenIndexByStart.set(tok.absStart, i);
+    if (tok.kind === "close") {
+      lastCloseByPairKey.set(tok.pairKey, i);
+    }
+  }
+
+  // Bottom-up O(n) DP from right to left computing whether a valid protocol tail
+  // runs from token `k` cleanly to EOF (both for corrupted closing-tag tails
+  // and unclosed opening-tag tails).
+  const tailCorrupted: TailValidity[] = new Array<TailValidity>(m).fill(
+    INVALID_TAIL,
+  );
+  const tailUnclosed: TailValidity[] = new Array<TailValidity>(m).fill(
+    INVALID_TAIL,
+  );
+  const len = text.length;
+
+  for (let k = m - 1; k >= 0; k -= 1) {
+    const tok = tokens[k]!;
+    const nextLimit = k + 1 < m ? tokens[k + 1]!.absStart : len;
+
+    if (tok.kind === "close") {
+      let p = tok.absEnd;
+      let sawNonWsPunct = false;
+      while (p < nextLimit) {
+        const code = text.charCodeAt(p);
+        if (isJsonWhitespace(code)) {
+          p += 1;
+          continue;
+        }
+        if (isJsonPunctChar(code)) {
+          sawNonWsPunct = true;
+          p += 1;
+          continue;
+        }
+        break;
+      }
+      if (p < nextLimit) {
+        tailCorrupted[k] = INVALID_TAIL;
+      } else if (k + 1 === m) {
+        tailCorrupted[k] = {
+          valid: true,
+          tokenCount: 1,
+          hasPayload: sawNonWsPunct,
+        };
+      } else {
+        const next = tailCorrupted[k + 1]!;
+        tailCorrupted[k] = next.valid
+          ? {
+              valid: true,
+              tokenCount: 1 + next.tokenCount,
+              hasPayload: sawNonWsPunct || next.hasPayload,
+            }
+          : INVALID_TAIL;
+      }
+      continue;
+    }
+
+    // tok.kind === "open"
+    const hasMatchingCloseLater =
+      (lastCloseByPairKey.get(tok.pairKey) ?? -1) > k;
+    let p = tok.absEnd;
+    while (p < len && isJsonWhitespace(text.charCodeAt(p))) p += 1;
+
+    if (p === len) {
+      tailCorrupted[k] = { valid: true, tokenCount: 1, hasPayload: false };
+      tailUnclosed[k] = hasMatchingCloseLater
+        ? INVALID_TAIL
+        : { valid: true, tokenCount: 1, hasPayload: false };
+      continue;
+    }
+
+    if (k + 1 < m && p === tokens[k + 1]!.absStart) {
+      const nextCorr = tailCorrupted[k + 1]!;
+      tailCorrupted[k] = nextCorr.valid
+        ? {
+            valid: true,
+            tokenCount: 1 + nextCorr.tokenCount,
+            hasPayload: nextCorr.hasPayload,
+          }
+        : INVALID_TAIL;
+      const nextUncl = tailUnclosed[k + 1]!;
+      tailUnclosed[k] =
+        !hasMatchingCloseLater &&
+        tokens[k + 1]!.kind === "open" &&
+        nextUncl.valid
+          ? {
+              valid: true,
+              tokenCount: 1 + nextUncl.tokenCount,
+              hasPayload: nextUncl.hasPayload,
+            }
+          : INVALID_TAIL;
+      continue;
+    }
+
+    // Payload starts at `p`: must be strict JSON or truncated JSON prefix.
+    const jsonEnd = scanStrictJsonPrefix(text, p, true);
+    if (jsonEnd === undefined) {
+      tailCorrupted[k] = INVALID_TAIL;
+      tailUnclosed[k] = INVALID_TAIL;
+      continue;
+    }
+    if (jsonEnd === len) {
+      tailCorrupted[k] = { valid: true, tokenCount: 1, hasPayload: true };
+      tailUnclosed[k] = hasMatchingCloseLater
+        ? INVALID_TAIL
+        : { valid: true, tokenCount: 1, hasPayload: true };
+      continue;
+    }
+    const nextIdx = tokenIndexByStart.get(jsonEnd);
+    if (nextIdx === undefined) {
+      tailCorrupted[k] = INVALID_TAIL;
+      tailUnclosed[k] = INVALID_TAIL;
+      continue;
+    }
+    const nextCorr = tailCorrupted[nextIdx]!;
+    tailCorrupted[k] = nextCorr.valid
+      ? {
+          valid: true,
+          tokenCount: 1 + nextCorr.tokenCount,
+          hasPayload: true,
+        }
+      : INVALID_TAIL;
+    const nextUncl = tailUnclosed[nextIdx]!;
+    tailUnclosed[k] =
+      !hasMatchingCloseLater &&
+      tokens[nextIdx]!.kind === "open" &&
+      nextUncl.valid
+        ? {
+            valid: true,
+            tokenCount: 1 + nextUncl.tokenCount,
+            hasPayload: true,
+          }
+        : INVALID_TAIL;
+  }
+
+  // Forward pass maintaining the open-tag stack so balanced pairs stay intact.
+  const openTagStack: string[] = [];
+  for (let k = 0; k < m; k += 1) {
+    const tok = tokens[k]!;
+    if (tok.kind === "close") {
+      const stackIdx = openTagStack.lastIndexOf(tok.pairKey);
+      if (stackIdx >= 0) {
+        openTagStack.splice(stackIdx, 1);
+        continue;
+      }
+      const validity = tailCorrupted[k]!;
+      if (!validity.valid) continue;
+
+      const prefix = text.slice(0, tok.absStart);
+      const trimmedPrefix = trimUnmatchedJsonCloserBeforeLeak(prefix);
+      // Require high-confidence protocol structure for a stray closing tag:
+      // chained protocol tags (>=2), non-empty trailing JSON payload/punct, OR
+      // stray unmatched JSON closer immediately preceding the tag (so isolated
+      // literal prose like "Required closing token is </tool_call>" stays intact).
+      const hasProtocolStructure =
+        validity.tokenCount >= 2 ||
+        validity.hasPayload ||
+        trimmedPrefix.removedCloser;
+      if (!hasProtocolStructure) continue;
+
+      const cleaned = trimmedPrefix.text.replace(/\n+$/u, "");
+      const removedBytes = Math.max(
+        0,
+        Buffer.byteLength(text, "utf8") - Buffer.byteLength(cleaned, "utf8"),
+      );
+      return {
+        text: cleaned,
+        stripped: cleaned !== text,
+        removedBytes,
+        matchedTag: tok.name,
+      };
+    }
+
+    // tok.kind === "open": require an unclosed tag WITH explicit JSON payload
+    // (never strip a bare literal opening tag like "Opening token is <tool_call>").
+    const validity = tailUnclosed[k]!;
+    if (!validity.valid || !validity.hasPayload) {
+      openTagStack.push(tok.pairKey);
+      continue;
+    }
+
+    const prefix = text.slice(0, tok.absStart);
+    const trimmedPrefix = trimUnmatchedJsonCloserBeforeLeak(prefix);
+    const cleaned = trimmedPrefix.text.replace(/\n+$/u, "");
+    const removedBytes = Math.max(
+      0,
+      Buffer.byteLength(text, "utf8") - Buffer.byteLength(cleaned, "utf8"),
+    );
+    return {
+      text: cleaned,
+      stripped: cleaned !== text,
+      removedBytes,
+      matchedTag: tok.name,
+    };
   }
 
   return { text, stripped: false, removedBytes: 0 };

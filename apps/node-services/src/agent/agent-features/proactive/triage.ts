@@ -211,6 +211,17 @@ export function createModelWindowTriage(
 ): WindowTriageClassifier {
   return async ({ owner, roomId, window, now, signal, logger }) => {
     const activeLogger = logger ?? options?.logger;
+    const normalizedCache = new WeakMap<object, Record<string, unknown>>();
+    const normalizeOnce = (
+      raw: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      const cached = normalizedCache.get(raw);
+      if (cached) return cached;
+      const cleaned = normalizeProactiveTriageOutput(raw, activeLogger);
+      normalizedCache.set(raw, cleaned);
+      normalizedCache.set(cleaned, cleaned);
+      return cleaned;
+    };
     const result = await modelCall.call({
       kind: "triage",
       workloadKind: "triage",
@@ -221,13 +232,10 @@ export function createModelWindowTriage(
       input: renderWindowTriageInput(window, now),
       schemaName: "proactive_triage_decision",
       outputSchema: PROACTIVE_TRIAGE_SCHEMA,
-      normalize: (raw) => normalizeProactiveTriageOutput(raw, activeLogger),
+      normalize: normalizeOnce,
       ...(signal ? { signal } : {}),
     });
-    const normalized = normalizeProactiveTriageOutput(
-      result.output,
-      activeLogger,
-    );
+    const normalized = normalizeOnce(result.output);
     return parseProactiveTriageDecision(normalized, result.model);
   };
 }

@@ -576,10 +576,10 @@ describe("daytime Pocket Note refresh", () => {
     // Retract IDs with leaked XML tags must stay untouched so validation rejects them.
     expect(
       normalizeTrackingOutput(
-        { retract: [`${removed.id}</tool_call>`] },
+        { retract: [`${removed.id}</arg_value></tool_call>`] },
         "tracking_retract",
       ),
-    ).toEqual({ retract: [`${removed.id}</tool_call>`] });
+    ).toEqual({ retract: [`${removed.id}</arg_value></tool_call>`] });
 
     let retractValidator:
       | ((
@@ -594,7 +594,9 @@ describe("daytime Pocket Note refresh", () => {
         const req = JSON.parse(user) as { phase: string };
         if (req.phase === "retract") {
           retractValidator = validate;
-          const polluted = { retract: [`${removed.id}</tool_call>`] };
+          const polluted = {
+            retract: [`${removed.id}</arg_value></tool_call>`],
+          };
           const normalized = normalize ? normalize(polluted) : polluted;
           expect(await validate?.(normalized)).toContain(
             "unknown retract item id",
@@ -613,11 +615,11 @@ describe("daytime Pocket Note refresh", () => {
       {
         create: [
           {
-            kind: "todo</tool_call>",
+            kind: "todo</arg_value></tool_call>",
             content: "Send pricing",
-            due_at: "2026-10-18T10:00:00Z</tool_call>",
+            due_at: "2026-10-18T10:00:00Z</arg_value></tool_call>",
             due_text: null,
-            source_ref: "S1</tool_call>",
+            source_ref: "S1</arg_value></tool_call>",
           },
         ],
       },
@@ -626,11 +628,11 @@ describe("daytime Pocket Note refresh", () => {
     expect(pollutedExtract).toEqual({
       create: [
         {
-          kind: "todo</tool_call>",
+          kind: "todo</arg_value></tool_call>",
           content: "Send pricing",
-          due_at: "2026-10-18T10:00:00Z</tool_call>",
+          due_at: "2026-10-18T10:00:00Z</arg_value></tool_call>",
           due_text: null,
-          source_ref: "S1</tool_call>",
+          source_ref: "S1</arg_value></tool_call>",
         },
       ],
     });

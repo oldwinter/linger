@@ -438,20 +438,24 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
       /must set keep=null, drop=null, merged_text=null, and reason=null/iu,
     );
 
-    // Structural Dream protection: even a syntactically valid retire op MUST be
-    // rejected when targeting permanent toolchain pins, standing rules, or [permanent] tags.
+    // Structural Dream protection: even syntactically valid retire, demote,
+    // merge.drop, and lossy merge.keep rewrites MUST be rejected when targeting
+    // permanent toolchain pins (including Go 1.26.5 / pnpm@10.5.3 without English
+    // keywords), standing rules, or [permanent] tags.
     const permanentDoc = [
       "## Environment & Tooling",
       "",
       "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
       "- Pin GOTOOLCHAIN=go1.26.5 for golangci-lint.",
       "- [permanent] Keep secrets in ignored root .env.",
-      "- Always run pnpm typecheck before opening a PR.",
+      "- Go 1.26.5",
+      "- pnpm@10.5.3",
       "- Temporary scratch benchmark note from last week.",
+      "- Linger repo requires Node >=26.5.0 <27.",
       "",
     ].join("\n");
     const permAnnotated = annotateMemoryLines(permanentDoc);
-    for (let idx = 0; idx < 4; idx += 1) {
+    for (let idx = 0; idx < 5; idx += 1) {
       const ref = permAnnotated.lines[idx]!.ref;
       expect(
         isProtectedPermanentMemoryLine(permAnnotated.lines[idx]!.rawLine),
@@ -473,13 +477,111 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
           {
             expectedMemorySha256: permAnnotated.memorySha256,
             nowMs: NOW,
-            protectPermanentOnRetire: true,
+            protectPermanentRules: true,
           },
         ),
       ).toThrow(/Dream cannot retire protected permanent rule/iu);
+
+      // Demote cannot smuggle protected rules into monthly journals/retired_entries either.
+      expect(() =>
+        applyMemoryLineOps(
+          permanentDoc,
+          [
+            {
+              op: "demote",
+              keep: null,
+              drop: null,
+              merged_text: null,
+              target: ref,
+              reason: null,
+              month_key: "2026-12",
+            },
+          ],
+          {
+            expectedMemorySha256: permAnnotated.memorySha256,
+            nowMs: NOW,
+            protectPermanentRules: true,
+          },
+        ),
+      ).toThrow(/Dream cannot demote protected permanent rule/iu);
     }
+
+    // merge.drop putting a [permanent] rule under an unrelated keep line must be rejected.
+    const permanentSecretRef = permAnnotated.lines[2]!.ref;
+    const transientRef = permAnnotated.lines[5]!.ref;
+    expect(() =>
+      applyMemoryLineOps(
+        permanentDoc,
+        [
+          {
+            op: "merge",
+            keep: transientRef,
+            drop: [permanentSecretRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: permAnnotated.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // merge.keep rewriting a protected rule into text that drops its version pin must be rejected.
+    const goPinRef = permAnnotated.lines[1]!.ref;
+    expect(() =>
+      applyMemoryLineOps(
+        permanentDoc,
+        [
+          {
+            op: "merge",
+            keep: goPinRef,
+            drop: [transientRef],
+            merged_text: "- Use whatever Go version is installed.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: permAnnotated.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+
+    // Equivalent deduplication (subset Node >=26.5.0 merged into superset Node >=26.5.0 + pnpm) is allowed.
+    const supersetNodeRef = permAnnotated.lines[0]!.ref;
+    const subsetNodeRef = permAnnotated.lines[6]!.ref;
+    const dedupedPermanent = applyMemoryLineOps(
+      permanentDoc,
+      [
+        {
+          op: "merge",
+          keep: supersetNodeRef,
+          drop: [subsetNodeRef],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+      {
+        expectedMemorySha256: permAnnotated.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(dedupedPermanent.markdown).toContain(
+      "Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+    );
+
     // Non-permanent transient line can still be retired in Dream mode.
-    const transientRef = permAnnotated.lines[4]!.ref;
     const retiredTransient = applyMemoryLineOps(
       permanentDoc,
       [
@@ -496,7 +598,7 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
       {
         expectedMemorySha256: permAnnotated.memorySha256,
         nowMs: NOW,
-        protectPermanentOnRetire: true,
+        protectPermanentRules: true,
       },
     );
     expect(retiredTransient.markdown).not.toContain(
@@ -599,6 +701,30 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
     expect(fenceState).toBeUndefined();
     expect(fencedCompacted.rawMemory.startsWith("```ts\n")).toBe(true);
     expect(fencedCompacted.rawMemory.endsWith("\n```")).toBe(true);
+
+    // Oversized tilde fence info string (2041 or 2042 chars under 2048-byte cap)
+    // must never exceed maxRawMemoryBytes or collapse to empty string.
+    for (const repeatCount of [2041, 2042]) {
+      const longTildeFence = `~~~${"s".repeat(repeatCount)}\n~~~`;
+      const res = purifyExtractedMemory("summary", longTildeFence, {
+        maxRawMemoryBytes: 2048,
+      });
+      expect(res.rawAfterBytes).toBeLessThanOrEqual(2048);
+      expect(res.rawMemory.length).toBeGreaterThan(0);
+      expect(res.unrepresentable).toBeUndefined();
+      let tildeState: string | undefined;
+      for (const line of res.rawMemory.split("\n")) {
+        tildeState = nextFenceState(line, tildeState).fence;
+      }
+      expect(tildeState).toBeUndefined();
+    }
+
+    // Impossibly small budget marks unrepresentable instead of silently emptying rawMemory.
+    const impossible = purifyExtractedMemory("summary", "~~~\ncode\n~~~", {
+      maxRawMemoryBytes: 4,
+    });
+    expect(impossible.unrepresentable).toBe(true);
+    expect(impossible.rawMemory).toBe("~~~\ncode\n~~~");
   });
 });
 
