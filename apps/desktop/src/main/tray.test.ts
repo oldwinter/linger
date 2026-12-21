@@ -2014,21 +2014,53 @@ describe("TrayModule availability", () => {
       lowBattItem?.click?.(undefined as never, undefined, undefined as never);
       expect(navigate).toHaveBeenCalledWith("/settings/general#power-awake");
 
-      // P2-2: Keep Online active while paused shows honest sublabel.
-      awakeSnapshot = {
-        ...awakeSnapshot,
-        effectiveState: "paused_manual",
-        temporarilyPaused: true,
-        keepOnlineActive: true,
-      } as typeof awakeSnapshot & { keepOnlineActive: boolean };
-      bus.emit("power-awake.changed", awakeSnapshot);
-      const items4 = flattenElectronMenu(
-        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
-      );
-      const pausedKeepOnline = items4.find(
-        (item) => item.label === "Awake Paused for Run",
-      );
-      expect(pausedKeepOnline?.sublabel).toBe("Keep Online is still active");
+      // P2-2: Keep Online active while paused renders honestly on both macOS
+      // (native sublabel) and Linux/Windows (inline label suffix because
+      // Electron only supports sublabel on darwin).
+      const originalPlatform = process.platform;
+      try {
+        awakeSnapshot = {
+          ...awakeSnapshot,
+          effectiveState: "paused_manual",
+          temporarilyPaused: true,
+          keepOnlineActive: true,
+        } as typeof awakeSnapshot & { keepOnlineActive: boolean };
+
+        Object.defineProperty(process, "platform", {
+          value: "darwin",
+          configurable: true,
+        });
+        bus.emit("power-awake.changed", awakeSnapshot);
+        const macItems = flattenElectronMenu(
+          state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+        );
+        const macPausedKeepOnline = macItems.find(
+          (item) => item.label === "Awake Paused for Run",
+        );
+        expect(macPausedKeepOnline?.sublabel).toBe(
+          "Keep Online is still active",
+        );
+
+        Object.defineProperty(process, "platform", {
+          value: "linux",
+          configurable: true,
+        });
+        bus.emit("power-awake.changed", awakeSnapshot);
+        const linuxItems = flattenElectronMenu(
+          state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+        );
+        const linuxPausedKeepOnline = linuxItems.find(
+          (item) =>
+            item.label === "Awake Paused for Run · Keep Online is still active",
+        );
+        expect(linuxPausedKeepOnline).toBeDefined();
+        expect(linuxPausedKeepOnline?.sublabel).toBeUndefined();
+      } finally {
+        Object.defineProperty(process, "platform", {
+          value: originalPlatform,
+          configurable: true,
+        });
+      }
     } finally {
       await host.stop("quit");
     }

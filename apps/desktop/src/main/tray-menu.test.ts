@@ -2364,5 +2364,78 @@ describe("trayMenu powerAwake quiet status visibility (Full & Gateway modes)", (
       label: zhCN.tray.powerAwakeRunning,
       sublabel: zhCN.tray.powerAwakeClickToPause,
     });
+
+    // Cross-platform Keep Online notice: macOS uses native sublabel while
+    // Linux/Windows inline the suffix into label (since Electron omits sublabel).
+    const pausedKeepOnlineState = {
+      mode: "prevent-app-suspension" as const,
+      pauseOnLowBattery: true,
+      lowBatteryThresholdPercent: 20,
+      effectiveState: "paused_manual" as const,
+      blocking: false,
+      blockingMode: null,
+      activeRunCount: 1,
+      temporarilyPaused: true,
+      battery: baseBattery,
+      debouncingRelease: false,
+      keepOnlineActive: true,
+    };
+    const macPausedMenu = trayMenu(
+      {
+        status: { tone: "busy", label: "Running", running: 1 },
+        preventSleep: true,
+        enrolled: true,
+        platform: "darwin",
+        powerAwake: pausedKeepOnlineState,
+      },
+      en,
+    );
+    expect(flattenItems(macPausedMenu)).toContainEqual({
+      kind: "action",
+      action: "toggle-power-awake-pause",
+      icon: "power-awake-paused",
+      label: "Awake Paused for Run",
+      sublabel: "Keep Online is still active",
+    });
+
+    const linuxPausedMenu = trayMenu(
+      {
+        status: { tone: "busy", label: "Running", running: 1 },
+        preventSleep: true,
+        enrolled: true,
+        platform: "linux",
+        powerAwake: pausedKeepOnlineState,
+      },
+      en,
+    );
+    expect(flattenItems(linuxPausedMenu)).toContainEqual({
+      kind: "action",
+      action: "toggle-power-awake-pause",
+      icon: "power-awake-paused",
+      label: "Awake Paused for Run · Keep Online is still active",
+      sublabel: "Keep Online is still active",
+    });
+
+    const linuxLowBatteryMenu = trayMenu(
+      {
+        status: { tone: "busy", label: "Running", running: 1 },
+        preventSleep: true,
+        enrolled: true,
+        platform: "linux",
+        powerAwake: {
+          ...pausedKeepOnlineState,
+          effectiveState: "paused_low_battery",
+          temporarilyPaused: false,
+        },
+      },
+      en,
+    );
+    expect(flattenItems(linuxLowBatteryMenu)).toContainEqual({
+      kind: "action",
+      action: "open-power-awake-settings",
+      icon: "power-awake-low-battery",
+      label: "Low Battery · Awake Paused · Keep Online is still active",
+      sublabel: "Keep Online is still active",
+    });
   });
 });

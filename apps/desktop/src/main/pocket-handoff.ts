@@ -593,6 +593,8 @@ export class PocketHandoffModule implements Module {
   #refreshInFlightEpoch = -1;
   #refreshInFlightVerifyEpoch = -1;
   #remoteSyncEpoch = 0;
+  #roomActivityRefreshSeq = 0;
+  #refreshAbortController: AbortController | undefined;
   #powerAwakeVerifyEpoch = 0;
   #verifyAbortController: AbortController | undefined;
   #handoffQueue: Promise<void> = Promise.resolve();
@@ -730,7 +732,9 @@ export class PocketHandoffModule implements Module {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#remoteSyncEpoch += 1;
+    this.#roomActivityRefreshSeq += 1;
     this.#powerAwakeVerifyEpoch += 1;
+    this.#abortInFlightRefresh();
     this.#abortInFlightVerification();
     this.#lastEmittedSignature = undefined;
     this.#clearPollTimer();
@@ -919,15 +923,21 @@ export class PocketHandoffModule implements Module {
 
     const capturedRemoteSyncEpoch = this.#remoteSyncEpoch;
     const capturedVerifyEpoch = this.#powerAwakeVerifyEpoch;
+    const capturedRefreshSeq = this.#roomActivityRefreshSeq;
 
-    if (this.#refreshInFlight) {
+    if (
+      this.#refreshInFlight &&
+      this.#refreshInFlightEpoch === capturedRemoteSyncEpoch &&
+      this.#refreshInFlightVerifyEpoch === capturedVerifyEpoch
+    ) {
       await this.#refreshInFlight.catch(() => undefined);
     }
 
     if (this.#stopped || !this.#canQueryServer()) return;
     if (
       this.#remoteSyncEpoch !== capturedRemoteSyncEpoch ||
-      this.#powerAwakeVerifyEpoch !== capturedVerifyEpoch
+      this.#powerAwakeVerifyEpoch !== capturedVerifyEpoch ||
+      this.#roomActivityRefreshSeq !== capturedRefreshSeq
     ) {
       return;
     }
@@ -1020,10 +1030,23 @@ export class PocketHandoffModule implements Module {
 
   #invalidateRemoteCache(): void {
     this.#remoteSyncEpoch += 1;
+    this.#roomActivityRefreshSeq += 1;
     this.#powerAwakeVerifyEpoch += 1;
+    this.#abortInFlightRefresh();
     this.#abortInFlightVerification();
     this.#lastInboxSyncAt = undefined;
     this.#clearRemoteActivityCache();
+  }
+
+  #abortInFlightRefresh(): void {
+    const controller = this.#refreshAbortController;
+    if (!controller) return;
+    this.#refreshAbortController = undefined;
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort errors on already-aborted controllers.
+    }
   }
 
   #abortInFlightVerification(): void {
@@ -1315,6 +1338,11 @@ export class PocketHandoffModule implements Module {
     ) {
       return Promise.resolve();
     }
+    this.#roomActivityRefreshSeq += 1;
+    const refreshSeq = this.#roomActivityRefreshSeq;
+    this.#abortInFlightRefresh();
+    const refreshAbort = new AbortController();
+    this.#refreshAbortController = refreshAbort;
     this.#refreshInFlightEpoch = syncEpoch;
     this.#refreshInFlightVerifyEpoch = verifyEpoch;
     const task = this.#refreshState(
@@ -1322,7 +1350,12 @@ export class PocketHandoffModule implements Module {
       options.skipTargets ?? false,
       syncEpoch,
       verifyEpoch,
+      refreshSeq,
+      refreshAbort,
     ).finally(() => {
+      if (this.#refreshAbortController === refreshAbort) {
+        this.#refreshAbortController = undefined;
+      }
       if (this.#refreshInFlight === task) {
         this.#refreshInFlight = undefined;
         this.#refreshInFlightEpoch = -1;
@@ -1338,9 +1371,18 @@ export class PocketHandoffModule implements Module {
     skipTargets = false,
     syncEpoch = this.#remoteSyncEpoch,
     verifyEpoch = this.#powerAwakeVerifyEpoch,
+    refreshSeq = this.#roomActivityRefreshSeq,
+    refreshAbort = new AbortController(),
   ): Promise<void> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopped) return;
+
+    const isCurrentRefresh = (): boolean =>
+      !this.#stopped &&
+      !refreshAbort.signal.aborted &&
+      refreshSeq === this.#roomActivityRefreshSeq &&
+      syncEpoch === this.#remoteSyncEpoch &&
+      this.#isOnline();
 
     const herdr = await this.#readHerdrActivity();
     if (this.#stopped) return;
@@ -1354,7 +1396,11 @@ export class PocketHandoffModule implements Module {
     }
     this.#updateBurstProgress();
 
-    if (syncEpoch !== this.#remoteSyncEpoch) {
+    if (
+      refreshSeq !== this.#roomActivityRefreshSeq ||
+      syncEpoch !== this.#remoteSyncEpoch ||
+      refreshAbort.signal.aborted
+    ) {
       this.#emitUpdated();
       return;
     }
@@ -1380,7 +1426,7 @@ export class PocketHandoffModule implements Module {
     } catch {
       cookie = undefined;
     }
-    if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
+    if (!isCurrentRefresh()) return;
     if (!cookie) {
       this.#authenticated = false;
       this.#authBackoff = true;
@@ -1392,13 +1438,19 @@ export class PocketHandoffModule implements Module {
 
     const encodedTenant = encodeURIComponent(tenantId);
     const headers = { accept: "application/json", cookie };
-    const fetchJson = async (pathname: string): Promise<Response> =>
-      this.#fetch(new URL(pathname, serverUrl), {
+    const fetchJson = async (pathname: string): Promise<Response> => {
+      const perRequestTimeout = AbortSignal.timeout(timeoutMs);
+      const signal =
+        typeof AbortSignal.any === "function"
+          ? AbortSignal.any([perRequestTimeout, refreshAbort.signal])
+          : refreshAbort.signal;
+      return this.#fetch(new URL(pathname, serverUrl), {
         method: "GET",
         headers,
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
+    };
 
     const isLocalServer = isLoopbackServerUrl(serverUrl);
     const [
@@ -1425,11 +1477,10 @@ export class PocketHandoffModule implements Module {
       isLocalServer ? this.#readDaemonNetworkSnapshot() : Promise.resolve(null),
       fetchLocalModelCheckupSummary(fetchJson, encodedTenant, this.#now()),
     ]);
-    if (
-      this.#stopped ||
-      syncEpoch !== this.#remoteSyncEpoch ||
-      !this.#isOnline()
-    ) {
+    if (!isCurrentRefresh()) {
+      if (inboxSettled.ok) void cancelResponseBody(inboxSettled.res);
+      if (activitySettled.ok) void cancelResponseBody(activitySettled.res);
+      if (networkSettled?.ok) void cancelResponseBody(networkSettled.res);
       return;
     }
 
@@ -1440,6 +1491,9 @@ export class PocketHandoffModule implements Module {
         (activitySettled.res.status === 401 ||
           activitySettled.res.status === 403))
     ) {
+      if (inboxSettled.ok) void cancelResponseBody(inboxSettled.res);
+      if (activitySettled.ok) void cancelResponseBody(activitySettled.res);
+      if (networkSettled?.ok) void cancelResponseBody(networkSettled.res);
       this.#authenticated = false;
       this.#authBackoff = true;
       this.#invalidateRemoteCache();
@@ -1456,13 +1510,7 @@ export class PocketHandoffModule implements Module {
         try {
           const body =
             (await inboxSettled.res.json()) as Partial<NeedsYouInboxResponse>;
-          if (
-            this.#stopped ||
-            syncEpoch !== this.#remoteSyncEpoch ||
-            !this.#isOnline()
-          ) {
-            return;
-          }
+          if (!isCurrentRefresh()) return;
           syncedAny = true;
           this.#authenticated = true;
 
@@ -1495,10 +1543,13 @@ export class PocketHandoffModule implements Module {
           this.#waitingWorkItemsCount = Math.max(0, waitingItems);
           this.#inboxBlockedTerminalsCount = Math.max(0, blockedHerdr);
         } catch (error) {
+          if (!isCurrentRefresh()) return;
           ctx.log.warn("pocket_handoff.inbox_refresh_failed", {
             error: String(error),
           });
         }
+      } else {
+        void cancelResponseBody(inboxSettled.res);
       }
     } else {
       ctx.log.warn("pocket_handoff.inbox_refresh_failed", {
@@ -1506,18 +1557,13 @@ export class PocketHandoffModule implements Module {
       });
     }
 
+    if (!isCurrentRefresh()) return;
     const prevVerifiedSig = this.#verifiedTasksSignature();
     if (activitySettled.ok && activitySettled.res.ok) {
       try {
         const body =
           (await activitySettled.res.json()) as Partial<TenantRoomActivity>;
-        if (
-          this.#stopped ||
-          syncEpoch !== this.#remoteSyncEpoch ||
-          !this.#isOnline()
-        ) {
-          return;
-        }
+        if (!isCurrentRefresh()) return;
         const parsed = parseRoomActivitySnapshot(body, this.#roomDisplayNames);
         syncedAny = true;
         this.#authenticated = true;
@@ -1538,7 +1584,11 @@ export class PocketHandoffModule implements Module {
             const perRequestTimeout = AbortSignal.timeout(timeoutMs);
             const signal =
               typeof AbortSignal.any === "function"
-                ? AbortSignal.any([perRequestTimeout, batchSignal])
+                ? AbortSignal.any([
+                    perRequestTimeout,
+                    batchSignal,
+                    refreshAbort.signal,
+                  ])
                 : batchSignal;
             return this.#fetch(new URL(pathname, serverUrl), {
               method: "GET",
@@ -1552,20 +1602,21 @@ export class PocketHandoffModule implements Module {
             fetchRoomJson,
             syncEpoch,
             verifyEpoch,
+            refreshSeq,
+            refreshAbort.signal,
           );
           if (outcome === "unauthenticated") {
             // Auth loss was already cleared and emitted immediately inside the
             // worker before awaiting slow siblings.
             return;
           }
-          if (
-            this.#stopped ||
-            syncEpoch !== this.#remoteSyncEpoch ||
-            !this.#isOnline()
-          ) {
+          if (!isCurrentRefresh()) {
             return;
           }
-        } else if (!this.#isPowerAwakeVerificationEnabled(isLocalServer)) {
+        } else if (
+          !this.#isPowerAwakeVerificationEnabled(isLocalServer) &&
+          verifyEpoch === this.#powerAwakeVerifyEpoch
+        ) {
           // Remote TeamHub or Power Awake mode === "off": issue zero
           // /background-tasks GETs and hold no verified remote entries.
           this.#verifiedTasksByRoom.clear();
@@ -1574,11 +1625,14 @@ export class PocketHandoffModule implements Module {
           }
         }
       } catch (error) {
+        if (!isCurrentRefresh()) return;
         // Truncated/transport parse failure on /room-activity: retain any
         // unexpired verified entries at their original expiresAtMs (no renewal).
-        this.#pruneExpiredVerifiedTasks(this.#now());
-        if (this.#verifiedTasksSignature() !== prevVerifiedSig) {
-          this.#emitPowerAwakeUpdated();
+        if (verifyEpoch === this.#powerAwakeVerifyEpoch) {
+          this.#pruneExpiredVerifiedTasks(this.#now());
+          if (this.#verifiedTasksSignature() !== prevVerifiedSig) {
+            this.#emitPowerAwakeUpdated();
+          }
         }
         ctx.log.warn("pocket_handoff.room_activity_refresh_failed", {
           error: String(error),
@@ -1593,6 +1647,9 @@ export class PocketHandoffModule implements Module {
     ) {
       // Confirmed non-transient rejection (404/501/410/etc.): clear verified cache immediately.
       await cancelResponseBody(activitySettled.res);
+      if (!isCurrentRefresh() || verifyEpoch !== this.#powerAwakeVerifyEpoch) {
+        return;
+      }
       this.#verifiedTasksByRoom.clear();
       if (this.#verifiedTasksSignature() !== prevVerifiedSig) {
         this.#emitPowerAwakeUpdated();
@@ -1603,6 +1660,9 @@ export class PocketHandoffModule implements Module {
       if (activitySettled.ok) {
         await cancelResponseBody(activitySettled.res);
       }
+      if (!isCurrentRefresh() || verifyEpoch !== this.#powerAwakeVerifyEpoch) {
+        return;
+      }
       this.#pruneExpiredVerifiedTasks(this.#now());
       if (this.#verifiedTasksSignature() !== prevVerifiedSig) {
         this.#emitPowerAwakeUpdated();
@@ -1611,7 +1671,7 @@ export class PocketHandoffModule implements Module {
 
     if (isLocalServer) {
       await this.#updateNetworkPrivacy(networkSettled, daemonNetwork);
-      if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
+      if (!isCurrentRefresh()) return;
     } else {
       this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
     }
@@ -1624,8 +1684,7 @@ export class PocketHandoffModule implements Module {
 
     if (
       !skipTargets &&
-      !this.#stopped &&
-      syncEpoch === this.#remoteSyncEpoch &&
+      isCurrentRefresh() &&
       syncedAny &&
       (this.#lastTargetsSyncAt === undefined ||
         this.#now() - this.#lastTargetsSyncAt > DROP_TARGETS_TTL_MS)
@@ -1633,7 +1692,7 @@ export class PocketHandoffModule implements Module {
       await this.#fetchDropTargets();
     }
 
-    if (this.#stopped || syncEpoch !== this.#remoteSyncEpoch) return;
+    if (!isCurrentRefresh()) return;
     this.#emitUpdated();
   }
 
@@ -1645,13 +1704,17 @@ export class PocketHandoffModule implements Module {
     ) => Promise<Response>,
     syncEpoch: number,
     verifyEpoch: number,
+    refreshSeq: number,
+    refreshSignal: AbortSignal,
   ): Promise<"done" | "stale" | "unauthenticated"> {
     const batchAbort = new AbortController();
     let sawAuthLoss = false;
     const isCurrentBatch = (): boolean =>
       !sawAuthLoss &&
       !batchAbort.signal.aborted &&
+      !refreshSignal.aborted &&
       !this.#stopped &&
+      refreshSeq === this.#roomActivityRefreshSeq &&
       syncEpoch === this.#remoteSyncEpoch &&
       verifyEpoch === this.#powerAwakeVerifyEpoch &&
       this.#isOnline() &&
@@ -1674,76 +1737,50 @@ export class PocketHandoffModule implements Module {
       list.push(task);
     }
 
-    // Prune rooms/tasks no longer reported by /room-activity 200 OK and any
-    // expired entries before launching workers, while preserving unexpired
-    // verified entries for still-present rooms across transient failures.
-    const prePruneSig = this.#verifiedTasksSignature();
-    const pruneNow = this.#now();
-    for (const [roomId, prev] of [...this.#verifiedTasksByRoom.entries()]) {
-      const candidates = candidatesByRoom.get(roomId);
-      if (!candidates || prev.expiresAtMs <= pruneNow) {
-        this.#verifiedTasksByRoom.delete(roomId);
-        continue;
-      }
-      const candidateIds = new Set(candidates.map((t) => t.id));
-      const kept = prev.taskIds.filter((id) => candidateIds.has(id));
-      if (kept.length === 0) {
-        this.#verifiedTasksByRoom.delete(roomId);
-      } else if (kept.length !== prev.taskIds.length) {
-        this.#verifiedTasksByRoom.set(roomId, {
-          taskIds: kept,
-          observedAtMs: prev.observedAtMs,
-          expiresAtMs: prev.expiresAtMs,
-        });
-      }
-    }
-    if (this.#verifiedTasksSignature() !== prePruneSig) {
-      this.#emitPowerAwakeUpdated();
-      this.#emitUpdated();
-    }
-
     if (candidatesByRoom.size === 0) {
+      // Confirmed empty across the whole tenant (zero candidates in flight):
+      // clear verified entries immediately.
+      if (this.#verifiedTasksByRoom.size > 0) {
+        this.#verifiedTasksByRoom.clear();
+        this.#emitPowerAwakeUpdated();
+        this.#emitUpdated();
+      }
       return "done";
     }
+
+    // Snapshot pre-batch verified rooms without pre-pruning live entries while
+    // candidate rooms are in flight so room handoffs (room A queued -> room B
+    // running) and same-room task replacements (T1 -> T2) never create a
+    // transient empty set that resets paused_manual.
+    const prevVerifiedByRoom = new Map<string, VerifiedRoomTasksEntry>(
+      this.#verifiedTasksByRoom,
+    );
+    const finalRooms = new Map<string, VerifiedRoomTasksEntry>();
 
     // Abort any older orphaned verification batch and register this batch's controller.
     this.#abortInFlightVerification();
     this.#verifyAbortController = batchAbort;
 
-    const applyTransientRetention = (
+    const recordTransientRetention = (
       roomId: string,
       candidates: readonly LiveRunningTaskPreview[],
     ): void => {
-      const prevSig = this.#verifiedTasksSignature();
       const nowMs = this.#now();
-      const prev = this.#verifiedTasksByRoom.get(roomId);
+      const prev = prevVerifiedByRoom.get(roomId);
       if (!prev || prev.expiresAtMs <= nowMs) {
-        this.#verifiedTasksByRoom.delete(roomId);
-      } else {
-        const candidateIds = new Set(candidates.map((t) => t.id));
-        const retainedIds = prev.taskIds.filter((id) => candidateIds.has(id));
-        if (retainedIds.length === 0) {
-          this.#verifiedTasksByRoom.delete(roomId);
-        } else if (retainedIds.length !== prev.taskIds.length) {
-          // Preserve exact original observedAtMs and expiresAtMs (never renew!).
-          this.#verifiedTasksByRoom.set(roomId, {
-            taskIds: retainedIds,
-            observedAtMs: prev.observedAtMs,
-            expiresAtMs: prev.expiresAtMs,
-          });
-        }
+        return;
       }
-      if (this.#verifiedTasksSignature() !== prevSig) {
-        this.#emitPowerAwakeUpdated();
-        this.#emitUpdated();
+      const candidateIds = new Set(candidates.map((t) => t.id));
+      const retainedIds = prev.taskIds.filter((id) => candidateIds.has(id));
+      if (retainedIds.length === 0) {
+        return;
       }
-    };
-
-    const clearVerifiedRoom = (roomId: string): void => {
-      if (this.#verifiedTasksByRoom.delete(roomId)) {
-        this.#emitPowerAwakeUpdated();
-        this.#emitUpdated();
-      }
+      // Preserve exact original observedAtMs and expiresAtMs (never renew!).
+      finalRooms.set(roomId, {
+        taskIds: retainedIds,
+        observedAtMs: prev.observedAtMs,
+        expiresAtMs: prev.expiresAtMs,
+      });
     };
 
     const handleAuthLoss = (): void => {
@@ -1796,7 +1833,7 @@ export class PocketHandoffModule implements Module {
           if (!fetchResult.ok) {
             // Network error or per-request timeout: retain unexpired prior
             // verified entry for this room without renewing expiresAtMs.
-            applyTransientRetention(roomId, candidates);
+            recordTransientRetention(roomId, candidates);
             continue;
           }
 
@@ -1809,7 +1846,7 @@ export class PocketHandoffModule implements Module {
           }
 
           // Check 404 / 501 / non-429 4xx BEFORE >= 500 so 501 clears
-          // immediately instead of being treated as a transient 5xx failure.
+          // immediately on batch commit instead of being retained as 5xx.
           if (
             res.status === 404 ||
             res.status === 501 ||
@@ -1817,21 +1854,19 @@ export class PocketHandoffModule implements Module {
           ) {
             await cancelResponseBody(res);
             if (!isCurrentBatch()) return;
-            clearVerifiedRoom(roomId);
             continue;
           }
 
           if (res.status === 429 || res.status >= 500) {
             await cancelResponseBody(res);
             if (!isCurrentBatch()) return;
-            applyTransientRetention(roomId, candidates);
+            recordTransientRetention(roomId, candidates);
             continue;
           }
 
           if (!res.ok) {
             await cancelResponseBody(res);
             if (!isCurrentBatch()) return;
-            clearVerifiedRoom(roomId);
             continue;
           }
 
@@ -1858,14 +1893,13 @@ export class PocketHandoffModule implements Module {
           if (!jsonResult.ok) {
             // Truncated/aborted JSON stream: treat as transient without renewing.
             await cancelResponseBody(res);
-            applyTransientRetention(roomId, candidates);
+            recordTransientRetention(roomId, candidates);
             continue;
           }
 
           const body = jsonResult.value;
           if (!Array.isArray(body?.items)) {
-            // Malformed payload: fail closed for this room.
-            clearVerifiedRoom(roomId);
+            // Malformed payload: omit from finalRooms (fail closed on commit).
             continue;
           }
 
@@ -1899,20 +1933,23 @@ export class PocketHandoffModule implements Module {
           }
 
           if (!isCurrentBatch()) return;
-          const prevSig = this.#verifiedTasksSignature();
           if (confirmedIds.length > 0) {
             const observedAtMs = this.#now();
-            this.#verifiedTasksByRoom.set(roomId, {
+            const entry: VerifiedRoomTasksEntry = {
               taskIds: confirmedIds,
               observedAtMs,
               expiresAtMs: observedAtMs + this.#powerAwakeTaskTtlMs,
-            });
-          } else {
-            this.#verifiedTasksByRoom.delete(roomId);
-          }
-          if (this.#verifiedTasksSignature() !== prevSig) {
-            this.#emitPowerAwakeUpdated();
-            this.#emitUpdated();
+            };
+            finalRooms.set(roomId, entry);
+            // Publish confirmed active rooms immediately so fast running rooms
+            // lock without waiting for slow siblings; negative deletions wait
+            // for atomic batch commit below.
+            const prevSig = this.#verifiedTasksSignature();
+            this.#verifiedTasksByRoom.set(roomId, entry);
+            if (this.#verifiedTasksSignature() !== prevSig) {
+              this.#emitPowerAwakeUpdated();
+              this.#emitUpdated();
+            }
           }
         }
       });
@@ -1926,7 +1963,20 @@ export class PocketHandoffModule implements Module {
     if (sawAuthLoss) {
       return "unauthenticated";
     }
-    return isCurrentBatch() ? "done" : "stale";
+    if (!isCurrentBatch()) {
+      return "stale";
+    }
+
+    // Atomically commit the full batch result (applying any cleared rooms,
+    // task replacements, 404/501 rejections, and expired-503 evictions at once
+    // now that no candidate rooms remain in flight).
+    const prevCommitSig = this.#verifiedTasksSignature();
+    this.#verifiedTasksByRoom = finalRooms;
+    if (this.#verifiedTasksSignature() !== prevCommitSig) {
+      this.#emitPowerAwakeUpdated();
+      this.#emitUpdated();
+    }
+    return "done";
   }
 
   async #readDaemonNetworkSnapshot(): Promise<unknown[] | null> {

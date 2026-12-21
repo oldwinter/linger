@@ -3840,4 +3840,520 @@ describe("registerPowerAwakeIpc", () => {
 
     await host.stop("quit");
   });
+
+  it("R6 P1-1 (real loopback HTTP): preserves paused_manual across room-A-first, room-B-first, and same-room T1->T2 handoffs without transient empty resets", async () => {
+    const runHandoffScenario = async (
+      order: "a-first" | "b-first" | "same-room-replace",
+    ) => {
+      type Phase = "initial" | "handoff";
+      let phase: Phase = "initial";
+      const pendingTimers = new Set<NodeJS.Timeout>();
+
+      const server = http.createServer((req, res) => {
+        const pathname = req.url ?? "";
+        if (pathname.includes("/room-activity")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          if (order === "same-room-replace") {
+            const taskId = phase === "initial" ? "t1" : "t2";
+            res.end(
+              JSON.stringify({
+                running_room_ids: ["room-1"],
+                running_tasks: [
+                  {
+                    task_id: taskId,
+                    title: `Task ${taskId}`,
+                    status: "running",
+                    origin_room_id: "room-1",
+                  },
+                ],
+                failed_rooms: [],
+              }),
+            );
+            return;
+          }
+          res.end(
+            JSON.stringify({
+              running_room_ids: ["room-a", "room-b"],
+              running_tasks: [
+                {
+                  task_id: "ta",
+                  title: "Task A",
+                  status: "running",
+                  origin_room_id: "room-a",
+                },
+                {
+                  task_id: "tb",
+                  title: "Task B",
+                  status: "running",
+                  origin_room_id: "room-b",
+                },
+              ],
+              failed_rooms: [],
+            }),
+          );
+          return;
+        }
+
+        const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(pathname);
+        if (match) {
+          const roomId = decodeURIComponent(match[1]!);
+          if (order === "same-room-replace") {
+            const taskId = phase === "initial" ? "t1" : "t2";
+            const timer = setTimeout(() => {
+              pendingTimers.delete(timer);
+              if (!res.writableEnded && !res.destroyed) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({
+                    items: [{ id: taskId, status: "running" }],
+                  }),
+                );
+              }
+            }, 25);
+            pendingTimers.add(timer);
+            return;
+          }
+
+          if (phase === "initial") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                items: [
+                  {
+                    id: roomId === "room-a" ? "ta" : "tb",
+                    status: roomId === "room-a" ? "running" : "queued",
+                  },
+                ],
+              }),
+            );
+            return;
+          }
+
+          // Handoff phase: room-a transitioned running -> queued, room-b transitioned queued -> running.
+          const delayMs =
+            order === "a-first"
+              ? roomId === "room-a"
+                ? 10
+                : 150
+              : roomId === "room-b"
+                ? 10
+                : 150;
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer);
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  items: [
+                    {
+                      id: roomId === "room-a" ? "ta" : "tb",
+                      status: roomId === "room-a" ? "queued" : "running",
+                    },
+                  ],
+                }),
+              );
+            }
+          }, delayMs);
+          pendingTimers.add(timer);
+          res.on("close", () => {
+            if (!res.writableEnded && pendingTimers.delete(timer)) {
+              clearTimeout(timer);
+            }
+          });
+          return;
+        }
+
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ decisions: [] }));
+      });
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+      const blocker = createFakeBlocker();
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+      });
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        releaseDebounceMs: 0,
+        reconcileIntervalMs: 0,
+      });
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        { serverUrl, tenantId: "tenant-1" },
+      );
+
+      try {
+        await host.start();
+        await pocket.refreshNow();
+        expect(guard.snapshot().effectiveState).toBe("blocking");
+        expect(blocker.startedHistory).toHaveLength(1);
+
+        // User pauses for this run -> paused_manual.
+        guard.setTemporaryPause(true);
+        expect(guard.snapshot()).toMatchObject({
+          effectiveState: "paused_manual",
+          temporarilyPaused: true,
+          blocking: false,
+        });
+
+        // Trigger handoff batch -> paused_manual MUST NEVER reset & blocker MUST NEVER re-lock!
+        phase = "handoff";
+        await pocket.refreshNow();
+        await guard.reconcileNow();
+
+        const expectedRunId =
+          order === "same-room-replace" ? "task:t2" : "task:tb";
+        expect(guard.activeRunIds()).toEqual([expectedRunId]);
+        expect(guard.snapshot()).toMatchObject({
+          effectiveState: "paused_manual",
+          temporarilyPaused: true,
+          blocking: false,
+        });
+        expect(blocker.active.size).toBe(0);
+        expect(blocker.startedHistory).toHaveLength(1);
+      } finally {
+        await host.stop("quit");
+        for (const t of pendingTimers) clearTimeout(t);
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    };
+
+    await runHandoffScenario("a-first");
+    await runHandoffScenario("b-first");
+    await runHandoffScenario("same-room-replace");
+  });
+
+  it("R6 P1-2 (real loopback HTTP): discards stale parent /room-activity 501 and 401 responses after a newer refresh succeeds so leases and auth stay intact", async () => {
+    const runStaleParentScenario = async (staleStatus: 501 | 401) => {
+      let roomActivitySeq = 0;
+      let bgStatus = 200;
+
+      const server = http.createServer((req, res) => {
+        const pathname = req.url ?? "";
+        if (pathname.includes("/room-activity")) {
+          roomActivitySeq += 1;
+          if (roomActivitySeq === 1) {
+            res.writeHead(staleStatus, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: staleStatus === 501 ? "not_implemented" : "unauthorized",
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              running_room_ids: ["room-new"],
+              running_tasks: [
+                {
+                  task_id: "new-run",
+                  title: "New Run",
+                  status: "running",
+                  origin_room_id: "room-new",
+                },
+              ],
+              failed_rooms: [],
+            }),
+          );
+          return;
+        }
+        if (pathname.includes("/v0/rooms/room-new/background-tasks")) {
+          res.writeHead(bgStatus, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify(
+              bgStatus === 200
+                ? { items: [{ id: "new-run", status: "running" }] }
+                : { error: "unavailable" },
+            ),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ decisions: [] }));
+      });
+
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const { port } = server.address() as AddressInfo;
+      const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+      // Intercept ONLY the 1st /room-activity real HTTP response so we can
+      // deliver it AFTER the 2nd refresh (triggered by off/on + hud-island.changed)
+      // has verified `new-run`, proving #roomActivityRefreshSeq discards it even
+      // if the response beat wire cancellation.
+      let firstActivityStarted = false;
+      let releaseFirstActivity!: () => void;
+      const firstActivityGate = new Promise<void>((resolve) => {
+        releaseFirstActivity = resolve;
+      });
+      const wrappedFetch: typeof fetch = async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity") && !firstActivityStarted) {
+          firstActivityStarted = true;
+          // Fetch the real HTTP 501/401 response from the loopback server first
+          // (without abort signal so the real Response is delivered late!).
+          const realRes = await fetch(input, {
+            method: init?.method,
+            headers: init?.headers,
+            redirect: init?.redirect,
+          });
+          await firstActivityGate;
+          return realRes;
+        }
+        return fetch(input, init);
+      };
+
+      const blocker = createFakeBlocker();
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        fetcher: wrappedFetch,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+      });
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        releaseDebounceMs: 0,
+        reconcileIntervalMs: 0,
+      });
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        {
+          serverUrl,
+          tenantId: "tenant-1",
+          hudIsland: { enabled: true, anchor: "top-center" },
+        },
+      );
+
+      try {
+        await host.start();
+        await vi.waitFor(() => expect(firstActivityStarted).toBe(true));
+
+        // 1. Toggle off -> on (bumps verifyEpoch) and emit hud-island.changed
+        // to trigger a newer refresh (#2) that verifies `new-run` as running!
+        guard.updatePreferences({ mode: "off" });
+        guard.updatePreferences({ mode: "prevent-app-suspension" });
+        host.ctx.bus.emit("hud-island.changed");
+        await vi.waitFor(() => {
+          expect(guard.activeRunIds()).toEqual(["task:new-run"]);
+          expect(guard.snapshot().blocking).toBe(true);
+          expect(pocket.powerAwakeActivity().authenticated).toBe(true);
+        });
+
+        // 2. Deliver the stale refresh #1's real 501 / 401 response late!
+        releaseFirstActivity();
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Stale parent response MUST NOT wipe verified lease or flip authenticated!
+        expect(pocket.powerAwakeActivity().authenticated).toBe(true);
+        expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([
+          "task:new-run",
+        ]);
+        expect(guard.activeRunIds()).toEqual(["task:new-run"]);
+        expect(guard.snapshot().blocking).toBe(true);
+
+        // 3. Subsequent poll hits 503 on /background-tasks -> still retains refresh #2's lease!
+        bgStatus = 503;
+        await pocket.refreshNow();
+        await guard.reconcileNow();
+        expect(pocket.powerAwakeActivity().authenticated).toBe(true);
+        expect(guard.activeRunIds()).toEqual(["task:new-run"]);
+        expect(guard.snapshot().blocking).toBe(true);
+        expect(blocker.active.size).toBe(1);
+      } finally {
+        releaseFirstActivity();
+        await host.stop("quit");
+        server.closeAllConnections?.();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    };
+
+    await runStaleParentScenario(501);
+    await runStaleParentScenario(401);
+  });
+
+  it("R6 P2: clears activeRunCount immediately on 401, 403, and 501 while releasing powerSaveBlocker cleanly after the default 4s debounce", async () => {
+    vi.useFakeTimers();
+
+    for (const status of [401, 403, 501] as const) {
+      let nowMs = 1_700_000_000_000;
+      let bgStatus: number = 200;
+      const blocker = createFakeBlocker();
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        now: () => nowMs,
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: async () => ({
+          available: false,
+          workingCount: 0,
+          blockedCount: 0,
+        }),
+        fetcher: async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.includes("/room-activity")) {
+            return new Response(
+              JSON.stringify({
+                running_room_ids: ["room-1"],
+                running_tasks: [
+                  {
+                    task_id: `deb-${String(status)}`,
+                    title: "Debounced Task",
+                    status: "running",
+                    origin_room_id: "room-1",
+                  },
+                ],
+                failed_rooms: [],
+              }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("/v0/rooms/room-1/background-tasks")) {
+            return new Response(
+              JSON.stringify(
+                bgStatus === 200
+                  ? {
+                      items: [
+                        { id: `deb-${String(status)}`, status: "running" },
+                      ],
+                    }
+                  : { error: "rejected" },
+              ),
+              { status: bgStatus },
+            );
+          }
+          return new Response(JSON.stringify({ decisions: [] }), {
+            status: 200,
+          });
+        },
+      });
+
+      // Use default releaseDebounceMs (DEFAULT_RELEASE_DEBOUNCE_MS = 4_000ms).
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        reconcileIntervalMs: 0,
+        now: () => nowMs,
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+      );
+
+      await host.start();
+      await pocket.refreshNow();
+      expect(guard.snapshot().activeRunCount).toBe(1);
+      expect(guard.snapshot().blocking).toBe(true);
+      expect(blocker.active.size).toBe(1);
+
+      // Trigger 401 / 403 / 501 -> activeRunCount clears IMMEDIATELY, while
+      // underlying OS blocker stays debounced for the default 4_000ms window.
+      nowMs += 5_000;
+      bgStatus = status;
+      await pocket.refreshNow();
+
+      expect(guard.activeRunIds()).toEqual([]);
+      expect(guard.snapshot().activeRunCount).toBe(0);
+      expect(guard.snapshot().debouncingRelease).toBe(true);
+      expect(blocker.active.size).toBe(1);
+
+      // Just before 4s debounce completes: OS blocker still active.
+      vi.advanceTimersByTime(DEFAULT_RELEASE_DEBOUNCE_MS - 1);
+      expect(blocker.active.size).toBe(1);
+
+      // At 4_000ms debounce boundary: OS blocker stops cleanly!
+      vi.advanceTimersByTime(1);
+      expect(guard.snapshot().blocking).toBe(false);
+      expect(guard.snapshot().debouncingRelease).toBe(false);
+      expect(blocker.active.size).toBe(0);
+
+      await host.stop("quit");
+    }
+  });
 });

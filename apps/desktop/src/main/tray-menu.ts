@@ -907,6 +907,7 @@ function joinMenuSections(
 function powerAwakeMenuItem(
   powerAwake: PowerAwakeStateSnapshot | undefined,
   t: Translate,
+  isMac: boolean,
 ): TrayMenuItem | null {
   if (!powerAwake) return null;
   switch (powerAwake.effectiveState) {
@@ -918,26 +919,38 @@ function powerAwakeMenuItem(
         label: t(m.powerAwakeRunning),
         sublabel: t(m.powerAwakeClickToPause),
       };
-    case "paused_manual":
+    case "paused_manual": {
+      const keepOnlineSuffix = powerAwake.keepOnlineActive
+        ? t(m.powerAwakePausedKeepOnline)
+        : undefined;
       return {
         kind: "action",
         action: "toggle-power-awake-pause",
         icon: "power-awake-paused",
-        label: t(m.powerAwakePaused),
-        sublabel: powerAwake.keepOnlineActive
-          ? t(m.powerAwakePausedKeepOnline)
-          : t(m.powerAwakeClickToResume),
+        // Electron only renders `sublabel` natively on macOS; inline the Keep
+        // Online notice on Linux/Windows so users still see accurate state.
+        label:
+          !isMac && keepOnlineSuffix
+            ? `${t(m.powerAwakePaused)} · ${keepOnlineSuffix}`
+            : t(m.powerAwakePaused),
+        sublabel: keepOnlineSuffix ?? t(m.powerAwakeClickToResume),
       };
-    case "paused_low_battery":
+    }
+    case "paused_low_battery": {
+      const keepOnlineSuffix = powerAwake.keepOnlineActive
+        ? t(m.powerAwakePausedKeepOnline)
+        : undefined;
       return {
         kind: "action",
         action: "open-power-awake-settings",
         icon: "power-awake-low-battery",
-        label: t(m.powerAwakeLowBattery),
-        sublabel: powerAwake.keepOnlineActive
-          ? t(m.powerAwakePausedKeepOnline)
-          : t(m.powerAwakeOpenSettings),
+        label:
+          !isMac && keepOnlineSuffix
+            ? `${t(m.powerAwakeLowBattery)} · ${keepOnlineSuffix}`
+            : t(m.powerAwakeLowBattery),
+        sublabel: keepOnlineSuffix ?? t(m.powerAwakeOpenSettings),
       };
+    }
     case "idle":
     case "off":
       return null;
@@ -1084,7 +1097,7 @@ function liveStatusSubmenu(
   }
 
   statusItems.push(...computerUseItems(state.computerUseApps, t));
-  const awakeItem = powerAwakeMenuItem(state.powerAwake, t);
+  const awakeItem = powerAwakeMenuItem(state.powerAwake, t, isMac);
   if (awakeItem) statusItems.push(awakeItem);
 
   const deferredItems = deferredUpgradeItems(state.deferredUpgrade, t);
@@ -1553,7 +1566,11 @@ function gatewayModeTrayMenu(
 
   const airgapEnabled = Boolean(state.airgapEnabled);
   const airgapBlocked = sanitizeNonNegativeInt(state.airgapBlockedCount);
-  const gatewayAwakeItem = powerAwakeMenuItem(state.powerAwake, t);
+  const gatewayAwakeItem = powerAwakeMenuItem(
+    state.powerAwake,
+    t,
+    (state.platform ?? process.platform) === "darwin",
+  );
   const modesSubmenu: TrayMenuItem = {
     kind: "submenu",
     icon: airgapEnabled ? "airgap" : "gateway-mode",
