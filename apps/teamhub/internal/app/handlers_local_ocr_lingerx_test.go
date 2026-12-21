@@ -267,7 +267,6 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 	}))
 	defer daemon.Close()
 
-	gin.SetMode(gin.TestMode)
 	stubAuth := &stubLocalOcrAgentAuth{
 		token: "th_agent_ocr_ok",
 		auth: agentauth.Authorization{
@@ -296,7 +295,7 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-ocr-test") })
-	application.registerLocalOcrRoutes(engine)
+	engine.POST("/api/agent/v1/computer/local-ocr", application.agentAPITarget, application.runAgentLocalOcr)
 
 	// 1. Unauthenticated request returns 401.
 	rec := httptest.NewRecorder()

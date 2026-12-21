@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 
-import { getDocument, OPS } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import {
   DocumentNormalizationError,
@@ -122,6 +122,7 @@ function resolvePdfImageObject(
 
 async function extractPdfPageOcrFallback(page: PdfPageLike): Promise<string> {
   try {
+    const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const opList = await page.getOperatorList();
     const seen = new Set<string>();
     const snippets: string[] = [];

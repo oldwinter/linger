@@ -1449,7 +1449,6 @@ func (a *App) routes() *gin.Engine {
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
 	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
-	a.registerLocalOcrRoutes(engine)
 	a.registerLocalAiLabAuxiliaryRoutes(engine)
 	a.registerEnterpriseAuxiliaryRoutes(engine)
 	a.registerContractRoutes(engine)

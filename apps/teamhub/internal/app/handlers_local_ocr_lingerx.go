@@ -27,16 +27,6 @@ const (
 	localOcrAgentMaxJSONBytes      = 17 << 20
 )
 
-// registerLocalOcrRoutes mounts the authenticated Agent API route for on-device
-// local PP-OCRv6 text extraction on the Agent's placed Local Computer.
-func (a *App) registerLocalOcrRoutes(engine *gin.Engine) {
-	engine.POST(
-		"/api/agent/v1/computer/local-ocr",
-		a.agentAPITarget,
-		a.runAgentLocalOcr,
-	)
-}
-
 // runLocalComputerOcr handles Web UI owner live OCR testing:
 // POST /v0/tenants/:tenantId/local-computers/:computerId/local-models/ocr
 func (a *App) runLocalComputerOcr(c *gin.Context) {
