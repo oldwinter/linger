@@ -6808,3 +6808,283 @@ describe("Activity Popover regressions (Codex Round 7)", () => {
     v2.unmount();
   });
 });
+
+describe("Activity Popover regressions (Codex Round 8)", () => {
+  beforeEach(() => {
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    clearToasts();
+    resetActivityPopoverDraftsForTest();
+    resetComposerAttachmentDraftsForTest();
+    resetPromotedSuggestionsForTest();
+  });
+
+  it("R8-P1-1 & R8-P2-1: late rejected v5 from delayed limit=50 response never clears windowExhausted lock, declarative window copy updates cleanly on snooze and vanishes on valid v6", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const targetId = "trk-r8-item-21";
+    const requestedLimits: number[] = [];
+    const postedRevisions: number[] = [];
+
+    const makeEarlierSlice = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        can_mute: false,
+        category: "tracking_todo",
+        created_at: "2026-12-12T08:00:00Z",
+        fact: `Earlier ${i + 1}`,
+        id: `ah-r8-${i + 1}`,
+        priority: "medium",
+        source: "due_followup",
+        tracking_item: {
+          kind: "todo",
+          revision: 1,
+          tracking_item_id: `trk-r8-earlier-${i + 1}`,
+        },
+      }));
+
+    const makeTargetEntry = (revision: number) => ({
+      can_mute: false,
+      category: "tracking_todo",
+      created_at: "2026-12-12T08:00:00Z",
+      fact: "Item #21 pushed out after 409",
+      id: "ah-r8-target",
+      priority: "high",
+      source: "due_followup",
+      tracking_item: {
+        kind: "todo",
+        revision,
+        tracking_item_id: targetId,
+      },
+    });
+
+    type Limit50Mode =
+      | "initial_rev5"
+      | "delayed_stale5"
+      | "absent_51"
+      | "503"
+      | "rev6";
+    let limit50Mode: Limit50Mode = "initial_rev5";
+    let resolveDelayedStale5: ((value: unknown) => void) | undefined;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", ({ request }) => {
+        const limit = Number(
+          new URL(request.url).searchParams.get("limit") ?? "20",
+        );
+        requestedLimits.push(limit);
+        if (limit >= 50) {
+          if (limit50Mode === "initial_rev5") {
+            return {
+              counts: { due_followup: 25, total: 25 },
+              items: [...makeEarlierSlice(20), makeTargetEntry(5)],
+            };
+          }
+          if (limit50Mode === "delayed_stale5") {
+            limit50Mode = "absent_51";
+            return new Promise((resolve) => {
+              resolveDelayedStale5 = resolve;
+            });
+          }
+          if (limit50Mode === "absent_51") {
+            return {
+              counts: { due_followup: 65, total: 65 },
+              items: makeEarlierSlice(50),
+            };
+          }
+          if (limit50Mode === "503") {
+            return Response.json(
+              { error: { code: "UNAVAILABLE", message: "503 limit=50" } },
+              { status: 503 },
+            );
+          }
+          return {
+            counts: { due_followup: 50, total: 50 },
+            items: [...makeEarlierSlice(49), makeTargetEntry(6)],
+          };
+        }
+        return {
+          counts: { due_followup: 65, total: 65 },
+          items: makeEarlierSlice(20),
+        };
+      })
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/action-home/tracking-items/{trackingItemId}/act",
+        ({ body }) => {
+          const payload = body as { expected_revision: number };
+          postedRevisions.push(payload.expected_revision);
+          if (payload.expected_revision <= 5) {
+            return Response.json(
+              { error: { code: "CONFLICT", message: "stale v5" } },
+              { status: 409 },
+            );
+          }
+          return { revision: 7 };
+        },
+      );
+
+    const baseItem: TeamHubNeedsYouTrackingItem = {
+      content: "Item #21 delayed stale v5 race",
+      created_at: "2026-12-11T00:00:00Z",
+      due_at: "2026-12-12T10:00:00Z",
+      id: targetId,
+      kind: "todo",
+      overdue: true,
+      snoozed: false,
+      source_ref: "/library/wiki",
+      updated_at: "2026-12-12T10:00:00Z",
+    };
+
+    const queryClient = makeQueryClient();
+
+    function Harness() {
+      const [snoozed, setSnoozed] = useState(false);
+      return (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <TrackingPopoverView
+                item={{
+                  ...baseItem,
+                  snoozed,
+                  snoozed_until: snoozed ? "2026-12-13T10:00:00Z" : undefined,
+                }}
+                itemKey={`tracking:${targetId}`}
+                nowMs={Date.parse("2026-12-12T12:00:00Z")}
+                onClose={vi.fn()}
+                onNavigate={vi.fn()}
+                onSnooze={async () => {
+                  setSnoozed(true);
+                  await queryClient.invalidateQueries({
+                    queryKey: actionHomeFeedQueryKey(tenantId),
+                  });
+                }}
+                onUnsnooze={vi.fn(async () => setSnoozed(false))}
+                presentInInbox
+                roomsById={new Map()}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<Harness />);
+
+    // 1. Item #21 loads with revision 5 via limit=50
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+
+    // 2. Start a background limit=50 refetch whose stale v5 response is delayed
+    limit50Mode = "delayed_stale5";
+    void queryClient.refetchQueries({
+      exact: true,
+      queryKey: [...actionHomeFeedQueryKey(tenantId), "limit", 50],
+    });
+    await waitFor(() => expect(resolveDelayedStale5).toBeDefined());
+
+    // 3. Click Mark done (v5) -> 409 Conflict -> refresh hits absent_51 ->
+    //    locks windowExhausted AND renders declarative window-limit notice (NOT actionError!)
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    expect(
+      await screen.findByTestId("activity-popover-tracking-window-limit"),
+    ).toHaveTextContent(/snooze it here/i);
+    expect(screen.queryByTestId("activity-popover-tracking-error")).toBeNull();
+    expect(postedRevisions).toEqual([5]);
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+
+    // 4. Delayed older limit=50 response carrying rejected v5 arrives late ->
+    //    MUST NOT clear windowExhausted or re-enable Mark done / Move to tomorrow!
+    await act(async () => {
+      resolveDelayedStale5?.({
+        counts: { due_followup: 25, total: 25 },
+        items: [...makeEarlierSlice(20), makeTargetEntry(5)],
+      });
+    });
+    expect(
+      screen.getByTestId("activity-popover-tracking-window-limit"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("activity-popover-tracking-complete"),
+    ).toBeDisabled();
+    expect(
+      screen.getByTestId("activity-popover-tracking-reschedule"),
+    ).toBeDisabled();
+
+    // 5. Real Snooze triggers invalidation while limit=50 returns 503 ->
+    //    declarative notice immediately switches to snoozed copy (no "or snooze it"),
+    //    and subsequent top-20 refresh + 3 clicks emit ZERO extra GET [20, 50] and ZERO POST!
+    limit50Mode = "503";
+    fireEvent.click(screen.getByRole("button", { name: /Snooze/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Snooze until Tomorrow/i }),
+    );
+    await screen.findByRole("button", { name: /Unsnooze/i });
+
+    const snoozedNotice = screen.getByTestId(
+      "activity-popover-tracking-window-limit",
+    );
+    expect(snoozedNotice).toHaveTextContent(/is snoozed/i);
+    expect(snoozedNotice.textContent).not.toMatch(/or snooze it/i);
+    expect(screen.queryByTestId("activity-popover-tracking-error")).toBeNull();
+
+    await act(async () => {
+      await queryClient.refetchQueries({
+        exact: true,
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+    });
+    const requestsBeforeThreeClicks = requestedLimits.length;
+    const completeBtn = screen.getByTestId(
+      "activity-popover-tracking-complete",
+    );
+    const rescheduleBtn = screen.getByTestId(
+      "activity-popover-tracking-reschedule",
+    );
+    expect(completeBtn).toBeDisabled();
+    expect(rescheduleBtn).toBeDisabled();
+
+    fireEvent.click(completeBtn);
+    fireEvent.click(rescheduleBtn);
+    fireEvent.click(completeBtn);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requestedLimits.length).toBe(requestsBeforeThreeClicks);
+    expect(postedRevisions).toEqual([5]);
+
+    // 6. Genuine valid v6 (> rejectedFloor 5) arrives -> unlocks Mark done,
+    //    completely removes the window-limit notice AND any stale error, and POSTs v6!
+    limit50Mode = "rev6";
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("activity-popover-tracking-complete"),
+      ).not.toBeDisabled(),
+    );
+    expect(
+      screen.queryByTestId("activity-popover-tracking-window-limit"),
+    ).toBeNull();
+    expect(screen.queryByTestId("activity-popover-tracking-error")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("activity-popover-tracking-complete"));
+    await waitFor(() => expect(postedRevisions).toEqual([5, 6]));
+  });
+});

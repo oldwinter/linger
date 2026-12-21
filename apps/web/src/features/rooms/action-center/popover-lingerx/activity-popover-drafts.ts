@@ -427,16 +427,28 @@ export function markTrackingItemWindowExhausted(
 
 /**
  * Clears `windowExhausted` ONLY once the server returns a real valid revision
- * for `(tenantId, trackingItemId)`. Never touches `confirmedGone` or the
- * monotonic `rejectedRevisionFloor`.
+ * strictly greater than `rejectedRevisionFloor` for `(tenantId, trackingItemId)`.
+ * A stale or previously rejected revision (`<= rejectedRevisionFloor`) NEVER
+ * unlocks `windowExhausted`. Never touches `confirmedGone` or the monotonic
+ * `rejectedRevisionFloor`.
  */
 export function clearTrackingItemWindowExhausted(
   tenantId: string,
   trackingItemId: string,
+  authoritativeRevision: number,
 ): void {
+  if (!Number.isFinite(authoritativeRevision) || authoritativeRevision < 1) {
+    return;
+  }
   const key = trackingGuardKey(tenantId, trackingItemId);
   const current = trackingItemGuards.get(key);
   if (!current || !current.windowExhausted) return;
+  if (
+    current.rejectedRevisionFloor !== null &&
+    authoritativeRevision <= current.rejectedRevisionFloor
+  ) {
+    return;
+  }
   if (
     !current.confirmedGone &&
     current.rejectedRevisionFloor === null &&

@@ -302,12 +302,6 @@ export function TrackingPopoverView({
   ]);
 
   useEffect(() => {
-    if (matchingActionHomeItem || inlineRevision !== undefined) {
-      setWindowLookupExhausted(false);
-    }
-  }, [inlineRevision, matchingActionHomeItem]);
-
-  useEffect(() => {
     if (typeof feedRevision === "number" && feedRevision > 1) {
       advanceTrackingItemRevisionFloor(tenantId, item.id, feedRevision);
     }
@@ -345,10 +339,9 @@ export function TrackingPopoverView({
   // You inbox lists up to 100 due follow-ups without inline `revision`. Once
   // the 50-item window has been checked cleanly (or the full non-truncated
   // feed excludes a snoozed/inbox item) and this item still lacks a revision,
-  // persist `windowExhausted` in `trackingItemGuards` so subsequent 503
-  // refetches, top-20 refreshes, or unmounts NEVER re-enable Mark done / Move
-  // to tomorrow into GET [20, 50] retry loops. Cleared ONLY when the server
-  // later returns a real valid revision for this `trackingItemId`.
+  // persist `windowExhausted` in `trackingItemGuards` independently of whether
+  // a stale/rejected row later appears in cache. Cleared ONLY when the server
+  // returns a revision strictly above `rejectedRevisionFloor`.
   const freshWindowExhausted = Boolean(
     !isItemUnavailable &&
     resolvedRevision === undefined &&
@@ -365,18 +358,17 @@ export function TrackingPopoverView({
   );
 
   useEffect(() => {
-    if (typeof feedRevision === "number" && feedRevision >= 1) {
-      clearTrackingItemWindowExhausted(tenantId, item.id);
+    if (resolvedRevision !== undefined) {
+      setWindowLookupExhausted(false);
+      clearTrackingItemWindowExhausted(tenantId, item.id, resolvedRevision);
     } else if (freshWindowExhausted) {
       markTrackingItemWindowExhausted(tenantId, item.id);
     }
-  }, [feedRevision, freshWindowExhausted, item.id, tenantId]);
+  }, [freshWindowExhausted, item.id, resolvedRevision, tenantId]);
 
   const outsideActionHomeWindow = Boolean(
     !isItemUnavailable &&
     resolvedRevision === undefined &&
-    !matchingActionHomeItem &&
-    inlineRevision === undefined &&
     (persistedGuard.windowExhausted ||
       windowLookupExhausted ||
       freshWindowExhausted),
@@ -554,10 +546,9 @@ export function TrackingPopoverView({
           (freshFloor === null || freshRev > freshFloor)
         ) {
           revision = freshRev;
-          clearTrackingItemWindowExhausted(tenantId, item.id);
+          clearTrackingItemWindowExhausted(tenantId, item.id, freshRev);
           advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
         } else if (typeof freshRev === "number") {
-          clearTrackingItemWindowExhausted(tenantId, item.id);
           setActionErrorState({
             kind: "message",
             text: t(pm.trackingRefreshFailedHint),
@@ -585,10 +576,7 @@ export function TrackingPopoverView({
           ) {
             markTrackingItemWindowExhausted(tenantId, item.id);
             setWindowLookupExhausted(true);
-            setActionErrorState({
-              kind: "message",
-              text: outsideWindowCopy,
-            });
+            setActionErrorState(null);
           } else {
             setActionErrorState({
               kind: "message",
@@ -735,7 +723,7 @@ export function TrackingPopoverView({
           latestGuard.rejectedRevisionFloor ?? 0,
         );
         if (typeof freshRev === "number" && freshRev > effectiveFloor) {
-          clearTrackingItemWindowExhausted(tenantId, item.id);
+          clearTrackingItemWindowExhausted(tenantId, item.id, freshRev);
           advanceTrackingItemRevisionFloor(tenantId, item.id, freshRev);
           if (mountedRef.current) {
             setConflictRevision(freshRev);
@@ -747,7 +735,6 @@ export function TrackingPopoverView({
         } else if (!mountedRef.current) {
           return;
         } else if (typeof freshRev === "number") {
-          clearTrackingItemWindowExhausted(tenantId, item.id);
           setActionErrorState({
             kind: "message",
             text: t(pm.trackingRefreshFailedHint),
@@ -769,10 +756,7 @@ export function TrackingPopoverView({
         ) {
           markTrackingItemWindowExhausted(tenantId, item.id);
           setWindowLookupExhausted(true);
-          setActionErrorState({
-            kind: "message",
-            text: outsideWindowCopy,
-          });
+          setActionErrorState(null);
         } else {
           setActionErrorState({
             kind: "message",
@@ -948,7 +932,15 @@ export function TrackingPopoverView({
             ) : null}
           </div>
 
-          {actionError ? (
+          {outsideActionHomeWindow ? (
+            <p
+              className="rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-muted-foreground"
+              data-testid="activity-popover-tracking-window-limit"
+              role="status"
+            >
+              {outsideWindowCopy}
+            </p>
+          ) : actionError ? (
             <p
               className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
               data-testid="activity-popover-tracking-error"
@@ -963,14 +955,6 @@ export function TrackingPopoverView({
               role="status"
             >
               {t(pm.trackingItemGoneHint)}
-            </p>
-          ) : outsideActionHomeWindow ? (
-            <p
-              className="rounded-lg border border-border bg-app-surface-soft px-3 py-2 text-xs text-muted-foreground"
-              data-testid="activity-popover-tracking-window-limit"
-              role="status"
-            >
-              {outsideWindowCopy}
             </p>
           ) : null}
         </div>
