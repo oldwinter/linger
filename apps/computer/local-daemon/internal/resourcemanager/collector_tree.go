@@ -103,6 +103,7 @@ func (s *Service) buildProcessTree(attributed map[int]*attributedProcess, cpuByP
 			PGID:               ap.raw.PGID,
 			StartTimeNS:        ap.raw.StartTimeNS,
 			Name:               name,
+			BinaryName:         s.sanitizeBinaryName(ap.raw),
 			Role:               ap.role,
 			Category:           ap.category,
 			AttributionTier:    ap.tier,

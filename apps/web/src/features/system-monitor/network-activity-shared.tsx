@@ -1,6 +1,7 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { citationsLingerxMessages } from "@/features/helpers/citations-lingerx/citations-lingerx.messages";
+import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { useT } from "@/i18n/use-translation";
 import { byteLabel, type Activity } from "./network-activity";
@@ -17,6 +18,7 @@ const names = {
   update: m.update,
   catalog: m.catalog,
   gateway: m.gateway,
+  unified_gateway: unifiedGatewayMessages.networkActivitySource,
   stream: m.stream,
   sync: m.sync,
   relay: m.relay,

@@ -599,6 +599,17 @@ const api: LingerDesktopApi = {
     setPolicy: (policy) => ipcRenderer.invoke(IPC.resourcesSetPolicy, policy),
     exportSnapshot: () => ipcRenderer.invoke(IPC.resourcesExportSnapshot),
   },
+  unifiedGateway: {
+    getStatus: () => ipcRenderer.invoke(IPC.unifiedGatewayStatus),
+    getSecret: () => ipcRenderer.invoke(IPC.unifiedGatewaySecret),
+    start: () => ipcRenderer.invoke(IPC.unifiedGatewayStart),
+    stop: () => ipcRenderer.invoke(IPC.unifiedGatewayStop),
+    updateConfig: (patch) =>
+      ipcRenderer.invoke(IPC.unifiedGatewayUpdateConfig, patch),
+    rotateKey: () => ipcRenderer.invoke(IPC.unifiedGatewayRotateKey),
+    listModels: () => ipcRenderer.invoke(IPC.unifiedGatewayModels),
+    getMetrics: () => ipcRenderer.invoke(IPC.unifiedGatewayMetrics),
+  },
   teachTask: {
     getState: () => ipcRenderer.invoke(TEACH_TASK_IPC.getState),
     startSession: (options) =>

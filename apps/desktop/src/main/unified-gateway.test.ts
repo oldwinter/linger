@@ -1,0 +1,426 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { describe, expect, it, vi } from "vitest";
+
+import { UNIFIED_GATEWAY_IPC } from "../shared/unified-gateway-api.js";
+import { AirgapController } from "./airgap-controller.js";
+import {
+  parseUnifiedGatewayConfigPatch,
+  registerUnifiedGatewayIpcHandlers,
+} from "./desktop-ipc-unified-gateway.js";
+import { excludedFromDiagnostics } from "./diagnostics.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
+import type { DaemonControlRequester } from "./local-vaults.js";
+import { UnifiedGatewayBridge } from "./unified-gateway.js";
+
+describe("UnifiedGatewayBridge", () => {
+  it("maps daemon status, models, secret, metrics, and airgap-sync", async () => {
+    const calls: Array<{
+      method: string;
+      path: string;
+      body: unknown;
+    }> = [];
+
+    const requestDaemon: DaemonControlRequester = async (
+      method,
+      path,
+      body,
+    ) => {
+      calls.push({ method, path, body });
+      if (path === "/v1/unified-gateway/status") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              running: true,
+              enabled: true,
+              port: 23333,
+              bound_port: 23333,
+              bind_address: "127.0.0.1:23333",
+              base_url: "http://127.0.0.1:23333/v1",
+              endpoints: {
+                base: "http://127.0.0.1:23333/v1",
+                openai_chat: "http://127.0.0.1:23333/v1/chat/completions",
+                openai_responses: "http://127.0.0.1:23333/v1/responses",
+                anthropic_messages: "http://127.0.0.1:23333/v1/messages",
+                models: "http://127.0.0.1:23333/v1/models",
+              },
+              lan_enabled: true,
+              lan_effective: false,
+              lan_addresses: ["192.168.1.50"],
+              lan_base_urls: ["http://192.168.1.50:23333/v1"],
+              airgap_enabled: true,
+              airgap_lan_suspended: true,
+              allow_unauthenticated_localhost: false,
+              auth_required_effective: true,
+              auto_load_idle: true,
+              idle_unload_ttl_sec: 0,
+              active_requests: 2,
+              has_api_key: true,
+              masked_api_key: "sk-lx-abcd...wxyz",
+              key_version: 4,
+              model_count: 3,
+              exposed_model_count: 2,
+              loaded_model_count: 1,
+              model_exposure: { "qwen-local": true, "hidden-model": false },
+            },
+          },
+        };
+      }
+      if (path === "/v1/unified-gateway/secret") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              api_key: "sk-lx-testkey_0123456789abcdef0123456789abcdef",
+              masked_key: "sk-lx-test...cdef",
+              rotated_at: "2026-12-21T00:00:00Z",
+              key_version: 4,
+            },
+          },
+        };
+      }
+      if (path === "/v1/unified-gateway/models") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              models: [
+                {
+                  id: "qwen-local",
+                  name: "Qwen 2.5 7B",
+                  pi_model: "qwen2.5-7b",
+                  state: "loaded",
+                  engine: "omlx",
+                  context_tokens: 32768,
+                  vision: false,
+                  reasoning: true,
+                  efforts: ["low", "medium", "high"],
+                  max_concurrency: 2,
+                  exposed: true,
+                  active_requests: 1,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (path === "/v1/unified-gateway/metrics") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            data: {
+              total_requests: 5,
+              active_requests: 1,
+              error_requests: 1,
+              blocked_requests: 2,
+              prompt_tokens: 120,
+              completion_tokens: 80,
+              recent: [
+                {
+                  at_ms: 1700000000000,
+                  protocol: "anthropic_messages",
+                  model_id: "qwen-local",
+                  boundary: "local",
+                  status: 200,
+                  duration_ms: 420,
+                  ttft_ms: 85,
+                  prompt_tokens: 40,
+                  completion_tokens: 20,
+                  request_bytes: 512,
+                  response_bytes: 1024,
+                  state: "complete",
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (path === "/v1/unified-gateway/config") {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: {
+              code: "GATEWAY_PORT_IN_USE",
+              message: "Port 23333 is already in use",
+            },
+          },
+        };
+      }
+      return { status: 200, body: { ok: true, data: { running: false } } };
+    };
+
+    const bridge = new UnifiedGatewayBridge({ requestDaemon });
+
+    const status = await bridge.getStatus();
+    expect(status.daemonReachable).toBe(true);
+    expect(status.running).toBe(true);
+    expect(status.airgapLanSuspended).toBe(true);
+    expect(status.authRequiredEffective).toBe(true);
+    expect(status.keyVersion).toBe(4);
+    expect(status.endpoints.anthropicMessages).toBe(
+      "http://127.0.0.1:23333/v1/messages",
+    );
+    expect(status.modelExposure["hidden-model"]).toBe(false);
+
+    const secret = await bridge.getSecret();
+    expect(secret.ok).toBe(true);
+    if (secret.ok) {
+      expect(secret.data?.apiKey).toContain("sk-lx-");
+      expect(secret.data?.keyVersion).toBe(4);
+    }
+
+    const models = await bridge.listModels();
+    expect(models).toHaveLength(1);
+    expect(models[0]?.reasoning).toBe(true);
+    expect(models[0]?.maxConcurrency).toBe(2);
+
+    const metrics = await bridge.getMetrics();
+    expect(metrics.totalRequests).toBe(5);
+    expect(metrics.recent[0]?.protocol).toBe("anthropic_messages");
+
+    const portConflict = await bridge.updateConfig({
+      port: 23333,
+      lanEnabled: true,
+      allowUnauthenticatedLocalhost: false,
+    });
+    expect(portConflict.ok).toBe(false);
+    if (!portConflict.ok) {
+      expect(portConflict.code).toBe("GATEWAY_PORT_IN_USE");
+    }
+
+    await bridge.setAirgapSuspended(true);
+    expect(calls.at(-1)).toEqual({
+      method: "POST",
+      path: "/v1/unified-gateway/airgap-sync",
+      body: {
+        enabled: true,
+        version: 1,
+        epoch: expect.any(String),
+      },
+    });
+    bridge.dispose();
+  });
+
+  it("returns daemonReachable=false fallback when daemon socket fails", async () => {
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async () => {
+        throw new Error("ENOENT");
+      },
+    });
+    const status = await bridge.getStatus();
+    expect(status.daemonReachable).toBe(false);
+    expect(status.running).toBe(false);
+    expect(status.port).toBe(23333);
+    expect(status.authRequiredEffective).toBe(true);
+  });
+});
+
+describe("Unified Gateway IPC validation & diagnostics protection", () => {
+  it("validates config patches strictly and rejects invalid ports or unknown keys", () => {
+    expect(
+      parseUnifiedGatewayConfigPatch({
+        port: 23333,
+        lanEnabled: true,
+        allowUnauthenticatedLocalhost: false,
+        modelExposure: { "qwen-2.5": true },
+      }),
+    ).toEqual({
+      port: 23333,
+      lanEnabled: true,
+      allowUnauthenticatedLocalhost: false,
+      modelExposure: { "qwen-2.5": true },
+    });
+
+    expect(() => parseUnifiedGatewayConfigPatch({ port: 80 })).toThrow();
+    expect(() => parseUnifiedGatewayConfigPatch({ port: 70000 })).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({ unexpectedField: true }),
+    ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { "bad\nmodel": true },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["x".repeat(160)]: true },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["x".repeat(161)]: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseUnifiedGatewayConfigPatch({
+        modelExposure: { ["\u00e9".repeat(81)]: true },
+      }),
+    ).toThrow();
+  });
+
+  it("aborts timed-out setAirgapSuspended via AbortSignal, reconciles once, and versions transitions monotonically", async () => {
+    vi.useFakeTimers();
+    try {
+      const seenSignals: AbortSignal[] = [];
+      const seenBodies: Array<{
+        enabled: boolean;
+        version: number;
+        epoch: string;
+      }> = [];
+      let callCount = 0;
+
+      const bridge = new UnifiedGatewayBridge({
+        requestDaemon: (_method, _path, body, options) => {
+          callCount += 1;
+          seenBodies.push(
+            body as { enabled: boolean; version: number; epoch: string },
+          );
+          if (options?.signal) {
+            seenSignals.push(options.signal);
+          }
+          // First call hangs until aborted; follow-up calls succeed immediately.
+          if (callCount === 1) {
+            return new Promise((_resolve, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(new Error("aborted")),
+                { once: true },
+              );
+            });
+          }
+          return Promise.resolve({ status: 200, body: { ok: true, data: {} } });
+        },
+      });
+
+      const pending = bridge.setAirgapSuspended(true, { timeoutMs: 3_000 });
+      await vi.advanceTimersByTimeAsync(3_050);
+      await pending;
+
+      // The first hung socket request was ACTUALLY aborted via AbortSignal.
+      expect(seenSignals[0]?.aborted).toBe(true);
+      expect(seenBodies[0]?.enabled).toBe(true);
+      expect(seenBodies[0]?.version).toBe(1);
+
+      // Bounded follow-up reconcile fires with version 2 when no newer toggle arrived.
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(seenBodies[1]?.enabled).toBe(true);
+      expect(seenBodies[1]?.version).toBe(2);
+      expect(seenBodies[1]?.epoch).toBe(seenBodies[0]?.epoch);
+
+      // Next toggle advances to version 3 with same epoch.
+      await bridge.setAirgapSuspended(false);
+      expect(seenBodies[2]?.enabled).toBe(false);
+      expect(seenBodies[2]?.version).toBe(3);
+      expect(seenBodies[2]?.epoch).toBe(seenBodies[0]?.epoch);
+
+      bridge.dispose();
+
+      // After dispose(), further setAirgapSuspended calls are ignored and no retry fires.
+      const callsAfterDispose = seenBodies.length;
+      await bridge.setAirgapSuspended(true, { timeoutMs: 3_000 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(seenBodies.length).toBe(callsAfterDispose);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("dispose() cancels pending retry timer when called during an in-flight timed-out airgap sync", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const bridge = new UnifiedGatewayBridge({
+        requestDaemon: (_method, _path, _body, options) => {
+          calls += 1;
+          return new Promise((_resolve, reject) => {
+            options?.signal?.addEventListener(
+              "abort",
+              () => reject(new Error("aborted")),
+              { once: true },
+            );
+          });
+        },
+      });
+
+      const pending = bridge.setAirgapSuspended(true, { timeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_050);
+      await pending;
+      expect(calls).toBe(1);
+
+      // Dispose before the 1s reconcile retry fires: retry MUST be canceled!
+      bridge.dispose();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("registers all unified gateway IPC channels", () => {
+    const channels = new Map<string, (...args: unknown[]) => unknown>();
+    const bridge = {
+      getStatus: vi.fn(),
+      getSecret: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+      updateConfig: vi.fn(),
+      rotateKey: vi.fn(),
+      listModels: vi.fn(),
+      getMetrics: vi.fn(),
+    } as unknown as UnifiedGatewayBridge;
+
+    registerUnifiedGatewayIpcHandlers(
+      (channel, handler) => channels.set(channel, handler),
+      (v) => v,
+      bridge,
+    );
+
+    for (const channel of Object.values(UNIFIED_GATEWAY_IPC)) {
+      expect(channels.has(channel)).toBe(true);
+    }
+  });
+
+  it("excludes unified-gateway-secret.json and redacts sk-lx keys in diagnostics", () => {
+    expect(
+      excludedFromDiagnostics("/tmp/daemon/state/unified-gateway-secret.json"),
+    ).toBe(true);
+    expect(
+      excludedFromDiagnostics(
+        "C:\\Users\\demo\\state\\unified-gateway-secret.json",
+      ),
+    ).toBe(true);
+
+    const syntheticKey = "sk-lx-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcde";
+    const redacted = redactDiagnostics(
+      `Authorization: Bearer ${syntheticKey} x-api-key: ${syntheticKey} raw=${syntheticKey}`,
+    );
+    expect(redacted).not.toContain(syntheticKey);
+    expect(redacted).not.toContain("sk-lx-");
+  });
+
+  it("AirgapController.stop() disposes the unified gateway bridge during host shutdown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "linger-ugw-stop-"));
+    try {
+      const disposeSpy = vi.fn();
+      const controller = new AirgapController({
+        homeDir: tmpDir,
+        resolveUnifiedGateway: () => ({
+          setAirgapSuspended: vi.fn(),
+          dispose: disposeSpy,
+        }),
+      });
+      await controller.stop();
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

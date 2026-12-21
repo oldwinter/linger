@@ -57,6 +57,8 @@ export const ALLOWED_SETTINGS_SECTIONS: ReadonlySet<DesktopDeepLinkSettingsSecti
     "voice",
     "computers",
     "workspaces",
+    "mcp",
+    "tools",
   ]);
 
 const ALLOWED_AIRGAP_ACTIONS = new Set(["status", "on", "off", "toggle"]);

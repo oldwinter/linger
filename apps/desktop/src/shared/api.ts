@@ -32,9 +32,14 @@ import {
   RESOURCE_MANAGER_IPC,
   type DesktopResourcesApi,
 } from "./resource-manager-api.js";
+import {
+  UNIFIED_GATEWAY_IPC,
+  type DesktopUnifiedGatewayApi,
+} from "./unified-gateway-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
 export type * from "./resource-manager-api.js";
+export type * from "./unified-gateway-api.js";
 export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
 export type * from "./update-state-types.js";
 import type {
@@ -1066,6 +1071,7 @@ export interface LingerDesktopApi {
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
   readonly resources?: DesktopResourcesApi;
+  readonly unifiedGateway?: DesktopUnifiedGatewayApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
   readonly developerMode?: DesktopDeveloperModeApi;
@@ -1505,5 +1511,6 @@ export const IPC = {
   credentialVaultClearAll: "credential-vault.clear-all",
   credentialVaultSubmitSecureForm: "credential-vault.submit-secure-form",
   ...RESOURCE_MANAGER_IPC,
+  ...UNIFIED_GATEWAY_IPC,
   ...DEVELOPER_MODE_IPC,
 } as const;

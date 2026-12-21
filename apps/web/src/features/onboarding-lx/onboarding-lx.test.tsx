@@ -759,12 +759,7 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("simple-settings-toggle-expert"));
-    expect(
-      screen.queryByRole("link", { name: "Experimental features" }),
-    ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Modules, experiments & about" }),
-    );
+    // Flat expert groups reveal Experimental features and Extensions immediately.
     expect(
       screen.getByRole("link", { name: "Experimental features" }),
     ).toBeVisible();

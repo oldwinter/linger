@@ -7,6 +7,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -15,6 +16,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   LocalVaultsBridge,
   buildSafeObsidianOpenUri,
+  createDaemonControlRequester,
+  resolveDaemonControlSocketPath,
   type DaemonControlRequester,
 } from "./local-vaults.js";
 
@@ -185,6 +188,81 @@ describe("LocalVaultsBridge security and native interop", () => {
     expect(existsSync(installed.lingerxPath)).toBe(true);
     if (process.platform !== "win32") {
       expect(readlinkSync(installed.lingerPath)).toBe(fakeDaemonV2);
+    }
+  });
+});
+
+describe("createDaemonControlRequester Unix socket failure resilience", () => {
+  it("rejects promptly on truncated Content-Length response and hung socket timeout/abort", async () => {
+    if (process.platform === "win32") return;
+
+    const stateDir = makeTempDir("linger-ctrl-sock-");
+    const socketPath = resolveDaemonControlSocketPath(stateDir, "darwin");
+    mkdirSync(path.dirname(socketPath), { recursive: true });
+
+    let mode: "truncated" | "hang" = "truncated";
+    const openSockets = new Set<net.Socket>();
+    const server = net.createServer((sock) => {
+      openSockets.add(sock);
+      sock.on("close", () => openSockets.delete(sock));
+      sock.once("data", () => {
+        if (mode === "truncated") {
+          // Send HTTP 200 with Content-Length: 500, write partial JSON, and abruptly drop.
+          sock.write(
+            'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{"ok":true',
+          );
+          sock.destroy();
+          return;
+        }
+        // Hang after sending headers without finishing the body.
+        sock.write(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n",
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const requestDaemon = createDaemonControlRequester(
+        () => stateDir,
+        "darwin",
+      );
+
+      // 1. Truncated body must reject immediately (never stay pending).
+      mode = "truncated";
+      await expect(
+        requestDaemon("POST", "/v1/unified-gateway/airgap-sync", {
+          enabled: true,
+        }),
+      ).rejects.toThrow(/aborted|prematurely|closed|reset/i);
+
+      // 2. Hung body must reject when overall timeout fires.
+      mode = "hang";
+      const started = Date.now();
+      await expect(
+        requestDaemon(
+          "POST",
+          "/v1/unified-gateway/airgap-sync",
+          { enabled: true },
+          { timeoutMs: 80 },
+        ),
+      ).rejects.toThrow(/timed out/i);
+      expect(Date.now() - started).toBeLessThan(1_000);
+
+      // 3. Hung body must reject immediately when AbortSignal aborts.
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      await expect(
+        requestDaemon(
+          "POST",
+          "/v1/unified-gateway/airgap-sync",
+          { enabled: true },
+          { signal: ac.signal, timeoutMs: 5_000 },
+        ),
+      ).rejects.toThrow(/aborted/i);
+    } finally {
+      for (const sock of openSockets) sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

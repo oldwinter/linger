@@ -1136,7 +1136,15 @@ func run(args []string) (resultErr error) {
 	}
 	go controller.monitorHealth(ctx, selectionChanged)
 	controller.queueHealth()
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler())
+	unifiedGateway, unifiedGatewayHandler := newDaemonUnifiedGateway(computer.StateDirectory, localModels)
+	if unifiedGateway != nil {
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer closeCancel()
+			unifiedGateway.Close(closeCtx)
+		}()
+	}
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), unifiedGatewayHandler)
 	if err != nil {
 		return err
 	}

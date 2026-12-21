@@ -110,9 +110,9 @@ export const evolutionReleaseVideoMessages = defineMessages(
 
     release_v0_11_0_title:
       "Native Swift iOS Parity, Feishu & Slack Channels & Atlas Theater",
-    release_v0_11_0_motif: "Production Cut Pending",
+    release_v0_11_0_motif: "The Cobalt Gate & Pocket Relay",
     release_v0_11_0_summary:
-      "Completes native Swift iOS Waves 4–9 and Android on-device LLM chat, adds pure-outbound Feishu / Lark and Slack channels, Group threads, steer-first chat, element-snapping Point & Chat, and single-package releases. Release showcase film is currently in production.",
+      "Completes native Swift iOS Waves 4–9 and Android on-device LLM chat, adds pure-outbound Feishu / Lark and Slack channels, Group threads, steer-first chat, element-snapping Point & Chat, Evolution Atlas release theater, and 10-file single-package releases.",
   },
 );
 

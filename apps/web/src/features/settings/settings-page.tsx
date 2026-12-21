@@ -1,27 +1,3 @@
-import {
-  Activity01Icon,
-  ArrowRight01Icon,
-  AiBrain01Icon,
-  AiChipIcon,
-  BeakerIcon,
-  BookOpen01Icon,
-  BubbleChatIcon,
-  Building03Icon,
-  Clock01Icon,
-  CloudIcon,
-  DatabaseSync01Icon,
-  Idea01Icon,
-  InformationCircleIcon,
-  KeyboardIcon,
-  LaptopIcon,
-  Mic01Icon,
-  Shield01Icon,
-  SmartPhone01Icon,
-  SparklesIcon,
-  UserGroupIcon,
-  UserIcon,
-} from "@hugeicons/core-free-icons";
-import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -29,10 +5,16 @@ import {
   useEffect,
   useRef,
   useState,
-  type ReactNode,
   type KeyboardEventHandler,
+  type ReactNode,
 } from "react";
-import { NavLink, Outlet, useLocation, useParams } from "react-router";
+import {
+  NavLink,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { useMobileViewport } from "@/components/ui/navigation-drawer";
@@ -46,6 +28,8 @@ import {
   canViewEnterpriseConsole,
   enterpriseStatusQueryOptions,
 } from "@/features/enterprise/enterprise-discovery";
+import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
+import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
 import {
   SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS,
@@ -53,7 +37,6 @@ import {
   SimpleSettingsReturnBar,
 } from "@/features/onboarding-lx/simple-settings-guard";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
-import { searchSettings, type SettingsNavItem } from "./settings-search";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -62,9 +45,13 @@ import { isImeComposition } from "@/lib/ime";
 
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
+import { searchSettings, type SettingsNavItem } from "./settings-search";
 import { settingsMessages } from "./settings.messages";
-import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
-import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
+import {
+  SETTINGS_ENTERPRISE_ITEM_SCHEMA,
+  SETTINGS_NAV_GROUPS,
+  type SettingsNavItemSchema,
+} from "./tools-lingerx/settings-nav-schema";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
 
@@ -97,35 +84,48 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "phones",
   "channels",
   "models",
+  "gateway",
   "voice",
   "services",
   "recovery",
   "modules",
   "labs",
+  "mcp",
+  "tools",
 ]);
 
-/** Settings is a page in the Space shell: its own grouped sections beside the rail. */
+/** Settings is a page in the Space shell: flat grouped sections beside the rail. */
 export function SettingsLayout() {
   const { hash, pathname, search, key } = useLocation();
+  const navigate = useNavigate();
   const compactNav = useMobileViewport("md");
   const [filter, setFilter] = useState("");
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
   const filterRef = useRef<HTMLInputElement>(null);
   const term = filter.trim().toLocaleLowerCase();
   const focusAfterSearch = useRef(false);
+  const pendingKeyboardNavRef = useRef(false);
   useEffect(() => {
     // Pointer clicks blur in SettingsLink. Only transfer keyboard focus when
     // the selected result is about to disappear from this navigation.
-    focusAfterSearch.current = Boolean(
-      filterRef.current?.value &&
-      navRef.current?.contains(document.activeElement),
-    );
+    focusAfterSearch.current =
+      pendingKeyboardNavRef.current ||
+      Boolean(
+        filterRef.current?.value &&
+        navRef.current?.contains(document.activeElement),
+      );
+    pendingKeyboardNavRef.current = false;
     setFilter("");
+    setHighlightedIndex(0);
   }, [key]);
+  useEffect(() => {
+    setHighlightedIndex(0);
+  }, [term]);
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
   const sectionSegment = pathname.match(/\/settings\/([^/]+)/u)?.[1];
+  const isToolsRoute = sectionSegment === "tools";
   const childProvidesMain =
     sectionSegment !== undefined &&
     ROUTES_WITH_OWN_MAIN.has(sectionSegment) &&
@@ -202,7 +202,7 @@ export function SettingsLayout() {
       observer?.disconnect();
       window.removeEventListener("resize", syncNavScrollFade);
     };
-  }, [syncNavScrollFade, expanded]);
+  }, [syncNavScrollFade]);
 
   useEffect(() => {
     if (hasUnifiedToggle) return;
@@ -232,7 +232,8 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
-  const { isJumpPlaceVisible } = useCoreModules();
+  const coreModules = useCoreModules();
+  const { isJumpPlaceVisible } = coreModules;
   const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
@@ -271,161 +272,28 @@ export function SettingsLayout() {
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
-  const common: SettingsNavItem[] = [
-    {
-      icon: <Icon icon={UserIcon} size={14} />,
-      label: t(settingsMessages.general),
-      to: "general",
-    },
-    {
-      icon: <Icon icon={AiChipIcon} size={14} />,
-      label: t(settingsMessages.models),
-      statusDot: modelsStatusDot,
-      to: "models",
-    },
-    {
-      icon: <Icon icon={Activity01Icon} size={14} />,
-      label: t(settingsMessages.system),
-      to: "system",
-    },
-    {
-      icon: <Icon icon={Shield01Icon} size={14} />,
-      label: t(settingsMessages.privacyRouter),
-      to: "privacy-router",
-    },
-    {
-      icon: <Icon icon={KeyboardIcon} size={14} />,
-      label: t(settingsMessages.shortcuts),
-      to: "shortcuts",
-    },
-  ];
-  const groups: { id: string; label: string; items: SettingsNavItem[] }[] = [
-    {
-      id: "workspace",
-      label: t(settingsMessages.groupAccountWorkspace),
-      items: [
-        {
-          icon: <Icon icon={Idea01Icon} size={14} />,
-          label: t(settingsMessages.myRules),
-          to: "my-rules",
-        },
-        {
-          icon: <Icon icon={SparklesIcon} size={14} />,
-          label: t(settingsMessages.skills),
-          to: "skills",
-        },
-        {
-          icon: <Icon icon={Building03Icon} size={14} />,
-          label: t(settingsMessages.teamBots),
-          to: "team-bots",
-        },
-      ],
-    },
-    {
-      id: "devices",
-      label: t(settingsMessages.groupDevices),
-      items: [
-        {
-          icon: <Icon icon={LaptopIcon} size={14} />,
-          label: t(settingsMessages.computers),
-          to: "computers",
-        },
-        {
-          count: phoneCount,
-          icon: <Icon icon={SmartPhone01Icon} size={14} />,
-          label: t(settingsMessages.phones),
-          to: "phones",
-        },
-        {
-          icon: <Icon icon={BubbleChatIcon} size={14} />,
-          label: t(settingsMessages.channels),
-          to: "channels",
-        },
-        {
-          icon: <Icon icon={CloudIcon} size={14} />,
-          label: t(settingsMessages.companion),
-          to: "companion",
-        },
-        {
-          icon: <Icon icon={UserGroupIcon} size={14} />,
-          label: t(settingsMessages.trustNetwork),
-          to: "trust-network",
-        },
-      ],
-    },
-    {
-      id: "ai",
-      label: t(settingsMessages.groupAiAndVoice),
-      items: [
-        {
-          icon: <Icon icon={AiBrain01Icon} size={14} />,
-          label: t(settingsMessages.systemModels),
-          to: "system-models",
-        },
-        {
-          icon: <Icon icon={Mic01Icon} size={14} />,
-          label: t(settingsMessages.voice),
-          to: "voice",
-        },
-        {
-          icon: <Icon icon={BookOpen01Icon} size={14} />,
-          label: t(settingsMessages.knowledgeVaults),
-          to: "knowledge-vaults",
-        },
-      ],
-    },
-    {
-      id: "data",
-      label: t(settingsMessages.groupData),
-      items: [
-        {
-          icon: <Icon icon={DatabaseSync01Icon} size={14} />,
-          label: t(settingsMessages.dataMigration),
-          to: "data",
-        },
-        {
-          icon: <Icon icon={Clock01Icon} size={14} />,
-          label: t(settingsMessages.recovery),
-          to: "recovery",
-        },
-      ],
-    },
-    {
-      id: "app",
-      label: t(settingsMessages.groupApp),
-      items: [
-        {
-          icon: <Icon icon={Layers01Icon} size={14} />,
-          label: t(settingsMessages.modules),
-          to: "modules",
-        },
-        {
-          icon: <Icon icon={BeakerIcon} size={14} />,
-          label: t(settingsMessages.labs),
-          to: "labs",
-        },
-        {
-          icon: <Icon icon={InformationCircleIcon} size={14} />,
-          label: t(settingsMessages.about),
-          to: "about",
-        },
-      ],
-    },
-  ];
+  const materializeItem = (schema: SettingsNavItemSchema): SettingsNavItem => ({
+    count: schema.to === "phones" ? phoneCount : undefined,
+    icon: <Icon icon={schema.icon} size={14} />,
+    keywords: schema.keywords,
+    label: t(schema.label),
+    matchSubpaths: schema.matchSubpaths,
+    statusDot: schema.to === "models" ? modelsStatusDot : undefined,
+    to: schema.to,
+  });
+
+  const resolvedGroups = SETTINGS_NAV_GROUPS.map((group) => ({
+    id: group.id,
+    items: group.items.map(materializeItem),
+    label: group.label ? t(group.label) : undefined,
+  }));
   const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav
-    ? [
-        {
-          icon: <Icon icon={Building03Icon} size={14} />,
-          label: t(settingsMessages.enterprise),
-          to: "enterprise",
-        },
-      ]
+    ? [materializeItem(SETTINGS_ENTERPRISE_ITEM_SCHEMA)]
     : [];
 
   const visible = (item: SettingsNavItem) => isJumpPlaceVisible(item.to);
   const items = [
-    ...common,
-    ...groups.flatMap((group) => group.items),
+    ...resolvedGroups.flatMap((group) => group.items),
     ...enterpriseItems,
   ].filter(visible);
   const additional = (item: SettingsNavItem) =>
@@ -434,7 +302,20 @@ export function SettingsLayout() {
   const activeNonEssentialItem = onNonEssentialSegment
     ? items.find((item) => item.to === sectionSegment)
     : undefined;
-  const results = searchSettings(items, term, t);
+  // In collapsed Simple Mode, keep search strictly restricted to curated Simple
+  // essentials so expert destinations (MCP, Skills, Tools) never leak into search
+  // even when collapsed from a deep-linked expert page.
+  const searchableItems = showCompactSimpleNav
+    ? items.filter((item) => SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to))
+    : items;
+  const results = searchSettings(searchableItems, term, t, {
+    isToolVisible: (tool) =>
+      !tool.requiredCoreModule ||
+      coreModules.isEnabled(tool.requiredCoreModule),
+  });
+  const activeResultIndex =
+    results.length > 0 ? Math.min(highlightedIndex, results.length - 1) : -1;
+
   const onNavKeyDown: KeyboardEventHandler<HTMLElement> = (event) => {
     if (
       event.key !== "Escape" ||
@@ -448,23 +329,27 @@ export function SettingsLayout() {
       event.stopPropagation();
       setFilter("");
       filterRef.current?.focus();
-      return;
-    }
-    const trigger = event.currentTarget
-      .closest("[data-settings-group]")
-      ?.querySelector<HTMLButtonElement>(
-        "button[aria-expanded=true]:not([aria-disabled=true])",
-      );
-    if (trigger) {
-      event.preventDefault();
-      event.stopPropagation();
-      trigger.click();
-      trigger.focus();
     }
   };
-  const link = (item: SettingsNavItem) => (
-    <SettingsLink onKeyDown={onNavKeyDown} key={item.to} {...item} />
+
+  const link = (
+    item: SettingsNavItem,
+    options?: {
+      readonly showBreadcrumb?: boolean;
+      readonly highlighted?: boolean;
+      readonly onMouseEnter?: () => void;
+    },
+  ) => (
+    <SettingsLink
+      highlighted={options?.highlighted}
+      key={item.to}
+      onKeyDown={onNavKeyDown}
+      onMouseEnter={options?.onMouseEnter}
+      showBreadcrumb={options?.showBreadcrumb}
+      {...item}
+    />
   );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <SimpleSettingsReturnBar tenantId={tenantId} />
@@ -478,7 +363,7 @@ export function SettingsLayout() {
           ref={navigationWidth.styleRef}
           style={navigationWidth.style}
         >
-          <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3.5">
+          <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:px-2 md:pt-0.5 md:pb-3">
             <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
               {t(settingsMessages.title)}
             </p>
@@ -493,23 +378,41 @@ export function SettingsLayout() {
             )}
             onChange={(event) => setFilter(event.target.value)}
             onKeyDown={(event) => {
-              if (
-                event.key === "Escape" &&
-                filter &&
-                !isImeComposition(event) &&
-                event.keyCode !== 229
-              ) {
+              if (isImeComposition(event) || event.keyCode === 229) {
+                return;
+              }
+              if (event.key === "Escape" && filter) {
                 event.preventDefault();
                 event.stopPropagation();
                 setFilter("");
+                return;
+              }
+              if (!term || results.length === 0) return;
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                setHighlightedIndex((prev) => (prev + 1) % results.length);
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                setHighlightedIndex(
+                  (prev) => (prev - 1 + results.length) % results.length,
+                );
+              } else if (event.key === "Enter") {
+                const chosen =
+                  activeResultIndex >= 0
+                    ? results[activeResultIndex]
+                    : undefined;
+                if (!chosen) return;
+                event.preventDefault();
+                pendingKeyboardNavRef.current = true;
+                void navigate(chosen.to);
               }
             }}
-            className="h-9 w-24 shrink-0 rounded-lg border border-border bg-background px-2 text-sm text-app-ink focus-visible:ring-2 focus-visible:ring-ring md:mb-2 md:w-full"
+            className="h-9 w-24 shrink-0 rounded-lg border border-border bg-background px-2.5 text-sm text-app-ink placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring md:mb-2.5 md:w-full"
           />
           <nav
             aria-label={t(settingsMessages.sections)}
             className={cn(
-              "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-1 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
+              "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
               NAV_SCROLL_FADE_CLASS[navScrollFade],
             )}
             data-scroll-fade={navScrollFade}
@@ -518,7 +421,13 @@ export function SettingsLayout() {
           >
             {term ? (
               results.length ? (
-                results.map(link)
+                results.map((item, index) =>
+                  link(item, {
+                    highlighted: index === activeResultIndex,
+                    onMouseEnter: () => setHighlightedIndex(index),
+                    showBreadcrumb: true,
+                  }),
+                )
               ) : (
                 <span role="status" className="p-2 text-sm text-app-muted">
                   {t(settingsMessages.noResults)}
@@ -546,60 +455,33 @@ export function SettingsLayout() {
                   )
                 ) : (
                   <>
-                    <div className="contents md:flex md:flex-col md:gap-0.5 md:border-b md:border-border md:pb-2">
-                      {common.filter(additional).map(link)}
-                    </div>
-                    {groups.map((group) => {
+                    {resolvedGroups.map((group) => {
                       const children = group.items.filter(additional);
                       if (!children.length) return null;
-                      const active = children.some(
-                        (item) => item.to === sectionSegment,
-                      );
-                      const open = active || expanded[group.id] === true;
                       return (
                         <div
-                          key={group.id}
-                          data-settings-group={group.id}
                           className="contents md:flex md:flex-col md:gap-0.5"
+                          data-settings-group={group.id}
+                          key={group.id}
                         >
-                          <button
-                            type="button"
-                            onKeyDown={onNavKeyDown}
-                            aria-expanded={open}
-                            aria-disabled={active || undefined}
-                            className="flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-left text-[13px] font-medium text-app-muted hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring md:whitespace-normal"
-                            onClick={() => {
-                              if (!active)
-                                setExpanded((prev) => ({
-                                  ...prev,
-                                  [group.id]: !open,
-                                }));
-                            }}
-                          >
-                            <Icon
-                              icon={ArrowRight01Icon}
-                              size={14}
-                              className={cn("shrink-0", open && "rotate-90")}
-                            />
-                            {group.label}
-                          </button>
-                          {open && (
-                            <div className="contents md:flex md:flex-col md:gap-0.5 md:pl-3">
-                              {children.map(link)}
-                            </div>
-                          )}
+                          {group.label ? (
+                            <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted md:block">
+                              {group.label}
+                            </p>
+                          ) : null}
+                          {children.map((item) => link(item))}
                         </div>
                       );
                     })}
                     {enterpriseItems.length > 0 && (
                       <div
                         data-settings-enterprise-group="true"
-                        className="contents md:flex md:flex-col"
+                        className="contents md:flex md:flex-col md:gap-0.5"
                       >
-                        <div className="hidden px-2 text-xs text-app-muted md:block">
+                        <p className="hidden px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-app-muted md:block">
                           {t(settingsMessages.groupEnterprise)}
-                        </div>
-                        {enterpriseItems.map(link)}
+                        </p>
+                        {enterpriseItems.map((item) => link(item))}
                       </div>
                     )}
                   </>
@@ -620,23 +502,35 @@ export function SettingsLayout() {
             />
           </div>
         ) : null}
-        {/* Positioned so absolute descendants (screen-reader text) clip here instead of
-          stretching the window and letting the whole app scroll. */}
-        <ViewportTag
-          className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
-          data-testid="settings-content-viewport"
-          ref={setViewportEl}
-        >
+        {isToolsRoute ? (
           <Suspense
             fallback={
-              <SettingsSectionLoading
-                computers={pathname.endsWith("/settings/computers")}
-              />
+              <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 md:px-8 md:py-6">
+                <SettingsSectionLoading computers={false} />
+              </div>
             }
           >
             <Outlet />
           </Suspense>
-        </ViewportTag>
+        ) : (
+          /* Positioned so absolute descendants (screen-reader text) clip here instead of
+             stretching the window and letting the whole app scroll. */
+          <ViewportTag
+            className="workspace-content-viewport workspace-scrollbar relative min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6"
+            data-testid="settings-content-viewport"
+            ref={setViewportEl}
+          >
+            <Suspense
+              fallback={
+                <SettingsSectionLoading
+                  computers={pathname.endsWith("/settings/computers")}
+                />
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </ViewportTag>
+        )}
       </div>
     </div>
   );
@@ -664,29 +558,47 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
 }
 
 function SettingsLink({
+  highlighted = false,
   onKeyDown,
+  onMouseEnter,
   count,
   icon,
   label,
+  matchSubpaths,
+  secondaryLabel,
+  showBreadcrumb = false,
   statusDot,
   to,
 }: {
+  highlighted?: boolean;
   onKeyDown: KeyboardEventHandler<HTMLElement>;
+  onMouseEnter?: () => void;
   count?: number;
   icon: ReactNode;
   label: string;
+  matchSubpaths?: boolean;
+  secondaryLabel?: string;
+  showBreadcrumb?: boolean;
   statusDot?: "danger" | "warning";
   to: string;
 }) {
+  const displayLabel =
+    showBreadcrumb && secondaryLabel ? secondaryLabel : label;
   return (
     <NavLink
+      data-search-highlighted={highlighted ? "true" : undefined}
+      end={!matchSubpaths}
       onKeyDown={onKeyDown}
+      onMouseEnter={onMouseEnter}
       className={({ isActive }) =>
-        `flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:gap-2 md:px-2 md:text-sm ${
+        cn(
+          "flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:text-sm",
           isActive
-            ? "bg-app-hover font-medium text-app-ink"
-            : "text-app-muted hover:bg-app-hover hover:text-app-ink"
-        }`
+            ? "bg-app-selected font-medium text-app-ink"
+            : highlighted
+              ? "bg-app-hover font-medium text-app-ink"
+              : "text-app-muted hover:bg-app-hover hover:text-app-ink",
+        )
       }
       // Like native macOS, a mouse click leaves no focus on the link, so a
       // later modifier key press cannot paint a focus ring on it; Tab still
@@ -698,7 +610,7 @@ function SettingsLink({
       to={to}
     >
       {icon}
-      <span className="truncate">{label}</span>
+      <span className="truncate">{displayLabel}</span>
       {statusDot ? (
         <span
           aria-hidden="true"

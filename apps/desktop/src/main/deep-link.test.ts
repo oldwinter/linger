@@ -45,6 +45,14 @@ describe("deep-link parser and anti-injection security invariants", () => {
         section: "knowledge-vaults",
       },
     });
+    expect(parseDeepLinkUri("lingerx://settings/mcp")).toEqual({
+      ok: true,
+      parsed: { scheme: "lingerx", kind: "settings", section: "mcp" },
+    });
+    expect(parseDeepLinkUri("lingerx://settings/tools")).toEqual({
+      ok: true,
+      parsed: { scheme: "lingerx", kind: "settings", section: "tools" },
+    });
     expect(parseDeepLinkUri("lingerx://room/room_abc?message=msg_99")).toEqual({
       ok: true,
       parsed: {

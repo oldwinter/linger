@@ -479,12 +479,17 @@ describe("System Town Polish: Town Tokens & Zero Hardcoded Palette", () => {
 
     expect(expContainer.innerHTML).not.toMatch(HARDCODED_PALETTE_RE);
     expect(expContainer.innerHTML).not.toMatch(PULSE_OR_PING_RE);
+    expect(expContainer.innerHTML).toContain("bg-telemetry-kv");
+    expect(expContainer.innerHTML).toContain("bg-telemetry-compute");
+    expect(expContainer.innerHTML).toContain("bg-telemetry-pinned");
+    expect(expContainer.innerHTML).toContain("bg-telemetry-wired");
     expect(expContainer.innerHTML).toContain("bg-telemetry-warn");
+
+    // Switch to Cleanup tab to verify swap bar & core service CalmStatusDot tokens too.
+    fireEvent.click(within(expContainer).getByTestId("resource-tab-cleanup"));
+    expect(expContainer.innerHTML).not.toMatch(HARDCODED_PALETTE_RE);
+    expect(expContainer.innerHTML).not.toMatch(PULSE_OR_PING_RE);
     expect(expContainer.innerHTML).toContain("bg-telemetry-compressed");
-    expect(expContainer.innerHTML).toContain("var(--town-bluebell-700)");
-    expect(expContainer.innerHTML).toContain("var(--town-lavender-700)");
-    expect(expContainer.innerHTML).toContain("var(--town-lake-700)");
-    expect(expContainer.innerHTML).toContain("var(--town-acorn-700)");
     expect(
       expContainer.querySelector('[data-calm-status="online"]'),
     ).not.toBeNull();
@@ -498,6 +503,9 @@ describe("System Town Polish: Town Tokens & Zero Hardcoded Palette", () => {
     for (const filename of [
       "minimal-resource-view.tsx",
       "expert-process-tree.tsx",
+      "resource-memory-header.tsx",
+      "resource-cleanup-view.tsx",
+      "process-icon.tsx",
     ]) {
       const source = readFileSync(path.join(resourceDir, filename), "utf8");
       expect(source, filename).not.toMatch(HARDCODED_PALETTE_RE);
@@ -686,26 +694,7 @@ describe("System Town Polish: data-voice-risk Boundary Enforcement", () => {
       </MemoryRouter>,
     );
 
-    expect(
-      within(expContainer).getByTestId("expert-one-click-relief"),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(expContainer).getByTestId("expert-export-snapshot"),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(expContainer).getByRole("button", { name: /Clean Up Now/u }),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(expContainer).getByRole("button", {
-        name: /Evict Idle Residents/u,
-      }),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(expContainer).getByRole("button", { name: /Unload Idle Models/u }),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(expContainer).getByTestId("restart-service-computer-daemon"),
-    ).toHaveAttribute("data-voice-risk", "never");
+    // Resources tab row mutating controls carry data-voice-risk="never".
     expect(within(expContainer).getByTestId("terminate-901")).toHaveAttribute(
       "data-voice-risk",
       "never",
@@ -723,15 +712,54 @@ describe("System Town Polish: data-voice-risk Boundary Enforcement", () => {
     expect(cancelKillBtn).not.toHaveAttribute("data-voice-risk");
     expect(cancelKillBtn).toHaveAttribute("data-voice-close");
 
-    // Read-only controls in Expert view omit data-voice-risk
+    // Read-only topbar controls omit data-voice-risk.
     expect(
-      within(expContainer).getByTestId("expert-pause-toggle"),
+      within(expContainer).getByTestId("resource-tab-resources"),
     ).not.toHaveAttribute("data-voice-risk");
     expect(
-      within(expContainer).getByTestId("expert-filter-all"),
+      within(expContainer).getByTestId("expert-refresh"),
     ).not.toHaveAttribute("data-voice-risk");
+
+    // Overflow menu mutating items carry data-voice-risk="never", read-only omit it.
+    fireEvent.click(within(expContainer).getByTestId("expert-more-menu"));
+    expect(screen.getByTestId("expert-one-click-relief")).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(screen.getByTestId("expert-export-snapshot")).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(screen.getByTestId("expert-pause-toggle")).not.toHaveAttribute(
+      "data-voice-risk",
+    );
     expect(
-      within(expContainer).getByRole("button", { name: "Simple View" }),
+      screen.getByRole("menuitem", { name: "Simple View" }),
+    ).not.toHaveAttribute("data-voice-risk");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Cleanup tab mutating buttons carry data-voice-risk="never".
+    fireEvent.click(within(expContainer).getByTestId("resource-tab-cleanup"));
+    expect(
+      within(expContainer).getByTestId("cleanup-one-click-relief"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("cleanup-export-snapshot"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("cleanup-reap-orphans"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("cleanup-evict-residents"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("cleanup-unload-models"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("restart-service-computer-daemon"),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(expContainer).getByTestId("cleanup-open-policy"),
     ).not.toHaveAttribute("data-voice-risk");
 
     // 3. ResourceHealthCapsule popover (sole status-bar relief surface)
@@ -806,6 +834,7 @@ describe("System Town Polish: Cross-Tenant & Mode Switch State Isolation", () =>
     });
 
     // Mutate local state inside tenant-a: search query, confirmKillTarget, feedback, policyOpen
+    fireEvent.click(screen.getByTestId("expert-search-toggle"));
     const searchInput = screen.getByTestId("expert-process-search");
     fireEvent.change(searchInput, { target: { value: "chromium" } });
     expect(searchInput).toHaveValue("chromium");
@@ -813,12 +842,14 @@ describe("System Town Polish: Cross-Tenant & Mode Switch State Isolation", () =>
     fireEvent.click(screen.getByTestId("force-kill-901"));
     expect(screen.getByTestId("confirm-kill-901")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("expert-one-click-relief"));
+    fireEvent.click(screen.getByTestId("expert-more-menu"));
+    fireEvent.click(await screen.findByTestId("expert-one-click-relief"));
     await waitFor(() => {
       expect(screen.getByRole("status")).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    fireEvent.click(screen.getByTestId("expert-more-menu"));
+    fireEvent.click(await screen.findByTestId("expert-open-policy"));
     expect(screen.getByRole("dialog")).toBeInTheDocument();
 
     // Switch tenantId -> tenant-b
@@ -833,7 +864,9 @@ describe("System Town Polish: Cross-Tenant & Mode Switch State Isolation", () =>
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("expert-process-search")).toHaveValue("");
+      expect(
+        screen.queryByTestId("expert-process-search"),
+      ).not.toBeInTheDocument();
     });
     expect(screen.queryByTestId("confirm-kill-901")).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
