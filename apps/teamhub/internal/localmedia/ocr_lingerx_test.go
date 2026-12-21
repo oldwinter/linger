@@ -1,0 +1,147 @@
+package localmedia
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+var testPNGHeader = []byte{
+	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+	0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+}
+
+func TestDetectOCRImageMimeType(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		want string
+		ok   bool
+	}{
+		{name: "png", data: testPNGHeader, want: "image/png", ok: true},
+		{name: "jpeg", data: []byte{0xFF, 0xD8, 0xFF, 0xE0}, want: "image/jpeg", ok: true},
+		{name: "webp", data: []byte("RIFF\x10\x00\x00\x00WEBP"), want: "image/webp", ok: true},
+		{name: "bmp", data: []byte{'B', 'M', 0x00, 0x01}, want: "image/bmp", ok: true},
+		{name: "tiff_le", data: []byte{'I', 'I', 0x2A, 0x00}, want: "image/tiff", ok: true},
+		{name: "tiff_be", data: []byte{'M', 'M', 0x00, 0x2A}, want: "image/tiff", ok: true},
+		{name: "plain_text", data: []byte("hello world"), want: "", ok: false},
+		{name: "empty", data: nil, want: "", ok: false},
+	}
+	for _, tc := range cases {
+		got, ok := DetectOCRImageMimeType(tc.data)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("%s: got (%q, %v), want (%q, %v)", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestRunOCRSuccessAndErrors(t *testing.T) {
+	var (
+		gotAuth  string
+		gotModel string
+		gotMime  string
+		gotB64   string
+		failMode string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/local-media/ocr" {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		var payload struct {
+			ImageBase64 string `json:"image_base64"`
+			MimeType    string `json:"mime_type"`
+			Model       string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotB64 = payload.ImageBase64
+		gotMime = payload.MimeType
+		gotModel = payload.Model
+
+		switch failMode {
+		case "not_installed":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "OCR_MODEL_NOT_INSTALLED",
+					"message": "PP-OCRv6 model is not downloaded.",
+				},
+			})
+			return
+		case "busy":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "LOCAL_MEDIA_BUSY",
+					"message": "OCR worker busy.",
+				},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"text": "LingerX OCR 2026",
+			"lines": []map[string]any{
+				{
+					"text":       "LingerX OCR 2026",
+					"confidence": 0.992,
+					"box":        [][]float64{{10, 10}, {200, 10}, {200, 42}, {10, 42}},
+				},
+			},
+			"latency_ms": 184.5,
+			"provider":   "CoreMLExecutionProvider",
+			"model":      "pp-ocrv6-medium",
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewService(Config{
+		GatewayURL:   srv.URL,
+		GatewayToken: "ocr-token-123",
+	})
+	scope := OwnerScope{TenantID: "tenant_1", AgentID: "agent_1", ComputerID: "comp_1"}
+
+	res, err := svc.RunOCR(context.Background(), scope, OCRRequest{
+		ImageBytes: testPNGHeader,
+	})
+	if err != nil {
+		t.Fatalf("RunOCR failed: %v", err)
+	}
+	if gotAuth != "Bearer ocr-token-123" {
+		t.Fatalf("auth header = %q, want Bearer ocr-token-123", gotAuth)
+	}
+	if gotModel != DefaultOCRModel || gotMime != "image/png" {
+		t.Fatalf("model=%q mime=%q, want %q image/png", gotModel, gotMime, DefaultOCRModel)
+	}
+	if gotB64 != base64.StdEncoding.EncodeToString(testPNGHeader) {
+		t.Fatalf("unexpected image_base64 forwarded")
+	}
+	if res.Text != "LingerX OCR 2026" || len(res.Lines) != 1 || res.Provider != "CoreMLExecutionProvider" {
+		t.Fatalf("unexpected OCR result: %+v", res)
+	}
+
+	// Reject non-image bytes without calling gateway.
+	if _, err := svc.RunOCR(context.Background(), scope, OCRRequest{ImageBytes: []byte("not an image")}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("non-image err = %v, want ErrInvalidInput", err)
+	}
+
+	// Missing model maps to ErrNotInstalled.
+	failMode = "not_installed"
+	if _, err := svc.RunOCR(context.Background(), scope, OCRRequest{ImageBytes: testPNGHeader}); !errors.Is(err, ErrNotInstalled) {
+		t.Fatalf("not_installed err = %v, want ErrNotInstalled", err)
+	}
+
+	// Busy maps to ErrTooManyRequests.
+	failMode = "busy"
+	if _, err := svc.RunOCR(context.Background(), scope, OCRRequest{ImageBytes: testPNGHeader}); !errors.Is(err, ErrTooManyRequests) {
+		t.Fatalf("busy err = %v, want ErrTooManyRequests", err)
+	}
+}

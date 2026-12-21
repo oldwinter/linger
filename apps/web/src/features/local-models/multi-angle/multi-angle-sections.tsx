@@ -1,8 +1,8 @@
 import {
   ArrowRight01Icon,
   ArrowUpRight01Icon,
+  CpuIcon,
   EyeIcon,
-  InformationCircleIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -42,8 +42,11 @@ import type {
   LocalMultimodalStatusView,
 } from "../local-models-queries";
 import { formatGigabytes, type ModelCardGroup } from "../local-models-rules";
+import type { LocalHardwareAccelView } from "./hardware-accel-queries";
 import { localModelsMultiAngleMessages as m } from "./multi-angle.messages";
 import type { LocalModelAngle } from "./model-angle-tabs";
+import { formatOcrProviderLabel } from "./ocr-queries";
+import { OcrTesterCard } from "./ocr-tester-card";
 
 function voiceSettingsPath(tenantId: string) {
   return `/t/${tenantId}/settings/voice`;
@@ -446,6 +449,8 @@ function localizedEngineDescription(
       return t(m.engineDescMflux);
     case "mlx-video":
       return t(m.engineDescMlxVideo);
+    case "onnx-runtime":
+      return t(m.engineDescOnnxRuntime);
     default:
       return engine.description || null;
   }
@@ -469,11 +474,13 @@ function localizedUnsupportedReason(
 }
 
 function CrossPlatformEngineRow({
+  activeOnnxAccelLabel,
   canMutate,
   engine,
   onManageAction,
   pendingTargetKey,
 }: {
+  readonly activeOnnxAccelLabel?: string | null;
   readonly canMutate: boolean;
   readonly engine: LocalMultimodalEngineView;
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
@@ -482,6 +489,7 @@ function CrossPlatformEngineRow({
   const t = useT();
   const lm = localModelsMessages;
   const supported = engine.supported ?? true;
+  const isOnnx = engine.id === "onnx-runtime";
   const key = `engine:${engine.id}`;
   const pending = pendingTargetKey === key;
   const busy =
@@ -520,6 +528,19 @@ function CrossPlatformEngineRow({
                   ? t(lm.multimodalRuntimeNotInstalled)
                   : t(m.engineUnsupportedBadge)}
           </span>
+          <span className="inline-flex items-center rounded-md border border-border/70 bg-background/70 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {isOnnx
+              ? t(m.engineBadgeCrossPlatform)
+              : t(m.engineBadgeAppleSiliconMlx)}
+          </span>
+          {isOnnx && activeOnnxAccelLabel ? (
+            <span className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+              <Icon icon={CpuIcon} size={11} />
+              <span>
+                {t(m.engineBadgeOnnxAccel, { backend: activeOnnxAccelLabel })}
+              </span>
+            </span>
+          ) : null}
         </div>
 
         {canMutate && onManageAction ? (
@@ -640,6 +661,7 @@ function CrossPlatformModelRow({
   const t = useT();
   const lm = localModelsMessages;
   const supported = model.supported ?? true;
+  const isOnnx = model.engine === "onnx-runtime";
   const key = `model:${model.id}`;
   const pending = pendingTargetKey === key;
   const busy =
@@ -648,6 +670,16 @@ function CrossPlatformModelRow({
     model.installed && model.disk_bytes > 0
       ? model.disk_bytes
       : model.estimated_disk_bytes;
+  const upstreamRepos = (model.upstream_repo_id ?? "")
+    .split("+")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const jobDone = model.job?.done_bytes ?? 0;
+  const jobTotal = model.job?.total_bytes ?? 0;
+  const progressPct =
+    model.state === "downloading" && jobTotal > 0
+      ? Math.max(2, Math.min(100, Math.round((jobDone / jobTotal) * 100)))
+      : null;
 
   return (
     <li
@@ -676,6 +708,11 @@ function CrossPlatformModelRow({
                   ? t(lm.multimodalModelNotInstalled)
                   : t(m.engineUnsupportedBadge)}
             </span>
+            <span className="inline-flex items-center rounded-md border border-border/70 bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+              {isOnnx
+                ? t(m.modelBadgeCrossPlatformOnnx)
+                : t(m.modelBadgeAppleSiliconMlx)}
+            </span>
             {model.artifacts_count && model.artifacts_count > 1 ? (
               <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
                 {t(m.modelMultiArtifactBadge, { count: model.artifacts_count })}
@@ -686,15 +723,48 @@ function CrossPlatformModelRow({
             <span>{model.quantization}</span>
             <span aria-hidden>·</span>
             <span>{formatGigabytes(displayBytes, t)}</span>
-            {model.upstream_repo_id ? (
+            {upstreamRepos.length === 1 ? (
               <>
                 <span aria-hidden>·</span>
                 <span className="truncate">
-                  {t(m.modelOriginRepoLabel, { repo: model.upstream_repo_id })}
+                  {t(m.modelOriginRepoLabel, { repo: upstreamRepos[0]! })}
                 </span>
               </>
             ) : null}
           </div>
+          {upstreamRepos.length > 1 ? (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              {upstreamRepos.map((repo) => (
+                <span
+                  className="inline-flex max-w-full items-center break-all rounded-md border border-border/60 bg-muted/35 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+                  key={repo}
+                >
+                  {repo}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {progressPct !== null ? (
+            <div className="mt-2 space-y-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full rounded-full bg-foreground/75 transition-[width] duration-200"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+              <p className="text-[10px] tabular-nums text-muted-foreground">
+                {t(m.modelJobProgressLabel, {
+                  done: formatGigabytes(jobDone, t),
+                  total: formatGigabytes(jobTotal, t),
+                })}
+              </p>
+            </div>
+          ) : null}
+          {model.state === "failed" && model.error?.message ? (
+            <p className="mt-1 text-[11px] text-(--app-status-danger-text)">
+              {model.error.message}
+            </p>
+          ) : null}
         </div>
 
         {canMutate && onManageAction ? (
@@ -777,12 +847,13 @@ function CrossPlatformModelRow({
 
 /**
  * Renders cross-platform capability cards for non-unified hosts (Windows,
- * Linux, Intel macOS) as well as focused Retrieval or Image & Video tabs so
- * capability visibility never silently disappears on non-Apple-Silicon hosts.
+ * Linux, Intel macOS) as well as focused Retrieval, OCR, or Image & Video tabs
+ * so capability visibility never silently disappears on any host.
  */
 export function MultiAngleMultimodalPanel({
   actionError,
   focus,
+  hardwareAccel,
   liveStatus,
   offline,
   onManageAction,
@@ -790,7 +861,8 @@ export function MultiAngleMultimodalPanel({
   readOnly,
 }: {
   readonly actionError?: string | null;
-  readonly focus: "all" | "media" | "retrieval";
+  readonly focus: "all" | "media" | "ocr" | "retrieval";
+  readonly hardwareAccel?: LocalHardwareAccelView | null;
   readonly liveStatus?: LocalMultimodalStatusView | null;
   readonly offline: boolean;
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
@@ -798,19 +870,22 @@ export function MultiAngleMultimodalPanel({
   readonly readOnly: boolean;
 }) {
   const t = useT();
-  const modalities =
-    focus === "retrieval"
-      ? new Set(["retrieval"])
-      : focus === "media"
-        ? new Set(["image", "video"])
-        : null;
-
-  const engines = (liveStatus?.engines ?? []).filter(
-    (eng) => !modalities || modalities.has(eng.modality),
-  );
-  const models = (liveStatus?.models ?? []).filter(
-    (mdl) => !modalities || modalities.has(mdl.modality),
-  );
+  const engines = (liveStatus?.engines ?? []).filter((eng) => {
+    if (focus === "all") return true;
+    if (focus === "retrieval") {
+      return eng.modality === "retrieval" || eng.id === "onnx-runtime";
+    }
+    if (focus === "ocr") {
+      return eng.modality === "ocr" || eng.id === "onnx-runtime";
+    }
+    return eng.modality === "image" || eng.modality === "video";
+  });
+  const models = (liveStatus?.models ?? []).filter((mdl) => {
+    if (focus === "all") return true;
+    if (focus === "retrieval") return mdl.modality === "retrieval";
+    if (focus === "ocr") return mdl.modality === "ocr";
+    return mdl.modality === "image" || mdl.modality === "video";
+  });
   const canMutate = Boolean(
     liveStatus?.available &&
     liveStatus?.management_available &&
@@ -818,19 +893,27 @@ export function MultiAngleMultimodalPanel({
     !readOnly &&
     onManageAction,
   );
+  const activeOnnxAccelLabel = formatOcrProviderLabel(
+    liveStatus?.ocr?.active_provider ?? hardwareAccel?.effective_backend,
+    t,
+  );
 
   const title =
     focus === "retrieval"
       ? t(m.retrievalSectionTitle)
-      : focus === "media"
-        ? t(m.mediaSectionTitle)
-        : t(m.crossPlatformTitle);
+      : focus === "ocr"
+        ? t(m.ocrSectionTitle)
+        : focus === "media"
+          ? t(m.mediaSectionTitle)
+          : t(m.crossPlatformTitle);
   const subtitle =
     focus === "retrieval"
       ? t(m.retrievalSectionDesc)
-      : focus === "media"
-        ? t(m.mediaSectionDesc)
-        : t(m.crossPlatformDesc);
+      : focus === "ocr"
+        ? t(m.ocrSectionDesc)
+        : focus === "media"
+          ? t(m.mediaSectionDesc)
+          : t(m.crossPlatformDesc);
 
   return (
     <section
@@ -864,6 +947,7 @@ export function MultiAngleMultimodalPanel({
             >
               {engines.map((engine) => (
                 <CrossPlatformEngineRow
+                  activeOnnxAccelLabel={activeOnnxAccelLabel}
                   canMutate={canMutate}
                   engine={engine}
                   key={engine.id}
@@ -892,49 +976,53 @@ export function MultiAngleMultimodalPanel({
   );
 }
 
-export function OcrComingNextCard({
+export function OcrAnglePanel({
+  actionError,
+  computerId,
+  hardwareAccel,
+  liveStatus,
+  offline,
+  onManageAction,
   onOpenVisionModels,
+  pendingTargetKey,
+  readOnly,
+  tenantId,
 }: {
+  readonly actionError?: string | null;
+  readonly computerId: string;
+  readonly hardwareAccel?: LocalHardwareAccelView | null;
+  readonly liveStatus?: LocalMultimodalStatusView | null;
+  readonly offline: boolean;
+  readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
   readonly onOpenVisionModels: () => void;
+  readonly pendingTargetKey?: string | null;
+  readonly readOnly: boolean;
+  readonly tenantId: string;
 }) {
-  const t = useT();
   return (
-    <section
-      aria-label={t(m.ocrSectionTitle)}
-      className="mt-4 rounded-2xl border border-border bg-card px-4 py-4"
-      data-ocr-coming-next=""
-    >
-      <div className="flex flex-wrap items-center gap-2">
-        <span
-          aria-hidden
-          className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-muted/40 text-muted-foreground"
-        >
-          <Icon icon={InformationCircleIcon} size={16} />
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-medium text-foreground">
-            {t(m.ocrSectionTitle)}
-          </h2>
-          <span className="inline-flex items-center rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-            {t(m.ocrStatusComingNext)}
-          </span>
-        </div>
-      </div>
-
-      <p className="mt-3 text-sm font-medium text-foreground">
-        {t(m.ocrEmptyTitle)}
-      </p>
-      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-        {t(m.ocrEmptyBody)}
-      </p>
-
-      <div className="mt-4">
-        <Button onClick={onOpenVisionModels} size="compact" tone="secondary">
-          <Icon icon={EyeIcon} size={14} />
-          <span>{t(m.ocrOpenVisionAction)}</span>
-        </Button>
-      </div>
-    </section>
+    <div data-ocr-angle-panel="">
+      <MultiAngleMultimodalPanel
+        actionError={actionError}
+        focus="ocr"
+        hardwareAccel={hardwareAccel}
+        liveStatus={liveStatus}
+        offline={offline}
+        onManageAction={onManageAction}
+        pendingTargetKey={pendingTargetKey}
+        readOnly={readOnly}
+      />
+      <OcrTesterCard
+        computerId={computerId}
+        hardwareAccel={hardwareAccel}
+        liveStatus={liveStatus}
+        offline={offline}
+        onManageAction={onManageAction}
+        onOpenVisionModels={onOpenVisionModels}
+        pendingTargetKey={pendingTargetKey}
+        readOnly={readOnly}
+        tenantId={tenantId}
+      />
+    </div>
   );
 }
 

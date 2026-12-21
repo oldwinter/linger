@@ -94,6 +94,7 @@ type LocalMediaOptions struct {
 	Arbiter             *multimodal.MemoryArbiter
 	MFlux               *multimodal.MFluxAdapter
 	WanVideo            *multimodal.WanVideoAdapter
+	ONNX                *multimodal.ONNXAdapter
 	Manager             *multimodal.Manager
 	ExtraPathDirs       []string
 	StateDirectory      string
@@ -119,6 +120,7 @@ type LocalMediaService struct {
 	arbiter             *multimodal.MemoryArbiter
 	mflux               *multimodal.MFluxAdapter
 	wanVideo            *multimodal.WanVideoAdapter
+	onnx                *multimodal.ONNXAdapter
 	manager             *multimodal.Manager
 	omlxRunningProbe    func() bool
 	onOMLXControl       func(ctx context.Context, action string) error
@@ -220,6 +222,19 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			return nil, err
 		}
 	}
+	onnxAdapter := opts.ONNX
+	if onnxAdapter == nil {
+		var err error
+		onnxAdapter, err = multimodal.NewONNXAdapter(multimodal.ONNXConfig{
+			StateDirectory: opts.StateDirectory,
+			BaseDirectory:  modelBaseDir,
+			ToolsDirectory: opts.ToolsDirectory,
+			ExtraPathDirs:  extraPathDirs,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
 	if listenAddr == "" {
 		listenAddr = strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_GATEWAY_ADDR"))
@@ -259,6 +274,7 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		arbiter:             arbiter,
 		mflux:               mflux,
 		wanVideo:            wanVideo,
+		onnx:                onnxAdapter,
 		manager:             manager,
 		omlxRunningProbe:    opts.OMLXRunningProbe,
 		onOMLXControl:       opts.OnOMLXControl,
@@ -380,7 +396,45 @@ func (s *LocalMediaService) Start() error {
 			slog.Warn("local_media.gateway_stopped", "error", serveErr)
 		}
 	}()
+	s.SyncONNXRetrievalFallback()
 	return nil
+}
+
+// SyncONNXRetrievalFallback reconciles the cross-platform ONNX retrieval
+// fallback descriptor at <stateDir>/local-models/omlx-runtime.json whenever
+// oMLX is not active and ONNX embedding or reranking weights are installed.
+func (s *LocalMediaService) SyncONNXRetrievalFallback() {
+	if s == nil || s.onnx == nil || strings.TrimSpace(s.stateDirectory) == "" {
+		return
+	}
+	s.mu.Lock()
+	omlxProbe := s.omlxRunningProbe
+	s.mu.Unlock()
+	omlxActive := omlxProbe != nil && omlxProbe()
+	localModelsStateDir := filepath.Join(filepath.Clean(s.stateDirectory), "local-models")
+
+	st := s.onnx.Status()
+	hasRetrievalWeights := st.Installed && (st.EmbeddingInstalled || st.RerankInstalled)
+	var baseURL, token string
+	if !omlxActive && hasRetrievalWeights {
+		var err error
+		baseURL, token, err = s.onnx.StartRetrievalProxy()
+		if err != nil {
+			slog.Warn("local_media.onnx_retrieval_proxy_start_failed", "error", err)
+			return
+		}
+	}
+	if _, err := localmodels.SyncONNXRetrievalFallbackDescriptor(localmodels.ONNXRetrievalFallbackOptions{
+		StateDirectory: localModelsStateDir,
+		BaseURL:        baseURL,
+		APIKey:         token,
+		EmbeddingModel: st.EmbeddingModel,
+		RerankModel:    st.RerankModel,
+		OMLXActive:     omlxActive,
+		Now:            s.now,
+	}); err != nil {
+		slog.Warn("local_media.onnx_retrieval_descriptor_sync_failed", "error", err)
+	}
 }
 
 // GatewayURL returns the active loopback base URL, or empty if not started.
@@ -414,6 +468,7 @@ func (s *LocalMediaService) SetOMLXController(
 	s.omlxRunningProbe = runningProbe
 	s.onOMLXControl = controlFn
 	s.mu.Unlock()
+	s.SyncONNXRetrievalFallback()
 }
 
 // StatusPayload returns a lightweight JSON-friendly summary of local media
@@ -464,10 +519,19 @@ func (s *LocalMediaService) SetHardwareAccelWithSeq(enabled bool, seq int64) (mu
 	if s == nil {
 		return multimodal.SetHardwareAccelWithSeq("", enabled, seq)
 	}
+	var (
+		status multimodal.HardwareAccelStatus
+		err    error
+	)
 	if s.manager != nil {
-		return s.manager.SetHardwareAccelWithSeq(enabled, seq)
+		status, err = s.manager.SetHardwareAccelWithSeq(enabled, seq)
+	} else {
+		status, err = multimodal.SetHardwareAccelWithSeq(s.stateDirectory, enabled, seq)
 	}
-	return multimodal.SetHardwareAccelWithSeq(s.stateDirectory, enabled, seq)
+	if err == nil && s.onnx != nil {
+		s.onnx.ReloadHardwareAccel(status.Enabled)
+	}
+	return status, err
 }
 
 // StatusPayloadContext returns the live local multimodal status payload using ctx.
@@ -488,6 +552,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	}
 	mf := s.mflux.Status()
 	wv := s.wanVideo.Status()
+	ox := s.onnx.Status()
 	arb := s.arbiter.Status()
 	payload := map[string]any{
 		"available":            true,
@@ -504,6 +569,15 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		"management_available": false,
 		"platform_supported":   runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows",
 		"hardware_accel":       s.HardwareAccelStatus(),
+		"onnx":                 ox,
+		"ocr": map[string]any{
+			"installed":       ox.Installed && ox.OCRInstalled,
+			"engine_ready":    ox.Installed,
+			"model_installed": ox.OCRInstalled,
+			"running":         ox.Running,
+			"active_provider": ox.ActiveProvider,
+			"model":           ox.OCRModel,
+		},
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,
@@ -516,14 +590,14 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	}
 	if precomputed != nil {
 		mgrStatus := *precomputed
-		s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running)
+		s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
 		payload["management_available"] = true
 		payload["platform_supported"] = mgrStatus.Platform.Supported
 		payload["managed_engines"] = mgrStatus.Engines
 		payload["managed_models"] = mgrStatus.Models
 	} else if s.manager != nil {
 		if mgrStatus, err := s.manager.Status(ctx); err == nil {
-			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running)
+			s.overlayLiveEngineStates(&mgrStatus, mf.Running, wv.Running, ox.Running)
 			payload["management_available"] = true
 			payload["platform_supported"] = mgrStatus.Platform.Supported
 			payload["managed_engines"] = mgrStatus.Engines
@@ -539,6 +613,7 @@ func (s *LocalMediaService) overlayLiveEngineStates(
 	status *multimodal.ManagerStatus,
 	mfluxRunning bool,
 	wanRunning bool,
+	onnxRunning bool,
 ) {
 	if status == nil {
 		return
@@ -558,6 +633,8 @@ func (s *LocalMediaService) overlayLiveEngineStates(
 			status.Engines[i].Running = mfluxRunning
 		case "mlx-video":
 			status.Engines[i].Running = wanRunning
+		case multimodal.ONNXEngineID:
+			status.Engines[i].Running = onnxRunning
 		}
 	}
 }
@@ -607,9 +684,58 @@ func (s *LocalMediaService) Manage(ctx context.Context, rawPayload json.RawMessa
 	if err != nil {
 		return nil, err
 	}
+	s.SyncONNXRetrievalFallback()
 	return map[string]any{
 		"accepted": true,
 		"status":   s.statusPayloadWithManagerStatus(ctx, &mgrStatus),
+	}, nil
+}
+
+// OCR executes local PP-OCRv6 inference from a JSON control payload
+// (`{image_base64, mime_type?, model?}`).
+func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage) (map[string]any, error) {
+	if s == nil || s.onnx == nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "OCR_UNAVAILABLE",
+			Message: "Local OCR runtime is not configured on this computer.",
+		}
+	}
+	var body struct {
+		ImageBase64 string `json:"image_base64"`
+		MimeType    string `json:"mime_type,omitempty"`
+		Model       string `json:"model,omitempty"`
+	}
+	if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &body) != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_INPUT",
+			Message: "Invalid local OCR request payload.",
+		}
+	}
+	imgBytes, err := decodeBase64OCRImage(body.ImageBase64)
+	if err != nil {
+		return nil, &multimodal.ManagerActionError{
+			Code:    "INVALID_INPUT",
+			Message: err.Error(),
+		}
+	}
+	res, err := s.onnx.OCR(ctx, multimodal.OCRRequest{
+		ImageBytes: imgBytes,
+		MimeType:   strings.TrimSpace(body.MimeType),
+		Model:      strings.TrimSpace(body.Model),
+	})
+	if err != nil {
+		_, code := classifyLocalMediaError(err)
+		return nil, &multimodal.ManagerActionError{
+			Code:    code,
+			Message: err.Error(),
+		}
+	}
+	return map[string]any{
+		"text":       res.Text,
+		"lines":      res.Lines,
+		"latency_ms": res.LatencyMs,
+		"provider":   res.Provider,
+		"model":      res.Model,
 	}, nil
 }
 
@@ -653,6 +779,11 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if s.onnx != nil {
+		if err := s.onnx.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.manager != nil {
 		if err := s.manager.Close(ctx); err != nil {
 			errs = append(errs, err)
@@ -681,6 +812,7 @@ func (s *LocalMediaService) Handler() http.Handler {
 	mux.HandleFunc("/v1/local-media/status", s.handleModels)
 	mux.HandleFunc("/v1/local-media/images/generations", s.handleGenerateImage)
 	mux.HandleFunc("/v1/local-media/videos/generations", s.handleGenerateVideo)
+	mux.HandleFunc("/v1/local-media/ocr", s.handleOCR)
 	mux.HandleFunc("/v1/local-media/jobs/", s.handleJob)
 	mux.HandleFunc("/v1/local-media/artifacts/", s.handleArtifact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -789,6 +921,138 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 	})
 
 	writeLocalMediaJSON(w, http.StatusOK, record)
+}
+
+func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST for local OCR.")
+		return
+	}
+	if s == nil || s.onnx == nil {
+		writeLocalMediaError(w, http.StatusServiceUnavailable, "OCR_UNAVAILABLE", "Local OCR service is unavailable.")
+		return
+	}
+	req, err := parseOCRHTTPRequest(w, r)
+	if err != nil {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+	res, err := s.onnx.OCR(r.Context(), req)
+	if err != nil {
+		status, code := classifyLocalMediaError(err)
+		writeLocalMediaError(w, status, code, err.Error())
+		return
+	}
+	writeLocalMediaJSON(w, http.StatusOK, res)
+}
+
+func decodeBase64OCRImage(raw string) ([]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("image_base64 is required")
+	}
+	if strings.HasPrefix(trimmed, "data:") {
+		if idx := strings.IndexByte(trimmed, ','); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[idx+1:])
+		}
+	}
+	if base64.StdEncoding.DecodedLen(len(trimmed)) > multimodal.MaxOCRImageBytes+4 {
+		return nil, fmt.Errorf("image exceeds %d byte limit", multimodal.MaxOCRImageBytes)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, errors.New("image_base64 must be valid standard base64")
+	}
+	if len(decoded) == 0 || len(decoded) > multimodal.MaxOCRImageBytes {
+		return nil, fmt.Errorf("image must be between 1 and %d bytes", multimodal.MaxOCRImageBytes)
+	}
+	return decoded, nil
+}
+
+func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCRRequest, error) {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	switch {
+	case ct == "multipart/form-data":
+		r.Body = http.MaxBytesReader(w, r.Body, localMediaMaxMultipartBytes)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			return multimodal.OCRRequest{}, errors.New("invalid multipart OCR request")
+		}
+		var req multimodal.OCRRequest
+		partCount := 0
+		for {
+			part, nextErr := mr.NextPart()
+			if errors.Is(nextErr, io.EOF) {
+				break
+			}
+			if nextErr != nil {
+				return multimodal.OCRRequest{}, errors.New("invalid multipart OCR request")
+			}
+			partCount++
+			if partCount > localMediaMaxMultipartParts {
+				_ = part.Close()
+				return multimodal.OCRRequest{}, errors.New("multipart request contains too many parts")
+			}
+			name := part.FormName()
+			if name == "image" || name == "file" {
+				raw, readErr := io.ReadAll(io.LimitReader(part, multimodal.MaxOCRImageBytes+1))
+				_ = part.Close()
+				if readErr != nil || len(raw) > multimodal.MaxOCRImageBytes {
+					return multimodal.OCRRequest{}, errors.New("OCR image exceeds 12 MiB limit")
+				}
+				req.ImageBytes = raw
+				continue
+			}
+			valBytes, readErr := io.ReadAll(io.LimitReader(part, 1024))
+			_ = part.Close()
+			if readErr != nil {
+				return multimodal.OCRRequest{}, errors.New("failed to read multipart field")
+			}
+			if name == "model" {
+				req.Model = strings.TrimSpace(string(valBytes))
+			} else if name == "mime_type" {
+				req.MimeType = strings.TrimSpace(string(valBytes))
+			}
+		}
+		if len(req.ImageBytes) == 0 {
+			return multimodal.OCRRequest{}, errors.New("image file part is required")
+		}
+		return req, nil
+	case strings.HasPrefix(ct, "image/") || ct == "application/octet-stream":
+		raw, err := io.ReadAll(io.LimitReader(r.Body, multimodal.MaxOCRImageBytes+1))
+		if err != nil {
+			return multimodal.OCRRequest{}, errors.New("failed to read image body")
+		}
+		if len(raw) == 0 || len(raw) > multimodal.MaxOCRImageBytes {
+			return multimodal.OCRRequest{}, errors.New("OCR image exceeds 12 MiB limit")
+		}
+		return multimodal.OCRRequest{ImageBytes: raw, MimeType: ct}, nil
+	default:
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, localMediaMaxJSONBodyBytes+1))
+		if err != nil {
+			return multimodal.OCRRequest{}, errors.New("failed to read JSON request body")
+		}
+		if len(rawBody) > localMediaMaxJSONBodyBytes {
+			return multimodal.OCRRequest{}, errors.New("JSON request body exceeds size limit")
+		}
+		var body struct {
+			ImageBase64 string `json:"image_base64"`
+			MimeType    string `json:"mime_type,omitempty"`
+			Model       string `json:"model,omitempty"`
+		}
+		if err := json.Unmarshal(rawBody, &body); err != nil {
+			return multimodal.OCRRequest{}, errors.New("invalid JSON request body")
+		}
+		imgBytes, err := decodeBase64OCRImage(body.ImageBase64)
+		if err != nil {
+			return multimodal.OCRRequest{}, err
+		}
+		return multimodal.OCRRequest{
+			ImageBytes: imgBytes,
+			MimeType:   strings.TrimSpace(body.MimeType),
+			Model:      strings.TrimSpace(body.Model),
+		}, nil
+	}
 }
 
 type localMediaVideoGenerateBody struct {
@@ -1274,10 +1538,13 @@ func classifyLocalMediaError(err error) (int, string) {
 		errors.Is(err, multimodal.ErrInvalidImageRequest),
 		errors.Is(err, multimodal.ErrUnknownVideoPreset),
 		errors.Is(err, multimodal.ErrInvalidVideoRequest),
+		errors.Is(err, multimodal.ErrInvalidOCRRequest),
 		errors.Is(err, multimodal.ErrInvalidLeaseRequest):
 		return http.StatusBadRequest, "INVALID_INPUT"
 	case errors.Is(err, multimodal.ErrMFluxNotInstalled),
-		errors.Is(err, multimodal.ErrWanVideoNotInstalled):
+		errors.Is(err, multimodal.ErrWanVideoNotInstalled),
+		errors.Is(err, multimodal.ErrONNXNotInstalled),
+		errors.Is(err, multimodal.ErrONNXModelNotInstalled):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
 	case errors.Is(err, multimodal.ErrExceedsMemoryBudget),
 		errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):

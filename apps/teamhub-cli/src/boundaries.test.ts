@@ -17,6 +17,7 @@ const RAW_REQUEST_ALLOWLIST = new Set([
   "file-backend.ts",
   "file-executor.ts",
   "message-send-executor.ts",
+  "ocr-commands.ts",
 ]);
 
 // Knowledge CLI schemas share the Memory evidence-ID pattern and read-only

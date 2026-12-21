@@ -23,6 +23,11 @@ import {
   isInProcessDocumentSource,
   resolveDocumentSourceKind,
 } from "./document-source-kind.js";
+import {
+  detectRasterImageMime,
+  isLocalOcrFallbackConfigured,
+  recognizeImageViaLocalOcr,
+} from "./local-ocr-fallback.js";
 
 export { isInProcessDocumentSource, resolveDocumentSourceKind };
 
@@ -117,8 +122,19 @@ export async function normalizeDocumentContent(
     case "plain":
       markdown = decodeUtf8Text(input.source);
       break;
-    default:
+    default: {
+      const rasterMime = detectRasterImageMime(input.source);
+      if (rasterMime && isLocalOcrFallbackConfigured()) {
+        const ocrText = await recognizeImageViaLocalOcr(input.source, {
+          mimeType: rasterMime,
+        });
+        if (ocrText) {
+          markdown = ocrText;
+          break;
+        }
+      }
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_UNSUPPORTED");
+    }
   }
   return canonicalizeMarkdown(markdown, maxOutputBytes);
 }

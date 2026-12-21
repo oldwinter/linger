@@ -1339,6 +1339,29 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/ocr": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run on-device local OCR (PP-OCRv6) against an uploaded image on an owned Local Computer.
+     * @description Only the Computer owner may invoke live local OCR testing on their online Local Computer. Accepts a base64-encoded PNG, JPEG, WebP, BMP, or TIFF image (up to 2.5 MiB raw) and runs offline ONNX Runtime inference on the Local Computer with zero outbound model traffic.
+     */
+    post: operations["runLocalComputerOcr"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
     parameters: {
       query?: never;
@@ -14021,6 +14044,15 @@ export interface components {
       attached: boolean;
       active_model?: string;
     };
+    /** @description Live local ONNX Runtime and PP-OCRv6 OCR status. */
+    LocalMultimodalOcrStatus: {
+      installed: boolean;
+      engine_ready: boolean;
+      model_installed: boolean;
+      running: boolean;
+      active_provider?: string;
+      model?: string;
+    };
     /** @description Live unified-memory MemoryArbiter status reported by an online Local Computer. */
     LocalMultimodalArbiterStatus: {
       /** Format: int64 */
@@ -14064,10 +14096,10 @@ export interface components {
     /** @description Managed or externally detected non-LLM local inference engine (oMLX, mflux, mlx-video). */
     LocalMultimodalEngineView: {
       /** @enum {string} */
-      id: "omlx" | "mflux" | "mlx-video";
+      id: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
       name: string;
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video";
+      modality: "retrieval" | "image" | "video" | "ocr" | "onnx";
       /** @enum {string} */
       state: "absent" | "installing" | "installed" | "uninstalling" | "failed";
       /** @enum {string} */
@@ -14091,9 +14123,9 @@ export interface components {
       id: string;
       name: string;
       /** @enum {string} */
-      engine: "omlx" | "mflux" | "mlx-video";
+      engine: "omlx" | "mflux" | "mlx-video" | "onnx-runtime";
       /** @enum {string} */
-      modality: "retrieval" | "image" | "video";
+      modality: "retrieval" | "image" | "video" | "ocr";
       role: string;
       license: string;
       quantization: string;
@@ -14133,6 +14165,7 @@ export interface components {
       platform_supported?: boolean;
       image?: components["schemas"]["LocalMultimodalImageStatus"];
       video?: components["schemas"]["LocalMultimodalVideoStatus"];
+      ocr?: components["schemas"]["LocalMultimodalOcrStatus"];
       arbiter?: components["schemas"]["LocalMultimodalArbiterStatus"];
       engines?: components["schemas"]["LocalMultimodalEngineView"][];
       models?: components["schemas"]["LocalMultimodalModelView"][];
@@ -14156,6 +14189,28 @@ export interface components {
     LocalMultimodalActionResponse: {
       accepted: boolean;
       status: components["schemas"]["LocalMultimodalStatusView"];
+    };
+    /** @description Base64-encoded image submitted for on-device local OCR recognition. */
+    LocalOcrRequest: {
+      /** @description Base64-encoded PNG, JPEG, WebP, BMP, or TIFF image bytes (up to 2.5 MiB raw). */
+      image_base64: string;
+      mime_type?: string;
+      model?: string;
+    };
+    /** @description One recognized text line from on-device PP-OCRv6 inference. */
+    LocalOcrLine: {
+      text: string;
+      confidence: number;
+      /** @description Four corner [x, y] pixel coordinates ordered clockwise around the text region. */
+      box: number[][];
+    };
+    /** @description Local PP-OCRv6 text recognition result produced on an owned Local Computer. */
+    LocalOcrResponse: {
+      text: string;
+      lines: components["schemas"]["LocalOcrLine"][];
+      latency_ms: number;
+      provider: string;
+      model: string;
     };
     /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
     LocalHardwareAccelView: {
@@ -31224,6 +31279,41 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  runLocalComputerOcr: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalOcrRequest"];
+      };
+    };
+    responses: {
+      /** @description Recognized text lines, confidence scores, bounding polygons, latency, and active ONNX provider. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalOcrResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

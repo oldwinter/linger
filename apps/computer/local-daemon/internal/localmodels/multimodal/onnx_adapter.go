@@ -1,0 +1,1138 @@
+package multimodal
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	localmodelsmultimodal "github.com/simplexai-labs/linger/localmodels-multimodal"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+const (
+	// ONNXEngineID is the managed engine ID for cross-platform ONNX Runtime.
+	ONNXEngineID = "onnx-runtime"
+	// ONNXLauncherName is the verified launcher marker written into the managed venv.
+	ONNXLauncherName = "linger-onnx-server"
+
+	// ONNXModelEmbeddingID is the cross-platform Qwen3-Embedding-0.6B ONNX model ID.
+	ONNXModelEmbeddingID = "qwen3-embedding-0.6b-onnx"
+	// ONNXModelRerankerID is the cross-platform Qwen3-Reranker-0.6B ONNX model ID.
+	ONNXModelRerankerID = "qwen3-reranker-0.6b-onnx"
+	// ONNXModelOCRID is the cross-platform PP-OCRv6 medium (det + rec) model ID.
+	ONNXModelOCRID = "pp-ocrv6-medium"
+
+	onnxModelEmbeddingDirName = "Qwen3-Embedding-0.6B-ONNX"
+	onnxModelRerankerDirName  = "Qwen3-Reranker-0.6B-ONNX"
+	onnxModelOCRDirName       = "PP-OCRv6-medium-ONNX"
+
+	onnxAuthTokenEnvKey = "LINGER_ONNX_AUTH_TOKEN" //nolint:gosec // G101: environment variable name, not a credential
+
+	// MaxOCRImageBytes caps raw input image bytes accepted by the local OCR service (12 MiB).
+	MaxOCRImageBytes = 12 << 20
+	// MaxONNXProxyBodyBytes caps retrieval proxy JSON bodies (4 MiB).
+	MaxONNXProxyBodyBytes = 4 << 20
+	// MaxONNXResponseBytes caps JSON responses read back from the loopback ONNX server (8 MiB).
+	MaxONNXResponseBytes = 8 << 20
+
+	// DefaultONNXIdleTTL is the idle lifetime after which onnx_server.py exits
+	// to release RAM while keeping the Go loopback retrieval proxy alive.
+	DefaultONNXIdleTTL = 5 * time.Minute
+	// DefaultONNXStartupTimeout bounds waiting for onnx_server.py to emit its ready line.
+	DefaultONNXStartupTimeout = 30 * time.Second
+	// DefaultONNXRequestTimeout bounds a single ONNX embedding/rerank/OCR call.
+	DefaultONNXRequestTimeout = 60 * time.Second
+	// DefaultONNXGracefulStopTimeout bounds graceful shutdown before SIGKILL.
+	DefaultONNXGracefulStopTimeout = 5 * time.Second
+
+	// ONNXInstallHint guides users when onnx-runtime is not installed locally.
+	ONNXInstallHint = "Install ONNX Runtime in Settings > Models > Local model to enable cross-platform embeddings, reranking, and PP-OCRv6 local OCR."
+)
+
+var (
+	// ErrONNXNotInstalled reports that the managed onnx-runtime engine is not installed.
+	ErrONNXNotInstalled = errors.New("onnx-runtime engine is not installed")
+	// ErrONNXModelNotInstalled reports that the requested ONNX model weights are absent or incomplete.
+	ErrONNXModelNotInstalled = errors.New("required local ONNX model weights are not installed")
+	// ErrInvalidOCRRequest reports invalid or unsupported OCR input bytes.
+	ErrInvalidOCRRequest = errors.New("invalid local OCR request")
+	// ErrONNXServerFailed reports a loopback ONNX server launch or inference failure.
+	ErrONNXServerFailed = errors.New("local ONNX inference server failed")
+)
+
+// ONNXConfig configures an ONNXAdapter managing the loopback onnx_server.py worker.
+type ONNXConfig struct {
+	StateDirectory      string
+	BaseDirectory       string
+	ToolsDirectory      string
+	PythonPath          string
+	ModuleDirectory     string
+	ExtraPathDirs       []string
+	IdleTTL             time.Duration
+	StartupTimeout      time.Duration
+	RequestTimeout      time.Duration
+	GracefulStopTimeout time.Duration
+	HTTPClient          *http.Client
+	Now                 func() time.Time
+}
+
+// ONNXStatus summarizes live ONNX Runtime engine, model, and hardware provider state.
+type ONNXStatus struct {
+	Installed            bool   `json:"installed"`
+	InstallHint          string `json:"install_hint,omitempty"`
+	Running              bool   `json:"running"`
+	ActiveProvider       string `json:"active_provider,omitempty"`
+	HardwareAccelEnabled bool   `json:"hardware_accel_enabled"`
+	OCRInstalled         bool   `json:"ocr_installed"`
+	EmbeddingInstalled   bool   `json:"embedding_installed"`
+	RerankInstalled      bool   `json:"rerank_installed"`
+	OCRModel             string `json:"ocr_model,omitempty"`
+	EmbeddingModel       string `json:"embedding_model,omitempty"`
+	RerankModel          string `json:"rerank_model,omitempty"`
+	RetrievalProxyURL    string `json:"retrieval_proxy_url,omitempty"`
+}
+
+// OCRRequest holds validated raw image bytes for local PP-OCRv6 recognition.
+type OCRRequest struct {
+	ImageBytes []byte
+	MimeType   string
+	Model      string
+}
+
+// OCRLine holds one recognized text line, its confidence score, and polygon box.
+type OCRLine struct {
+	Text       string  `json:"text"`
+	Confidence float64 `json:"confidence"`
+	Box        [][]int `json:"box"`
+}
+
+// OCRResult holds recognized text, per-line detections, latency, provider, and model ID.
+type OCRResult struct {
+	Text      string    `json:"text"`
+	Lines     []OCRLine `json:"lines"`
+	LatencyMs int64     `json:"latency_ms"`
+	Provider  string    `json:"provider"`
+	Model     string    `json:"model"`
+}
+
+// ONNXAdapter manages the isolated loopback onnx_server.py worker with lazy
+// start, idle reclamation, per-process Bearer auth, offline inference isolation,
+// hardware acceleration hot-reload, and an authenticated loopback retrieval
+// proxy for zero-modification Memory/Wiki fallback when oMLX is absent.
+type ONNXAdapter struct {
+	cfg                 ONNXConfig
+	stateDir            string
+	baseDir             string
+	toolsDir            string
+	modelsRoot          string
+	extraPathDirs       []string
+	idleTTL             time.Duration
+	startupTimeout      time.Duration
+	requestTimeout      time.Duration
+	gracefulStopTimeout time.Duration
+	client              *http.Client
+	now                 func() time.Time
+
+	extractOnce        sync.Once
+	extractedModuleDir string
+	extractErr         error
+
+	launchMu sync.Mutex
+	mu       sync.Mutex
+	closed   bool
+
+	// Managed Python onnx_server.py child state.
+	cmd             *exec.Cmd
+	exited          chan struct{}
+	serverURL       string
+	serverToken     string
+	activeProvider  string
+	runningAccel    bool
+	hasRunningAccel bool
+	inFlight        int
+	idleTimer       *time.Timer
+
+	// Stable authenticated loopback proxy for LocalRetrievalClient (/v1/embeddings, /v1/rerank).
+	proxyListener net.Listener
+	proxyServer   *http.Server
+	proxyURL      string
+	proxyToken    string
+}
+
+// NewONNXAdapter constructs an ONNXAdapter rooted under cfg.StateDirectory.
+func NewONNXAdapter(cfg ONNXConfig) (*ONNXAdapter, error) {
+	cleanState := strings.TrimSpace(cfg.StateDirectory)
+	if cleanState != "" {
+		cleanState = filepath.Clean(cleanState)
+	}
+	baseDir := strings.TrimSpace(cfg.BaseDirectory)
+	if baseDir == "" && cleanState != "" {
+		baseDir = filepath.Join(cleanState, "local-models", "models")
+	} else if baseDir != "" {
+		baseDir = filepath.Clean(baseDir)
+	}
+	toolsDir := strings.TrimSpace(cfg.ToolsDirectory)
+	if toolsDir == "" && cleanState != "" {
+		toolsDir = filepath.Join(cleanState, "local-models", "tools")
+	} else if toolsDir != "" {
+		toolsDir = filepath.Clean(toolsDir)
+	}
+	modelsRoot := ""
+	if baseDir != "" {
+		modelsRoot = filepath.Join(baseDir, "multimodal", ONNXEngineID)
+	}
+
+	idleTTL := cfg.IdleTTL
+	if idleTTL <= 0 {
+		idleTTL = DefaultONNXIdleTTL
+	}
+	startupTimeout := cfg.StartupTimeout
+	if startupTimeout <= 0 {
+		startupTimeout = DefaultONNXStartupTimeout
+	}
+	requestTimeout := cfg.RequestTimeout
+	if requestTimeout <= 0 {
+		requestTimeout = DefaultONNXRequestTimeout
+	}
+	gracefulStop := cfg.GracefulStopTimeout
+	if gracefulStop <= 0 {
+		gracefulStop = DefaultONNXGracefulStopTimeout
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	return &ONNXAdapter{
+		cfg:                 cfg,
+		stateDir:            cleanState,
+		baseDir:             baseDir,
+		toolsDir:            toolsDir,
+		modelsRoot:          modelsRoot,
+		extraPathDirs:       dedupeCleanDirs(append(slices.Clone(cfg.ExtraPathDirs), DefaultUserBinDirs()...)),
+		idleTTL:             idleTTL,
+		startupTimeout:      startupTimeout,
+		requestTimeout:      requestTimeout,
+		gracefulStopTimeout: gracefulStop,
+		client:              wrapLoopbackHTTPClient(cfg.HTTPClient, requestTimeout),
+		now:                 nowFn,
+	}, nil
+}
+
+// Installed reports whether the managed onnx-runtime Python environment (or an
+// explicit test PythonPath override) is present and ready.
+func (a *ONNXAdapter) Installed() bool {
+	if a == nil {
+		return false
+	}
+	_, ok := a.resolveVenvPython()
+	return ok
+}
+
+// Running reports whether the managed onnx_server.py child process is currently alive.
+func (a *ONNXAdapter) Running() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cmd != nil && a.serverURL != ""
+}
+
+// ModelInstalled verifies that local weights for modelID exist on disk, contain
+// no symlinks or leftover .part files, pass manifest validation when present,
+// and contain at least one non-empty weight file.
+func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
+	if a == nil || a.modelsRoot == "" {
+		return false
+	}
+	dirName := onnxModelDirName(modelID)
+	if dirName == "" {
+		return false
+	}
+	candidate := filepath.Join(a.modelsRoot, dirName)
+	if !verifyLocalModelWeightsDir(a.baseDir, candidate) {
+		return false
+	}
+	if modelID == ONNXModelOCRID {
+		// Composite PP-OCRv6 pack must have both det and rec ONNX weights + rec vocab.
+		for _, rel := range []string{
+			filepath.Join("det", "inference.onnx"),
+			filepath.Join("rec", "inference.onnx"),
+			filepath.Join("rec", "inference.yml"),
+		} {
+			full := filepath.Join(candidate, rel)
+			if ensureNoSymlinkPath(a.baseDir, full) != nil {
+				return false
+			}
+			info, err := os.Lstat(full)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func onnxModelDirName(modelID string) string {
+	switch strings.TrimSpace(modelID) {
+	case ONNXModelEmbeddingID:
+		return onnxModelEmbeddingDirName
+	case ONNXModelRerankerID:
+		return onnxModelRerankerDirName
+	case ONNXModelOCRID:
+		return onnxModelOCRDirName
+	default:
+		return ""
+	}
+}
+
+// Status returns a live summary of ONNX Runtime, installed models, active EP,
+// and retrieval proxy availability without spawning Python.
+func (a *ONNXAdapter) Status() ONNXStatus {
+	if a == nil {
+		return ONNXStatus{
+			Installed:   false,
+			InstallHint: ONNXInstallHint,
+		}
+	}
+	installed := a.Installed()
+	ocrOK := a.ModelInstalled(ONNXModelOCRID)
+	embOK := a.ModelInstalled(ONNXModelEmbeddingID)
+	rerankOK := a.ModelInstalled(ONNXModelRerankerID)
+	accel := GetHardwareAccel(a.stateDir)
+
+	a.mu.Lock()
+	running := a.cmd != nil && a.serverURL != ""
+	provider := a.activeProvider
+	proxyURL := a.proxyURL
+	a.mu.Unlock()
+
+	st := ONNXStatus{
+		Installed:            installed,
+		Running:              running,
+		ActiveProvider:       provider,
+		HardwareAccelEnabled: accel.Enabled,
+		OCRInstalled:         ocrOK,
+		EmbeddingInstalled:   embOK,
+		RerankInstalled:      rerankOK,
+		RetrievalProxyURL:    proxyURL,
+	}
+	if !installed {
+		st.InstallHint = ONNXInstallHint
+	}
+	if ocrOK {
+		st.OCRModel = ONNXModelOCRID
+	}
+	if embOK {
+		st.EmbeddingModel = ONNXModelEmbeddingID
+	}
+	if rerankOK {
+		st.RerankModel = ONNXModelRerankerID
+	}
+	return st
+}
+
+// StartRetrievalProxy starts the stable loopback HTTP proxy serving
+// /v1/embeddings and /v1/rerank with Bearer token auth, lazily starting and
+// idle-reclaiming onnx_server.py behind the scenes. Safe to call multiple times.
+func (a *ONNXAdapter) StartRetrievalProxy() (baseURL, token string, err error) {
+	if a == nil {
+		return "", "", errors.New("onnx adapter is nil")
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return "", "", errors.New("onnx adapter is closed")
+	}
+	if a.proxyListener != nil && a.proxyURL != "" && a.proxyToken != "" {
+		u, tok := a.proxyURL, a.proxyToken
+		a.mu.Unlock()
+		return u, tok, nil
+	}
+	a.mu.Unlock()
+
+	tok, err := randomONNXToken(32)
+	if err != nil {
+		return "", "", fmt.Errorf("generate onnx retrieval proxy token: %w", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", "", fmt.Errorf("listen onnx retrieval proxy: %w", err)
+	}
+	url := "http://" + ln.Addr().String()
+	srv := &http.Server{
+		Handler:           a.retrievalProxyHandler(tok),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		_ = ln.Close()
+		return "", "", errors.New("onnx adapter is closed")
+	}
+	if a.proxyListener != nil && a.proxyURL != "" && a.proxyToken != "" {
+		u, existingTok := a.proxyURL, a.proxyToken
+		a.mu.Unlock()
+		_ = ln.Close()
+		return u, existingTok, nil
+	}
+	a.proxyListener = ln
+	a.proxyServer = srv
+	a.proxyURL = url
+	a.proxyToken = tok
+	a.mu.Unlock()
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			slog.Warn("onnx_adapter.retrieval_proxy_stopped", "error", serveErr)
+		}
+	}()
+	return url, tok, nil
+}
+
+// RetrievalProxyCredentials returns the live retrieval proxy loopback URL and
+// Bearer token if started, or empty strings otherwise.
+func (a *ONNXAdapter) RetrievalProxyCredentials() (baseURL, token string) {
+	if a == nil {
+		return "", ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.proxyURL, a.proxyToken
+}
+
+// ReloadHardwareAccel notifies the adapter that hardware_accel.json changed.
+// If onnx_server.py is currently running with a different acceleration setting,
+// it is stopped gracefully so the next inference request launches with the new
+// ONNX Runtime Execution Provider.
+func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+
+	a.mu.Lock()
+	if a.cmd == nil || (a.hasRunningAccel && a.runningAccel == enabled) {
+		a.mu.Unlock()
+		return
+	}
+	cmd := a.cmd
+	exited := a.exited
+	a.clearServerLocked()
+	a.mu.Unlock()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+	defer cancel()
+	_ = a.stopProcess(stopCtx, cmd, exited)
+}
+
+// OCR validates image bytes, ensures local PP-OCRv6 weights and onnx-runtime
+// are installed (refusing with zero outbound traffic when missing), lazily
+// starts onnx_server.py, and returns recognized lines, confidence, latency,
+// and active ONNX execution provider.
+func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error) {
+	if a == nil {
+		return OCRResult{}, errors.New("onnx adapter is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(req.ImageBytes) == 0 {
+		return OCRResult{}, fmt.Errorf("%w: image payload is empty", ErrInvalidOCRRequest)
+	}
+	if len(req.ImageBytes) > MaxOCRImageBytes {
+		return OCRResult{}, fmt.Errorf("%w: image exceeds %d byte limit", ErrInvalidOCRRequest, MaxOCRImageBytes)
+	}
+	detectedMime, ok := detectOCRImageMimeType(req.ImageBytes)
+	if !ok {
+		return OCRResult{}, fmt.Errorf("%w: image must be PNG, JPEG, WebP, BMP, or TIFF", ErrInvalidOCRRequest)
+	}
+	if !a.Installed() {
+		return OCRResult{}, fmt.Errorf("%w: %s", ErrONNXNotInstalled, ONNXInstallHint)
+	}
+	if !a.ModelInstalled(ONNXModelOCRID) {
+		if airgap.Enabled() {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "ocr_inference_weight_fetch", "huggingface.co")
+			return OCRResult{}, fmt.Errorf("%w: %s: local PP-OCRv6 weights are not installed locally", ErrONNXModelNotInstalled, airgap.ErrorCodeBlocked)
+		}
+		return OCRResult{}, fmt.Errorf("%w: download %s in Settings > Models > Local model first", ErrONNXModelNotInstalled, ONNXModelOCRID)
+	}
+
+	baseURL, token, releaseCall, err := a.acquireServer(ctx)
+	if err != nil {
+		return OCRResult{}, err
+	}
+	defer releaseCall()
+
+	callCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
+	defer cancel()
+
+	var httpReq *http.Request
+	if strings.TrimSpace(req.Model) != "" {
+		payload, encErr := json.Marshal(map[string]any{
+			"image_base64": base64.StdEncoding.EncodeToString(req.ImageBytes),
+			"mime_type":    detectedMime,
+			"model":        strings.TrimSpace(req.Model),
+		})
+		if encErr != nil {
+			return OCRResult{}, fmt.Errorf("%w: encode OCR payload: %w", ErrONNXServerFailed, encErr)
+		}
+		httpReq, err = http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+"/v1/ocr", bytes.NewReader(payload))
+		if err != nil {
+			return OCRResult{}, fmt.Errorf("%w: build OCR request: %w", ErrONNXServerFailed, err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+	} else {
+		httpReq, err = http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+"/v1/ocr", bytes.NewReader(req.ImageBytes))
+		if err != nil {
+			return OCRResult{}, fmt.Errorf("%w: build OCR request: %w", ErrONNXServerFailed, err)
+		}
+		httpReq.Header.Set("Content-Type", detectedMime)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := a.client.Do(httpReq)
+	if err != nil {
+		return OCRResult{}, fmt.Errorf("%w: OCR request failed: %w", ErrONNXServerFailed, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxONNXResponseBytes+1))
+	if readErr != nil {
+		return OCRResult{}, fmt.Errorf("%w: read OCR response: %w", ErrONNXServerFailed, readErr)
+	}
+	if len(rawBody) > MaxONNXResponseBytes {
+		return OCRResult{}, fmt.Errorf("%w: OCR response exceeded size limit", ErrONNXServerFailed)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := extractONNXErrorMessage(rawBody)
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return OCRResult{}, fmt.Errorf("%w: %s", ErrInvalidOCRRequest, msg)
+		}
+		return OCRResult{}, fmt.Errorf("%w: HTTP %d: %s", ErrONNXServerFailed, resp.StatusCode, msg)
+	}
+
+	var result OCRResult
+	if err := json.Unmarshal(rawBody, &result); err != nil {
+		return OCRResult{}, fmt.Errorf("%w: decode OCR response: %w", ErrONNXServerFailed, err)
+	}
+	if result.Lines == nil {
+		result.Lines = []OCRLine{}
+	}
+	if strings.TrimSpace(result.Provider) != "" {
+		a.mu.Lock()
+		a.activeProvider = strings.TrimSpace(result.Provider)
+		a.mu.Unlock()
+	}
+	return result, nil
+}
+
+// Close shuts down the retrieval proxy and terminates any active onnx_server.py
+// child process and process group cleanly.
+func (a *ONNXAdapter) Close(ctx context.Context) error {
+	if a == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.mu.Lock()
+	a.closed = true
+	proxySrv := a.proxyServer
+	a.proxyServer = nil
+	a.proxyListener = nil
+	a.proxyURL = ""
+	a.proxyToken = ""
+	cmd := a.cmd
+	exited := a.exited
+	a.clearServerLocked()
+	a.mu.Unlock()
+
+	var errs []error
+	if proxySrv != nil {
+		if err := proxySrv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if err := a.stopProcess(ctx, cmd, exited); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (a *ONNXAdapter) retrievalProxyHandler(expectedToken string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", a.handleProxyHealth)
+	mux.HandleFunc("/v1/embeddings", a.handleProxyRetrieval("/v1/embeddings", ONNXModelEmbeddingID))
+	mux.HandleFunc("/v1/rerank", a.handleProxyRetrieval("/v1/rerank", ONNXModelRerankerID))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "" && !isLoopbackHostHeader(r.Host) {
+			writeONNXProxyError(w, http.StatusForbidden, "FORBIDDEN_HOST", "ONNX retrieval proxy accepts loopback Host headers only.")
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			writeONNXProxyError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Cross-origin requests are forbidden.")
+			return
+		}
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		if !strings.HasPrefix(auth, "Bearer ") {
+			writeONNXProxyError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Valid Bearer token is required.")
+			return
+		}
+		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expectedToken)) != 1 {
+			writeONNXProxyError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Invalid Bearer token.")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (a *ONNXAdapter) handleProxyHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeONNXProxyError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for /health.")
+		return
+	}
+	st := a.Status()
+	writeONNXProxyJSON(w, http.StatusOK, map[string]any{
+		"ok":                     st.Installed,
+		"status":                 "ok",
+		"provider":               st.ActiveProvider,
+		"hardware_accel_enabled": st.HardwareAccelEnabled,
+		"embedding_installed":    st.EmbeddingInstalled,
+		"rerank_installed":       st.RerankInstalled,
+		"ocr_installed":          st.OCRInstalled,
+	})
+}
+
+func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeONNXProxyError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST for "+upstreamPath)
+			return
+		}
+		if !a.Installed() || !a.ModelInstalled(requiredModelID) {
+			writeONNXProxyError(w, http.StatusServiceUnavailable, "MODEL_NOT_INSTALLED", "Required local ONNX model is not installed.")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, MaxONNXProxyBodyBytes)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeONNXProxyError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Request body exceeds size limit.")
+				return
+			}
+			writeONNXProxyError(w, http.StatusBadRequest, "INVALID_REQUEST", "Failed to read request body.")
+			return
+		}
+
+		baseURL, token, releaseCall, err := a.acquireServer(r.Context())
+		if err != nil {
+			writeONNXProxyError(w, http.StatusServiceUnavailable, "ONNX_SERVER_UNAVAILABLE", err.Error())
+			return
+		}
+		defer releaseCall()
+
+		callCtx, cancel := context.WithTimeout(r.Context(), a.requestTimeout)
+		defer cancel()
+		upReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+upstreamPath, bytes.NewReader(body))
+		if err != nil {
+			writeONNXProxyError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to build upstream request.")
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json")
+		upReq.Header.Set("Authorization", "Bearer "+token)
+
+		upResp, err := a.client.Do(upReq)
+		if err != nil {
+			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server failed to respond.")
+			return
+		}
+		defer func() { _ = upResp.Body.Close() }()
+
+		respBody, readErr := io.ReadAll(io.LimitReader(upResp.Body, MaxONNXResponseBytes+1))
+		if readErr != nil || len(respBody) > MaxONNXResponseBytes {
+			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server response could not be read.")
+			return
+		}
+		if upResp.StatusCode == http.StatusOK {
+			var providerProbe struct {
+				Provider string `json:"provider"`
+			}
+			if json.Unmarshal(respBody, &providerProbe) == nil && strings.TrimSpace(providerProbe.Provider) != "" {
+				a.mu.Lock()
+				a.activeProvider = strings.TrimSpace(providerProbe.Provider)
+				a.mu.Unlock()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(upResp.StatusCode)
+		_, _ = w.Write(respBody)
+	}
+}
+
+func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string, release func(), err error) {
+	desiredAccel := GetHardwareAccel(a.stateDir).Enabled
+
+	// Fast path: reuse healthy running child if hardware accel setting matches.
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return "", "", nil, errors.New("onnx adapter is closed")
+	}
+	if a.cmd != nil && a.serverURL != "" && a.hasRunningAccel && a.runningAccel == desiredAccel {
+		a.inFlight++
+		a.stopIdleTimerLocked()
+		u, tok := a.serverURL, a.serverToken
+		a.mu.Unlock()
+		return u, tok, a.releaseCall, nil
+	}
+	a.mu.Unlock()
+
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+
+	desiredAccel = GetHardwareAccel(a.stateDir).Enabled
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return "", "", nil, errors.New("onnx adapter is closed")
+	}
+	if a.cmd != nil && a.serverURL != "" {
+		if a.hasRunningAccel && a.runningAccel == desiredAccel {
+			a.inFlight++
+			a.stopIdleTimerLocked()
+			u, tok := a.serverURL, a.serverToken
+			a.mu.Unlock()
+			return u, tok, a.releaseCall, nil
+		}
+		// Hardware acceleration preference toggled: restart cleanly.
+		oldCmd := a.cmd
+		oldExited := a.exited
+		a.clearServerLocked()
+		a.mu.Unlock()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, oldCmd, oldExited)
+		cancel()
+	} else {
+		a.mu.Unlock()
+	}
+
+	if err := a.startServerLocked(ctx, desiredAccel); err != nil {
+		return "", "", nil, err
+	}
+
+	a.mu.Lock()
+	if a.closed || a.cmd == nil || a.serverURL == "" {
+		a.mu.Unlock()
+		return "", "", nil, fmt.Errorf("%w: server exited before serving request", ErrONNXServerFailed)
+	}
+	a.inFlight++
+	a.stopIdleTimerLocked()
+	u, tok := a.serverURL, a.serverToken
+	a.mu.Unlock()
+	return u, tok, a.releaseCall, nil
+}
+
+func (a *ONNXAdapter) releaseCall() {
+	a.mu.Lock()
+	if a.inFlight > 0 {
+		a.inFlight--
+	}
+	if a.inFlight == 0 && !a.closed && a.cmd != nil {
+		a.resetIdleTimerLocked()
+	}
+	a.mu.Unlock()
+}
+
+func (a *ONNXAdapter) stopIdleTimerLocked() {
+	if a.idleTimer != nil {
+		a.idleTimer.Stop()
+		a.idleTimer = nil
+	}
+}
+
+func (a *ONNXAdapter) resetIdleTimerLocked() {
+	a.stopIdleTimerLocked()
+	if a.idleTTL <= 0 || a.cmd == nil {
+		return
+	}
+	expectedCmd := a.cmd
+	a.idleTimer = time.AfterFunc(a.idleTTL, func() {
+		a.reclaimIfIdle(expectedCmd)
+	})
+}
+
+func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
+	a.mu.Lock()
+	if a.closed || a.cmd != expectedCmd || a.inFlight > 0 {
+		a.mu.Unlock()
+		return
+	}
+	cmd := a.cmd
+	exited := a.exited
+	a.clearServerLocked()
+	a.mu.Unlock()
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+	defer cancel()
+	_ = a.stopProcess(stopCtx, cmd, exited)
+}
+
+func (a *ONNXAdapter) clearServerLocked() {
+	a.stopIdleTimerLocked()
+	a.cmd = nil
+	a.exited = nil
+	a.serverURL = ""
+	a.serverToken = ""
+	a.activeProvider = ""
+	a.hasRunningAccel = false
+}
+
+func (a *ONNXAdapter) resolveVenvPython() (string, bool) {
+	if configured := strings.TrimSpace(a.cfg.PythonPath); configured != "" {
+		if isExecutableFile(configured) {
+			return configured, true
+		}
+		if resolved, err := LookPathWithFallback(configured, a.extraPathDirs); err == nil {
+			return resolved, true
+		}
+		return "", false
+	}
+	if a.toolsDir == "" {
+		return "", false
+	}
+	binSubdir := "bin"
+	pyName := "python"
+	launcherName := ONNXLauncherName
+	if runtime.GOOS == "windows" {
+		binSubdir = "Scripts"
+		pyName = "python.exe"
+		launcherName = ONNXLauncherName + ".cmd"
+	}
+	binDir := filepath.Join(a.toolsDir, "multimodal", ONNXEngineID, "venv", binSubdir)
+	if ensureNoSymlinkPath(a.toolsDir, binDir) != nil {
+		return "", false
+	}
+	launcher := filepath.Join(binDir, launcherName)
+	if !isExecutableFile(launcher) {
+		return "", false
+	}
+	py := filepath.Join(binDir, pyName)
+	if !isExecutableFile(py) {
+		return "", false
+	}
+	return py, true
+}
+
+func (a *ONNXAdapter) resolveModuleDir() (string, error) {
+	if configured := strings.TrimSpace(a.cfg.ModuleDirectory); configured != "" {
+		return filepath.Clean(configured), nil
+	}
+	a.extractOnce.Do(func() {
+		extracted, err := localmodelsmultimodal.EnsureExtracted(a.stateDir)
+		if err != nil {
+			a.extractErr = err
+			return
+		}
+		a.extractedModuleDir = extracted
+	})
+	if a.extractErr != nil {
+		return "", a.extractErr
+	}
+	return a.extractedModuleDir, nil
+}
+
+func (a *ONNXAdapter) startServerLocked(ctx context.Context, hardwareAccelEnabled bool) error {
+	py, ok := a.resolveVenvPython()
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrONNXNotInstalled, ONNXInstallHint)
+	}
+	modDir, err := a.resolveModuleDir()
+	if err != nil {
+		return fmt.Errorf("%w: extract multimodal package: %w", ErrONNXServerFailed, err)
+	}
+	token, err := randomONNXToken(32)
+	if err != nil {
+		return fmt.Errorf("%w: generate auth token: %w", ErrONNXServerFailed, err)
+	}
+
+	accelMode := "cpu"
+	if hardwareAccelEnabled {
+		accelMode = "gpu"
+	}
+	args := []string{
+		"-P", "-s", "-m", "localmodels_multimodal.workers.onnx_server",
+		"--host", "127.0.0.1",
+		"--port", "0",
+		"--models-root", a.modelsRoot,
+		"--hardware-accel-mode", accelMode,
+	}
+	if a.stateDir != "" {
+		args = append(args, "--state-dir", a.stateDir)
+	}
+
+	cmd := exec.Command(py, args...)
+	cmd.Dir = modDir
+	extraEnv := []string{
+		"PYTHONNOUSERSITE=1",
+		"PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
+	}
+	env := buildIsolatedCLIEnv(os.Environ(), extraEnv, py, a.extraPathDirs)
+	env = appendOfflineInferenceEnv(env)
+	env = append(
+		env,
+		"PYTHONPATH="+modDir,
+		onnxAuthTokenEnvKey+"="+token,
+		process.EnvManaged+"=1",
+		process.EnvDaemonInstance+"="+process.CurrentDaemonInstanceID(),
+		process.EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
+		process.EnvOperationID+"="+randomMultimodalOpID(),
+	)
+	cmd.Env = env
+	process.Prepare(cmd)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("%w: stdout pipe: %w", ErrONNXServerFailed, err)
+	}
+	stderrBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
+	cmd.Stderr = stderrBuf
+
+	if err := process.Start(cmd); err != nil {
+		return fmt.Errorf("%w: start onnx_server: %w", ErrONNXServerFailed, err)
+	}
+
+	exited := make(chan struct{})
+	go func() {
+		_ = process.Wait(cmd)
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
+		a.mu.Lock()
+		if a.cmd == cmd {
+			a.clearServerLocked()
+		}
+		a.mu.Unlock()
+		close(exited)
+	}()
+
+	type readyMsg struct {
+		Event    string `json:"event"`
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Provider string `json:"provider"`
+	}
+	readyCh := make(chan readyMsg, 1)
+	readErrCh := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 1024), 64<<10)
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var msg readyMsg
+			if json.Unmarshal(line, &msg) == nil && msg.Event == "ready" && msg.Port > 0 {
+				readyCh <- msg
+				// Drain remaining stdout so child never blocks on broken pipe.
+				_, _ = io.Copy(io.Discard, stdoutPipe)
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			readErrCh <- err
+			return
+		}
+		readErrCh <- errors.New("onnx_server exited before emitting ready event")
+	}()
+
+	startCtx, cancel := context.WithTimeout(ctx, a.startupTimeout)
+	defer cancel()
+
+	var ready readyMsg
+	select {
+	case ready = <-readyCh:
+	case readErr := <-readErrCh:
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return fmt.Errorf("%w: %s", ErrONNXServerFailed, formatCLIExitError(readErr, stderrBuf.String()))
+	case <-exited:
+		return fmt.Errorf("%w: exited during startup: %s", ErrONNXServerFailed, sanitizeCLIDiagnostic(stderrBuf.String()))
+	case <-startCtx.Done():
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return fmt.Errorf("%w: startup timed out: %w", ErrONNXServerFailed, startCtx.Err())
+	}
+
+	rawURL := fmt.Sprintf("http://127.0.0.1:%d", ready.Port)
+	validURL := validatedLoopbackHTTPURL(rawURL)
+	if validURL == "" {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return fmt.Errorf("%w: server reported non-loopback address", ErrONNXServerFailed)
+	}
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return errors.New("onnx adapter closed during startup")
+	}
+	a.cmd = cmd
+	a.exited = exited
+	a.serverURL = validURL
+	a.serverToken = token
+	a.activeProvider = strings.TrimSpace(ready.Provider)
+	a.runningAccel = hardwareAccelEnabled
+	a.hasRunningAccel = true
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *ONNXAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited chan struct{}) error {
+	if cmd == nil {
+		return nil
+	}
+	_ = process.Signal(cmd, syscall.SIGTERM)
+	if exited == nil {
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		return nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, a.gracefulStopTimeout)
+	defer cancel()
+	select {
+	case <-exited:
+		return nil
+	case <-waitCtx.Done():
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		select {
+		case <-exited:
+			return nil
+		case <-time.After(2 * time.Second):
+			return errors.New("timed out waiting for onnx_server process to exit")
+		}
+	}
+}
+
+func randomONNXToken(numBytes int) (string, error) {
+	if numBytes <= 0 {
+		numBytes = 32
+	}
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func detectOCRImageMimeType(raw []byte) (string, bool) {
+	if len(raw) < 4 {
+		return "", false
+	}
+	if bytes.HasPrefix(raw, []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}) {
+		return "image/png", true
+	}
+	if bytes.HasPrefix(raw, []byte{0xff, 0xd8, 0xff}) {
+		return "image/jpeg", true
+	}
+	if len(raw) >= 12 && bytes.Equal(raw[:4], []byte("RIFF")) && bytes.Equal(raw[8:12], []byte("WEBP")) {
+		return "image/webp", true
+	}
+	if bytes.HasPrefix(raw, []byte("BM")) {
+		return "image/bmp", true
+	}
+	if bytes.HasPrefix(raw, []byte{'I', 'I', '*', 0x00}) || bytes.HasPrefix(raw, []byte{'M', 'M', 0x00, '*'}) {
+		return "image/tiff", true
+	}
+	return "", false
+}
+
+func extractONNXErrorMessage(raw []byte) string {
+	var doc struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &doc) == nil && strings.TrimSpace(doc.Error.Message) != "" {
+		return strings.TrimSpace(doc.Error.Message)
+	}
+	return sanitizeCLIDiagnostic(string(raw))
+}
+
+func isLoopbackHostHeader(hostHeader string) bool {
+	trimmed := strings.TrimSpace(hostHeader)
+	if trimmed == "" {
+		return true
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func writeONNXProxyJSON(w http.ResponseWriter, status int, payload any) {
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(encoded)
+}
+
+func writeONNXProxyError(w http.ResponseWriter, status int, code, message string) {
+	writeONNXProxyJSON(w, status, map[string]any{
+		"error": map[string]string{
+			"code":    code,
+			"message": message,
+		},
+	})
+}

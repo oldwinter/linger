@@ -793,7 +793,7 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
 		switch targetID {
-		case "omlx", "mflux", "mlx-video":
+		case "omlx", "mflux", "mlx-video", "onnx-runtime":
 		default:
 			return false
 		}
@@ -807,7 +807,9 @@ func validMultimodalActionRequest(targetType, targetID, action string) bool {
 		}
 	case "model":
 		switch targetID {
-		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b", "flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b",
+			"qwen3-embedding-0.6b-onnx", "qwen3-reranker-0.6b-onnx", "pp-ocrv6-medium",
+			"flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
 		default:
 			return false
 		}
@@ -862,6 +864,17 @@ func projectLocalMultimodalStatusView(
 			Running:     localAiBool(rawVideo, "running"),
 			Attached:    localAiBool(rawVideo, "attached"),
 			ActiveModel: localAiOptString(rawVideo, "active_model", 128),
+		}
+	}
+
+	if rawOcr, ok := raw["ocr"].(map[string]any); ok {
+		view.Ocr = &httpapi.LocalMultimodalOcrStatus{
+			Installed:      localAiBool(rawOcr, "installed"),
+			EngineReady:    localAiBool(rawOcr, "engine_ready"),
+			ModelInstalled: localAiBool(rawOcr, "model_installed"),
+			Running:        localAiBool(rawOcr, "running"),
+			ActiveProvider: localAiOptString(rawOcr, "active_provider", 64),
+			Model:          localAiOptString(rawOcr, "model", 128),
 		}
 	}
 
@@ -970,7 +983,8 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		switch id {
 		case httpapi.LocalMultimodalEngineViewIdOmlx,
 			httpapi.LocalMultimodalEngineViewIdMflux,
-			httpapi.LocalMultimodalEngineViewIdMlxVideo:
+			httpapi.LocalMultimodalEngineViewIdMlxVideo,
+			httpapi.LocalMultimodalEngineViewIdOnnxRuntime:
 		default:
 			continue
 		}
@@ -978,7 +992,9 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		switch modality {
 		case httpapi.LocalMultimodalEngineViewModalityRetrieval,
 			httpapi.LocalMultimodalEngineViewModalityImage,
-			httpapi.LocalMultimodalEngineViewModalityVideo:
+			httpapi.LocalMultimodalEngineViewModalityVideo,
+			httpapi.LocalMultimodalEngineViewModalityOcr,
+			httpapi.LocalMultimodalEngineViewModalityOnnx:
 		default:
 			continue
 		}
@@ -1049,7 +1065,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		switch engine {
 		case httpapi.LocalMultimodalModelViewEngineOmlx,
 			httpapi.LocalMultimodalModelViewEngineMflux,
-			httpapi.LocalMultimodalModelViewEngineMlxVideo:
+			httpapi.LocalMultimodalModelViewEngineMlxVideo,
+			httpapi.LocalMultimodalModelViewEngineOnnxRuntime:
 		default:
 			continue
 		}
@@ -1057,7 +1074,8 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		switch modality {
 		case httpapi.LocalMultimodalModelViewModalityRetrieval,
 			httpapi.LocalMultimodalModelViewModalityImage,
-			httpapi.LocalMultimodalModelViewModalityVideo:
+			httpapi.LocalMultimodalModelViewModalityVideo,
+			httpapi.LocalMultimodalModelViewModalityOcr:
 		default:
 			continue
 		}

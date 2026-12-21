@@ -90,39 +90,80 @@ export const localModelsMultiAngleMessages = defineMessages(
     // Cross-platform Retrieval & Media panels
     retrievalSectionTitle: "Embeddings and reranking",
     retrievalSectionDesc:
-      "Local vector embeddings and rerankers power private memory, wiki, and document search.",
+      "Local vector embeddings and rerankers power private memory, wiki, and document search across Apple Silicon MLX and cross-platform ONNX runtimes.",
     mediaSectionTitle: "Local image and video generation",
     mediaSectionDesc:
       "On-demand diffusion engines release memory automatically after each render.",
     crossPlatformTitle: "Multimodal engines and models",
     crossPlatformDesc:
-      "Review engine and model availability for this computer. Apple Silicon MLX packs show platform notes on other hosts while cross-platform ONNX engines roll out next.",
+      "Manage cross-platform ONNX retrieval and OCR packs alongside Apple Silicon MLX media engines on this computer.",
     engineSupportedBadge: "Supported",
     engineUnsupportedBadge: "Unsupported on this host",
     enginePlatformsLabel: "Supported platforms: {platforms}",
+    engineBadgeCrossPlatform: "Cross-platform",
+    engineBadgeAppleSiliconMlx: "Apple Silicon · MLX",
+    engineBadgeOnnxAccel: "Backend · {backend}",
     engineDescOmlx:
       "Apple Silicon MLX server for local embeddings, reranking, and chat.",
     engineDescMflux:
       "On-demand Apple Silicon MLX diffusion engine for local image generation and editing.",
     engineDescMlxVideo:
       "On-demand Apple Silicon MLX video engine for short-clip generation.",
+    engineDescOnnxRuntime:
+      "Lightweight cross-platform ONNX Runtime for local vector embeddings, reranking, and PP-OCRv6 document recognition.",
     unsupportedRequiresAppleSilicon:
       "Requires Apple Silicon macOS (darwin/arm64).",
     unsupportedPlatformsList: "Supported on {platforms}.",
     modelOriginRepoLabel: "Source: {repo}",
     modelMultiArtifactBadge: "{count} packages",
+    modelBadgeCrossPlatformOnnx: "Cross-platform · ONNX",
+    modelBadgeAppleSiliconMlx: "Apple Silicon · MLX",
+    modelJobProgressLabel: "{done} / {total}",
     multimodalEmptyConnect:
-      "Connect this computer to check available retrieval and media engines.",
+      "Connect this computer to check available retrieval, OCR, and media engines.",
     multimodalNoEnginesYet:
       "No companion engines reported for this category yet.",
 
-    // Honest OCR empty / coming-next state
+    // Local OCR panel & live tester
     ocrSectionTitle: "Local document OCR",
-    ocrStatusComingNext: "Coming next",
-    ocrEmptyTitle: "Dedicated local OCR models are scheduled next",
-    ocrEmptyBody:
-      "Cross-platform PP-OCRv6 ONNX detection and recognition packs are being wired into the ONNX runtime in the next milestone. Searchable PDFs already extract text locally today, and you can use a local Vision (VLM) model to read screenshots and scans.",
+    ocrSectionDesc:
+      "Run PP-OCRv6 detection and recognition 100% offline with ONNX Runtime to extract text from screenshots, photos, and scanned PDFs.",
     ocrOpenVisionAction: "Browse Vision (VLM) models",
+    ocrTesterTitle: "Live local OCR test",
+    ocrTesterSubtitle:
+      "Drop, choose, or paste an image to test offline PP-OCRv6 text recognition directly on this computer.",
+    ocrTesterProviderBadge: "Engine · {provider}",
+    ocrTesterNeedsEngineBody:
+      "Install the lightweight ONNX Runtime first, then download PP-OCRv6 Medium to test local OCR on this computer.",
+    ocrTesterNeedsModelBody:
+      "ONNX Runtime is ready. Download the PP-OCRv6 Medium package (detection + recognition) to start recognizing text locally.",
+    ocrTesterInstallEngineAction: "Install ONNX Runtime",
+    ocrTesterDownloadModelAction: "Download PP-OCRv6 Medium",
+    ocrTesterDropTitle: "Drop an image here, or paste a screenshot",
+    ocrTesterDropHint:
+      "PNG, JPEG, WebP, BMP, or TIFF up to 2.5 MB · 100% local",
+    ocrTesterChooseImageAction: "Choose image",
+    ocrTesterReplaceImageAction: "Change image",
+    ocrTesterRunAction: "Recognize text",
+    ocrTesterRunningAction: "Recognizing…",
+    ocrTesterClearAction: "Clear",
+    ocrTesterOfflineHint: "Connect this computer to run a live OCR test.",
+    ocrTesterReadOnlyHint: "Only the computer owner can run live OCR tests.",
+    ocrTesterUnsupportedType:
+      "Please select a PNG, JPEG, WebP, BMP, or TIFF image.",
+    ocrTesterEmptyFile: "The selected image file is empty.",
+    ocrTesterFileTooLarge:
+      "Image exceeds the 2.5 MB live-test limit. Try a smaller image or screenshot.",
+    ocrTesterReadFailed: "Could not read the selected image file.",
+    ocrTesterRunFailed:
+      "Local OCR could not process this image right now. Try again.",
+    ocrTesterResultHeading: "Recognized text",
+    ocrTesterLatencyLabel: "{ms} ms",
+    ocrTesterLineCount: "{count} lines",
+    ocrTesterCopyAction: "Copy text",
+    ocrTesterCopiedAction: "Copied",
+    ocrTesterNoTextDetected: "No readable text was detected in this image.",
+    ocrTesterLinesBreakdown: "Detected lines and confidence",
 
     // Custom models tab
     customSectionTitle: "Custom local models and servers",

@@ -75,7 +75,7 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Status: %v", err)
 	}
-	if len(initial.Engines) != 3 || len(initial.Models) != 5 {
+	if len(initial.Engines) != 4 || len(initial.Models) != 8 {
 		t.Fatalf("unexpected catalog counts: engines=%d models=%d", len(initial.Engines), len(initial.Models))
 	}
 

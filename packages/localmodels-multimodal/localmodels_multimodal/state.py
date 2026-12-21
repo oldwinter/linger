@@ -521,7 +521,16 @@ def is_platform_supported(
         return True, ""
     if not supported_platforms:
         return True, ""
-    normalized_targets = [str(p).strip().lower() for p in supported_platforms if str(p).strip()]
+    normalized_targets = []
+    for raw_target in supported_platforms:
+        item = str(raw_target).strip().lower()
+        if not item:
+            continue
+        if "/" in item:
+            t_os, t_arch = item.split("/", 1)
+            normalized_targets.append(f"{normalize_os_name(t_os)}/{normalize_arch_name(t_arch)}")
+        else:
+            normalized_targets.append(item)
     if not normalized_targets or "all" in normalized_targets or "*" in normalized_targets:
         return True, ""
 

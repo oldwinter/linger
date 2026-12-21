@@ -5119,6 +5119,30 @@ LEARN MORE
 {"command":["notion","search"],"description":"Find accessible Notion pages by title.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":20},"cursor":{"type":"string","minLength":1},"query":{"type":"string","minLength":1},"account":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["account","pages","hasMore"],"properties":{"account":{"type":"object","additionalProperties":false,"required":["connectionId","name","displayName","identityLabel"],"properties":{"connectionId":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"displayName":{"type":"string"},"identityLabel":{"type":"string"}}},"pages":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["page_id","title","url"],"properties":{"page_id":{"type":"string","minLength":1},"title":{"type":"string"},"url":{"type":"string","minLength":1},"parent":{"type":"object","additionalProperties":true},"last_edited_time":{"type":"string"},"markdown":{"type":"string"},"truncated":{"type":"boolean"},"unknown_block_ids":{"type":"array","items":{"type":"string"}},"complete":{"type":"boolean"},"warnings":{"type":"array","items":{"type":"string"}}}}},"hasMore":{"type":"boolean"},"nextCursor":{"type":"string","minLength":1}}},"cli":{"usage":["teamhub notion search [flags]"],"arguments":[],"options":{"--query":{"description":"Search by title; lists visible pages when omitted."},"--limit":{"description":"1–100 items per page; default 20."},"--cursor":{"description":"Cursor from the previous page."},"--account":{"description":"Select a connection ID or complete account label; when authorization is missing, an authorization card is shown in the chat."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["A fragment in a page URL does not narrow the read or edit range; databases and whole-page overwrite are out of scope.","Help and schema are available offline; TeamHub checks current access at execution time."]}}
 ",
   },
+  "ocr": {
+    "help": "exit 0
+teamhub ocr <image> [flags]
+Recognize text from a local image using the on-device PP-OCRv6 ONNX model.
+
+Arguments:
+  <image>  Path to a local PNG, JPEG, WebP, BMP, or TIFF image (up to 12 MiB).
+
+Options:
+  --model <value>  Optional local OCR model ID (defaults to pp-ocrv6-medium).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Runs 100% offline on the placed Local Computer using ONNX Runtime and PP-OCRv6.
+Requires ONNX Runtime and PP-OCRv6 Medium to be installed in Settings > Models > Local model.
+Examples:
+teamhub ocr ./screenshot.png
+teamhub ocr ./invoice.jpg --json
+",
+    "schema": "exit 0
+{"command":["ocr"],"description":"Recognize text from a local image using the on-device PP-OCRv6 ONNX model.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["image_path"],"properties":{"image_path":{"type":"string","minLength":1},"model":{"type":"string","minLength":1,"maxLength":128}}},"output_schema":{"type":"object","additionalProperties":false,"required":["text","lines","latency_ms","provider","model"],"properties":{"text":{"type":"string"},"lines":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["text","confidence","box"],"properties":{"text":{"type":"string"},"confidence":{"type":"number","minimum":0,"maximum":1},"box":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}},"latency_ms":{"type":"number","minimum":0},"provider":{"type":"string"},"model":{"type":"string"}}},"cli":{"usage":["<image> [flags]"],"arguments":["<image>  Path to a local PNG, JPEG, WebP, BMP, or TIFF image (up to 12 MiB)."],"options":{"--model":{"description":"Optional local OCR model ID (defaults to pp-ocrv6-medium)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Runs 100% offline on the placed Local Computer using ONNX Runtime and PP-OCRv6.","Requires ONNX Runtime and PP-OCRv6 Medium to be installed in Settings > Models > Local model."]}}
+",
+  },
   "outlook archive": {
     "help": "exit 0
 Move a message out of the inbox and keep the message.
@@ -8482,6 +8506,7 @@ Commands:
   message
   models
   notion
+  ocr
   outlook
   outlook-calendar
   personal-profile
@@ -11026,6 +11051,25 @@ INHERITED FLAGS
 
 EXAMPLES
   teamhub notion search --help
+",
+  "ocr": "exit 0
+teamhub ocr <image> [flags]
+Recognize text from a local image using the on-device PP-OCRv6 ONNX model.
+
+Arguments:
+  <image>  Path to a local PNG, JPEG, WebP, BMP, or TIFF image (up to 12 MiB).
+
+Options:
+  --model <value>  Optional local OCR model ID (defaults to pp-ocrv6-medium).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Runs 100% offline on the placed Local Computer using ONNX Runtime and PP-OCRv6.
+Requires ONNX Runtime and PP-OCRv6 Medium to be installed in Settings > Models > Local model.
+Examples:
+teamhub ocr ./screenshot.png
+teamhub ocr ./invoice.jpg --json
 ",
   "outlook": "exit 0
 outlook common operations.

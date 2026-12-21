@@ -174,7 +174,7 @@ class MultimodalManagerTests(unittest.TestCase):
     def test_catalog_contains_expected_non_llm_engines_and_models(self) -> None:
         engine_ids = [e.id for e in ENGINES]
         model_ids = [m.id for m in MODELS]
-        self.assertEqual(engine_ids, ["omlx", "mflux", "mlx-video"])
+        self.assertEqual(engine_ids, ["omlx", "mflux", "mlx-video", "onnx-runtime"])
         self.assertEqual(
             model_ids,
             [
@@ -183,6 +183,9 @@ class MultimodalManagerTests(unittest.TestCase):
                 "flux2-klein-4b",
                 "z-image-turbo",
                 "wan2.1-t2v-1.3b",
+                "qwen3-embedding-0.6b-onnx",
+                "qwen3-reranker-0.6b-onnx",
+                "pp-ocrv6-medium",
             ],
         )
 
@@ -220,8 +223,8 @@ class MultimodalManagerTests(unittest.TestCase):
         )
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["schema"], SCHEMA_STATUS)
-        self.assertEqual(len(doc["engines"]), 3)
-        self.assertEqual(len(doc["models"]), 5)
+        self.assertEqual(len(doc["engines"]), 4)
+        self.assertEqual(len(doc["models"]), 8)
         omlx_app = Path("/Applications/oMLX.app/Contents/MacOS/omlx-cli")
         for eng in doc["engines"]:
             if eng["id"] == "omlx" and omlx_app.is_file():

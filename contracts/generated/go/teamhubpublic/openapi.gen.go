@@ -8431,9 +8431,10 @@ func (e LocalMultimodalActionRequestTargetType) Valid() bool {
 
 // Defines values for LocalMultimodalEngineViewId.
 const (
-	LocalMultimodalEngineViewIdMflux    LocalMultimodalEngineViewId = "mflux"
-	LocalMultimodalEngineViewIdMlxVideo LocalMultimodalEngineViewId = "mlx-video"
-	LocalMultimodalEngineViewIdOmlx     LocalMultimodalEngineViewId = "omlx"
+	LocalMultimodalEngineViewIdMflux       LocalMultimodalEngineViewId = "mflux"
+	LocalMultimodalEngineViewIdMlxVideo    LocalMultimodalEngineViewId = "mlx-video"
+	LocalMultimodalEngineViewIdOmlx        LocalMultimodalEngineViewId = "omlx"
+	LocalMultimodalEngineViewIdOnnxRuntime LocalMultimodalEngineViewId = "onnx-runtime"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalEngineViewId enum.
@@ -8445,6 +8446,8 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 		return true
 	case LocalMultimodalEngineViewIdOmlx:
 		return true
+	case LocalMultimodalEngineViewIdOnnxRuntime:
+		return true
 	default:
 		return false
 	}
@@ -8453,6 +8456,8 @@ func (e LocalMultimodalEngineViewId) Valid() bool {
 // Defines values for LocalMultimodalEngineViewModality.
 const (
 	LocalMultimodalEngineViewModalityImage     LocalMultimodalEngineViewModality = "image"
+	LocalMultimodalEngineViewModalityOcr       LocalMultimodalEngineViewModality = "ocr"
+	LocalMultimodalEngineViewModalityOnnx      LocalMultimodalEngineViewModality = "onnx"
 	LocalMultimodalEngineViewModalityRetrieval LocalMultimodalEngineViewModality = "retrieval"
 	LocalMultimodalEngineViewModalityVideo     LocalMultimodalEngineViewModality = "video"
 )
@@ -8461,6 +8466,10 @@ const (
 func (e LocalMultimodalEngineViewModality) Valid() bool {
 	switch e {
 	case LocalMultimodalEngineViewModalityImage:
+		return true
+	case LocalMultimodalEngineViewModalityOcr:
+		return true
+	case LocalMultimodalEngineViewModalityOnnx:
 		return true
 	case LocalMultimodalEngineViewModalityRetrieval:
 		return true
@@ -8542,9 +8551,10 @@ func (e LocalMultimodalJobStatusStatus) Valid() bool {
 
 // Defines values for LocalMultimodalModelViewEngine.
 const (
-	LocalMultimodalModelViewEngineMflux    LocalMultimodalModelViewEngine = "mflux"
-	LocalMultimodalModelViewEngineMlxVideo LocalMultimodalModelViewEngine = "mlx-video"
-	LocalMultimodalModelViewEngineOmlx     LocalMultimodalModelViewEngine = "omlx"
+	LocalMultimodalModelViewEngineMflux       LocalMultimodalModelViewEngine = "mflux"
+	LocalMultimodalModelViewEngineMlxVideo    LocalMultimodalModelViewEngine = "mlx-video"
+	LocalMultimodalModelViewEngineOmlx        LocalMultimodalModelViewEngine = "omlx"
+	LocalMultimodalModelViewEngineOnnxRuntime LocalMultimodalModelViewEngine = "onnx-runtime"
 )
 
 // Valid indicates whether the value is a known member of the LocalMultimodalModelViewEngine enum.
@@ -8556,6 +8566,8 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 		return true
 	case LocalMultimodalModelViewEngineOmlx:
 		return true
+	case LocalMultimodalModelViewEngineOnnxRuntime:
+		return true
 	default:
 		return false
 	}
@@ -8564,6 +8576,7 @@ func (e LocalMultimodalModelViewEngine) Valid() bool {
 // Defines values for LocalMultimodalModelViewModality.
 const (
 	LocalMultimodalModelViewModalityImage     LocalMultimodalModelViewModality = "image"
+	LocalMultimodalModelViewModalityOcr       LocalMultimodalModelViewModality = "ocr"
 	LocalMultimodalModelViewModalityRetrieval LocalMultimodalModelViewModality = "retrieval"
 	LocalMultimodalModelViewModalityVideo     LocalMultimodalModelViewModality = "video"
 )
@@ -8572,6 +8585,8 @@ const (
 func (e LocalMultimodalModelViewModality) Valid() bool {
 	switch e {
 	case LocalMultimodalModelViewModalityImage:
+		return true
+	case LocalMultimodalModelViewModalityOcr:
 		return true
 	case LocalMultimodalModelViewModalityRetrieval:
 		return true
@@ -27394,6 +27409,16 @@ type LocalMultimodalModelViewOrigin string
 // LocalMultimodalModelViewState defines model for LocalMultimodalModelView.State.
 type LocalMultimodalModelViewState string
 
+// LocalMultimodalOcrStatus Live local ONNX Runtime and PP-OCRv6 OCR status.
+type LocalMultimodalOcrStatus struct {
+	ActiveProvider *string `json:"active_provider,omitempty"`
+	EngineReady    bool    `json:"engine_ready"`
+	Installed      bool    `json:"installed"`
+	Model          *string `json:"model,omitempty"`
+	ModelInstalled bool    `json:"model_installed"`
+	Running        bool    `json:"running"`
+}
+
 // LocalMultimodalStatusView Live local multimodal runtime and 24 GiB unified-memory MemoryArbiter status queried from an online owned Local Computer.
 type LocalMultimodalStatusView struct {
 	// Arbiter Live unified-memory MemoryArbiter status reported by an online Local Computer.
@@ -27408,8 +27433,11 @@ type LocalMultimodalStatusView struct {
 	Image               *LocalMultimodalImageStatus `json:"image,omitempty"`
 	ManagementAvailable *bool                       `json:"management_available,omitempty"`
 	Models              *[]LocalMultimodalModelView `json:"models,omitempty"`
-	Online              bool                        `json:"online"`
-	PlatformSupported   *bool                       `json:"platform_supported,omitempty"`
+
+	// Ocr Live local ONNX Runtime and PP-OCRv6 OCR status.
+	Ocr               *LocalMultimodalOcrStatus `json:"ocr,omitempty"`
+	Online            bool                      `json:"online"`
+	PlatformSupported *bool                     `json:"platform_supported,omitempty"`
 
 	// Video Live local Wan2.1 exclusive video generation engine status.
 	Video *LocalMultimodalVideoStatus `json:"video,omitempty"`
@@ -27421,6 +27449,31 @@ type LocalMultimodalVideoStatus struct {
 	Attached    bool    `json:"attached"`
 	Installed   bool    `json:"installed"`
 	Running     bool    `json:"running"`
+}
+
+// LocalOcrLine One recognized text line from on-device PP-OCRv6 inference.
+type LocalOcrLine struct {
+	// Box Four corner [x, y] pixel coordinates ordered clockwise around the text region.
+	Box        [][]float32 `json:"box"`
+	Confidence float32     `json:"confidence"`
+	Text       string      `json:"text"`
+}
+
+// LocalOcrRequest Base64-encoded image submitted for on-device local OCR recognition.
+type LocalOcrRequest struct {
+	// ImageBase64 Base64-encoded PNG, JPEG, WebP, BMP, or TIFF image bytes (up to 2.5 MiB raw).
+	ImageBase64 string  `json:"image_base64"`
+	MimeType    *string `json:"mime_type,omitempty"`
+	Model       *string `json:"model,omitempty"`
+}
+
+// LocalOcrResponse Local PP-OCRv6 text recognition result produced on an owned Local Computer.
+type LocalOcrResponse struct {
+	LatencyMs float32        `json:"latency_ms"`
+	Lines     []LocalOcrLine `json:"lines"`
+	Model     string         `json:"model"`
+	Provider  string         `json:"provider"`
+	Text      string         `json:"text"`
 }
 
 // LocalPerfRollupResponse Read-only 7d or 30d per-model local inference rollup for one owned Local Computer.
@@ -38917,6 +38970,9 @@ type ActOnLocalComputerModelsKitUpdateJSONRequestBody = LocalModelsKitUpdateActi
 
 // ActOnLocalComputerMultimodalJSONRequestBody defines body for ActOnLocalComputerMultimodal for application/json ContentType.
 type ActOnLocalComputerMultimodalJSONRequestBody = LocalMultimodalActionRequest
+
+// RunLocalComputerOcrJSONRequestBody defines body for RunLocalComputerOcr for application/json ContentType.
+type RunLocalComputerOcrJSONRequestBody = LocalOcrRequest
 
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest

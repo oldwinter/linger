@@ -26,10 +26,11 @@ import {
 import { type LocalModelAngle, ModelAngleTabs } from "./model-angle-tabs";
 import {
   MultiAngleMultimodalPanel,
-  OcrComingNextCard,
+  OcrAnglePanel,
   useVoiceModelCounts,
   VoiceModelsUnifiedSection,
 } from "./multi-angle-sections";
+import { localComputerOcrPath } from "./ocr-queries";
 
 const tenantId = "tenant-northstar";
 const computerId = "computer-jenny-mac";
@@ -526,18 +527,341 @@ describe("Local Models Multi-Angle Hub", () => {
     ).toBeVisible();
   });
 
-  it("renders honest OCR coming-next state and links to Vision VLM models", () => {
+  it("renders OcrAnglePanel with dual PP-OCRv6 repos, guided install when absent, and live OCR testing when ready", async () => {
     const onOpenVision = vi.fn();
-    render(<OcrComingNextCard onOpenVisionModels={onOpenVision} />);
+    const onManageAction = vi.fn();
+    const runtime = createTestTeamHubRuntime();
+    let seenOcrModel = "";
+    runtime.server.on("POST", localComputerOcrPath, ({ body }) => {
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "model" in body &&
+        typeof body.model === "string"
+      ) {
+        seenOcrModel = body.model;
+      }
+      return {
+        latency_ms: 214,
+        lines: [
+          {
+            box: [
+              [12, 16],
+              [300, 16],
+              [300, 46],
+              [12, 46],
+            ],
+            confidence: 0.996,
+            text: "LingerX Local Models 2026",
+          },
+          {
+            box: [
+              [12, 60],
+              [280, 60],
+              [280, 90],
+              [12, 90],
+            ],
+            confidence: 0.984,
+            text: "Cross-Platform ONNX OCR",
+          },
+        ],
+        model: "pp-ocrv6-medium",
+        provider: "CoreMLExecutionProvider",
+        text: "LingerX Local Models 2026\nCross-Platform ONNX OCR",
+      };
+    });
+
+    const absentStatus: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: true,
+          can_uninstall: false,
+          description: "Cross-platform ONNX Runtime.",
+          id: "onnx-runtime",
+          installed: false,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "none",
+          running: false,
+          state: "absent",
+          supported: true,
+          supported_platforms: [
+            "darwin/arm64",
+            "darwin/x86_64",
+            "linux/x86_64",
+            "linux/arm64",
+            "windows/x86_64",
+          ],
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          artifact_repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          artifacts_count: 2,
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 146_800_640,
+          estimated_peak_bytes: 671_088_640,
+          id: "pp-ocrv6-medium",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "ocr",
+          name: "PP-OCRv6 Medium (ONNX)",
+          origin: "none",
+          quantization: "FP32 ONNX",
+          repo_id: "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "ocr",
+          state: "absent",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id:
+            "PaddlePaddle/PP-OCRv6_medium_det_onnx + PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: false,
+        installed: false,
+        model: "pp-ocrv6-medium",
+        model_installed: false,
+        running: false,
+      },
+      online: true,
+      platform_supported: true,
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={absentStatus}
+              offline={false}
+              onManageAction={onManageAction}
+              onOpenVisionModels={onOpenVision}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
 
     expect(
-      screen.getByText("Dedicated local OCR models are scheduled next"),
+      screen.getByText("PaddlePaddle/PP-OCRv6_medium_det_onnx"),
     ).toBeVisible();
-    expect(screen.getByText("Coming next")).toBeVisible();
+    expect(
+      screen.getByText("PaddlePaddle/PP-OCRv6_medium_rec_onnx"),
+    ).toBeVisible();
+    expect(screen.getByText("2 packages")).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Install ONNX Runtime" }),
+    );
+    expect(onManageAction).toHaveBeenCalledWith({
+      action: "install",
+      target_id: "onnx-runtime",
+      target_type: "engine",
+    });
+
     fireEvent.click(
       screen.getByRole("button", { name: "Browse Vision (VLM) models" }),
     );
     expect(onOpenVision).toHaveBeenCalledTimes(1);
+
+    const readyStatus: LocalMultimodalStatusView = {
+      ...absentStatus,
+      engines: [
+        {
+          ...absentStatus.engines![0]!,
+          can_install: false,
+          can_uninstall: true,
+          installed: true,
+          origin: "managed",
+          running: true,
+          state: "installed",
+        },
+      ],
+      models: [
+        {
+          ...absentStatus.models![0]!,
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 145_000_000,
+          installed: true,
+          origin: "managed",
+          state: "installed",
+        },
+      ],
+      ocr: {
+        active_provider: "CoreMLExecutionProvider",
+        engine_ready: true,
+        installed: true,
+        model: "pp-ocrv6-medium",
+        model_installed: true,
+        running: true,
+      },
+    };
+
+    rerender(
+      <MemoryRouter>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <OcrAnglePanel
+              computerId={computerId}
+              liveStatus={readyStatus}
+              offline={false}
+              onManageAction={onManageAction}
+              onOpenVisionModels={onOpenVision}
+              readOnly={false}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const fileInput = document.querySelector<HTMLInputElement>(
+      "[data-ocr-file-input]",
+    );
+    expect(fileInput).not.toBeNull();
+    const sampleFile = new File(
+      [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])],
+      "receipt.png",
+      { type: "image/png" },
+    );
+    fireEvent.change(fileInput!, { target: { files: [sampleFile] } });
+
+    const runBtn = await screen.findByRole("button", {
+      name: "Recognize text",
+    });
+    fireEvent.click(runBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("214 ms")).toBeVisible();
+    });
+    expect(seenOcrModel).toBe("pp-ocrv6-medium");
+    expect(screen.getByText("LingerX Local Models 2026")).toBeVisible();
+    expect(screen.getByText("99.6%")).toBeVisible();
+    expect(screen.getByText("98.4%")).toBeVisible();
+  });
+
+  it("distinguishes cross-platform ONNX retrieval models from Apple Silicon MLX models", () => {
+    const status: LocalMultimodalStatusView = {
+      available: true,
+      computer_id: computerId,
+      engines: [
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "omlx",
+          installed: true,
+          modality: "retrieval",
+          name: "oMLX",
+          origin: "managed",
+          running: true,
+          state: "installed",
+          supported: true,
+          supports_service_control: true,
+        },
+        {
+          can_install: false,
+          can_uninstall: true,
+          id: "onnx-runtime",
+          installed: true,
+          modality: "onnx",
+          name: "ONNX Runtime",
+          origin: "managed",
+          running: false,
+          state: "installed",
+          supported: true,
+          supports_service_control: false,
+        },
+      ],
+      management_available: true,
+      models: [
+        {
+          can_download: false,
+          can_remove: true,
+          disk_bytes: 680_000_000,
+          engine: "omlx",
+          estimated_disk_bytes: 680_000_000,
+          estimated_peak_bytes: 750_000_000,
+          id: "qwen3-embedding-0.6b",
+          installed: true,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B",
+          origin: "managed",
+          quantization: "8-bit MLX",
+          repo_id: "mlx-community/Qwen3-Embedding-0.6B-8bit",
+          requires_exclusive_lease: false,
+          resident: true,
+          role: "embedding",
+          state: "installed",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id: "Qwen/Qwen3-Embedding-0.6B",
+        },
+        {
+          can_download: true,
+          can_remove: false,
+          disk_bytes: 0,
+          engine: "onnx-runtime",
+          estimated_disk_bytes: 645_000_000,
+          estimated_peak_bytes: 950_000_000,
+          id: "qwen3-embedding-0.6b-onnx",
+          installed: false,
+          license: "Apache-2.0",
+          modality: "retrieval",
+          name: "Qwen3-Embedding-0.6B (ONNX)",
+          origin: "none",
+          quantization: "INT8 ONNX",
+          repo_id: "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+          requires_exclusive_lease: false,
+          resident: false,
+          role: "embedding",
+          state: "absent",
+          supported: true,
+          supports_edit: false,
+          upstream_repo_id: "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+        },
+      ],
+      online: true,
+      platform_supported: true,
+    };
+
+    render(
+      <MemoryRouter>
+        <MultiAngleMultimodalPanel
+          focus="retrieval"
+          liveStatus={status}
+          offline={false}
+          readOnly={false}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("ONNX Runtime")).toBeVisible();
+    expect(screen.getByText("oMLX")).toBeVisible();
+    expect(screen.getByText("Cross-platform")).toBeVisible();
+    expect(screen.getByText("Cross-platform · ONNX")).toBeVisible();
+    expect(screen.getAllByText("Apple Silicon · MLX").length).toBeGreaterThan(
+      0,
+    );
+    expect(screen.getByText("Qwen3-Embedding-0.6B (ONNX)")).toBeVisible();
+    expect(
+      screen.getByText("Source: onnx-community/Qwen3-Embedding-0.6B-ONNX"),
+    ).toBeVisible();
   });
 
   it("gates local speech and TTS queries behind voice-media-policy.local_speech_enabled", async () => {

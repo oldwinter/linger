@@ -1489,6 +1489,7 @@ const MODEL_SOURCE_APPLY_TIMEOUT_MS = 180_000;
 const SYSTEM_TELEMETRY_TIMEOUT_MS = 10_000;
 const LOCAL_AI_CONTROL_TIMEOUT_MS = 10_000;
 const LOCAL_HEALTH_MUTATION_TIMEOUT_MS = 30_000;
+const LOCAL_OCR_TIMEOUT_MS = 60_000;
 const LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS: ReadonlySet<string> = new Set([
   "local_health_run_checkup",
   "local_health_prepare_apply",
@@ -1496,10 +1497,12 @@ const LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS: ReadonlySet<string> = new Set([
   "local_health_finalize_snapshot",
   "local_health_rollback_daemon",
 ]);
-const localAiControlTimeoutMs = (action: string): number =>
-  LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS.has(action)
+const localAiControlTimeoutMs = (action: string): number => {
+  if (action === "local_ocr") return LOCAL_OCR_TIMEOUT_MS;
+  return LOCAL_HEALTH_EXTENDED_TIMEOUT_ACTIONS.has(action)
     ? LOCAL_HEALTH_MUTATION_TIMEOUT_MS
     : LOCAL_AI_CONTROL_TIMEOUT_MS;
+};
 const RUNTIME_SETUP_TIMEOUT_MS = 35_000;
 
 const requireLocalSkillScan = (

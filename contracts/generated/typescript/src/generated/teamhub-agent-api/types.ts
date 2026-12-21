@@ -1809,6 +1809,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/computer/local-ocr": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Run on-device local PP-OCRv6 text recognition on the Agent's placed Local Computer.
+     * @description Accepts a raster image (PNG, JPEG, WebP, BMP, or TIFF up to 12 MiB) via multipart/form-data or JSON base64 and executes offline ONNX Runtime PP-OCRv6 text detection and recognition on the Local Computer with zero outbound model traffic.
+     */
+    post: operations["runAgentLocalOcr"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/apps/tools/bind": {
     parameters: {
       query?: never;
@@ -13766,6 +13786,61 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  runAgentLocalOcr: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "multipart/form-data": {
+          /**
+           * Format: binary
+           * @description Raw image bytes (PNG, JPEG, WebP, BMP, or TIFF, up to 12 MiB).
+           */
+          image: string;
+          mime_type?: string;
+          model?: string;
+        };
+        "application/json": {
+          image_base64: string;
+          mime_type?: string;
+          model?: string;
+        };
+      };
+    };
+    responses: {
+      /** @description Recognized text lines, confidences, bounding polygons, latency, and active ONNX provider. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            text: string;
+            lines: {
+              text: string;
+              confidence: number;
+              box: number[][];
+            }[];
+            latency_ms: number;
+            provider: string;
+            model: string;
+          };
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      429: components["responses"]["TooManyRequests"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

@@ -250,7 +250,7 @@ def _run_checked(argv: List[str], env: Dict[str, str]) -> str:
 
 
 def _probe_installed_package_version(venv_python: Path, package_name: str, env: Dict[str, str]) -> str:
-    probe_name = package_name.split("==")[0].split(">=")[0].strip()
+    probe_name = package_name.split()[0].split("==")[0].split(">=")[0].split("<=")[0].split("<")[0].strip()
     if probe_name.startswith("git+"):
         probe_name = "mlx-video"
     try:
@@ -272,6 +272,79 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
+
+
+def _python_fits_version_bounds(
+    python_exe: str,
+    min_ver: Optional[Tuple[int, int]],
+    max_exclusive: Optional[Tuple[int, int]],
+) -> bool:
+    if min_ver is None and max_exclusive is None:
+        return True
+    try:
+        if os.path.abspath(python_exe) == os.path.abspath(sys.executable):
+            cur = (sys.version_info.major, sys.version_info.minor)
+        else:
+            proc = subprocess.run(
+                [python_exe, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False
+            parts = (proc.stdout or "").strip().split()
+            if len(parts) != 2:
+                return False
+            cur = (int(parts[0]), int(parts[1]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if min_ver is not None and cur < min_ver:
+        return False
+    if max_exclusive is not None and cur >= max_exclusive:
+        return False
+    return True
+
+
+def _parse_python_version_bounds(spec_str: str) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    min_ver: Optional[Tuple[int, int]] = None
+    max_exc: Optional[Tuple[int, int]] = None
+    for part in spec_str.split(","):
+        token = part.strip()
+        if token.startswith(">="):
+            nums = token[2:].strip().split(".")
+            if len(nums) >= 2 and nums[0].isdigit() and nums[1].isdigit():
+                min_ver = (int(nums[0]), int(nums[1]))
+        elif token.startswith("<") and not token.startswith("<="):
+            nums = token[1:].strip().split(".")
+            if len(nums) >= 2 and nums[0].isdigit() and nums[1].isdigit():
+                max_exc = (int(nums[0]), int(nums[1]))
+    return min_ver, max_exc
+
+
+def _write_engine_launcher(
+    venv_bin: Path,
+    launcher_name: str,
+    launcher_module: str,
+    trusted_root: Path,
+) -> Path:
+    if os.name == "nt":
+        launcher_path = venv_bin / f"{launcher_name}.cmd"
+        body = f'@echo off\r\n"%~dp0python.exe" -P -s -m {launcher_module} %*\r\n'
+    else:
+        launcher_path = venv_bin / launcher_name
+        body = (
+            "#!/bin/sh\n"
+            'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+            f'exec "$DIR/python" -P -s -m {launcher_module} "$@"\n'
+        )
+    assert_no_symlink_in_tree(launcher_path, trusted_root)
+    launcher_path.write_text(body, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(launcher_path, 0o700)
+    return launcher_path
 
 
 def _resolve_install_host(pkg_spec: str, env: Dict[str, str]) -> str:
@@ -415,18 +488,46 @@ def install_engine(
 
         uv_path = None if disable_uv else _find_uv(paths.resolved_home())
         base_python = python_bin or sys.executable
+        venv_python_selector = base_python
+        if uv_path and not python_bin and spec.python_version_spec:
+            min_v, max_v = _parse_python_version_bounds(spec.python_version_spec)
+            if not _python_fits_version_bounds(base_python, min_v, max_v):
+                venv_python_selector = spec.python_version_spec
+
+        install_packages: List[str] = (
+            [package_override]
+            if package_override
+            else (list(spec.packages) if spec.packages else [spec.package_spec])
+        )
+        prefer_wheels = bool(spec.prefer_binary_wheels and not package_override)
 
         if uv_path:
-            _run_checked([uv_path, "venv", "--python", base_python, str(staging_venv)], env)
+            _run_checked([uv_path, "venv", "--python", venv_python_selector, str(staging_venv)], env)
             record_progress("install", f"Installing {spec.name} via uv")
             install_attempted = True
-            _run_checked([uv_path, "pip", "install", "--python", str(venv_python), pkg_spec], env)
+            uv_install_argv = [uv_path, "pip", "install", "--python", str(venv_python)]
+            if prefer_wheels:
+                uv_install_argv.append("--only-binary=:all:")
+            uv_install_argv.extend(install_packages)
+            _run_checked(uv_install_argv, env)
         else:
             _run_checked([base_python, "-m", "venv", str(staging_venv)], env)
             pip_bin = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
             record_progress("install", f"Installing {spec.name} via pip")
             install_attempted = True
-            _run_checked([str(pip_bin), "install", "--no-cache-dir", pkg_spec], env)
+            pip_install_argv = [str(pip_bin), "install", "--no-cache-dir"]
+            if prefer_wheels:
+                pip_install_argv.append("--only-binary=:all:")
+            pip_install_argv.extend(install_packages)
+            _run_checked(pip_install_argv, env)
+
+        if spec.verify_imports and not package_override:
+            record_progress("verify", f"Verifying {spec.name} Python runtime imports")
+            import_stmt = "; ".join(f"import {mod}" for mod in spec.verify_imports)
+            _run_checked([str(venv_python), "-c", import_stmt], env)
+
+        if spec.launcher_name and spec.launcher_module:
+            _write_engine_launcher(venv_bin, spec.launcher_name, spec.launcher_module, trusted_tools_root)
 
         record_progress("verify", f"Verifying {spec.name} CLI executables")
         found_bin = _find_in_dir(venv_bin, spec.executables)
@@ -436,7 +537,8 @@ def install_engine(
                 f"Installed {spec.name}, but none of the expected executables ({', '.join(spec.executables)}) were found.",
             )
 
-        version = _probe_installed_package_version(venv_python, pkg_spec, env)
+        version_target = install_packages[0] if install_packages else pkg_spec
+        version = _probe_installed_package_version(venv_python, version_target, env)
         atomic_write_json(
             staging_root / ".installed.json",
             {
