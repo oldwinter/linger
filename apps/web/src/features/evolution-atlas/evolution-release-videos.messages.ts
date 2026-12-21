@@ -57,7 +57,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "SHA-256 verification failed for the downloaded file. Nothing was cached.",
     fallbackKeyHighlightsLabel: "Release highlights",
 
-    // 11 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 12 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -113,6 +113,12 @@ export const evolutionReleaseVideoMessages = defineMessages(
     release_v0_11_0_motif: "The Cobalt Gate & Pocket Relay",
     release_v0_11_0_summary:
       "Completes native Swift iOS Waves 4–9 and Android on-device LLM chat, adds pure-outbound Feishu / Lark and Slack channels, Group threads, steer-first chat, element-snapping Point & Chat, Evolution Atlas release theater, and 10-file single-package releases.",
+
+    release_v0_12_0_title:
+      "Local Voice Engines, Unified Gateway, Storage & 9-Channel Side-Chat Tree",
+    release_v0_12_0_motif: "Production Cut Pending",
+    release_v0_12_0_summary:
+      "Introduces multi-category Local Models with Kokoro v1.1, Qwen3-TTS, FunASR Nano, and Qwen3-ASR voice engines, low-memory Unified Gateway Mode, unified Storage & Files and flattened Settings with an Orca-style Resource Manager, all 9 IM channels in the Another Me side-chat tree, dedicated Point & Chat privacy shield settings, and opt-in Developer Mode. Release showcase film is currently in production.",
   },
 );
 

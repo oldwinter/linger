@@ -654,6 +654,61 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Cloud calls waited behind local model locks, default concurrency capped busy rooms, and releases split assets across companion pre-releases.",
   node_cloud_passthrough_concurrency_v011_after:
     "Cloud lanes execute immediately while protecting local silicon, concurrency scales cleanly across restarts, and every release ships as one concise 10-file package.",
+
+  // v0.12.0 Shipped Milestones
+  node_local_models_voice_gateway_v012_title:
+    "Local Models Hub, Voice Engines & Unified Gateway",
+  node_local_models_voice_gateway_v012_summary:
+    "Adds multi-category local models with hardware acceleration, Kokoro v1.1 / Qwen3-TTS / FunASR Nano / Qwen3-ASR voice engines, and a low-memory Unified Gateway Mode with standalone console and tri-state tray.",
+  node_local_models_voice_gateway_v012_before:
+    "Local LLMs, speech engines, and external OpenAI/Anthropic callers lived in separate tools, and reclaiming desktop RAM meant stopping loaded models.",
+  node_local_models_voice_gateway_v012_after:
+    "Manage multi-category local models and full-dimension voice engines in one hub, and drop into low-memory Gateway Mode without reloading active weights.",
+
+  node_storage_files_library_trash_v012_title:
+    "Unified Storage & Files, Batch Trash & Audio Edit",
+  node_storage_files_library_trash_v012_summary:
+    "Launches batch Library management with safe Trash and physical purge, a unified Storage & Files center, transcript-driven meeting audio editing, and local evidence decision drafts.",
+  node_storage_files_library_trash_v012_before:
+    "Workspace files, model weights, and caches lacked a single cleanup view, non-empty folders required manual pruning, and meeting audio edits happened outside the transcript.",
+  node_storage_files_library_trash_v012_after:
+    "Audit and safely purge storage from one center with verified receipts, manage Library folders in batches, and edit meeting audio directly from its transcript.",
+
+  node_settings_mcp_orca_resources_v012_title:
+    "Flattened Settings, MCP Hub & Orca Resource Tree",
+  node_settings_mcp_orca_resources_v012_summary:
+    "Reorganizes Settings into flat groups with a dedicated Extensions hub (MCP, Skills, two-level Tools), rebuilds Resources into a sortable tree with 28 native icons, and eliminates Web startup waterfalls.",
+  node_settings_mcp_orca_resources_v012_before:
+    "Nested settings hid MCP and tools, process views lacked sortable runtime icons, and desktop/Web menus and startup loads carried extra friction.",
+  node_settings_mcp_orca_resources_v012_after:
+    "Navigate flat Settings and Extensions smoothly, inspect 28 process/runtime icons in an Orca-style tree, and enjoy unified menus, jump spotlights, and leaner startup.",
+
+  node_nine_im_channels_sidechat_v012_title:
+    "All 9 IM Channels in Side-Chat Tree & Workflow Handoffs",
+  node_nine_im_channels_sidechat_v012_summary:
+    "Adds pure-outbound DingTalk Stream, Matrix, and Mattermost channels, merges all 9 IM providers into Another Me's side-chat tree with /status and /stop controls, and adds reusable multi-agent workflow handoffs.",
+  node_nine_im_channels_sidechat_v012_before:
+    "External IM channels sat in an isolated sidebar group without DingTalk, Matrix, or Mattermost, and multi-agent handoffs lacked reusable briefs or code-block file downloads.",
+  node_nine_im_channels_sidechat_v012_after:
+    "All 9 IM channels live naturally inside Another Me's side-chat tree with remote /status and /stop commands, one-click code-block file downloads, and reusable handoff briefs.",
+
+  node_developer_mode_cdp_media_pin_v012_title:
+    "Developer Mode, Loopback CDP & Visual Media Annotation",
+  node_developer_mode_cdp_media_pin_v012_summary:
+    "Introduces opt-in Developer Mode with loopback CDP, full-chain call tracing, and debug panels alongside chat image/video-frame pin and box annotations, failure diagnostics export, and runtime health probes.",
+  node_developer_mode_cdp_media_pin_v012_before:
+    "Inspecting live desktop call traces or pointing at an exact region of a chat image or video frame required external debuggers and manual descriptions.",
+  node_developer_mode_cdp_media_pin_v012_after:
+    "Enable Developer Mode on demand for loopback CDP and trace inspection, pin or box exact media regions right in chat, and rely on idle watchdogs and post-install probes.",
+
+  node_point_chat_shield_region_auto_v012_title:
+    "Point & Chat 4-Layer Privacy Shield & Region Automation",
+  node_point_chat_shield_region_auto_v012_summary:
+    "Adds a dedicated Point & Chat settings page with live preview, custom quick actions, and a 4-layer sensitive-app privacy shield, plus selected-region page automation and local profile review cards.",
+  node_point_chat_shield_region_auto_v012_before:
+    "Point & Chat tuning lived in generic shortcut settings without interactive preview or sensitive-app exclusions, and region-scoped web automations required manual setup.",
+  node_point_chat_shield_region_auto_v012_after:
+    "Preview and customize Point & Chat actions with 4-layer sensitive-app exclusions, configure selected-region web automations directly, and review local profile cards clearly.",
 });
 
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;
