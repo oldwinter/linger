@@ -236,11 +236,11 @@ func (l *serializedRunUsageRowLocker) QueryRow(_ context.Context, sql string, _ 
 	}
 }
 
-func TestStampLockedRunUsageLocksForUpdateAndPreventsSameMillisecondCollision(t *testing.T) {
+func TestStampLockedRunUsageLocksForNoKeyUpdateAndPreventsSameMillisecondCollision(t *testing.T) {
 	t.Parallel()
 
 	// Simulate two concurrent RecordRunOperation transactions sharing the exact
-	// same wall-clock millisecond (5000): the FOR UPDATE row lock serializes
+	// same wall-clock millisecond (5000): the NO KEY UPDATE lock serializes
 	// them so writer 2 observes writer 1's committed usage and stamps 5001.
 	locker := &serializedRunUsageRowLocker{
 		usage:    []byte(`{}`),
@@ -318,8 +318,8 @@ func TestStampLockedRunUsageLocksForUpdateAndPreventsSameMillisecondCollision(t 
 		t.Fatalf("expected 2 locking queries, got %d", len(locker.queries))
 	}
 	for i, q := range locker.queries {
-		if !strings.Contains(strings.ToUpper(q), "FOR UPDATE") {
-			t.Fatalf("query[%d] missing FOR UPDATE row lock: %s", i, q)
+		if !strings.Contains(strings.ToUpper(q), "FOR NO KEY UPDATE") {
+			t.Fatalf("query[%d] missing FOR NO KEY UPDATE row lock: %s", i, q)
 		}
 	}
 }
