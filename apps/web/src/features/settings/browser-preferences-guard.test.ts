@@ -75,6 +75,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Remembers which away recap was dismissed; clearing it would replay a summary, not reset a preference.",
   "features/rooms/chat/action-receipt/action-receipt-preference.ts":
     "Message action receipt visibility preference (`linger.action-receipt.visibility.v1`), owned by Settings -> System -> Network activity, the composer Network activity popover, and inline receipt controls.",
+  "features/rooms/chat/composer-ux-lingerx/composer-ux-preferences.ts":
+    "Inline chat composer height and streaming reply scroll mode preferences (`lingerx:composer-ux:*`), managed directly on the chat composer surface and synchronized across tabs.",
   "features/rooms/chat/use-another-me-onboarding.ts":
     "A one-time intro-seen marker; clearing it would replay onboarding.",
   "features/rooms/chat/voice-mode/voice-mode-mini-window.tsx":

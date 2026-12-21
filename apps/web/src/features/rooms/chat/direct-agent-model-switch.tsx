@@ -23,6 +23,7 @@ import {
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
 } from "../room-queries";
+import { QuickReasoningEffortPopover } from "./composer-ux-lingerx/quick-reasoning-effort-popover";
 import "./direct-agent-model-switch.css";
 
 const loadEditAgentRuntimeDialog = () =>
@@ -203,6 +204,14 @@ function RuntimeSettingsEntry({
           size={13}
         />
       </button>
+      <QuickReasoningEffortPopover
+        busy={busy}
+        client={client}
+        registration={registration}
+        roomId={roomId}
+        tenantId={tenantId}
+        updateInFlightRef={updateInFlightRef}
+      />
       {registration.runtime?.placement?.type === "local" ? (
         <Suspense fallback={null}>
           <ModelSwitchCheckupDot

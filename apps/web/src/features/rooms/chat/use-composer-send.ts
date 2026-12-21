@@ -1,8 +1,9 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type { VoiceDocumentSelection } from "../room-drafts";
+import { restoreComposerFocusSafely } from "./composer-ux-lingerx/use-composer-focus-preservation";
 import { composerMessages } from "./composer.messages";
 import type {
   MessageComposerProps,
@@ -34,6 +35,8 @@ export interface ComposerSendInput {
   ) => Promise<boolean | void> | boolean | void;
   onStageAttachment?: MessageComposerProps["onStageAttachment"];
   picker: ComposerPicker;
+  /** Gently restore composer focus after a successful send when all a11y safety guards pass. */
+  preserveFocusAfterSend?: boolean;
   resolveDocumentLink?: MessageComposerProps["resolveDocumentLink"];
   voice: ComposerVoiceState;
   voiceModeTarget?: VoiceModeTarget;
@@ -62,6 +65,7 @@ export function useComposerSend({
     setMessageError,
     setSubmitting,
     submitting,
+    textareaRef,
     updateBody,
   },
   history,
@@ -69,11 +73,22 @@ export function useComposerSend({
   onSend,
   onStageAttachment,
   picker: { closePicker },
+  preserveFocusAfterSend = true,
   resolveDocumentLink,
   voice: { voiceMaterials, voiceMode },
   voiceModeTarget,
 }: ComposerSendInput) {
   const sendingRef = useRef(false);
+  const focusFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (focusFrameRef.current !== null) {
+        window.cancelAnimationFrame(focusFrameRef.current);
+        focusFrameRef.current = null;
+      }
+    };
+  }, []);
 
   async function send(overrideDeliveryMode?: TeamHubMessageDeliveryMode) {
     if (sendingRef.current) {
@@ -133,6 +148,7 @@ export function useComposerSend({
 
     sendingRef.current = true;
     setSubmitting(true);
+    let sentSuccessfully = false;
     try {
       const committedAttachments = selectedFiles;
       const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
@@ -191,6 +207,7 @@ export function useComposerSend({
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
       onDidSend?.(effectiveDeliveryMode);
+      sentSuccessfully = true;
     } catch (error) {
       setDocumentContexts(documentContexts);
       selectedMentionsRef.current = mentions;
@@ -206,6 +223,18 @@ export function useComposerSend({
     } finally {
       sendingRef.current = false;
       setSubmitting(false);
+      if (sentSuccessfully && preserveFocusAfterSend) {
+        if (focusFrameRef.current !== null) {
+          window.cancelAnimationFrame(focusFrameRef.current);
+        }
+        focusFrameRef.current = window.requestAnimationFrame(() => {
+          focusFrameRef.current = null;
+          restoreComposerFocusSafely(textareaRef.current, {
+            enabled: !disabled && !voiceMode.entered,
+            reason: "post_send",
+          });
+        });
+      }
     }
   }
 

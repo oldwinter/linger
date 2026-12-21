@@ -17,8 +17,10 @@ const maximumComposerHeight = 400;
 
 export interface ComposerTextareaInput {
   attachments: ComposerAttachments;
+  customHeightPx?: number | null;
   draft: ComposerDraft;
   insertion: ComposerReferenceInsertion;
+  maxCustomHeightPx?: number;
   picker: ComposerPicker;
   quoteReply: ComposerQuoteReply;
   ref: ForwardedRef<MessageComposerHandle>;
@@ -35,6 +37,7 @@ export function useComposerTextarea({
     setAttachmentError,
     updateSelectedFiles,
   },
+  customHeightPx = null,
   draft: {
     body,
     bodyRef,
@@ -51,6 +54,7 @@ export function useComposerTextarea({
     visibleBody,
   },
   insertion: { insertEveryoneMentionAtCursor, insertMentionAtCursor },
+  maxCustomHeightPx,
   picker: { closePicker },
   quoteReply: { stageQuoteReply },
   ref,
@@ -88,6 +92,7 @@ export function useComposerTextarea({
       // Continue an existing draft rather than typing ahead of it.
       textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
     },
+    getTextarea: () => textareaRef.current,
     insertEveryoneMention: insertEveryoneMentionAtCursor,
     insertMention: insertMentionAtCursor,
     insertMentionQuietly: (actor) =>
@@ -144,6 +149,8 @@ export function useComposerTextarea({
     pendingCaretRef,
     highlightContentRef,
     voiceModeEntered,
+    customHeightPx,
+    maxCustomHeightPx,
   );
 }
 
@@ -163,6 +170,8 @@ function useComposerTextareaLayout(
   pendingCaretRef: RefObject<number | null>,
   highlightContentRef: RefObject<HTMLDivElement | null>,
   voiceModeActive = false,
+  customHeightPx: number | null = null,
+  maxCustomHeightPx?: number,
 ) {
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
@@ -172,15 +181,22 @@ function useComposerTextareaLayout(
     const observer = new ResizeObserver(([entry]) => {
       if (!entry || entry.contentRect.width === observedWidth) return;
       observedWidth = entry.contentRect.width;
-      resizeComposer(textarea);
+      resizeComposer(textarea, customHeightPx, maxCustomHeightPx);
       syncComposerHighlightScroll(textarea, highlightContentRef.current);
     });
     observer.observe(textarea);
     return () => observer.disconnect();
-  }, [highlightContentRef, textareaRef, voiceModeActive]);
+  }, [
+    customHeightPx,
+    highlightContentRef,
+    maxCustomHeightPx,
+    textareaRef,
+    voiceModeActive,
+  ]);
 
   useLayoutEffect(() => {
-    if (!voiceModeActive) resizeComposer(textareaRef.current);
+    if (!voiceModeActive)
+      resizeComposer(textareaRef.current, customHeightPx, maxCustomHeightPx);
     syncComposerHighlightScroll(
       textareaRef.current,
       highlightContentRef.current,
@@ -195,19 +211,55 @@ function useComposerTextareaLayout(
     }
   }, [
     body,
+    customHeightPx,
     highlightContentRef,
+    maxCustomHeightPx,
     pendingCaretRef,
     textareaRef,
     voiceModeActive,
   ]);
 }
 
-function resizeComposer(textarea: HTMLTextAreaElement | null) {
+function resizeComposer(
+  textarea: HTMLTextAreaElement | null,
+  customHeightPx: number | null = null,
+  maxCustomHeightPx?: number,
+) {
   if (!textarea) {
     return;
   }
 
   const box = textarea.closest<HTMLElement>(".message-composer-box");
+  if (customHeightPx !== null) {
+    const cap = Math.max(
+      customHeightPx,
+      maxCustomHeightPx ?? maximumComposerHeight,
+    );
+    textarea.style.maxHeight = `${cap}px`;
+    textarea.style.height = `${customHeightPx}px`;
+    const style = getComputedStyle(textarea);
+    const singleLineHeight = Math.max(
+      Number.parseFloat(style.minHeight) || 0,
+      (Number.parseFloat(style.lineHeight) || 20) +
+        (Number.parseFloat(style.paddingTop) || 0) +
+        (Number.parseFloat(style.paddingBottom) || 0),
+    );
+    if (box) {
+      if (
+        customHeightPx > singleLineHeight + 1 ||
+        textarea.scrollHeight > singleLineHeight + 1
+      ) {
+        box.dataset.multiline = "true";
+      } else {
+        box.removeAttribute("data-multiline");
+      }
+    }
+    textarea.style.overflowY =
+      textarea.scrollHeight > customHeightPx ? "auto" : "hidden";
+    return;
+  }
+
+  textarea.style.maxHeight = "";
   // Measure at the single-line width: the Document comment pill widens its
   // editor once multiline, which would otherwise alternate near the wrap edge.
   box?.removeAttribute("data-multiline");

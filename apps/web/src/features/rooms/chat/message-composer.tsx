@@ -135,6 +135,8 @@ import {
   syncComposerHighlightScroll,
   useComposerTextarea,
 } from "./use-composer-textarea";
+import { ComposerResizeHandle } from "./composer-ux-lingerx/composer-resize-handle";
+import { useComposerResize } from "./composer-ux-lingerx/use-composer-resize";
 import {
   useComposerVoiceState,
   useComposerVoiceTurn,
@@ -202,6 +204,7 @@ export interface MessageComposerHandle {
   /** Places a mention without moving focus into the composer. */
   insertMentionQuietly: (actor: TeamHubActorRef) => void;
   focus: (options?: FocusOptions) => void;
+  getTextarea?: () => HTMLTextAreaElement | null;
   replaceAttachment: (clientId: string, file: File) => boolean;
   replaceBody: (body: string) => void;
   restoreDraft: (draft: {
@@ -317,6 +320,8 @@ export interface MessageComposerProps {
   slashSectionLabel?: string;
   /** Compact inline strip rendered directly above the composer box (e.g. Airlock draft view). */
   composerHeaderAddon?: ReactNode;
+  /** Enables the top-edge Raycast-style drag handle to customize composer height. */
+  resizable?: boolean;
   /** Extra lightweight toolbar control placed next to the attach/model controls. */
   toolbarAddon?: ReactNode;
 }
@@ -405,6 +410,7 @@ function useMessageComposer(
     onStageAttachment,
     placeholder,
     recentSkillKeys,
+    resizable = false,
     resolveDocumentLink,
     selectedContextMessages = EMPTY_CONTEXT_MESSAGES,
     skillOptions = EMPTY_SKILL_OPTIONS,
@@ -542,9 +548,17 @@ function useMessageComposer(
     onSend,
     onStageAttachment,
     picker,
+    preserveFocusAfterSend: !submitLabel,
     resolveDocumentLink,
     voice,
     voiceModeTarget,
+  });
+  const resizeEnabled = Boolean(
+    resizable && !disabled && !submitLabel && !voice.voiceMode.entered,
+  );
+  const composerResize = useComposerResize({
+    enabled: resizeEnabled,
+    textareaRef: draft.textareaRef,
   });
   const quoteReply = useComposerQuoteReply({ draft });
   const clearReplyContext =
@@ -582,8 +596,10 @@ function useMessageComposer(
   });
   useComposerTextarea({
     attachments,
+    customHeightPx: composerResize.effectiveCustomHeightPx,
     draft,
     insertion,
+    maxCustomHeightPx: composerResize.maxHeightPx,
     picker,
     quoteReply,
     ref,
@@ -621,6 +637,7 @@ function useMessageComposer(
     body,
     closePicker: picker.closePicker,
     commandHints,
+    composerResize,
     deliveryMode: activeDeliveryMode,
     disabled,
     documentMentionsEnabled,
@@ -663,6 +680,7 @@ function useMessageComposer(
     queueModifierHeld,
     resolvingDocumentLinks: draft.resolvingDocumentLinks,
     removeAttachment: attachments.removeAttachment,
+    resizeEnabled,
     retryAttachment: attachments.retryAttachment,
     selectedContextMessages,
     selectedFiles: attachments.selectedFiles,
@@ -785,11 +803,20 @@ function MessageComposerView({
 
       <div
         className="message-composer-box"
+        data-custom-height={
+          controller.composerResize.effectiveCustomHeightPx !== null ||
+          undefined
+        }
+        data-resizable={controller.resizeEnabled || undefined}
+        data-resizing={controller.composerResize.isDragging || undefined}
         data-voice-mode={voiceMode.entered || undefined}
         data-voice-prefix={(voiceMode.entered && visibleBody) || undefined}
         data-attachment-enabled={attachmentEnabled || undefined}
         data-compact={compact || undefined}
       >
+        {controller.resizeEnabled ? (
+          <ComposerResizeHandle controller={controller.composerResize} />
+        ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
         ) : null}

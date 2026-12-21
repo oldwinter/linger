@@ -50,6 +50,7 @@ import { useRoomMessageInteractions } from "./use-room-message-interactions";
 import { useUnansweredFollowUp } from "./use-unanswered-follow-up";
 import { useAnotherMeOnboarding } from "./use-another-me-onboarding";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
+import { useStreamingScrollMode } from "./composer-ux-lingerx/composer-ux-preferences";
 import { leadingYesterdayQuestion } from "./yesterday-question";
 import { useRoomReadBoundary } from "./use-room-read-boundary";
 import type { RoomChatData } from "./use-room-chat-data";
@@ -605,6 +606,7 @@ export function useRoomChatConversationState({
     voiceLiveReplies,
     pendingVoiceTurnIds,
   );
+  const [streamingScrollMode] = useStreamingScrollMode();
   const timeline = useRoomTimelineScroll({
     scope: draftScope,
     firstMessageId,
@@ -625,6 +627,7 @@ export function useRoomChatConversationState({
       delivery.outgoing.length + voiceLiveDraftCount + voiceLiveReplies.length,
     progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}:${liveRepliesVersion}`,
     smoothAutoFollow: Boolean(roomVoiceSession),
+    streamingScrollMode,
   });
   const readBoundary = useRoomReadBoundary(tenantId, roomId);
   const pinnedVoiceSourceIdRef = useRef<string | undefined>(undefined);

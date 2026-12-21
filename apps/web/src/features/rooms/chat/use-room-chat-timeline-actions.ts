@@ -315,7 +315,7 @@ export function useRoomChatTimelineActions(
     const contextIds = (
       value.contextMessages ?? interactions.selectedContextMessages
     ).map((message) => message.id);
-    timeline.scrollToLatest();
+    timeline.handleUserMessageSent();
     await chatActions.sendMessage(value);
     interactions.clearContext(contextIds);
   }
