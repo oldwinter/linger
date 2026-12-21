@@ -186,31 +186,71 @@ export function useActionHomeController({
     writeLocalActionHomeMutes(tenantId, serverMutes);
   }, [feedQuery.isSuccess, serverMutes, tenantId]);
 
-  const invalidateRelated = useCallback(async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: actionHomeFeedQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: actionHomeMutesQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: buildNeedsYouInboxQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "work-items"],
-      }),
-      queryClient.invalidateQueries({
-        queryKey: ["teamhub", tenantId, "rooms"],
-      }),
-      queryClient.invalidateQueries({
-        queryKey: ["agent-look-around-suggestions", tenantId],
-      }),
-    ]);
-  }, [queryClient, tenantId]);
+  const invalidateRelated = useCallback(
+    async (
+      scope:
+        | "all"
+        | "connector"
+        | "decision"
+        | "look_around"
+        | "mutes"
+        | "tracking"
+        | "work_item" = "all",
+    ) => {
+      const invalidations: Promise<void>[] = [
+        queryClient.invalidateQueries({
+          queryKey: actionHomeFeedQueryKey(tenantId),
+        }),
+      ];
+      if (scope === "all" || scope === "mutes") {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: actionHomeMutesQueryKey(tenantId),
+          }),
+        );
+      }
+      if (
+        scope === "all" ||
+        scope === "decision" ||
+        scope === "tracking" ||
+        scope === "work_item" ||
+        scope === "connector"
+      ) {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: buildNeedsYouInboxQueryKey(tenantId),
+          }),
+        );
+      }
+      if (scope === "all" || scope === "look_around" || scope === "work_item") {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ["teamhub", tenantId, "work-items"],
+          }),
+        );
+      }
+      if (scope === "all" || scope === "decision") {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            exact: true,
+            queryKey: ["teamhub", tenantId, "rooms"],
+          }),
+        );
+      }
+      if (scope === "all" || scope === "look_around") {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: ["agent-look-around-suggestions", tenantId],
+          }),
+        );
+      }
+      await Promise.all(invalidations);
+    },
+    [queryClient, tenantId],
+  );
 
   const withBusy = useCallback(
     async (itemId: string, fn: () => Promise<void>) => {
@@ -306,7 +346,7 @@ export function useActionHomeController({
               const controller = buildRoomCardDecisionController({
                 client,
                 onResolved: async () => {
-                  await invalidateRelated();
+                  await invalidateRelated("decision");
                 },
                 roomId: decision.room_id,
                 tenantId,
@@ -345,7 +385,7 @@ export function useActionHomeController({
                 },
               }),
             );
-            await invalidateRelated();
+            await invalidateRelated("look_around");
             const createdId = promoted?.work_item_id;
             const detailTo =
               verb === "new_automation"
@@ -388,7 +428,7 @@ export function useActionHomeController({
                   }),
                   tone: "success",
                 });
-                await invalidateRelated();
+                await invalidateRelated("connector");
                 return;
               }
             }
@@ -424,7 +464,7 @@ export function useActionHomeController({
                   },
                 ),
               );
-              await invalidateRelated();
+              await invalidateRelated("tracking");
               pushReceipt({
                 message: t(m.receiptTrackingDone),
                 tone: "success",
@@ -476,7 +516,7 @@ export function useActionHomeController({
                   },
                 ),
               );
-              await invalidateRelated();
+              await invalidateRelated("tracking");
               pushReceipt({
                 message: t(m.receiptTrackingRescheduled),
                 tone: "success",
@@ -531,7 +571,7 @@ export function useActionHomeController({
                   state: "in_progress",
                 },
               );
-              await invalidateRelated();
+              await invalidateRelated("work_item");
               const canUndoResume =
                 !updated.task_execution && prevState === "waiting";
               pushReceipt({
@@ -571,7 +611,7 @@ export function useActionHomeController({
                   state: "resolved",
                 },
               );
-              await invalidateRelated();
+              await invalidateRelated("work_item");
               const isManagedTask = Boolean(updated.task_execution);
               // Managed tasks only permit resolved -> in_progress (never resolved -> waiting);
               // ordinary Work Items only permit resolved -> open, then open -> prevState.
@@ -730,7 +770,15 @@ export function useActionHomeController({
               );
             };
           }
-          await invalidateRelated();
+          await invalidateRelated(
+            item.look_around
+              ? "look_around"
+              : item.decision
+                ? "decision"
+                : item.tracking_item
+                  ? "tracking"
+                  : "all",
+          );
         } catch {
           // Local session ignore still honors the user's intent even if snooze failed.
         }
@@ -796,7 +844,7 @@ export function useActionHomeController({
               normalizeActionHomeMuteRules(response.items),
             );
           }
-          await invalidateRelated();
+          await invalidateRelated("mutes");
         } catch (error) {
           if (!isUnsupportedStatus(error)) {
             removeLocalActionHomeMute(tenantId, ruleKey);

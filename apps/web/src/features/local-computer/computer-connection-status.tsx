@@ -22,12 +22,42 @@ export function useComputerConnectionStatus(
   }, [computerId, status]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
+    let timer: number | undefined;
+
+    const checkStability = () => {
       if (Date.now() - observation.current.since >= stabilityWindowMs) {
         setDisplay(observation.current.status);
       }
-    }, 1_000);
-    return () => clearInterval(timer);
+    };
+
+    const start = () => {
+      if (timer !== undefined) return;
+      timer = window.setInterval(checkStability, 1_000);
+    };
+
+    const stop = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        checkStability();
+        start();
+      }
+    };
+
+    if (!document.hidden) {
+      start();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [computerId]);
 
   return display;

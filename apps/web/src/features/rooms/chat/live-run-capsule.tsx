@@ -20,6 +20,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { roomRunStatusesQueryOptions } from "../room-queries";
 import {
   projectRuntimeChatPresentation,
   type RuntimeActivityPresentation,
@@ -113,6 +114,14 @@ export function LiveRunDetailsPanel({
     return () => window.clearTimeout(timer);
   }, [steerSentFor]);
 
+  const runStatusesCollection = useQuery({
+    ...roomRunStatusesQueryOptions(client, tenantId, roomId),
+    enabled: false,
+  });
+  const hasLiveStream =
+    (runStatusesCollection.data?.livePublishers ?? 0) > 0 ||
+    streamedEvents.length > 0;
+
   const queriedEvents = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
@@ -121,7 +130,8 @@ export function LiveRunDetailsPanel({
       run.id,
     ),
     enabled: typeof client.api?.GET === "function",
-    refetchInterval: 2_000,
+    refetchInterval: run.status === "active" && !hasLiveStream ? 2_000 : false,
+    refetchIntervalInBackground: false,
     staleTime: 2_000,
   });
 

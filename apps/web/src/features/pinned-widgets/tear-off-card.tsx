@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -98,9 +99,11 @@ function Failure({ error, retry }: { error: unknown; retry?: () => void }) {
 }
 
 export default function TearOffCard({
+  isPopoutWindow: isPopoutWindowProp,
   source,
   rooms,
 }: {
+  isPopoutWindow?: boolean;
   source: TearOffSource;
   rooms: Rooms;
 }) {
@@ -108,6 +111,13 @@ export default function TearOffCard({
   const { client } = useTeamHubRuntime();
   const cache = useQueryClient();
   const tenant = source.tenantId;
+  const ref = useRef<HTMLElement>(null);
+  const [mountedInPopout, setMountedInPopout] = useState(false);
+  useLayoutEffect(() => {
+    const doc = ref.current?.ownerDocument;
+    setMountedInPopout(Boolean(doc && doc !== document));
+  }, []);
+  const isPopoutWindow = isPopoutWindowProp ?? mountedInPopout;
   const [offline, setOffline] = useState(!navigator.onLine);
   useEffect(() => {
     function update() {
@@ -163,11 +173,15 @@ export default function TearOffCard({
     enabled: !!id,
     refetchOnMount: "always",
     networkMode: "always",
-    refetchInterval: 4000,
-    refetchIntervalInBackground: true,
+    refetchInterval: () => {
+      const ownerHidden = isPopoutWindow
+        ? ref.current?.ownerDocument?.hidden
+        : document.hidden;
+      return ownerHidden ? false : 4_000;
+    },
+    refetchIntervalInBackground: isPopoutWindow,
   });
   const card = list.data?.items.find((item) => item.id === id);
-  const ref = useRef<HTMLElement>(null);
   const title = card?.title ?? t(m.title);
   useEffect(() => {
     const doc = ref.current?.ownerDocument;

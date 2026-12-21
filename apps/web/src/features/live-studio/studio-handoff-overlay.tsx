@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type CSSProperties, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { useT } from "@/i18n/use-translation";
@@ -18,6 +18,20 @@ import { liveStudioMessages as m } from "./live-studio.messages";
 import type { LiveStudioHandoffEdge } from "./types";
 
 const MAX_RENDERED_LANES = 10;
+const PAPER_PLANE_TAIL_LAGS = [0.035, 0.075, 0.115] as const;
+
+function computeFlightTiming(
+  visualIdx: number,
+  speedHz: number,
+  lag = 0,
+): { readonly delaySec: number; readonly durationSec: number } {
+  const durationSec = 1 / Math.max(0.05, speedHz);
+  const phase = (((0.32 + visualIdx * 0.27 - lag) % 1) + 1) % 1;
+  return {
+    delaySec: -(phase * durationSec),
+    durationSec,
+  };
+}
 
 export interface HandoffCardBounds {
   readonly height: number;
@@ -162,19 +176,49 @@ export function StudioHandoffOverlay({
   visible,
 }: StudioHandoffOverlayProps) {
   const t = useT();
-  const [clockSec, setClockSec] = useState(0);
   const [hoveredLaneIndex, setHoveredLaneIndex] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pageHidden, setPageHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
 
   const safeWidth = Math.max(1, stageWidth);
   const safeHeight = Math.max(1, stageHeight);
 
   useEffect(() => {
     if (!visible) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 15_000);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+
+    const start = () => {
+      if (timer !== undefined) return;
+      timer = window.setInterval(() => {
+        setNowMs(Date.now());
+      }, 15_000);
+    };
+
+    const stop = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNowMs(Date.now());
+        start();
+      }
+    };
+
+    if (!document.hidden) {
+      start();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [visible]);
 
   const resolvedLanes = useMemo<ResolvedLane[]>(() => {
@@ -274,18 +318,14 @@ export function StudioHandoffOverlay({
     visible &&
     resolvedLanes.some((lane) => lane.edge.kind === "recent_handoff");
 
+  const effectiveLaneIndex = activeLaneIndex ?? hoveredLaneIndex;
+
   useEffect(() => {
     if (!hasAnimatedLiveLanes) return;
-    let lastTs = performance.now();
-    // 25fps lightweight interval keeps window.requestAnimationFrame dedicated
-    // exclusively to the 60fps timelapse canvas while driving smooth plane flight.
-    const timer = window.setInterval(() => {
-      const now = performance.now();
-      const dt = Math.min(100, Math.max(0, now - lastTs));
-      lastTs = now;
-      setClockSec((prev) => prev + dt / 1_000);
-    }, 40);
-    return () => window.clearInterval(timer);
+    const syncHidden = () => setPageHidden(document.hidden);
+    syncHidden();
+    document.addEventListener("visibilitychange", syncHidden);
+    return () => document.removeEventListener("visibilitychange", syncHidden);
   }, [hasAnimatedLiveLanes]);
 
   useEffect(() => {
@@ -303,7 +343,7 @@ export function StudioHandoffOverlay({
     return null;
   }
 
-  const effectiveLaneIndex = activeLaneIndex ?? hoveredLaneIndex;
+  const animationsPaused = !visible || reducedMotion || pageHidden;
   const activeLane =
     effectiveLaneIndex !== null
       ? (resolvedLanes.find((lane) => lane.edgeIndex === effectiveLaneIndex) ??
@@ -316,6 +356,7 @@ export function StudioHandoffOverlay({
         aria-hidden="true"
         className="live-studio-handoff-overlay"
         data-lane-mode={laneMode}
+        data-paused={animationsPaused ? "true" : "false"}
         data-reduced-motion={reducedMotion ? "true" : "false"}
         data-testid="handoff-arcs-overlay"
         preserveAspectRatio="none"
@@ -334,23 +375,8 @@ export function StudioHandoffOverlay({
           const isProminent = isSelected || isConnected || laneMode === "xray";
 
           const speedHz = isSelected ? 0.08 : 0.24 + lane.heat * 0.22;
-          const phase =
-            (((0.32 + visualIdx * 0.27 + clockSec * speedHz) % 1) + 1) % 1;
-          const planePos = evalQuadBezier(
-            lane.geo.start,
-            lane.geo.control,
-            lane.geo.end,
-            phase,
-          );
-          const planeAngleDeg =
-            (evalQuadBezierTangentRad(
-              lane.geo.start,
-              lane.geo.control,
-              lane.geo.end,
-              phase,
-            ) *
-              180) /
-            Math.PI;
+          const planeTiming = computeFlightTiming(visualIdx, speedHz);
+          const motionPath = `path("${lane.geo.pathD}")`;
 
           const laneOpacity = isDimmed
             ? 0.12
@@ -446,42 +472,55 @@ export function StudioHandoffOverlay({
               {/* Live paper-plane flight + subtle trail + target landing ripple */}
               {isLive && !reducedMotion ? (
                 <>
-                  {[0.035, 0.075, 0.115].map((lag, dotIdx) => {
-                    const tailT = phase - lag;
-                    if (tailT < 0.02) return null;
-                    const tailPt = evalQuadBezier(
-                      lane.geo.start,
-                      lane.geo.control,
-                      lane.geo.end,
-                      tailT,
+                  {PAPER_PLANE_TAIL_LAGS.map((lag, dotIdx) => {
+                    const tailTiming = computeFlightTiming(
+                      visualIdx,
+                      speedHz,
+                      lag,
                     );
                     return (
                       <circle
-                        className="live-studio-handoff-tail"
-                        cx={tailPt.x}
-                        cy={tailPt.y}
+                        className="live-studio-handoff-tail live-studio-paper-plane-motion"
+                        cx={0}
+                        cy={0}
                         key={`tail-${dotIdx}`}
                         opacity={0.68 - dotIdx * 0.2}
                         r={2.5 - dotIdx * 0.55}
+                        style={
+                          {
+                            "--handoff-flight-delay": `${tailTiming.delaySec.toFixed(3)}s`,
+                            "--handoff-flight-dur": `${tailTiming.durationSec.toFixed(3)}s`,
+                            offsetPath: motionPath,
+                          } as CSSProperties
+                        }
                       />
                     );
                   })}
                   <g
+                    className="live-studio-paper-plane-motion"
                     data-testid="handoff-paper-plane"
-                    transform={`translate(${planePos.x}, ${planePos.y}) rotate(${planeAngleDeg}) scale(${isSelected ? 1.2 : 1})`}
+                    style={
+                      {
+                        "--handoff-flight-delay": `${planeTiming.delaySec.toFixed(3)}s`,
+                        "--handoff-flight-dur": `${planeTiming.durationSec.toFixed(3)}s`,
+                        offsetPath: motionPath,
+                      } as CSSProperties
+                    }
                   >
-                    <polygon
-                      className="live-studio-paper-plane-wing"
-                      points="9,0 -6,-5.2 -3.2,0 -6,5.2"
-                      strokeLinejoin="round"
-                    />
-                    <line
-                      className="live-studio-paper-plane-fold"
-                      x1="-3.2"
-                      x2="7.5"
-                      y1="0"
-                      y2="0"
-                    />
+                    <g transform={isSelected ? "scale(1.2)" : undefined}>
+                      <polygon
+                        className="live-studio-paper-plane-wing"
+                        points="9,0 -6,-5.2 -3.2,0 -6,5.2"
+                        strokeLinejoin="round"
+                      />
+                      <line
+                        className="live-studio-paper-plane-fold"
+                        x1="-3.2"
+                        x2="7.5"
+                        y1="0"
+                        y2="0"
+                      />
+                    </g>
                   </g>
                   <circle
                     className="live-studio-ripple-ring"
