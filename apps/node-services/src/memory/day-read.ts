@@ -125,7 +125,29 @@ export async function runDayRead(
     runTool: async (name) => ({ ok: false, content: `Unknown tool ${name}` }),
     propose: async (object, _target, rawPayload): Promise<AgentObservation> => {
       try {
-        const sanitized = sanitizeStructuredOutput(rawPayload);
+        const sanitized = sanitizeStructuredOutput(rawPayload, {
+          shouldSanitize: ({ fieldPath, parent }) => {
+            if (object === "memory.md") {
+              if (fieldPath === "change_note") return true;
+              return (
+                /^edits\[\d+\]\.text$/u.test(fieldPath) &&
+                (parent?.op === "add" || parent?.op === "replace")
+              );
+            }
+            if (object === "daily") {
+              return (
+                fieldPath === "title" ||
+                fieldPath === "description" ||
+                /^daily_work\[\d+\]\.(?:topic|text)$/u.test(fieldPath) ||
+                /^(?:resolved_items|unresolved_items|changes_compared_to_yesterday|pattern)\[\d+\]$/u.test(
+                  fieldPath,
+                ) ||
+                /^tomorrow_focus\[\d+\]\.text$/u.test(fieldPath)
+              );
+            }
+            return false;
+          },
+        });
         if (sanitized.strippedCount > 0) {
           memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
             memory_subject_key: options.subject.memorySubjectKey,
@@ -134,6 +156,7 @@ export async function runDayRead(
             removedBytes: sanitized.removedBytes,
             affectedFields: sanitized.affectedFields,
             matchedTags: sanitized.matchedTags,
+            matchedTagCounts: sanitized.matchedTagCounts,
           });
         }
         const payload = sanitized.value;

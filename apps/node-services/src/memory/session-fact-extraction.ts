@@ -49,16 +49,50 @@ export interface FactWindow {
 }
 
 const text = { type: "string" };
-/** ISO-8601 date or timestamp pattern compatible with Ajv, OpenAI/Codex strict
- * JSON Schema, and llama.cpp GBNF grammar engines. */
-const ISO_8601_DATE_OR_TIMESTAMP_PATTERN =
-  "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?$";
-const nullableIsoDateOrTimestamp = {
-  anyOf: [
-    { type: "string", pattern: ISO_8601_DATE_OR_TIMESTAMP_PATTERN },
-    { type: "null" },
-  ],
-};
+// Cross-provider compatible nullable string schema (no complex regex `pattern`
+// or `format`, which fail on Gemini / fine-tuned / strict JSON schema modes);
+// exact real-calendar ISO-8601 date and time ranges are enforced locally.
+const nullableIsoDateOrTimestamp = { type: ["string", "null"] };
+const ISO_DATE_OR_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|([+-])(\d{2}):(\d{2}))?)?$/u;
+
+/**
+ * Validates that `value` is a real calendar ISO-8601 date (`YYYY-MM-DD`) or
+ * timestamp (`YYYY-MM-DDTHH:MM[:SS[.fraction]][Z|±HH:MM]`) with in-range
+ * month, day, hour (00-23), minute (00-59), second (00-59), and offset
+ * (00:00-23:59), rejecting rolled dates (`2026-04-31`, `2026-02-29`) and
+ * out-of-range times (`2026-06-01T99:99:99+99:99`).
+ */
+export function isValidIsoDateOrTimestamp(value: string): boolean {
+  const match = ISO_DATE_OR_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const dayKey = `${match[1]}-${match[2]}-${match[3]}`;
+  const utcDate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    !Number.isFinite(utcDate.getTime()) ||
+    utcDate.toISOString().slice(0, 10) !== dayKey
+  ) {
+    return false;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return false;
+  }
+  if (match[7] !== undefined) {
+    const tzHour = Number(match[8]);
+    const tzMinute = Number(match[9]);
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  return true;
+}
 // Hindsight's FactExtractionResponseNoCausal; strict JSON schema mode needs
 // every field present, so the event dates are nullable instead of optional.
 const RESPONSE_SCHEMA = {
@@ -156,19 +190,13 @@ Content:
 ${window.text}`;
 }
 
-/** The calendar day a model's date starts with. A model also writes days that
- * do not exist, such as `2026-04-00` for some day in April; those give no day,
- * since the `date` column they are stored in refuses them. */
+/** The calendar day a model's date starts with. Rejects nonexistent calendar
+ * days (`2026-04-00`, `2026-04-31`) and invalid clock/offset fields
+ * (`2026-06-01T99:99:99+99:99`). */
 const isoDay = (value: unknown): string | undefined => {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}/u.test(value))
+  if (typeof value !== "string" || !isValidIsoDateOrTimestamp(value))
     return undefined;
-  const day = value.slice(0, 10);
-  const parsed = new Date(`${day}T00:00:00Z`);
-  return day >= "0001" &&
-    Number.isFinite(parsed.getTime()) &&
-    parsed.toISOString().slice(0, 10) === day
-    ? day
-    : undefined;
+  return value.slice(0, 10);
 };
 
 /**
@@ -263,17 +291,26 @@ export const FACT_BATCH_RESPONSE_SCHEMA = {
   },
 };
 
+const FACT_DISPLAY_FIELD_PATTERN =
+  /^windows\[\d+\]\.facts\[\d+\]\.(?:what|when|where|who|why|entities\[\d+\])$/u;
+
 /**
  * Deterministic pre-schema normalizer for `memory.facts` batch output:
- * 1. Strips leaked small-model XML tool-call fragments from all string fields.
+ * 1. Strips leaked small-model XML tool-call fragments ONLY from display/free-text
+ *    fields (`what`, `when`, `where`, `who`, `why`, `entities[*]`), leaving IDs,
+ *    enums, and timestamps (`window_sha256`, `fact_kind`, `fact_type`,
+ *    `occurred_start`, `occurred_end`) untouched.
  * 2. Coerces invalid placeholder values (`"N/A"`, `"n/a"`, `"none"`, `"null"`,
- *    `"unknown"`, `""`) on `occurred_start` / `occurred_end` to `null` while
- *    preserving strict ISO-8601 schema validation for non-placeholder strings.
+ *    `"unknown"`, `""`) ONLY on the expected nullable timestamp fields
+ *    `occurred_start` / `occurred_end` to `null`.
  */
 export function normalizeFactBatchOutput(
   output: Record<string, unknown>,
 ): Record<string, unknown> {
-  const sanitized = sanitizeStructuredOutput(output);
+  const sanitized = sanitizeStructuredOutput(output, {
+    shouldSanitize: ({ fieldPath }) =>
+      FACT_DISPLAY_FIELD_PATTERN.test(fieldPath),
+  });
   if (sanitized.strippedCount > 0) {
     memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
       schemaName: "fact_extraction",
@@ -281,6 +318,7 @@ export function normalizeFactBatchOutput(
       removedBytes: sanitized.removedBytes,
       affectedFields: sanitized.affectedFields,
       matchedTags: sanitized.matchedTags,
+      matchedTagCounts: sanitized.matchedTagCounts,
     });
   }
   const cleaned = sanitized.value;
@@ -323,6 +361,43 @@ export function normalizeFactBatchOutput(
     return { ...entry, facts };
   });
   return changed ? { ...cleaned, windows } : cleaned;
+}
+
+/**
+ * Validates `memory.facts` batch windows and enforces strict real-calendar
+ * ISO-8601 validation on `occurred_start` / `occurred_end` locally.
+ */
+export function validateFactBatchOutput(
+  candidate: Record<string, unknown>,
+  allowedShas: ReadonlySet<string>,
+  maxWindows: number,
+): string | undefined {
+  const windows = candidate.windows;
+  if (!Array.isArray(windows)) return "`windows` must be an array";
+  if (windows.length > maxWindows)
+    return `\`windows\` returned ${windows.length} entries for ${maxWindows} chunks`;
+  for (let w = 0; w < windows.length; w += 1) {
+    const entry = windows[w];
+    const sha = isRecord(entry) ? entry.window_sha256 : undefined;
+    if (typeof sha !== "string" || !allowedShas.has(sha))
+      return `unknown window_sha256: ${String(sha)}`;
+    if (!Array.isArray(entry.facts))
+      return `windows[${w}].facts must be an array`;
+    for (let f = 0; f < entry.facts.length; f += 1) {
+      const fact = entry.facts[f];
+      if (!isRecord(fact)) continue;
+      for (const field of ["occurred_start", "occurred_end"] as const) {
+        const value = fact[field];
+        if (value === null || value === undefined) continue;
+        if (typeof value !== "string" || !isValidIsoDateOrTimestamp(value)) {
+          const rendered =
+            typeof value === "string" ? value : JSON.stringify(value);
+          return `windows[${w}].facts[${f}].${field} is not a valid ISO-8601 date or timestamp: ${rendered} — use YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ, or null`;
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 function escapeBatchWindowDelimiter(text: string): string {
@@ -368,18 +443,8 @@ async function requestBatchFacts(
     normalize: (raw) => normalizeFactBatchOutput(raw),
     // Hindsight's evaluated retain runs at low reasoning effort.
     effort: "low",
-    validate: (candidate) => {
-      const windows = candidate.windows;
-      if (!Array.isArray(windows)) return "`windows` must be an array";
-      if (windows.length > distinct.length)
-        return `\`windows\` returned ${windows.length} entries for ${distinct.length} chunks`;
-      for (const entry of windows) {
-        const sha = isRecord(entry) ? entry.window_sha256 : undefined;
-        if (typeof sha !== "string" || !allowedShas.has(sha))
-          return `unknown window_sha256: ${String(sha)}`;
-      }
-      return undefined;
-    },
+    validate: (candidate) =>
+      validateFactBatchOutput(candidate, allowedShas, distinct.length),
   });
   const facts = new Map<string, ExtractedFact[]>();
   for (const entry of Array.isArray(output.windows) ? output.windows : []) {

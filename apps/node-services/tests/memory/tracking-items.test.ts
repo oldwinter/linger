@@ -543,4 +543,96 @@ describe("daytime Pocket Note refresh", () => {
       }),
     );
   });
+
+  it("rejects non-existent calendar days in due_at and stores valid leap days as UTC", async () => {
+    for (const dueAt of [
+      "2026-04-31T09:00:00+08:00",
+      "2026-02-29T09:00:00Z",
+      "2026-06-01T99:99:99+99:99",
+    ]) {
+      const { store, apply } = setup();
+      await expect(
+        updateTrackingItems(input, store, async () => ({
+          create: [{ ...fields, due_at: dueAt }],
+        })),
+      ).rejects.toThrow("Tracking Item due_at is not an ISO time");
+      expect(apply).not.toHaveBeenCalled();
+    }
+
+    const { store, apply } = setup();
+    await updateTrackingItems(input, store, async ({ user }) =>
+      JSON.parse(user).phase === "extract"
+        ? { create: [{ ...fields, due_at: "2028-02-29T09:00:00+08:00" }] }
+        : { matched: [], update: [] },
+    );
+    expect(apply.mock.calls[0]![1].create).toEqual([
+      expect.objectContaining({ due_at: "2028-02-29T01:00:00.000Z" }),
+    ]);
+  });
+
+  it("never sanitizes retract IDs, source_ref, kind, or due_at control fields", async () => {
+    const kept = noteItem(1, "Send pricing");
+    const removed = noteItem(2, "Book dentist");
+    // Retract IDs with leaked XML tags must stay untouched so validation rejects them.
+    expect(
+      normalizeTrackingOutput(
+        { retract: [`${removed.id}</tool_call>`] },
+        "tracking_retract",
+      ),
+    ).toEqual({ retract: [`${removed.id}</tool_call>`] });
+
+    let retractValidator:
+      | ((
+          output: Record<string, unknown>,
+        ) => string | undefined | Promise<string | undefined>)
+      | undefined;
+    const { store } = setup([kept, removed]);
+    await refreshPocketNoteTrackingItems(
+      refresh("- Send pricing"),
+      store,
+      async ({ user, normalize, validate }) => {
+        const req = JSON.parse(user) as { phase: string };
+        if (req.phase === "retract") {
+          retractValidator = validate;
+          const polluted = { retract: [`${removed.id}</tool_call>`] };
+          const normalized = normalize ? normalize(polluted) : polluted;
+          expect(await validate?.(normalized)).toContain(
+            "unknown retract item id",
+          );
+          return { retract: [] };
+        }
+        return req.phase === "extract"
+          ? { create: [] }
+          : { matched: [], update: [] };
+      },
+    );
+    expect(retractValidator).toBeDefined();
+
+    // source_ref, kind, and due_at are also never sanitized into valid values.
+    const pollutedExtract = normalizeTrackingOutput(
+      {
+        create: [
+          {
+            kind: "todo</tool_call>",
+            content: "Send pricing",
+            due_at: "2026-10-18T10:00:00Z</tool_call>",
+            due_text: null,
+            source_ref: "S1</tool_call>",
+          },
+        ],
+      },
+      "tracking_extract",
+    );
+    expect(pollutedExtract).toEqual({
+      create: [
+        {
+          kind: "todo</tool_call>",
+          content: "Send pricing",
+          due_at: "2026-10-18T10:00:00Z</tool_call>",
+          due_text: null,
+          source_ref: "S1</tool_call>",
+        },
+      ],
+    });
+  });
 });

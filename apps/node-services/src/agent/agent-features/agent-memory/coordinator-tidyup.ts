@@ -119,10 +119,16 @@ function fitPreviousMemory(
   return { summary, memory };
 }
 
+export interface ConsolidatePromptExtraction {
+  readonly key: string;
+  readonly rawMemory: string;
+}
+
 export interface ConsolidatePromptMetadata {
   readonly baseMemorySha256?: string;
   readonly evidenceTexts: readonly string[];
   readonly rawMemoryTexts: readonly string[];
+  readonly extractions: readonly ConsolidatePromptExtraction[];
 }
 
 export interface VerifiedConsolidateOutput {
@@ -295,11 +301,12 @@ export function buildConsolidateBaseShell<TExtraction>(options: {
     }),
   );
   const emptyPrevBytes = utf8Bytes(JSON.stringify({ summary: "", memory: "" }));
+  const roomBeyondShell = Math.max(0, available - shellWithoutPrev);
+  const extractionReserve = Math.min(512, Math.floor(roomBeyondShell / 2));
   const previousBudget = Math.max(
     emptyPrevBytes,
-    Math.floor(
-      (Math.max(0, available - shellWithoutPrev + emptyPrevBytes) * 2) / 3,
-    ),
+    emptyPrevBytes +
+      Math.floor((Math.max(0, roomBeyondShell - extractionReserve) * 2) / 3),
   );
   const previousMemory = fitPreviousMemory(
     { summary: document.summary, memory: document.memory },
@@ -434,15 +441,88 @@ export function verifyConsolidateCandidate(options: {
 export interface ConservativeConsolidateResult {
   readonly markdown: string;
   readonly summary: string;
-  readonly strategy:
-    | "safe_edits_only"
-    | "append_extractions"
-    | "preserve_existing";
+  readonly strategy: "safe_edits_only" | "append_extractions";
+  readonly guarded: SilentDeleteReconcileResult;
   readonly restoredCount: number;
   readonly droppedOpsCount: number;
   readonly droppedDestructiveEditsCount: number;
   readonly addedLinesCount: number;
   readonly blocked: readonly BlockedResurrection[];
+  /**
+   * Unconsumed durable items from each session's sent extraction slice when
+   * `memoryLimit` prevented appending the entire batch.
+   */
+  readonly unconsumedBySession?: ReadonlyMap<string, string>;
+  readonly hasUnconsumedCandidates: boolean;
+}
+
+interface AtomicMarkdownBlock {
+  readonly kind: "fence" | "line";
+  readonly text: string;
+  readonly dedupKey: string;
+}
+
+function normalizeFenceBlockKey(text: string): string {
+  return text.replace(/\r\n/gu, "\n").trim();
+}
+
+function parseAtomicMarkdownBlocks(
+  content: string,
+  options: {
+    readonly dropEphemeral?: boolean;
+    readonly bulletize?: boolean;
+  } = {},
+): AtomicMarkdownBlock[] {
+  const blocks: AtomicMarkdownBlock[] = [];
+  const lines = content.split("\n");
+  let fence: string | undefined;
+  let fencedLines: string[] = [];
+  for (const line of lines) {
+    const state = nextFenceState(line, fence);
+    if (fence !== undefined || state.isFenceLine) {
+      fencedLines.push(line);
+      fence = state.fence;
+      if (fence === undefined) {
+        const text = fencedLines.join("\n").trim();
+        if (text) {
+          blocks.push({
+            kind: "fence",
+            text,
+            dedupKey: `fence:${normalizeFenceBlockKey(text)}`,
+          });
+        }
+        fencedLines = [];
+      }
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed || MEMORY_SECTION_HEADING.test(line) || /^# +\S/u.test(line)) {
+      continue;
+    }
+    if (options.dropEphemeral && isEphemeralStatusLine(line)) continue;
+    const text =
+      options.bulletize && !/^[-*]\s+/u.test(trimmed)
+        ? `- ${trimmed}`
+        : trimmed;
+    const norm = normalizeMemoryLine(text);
+    if (!norm) continue;
+    blocks.push({
+      kind: "line",
+      text,
+      dedupKey: `line:${norm}`,
+    });
+  }
+  if (fencedLines.length > 0) {
+    const text = fencedLines.join("\n").trim();
+    if (text) {
+      blocks.push({
+        kind: "fence",
+        text,
+        dedupKey: `fence:${normalizeFenceBlockKey(text)}`,
+      });
+    }
+  }
+  return blocks;
 }
 
 function demoteNestedHeadingsOutsideFences(content: string): {
@@ -490,65 +570,128 @@ function existingSectionBody(markdown: string, heading: string): string {
   return collected.join("\n").trim();
 }
 
-function collectExistingNormalizedLines(markdown: string): Set<string> {
+function collectExistingBlockKeys(markdown: string): Set<string> {
   const seen = new Set<string>();
-  let fence: string | undefined;
-  for (const line of markdown.split("\n")) {
-    const state = nextFenceState(line, fence);
-    fence = state.fence;
-    if (state.isFenceLine || fence !== undefined) continue;
-    const trimmed = line.trim();
-    if (!trimmed || MEMORY_SECTION_HEADING.test(line) || /^# +\S/u.test(line)) {
-      continue;
-    }
-    seen.add(normalizeMemoryLine(line));
+  for (const block of parseAtomicMarkdownBlocks(markdown)) {
+    seen.add(block.dedupKey);
   }
   return seen;
 }
 
-function extractAppendableLines(
+/**
+ * Probes what durable lines `candidateEdits` would have silently deleted from
+ * `previous` (via `delete` or lossy `replace` edits), so the conservative
+ * fallback can emit accurate `SilentDeleteReconcileResult` diagnostics.
+ */
+function detectAttemptedSilentDeletions(
   previous: string,
-  rawMemoryTexts: readonly string[],
-): string[] {
-  const existing = collectExistingNormalizedLines(previous);
-  const additions: string[] = [];
-  for (const text of rawMemoryTexts) {
-    let fence: string | undefined;
-    for (const line of text.split("\n")) {
-      const state = nextFenceState(line, fence);
-      fence = state.fence;
-      if (state.isFenceLine || fence !== undefined) continue;
-      const trimmed = line.trim();
-      if (
-        !trimmed ||
-        MEMORY_SECTION_HEADING.test(line) ||
-        /^# +\S/u.test(line)
-      ) {
-        continue;
+  candidateEdits: unknown,
+  finalMarkdown: string,
+): SilentDeleteReconcileResult {
+  if (!previous.trim() || !Array.isArray(candidateEdits)) {
+    return {
+      markdown: finalMarkdown,
+      restored: false,
+      restoredEntries: [],
+      restoredHeadings: [],
+    };
+  }
+  const existingHeadings = new Set(memorySectionHeadings(previous));
+  const probeEditsByHeading = new Map<
+    string,
+    { op: "delete" | "replace" | "add"; heading: string; content: string }
+  >();
+  for (const rawEdit of candidateEdits) {
+    if (!isRecord(rawEdit)) continue;
+    const op = rawEdit.op;
+    if (op !== "delete" && op !== "replace" && op !== "add") continue;
+    if (
+      typeof rawEdit.heading !== "string" ||
+      typeof rawEdit.content !== "string"
+    ) {
+      continue;
+    }
+    const heading = rawEdit.heading
+      .trim()
+      .replace(/^#+\s*/u, "")
+      .trim();
+    if (!heading || heading.includes("\n")) continue;
+    if (op === "delete") {
+      if (existingHeadings.has(heading)) {
+        probeEditsByHeading.set(heading, {
+          op: "delete",
+          heading,
+          content: "",
+        });
       }
-      if (isEphemeralStatusLine(line)) continue;
-      const formatted = /^[-*]\s+/u.test(trimmed) ? trimmed : `- ${trimmed}`;
-      const norm = normalizeMemoryLine(formatted);
-      const rawNorm = normalizeMemoryLine(trimmed);
-      if (existing.has(norm) || existing.has(rawNorm)) continue;
-      existing.add(norm);
-      existing.add(rawNorm);
-      additions.push(formatted);
+      continue;
+    }
+    const sanitized = demoteNestedHeadingsOutsideFences(rawEdit.content);
+    if (sanitized.hasUnclosedFence) continue;
+    if (op === "replace" && existingHeadings.has(heading)) {
+      const existing = probeEditsByHeading.get(heading);
+      if (existing?.op !== "delete") {
+        probeEditsByHeading.set(heading, {
+          op: "replace",
+          heading,
+          content: sanitized.content,
+        });
+      }
+    } else if (op === "add" && !existingHeadings.has(heading)) {
+      if (!probeEditsByHeading.has(heading)) {
+        probeEditsByHeading.set(heading, {
+          op: "add",
+          heading,
+          content: sanitized.content,
+        });
+      }
     }
   }
-  return additions;
+  if (probeEditsByHeading.size === 0) {
+    return {
+      markdown: finalMarkdown,
+      restored: false,
+      restoredEntries: [],
+      restoredHeadings: [],
+    };
+  }
+  try {
+    const probeCandidate = applyMemoryEdits(previous, [
+      ...probeEditsByHeading.values(),
+    ]);
+    const reconciled = reconcileSilentMemoryDeletions(
+      previous,
+      probeCandidate,
+      {},
+    );
+    return {
+      markdown: finalMarkdown,
+      restored: reconciled.restored,
+      restoredEntries: reconciled.restoredEntries,
+      restoredHeadings: reconciled.restoredHeadings,
+    };
+  } catch {
+    return {
+      markdown: finalMarkdown,
+      restored: false,
+      restoredEntries: [],
+      restoredHeadings: [],
+    };
+  }
 }
 
 /**
  * Conservative no-loss fallback when consolidation exhausts retries due to
  * invalid ops-diff or malformed edits from a small model:
  * - Never executes `ops`, `delete`, or `forget` edits.
- * - Guarantees 100% of existing durable lines in `previous` survive via
- *   `reconcileSilentMemoryDeletions` with zero authorized forgets.
- * - Prefers applying safe additive/replace edits from the last candidate;
- *   otherwise appends non-duplicate durable extraction lines into
- *   `## Recent Notes` while staying strictly within `memoryLimit`.
- * Returns `undefined` if no safe in-budget consolidation is possible.
+ * - Never overwrites or modifies any existing section body or fenced code block
+ *   in `previous`: only appends deduplicated new content.
+ * - Preserves accurate `guarded` silent-delete restoration diagnostics so
+ *   `agent_memory.silent_delete_restored` is logged whenever the failed
+ *   candidate attempted to drop durable lines.
+ * - Tracks unconsumed candidates per session when `memoryLimit` fills up and
+ *   returns `undefined` on zero progress so waiting candidates are never
+ *   silently cleared.
  */
 export function salvageConservativeConsolidate(options: {
   readonly previous: string;
@@ -586,13 +729,14 @@ export function salvageConservativeConsolidate(options: {
     : 0;
   let droppedDestructiveEditsCount = 0;
 
-  // Strategy 1: keep only safe additive/replace edits (ignoring ops, delete, forget).
+  // Strategy 1: append-only deduplicated delta from non-destructive edits.
+  // Existing section bodies and fenced code blocks are preserved verbatim.
   if (Array.isArray(candidate?.edits) && candidate.edits.length > 0) {
     const existingHeadings = new Set(memorySectionHeadings(previous));
-    const mergedByHeading = new Map<
-      string,
-      { op: "add" | "replace"; content: string }
-    >();
+    const seenKeys = collectExistingBlockKeys(previous);
+    const additionsByHeading = new Map<string, string[]>();
+    let skippedMalformedEdit = false;
+
     for (const rawEdit of candidate.edits) {
       if (!isRecord(rawEdit)) continue;
       const op = rawEdit.op;
@@ -605,88 +749,132 @@ export function salvageConservativeConsolidate(options: {
         typeof rawEdit.heading !== "string" ||
         typeof rawEdit.content !== "string"
       ) {
+        skippedMalformedEdit = true;
         continue;
       }
       const heading = rawEdit.heading
         .trim()
         .replace(/^#+\s*/u, "")
         .trim();
-      if (!heading || heading.includes("\n")) continue;
-      const sanitized = demoteNestedHeadingsOutsideFences(rawEdit.content);
-      if (sanitized.hasUnclosedFence) continue;
-      const safeOp: "add" | "replace" = existingHeadings.has(heading)
-        ? "replace"
-        : "add";
-      const prev = mergedByHeading.get(heading);
-      let nextContent = sanitized.content;
-      if (op === "add" && safeOp === "replace" && !prev) {
-        const existingBody = existingSectionBody(previous, heading);
-        if (existingBody) {
-          nextContent = `${existingBody}\n${sanitized.content.trim()}`;
-        }
+      if (!heading || heading.includes("\n")) {
+        skippedMalformedEdit = true;
+        continue;
       }
-      mergedByHeading.set(heading, {
-        op: safeOp,
-        content: prev
-          ? `${prev.content.trimEnd()}\n${nextContent.trim()}`
-          : nextContent,
-      });
+      const sanitized = demoteNestedHeadingsOutsideFences(rawEdit.content);
+      if (sanitized.hasUnclosedFence) {
+        skippedMalformedEdit = true;
+        continue;
+      }
+      const blocks = parseAtomicMarkdownBlocks(sanitized.content);
+      const bucket = additionsByHeading.get(heading) ?? [];
+      for (const block of blocks) {
+        if (seenKeys.has(block.dedupKey)) continue;
+        seenKeys.add(block.dedupKey);
+        bucket.push(block.text);
+      }
+      if (bucket.length > 0) {
+        additionsByHeading.set(heading, bucket);
+      }
     }
-    if (mergedByHeading.size > 0) {
-      const safeEdits = [...mergedByHeading.entries()].map(
-        ([heading, { op, content }]) => ({ op, heading, content }),
+
+    if (!skippedMalformedEdit && additionsByHeading.size > 0) {
+      const appendOnlyEdits = [...additionsByHeading.entries()].map(
+        ([heading, items]) => {
+          if (existingHeadings.has(heading)) {
+            const existingBody = existingSectionBody(previous, heading);
+            return {
+              op: "replace" as const,
+              heading,
+              content: existingBody
+                ? `${existingBody}\n${items.join("\n")}`
+                : items.join("\n"),
+            };
+          }
+          return {
+            op: "add" as const,
+            heading,
+            content: items.join("\n"),
+          };
+        },
       );
       try {
-        const edited = applyMemoryEdits(previous, safeEdits);
+        const edited = applyMemoryEdits(previous, appendOnlyEdits);
         // Zero authorized forgets -> 100% of existing durable lines survive.
-        const guarded = reconcileSilentMemoryDeletions(previous, edited, {});
+        const guardedBase = reconcileSilentMemoryDeletions(
+          previous,
+          edited,
+          {},
+        );
         const antiRes = filterResurrectedMemoryLines(
           previous,
-          guarded.markdown,
+          guardedBase.markdown,
           retiredEntries,
           promptMeta?.evidenceTexts ?? [],
           { nowMs },
         );
-        if (utf8Bytes(antiRes.markdown) <= memoryLimit) {
-          const beforeCount = collectExistingNormalizedLines(previous).size;
-          const afterCount = collectExistingNormalizedLines(
+        const beforeKeys = collectExistingBlockKeys(previous);
+        const afterKeys = collectExistingBlockKeys(antiRes.markdown);
+        let addedLinesCount = 0;
+        for (const key of afterKeys) {
+          if (!beforeKeys.has(key)) addedLinesCount += 1;
+        }
+        if (addedLinesCount > 0 && utf8Bytes(antiRes.markdown) <= memoryLimit) {
+          const attempted = detectAttemptedSilentDeletions(
+            previous,
+            candidate.edits,
             antiRes.markdown,
-          ).size;
+          );
+          const guarded: SilentDeleteReconcileResult = attempted.restored
+            ? attempted
+            : { ...guardedBase, markdown: antiRes.markdown };
           return {
             markdown: antiRes.markdown,
             summary: candidateSummary,
             strategy: "safe_edits_only",
+            guarded,
             restoredCount: guarded.restoredEntries.length,
             droppedOpsCount,
             droppedDestructiveEditsCount,
-            addedLinesCount: Math.max(0, afterCount - beforeCount),
+            addedLinesCount,
             blocked: antiRes.blocked,
+            hasUnconsumedCandidates: false,
           };
         }
       } catch {
-        // Fall through to Strategy 2 if safe edits still fail validation.
+        // Fall through to Strategy 2 if append-only edits fail validation.
       }
     }
   }
 
-  // Strategy 2: keep previous memory intact and safely append non-duplicate
-  // durable extraction lines into `## Recent Notes`.
-  const appendable = extractAppendableLines(
-    previous,
-    promptMeta?.rawMemoryTexts ?? [],
-  );
-  if (appendable.length === 0) {
-    if (utf8Bytes(previous) > memoryLimit) return undefined;
-    return {
-      markdown: previous,
-      summary: candidateSummary,
-      strategy: "preserve_existing",
-      restoredCount: 0,
-      droppedOpsCount,
-      droppedDestructiveEditsCount,
-      addedLinesCount: 0,
-      blocked: [],
-    };
+  // Strategy 2: keep previous memory intact and append non-duplicate durable
+  // extraction items per session into `## Recent Notes`, preserving every
+  // unconsumed item per session when `memoryLimit` fills up.
+  const promptExtractions: readonly ConsolidatePromptExtraction[] = promptMeta
+    ?.extractions.length
+    ? promptMeta.extractions
+    : (promptMeta?.rawMemoryTexts ?? []).map((rawMemory, idx) => ({
+        key: `session_${idx}`,
+        rawMemory,
+      }));
+  const seenKeys = collectExistingBlockKeys(previous);
+  interface SessionAppendItem {
+    readonly sessionKey: string;
+    readonly text: string;
+  }
+  const sessionItems: SessionAppendItem[] = [];
+  for (const ext of promptExtractions) {
+    for (const block of parseAtomicMarkdownBlocks(ext.rawMemory, {
+      dropEphemeral: true,
+      bulletize: true,
+    })) {
+      if (seenKeys.has(block.dedupKey)) continue;
+      seenKeys.add(block.dedupKey);
+      sessionItems.push({ sessionKey: ext.key, text: block.text });
+    }
+  }
+  if (sessionItems.length === 0) {
+    // Zero-progress fallback must never silently clear waiting candidates.
+    return undefined;
   }
 
   const recentHeading = "Recent Notes";
@@ -696,11 +884,22 @@ export function salvageConservativeConsolidate(options: {
     ? existingSectionBody(previous, recentHeading)
     : "";
   const keptAdditions: string[] = [];
+  const unconsumedLists = new Map<string, string[]>();
+  for (const ext of promptExtractions) {
+    if (!unconsumedLists.has(ext.key)) {
+      unconsumedLists.set(ext.key, []);
+    }
+  }
   let bestMarkdown = previous;
   let bestBlocked: readonly BlockedResurrection[] = [];
+  let budgetExhausted = false;
 
-  for (const line of appendable) {
-    const trialAdditions = [...keptAdditions, line];
+  for (const item of sessionItems) {
+    if (budgetExhausted) {
+      unconsumedLists.get(item.sessionKey)!.push(item.text);
+      continue;
+    }
+    const trialAdditions = [...keptAdditions, item.text];
     const content = existingRecentBody
       ? `${existingRecentBody}\n${trialAdditions.join("\n")}`
       : trialAdditions.join("\n");
@@ -712,35 +911,59 @@ export function salvageConservativeConsolidate(options: {
     const edited = applyMemoryEdits(previous, [edit]);
     // Reconcile with zero forgets so every existing line in Recent Notes and
     // every other section stays untouched.
-    const guarded = reconcileSilentMemoryDeletions(previous, edited, {});
+    const guardedBase = reconcileSilentMemoryDeletions(previous, edited, {});
     const antiRes = filterResurrectedMemoryLines(
       previous,
-      guarded.markdown,
+      guardedBase.markdown,
       retiredEntries,
       promptMeta?.evidenceTexts ?? [],
       { nowMs },
     );
-    if (utf8Bytes(antiRes.markdown) > memoryLimit) break;
-    keptAdditions.push(line);
+    if (utf8Bytes(antiRes.markdown) > memoryLimit) {
+      budgetExhausted = true;
+      unconsumedLists.get(item.sessionKey)!.push(item.text);
+      continue;
+    }
+    keptAdditions.push(item.text);
     bestMarkdown = antiRes.markdown;
     bestBlocked = antiRes.blocked;
   }
 
-  if (keptAdditions.length === 0) {
+  const beforeKeys = collectExistingBlockKeys(previous);
+  const afterKeys = collectExistingBlockKeys(bestMarkdown);
+  let addedLinesCount = 0;
+  for (const key of afterKeys) {
+    if (!beforeKeys.has(key)) addedLinesCount += 1;
+  }
+  if (addedLinesCount === 0) {
+    // Reject zero-progress batch so waiting candidates remain intact.
     return undefined;
   }
 
-  const beforeCount = collectExistingNormalizedLines(previous).size;
-  const afterCount = collectExistingNormalizedLines(bestMarkdown).size;
+  const unconsumedBySession = new Map<string, string>();
+  let hasUnconsumedCandidates = false;
+  for (const [sessionKey, items] of unconsumedLists.entries()) {
+    const joined = items.join("\n");
+    unconsumedBySession.set(sessionKey, joined);
+    if (joined.length > 0) hasUnconsumedCandidates = true;
+  }
+  const guarded = detectAttemptedSilentDeletions(
+    previous,
+    candidate?.edits,
+    bestMarkdown,
+  );
   return {
     markdown: bestMarkdown,
     summary: candidateSummary,
     strategy: "append_extractions",
-    restoredCount: 0,
+    guarded,
+    restoredCount: guarded.restoredEntries.length,
     droppedOpsCount,
     droppedDestructiveEditsCount,
-    addedLinesCount: Math.max(0, afterCount - beforeCount),
+    addedLinesCount,
     blocked: bestBlocked,
+    unconsumedBySession,
+    hasUnconsumedCandidates,
   };
 }
 
@@ -851,6 +1074,7 @@ export function verifyDreamCandidate(options: {
   const appliedOps = applyMemoryLineOps(previous, candidate.ops, {
     expectedMemorySha256,
     nowMs,
+    protectPermanentOnRetire: true,
   });
   if (utf8Bytes(appliedOps.markdown) > utf8Bytes(previous)) {
     throw new InvalidMemoryOutputError(
@@ -908,7 +1132,9 @@ export function parseConsolidatePromptMetadata(
 ): ConsolidatePromptMetadata {
   try {
     const parsed: unknown = JSON.parse(prompt);
-    if (!isRecord(parsed)) return { evidenceTexts: [], rawMemoryTexts: [] };
+    if (!isRecord(parsed)) {
+      return { evidenceTexts: [], rawMemoryTexts: [], extractions: [] };
+    }
     const baseMemorySha256 =
       typeof parsed.base_memory_sha256 === "string" &&
       /^[a-f0-9]{64}$/u.test(parsed.base_memory_sha256)
@@ -916,12 +1142,19 @@ export function parseConsolidatePromptMetadata(
         : undefined;
     const evidenceTexts: string[] = [];
     const rawMemoryTexts: string[] = [];
+    const extractions: ConsolidatePromptExtraction[] = [];
     if (Array.isArray(parsed.extractions)) {
-      for (const item of parsed.extractions) {
+      for (let i = 0; i < parsed.extractions.length; i += 1) {
+        const item = parsed.extractions[i];
         if (!isRecord(item)) continue;
+        const key =
+          typeof item.key === "string" && item.key.length > 0
+            ? item.key
+            : `session_${i}`;
         if (typeof item.raw_memory === "string" && item.raw_memory.trim()) {
           evidenceTexts.push(item.raw_memory);
           rawMemoryTexts.push(item.raw_memory);
+          extractions.push({ key, rawMemory: item.raw_memory });
         }
         if (typeof item.summary === "string" && item.summary.trim()) {
           evidenceTexts.push(item.summary);
@@ -932,9 +1165,10 @@ export function parseConsolidatePromptMetadata(
       ...(baseMemorySha256 ? { baseMemorySha256 } : {}),
       evidenceTexts,
       rawMemoryTexts,
+      extractions,
     };
   } catch {
-    return { evidenceTexts: [], rawMemoryTexts: [] };
+    return { evidenceTexts: [], rawMemoryTexts: [], extractions: [] };
   }
 }
 

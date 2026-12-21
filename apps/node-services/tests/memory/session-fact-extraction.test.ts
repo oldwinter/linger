@@ -11,8 +11,10 @@ import {
   factUserMessage,
   factWindows,
   FACT_WINDOW_CHARS,
+  isValidIsoDateOrTimestamp,
   normalizeExtractedFacts,
   normalizeFactBatchOutput,
+  validateFactBatchOutput,
 } from "../../src/memory/session-fact-extraction.js";
 import { chunkSource } from "../../src/memory/search/chunks.js";
 import {
@@ -516,38 +518,84 @@ describe("Session fact extraction", () => {
       ],
     };
 
-    // Raw Spark-4B output with "N/A" violates the strict ISO-8601/null schema.
-    expect(
-      schemaProblem(FACT_BATCH_RESPONSE_SCHEMA, sparkOutput),
-    ).toBeDefined();
+    // Online schema stays cross-provider compatible (nullable string with no complex regex pattern/format).
+    const factProps =
+      FACT_BATCH_RESPONSE_SCHEMA.properties.windows.items.properties.facts.items
+        .properties;
+    expect(factProps.occurred_start).toEqual({ type: ["string", "null"] });
+    expect(factProps.occurred_end).toEqual({ type: ["string", "null"] });
 
     // Pre-schema normalization coerces "N/A"/"n/a"/"unknown"/"" -> null and strips XML tail leaks.
     const normalized = normalizeFactBatchOutput(sparkOutput);
     expect(
       schemaProblem(FACT_BATCH_RESPONSE_SCHEMA, normalized),
     ).toBeUndefined();
+    const allowedShas = new Set([window!.window.sha256]);
+    expect(validateFactBatchOutput(normalized, allowedShas, 1)).toBeUndefined();
 
-    // Non-placeholder garbage timestamps are still rejected by strict schema validation.
-    const badTimestamp = {
+    // Non-placeholder garbage, rolled calendar days, and out-of-range clock/offset timestamps
+    // are rejected locally (including 2026-06-01T99:99:99+99:99).
+    for (const invalidTs of [
+      "next Tuesday",
+      "2026-06-01T99:99:99+99:99",
+      "2026-06-01T24:00:00Z",
+      "2026-06-01T12:60:00Z",
+      "2026-06-01T12:00:00+25:00",
+      "2026-04-31",
+      "2026-02-29",
+      "2026-12-21</tool_call>",
+    ]) {
+      expect(isValidIsoDateOrTimestamp(invalidTs)).toBe(false);
+      const badTimestamp = normalizeFactBatchOutput({
+        windows: [
+          {
+            window_sha256: window!.window.sha256,
+            facts: [
+              {
+                ...fact("Meeting scheduled"),
+                fact_kind: "event",
+                occurred_start: invalidTs,
+                occurred_end: null,
+              },
+            ],
+          },
+        ],
+      });
+      expect(validateFactBatchOutput(badTimestamp, allowedShas, 1)).toContain(
+        "occurred_start is not a valid ISO-8601 date or timestamp",
+      );
+      const normalizedFacts = normalizeExtractedFacts(
+        (badTimestamp.windows as Record<string, unknown>[])[0],
+      );
+      expect(normalizedFacts[0]).not.toHaveProperty("occurred_start");
+    }
+
+    // Leap day and valid ISO timestamps pass local validation.
+    expect(isValidIsoDateOrTimestamp("2028-02-29")).toBe(true);
+    expect(isValidIsoDateOrTimestamp("2026-12-21T19:59:19+08:00")).toBe(true);
+
+    // Control/ID fields (window_sha256, fact_kind, fact_type) are NEVER sanitized.
+    const pollutedControl = normalizeFactBatchOutput({
       windows: [
         {
-          window_sha256: window!.window.sha256,
+          window_sha256: `${window!.window.sha256}</tool_call>`,
           facts: [
             {
-              ...fact("Meeting scheduled"),
-              fact_kind: "event",
-              occurred_start: "next Tuesday",
-              occurred_end: null,
+              ...fact("Control field check"),
+              fact_kind: "event</tool_call>",
             },
           ],
         },
       ],
-    };
+    });
     expect(
-      schemaProblem(
-        FACT_BATCH_RESPONSE_SCHEMA,
-        normalizeFactBatchOutput(badTimestamp),
-      ),
+      (pollutedControl.windows as Record<string, unknown>[])[0]!.window_sha256,
+    ).toBe(`${window!.window.sha256}</tool_call>`);
+    expect(validateFactBatchOutput(pollutedControl, allowedShas, 1)).toContain(
+      "unknown window_sha256",
+    );
+    expect(
+      schemaProblem(FACT_BATCH_RESPONSE_SCHEMA, pollutedControl),
     ).toBeDefined();
 
     // End-to-end through extractWindowBatch applying args.normalize + Ajv schemaProblem.

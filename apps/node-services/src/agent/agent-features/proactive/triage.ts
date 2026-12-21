@@ -69,7 +69,7 @@ const COMPACT_WINDOW_TRIAGE_INSTRUCTIONS = [
   "Actions:",
   '- "NO_REPLY": chatter, answered questions, in-turn work, duplicate open items, or nothing concrete to follow up (`tracking_title: null, summary: null`).',
   '- "track": one concrete future follow-up/reminder/commitment/waiting question not urgent now (`tracking_title: "<= 200 chars>", summary: null`).',
-  '- "wake": urgent conflict/deadline, must tell user now, complex multi-item updates, or shadow rule divergence (`tracking_title: null, summary: "<compact summary>"`).',
+  '- "wake": urgent/imminent conflict or deadline, something the user must be told now, multiple complex tracking updates/routines, or shadow rule divergence (`tracking_title: null, summary: "<compact summary>"`).',
   'Always set "reason" to one brief phrase (<= 120 chars; max 240). Set unused nullable fields to JSON null (never "N/A" or "").',
 ].join("\n");
 
@@ -79,22 +79,28 @@ function clipText(value: string, maxChars: number): string {
   return `${trimmed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
 }
 
+const TRIAGE_DISPLAY_FIELDS = new Set(["reason", "tracking_title", "summary"]);
+
 /**
- * Strips leaked small-model XML tool-call tags and coerces nullable placeholder
- * strings (`"N/A"`, `"null"`, `""`) on `tracking_title` / `summary` to `null`
- * before schema validation.
+ * Strips leaked small-model XML tool-call tags ONLY from display/free-text
+ * fields (`reason`, `tracking_title`, `summary`) — never from the control
+ * `action` field — and coerces nullable placeholder strings (`"N/A"`, `"null"`,
+ * `""`) on `tracking_title` / `summary` to `null` before schema validation.
  */
 export function normalizeProactiveTriageOutput(
   output: Record<string, unknown>,
   logger?: Pick<AgentLogger, "log">,
 ): Record<string, unknown> {
-  const sanitized = sanitizeStructuredOutput(output);
+  const sanitized = sanitizeStructuredOutput(output, {
+    shouldSanitize: ({ fieldPath }) => TRIAGE_DISPLAY_FIELDS.has(fieldPath),
+  });
   if (sanitized.strippedCount > 0) {
     logger?.log("warn", "proactive.triage_tool_call_leak_sanitized", {
       strippedCount: sanitized.strippedCount,
       removedBytes: sanitized.removedBytes,
       affectedFields: sanitized.affectedFields,
       matchedTags: sanitized.matchedTags,
+      matchedTagCounts: sanitized.matchedTagCounts,
     });
   }
   const cleaned = sanitized.value;

@@ -35,10 +35,17 @@ const ANY_ISO_DATE = /\b(\d{4}-\d{2})-\d{2}\b/u;
 const LINE_REF_PATTERN = /^L([1-9]\d*)#([a-f0-9]{4})$/u;
 const MONTH_KEY_PATTERN = /^\d{4}-\d{2}$/u;
 
-// Durable preference/policy terms exempt a line from deterministic status-line
-// salvage so long-lived rules are never mistaken for transient work status.
+// Durable preference/policy/requirement terms exempt a line from deterministic
+// status-line salvage and automated Dream retirement so long-lived rules are
+// never mistaken for transient work status.
 const SALVAGE_EXEMPTION_PATTERN =
-  /\b(?:always|never|prefer(?:s|red)?|rule|policy|convention|invariant|guideline|standard|must\s+not|do\s+not|don't|default\s+to)\b/iu;
+  /\b(?:always|never|prefer(?:s|red)?|rule|policy|convention|invariant|guideline|standard|must(?:\s+not)?|do\s+not|don't|default\s+to|require(?:s|d)?|pinned?|forbidden|prohibited|redline)\b/iu;
+
+const EXPLICIT_PERMANENT_TAG_PATTERN =
+  /\[(?:permanent|pinned?|protected)\]|<!--\s*permanent\s*-->/iu;
+
+const TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+|\b[A-Z][A-Z0-9_]{2,}=[^\s]+)/u;
 
 // Structural ephemeral work-state markers inspired by Orca's Stage-0 salvage
 // detector. A line must match at least 2 distinct markers and carry no
@@ -164,12 +171,29 @@ export function countEphemeralStatusMarkers(line: string): number {
   return count;
 }
 
+/**
+ * Reports whether a durable MEMORY.md line carries explicit permanent
+ * protection markers (`[permanent]`, `[pinned]`, `<!-- permanent -->`),
+ * structural version/env-var toolchain pins (`Node >=26.5.0`,
+ * `GOTOOLCHAIN=go1.26.5`), or standing policy/requirement terms that must not
+ * be auto-salvaged as ephemeral status or retired by scheduled Dream pruning.
+ */
+export function isProtectedPermanentMemoryLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  return (
+    EXPLICIT_PERMANENT_TAG_PATTERN.test(trimmed) ||
+    TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN.test(trimmed) ||
+    SALVAGE_EXEMPTION_PATTERN.test(trimmed)
+  );
+}
+
 /** Reports whether a line qualifies for zero-LLM Stage-0 status-line salvage. */
 export function isEphemeralStatusLine(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return false;
   if (HEADING.test(line) || DOC_TITLE.test(line)) return false;
-  if (SALVAGE_EXEMPTION_PATTERN.test(trimmed)) return false;
+  if (isProtectedPermanentMemoryLine(trimmed)) return false;
   return countEphemeralStatusMarkers(trimmed) >= 2;
 }
 
@@ -507,10 +531,6 @@ function resolveLineRef(
   return entry;
 }
 
-function hasPopulatedDropList(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value) && value.length > 0;
-}
-
 function overlappingKeepDropRef(
   keep: unknown,
   drop: unknown,
@@ -536,7 +556,8 @@ function isNonNullField(value: unknown): boolean {
  * - exact `L<n>#<hash>` existence and hash integrity
  * - optional optimistic concurrency check against `expectedMemorySha256`
  * - strict per-op field isolation (e.g. rejecting `retire` ops that set
- *   `keep`/`drop`/`merged_text` or repeat the same ref in `keep` and `drop`)
+ *   `keep`, `drop` (including `[]`), `merged_text`, or `month_key`)
+ * - optional Dream protection rejecting `retire` on protected permanent rules
  * - no duplicate/conflicting targets across ops
  * - strict <= 25% cap on `merge + retire` removals per pass (`demote` uncapped)
  */
@@ -547,6 +568,7 @@ export function applyMemoryLineOps(
     readonly expectedMemorySha256?: string;
     readonly nowMs?: number;
     readonly maxMergeRetireRatio?: number;
+    readonly protectPermanentOnRetire?: boolean;
   } = {},
 ): ApplyMemoryLineOpsResult {
   if (ops === undefined || ops === null) {
@@ -628,9 +650,13 @@ export function applyMemoryLineOps(
     const record = rawOp as Record<string, unknown>;
     const op = record.op;
     if (op === "merge") {
-      if (isNonNullField(record.target)) {
+      if (
+        isNonNullField(record.target) ||
+        isNonNullField(record.reason) ||
+        isNonNullField(record.month_key)
+      ) {
         throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Invalid merge op: "merge" must set target=null (use keep and drop, not target)`,
+          `ops[${opIndex}]: Invalid merge op: "merge" must set target=null, reason=null, and month_key=null (use only keep, drop, and optional merged_text)`,
         );
       }
       const keepEntry = resolveLineRef(annotated, record.keep, "merge.keep");
@@ -684,16 +710,17 @@ export function applyMemoryLineOps(
     }
     if (op === "retire") {
       const overlap = overlappingKeepDropRef(record.keep, record.drop);
-      const hasMergeFields =
+      const hasDisallowedFields =
         isNonNullField(record.keep) ||
-        hasPopulatedDropList(record.drop) ||
-        isNonNullField(record.merged_text);
+        isNonNullField(record.drop) ||
+        isNonNullField(record.merged_text) ||
+        isNonNullField(record.month_key);
       if (overlap) {
         throw new InvalidMemoryOutputError(
           `ops[${opIndex}]: Invalid retire op (${overlap}): "retire" placed ref ${overlap} in both keep and drop with merge-only fields — set keep=null, drop=null, merged_text=null, month_key=null on "retire" (only target + reason), or use op="merge" with distinct keep and drop refs to deduplicate lines`,
         );
       }
-      if (hasMergeFields) {
+      if (hasDisallowedFields) {
         const refHint =
           typeof record.target === "string"
             ? ` (${normalizeLineRefToken(record.target)})`
@@ -701,7 +728,15 @@ export function applyMemoryLineOps(
               ? ` (${normalizeLineRefToken(record.keep)})`
               : "";
         throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Invalid retire op${refHint}: "retire" must not set keep, drop, or merged_text (set them to null; use op="merge" to deduplicate lines or op="retire" with only target + reason)`,
+          `ops[${opIndex}]: Invalid retire op${refHint}: "retire" must set keep=null, drop=null, merged_text=null, and month_key=null (provide only target + reason)`,
+        );
+      }
+      if (
+        isNonNullField(record.reason) &&
+        (typeof record.reason !== "string" || !record.reason.trim())
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire reason — provide a non-empty string or null`,
         );
       }
       const targetEntry = resolveLineRef(
@@ -709,6 +744,14 @@ export function applyMemoryLineOps(
         record.target,
         "retire.target",
       );
+      if (
+        options.protectPermanentOnRetire &&
+        isProtectedPermanentMemoryLine(targetEntry.normalizedLine)
+      ) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Dream cannot retire protected permanent rule/constraint (${targetEntry.ref}) — keep permanent toolchain, environment, security, and standing policy lines intact (use op="merge" only to deduplicate redundant rules, or omit this op)`,
+        );
+      }
       claim(targetEntry, "retire.target");
       removals.add(targetEntry.lineNumber);
       mergeAndRetireCount += 1;
@@ -726,17 +769,18 @@ export function applyMemoryLineOps(
       continue;
     }
     if (op === "demote") {
-      const hasMergeFields =
+      const hasDisallowedFields =
         isNonNullField(record.keep) ||
-        hasPopulatedDropList(record.drop) ||
-        isNonNullField(record.merged_text);
-      if (hasMergeFields) {
+        isNonNullField(record.drop) ||
+        isNonNullField(record.merged_text) ||
+        isNonNullField(record.reason);
+      if (hasDisallowedFields) {
         const refHint =
           typeof record.target === "string"
             ? ` (${normalizeLineRefToken(record.target)})`
             : "";
         throw new InvalidMemoryOutputError(
-          `ops[${opIndex}]: Invalid demote op${refHint}: "demote" must not set keep, drop, or merged_text (set them to null; provide only target and optional month_key)`,
+          `ops[${opIndex}]: Invalid demote op${refHint}: "demote" must set keep=null, drop=null, merged_text=null, and reason=null (provide only target and optional month_key)`,
         );
       }
       const targetEntry = resolveLineRef(
@@ -864,6 +908,57 @@ function clipTextToUtf8Budget(value: string, maxBytes: number): string {
   return `${value.slice(0, end).trimEnd()}${suffix}`;
 }
 
+function clipFencedBlockToUtf8Budget(
+  blockText: string,
+  maxBytes: number,
+): string {
+  const blockLines = blockText.split("\n");
+  const openLine = blockLines[0] ?? "";
+  const openState = nextFenceState(openLine, undefined);
+  if (!openState.isFenceLine || !openState.fence) {
+    return clipTextToUtf8Budget(blockText, maxBytes);
+  }
+  const closeLine = openState.fence;
+  const wrapper = `${openLine}\n${closeLine}`;
+  if (utf8Length(wrapper) > maxBytes) {
+    return "";
+  }
+  const innerLines = blockLines.slice(1);
+  if (
+    innerLines.length > 0 &&
+    nextFenceState(innerLines.at(-1)!, openState.fence).fence === undefined
+  ) {
+    innerLines.pop();
+  }
+  const kept: string[] = [];
+  const ellipsis = "…";
+  const closeBlock = `\n${ellipsis}\n${closeLine}`;
+  const closeBlockBytes = utf8Length(closeBlock);
+  let usedBytes = utf8Length(openLine);
+  for (const line of innerLines) {
+    const candidateBytes = usedBytes + 1 + utf8Length(line) + closeBlockBytes;
+    if (candidateBytes <= maxBytes) {
+      kept.push(line);
+      usedBytes += 1 + utf8Length(line);
+    } else {
+      if (kept.length === 0) {
+        const remainingForLine =
+          maxBytes - usedBytes - 1 - utf8Length(`\n${closeLine}`);
+        if (remainingForLine > 0) {
+          const clippedLine = clipTextToUtf8Budget(line, remainingForLine);
+          if (clippedLine) {
+            return `${openLine}\n${clippedLine}\n${closeLine}`;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return kept.length > 0
+    ? `${openLine}\n${kept.join("\n")}${closeBlock}`
+    : `${openLine}\n${ellipsis}\n${closeLine}`;
+}
+
 function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
   if (utf8Length(rawMemory) <= maxBytes) return rawMemory;
@@ -876,6 +971,7 @@ function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
     readonly text: string;
     readonly bytes: number;
     readonly priority: number;
+    readonly isFenced: boolean;
   }
   const blocks: Block[] = [];
   let fence: string | undefined;
@@ -893,19 +989,21 @@ function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
           text,
           bytes: utf8Length(text),
           priority: 0,
+          isFenced: true,
         });
         fencedLines = [];
       }
       continue;
     }
     if (!line.trim()) continue;
-    const isRule = SALVAGE_EXEMPTION_PATTERN.test(line);
+    const isRule = isProtectedPermanentMemoryLine(line);
     const isHeading = HEADING.test(line) || DOC_TITLE.test(line);
     blocks.push({
       index: blocks.length,
       text: line,
       bytes: utf8Length(line),
       priority: isRule ? 2 : isHeading ? 1 : 0,
+      isFenced: false,
     });
   }
   if (fencedLines.length > 0) {
@@ -915,6 +1013,7 @@ function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
       text,
       bytes: utf8Length(text),
       priority: 0,
+      isFenced: true,
     });
   }
 
@@ -940,7 +1039,11 @@ function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
   }
 
   if (chosen.size === 0) {
-    return clipTextToUtf8Budget(rawMemory, maxBytes);
+    const first = blocks[0];
+    if (!first) return "";
+    return first.isFenced
+      ? clipFencedBlockToUtf8Budget(first.text, maxBytes)
+      : clipTextToUtf8Budget(first.text, maxBytes);
   }
   return blocks
     .filter((block) => chosen.has(block.index))

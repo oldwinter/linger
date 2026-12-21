@@ -92,13 +92,28 @@ function normalizeTrackingEntry(raw: unknown): unknown {
   return { ...raw, due_at: dueAt, due_text: dueText };
 }
 
-/** Strips leaked XML tool tags and coerces nullable placeholder strings on
- * tracking extract/reconcile/retract structured outputs before schema checks. */
+const TRACKING_DISPLAY_FIELD_PATTERN: Readonly<
+  Record<"tracking_extract" | "tracking_reconcile", RegExp>
+> = {
+  tracking_extract: /^create\[\d+\]\.(?:content|due_text)$/u,
+  tracking_reconcile: /^update\[\d+\]\.(?:content|due_text)$/u,
+};
+
+/** Strips leaked XML tool tags ONLY from display fields (`content`,
+ * `due_text`) and coerces nullable placeholder strings on `due_at`/`due_text`
+ * before schema checks. Control/ID/deletion fields (`id`, `status`, `kind`,
+ * `source_ref`, `matched`, `retract`) are never sanitized. */
 export function normalizeTrackingOutput(
   output: Record<string, unknown>,
   schemaName: "tracking_extract" | "tracking_reconcile" | "tracking_retract",
 ): Record<string, unknown> {
-  const sanitized = sanitizeStructuredOutput(output);
+  if (schemaName === "tracking_retract") {
+    return output;
+  }
+  const allowField = TRACKING_DISPLAY_FIELD_PATTERN[schemaName];
+  const sanitized = sanitizeStructuredOutput(output, {
+    shouldSanitize: ({ fieldPath }) => allowField.test(fieldPath),
+  });
   if (sanitized.strippedCount > 0) {
     memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
       schemaName,
@@ -106,6 +121,7 @@ export function normalizeTrackingOutput(
       removedBytes: sanitized.removedBytes,
       affectedFields: sanitized.affectedFields,
       matchedTags: sanitized.matchedTags,
+      matchedTagCounts: sanitized.matchedTagCounts,
     });
   }
   const cleaned = sanitized.value;
@@ -123,11 +139,7 @@ function evidence(
   refs: Map<string, string>,
   date: string,
 ): S["TrackingItemFields"] {
-  const sourceRef =
-    typeof value.source_ref === "string"
-      ? sanitizeToolCallLeakText(value.source_ref).text.trim()
-      : value.source_ref;
-  const source = refs.get(sourceRef);
+  const source = refs.get(value.source_ref);
   if (!source) throw new Error("Unknown Tracking Item source");
   const content =
     typeof value.content === "string"
@@ -154,20 +166,18 @@ function evidence(
       [...rawDueText].length > 500)
   )
     throw new Error("Invalid due_text");
-  const normalizedDue = normalizeNullableStringField(
-    typeof value.due_at === "string"
-      ? sanitizeToolCallLeakText(value.due_at).text
-      : value.due_at,
-  );
-  let due: string | null = null;
-  if (normalizedDue !== null) {
+  let due = normalizeNullableStringField(value.due_at);
+  if (due !== null) {
     if (
-      typeof normalizedDue !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u.test(normalizedDue) ||
-      !Number.isFinite(Date.parse(normalizedDue))
+      typeof due !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/u.test(due) ||
+      !Number.isFinite(Date.parse(due)) ||
+      // Date.parse rolls a day the month does not have into the next month.
+      new Date(`${due.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) !==
+        due.slice(0, 10)
     )
       throw new Error("Tracking Item due_at is not an ISO time");
-    due = new Date(normalizedDue).toISOString();
+    due = new Date(due).toISOString();
   }
   return {
     kind: value.kind,

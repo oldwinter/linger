@@ -383,9 +383,20 @@ interface ConsolidateExtraction {
 interface FittedExtraction {
   readonly extraction: ConsolidateExtraction;
   readonly clipped: boolean;
+  readonly unfittable: boolean;
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly remainingBytes: number;
+}
+
+function isConstrainedExtractBudget(
+  contextWindow: number | undefined,
+  inputBudget: number,
+): boolean {
+  if (contextWindow !== undefined) {
+    return contextWindow <= CONSTRAINED_CONTEXT_WINDOW;
+  }
+  return inputBudget <= 65_536;
 }
 
 function fitExtractionToBytes(
@@ -397,6 +408,7 @@ function fitExtractionToBytes(
     return {
       extraction,
       clipped: false,
+      unfittable: false,
       beforeBytes,
       afterBytes: beforeBytes,
       remainingBytes: 0,
@@ -411,12 +423,14 @@ function fitExtractionToBytes(
       summary: "",
       raw_memory: "",
     };
+    const hasRaw = extraction.raw_memory.length > 0;
     return {
       extraction: fitted,
       clipped: true,
+      unfittable: hasRaw,
       beforeBytes,
       afterBytes: emptyShell,
-      remainingBytes: 0,
+      remainingBytes: hasRaw ? bytes(extraction.raw_memory) : 0,
     };
   }
   const contentBudget = maxBytes - emptyShell;
@@ -424,13 +438,24 @@ function fitExtractionToBytes(
     bytes(JSON.stringify(extraction.summary)),
     Math.max(2, Math.floor(contentBudget / 3) + 2),
   );
-  const summary = clipJsonStringToBytes(extraction.summary, summaryBudget);
+  let summary = clipJsonStringToBytes(extraction.summary, summaryBudget);
   const usedBySummary = bytes(JSON.stringify(summary)) - 2;
   const rawMemoryBudget = Math.max(2, contentBudget - usedBySummary + 2);
-  const split = splitRawMemoryToJsonBytes(
-    extraction.raw_memory,
-    rawMemoryBudget,
-  );
+  let split = splitRawMemoryToJsonBytes(extraction.raw_memory, rawMemoryBudget);
+  // On tight budgets, drop summary before starving raw_memory to empty.
+  if (
+    extraction.raw_memory.length > 0 &&
+    split.head.length === 0 &&
+    usedBySummary > 0
+  ) {
+    summary = "";
+    split = splitRawMemoryToJsonBytes(
+      extraction.raw_memory,
+      Math.max(2, contentBudget + 2),
+    );
+  }
+  const unfittable =
+    extraction.raw_memory.length > 0 && split.head.length === 0;
   const fitted: ConsolidateExtraction = {
     ...extraction,
     summary,
@@ -439,9 +464,12 @@ function fitExtractionToBytes(
   return {
     extraction: fitted,
     clipped: true,
+    unfittable,
     beforeBytes,
     afterBytes: bytes(JSON.stringify(fitted)),
-    remainingBytes: bytes(split.remaining),
+    remainingBytes: unfittable
+      ? bytes(extraction.raw_memory)
+      : bytes(split.remaining),
   };
 }
 
@@ -979,10 +1007,10 @@ export class AgentMemoryCoordinator {
           // The records share the input with the instructions, schema, and the
           // previous summary.
           const currentBudget = await budgetOf();
-          const constrainedExtract =
-            (resolvedWindow?.value !== undefined &&
-              resolvedWindow.value <= CONSTRAINED_CONTEXT_WINDOW) ||
-            runtime === "pi";
+          const constrainedExtract = isConstrainedExtractBudget(
+            resolvedWindow?.value,
+            currentBudget.input,
+          );
           const extractOverhead =
             bytes(memoryInstructions("extract")) +
             bytes(JSON.stringify(memoryOutputSchema("extract")));
@@ -1004,6 +1032,7 @@ export class AgentMemoryCoordinator {
                   3_500,
                   Math.max(1_024, Math.floor(currentBudget.input / 10)),
                 ),
+                target_raw_memory_max_bullets: 12,
               }
             : {};
           const wrapperBytes = bytes(
@@ -1190,6 +1219,21 @@ export class AgentMemoryCoordinator {
                 extraction,
                 Math.max(0, currentBudget.input - size),
               );
+              if (fitted.unfittable) {
+                this.options.logger.log(
+                  "warn",
+                  "agent_memory.consolidate_budget_insufficient",
+                  {
+                    agentId,
+                    session_id: key,
+                    input_budget: currentBudget.input,
+                    overhead_bytes: consolidateOverhead,
+                    shell_bytes: size,
+                    raw_memory_bytes: bytes(session.raw_memory),
+                  },
+                );
+                return false;
+              }
               extraction = fitted.extraction;
               clipped = fitted.clipped;
               if (fitted.clipped) {
@@ -1240,6 +1284,10 @@ export class AgentMemoryCoordinator {
         let opsResult: ApplyMemoryLineOpsResult | undefined;
         let blockedResurrections: readonly BlockedResurrection[];
         let explicitForgetLines: readonly string[];
+        let fallbackUnconsumedBySession:
+          | ReadonlyMap<string, string>
+          | undefined;
+        let fallbackHasUnconsumedCandidates = false;
         const { stage } = pending;
         const previous = document.memory;
         const parsedConsolidatePrompt =
@@ -1432,10 +1480,12 @@ export class AgentMemoryCoordinator {
             );
             output = { summary: fallback.summary, edits: [], ops: [] };
             consolidated = fallback.markdown;
-            guardedResult = undefined;
+            guardedResult = fallback.guarded;
             opsResult = undefined;
             blockedResurrections = fallback.blocked;
             explicitForgetLines = [];
+            fallbackUnconsumedBySession = fallback.unconsumedBySession;
+            fallbackHasUnconsumedCandidates = fallback.hasUnconsumedCandidates;
           } else {
             if (
               error instanceof ModelCallError &&
@@ -1601,54 +1651,57 @@ export class AgentMemoryCoordinator {
           const waiting = document.sessions[key]?.raw_memory ?? "";
           const rawSummary = outputText(output, "session_summary", 32_000);
           const rawFound = outputText(output, "raw_memory", 32_000);
-          const constrainedExtract =
-            (resolvedWindow?.value !== undefined &&
-              resolvedWindow.value <= CONSTRAINED_CONTEXT_WINDOW) ||
-            runtime === "pi";
+          const constrainedExtract = isConstrainedExtractBudget(
+            resolvedWindow?.value,
+            currentBudget.input,
+          );
           const approachesConsolidationBudget =
             bytes(waiting) + bytes(rawFound) >
             Math.floor(currentBudget.input / 2);
-          const purified = purifyExtractedMemory(rawSummary, rawFound, {
-            ...(constrainedExtract || approachesConsolidationBudget
-              ? { existingWaiting: waiting }
-              : {}),
-            ...(constrainedExtract
-              ? {
-                  maxSessionSummaryBytes: Math.min(
-                    3_000,
-                    Math.max(1_024, Math.floor(currentBudget.input / 12)),
-                  ),
-                  maxRawMemoryBytes: Math.min(
-                    6_000,
-                    Math.max(2_048, Math.floor(currentBudget.input / 6)),
-                  ),
-                }
-              : {}),
-          });
-          if (
-            purified.dedupedLines > 0 ||
-            purified.droppedEphemeralLines > 0 ||
-            purified.cappedToBudget
-          ) {
-            this.options.logger.log("info", "agent_memory.extract_purified", {
-              agentId,
-              source_key: key,
-              raw_before_bytes: purified.rawBeforeBytes,
-              raw_after_bytes: purified.rawAfterBytes,
-              summary_before_bytes: purified.summaryBeforeBytes,
-              summary_after_bytes: purified.summaryAfterBytes,
-              deduped_lines: purified.dedupedLines,
-              dropped_ephemeral_lines: purified.droppedEphemeralLines,
-              capped_to_budget: purified.cappedToBudget,
+          let nextSummary = rawSummary;
+          let found = rawFound;
+          if (constrainedExtract || approachesConsolidationBudget) {
+            const purified = purifyExtractedMemory(rawSummary, rawFound, {
+              existingWaiting: waiting,
+              ...(constrainedExtract
+                ? {
+                    maxSessionSummaryBytes: Math.min(
+                      3_000,
+                      Math.max(1_024, Math.floor(currentBudget.input / 12)),
+                    ),
+                    maxRawMemoryBytes: Math.min(
+                      6_000,
+                      Math.max(2_048, Math.floor(currentBudget.input / 6)),
+                    ),
+                  }
+                : {}),
             });
+            if (
+              purified.dedupedLines > 0 ||
+              purified.droppedEphemeralLines > 0 ||
+              purified.cappedToBudget
+            ) {
+              this.options.logger.log("info", "agent_memory.extract_purified", {
+                agentId,
+                source_key: key,
+                raw_before_bytes: purified.rawBeforeBytes,
+                raw_after_bytes: purified.rawAfterBytes,
+                summary_before_bytes: purified.summaryBeforeBytes,
+                summary_after_bytes: purified.summaryAfterBytes,
+                deduped_lines: purified.dedupedLines,
+                dropped_ephemeral_lines: purified.droppedEphemeralLines,
+                capped_to_budget: purified.cappedToBudget,
+              });
+            }
+            nextSummary = purified.sessionSummary;
+            found = purified.rawMemory;
           }
-          const found = purified.rawMemory;
           const sessions = { ...document.sessions };
           sessions[key] = {
             context_key: source.source_context,
             thread_id,
             through,
-            summary: purified.sessionSummary,
+            summary: nextSummary,
             // Candidates wait here until the next consolidation merges them.
             raw_memory:
               waiting && found ? `${waiting}\n\n${found}` : waiting || found,
@@ -1683,15 +1736,21 @@ export class AgentMemoryCoordinator {
         const sessions = { ...document.sessions };
         for (const { key, raw_memory: sent } of extractions) {
           const session = sessions[key];
-          if (!session) continue;
+          if (!session || !session.raw_memory) continue;
           const waiting = session.raw_memory;
-          const remaining =
-            typeof sent === "string" &&
-            sent.length > 0 &&
-            sent.length < waiting.length &&
-            waiting.startsWith(sent)
+          if (typeof sent !== "string" || sent.length === 0) {
+            // Never clear waiting candidates when an empty raw_memory slice was sent.
+            continue;
+          }
+          const unsentTail =
+            sent.length < waiting.length && waiting.startsWith(sent)
               ? waiting.slice(sent.length).trimStart()
               : "";
+          const unconsumed = fallbackUnconsumedBySession?.get(key) ?? "";
+          const remaining =
+            unconsumed && unsentTail
+              ? `${unconsumed}\n\n${unsentTail}`
+              : unconsumed || unsentTail;
           sessions[key] = { ...session, raw_memory: remaining };
         }
         if (guardedResult?.restored) {
@@ -1736,6 +1795,9 @@ export class AgentMemoryCoordinator {
             agentId,
             document.retired_entries,
           );
+        }
+        if (fallbackHasUnconsumedCandidates) {
+          return false;
         }
       }
     }
@@ -2038,7 +2100,28 @@ export class AgentMemoryCoordinator {
     stage: "extract" | "consolidate" | "dream",
     raw: Record<string, unknown>,
   ): Record<string, unknown> {
-    const sanitized = sanitizeStructuredOutput(raw);
+    const sanitized = sanitizeStructuredOutput(raw, {
+      shouldSanitize: ({ fieldPath, parent }) => {
+        if (stage === "extract") {
+          return fieldPath === "session_summary" || fieldPath === "raw_memory";
+        }
+        if (fieldPath === "summary") return true;
+        if (
+          stage === "consolidate" &&
+          /^edits\[\d+\]\.content$/u.test(fieldPath) &&
+          (parent?.op === "add" || parent?.op === "replace")
+        ) {
+          return true;
+        }
+        if (
+          /^ops\[\d+\]\.merged_text$/u.test(fieldPath) &&
+          parent?.op === "merge"
+        ) {
+          return true;
+        }
+        return false;
+      },
+    });
     if (sanitized.strippedCount > 0) {
       this.options.logger.log("warn", "agent_memory.tool_call_leak_sanitized", {
         agentId,
@@ -2047,6 +2130,7 @@ export class AgentMemoryCoordinator {
         removedBytes: sanitized.removedBytes,
         affectedFields: sanitized.affectedFields,
         matchedTags: sanitized.matchedTags,
+        matchedTagCounts: sanitized.matchedTagCounts,
       });
     }
     return sanitized.value;

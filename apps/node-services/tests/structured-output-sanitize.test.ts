@@ -13,7 +13,7 @@ describe("structured-output-sanitize", () => {
     const result = sanitizeToolCallLeakText(raw);
     expect(result.stripped).toBe(true);
     expect(result.removedBytes).toBeGreaterThan(0);
-    expect(result.matchedTag).toBe("</arg_value>");
+    expect(result.matchedTag).toBe("arg_value");
     expect(result.text).toBe(
       "Web chaos should use synthetic stateful mock API/SSE with a write delay (e.g. 260 ms) to surface same-tick double-click races; capture screenshots across 1440x900 / 1280x800 / 390x844. [session](session_summaries/c4b2cb0d70af15557531d50a79f8562a9df2bf15d9ba7f55840a8319c3f4c7c0.md)",
     );
@@ -24,12 +24,13 @@ describe("structured-output-sanitize", () => {
       'Omit transient progress only; keep durable facts above. Retain session_summary and raw_memory as the cumulative R64 state."}</arg_value></tool_call>{';
     const result = sanitizeToolCallLeakText(raw);
     expect(result.stripped).toBe(true);
+    expect(result.matchedTag).toBe("arg_value");
     expect(result.text).toBe(
       "Omit transient progress only; keep durable facts above. Retain session_summary and raw_memory as the cumulative R64 state.",
     );
   });
 
-  it("strips additional small-model tool-call tail variants including trailing JSON payloads", () => {
+  it("strips high-confidence unclosed or mismatched protocol tails at EOF", () => {
     expect(
       sanitizeToolCallLeakText(
         'Keep strict mode enabled."}</arg_value></tool_call><tool_call>{"name":"read_file","arguments":{"path":"a.ts"',
@@ -53,8 +54,8 @@ describe("structured-output-sanitize", () => {
     ).toBe("Done.");
   });
 
-  it("preserves balanced JSON, normal HTML/Markdown tags, fenced code, inline backticks, and mid-sentence prose", () => {
-    // Balanced JSON right before a leaked closing tag keeps its closing brace.
+  it("preserves paired XML examples, 4-space indented code, trailing prose/rules, fenced code, inline backticks, and balanced JSON", () => {
+    // Balanced JSON right before a leaked stray closing tag keeps its closing brace.
     const balancedJsonWithLeak =
       'Example response: {"ok": true}</arg_value></tool_call>{';
     expect(sanitizeToolCallLeakText(balancedJsonWithLeak).text).toBe(
@@ -62,25 +63,65 @@ describe("structured-output-sanitize", () => {
     );
 
     const untouchedCases = [
+      // Paired XML tags at end of line or inside prose must never be truncated.
+      'Example: <tool_call>{"x":1}</tool_call>',
+      '* <tool_call>{"x":1}</tool_call>',
+      'Use <tool_call>{"a":1}</tool_call> only in protocol fixtures.',
+      // Unclosed tag followed by natural language continuation and subsequent rule lines.
+      'Compare <tool_call>{"x":1} with v2.\n- Permanent rule: always run make check.',
+      'Compare <tool_call>{"x":1\n- Permanent rule: always run make check.',
+      'Compare <tool_call>{"x":"open\n- Permanent rule: always run make check.',
+      // 4-space and tab indented Markdown code blocks.
+      '    <tool_call>{"name":"demo"}',
+      "    </arg_value></tool_call><tool_call>{",
+      '\t<tool_call>{"x":1}',
+      // Fenced code blocks, inline backticks, mid-sentence prose, normal HTML.
       "Parser handles </tool_call> tags cleanly without dropping prose.",
       "Documented `</arg_value></tool_call><tool_call>{` in the postmortem.",
       "```xml\n</arg_value></tool_call><tool_call>{\n```",
       '~~~xml\n<tool_call>{"name":"demo"}</tool_call>\n~~~',
       "<details><summary>Details</summary>Body text</details>",
-      'Use <tool_call>{"a":1}</tool_call> only in protocol fixtures.',
       'He said "keep it concise" and closed the ticket.',
     ];
     for (const sample of untouchedCases) {
       const result = sanitizeToolCallLeakText(sample);
-      expect(result.stripped).toBe(false);
+      expect(result.stripped, `sample should stay untouched: ${sample}`).toBe(
+        false,
+      );
       expect(result.removedBytes).toBe(0);
       expect(result.text).toBe(sample);
     }
   });
 
-  it("recursively sanitizes nested structured objects without mutating inputs and records diagnostics", () => {
+  it("redacts tag attributes from matchedTags diagnostics (recording only fixed tag names and counts)", () => {
+    const secretPayload =
+      'Done.<tool_call api_key="sk-secret-value-999" user="alice">{"x":1}';
+    const single = sanitizeToolCallLeakText(secretPayload);
+    expect(single.stripped).toBe(true);
+    expect(single.text).toBe("Done.");
+    expect(single.matchedTag).toBe("tool_call");
+
+    const structured = sanitizeStructuredOutput({
+      a: secretPayload,
+      b: 'Note.<arg_value secret="token-xyz">{',
+      c: "Tail.</arg_value></tool_call>{",
+    });
+    expect(structured.matchedTags).toEqual(["tool_call", "arg_value"]);
+    expect(structured.matchedTagCounts).toEqual({
+      tool_call: 1,
+      arg_value: 2,
+    });
+    expect(JSON.stringify(structured.matchedTags)).not.toContain("sk-secret");
+    expect(JSON.stringify(structured.matchedTags)).not.toContain("token-xyz");
+    expect(JSON.stringify(structured.matchedTagCounts)).not.toContain(
+      "sk-secret",
+    );
+  });
+
+  it("supports selective display-field allowlisting without mutating inputs or touching control/target fields", () => {
     const original = {
       summary: "Index updated</tool_call>",
+      action: "NO_REPLY</tool_call>",
       edits: [
         {
           op: "replace",
@@ -88,24 +129,45 @@ describe("structured-output-sanitize", () => {
           content:
             "- Keep mock write delay at 260ms.}]}</arg_value></tool_call><tool_call>{",
         },
+        {
+          op: "forget",
+          heading: "QA",
+          content: "* </tool_call>",
+        },
       ],
       ops: [],
     };
     const snapshot = structuredClone(original);
-    const result = sanitizeStructuredOutput(original);
+    const result = sanitizeStructuredOutput(original, {
+      shouldSanitize: ({ fieldPath, parent }) =>
+        fieldPath === "summary" ||
+        (fieldPath.endsWith(".content") &&
+          (parent?.op === "add" || parent?.op === "replace")),
+    });
 
     expect(original).toEqual(snapshot);
     expect(result.strippedCount).toBe(2);
     expect(result.removedBytes).toBeGreaterThan(20);
     expect(result.affectedFields).toEqual(["summary", "edits[0].content"]);
-    expect(result.matchedTags).toEqual(["</tool_call>", "</arg_value>"]);
+    expect(result.matchedTags).toEqual(["tool_call", "arg_value"]);
+    expect(result.matchedTagCounts).toEqual({
+      tool_call: 1,
+      arg_value: 1,
+    });
     expect(result.value).toEqual({
       summary: "Index updated",
+      // Control and forget target fields stay untouched.
+      action: "NO_REPLY</tool_call>",
       edits: [
         {
           op: "replace",
           heading: "QA",
           content: "- Keep mock write delay at 260ms.",
+        },
+        {
+          op: "forget",
+          heading: "QA",
+          content: "* </tool_call>",
         },
       ],
       ops: [],

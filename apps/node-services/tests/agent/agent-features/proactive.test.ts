@@ -364,6 +364,8 @@ describe("proactive reviewRoom", () => {
     const logger = { log: vi.fn() };
     const call = vi.fn(async (req) => {
       expect(req.instructions).toContain("zero prose, no XML tool tags");
+      expect(req.instructions).toContain("imminent");
+      expect(req.instructions).toContain("routines");
       const raw = {
         action: "track",
         reason: 'Follow up Friday."}</arg_value></tool_call>{',
@@ -394,6 +396,8 @@ describe("proactive reviewRoom", () => {
       expect.objectContaining({
         strippedCount: 2,
         affectedFields: ["reason", "tracking_title"],
+        matchedTags: ["arg_value"],
+        matchedTagCounts: { arg_value: 2 },
       }),
     );
 
@@ -409,6 +413,72 @@ describe("proactive reviewRoom", () => {
       tracking_title: null,
       summary: null,
     });
+
+    // Control field `action` must NEVER be washed from invalid to valid.
+    const pollutedAction = normalizeProactiveTriageOutput({
+      action: "NO_REPLY</tool_call>",
+      reason: "routine",
+      tracking_title: null,
+      summary: null,
+    });
+    expect(pollutedAction.action).toBe("NO_REPLY</tool_call>");
+    expect(
+      schemaProblem(PROACTIVE_TRIAGE_SCHEMA, pollutedAction),
+    ).toBeDefined();
+    expect(() => parseProactiveTriageDecision(pollutedAction)).toThrow(
+      "Invalid proactive triage action",
+    );
+  });
+
+  it("wakes main session instead of downgrading to todo when multi-routine updates trigger wake", async () => {
+    const routineWindow: ProactiveWindow = {
+      ...window(0),
+      messages: [
+        {
+          id: "msg_1",
+          author: "human",
+          text: "Move my weekly standup routine to Thursday and pause the Friday digest routine until January.",
+          created_at: "2026-10-23T08:00:00Z",
+        },
+      ],
+    };
+    const { client, queued, finished } = fakeClient([routineWindow]);
+    const recordTrack = vi.fn(async () => ({ tracking_item_id: "ti_unused" }));
+    client.recordTrack = recordTrack;
+    const call = vi.fn(async (req) => {
+      expect(req.instructions).toContain("imminent");
+      expect(req.instructions).toContain("routines");
+      return {
+        output: {
+          action: "wake",
+          reason: "multiple_routine_adjustments",
+          tracking_title: null,
+          summary:
+            "Adjust weekly standup routine to Thursday and pause Friday digest routine until January.",
+        },
+        model: "local/spark-4b",
+      };
+    });
+    const triage = createModelWindowTriage({ call });
+    const outcomes = await reviewRoom(
+      { client, triage },
+      "room_one",
+      "agent_one",
+      undefined,
+      { tenantId: "tenant_1", ownerActorId: "owner_1" },
+    );
+    expect(recordTrack).not.toHaveBeenCalled();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toContain("<triage_summary>");
+    expect(queued[0]).toContain("Adjust weekly standup routine");
+    expect(finished).toEqual([0]);
+    expect(outcomes).toEqual([
+      {
+        judgedCount: 0,
+        action: "wake",
+        reason: "multiple_routine_adjustments",
+      },
+    ]);
   });
 });
 
