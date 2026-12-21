@@ -342,7 +342,12 @@ export function ActivityPopoverShell({
             <span className="h-1 w-10 rounded-full bg-border-hover" />
           </div>
         ) : null}
-        {children}
+        <div
+          className="flex min-h-0 flex-1 flex-col"
+          data-testid="live-center-detail-pane"
+        >
+          {children}
+        </div>
       </section>
     </>,
     document.body,
