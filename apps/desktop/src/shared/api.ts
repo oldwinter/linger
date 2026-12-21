@@ -138,6 +138,11 @@ export interface ComputerStatus {
   readonly preventSleep: boolean;
 }
 
+export interface DesktopRuntimeHealthRecheckResult {
+  readonly queued: boolean;
+  readonly outboundMessages: boolean;
+}
+
 export interface WorkspaceGrantView {
   readonly grantId: string;
   readonly path: string;
@@ -746,6 +751,7 @@ export interface LingerDesktopApi {
     onStatus(callback: (status: ComputerStatus) => void): () => void;
     enroll(): Promise<{ computerId: string }>;
     unenroll(): Promise<void>;
+    recheckRuntimeHealth(): Promise<DesktopRuntimeHealthRecheckResult>;
   };
   readonly workspace: {
     pick(): Promise<WorkspaceGrantView | null>;
@@ -1318,6 +1324,7 @@ export const IPC = {
   computerStatusEvent: "computer.status.event",
   computerEnroll: "computer.enroll",
   computerUnenroll: "computer.unenroll",
+  computerRuntimeHealthRecheck: "computer.runtime-health.recheck",
   workspacePick: "workspace.pick",
   workspaceList: "workspace.list",
   workspaceRevoke: "workspace.revoke",

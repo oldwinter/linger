@@ -19,6 +19,10 @@ interface DesktopComputerApi {
   getStatus(): Promise<DesktopComputerStatus>;
   onStatus(callback: (status: DesktopComputerStatus) => void): () => void;
   enroll(): Promise<{ computerId: string }>;
+  recheckRuntimeHealth?: () => Promise<{
+    queued: boolean;
+    outboundMessages: boolean;
+  }>;
 }
 
 const desktopComputerApi = (): DesktopComputerApi | undefined =>
@@ -47,6 +51,7 @@ export interface DesktopComputer {
   readonly error: string | undefined;
   connect(): void;
   refreshStatus(): Promise<DesktopComputerStatus | undefined>;
+  recheckRuntimeHealth(): Promise<boolean>;
 }
 
 // The computer this desktop app runs on, or undefined in a browser.
@@ -128,8 +133,32 @@ export function useDesktopComputer(): DesktopComputer | undefined {
       .finally(() => setConnecting(false));
   }, [api]);
 
+  const recheckRuntimeHealth = useCallback(async () => {
+    if (!api?.recheckRuntimeHealth) return false;
+    try {
+      const result = await api.recheckRuntimeHealth();
+      return result.queued === true;
+    } catch (reason: unknown) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : translate(desktopComputerMessages.couldNotCheck),
+      );
+      return false;
+    }
+  }, [api]);
+
   return api
-    ? { status, settled, connecting, refreshing, error, connect, refreshStatus }
+    ? {
+        status,
+        settled,
+        connecting,
+        refreshing,
+        error,
+        connect,
+        refreshStatus,
+        recheckRuntimeHealth,
+      }
     : undefined;
 }
 

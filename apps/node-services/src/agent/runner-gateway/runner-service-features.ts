@@ -13,6 +13,7 @@ export interface WelcomeFeatureGate {
 // A Computer ignores a feature it does not know, so these need no release gate.
 export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] =
   [
+    "runtime_health",
     "local_model_unavailable",
     "model_gateway_unavailable",
     "byok_authentication_failed",

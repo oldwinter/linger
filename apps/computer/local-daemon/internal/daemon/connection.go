@@ -152,10 +152,10 @@ func (d *Daemon) connectionHello(ctx context.Context, deviceIdentity transport.I
 	// explicit model concurrency, and runtime identity/override diagnostics)
 	// are stripped from both top-level diagnostics and nested registration
 	// observations here, and republished right after welcome when supported.
-	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false)
+	helloDiagnostics, _ := filterGatewayDiagnosticsJSON(runtimeDiagnostics, false, false, false, false, false)
 	registrations := filterGatewayRegistrationObservations(
 		d.enabledRegistrationObservations(mergeRegistrationObservations(runtimeObservations, registrationObservations(knownRegistrations))),
-		false, false, false, false,
+		false, false, false, false, false,
 	)
 	helloRev = d.advanceDiagnosticsRevisionAbove(registrations, snapshotRev)
 	hello = transport.Hello{
@@ -572,6 +572,8 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.windowsGitBashFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureWindowsGitBash))
 	d.runtimeAvailableVersion.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeAvailableVersion))
 	d.runtimeIdentityDiagnostics.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeIdentityDiagnostics))
+	runtimeHealth := slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeHealth)
+	d.runtimeHealth.Store(runtimeHealth)
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
 	d.piUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePiUsageProvider))
@@ -752,7 +754,7 @@ func (d *Daemon) updateRuntimeInventory(
 	if d.diagnosticsStream == nil || revision <= d.sentDiagnosticsRevision {
 		return nil
 	}
-	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load())
+	payload, _ = filterGatewayDiagnosticsJSON(payload, d.dynamicReasoningEfforts.Load(), d.runtimeAvailableVersion.Load(), d.byokConcurrency.Load(), d.runtimeIdentityDiagnostics.Load(), d.runtimeHealth.Load())
 	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
@@ -909,6 +911,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.antigravityModelSource.Store(false)
 		d.runtimeAvailableVersion.Store(false)
 		d.runtimeIdentityDiagnostics.Store(false)
+		d.runtimeHealth.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -1168,14 +1171,15 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	allowDynamicEfforts := d.dynamicReasoningEfforts.Load()
 	allowAvailableVersion := d.runtimeAvailableVersion.Load()
 	allowRuntimeIdentity := d.runtimeIdentityDiagnostics.Load()
+	allowRuntimeHealth := d.runtimeHealth.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	allowByokConcurrency := d.byokConcurrency.Load()
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
 	latestDiag := append(json.RawMessage(nil), d.runtimeDiagnostics...)
-	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false)
-	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity)
+	helloFiltered, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, false, false, false, false, false)
+	postWelcomeDiag, _ := filterGatewayDiagnosticsJSON(d.runtimeDiagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
 	unlockedByWelcome := !bytes.Equal(helloFiltered, postWelcomeDiag)
 	needPublish := len(latestDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
@@ -1234,7 +1238,8 @@ func filterLegacyAgentRunnerEfforts(records []assignment.Record) []assignment.Re
 	return result
 }
 
-func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) ([]provider.RuntimeDiagnostic, bool) {
+func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) ([]provider.RuntimeDiagnostic, bool) {
+	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
 	changed := false
 	if !allowDynamicEfforts {
 		var effortChanged bool
@@ -1256,18 +1261,24 @@ func filterGatewayDiagnosticSlice(diagnostics []provider.RuntimeDiagnostic, allo
 		diagnostics, identityChanged = provider.StripRuntimeIdentityDiagnostics(diagnostics)
 		changed = changed || identityChanged
 	}
+	if !allowRuntimeHealth {
+		var healthChanged bool
+		diagnostics, healthChanged = provider.StripRuntimeHealth(diagnostics)
+		changed = changed || healthChanged
+	}
 	return diagnostics, changed
 }
 
-func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) (json.RawMessage, bool) {
-	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity) {
+func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) (json.RawMessage, bool) {
+	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
+	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity && allowRuntimeHealth) {
 		return raw, false
 	}
 	var diagnostics []provider.RuntimeDiagnostic
 	if json.Unmarshal(raw, &diagnostics) != nil {
 		return raw, false
 	}
-	diagnostics, changed := filterGatewayDiagnosticSlice(diagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity)
+	diagnostics, changed := filterGatewayDiagnosticSlice(diagnostics, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
 	if !changed {
 		return raw, false
 	}
@@ -1278,8 +1289,9 @@ func filterGatewayDiagnosticsJSON(raw json.RawMessage, allowDynamicEfforts, allo
 	return encoded, true
 }
 
-func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) (json.RawMessage, bool) {
-	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity) {
+func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) (json.RawMessage, bool) {
+	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
+	if len(raw) == 0 || (allowDynamicEfforts && allowAvailableVersion && allowByokConcurrency && allowRuntimeIdentity && allowRuntimeHealth) {
 		return raw, false
 	}
 	var fields map[string]json.RawMessage
@@ -1288,7 +1300,7 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 	}
 	var diagnostic provider.RuntimeDiagnostic
 	if json.Unmarshal(raw, &diagnostic) == nil && diagnostic.Type != "" {
-		filtered, changed := filterGatewayDiagnosticSlice([]provider.RuntimeDiagnostic{diagnostic}, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity)
+		filtered, changed := filterGatewayDiagnosticSlice([]provider.RuntimeDiagnostic{diagnostic}, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity, allowRuntimeHealth)
 		if !changed {
 			return raw, false
 		}
@@ -1313,6 +1325,12 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 			}
 		}
 	}
+	if !allowRuntimeHealth {
+		if _, exists := fields["health"]; exists {
+			delete(fields, "health")
+			changed = true
+		}
+	}
 	if !changed {
 		return raw, false
 	}
@@ -1323,7 +1341,8 @@ func filterGatewayDiagnosticObjectJSON(raw json.RawMessage, allowDynamicEfforts,
 	return encoded, true
 }
 
-func filterGatewayRegistrationObservations(observations []transport.RegistrationObservation, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool) []transport.RegistrationObservation {
+func filterGatewayRegistrationObservations(observations []transport.RegistrationObservation, allowDynamicEfforts, allowAvailableVersion, allowByokConcurrency, allowRuntimeIdentity bool, runtimeHealthGate ...bool) []transport.RegistrationObservation {
+	allowRuntimeHealth := len(runtimeHealthGate) > 0 && runtimeHealthGate[0]
 	if len(observations) == 0 {
 		return observations
 	}
@@ -1336,6 +1355,7 @@ func filterGatewayRegistrationObservations(observations []transport.Registration
 			allowAvailableVersion,
 			allowByokConcurrency,
 			allowRuntimeIdentity,
+			allowRuntimeHealth,
 		)
 	}
 	return filtered
@@ -1371,6 +1391,9 @@ const serviceFeatureHostMemoryPressure = "host_memory_pressure"
 // serviceFeatureHostMemoryPressurePolicy in runner.welcome's service_features
 // says the Agent Service accepts host_memory_pressure_policy on runner.heartbeat.
 const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
+
+// serviceFeatureRuntimeHealth says the Agent Service accepts the optional health field on runtime diagnostics.
+const serviceFeatureRuntimeHealth = "runtime_health"
 
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)

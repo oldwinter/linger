@@ -108,6 +108,7 @@ export type ServiceFeature =
   | "local_health_tuning"
   | "host_memory_pressure"
   | "runtime_identity_diagnostics"
+  | "runtime_health"
   | "host_memory_pressure_policy"
   | "compaction_token_details";
 export type JsonValue =
@@ -2762,6 +2763,7 @@ export interface RuntimeDiagnostic {
     message: string;
   };
   managed_services?: ManagedServices;
+  health?: RuntimeHealth;
 }
 export interface RuntimeModel {
   id: string;
@@ -2805,6 +2807,74 @@ export interface ManagedService {
     http_status?: number;
     checked_at: Timestamp;
   };
+}
+export interface RuntimeHealth {
+  overall_state: "healthy" | "failed" | "unknown";
+  trigger:
+    | "startup"
+    | "install"
+    | "upgrade"
+    | "runtime_switch"
+    | "manual"
+    | "automatic";
+  model: RuntimeHealthObservation;
+  communication: RuntimeHealthObservation;
+  execution: RuntimeHealthObservation;
+  files: RuntimeHealthObservation;
+  permissions: RuntimeHealthObservation;
+}
+export interface RuntimeHealthObservation {
+  state: "healthy" | "failed" | "unknown";
+  evidence:
+    | "catalog_available"
+    | "catalog_missing"
+    | "isolated_channel_only"
+    | "capability_not_default"
+    | "default_execution_marker"
+    | "insufficient_terminal_evidence"
+    | "ambiguous_operation_evidence"
+    | "scratch_unavailable"
+    | "scratch_write_failed"
+    | "scratch_read_failed"
+    | "scratch_round_trip"
+    | "no_scratch_result"
+    | "isolation_unverified"
+    | "read_only_denial_missing"
+    | "read_only_denial"
+    | "status_unreported"
+    | "runtime_error"
+    | "authentication_required"
+    | "not_installed"
+    | "incompatible"
+    | "no_isolation_result"
+    | "terminal_evidence";
+  failure_reason:
+    | "none"
+    | "unknown"
+    | "runtime_unavailable"
+    | "runtime_authentication_required"
+    | "model_unavailable"
+    | "filesystem_unavailable"
+    | "permission_isolation_unverified"
+    | "exit_nonzero"
+    | "expected_marker_missing"
+    | "permission_denied"
+    | "channel_unready";
+  next:
+    | "none"
+    | "check_runtime_setup"
+    | "sign_in_to_runtime"
+    | "refresh_runtime_model_catalog"
+    | "verify_teamhub_channel_readiness"
+    | "verify_default_execution_capability"
+    | "retry_isolated_default_execution_probe"
+    | "inspect_runtime_setup_and_retry"
+    | "check_local_storage"
+    | "use_a_runtime_with_hard_isolation"
+    | "check_runtime_policy"
+    | "retry_file_boundary_probe"
+    | "verify_permission_isolation"
+    | "refresh_runtime_diagnostics";
 }
 export interface WorkspaceGrant {
   grant_id: Id;

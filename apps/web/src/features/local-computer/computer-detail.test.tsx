@@ -12,7 +12,10 @@ import type { ReactElement, ReactNode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalComputerPage,
+  TeamHubLocalRuntimeHealthObservation,
+} from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { ComputerDetail } from "./computer-detail";
@@ -810,4 +813,62 @@ it("opens the organizer only on the enrolled Desktop and waits for a folder choi
   expect(
     screen.queryByRole("dialog", { name: "Organize local files" }),
   ).toBeNull();
+});
+
+it("renders runtime health probes and offers a manual re-check", () => {
+  const onRefreshStatus = vi.fn();
+  const observation = (
+    state: "healthy" | "failed" | "unknown",
+  ): TeamHubLocalRuntimeHealthObservation => ({
+    state,
+    evidence:
+      state === "healthy"
+        ? "catalog_available"
+        : "insufficient_terminal_evidence",
+    failure_reason: state === "healthy" ? "none" : "unknown",
+    next:
+      state === "healthy" ? "none" : "retry_isolated_default_execution_probe",
+  });
+  const computer: TeamHubLocalComputerPage["items"][number] = {
+    active_operations: 0,
+    computer_id: "health-check",
+    display_name: "Health Check Mac",
+    platform: "darwin",
+    runtimes: [
+      {
+        models: [],
+        status: "ready",
+        type: "codex",
+        health: {
+          overall_state: "unknown",
+          trigger: "manual",
+          model: observation("healthy"),
+          communication: observation("unknown"),
+          execution: observation("failed"),
+          files: observation("healthy"),
+          permissions: observation("healthy"),
+        },
+      },
+    ],
+    status: "online",
+    upgrade_required: false,
+    workspace_grants: [],
+  };
+  render(
+    <ComputerDetail
+      agents={[]}
+      computer={computer}
+      onRefreshStatus={onRefreshStatus}
+      tenantId="tenant-1"
+    />,
+  );
+  expect(screen.getByLabelText("Runtime health")).toHaveTextContent("Unknown");
+  expect(screen.getByLabelText("Runtime health")).toHaveTextContent(
+    "execution",
+  );
+  expect(screen.getByLabelText("Runtime health")).toHaveTextContent(
+    "Retry the default execution probe",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Re-check health" }));
+  expect(onRefreshStatus).toHaveBeenCalledOnce();
 });

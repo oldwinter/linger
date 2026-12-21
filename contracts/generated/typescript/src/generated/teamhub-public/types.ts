@@ -13385,6 +13385,80 @@ export interface components {
       /** @description Runtime credential link mode (such as api or subscription) when reported. */
       link?: string;
     };
+    /** @enum {string} */
+    LocalRuntimeHealthState: "healthy" | "failed" | "unknown";
+    LocalRuntimeHealthObservation: {
+      state: components["schemas"]["LocalRuntimeHealthState"];
+      /** @enum {string} */
+      evidence:
+        | "catalog_available"
+        | "catalog_missing"
+        | "isolated_channel_only"
+        | "capability_not_default"
+        | "default_execution_marker"
+        | "insufficient_terminal_evidence"
+        | "ambiguous_operation_evidence"
+        | "scratch_unavailable"
+        | "scratch_write_failed"
+        | "scratch_read_failed"
+        | "scratch_round_trip"
+        | "no_scratch_result"
+        | "no_isolation_result"
+        | "terminal_evidence"
+        | "isolation_unverified"
+        | "read_only_denial_missing"
+        | "read_only_denial"
+        | "status_unreported"
+        | "runtime_error"
+        | "authentication_required"
+        | "not_installed"
+        | "incompatible";
+      /** @enum {string} */
+      failure_reason:
+        | "none"
+        | "unknown"
+        | "runtime_unavailable"
+        | "runtime_authentication_required"
+        | "model_unavailable"
+        | "filesystem_unavailable"
+        | "permission_isolation_unverified"
+        | "exit_nonzero"
+        | "expected_marker_missing"
+        | "permission_denied"
+        | "channel_unready";
+      /** @enum {string} */
+      next:
+        | "none"
+        | "check_runtime_setup"
+        | "sign_in_to_runtime"
+        | "refresh_runtime_model_catalog"
+        | "verify_teamhub_channel_readiness"
+        | "verify_default_execution_capability"
+        | "retry_isolated_default_execution_probe"
+        | "inspect_runtime_setup_and_retry"
+        | "check_local_storage"
+        | "use_a_runtime_with_hard_isolation"
+        | "check_runtime_policy"
+        | "retry_file_boundary_probe"
+        | "verify_permission_isolation"
+        | "refresh_runtime_diagnostics";
+    };
+    LocalRuntimeHealth: {
+      overall_state: components["schemas"]["LocalRuntimeHealthState"];
+      /** @enum {string} */
+      trigger:
+        | "startup"
+        | "install"
+        | "upgrade"
+        | "runtime_switch"
+        | "manual"
+        | "automatic";
+      model: components["schemas"]["LocalRuntimeHealthObservation"];
+      communication: components["schemas"]["LocalRuntimeHealthObservation"];
+      execution: components["schemas"]["LocalRuntimeHealthObservation"];
+      files: components["schemas"]["LocalRuntimeHealthObservation"];
+      permissions: components["schemas"]["LocalRuntimeHealthObservation"];
+    };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
       status: components["schemas"]["LocalRuntimeDiagnosticStatus"];
@@ -13400,6 +13474,7 @@ export interface components {
       error_code?: components["schemas"]["LocalRuntimeDiagnosticErrorCode"];
       message?: string;
       models: components["schemas"]["AgentModel"][];
+      health?: components["schemas"]["LocalRuntimeHealth"];
     };
     LocalComputerWorkspaceGrant: {
       grant_id: components["schemas"]["Id"];

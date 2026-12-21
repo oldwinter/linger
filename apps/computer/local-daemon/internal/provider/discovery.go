@@ -31,6 +31,7 @@ type RuntimeDiagnostic struct {
 	ExecutableOverride       string         `json:"executable_override,omitempty"`
 	ExecutableOverrideSource string         `json:"executable_override_source,omitempty"`
 	Models                   []RuntimeModel `json:"models"`
+	Health                   *RuntimeHealth `json:"health,omitempty"`
 	ModelCatalogError        string         `json:"model_catalog_error,omitempty"`
 	// Preferred marks the Runtime the person chose at installation.
 	Preferred      bool             `json:"preferred,omitempty"`
@@ -482,6 +483,26 @@ func StripRuntimeIdentityDiagnostics(observations []RuntimeDiagnostic) ([]Runtim
 		filtered[i].AccountEmail = ""
 		filtered[i].ExecutableOverride = ""
 		filtered[i].ExecutableOverrideSource = ""
+	}
+	return filtered, true
+}
+
+// StripRuntimeHealth returns a copy of observations without health results for
+// Agent Services that have not advertised runtime_health.
+func StripRuntimeHealth(observations []RuntimeDiagnostic) ([]RuntimeDiagnostic, bool) {
+	changed := false
+	for _, observation := range observations {
+		if observation.Health != nil {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return observations, false
+	}
+	filtered := slices.Clone(observations)
+	for i := range filtered {
+		filtered[i].Health = nil
 	}
 	return filtered, true
 }

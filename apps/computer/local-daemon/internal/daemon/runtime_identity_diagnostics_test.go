@@ -32,6 +32,10 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 			AccountEmail:             "oldwinter9@gmail.com",
 			ExecutableOverride:       "~/.lingerx/tools/agy-locked",
 			ExecutableOverrideSource: "env",
+			Health: &provider.RuntimeHealth{
+				Overall: provider.HealthStateHealthy,
+				Trigger: provider.HealthTriggerStartup,
+			},
 		},
 	}
 	rawInput, err := provider.DiagnosticsJSON(diagnostics)
@@ -49,8 +53,11 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 			t.Fatalf("diagnostics before welcome leaked %q: %s", forbidden, beforeText)
 		}
 	}
+	if strings.Contains(beforeText, `"health"`) {
+		t.Fatalf("diagnostics before welcome leaked runtime health: %s", beforeText)
+	}
 
-	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, true, true, true, true)
+	rawAfterWelcome, changedAfter := filterGatewayDiagnosticsJSON(rawInput, true, true, true, true, true)
 	if changedAfter {
 		t.Fatal("expected filterGatewayDiagnosticsJSON to leave diagnostics unchanged when all features are enabled")
 	}
@@ -63,6 +70,9 @@ func TestFilterGatewayDiagnosticsGatesRuntimeIdentityDiagnostics(t *testing.T) {
 		if !strings.Contains(afterText, want) {
 			t.Fatalf("diagnostics after welcome missing %q: %s", want, afterText)
 		}
+	}
+	if !strings.Contains(afterText, `"health"`) {
+		t.Fatalf("diagnostics after welcome missing runtime health: %s", afterText)
 	}
 }
 

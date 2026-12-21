@@ -41,7 +41,7 @@ var ErrInvalidSidebarOrganization = errors.New("sidebar organization is invalid"
 // DefaultSidebarOrganization returns the canonical empty sidebar organization layout.
 func DefaultSidebarOrganization() httpapi.RoomSidebarOrganization {
 	return httpapi.RoomSidebarOrganization{
-		SortMode:          httpapi.Default,
+		SortMode:          httpapi.RoomSidebarSortModeDefault,
 		PinnedOrder:       []string{},
 		ManualOrder:       []string{},
 		CustomSections:    []httpapi.RoomSidebarCustomSection{},

@@ -253,6 +253,17 @@ export function ComputersPage() {
                   : undefined
               }
               onRefreshStatus={async () => {
+                let daemonRechecked = false;
+                if (
+                  selectedComputer.status === "online" &&
+                  desktop?.status?.computerId === selectedComputer.computer_id
+                ) {
+                  // The desktop bridge owns the local daemon control socket.
+                  // Browsers and remote Computers fall back to invalidating the
+                  // TeamHub status queries below because they have no local
+                  // control-plane connection.
+                  daemonRechecked = await desktop.recheckRuntimeHealth();
+                }
                 await Promise.all([
                   queryClient.invalidateQueries({
                     queryKey: localComputersQueryKey(tenantId),
@@ -274,6 +285,7 @@ export function ComputersPage() {
                       ]
                     : []),
                 ]);
+                return daemonRechecked;
               }}
               onRemove={() => {
                 removeMutation.reset();
