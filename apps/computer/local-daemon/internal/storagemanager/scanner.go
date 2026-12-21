@@ -100,11 +100,14 @@ func openRealSubroot(parent *os.Root, name string) (sub *os.Root, exists bool, u
 		return nil, true, false, openErr
 	}
 	subInfo, sErr := sub.Stat(".")
-	if sErr != nil || !os.SameFile(info, subInfo) {
+	if sErr != nil {
 		_ = sub.Close()
-		if sErr != nil {
-			return nil, true, true, sErr
-		}
+		// P1-1: Real stat/permission error (e.g. EACCES on 0400 dir) is NOT a
+		// symlink; return unsafeLink=false so callers mark Incomplete=true.
+		return nil, true, false, sErr
+	}
+	if !os.SameFile(info, subInfo) {
+		_ = sub.Close()
 		return nil, true, true, errUnsafeSymlink
 	}
 	return sub, true, false, nil
@@ -805,18 +808,28 @@ func scanOperationTmpRoot(
 	}
 	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
 	stat.Exists = exists
-	if unsafeLink || openErr != nil || dirRoot == nil {
+	if openErr != nil && !unsafeLink && !errors.Is(openErr, fs.ErrNotExist) {
+		stat.Truncated = true
+		return stat
+	}
+	if unsafeLink || dirRoot == nil {
 		return stat
 	}
 	defer func() { _ = dirRoot.Close() }()
 
-	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
+	truncated, batchErr := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
 		name := entry.Name()
 		if !isSinglePathSegment(name) {
 			return true
 		}
 		childInfo, statErr := dirRoot.Lstat(name)
-		if statErr != nil || isSymlinkOrReparse(childInfo) {
+		if statErr != nil {
+			if !errors.Is(statErr, fs.ErrNotExist) {
+				stat.Truncated = true
+			}
+			return true
+		}
+		if isSymlinkOrReparse(childInfo) {
 			return true
 		}
 		if !childInfo.IsDir() {
@@ -829,7 +842,7 @@ func scanOperationTmpRoot(
 		sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
-		if sub.Truncated {
+		if sub.Truncated || sub.Incomplete {
 			stat.Truncated = true
 		}
 		if !strings.HasPrefix(name, workspace.TaskTempDirPrefix) {
@@ -850,7 +863,7 @@ func scanOperationTmpRoot(
 		stat.ReclaimableBytes += sub.Bytes
 		return true
 	})
-	if truncated {
+	if truncated || (batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist)) {
 		stat.Truncated = true
 	}
 	return stat
@@ -871,23 +884,35 @@ func scanRuntimeHomesRoot(
 	}
 	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
 	stat.Exists = exists
-	if unsafeLink || openErr != nil || dirRoot == nil {
+	if openErr != nil && !unsafeLink && !errors.Is(openErr, fs.ErrNotExist) {
+		stat.Truncated = true
+		return stat
+	}
+	if unsafeLink || dirRoot == nil {
 		return stat
 	}
 	defer func() { _ = dirRoot.Close() }()
 
-	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(providerEntry os.DirEntry) bool {
+	truncated, batchErr := readRootDirBatched(ctx, dirRoot, budget, func(providerEntry os.DirEntry) bool {
 		providerName := providerEntry.Name()
 		providerRoot, provExists, provUnsafe, provErr := openRealSubroot(dirRoot, providerName)
-		if provUnsafe || provErr != nil || !provExists || providerRoot == nil {
+		if provErr != nil && !provUnsafe && !errors.Is(provErr, fs.ErrNotExist) {
+			stat.Truncated = true
+			return true
+		}
+		if provUnsafe || !provExists || providerRoot == nil {
 			return true
 		}
 		defer func() { _ = providerRoot.Close() }()
 
-		provTruncated, _ := readRootDirBatched(ctx, providerRoot, budget, func(homeEntry os.DirEntry) bool {
+		provTruncated, provReadErr := readRootDirBatched(ctx, providerRoot, budget, func(homeEntry os.DirEntry) bool {
 			homeName := homeEntry.Name()
 			homeRoot, homeExists, homeUnsafe, homeErr := openRealSubroot(providerRoot, homeName)
-			if homeUnsafe || homeErr != nil || !homeExists || homeRoot == nil {
+			if homeErr != nil && !homeUnsafe && !errors.Is(homeErr, fs.ErrNotExist) {
+				stat.Truncated = true
+				return true
+			}
+			if homeUnsafe || !homeExists || homeRoot == nil {
 				return true
 			}
 			sub := scanRootTreeSafe(ctx, homeRoot, treeScanOptions{Budget: budget})
@@ -895,7 +920,7 @@ func scanRuntimeHomesRoot(
 
 			stat.Bytes += sub.Bytes
 			stat.EntryCount += sub.EntryCount
-			if sub.Truncated {
+			if sub.Truncated || sub.Incomplete {
 				stat.Truncated = true
 			}
 			homePath := filepath.Join(displayPath, providerName, homeName)
@@ -924,13 +949,16 @@ func scanRuntimeHomesRoot(
 			})
 			return true
 		})
+		if provReadErr != nil && !errors.Is(provReadErr, fs.ErrNotExist) {
+			stat.Truncated = true
+		}
 		if provTruncated {
 			stat.Truncated = true
 			return false
 		}
 		return true
 	})
-	if truncated {
+	if truncated || (batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist)) {
 		stat.Truncated = true
 	}
 	return stat
@@ -952,18 +980,28 @@ func scanNamedContextsRoot(
 	}
 	dirRoot, exists, unsafeLink, openErr := openRealSubroot(stateRoot, dirName)
 	stat.Exists = exists
-	if unsafeLink || openErr != nil || dirRoot == nil {
+	if openErr != nil && !unsafeLink && !errors.Is(openErr, fs.ErrNotExist) {
+		stat.Truncated = true
+		return stat
+	}
+	if unsafeLink || dirRoot == nil {
 		return stat
 	}
 	defer func() { _ = dirRoot.Close() }()
 
-	truncated, _ := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
+	truncated, batchErr := readRootDirBatched(ctx, dirRoot, budget, func(entry os.DirEntry) bool {
 		name := entry.Name()
 		if !isSinglePathSegment(name) {
 			return true
 		}
 		childInfo, statErr := dirRoot.Lstat(name)
-		if statErr != nil || isSymlinkOrReparse(childInfo) {
+		if statErr != nil {
+			if !errors.Is(statErr, fs.ErrNotExist) {
+				stat.Truncated = true
+			}
+			return true
+		}
+		if isSymlinkOrReparse(childInfo) {
 			return true
 		}
 		if !childInfo.IsDir() {
@@ -976,7 +1014,7 @@ func scanNamedContextsRoot(
 		sub := scanChildTreeSafe(ctx, dirRoot, name, treeScanOptions{Budget: budget})
 		stat.Bytes += sub.Bytes
 		stat.EntryCount += sub.EntryCount
-		if sub.Truncated {
+		if sub.Truncated || sub.Incomplete {
 			stat.Truncated = true
 		}
 		childPath := filepath.Join(displayPath, name)
@@ -995,7 +1033,7 @@ func scanNamedContextsRoot(
 		})
 		return true
 	})
-	if truncated {
+	if truncated || (batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist)) {
 		stat.Truncated = true
 	}
 	return stat

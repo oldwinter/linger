@@ -1367,17 +1367,29 @@ async function measureRegularBytesNoFollow(
   return { bytes: total, truncated };
 }
 
+interface RemoveTreeOptions {
+  readonly shouldContinue?: () => boolean;
+  /**
+   * When true (used ONLY for verified replaced app-bundle cleanup where macOS
+   * `.app` bundles legitimately contain internal framework symlinks), unlinks
+   * the symlink entry itself without ever following its target.
+   */
+  readonly unlinkSymlinks?: boolean;
+}
+
 async function removeTreeNoFollowCounted(
   targetPath: string,
   depth = 0,
-  shouldContinue?: () => boolean,
+  options?: RemoveTreeOptions,
 ): Promise<{
   readonly removed: boolean;
   readonly freedBytes: number;
   readonly skippedSymlink: boolean;
   readonly aborted: boolean;
 }> {
-  if (depth > 16) {
+  const shouldContinue = options?.shouldContinue;
+  const unlinkSymlinks = options?.unlinkSymlinks === true;
+  if (depth > 32) {
     return {
       removed: false,
       freedBytes: 0,
@@ -1406,10 +1418,42 @@ async function removeTreeNoFollowCounted(
     };
   }
   if (info.isSymbolicLink()) {
+    // Only unlink symlinks nested INSIDE a verified replaced app bundle (depth > 0),
+    // never a top-level symlink disguised as a bundle root.
+    if (!unlinkSymlinks || depth === 0) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: true,
+        aborted: false,
+      };
+    }
+    if (shouldContinue && !shouldContinue()) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: true,
+      };
+    }
+    try {
+      // Unlinks ONLY the symlink entry itself; never follows or touches its target.
+      await unlink(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return {
+          removed: false,
+          freedBytes: 0,
+          skippedSymlink: false,
+          aborted: false,
+        };
+      }
+      throw err;
+    }
     return {
-      removed: false,
+      removed: true,
       freedBytes: 0,
-      skippedSymlink: true,
+      skippedSymlink: false,
       aborted: false,
     };
   }
@@ -1479,7 +1523,7 @@ async function removeTreeNoFollowCounted(
     const child = await removeTreeNoFollowCounted(
       path.join(targetPath, name),
       depth + 1,
-      shouldContinue,
+      options,
     );
     freedBytes += child.freedBytes;
     if (child.skippedSymlink) {
@@ -5428,11 +5472,10 @@ export class UpdaterModule implements Module {
           return true;
         };
         try {
-          const outcome = await removeTreeNoFollowCounted(
-            item.targetPath,
-            0,
+          const outcome = await removeTreeNoFollowCounted(item.targetPath, 0, {
             shouldContinue,
-          );
+            unlinkSymlinks: isReplacedBundle,
+          });
           freedBytes += outcome.freedBytes;
           if (outcome.removed) {
             cleanedItems += 1;
@@ -5598,7 +5641,10 @@ export class UpdaterModule implements Module {
             }
             return true;
           };
-          await removeTreeNoFollowCounted(leftover.path, 0, shouldContinue);
+          await removeTreeNoFollowCounted(leftover.path, 0, {
+            shouldContinue,
+            unlinkSymlinks: true,
+          });
         } else {
           await rm(leftover.path, this.#rmOptions(true));
         }

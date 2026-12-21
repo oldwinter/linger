@@ -33,8 +33,10 @@ import {
   getDesktopStorageManagerApi,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
-  parseTrashPurgeReceipt,
+  shouldAcceptDesktopSummaryForCache,
+  unwrapTrashPurgeCall,
   type AllowedStorageFolderTarget,
+  type DesktopCleanupGenerationFloor,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
   type StorageSegmentDescriptor,
@@ -60,6 +62,39 @@ export function tenantStorageSummaryQueryKey(tenantId: string) {
 
 export function desktopStorageSummaryQueryKey(tenantId: string) {
   return ["desktop-storage-summary", tenantId] as const;
+}
+
+// P2-4: Shared per-QueryClient cleanup generation floor so unmount/remount on
+// the same QueryClient preserves monotonic scanGeneration protection without
+// leaking global state across test QueryClients.
+const cleanupFloorsByQueryClient = new WeakMap<
+  ReturnType<typeof useQueryClient>,
+  Map<string, DesktopCleanupGenerationFloor>
+>();
+
+function getCleanupFloor(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tenantId: string,
+): DesktopCleanupGenerationFloor | undefined {
+  return cleanupFloorsByQueryClient.get(queryClient)?.get(tenantId);
+}
+
+function setCleanupFloor(
+  queryClient: ReturnType<typeof useQueryClient>,
+  tenantId: string,
+  floor: DesktopCleanupGenerationFloor | undefined,
+): void {
+  let byTenant = cleanupFloorsByQueryClient.get(queryClient);
+  if (!byTenant) {
+    if (!floor) return;
+    byTenant = new Map();
+    cleanupFloorsByQueryClient.set(queryClient, byTenant);
+  }
+  if (floor) {
+    byTenant.set(tenantId, floor);
+  } else {
+    byTenant.delete(tenantId);
+  }
 }
 
 export function StorageManagerTab({
@@ -108,8 +143,6 @@ export function StorageManagerTab({
     readonly tenantId: string;
     readonly instanceId?: string;
     readonly scanGeneration?: number;
-    readonly cleanupFloorInstanceId?: string;
-    readonly cleanupFloorGeneration?: number;
   }>({ epoch: 0, tenantId });
 
   if (trackedTenantId !== tenantId) {
@@ -140,8 +173,23 @@ export function StorageManagerTab({
       reqTenantId: string,
     ): boolean => {
       const current = latestDesktopWatermarkRef.current;
-      let nextCleanupFloorInstanceId = current.cleanupFloorInstanceId;
-      let nextCleanupFloorGeneration = current.cleanupFloorGeneration;
+      const sharedExisting = queryClient.getQueryData<DesktopStorageSummary>(
+        desktopStorageSummaryQueryKey(reqTenantId),
+      );
+      const sharedFloor = getCleanupFloor(queryClient, reqTenantId);
+
+      // P2-4: Enforce strict per-instanceId scanGeneration monotonicity directly
+      // against the shared React Query cache (surviving unmount/remount) AND
+      // against any active cleanup generation floor.
+      if (
+        !shouldAcceptDesktopSummaryForCache(
+          sharedExisting,
+          summary,
+          sharedFloor,
+        )
+      ) {
+        return false;
+      }
 
       if (current.tenantId === reqTenantId) {
         const hasSameInstance =
@@ -150,19 +198,6 @@ export function StorageManagerTab({
           summary.instanceId === current.instanceId;
         const hasGeneration = typeof summary.scanGeneration === "number";
 
-        // P2-5: Enforce cleanup generation floor strictly regardless of epoch.
-        if (
-          summary.instanceId !== undefined &&
-          current.cleanupFloorInstanceId === summary.instanceId &&
-          typeof current.cleanupFloorGeneration === "number" &&
-          hasGeneration &&
-          summary.scanGeneration <= current.cleanupFloorGeneration
-        ) {
-          return false;
-        }
-
-        // P2-5: For the same instanceId, NEVER allow a lower scanGeneration to
-        // overwrite a higher one even when a manual refresh bumped reqEpoch!
         if (
           hasSameInstance &&
           hasGeneration &&
@@ -180,21 +215,16 @@ export function StorageManagerTab({
         } else if (reqEpoch < current.epoch) {
           return false;
         }
+      }
 
-        // Clear cleanup floor once a strictly newer generation (or new instance) lands.
-        if (
-          current.cleanupFloorInstanceId !== undefined &&
-          (summary.instanceId !== current.cleanupFloorInstanceId ||
-            (hasGeneration &&
-              typeof current.cleanupFloorGeneration === "number" &&
-              summary.scanGeneration > current.cleanupFloorGeneration))
-        ) {
-          nextCleanupFloorInstanceId = undefined;
-          nextCleanupFloorGeneration = undefined;
-        }
-      } else {
-        nextCleanupFloorInstanceId = undefined;
-        nextCleanupFloorGeneration = undefined;
+      // Clear shared cleanup floor once a strictly newer generation (or new instance) lands.
+      if (
+        sharedFloor &&
+        (summary.instanceId !== sharedFloor.instanceId ||
+          (typeof summary.scanGeneration === "number" &&
+            summary.scanGeneration > sharedFloor.minGeneration))
+      ) {
+        setCleanupFloor(queryClient, reqTenantId, undefined);
       }
 
       latestDesktopWatermarkRef.current = {
@@ -205,12 +235,39 @@ export function StorageManagerTab({
         tenantId: reqTenantId,
         instanceId: summary.instanceId,
         scanGeneration: summary.scanGeneration,
-        cleanupFloorInstanceId: nextCleanupFloorInstanceId,
-        cleanupFloorGeneration: nextCleanupFloorGeneration,
       };
       return true;
     },
-    [],
+    [queryClient],
+  );
+
+  const writeDesktopSummaryToCache = useCallback(
+    (
+      candidate: DesktopStorageSummary,
+      reqEpoch: number,
+      reqTenantId: string,
+    ): DesktopStorageSummary | undefined => {
+      if (!acceptDesktopSummary(candidate, reqEpoch, reqTenantId)) {
+        return queryClient.getQueryData<DesktopStorageSummary>(
+          desktopStorageSummaryQueryKey(reqTenantId),
+        );
+      }
+      const floor = getCleanupFloor(queryClient, reqTenantId);
+      let written: DesktopStorageSummary | undefined;
+      queryClient.setQueryData<DesktopStorageSummary>(
+        desktopStorageSummaryQueryKey(reqTenantId),
+        (existing) => {
+          if (!shouldAcceptDesktopSummaryForCache(existing, candidate, floor)) {
+            written = existing;
+            return existing;
+          }
+          written = candidate;
+          return candidate;
+        },
+      );
+      return written;
+    },
+    [acceptDesktopSummary, queryClient],
   );
 
   const tenantQuery = useQuery({
@@ -287,27 +344,30 @@ export function StorageManagerTab({
       // overwrite the post-cleanup view.
       desktopEpochRef.current += 1;
       const cleanupEpoch = desktopEpochRef.current;
-      const preCleanupSummary = desktopQuery.data;
+      const preCleanupSummary =
+        queryClient.getQueryData<DesktopStorageSummary>(
+          desktopStorageSummaryQueryKey(tenantId),
+        ) ?? desktopQuery.data;
       if (
         preCleanupSummary?.instanceId !== undefined &&
         typeof preCleanupSummary.scanGeneration === "number"
       ) {
-        const prev = latestDesktopWatermarkRef.current;
+        const prevFloor = getCleanupFloor(queryClient, tenantId);
         const floorGen =
-          prev.tenantId === tenantId &&
-          prev.cleanupFloorInstanceId === preCleanupSummary.instanceId &&
-          typeof prev.cleanupFloorGeneration === "number"
+          prevFloor?.instanceId === preCleanupSummary.instanceId
             ? Math.max(
-                prev.cleanupFloorGeneration,
+                prevFloor.minGeneration,
                 preCleanupSummary.scanGeneration,
               )
             : preCleanupSummary.scanGeneration;
+        setCleanupFloor(queryClient, tenantId, {
+          instanceId: preCleanupSummary.instanceId,
+          minGeneration: floorGen,
+        });
         latestDesktopWatermarkRef.current = {
-          ...prev,
+          ...latestDesktopWatermarkRef.current,
           epoch: cleanupEpoch,
           tenantId,
-          cleanupFloorInstanceId: preCleanupSummary.instanceId,
-          cleanupFloorGeneration: floorGen,
         };
       }
       if (resolvedDesktopApi) {
@@ -339,7 +399,9 @@ export function StorageManagerTab({
         let localOutcomeUnknown = false;
         let trashOutcomeUnknown = false;
         let trashConflict = false;
-        let incomplete = desktopQuery.data?.truncated === true;
+        let incomplete =
+          preCleanupSummary?.truncated === true ||
+          preCleanupSummary?.incomplete === true;
         let freedFromTrash = 0;
         let freedFromLocal = 0;
         const errors: string[] = [];
@@ -356,7 +418,11 @@ export function StorageManagerTab({
             skippedActiveItems += localRes.skippedActiveItems;
             // P1-3: Strictly accumulate confirmed freed bytes from Desktop/Daemon.
             freedFromLocal += localRes.freedBytes;
-            if (localRes.incomplete || localRes.summary?.truncated) {
+            if (
+              localRes.incomplete ||
+              localRes.summary?.truncated ||
+              localRes.summary?.incomplete
+            ) {
               incomplete = true;
             }
             daemonOfflineSkipped =
@@ -366,15 +432,15 @@ export function StorageManagerTab({
             daemonOutcomeUnknown =
               (localRes.daemonOutcomeUnknownCategories?.length ?? 0) > 0;
             errors.push(...localRes.errors);
-            if (
-              localRes.summary &&
-              acceptDesktopSummary(localRes.summary, cleanupEpoch, tenantId)
-            ) {
-              updatedDesktopSummary = localRes.summary;
-              queryClient.setQueryData(
-                desktopStorageSummaryQueryKey(tenantId),
+            if (localRes.summary) {
+              const applied = writeDesktopSummaryToCache(
                 localRes.summary,
+                cleanupEpoch,
+                tenantId,
               );
+              if (applied) {
+                updatedDesktopSummary = applied;
+              }
             }
 
             // P1-4: Preserve per-category breakdown rows.
@@ -443,12 +509,13 @@ export function StorageManagerTab({
           }
         }
 
-        // P0-2 & P1-4: Submit strictly the FROZEN snapshot token & tenantId and
-        // validate the returned receipt fields so an HTTP 200 body stream drop,
-        // JSON decode error, or incomplete receipt is classified outcome_unknown.
+        // P0-2 & P1-2: Submit strictly the FROZEN snapshot token & tenantId and
+        // wrap HTTP 2xx body read/JSON parse/incomplete receipt errors into
+        // TrashPurgeIndeterminateError (outcome_unknown) while preserving
+        // explicit non-2xx TeamHubError statuses (409/4xx/5xx).
         if (includeTrash && frozen.trashSnapshotToken) {
           try {
-            const rawPurgeRes = await teamHubData(
+            const purgeRes = await unwrapTrashPurgeCall(
               client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
                 body: {
                   purge_all: true,
@@ -457,7 +524,6 @@ export function StorageManagerTab({
                 params: { path: { tenantId: frozen.tenantId } },
               }),
             );
-            const purgeRes = parseTrashPurgeReceipt(rawPurgeRes);
             cleanedItems += purgeRes.purged_documents;
             skippedItems += purgeRes.skipped_documents;
             skippedActiveItems += purgeRes.skipped_documents;
@@ -526,17 +592,16 @@ export function StorageManagerTab({
             ? resolvedDesktopApi
                 .getSummary({ forceRefresh: true })
                 .then((freshDesktop) => {
-                  if (freshDesktop.truncated) {
+                  if (freshDesktop.truncated || freshDesktop.incomplete) {
                     incomplete = true;
                   }
-                  if (
-                    acceptDesktopSummary(freshDesktop, cleanupEpoch, tenantId)
-                  ) {
-                    updatedDesktopSummary = freshDesktop;
-                    queryClient.setQueryData(
-                      desktopStorageSummaryQueryKey(tenantId),
-                      freshDesktop,
-                    );
+                  const applied = writeDesktopSummaryToCache(
+                    freshDesktop,
+                    cleanupEpoch,
+                    tenantId,
+                  );
+                  if (applied) {
+                    updatedDesktopSummary = applied;
                   }
                 })
                 .catch(() => {
@@ -597,13 +662,13 @@ export function StorageManagerTab({
       }
     },
     [
-      acceptDesktopSummary,
       client.api,
       desktopQuery.data,
       queryClient,
       resolvedDesktopApi,
       tenantId,
       tenantQuery,
+      writeDesktopSummaryToCache,
     ],
   );
 

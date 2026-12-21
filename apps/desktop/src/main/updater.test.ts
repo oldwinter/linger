@@ -1636,6 +1636,58 @@ describe("UpdaterModule with the Windows setup program", () => {
     expect(emptyPrune.cleanedItems).toBe(0);
     expect(emptyPrune.freedBytes).toBe(0);
   });
+
+  it("removes replaced macOS app bundles containing internal framework symlinks without following targets (P2-3)", async () => {
+    if (process.platform === "win32") return;
+    const feed = release("0.17.0");
+    const { updater, downloads } = await setup(feed, {
+      platform: "darwin",
+      arch: "arm64",
+      canCleanupReplacedBundles: () => true,
+    });
+
+    const outsideDir = tempDirectory();
+    const outsideSecret = path.join(outsideDir, "precious.txt");
+    await fsPromises.writeFile(outsideSecret, "do-not-touch");
+
+    const oldMacBundle = path.join(
+      downloads,
+      ".LingerX-old-0.15.0",
+      "LingerX.app",
+      "Contents",
+      "Frameworks",
+      "Electron Framework.framework",
+    );
+    await fsPromises.mkdir(path.join(oldMacBundle, "Versions", "A"), {
+      recursive: true,
+    });
+    await fsPromises.writeFile(
+      path.join(oldMacBundle, "Versions", "A", "Electron"),
+      Buffer.alloc(1_024, 0x45),
+    );
+    // Legitimate macOS framework internal symlink + external symlink (must unlink link only, NEVER follow!).
+    await fsPromises.symlink(
+      "A",
+      path.join(oldMacBundle, "Versions", "Current"),
+    );
+    await fsPromises.symlink(
+      outsideDir,
+      path.join(oldMacBundle, "ExternalTargetLink"),
+    );
+
+    const pruned = await updater.pruneStaleUpdateDownloads();
+    expect(pruned.cleanedItems).toBe(1);
+    expect(pruned.freedBytes).toBe(1_024);
+    expect(pruned.errors).toEqual([]);
+
+    // Entire .LingerX-old-0.15.0 bundle is gone while outsideSecret is 100% untouched!
+    await expect(
+      fsPromises.access(path.join(downloads, ".LingerX-old-0.15.0")),
+    ).rejects.toThrow();
+    await expect(fsPromises.readFile(outsideSecret, "utf8")).resolves.toBe(
+      "do-not-touch",
+    );
+  });
 });
 
 describe("UpdaterModule with Windows archive self-update", () => {

@@ -93,6 +93,7 @@ type StorageSummary struct {
 	ScannedAtMs           int64                  `json:"scanned_at_ms"`
 	Cached                bool                   `json:"cached"`
 	Truncated             bool                   `json:"truncated"`
+	Incomplete            bool                   `json:"incomplete"`
 	StateDirectory        string                 `json:"state_directory"`
 	TotalBytes            int64                  `json:"total_bytes"`
 	ReclaimableBytes      int64                  `json:"reclaimable_bytes"`

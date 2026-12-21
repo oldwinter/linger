@@ -464,6 +464,10 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 	if err != nil {
 		if client != nil {
 			op.browser = client
+			op.mu.Lock()
+			op.closing = true
+			op.cleanupFinished = true
+			op.mu.Unlock()
 			retainDir = true
 			m.mu.Lock()
 			m.operations[op] = true
@@ -485,6 +489,10 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 	}
 	if closeErr := client.close(); closeErr != nil {
 		op.browser = client
+		op.mu.Lock()
+		op.closing = true
+		op.cleanupFinished = true
+		op.mu.Unlock()
 		retainDir = true
 		m.mu.Lock()
 		m.operations[op] = true

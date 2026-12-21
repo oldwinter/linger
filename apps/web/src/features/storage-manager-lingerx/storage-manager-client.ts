@@ -284,6 +284,81 @@ export function parseTrashPurgeReceipt(
 }
 
 /**
+ * Executes a Library Trash purge call and validates the returned receipt so
+ * ANY non-TeamHubError thrown after submission (including a plain `Error` from
+ * an interrupted HTTP 200 `ReadableStream`, `response.json()`/`response.text()`,
+ * or missing receipt fields) is wrapped as `TrashPurgeIndeterminateError`
+ * (`outcome_unknown`), while explicit non-2xx `TeamHubError`s (409/4xx/5xx)
+ * propagate intact (P1-2).
+ */
+export async function unwrapTrashPurgeCall(
+  call: Promise<{ readonly data?: unknown }>,
+): Promise<ValidatedTrashPurgeReceipt> {
+  try {
+    const result = await call;
+    return parseTrashPurgeReceipt(result?.data);
+  } catch (err) {
+    if (err instanceof TeamHubError) {
+      throw err;
+    }
+    if (err instanceof TrashPurgeIndeterminateError) {
+      throw err;
+    }
+    throw new TrashPurgeIndeterminateError(
+      err instanceof Error
+        ? err.message
+        : "Library Trash purge response was interrupted",
+    );
+  }
+}
+
+export interface DesktopCleanupGenerationFloor {
+  readonly instanceId: string;
+  readonly minGeneration: number;
+}
+
+/**
+ * Pure cache-layer guard (P2-4): returns `true` only when `incoming` is safe
+ * to store over `existing` in the shared React Query cache. For the same
+ * `instanceId`, a lower `scanGeneration` (e.g. G3 vs G4) or any generation at
+ * or below an active cleanup floor is strictly rejected regardless of mount
+ * lifecycle or manual-refresh epochs.
+ */
+export function shouldAcceptDesktopSummaryForCache(
+  existing: DesktopStorageSummary | undefined,
+  incoming: DesktopStorageSummary,
+  floor?: DesktopCleanupGenerationFloor,
+): boolean {
+  const incomingGen =
+    typeof incoming.scanGeneration === "number"
+      ? incoming.scanGeneration
+      : undefined;
+
+  if (
+    floor &&
+    incoming.instanceId !== undefined &&
+    incoming.instanceId === floor.instanceId &&
+    incomingGen !== undefined &&
+    incomingGen <= floor.minGeneration
+  ) {
+    return false;
+  }
+
+  if (
+    existing?.instanceId !== undefined &&
+    incoming.instanceId !== undefined &&
+    existing.instanceId === incoming.instanceId &&
+    typeof existing.scanGeneration === "number" &&
+    incomingGen !== undefined &&
+    incomingGen < existing.scanGeneration
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Reports whether a Trash purge failure happened after request submission
  * without a definitive server verdict (network drop, abort, HTTP 200 body
  * stream/JSON decode failure, incomplete receipt, or gateway timeout).

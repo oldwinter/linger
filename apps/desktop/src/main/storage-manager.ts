@@ -90,6 +90,7 @@ interface RawDaemonStorageSummary {
   readonly scanned_at_ms?: unknown;
   readonly cached?: unknown;
   readonly truncated?: unknown;
+  readonly incomplete?: unknown;
   readonly state_directory?: unknown;
   readonly total_bytes?: unknown;
   readonly reclaimable_bytes?: unknown;
@@ -1123,7 +1124,7 @@ export class StorageManagerBridge {
       }
       return {
         status: "online",
-        truncated: raw.truncated === true,
+        truncated: raw.truncated === true || raw.incomplete === true,
         activeOperationsCount: asNonNegInt(raw.active_operations_count),
         entries,
         contexts,

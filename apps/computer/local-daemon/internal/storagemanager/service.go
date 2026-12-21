@@ -91,7 +91,7 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 
 	s.mu.Lock()
 	now := s.deps.Now()
-	if !forceRefresh && s.cached != nil && !s.cached.Truncated && now.Sub(s.cachedAt) < s.deps.CacheTTL {
+	if !forceRefresh && s.cached != nil && !s.cached.Truncated && !s.cached.Incomplete && now.Sub(s.cachedAt) < s.deps.CacheTTL {
 		out := cloneSummary(*s.cached)
 		out.Cached = true
 		s.mu.Unlock()
@@ -103,7 +103,7 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 		select {
 		case <-flight.done:
 			out := cloneSummary(flight.summary)
-			out.Cached = !out.Truncated
+			out.Cached = !out.Truncated && !out.Incomplete
 			return out, flight.err
 		case <-ctx.Done():
 			return StorageSummary{}, ctx.Err()
@@ -124,12 +124,12 @@ func (s *Service) Summary(ctx context.Context, forceRefresh bool) (StorageSummar
 	s.mu.Lock()
 	flight.summary = summary
 	flight.err = err
-	if err == nil && !summary.Truncated && s.generation == flight.generation {
+	if err == nil && !summary.Truncated && !summary.Incomplete && s.generation == flight.generation {
 		copied := cloneSummary(summary)
 		copied.Cached = false
 		s.cached = &copied
 		s.cachedAt = s.deps.Now()
-	} else if err == nil && summary.Truncated && s.generation == flight.generation {
+	} else if err == nil && (summary.Truncated || summary.Incomplete) && s.generation == flight.generation {
 		s.cached = nil
 	}
 	if s.inFlight == flight {
@@ -209,7 +209,7 @@ func (s *Service) Cleanup(ctx context.Context, req CleanupRequest) (CleanupResul
 		return CleanupResult{}, err
 	}
 
-	if !afterSummary.Truncated {
+	if !afterSummary.Truncated && !afterSummary.Incomplete {
 		s.mu.Lock()
 		copied := cloneSummary(afterSummary)
 		copied.Cached = false
@@ -222,7 +222,7 @@ func (s *Service) Cleanup(ctx context.Context, req CleanupRequest) (CleanupResul
 		BeforeBytes:        beforeSummary.TotalBytes,
 		AfterBytes:         afterSummary.TotalBytes,
 		FreedBytes:         totalFreed,
-		Incomplete:         beforeSummary.Truncated || afterSummary.Truncated,
+		Incomplete:         beforeSummary.Truncated || beforeSummary.Incomplete || afterSummary.Truncated || afterSummary.Incomplete,
 		CleanedItems:       totalCleaned,
 		SkippedItems:       totalSkipped,
 		SkippedActiveItems: totalSkippedActive,
@@ -362,6 +362,8 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 		// Descend into computer-tools/browser-profiles ONLY through the verified toolsSubRoot!
 		bpNestedRes = scanChildTreeSafe(scanCtx, toolsSubRoot, "browser-profiles", treeScanOptions{Budget: budget})
 		_ = toolsSubRoot.Close()
+	} else if toolsErr != nil && !toolsUnsafe && !errors.Is(toolsErr, os.ErrNotExist) {
+		toolsStat.Truncated = true
 	}
 	categories = append(categories, toolsStat)
 
@@ -397,6 +399,7 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 		ScannedAtMs:           now.UnixMilli(),
 		Cached:                false,
 		Truncated:             truncated,
+		Incomplete:            truncated,
 		StateDirectory:        stateDir,
 		TotalBytes:            totalBytes,
 		ReclaimableBytes:      reclaimableBytes,

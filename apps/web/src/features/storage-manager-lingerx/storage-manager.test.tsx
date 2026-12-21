@@ -926,6 +926,47 @@ describe("StorageManagerTab", () => {
         .getByTestId("storage-cleanup-receipt-item-empty_library_trash")
         .getAttribute("data-status"),
     ).toBe("outcome_unknown");
+    cleanup();
+
+    // Case C (P1-2): HTTP 200 whose ReadableStream / response.json() throws a
+    // plain Error("stream interrupted") MUST still classify as outcome_unknown!
+    renderStorageTab({
+      desktopClient: null,
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+        server.on("POST", "/v0/tenants/{tenantId}/library/trash/purge", () => {
+          const brokenStream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              controller.error(new Error("stream interrupted"));
+            },
+          });
+          return new Response(brokenStream, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        });
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-empty_library_trash"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    expect(
+      await screen.findByTestId("storage-cleanup-receipt-trash-unknown"),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("storage-cleanup-receipt-item-empty_library_trash")
+        .getAttribute("data-status"),
+    ).toBe("outcome_unknown");
   });
 
   it("permanently invalidates non-owner large-file confirm modal on first drift even if dropped doc re-enters Top 20 (P1-7)", async () => {
@@ -1337,6 +1378,103 @@ describe("StorageManagerTab", () => {
     expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
       "3.00 GB",
     );
+    cleanup();
+
+    // 3. P2-4: Even across unmount/remount on the SAME QueryClient, an in-flight
+    //    older G3 scan cannot overwrite a newer G4 already stored in shared cache!
+    const sharedClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const rt = createTestTeamHubRuntime();
+    rt.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+      makeTenantSummary(),
+    );
+    let resolveLateG3!: (val: DesktopStorageSummary) => void;
+    const g3Summary = makeDesktopSummary({
+      instanceId: "inst-remount",
+      scanGeneration: 3,
+      totalLingerBytes: 4 * GB + 500 * MB,
+    });
+    const g4Summary = makeDesktopSummary({
+      instanceId: "inst-remount",
+      scanGeneration: 4,
+      totalLingerBytes: 3 * GB,
+      buckets: {
+        libraryBytes: 512 * MB,
+        assistantsBytes: 512 * MB,
+        modelsBytes: 1 * GB + 512 * MB,
+        databaseBackupsBytes: 256 * MB,
+        logsPreviewsBytes: 256 * MB,
+        reclaimableBytes: 0,
+        userWorkspaceBytes: 150 * MB,
+      },
+    });
+    let remountCalls = 0;
+    const remountApi: WebDesktopStorageManagerApi = {
+      getSummary: vi.fn(async () => {
+        remountCalls += 1;
+        if (remountCalls === 1) {
+          return await new Promise<DesktopStorageSummary>((resolve) => {
+            resolveLateG3 = resolve;
+          });
+        }
+        return g4Summary;
+      }),
+      cleanup: vi.fn(),
+      openFolder: vi.fn(async () => ({ ok: true })),
+    };
+
+    const renderRemount = () =>
+      render(
+        <QueryClientProvider client={sharedClient}>
+          <TeamHubRuntimeProvider runtime={rt}>
+            <MemoryRouter
+              initialEntries={[`/t/${TENANT_ID}/settings/system?tab=storage`]}
+            >
+              <Routes>
+                <Route
+                  element={
+                    <StorageManagerTab
+                      desktopClient={remountApi}
+                      tenantId={TENANT_ID}
+                    />
+                  }
+                  path="/t/:tenantId/settings/system"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+    // First mount kicks off slow G3 scan, then unmounts (tab switch).
+    const m1 = renderRemount();
+    await waitFor(() => {
+      expect(remountCalls).toBe(1);
+    });
+    m1.unmount();
+
+    // Seed G4 into shared cache (simulating newer completion) and remount.
+    sharedClient.setQueryData(
+      desktopStorageSummaryQueryKey(TENANT_ID),
+      g4Summary,
+    );
+    renderRemount();
+    expect(
+      (await screen.findByTestId("storage-total-footprint")).textContent,
+    ).toBe("3.00 GB");
+
+    // Late G3 resolves after remount -> shared cache MUST stay at G4 (3.00 GB)!
+    resolveLateG3(g3Summary);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "3.00 GB",
+    );
+    expect(
+      sharedClient.getQueryData<DesktopStorageSummary>(
+        desktopStorageSummaryQueryKey(TENANT_ID),
+      )?.scanGeneration,
+    ).toBe(4);
   });
 
   it("prunes stale large-file selections so re-appearing docs do not resurrect, and shows toast on batch-trash HTTP 500 (P1-6)", async () => {

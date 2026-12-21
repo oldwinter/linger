@@ -3,6 +3,7 @@ package localtools
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -103,7 +104,13 @@ func TestVerifyUserChromeStartAndCloseDoubleFailureRetainsDirAndLease(t *testing
 	}
 
 	var verifyDir string
+	stdinR, stdinW := io.Pipe()
+	t.Cleanup(func() {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+	})
 	unconfirmedClient := &mcpClient{
+		stdin:  stdinW,
 		done:   make(chan struct{}),
 		exited: make(chan struct{}),
 		stop:   func() {},
@@ -145,7 +152,7 @@ func TestVerifyUserChromeStartAndCloseDoubleFailureRetainsDirAndLease(t *testing
 		t.Fatalf("expected ActiveTransientDirsSnapshot to contain %q, got %v", verifyDir, snap)
 	}
 
-	// Find the retained operation and confirm it holds unconfirmedClient.
+	// Find the retained operation and confirm it holds unconfirmedClient and is marked for retryCleanup.
 	m.mu.Lock()
 	var retained *operation
 	for op := range m.operations {
@@ -158,14 +165,25 @@ func TestVerifyUserChromeStartAndCloseDoubleFailureRetainsDirAndLease(t *testing
 		t.Fatalf("expected retained operation holding unconfirmedClient, got %+v", retained)
 	}
 
-	// Once transport cleanup eventually succeeds and releaseDirectories runs, lease releases and dir cleans up.
-	retained.releaseDirectories()
+	// P2-1: Once the child process finishes exiting (exited + done closed),
+	// standard Manager.retryCleanup() automatically closes op, deletes verifyDir,
+	// removes op from m.operations, and releases the active transient dir lease!
+	close(unconfirmedClient.exited)
+	close(unconfirmedClient.done)
+	m.retryCleanup()
+
 	if _, statErr := os.Stat(verifyDir); !os.IsNotExist(statErr) {
-		t.Fatalf("expected verifyDir removed after releaseDirectories, stat err=%v", statErr)
+		t.Fatalf("expected verifyDir removed after retryCleanup, stat err=%v", statErr)
+	}
+	m.mu.Lock()
+	remainingOps := len(m.operations)
+	m.mu.Unlock()
+	if remainingOps != 0 {
+		t.Fatalf("expected 0 retained operations after retryCleanup, got %d", remainingOps)
 	}
 	releaseClaim, claimOK := m.TryClaimTransientDirForCleanup(verifyDir)
 	if !claimOK {
-		t.Fatalf("expected cleanup claim to succeed after releaseDirectories")
+		t.Fatalf("expected cleanup claim to succeed after retryCleanup")
 	}
 	releaseClaim()
 }

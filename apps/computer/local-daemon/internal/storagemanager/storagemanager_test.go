@@ -834,3 +834,81 @@ func TestRemoveSubtreeRootCountedNoCountOnENOENT(t *testing.T) {
 		t.Fatalf("expected all zeros on ENOENT, got removed=%d skipped=%d freed=%d errs=%v", removed, skipped, freed, errs)
 	}
 }
+
+// TestCleanupSkips0400SubdirAndIncompleteContextViewsNeverCached proves P1-1 & P2-2:
+//  1. A 0400 (read-without-execute) nested directory causes openRealSubroot /
+//     Stat(".") to return EACCES with unsafeLink=false -> Incomplete=true ->
+//     cleanupStaleToolCaches skips the entire directory and preserves sibling files.
+//  2. An unreadable subdir inside context-views propagates Incomplete=true up
+//     to StorageSummary and prevents the 30s TTL cache from caching partial results.
+func TestCleanupSkips0400SubdirAndIncompleteContextViewsNeverCached(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory permission enforcement required")
+	}
+	stateDir := t.TempDir()
+
+	// 1. P1-1: 0400 (no traverse bit) subdir inside stale computer-tools/catalog
+	//    alongside a readable sibling file.
+	catalogDir := filepath.Join(stateDir, "computer-tools", "catalog")
+	siblingFile := filepath.Join(catalogDir, "sibling.json")
+	noExecSubdir := filepath.Join(catalogDir, "noexec-sub")
+	nestedRecent := filepath.Join(noExecSubdir, "recent.txt")
+	writeStaleBytes(t, siblingFile, 1_024, 30*time.Minute)
+	writeBytes(t, nestedRecent, 128)
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(noExecSubdir, old, old)
+	_ = os.Chtimes(catalogDir, old, old)
+
+	if err := os.Chmod(noExecSubdir, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(noExecSubdir, 0o700) })
+
+	svc := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		TransientGraceWindow: 10 * time.Minute,
+	})
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.FreedBytes != 0 || res.CleanedItems != 0 {
+		t.Fatalf("expected 0 freed/cleaned on 0400 subdir, got %+v", res)
+	}
+	if _, statErr := os.Stat(siblingFile); statErr != nil {
+		t.Fatalf("sibling file in catalog was deleted despite 0400 subdir EACCES: %v", statErr)
+	}
+
+	// 2. P2-2: Unreadable subdir inside context-views marks Summary.Incomplete=true
+	//    and prevents caching for 30s!
+	stateDir2 := t.TempDir()
+	cvBlocked := filepath.Join(stateDir2, "context-views", "ctx_blocked", "sealed")
+	writeBytes(t, filepath.Join(cvBlocked, "a.txt"), 256)
+	if err := os.Chmod(cvBlocked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cvBlocked, 0o700) })
+
+	var scans atomic.Int32
+	svc2 := NewService(Dependencies{
+		StateDirectory: stateDir2,
+		CacheTTL:       30 * time.Second,
+		OnScanExecuted: func() { scans.Add(1) },
+	})
+	s1, err := svc2.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("first Summary: %v", err)
+	}
+	if !s1.Incomplete || !s1.Truncated {
+		t.Fatalf("expected Incomplete=true & Truncated=true on EACCES in context-views, got %+v", s1)
+	}
+	s2, err := svc2.Summary(context.Background(), false)
+	if err != nil {
+		t.Fatalf("second Summary: %v", err)
+	}
+	if s2.Cached || scans.Load() != 2 {
+		t.Fatalf("incomplete summary must not be cached: cached=%v scans=%d", s2.Cached, scans.Load())
+	}
+}
