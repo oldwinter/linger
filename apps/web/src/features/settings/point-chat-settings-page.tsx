@@ -53,6 +53,7 @@ import {
   normalizePointChatSettings,
   POINT_CHAT_MAX_OPACITY,
   POINT_CHAT_MIN_OPACITY,
+  resolveStrictPointChatAgent,
   type PointChatAgentOption,
 } from "./point-chat-settings-model";
 import {
@@ -288,6 +289,7 @@ export function PointChatSettingsPage({
   const [loadedAgents, setLoadedAgents] = useState<
     readonly PointChatAgentOption[]
   >([]);
+  const [loadedAgentsReady, setLoadedAgentsReady] = useState(false);
   const [recording, setRecording] = useState(false);
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -298,6 +300,14 @@ export function PointChatSettingsPage({
   const [permBusy, setPermBusy] = useState(false);
 
   const agents = agentsProp ?? loadedAgents;
+  const agentsLoaded = agentsProp !== undefined || loadedAgentsReady;
+  const handleAgentsLoaded = useCallback(
+    (next: readonly PointChatAgentOption[]) => {
+      setLoadedAgents(next);
+      setLoadedAgentsReady(true);
+    },
+    [],
+  );
 
   const loadSettings = useCallback(() => {
     if (!inDesktop || !bridge) return;
@@ -508,11 +518,11 @@ export function PointChatSettingsPage({
       normalized.defaultAgentActorId === anotherMeAgent.actorId)
       ? DEFAULT_POINT_CHAT_AGENT_VALUE
       : normalized.defaultAgentActorId;
-  const resolvedSelectedAgent =
-    selectedAgentValue === DEFAULT_POINT_CHAT_AGENT_VALUE
-      ? (anotherMeAgent ?? agents[0])
-      : (agents.find((a) => a.actorId === selectedAgentValue) ??
-        anotherMeAgent);
+  const resolvedSelectedAgent = resolveStrictPointChatAgent(
+    agents,
+    selectedAgentValue,
+  );
+  const selectedAgentUnavailable = agentsLoaded && !resolvedSelectedAgent;
 
   const permissionEntries = Array.isArray(permOverview?.permissions)
     ? permOverview.permissions
@@ -666,7 +676,7 @@ export function PointChatSettingsPage({
       {!agentsProp && inRouter && runtime ? (
         <EnrichedTenantAgentsLoader
           airgapEnabled={airgapEnabled}
-          onLoaded={setLoadedAgents}
+          onLoaded={handleAgentsLoaded}
           runtime={runtime}
         />
       ) : null}
@@ -839,6 +849,7 @@ export function PointChatSettingsPage({
         <PointChatLivePreview
           airgapEnabled={airgapEnabled}
           selectedAgent={resolvedSelectedAgent}
+          selectedAgentUnavailable={selectedAgentUnavailable}
           settings={normalized}
         />
       </SettingsSection>
@@ -1041,33 +1052,44 @@ export function PointChatSettingsPage({
                 data-testid="point-chat-default-agent-meta"
               >
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {resolvedSelectedAgent?.modelLabel ? (
-                    <span className="font-mono text-foreground">
-                      {resolvedSelectedAgent.modelLabel}
-                    </span>
-                  ) : null}
-                  {resolvedSelectedAgent?.blockedByAirgap ? (
-                    <span className="rounded-full bg-(--app-status-danger-surface) px-2 py-0.5 text-[11px] font-medium text-app-danger">
-                      {t(m.agentBadgeAirgapBlocked)}
-                    </span>
-                  ) : resolvedSelectedAgent?.isLocal ? (
-                    <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-app-success">
-                      {t(m.agentBadgeLocal)}
+                  {selectedAgentUnavailable ? (
+                    <span
+                      className="rounded-full bg-(--app-status-danger-surface) px-2 py-0.5 text-[11px] font-medium text-app-danger"
+                      data-testid="point-chat-default-agent-unavailable"
+                    >
+                      {t(m.agentBadgeUnavailable)}
                     </span>
                   ) : (
-                    <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      {t(m.agentBadgeCloud)}
-                    </span>
+                    <>
+                      {resolvedSelectedAgent?.modelLabel ? (
+                        <span className="font-mono text-foreground">
+                          {resolvedSelectedAgent.modelLabel}
+                        </span>
+                      ) : null}
+                      {resolvedSelectedAgent?.blockedByAirgap ? (
+                        <span className="rounded-full bg-(--app-status-danger-surface) px-2 py-0.5 text-[11px] font-medium text-app-danger">
+                          {t(m.agentBadgeAirgapBlocked)}
+                        </span>
+                      ) : resolvedSelectedAgent?.isLocal ? (
+                        <span className="rounded-full bg-(--app-status-success-surface) px-2 py-0.5 text-[11px] font-medium text-app-success">
+                          {t(m.agentBadgeLocal)}
+                        </span>
+                      ) : resolvedSelectedAgent ? (
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                          {t(m.agentBadgeCloud)}
+                        </span>
+                      ) : null}
+                      {resolvedSelectedAgent?.supportsVision === true ? (
+                        <span className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-foreground">
+                          {t(m.agentBadgeVision)}
+                        </span>
+                      ) : resolvedSelectedAgent?.supportsVision === false ? (
+                        <span className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
+                          {t(m.agentBadgeTextOnly)}
+                        </span>
+                      ) : null}
+                    </>
                   )}
-                  {resolvedSelectedAgent?.supportsVision === true ? (
-                    <span className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-foreground">
-                      {t(m.agentBadgeVision)}
-                    </span>
-                  ) : resolvedSelectedAgent?.supportsVision === false ? (
-                    <span className="rounded-full border border-border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
-                      {t(m.agentBadgeTextOnly)}
-                    </span>
-                  ) : null}
                 </div>
                 {inRouter ? (
                   <Link
@@ -1097,6 +1119,12 @@ export function PointChatSettingsPage({
               <SelectItem value={DEFAULT_POINT_CHAT_AGENT_VALUE}>
                 {t(m.defaultAgentAnotherMe)}
               </SelectItem>
+              {selectedAgentValue !== DEFAULT_POINT_CHAT_AGENT_VALUE &&
+              !resolvedSelectedAgent ? (
+                <SelectItem value={selectedAgentValue}>
+                  {t(m.agentBadgeUnavailable)}
+                </SelectItem>
+              ) : null}
               {otherAgents.map((agent) => (
                 <SelectItem key={agent.actorId} value={agent.actorId}>
                   {agent.displayName}
@@ -1134,6 +1162,7 @@ export function PointChatSettingsPage({
       <PointChatQuickActionsSection
         actions={normalized.quickActions}
         agents={agents}
+        agentsLoaded={agentsLoaded}
         onToggleSmartOrdering={(next) =>
           void applyPatch({ smartActionOrdering: next })
         }

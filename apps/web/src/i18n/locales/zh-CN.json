@@ -12635,6 +12635,7 @@
     "agentBadgeCloud": "云端",
     "agentBadgeLocal": "本地 · 0 B",
     "agentBadgeTextOnly": "仅文本",
+    "agentBadgeUnavailable": "目标 Agent 不可用",
     "agentBadgeVision": "视觉",
     "autoCloseDescription": "当焦点离开悬浮卡且处于空闲状态时自动关闭。正在回复、语音录音、有未发送草稿、弹层打开或已手动置顶时绝不会关闭。",
     "autoCloseIdleAll": "第一与第二阶段空闲时自动关闭",

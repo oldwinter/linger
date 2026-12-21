@@ -3372,4 +3372,666 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
       height: 410,
     });
   });
+
+  it("Round 4 closure: optimistic local-* isolation, post-import electron clipboard guard, submit rejection rollback, another-me lock across airgap refresh, and async move-clamp resize guard", async () => {
+    const dir = tempDirectory();
+    const cfgPath = path.join(dir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "tenant-r4",
+        pointChat: {
+          rememberWindowSize: true,
+          cardSize: { width: 524, height: 410 },
+        },
+      }),
+    );
+    const config = new ConfigStore(cfgPath, {
+      serverUrl: "http://127.0.0.1:4100",
+      tenantId: "tenant-r4",
+    });
+    const bus = new EventBus();
+    const log = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    let nowMs = 50_000;
+    let airgap = false;
+    const watchHolder: { cb?: (snap: unknown) => void } = {};
+
+    let agentsList = [
+      {
+        actorId: "agent-a",
+        displayName: "Agent A",
+        isAnotherMe: true,
+        modelLabel: "Qwen3-VL",
+        isLocal: true,
+        supportsVision: true as const,
+        blockedByAirgap: false,
+      },
+      {
+        actorId: "agent-b",
+        displayName: "Agent B",
+        isAnotherMe: false,
+        modelLabel: "Qwen3-VL",
+        isLocal: true,
+        supportsVision: true as const,
+        blockedByAirgap: false,
+      },
+    ];
+
+    const startSideChatTurn = vi.fn();
+    const sendFollowUpTurn = vi.fn();
+    const watchSideChat = vi.fn(
+      async (opts: { onUpdate: (snap: unknown) => void }) => {
+        watchHolder.cb = opts.onUpdate;
+      },
+    );
+
+    const visibleWindowsQueue: Array<
+      Array<{
+        windowId: number;
+        pid: number;
+        appName: string;
+        bundleId?: string;
+        bounds: { x: number; y: number; width: number; height: number };
+        layer: number;
+        isSecure: boolean;
+      }>
+    > = [];
+    const listVisibleWindows = vi.fn(async () => ({
+      complete: true,
+      windows: visibleWindowsQueue.shift() ?? [
+        {
+          windowId: 101,
+          pid: 1001,
+          appName: "AppA",
+          bundleId: "com.acme.appA",
+          bounds: { x: 0, y: 0, width: 600, height: 400 },
+          layer: 0,
+          isSecure: false,
+        },
+      ],
+    }));
+
+    const inspect = vi.fn(async () => ({
+      found: true,
+      mode: "element" as const,
+      windowId: 101,
+      pid: 1001,
+      bounds: { x: 40, y: 40, width: 200, height: 60 },
+      appName: "AppA",
+      bundleId: "com.acme.clipApp",
+      label: "Secret Snippet",
+      text: "Sensitive clipboard text",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    }));
+
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const makeShot = () => ({
+      bytes: pngBytes,
+      byteLength: pngBytes.byteLength,
+      mediaType: "image/png" as const,
+      filename: "point-chat-capture.png",
+      dataUrl: `data:image/png;base64,${pngBytes.toString("base64")}`,
+      width: 120,
+      height: 80,
+    });
+    const captureWindow = vi.fn(async () => makeShot());
+    const captureApprovedRegion = vi.fn(async () => makeShot());
+
+    const electronGate: { resolve?: () => void } = {};
+    const electronWriteText = vi.fn();
+    const electronWrite = vi.fn(async () => undefined);
+    class FakeClipboardItem {
+      readonly data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) {
+        this.data = data;
+      }
+    }
+    const loadElectron = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        electronGate.resolve = resolve;
+      });
+      return {
+        clipboard: {
+          writeText: electronWriteText,
+          write: electronWrite,
+        } as unknown as typeof import("electron").clipboard,
+        ClipboardItem:
+          FakeClipboardItem as unknown as typeof import("electron").ClipboardItem,
+      };
+    });
+
+    const controller = new PointChatController({
+      overlayPreload: "/preload/overlay.cjs",
+      cardPreload: "/preload/card.cjs",
+      sessionCookie: async () => "cookie=r4",
+      platform: "win32",
+      captureHideDelayMs: 0,
+      resizePersistDebounceMs: 0,
+      isAirgapEnabled: () => airgap,
+      now: () => nowMs,
+      loadElectron,
+      service: {
+        invalidateCache: vi.fn(),
+        resolveAgents: vi.fn(async () => ({
+          connected: true,
+          signedIn: true,
+          airgapEnabled: airgap,
+          anotherMeActorId: agentsList.find((a) => a.isAnotherMe)?.actorId,
+          anotherMeRoomId: "room-am",
+          agents: agentsList,
+        })),
+        startSideChatTurn,
+        sendFollowUpTurn,
+        cancelRun: vi.fn(async () => true),
+        promoteSideChat: vi.fn(async () => ({ ok: true as const })),
+        transcribeWav: vi.fn(async () => ({
+          ok: true as const,
+          transcript: "",
+        })),
+        appendPocketNote: vi.fn(async () => ({
+          ok: true as const,
+          tenantId: "tenant-r4",
+          date: "2026-12-21",
+        })),
+        watchSideChat,
+      } as never,
+      nativeBridge: {
+        hitTest: vi.fn(async () => null),
+        adjustScope: vi.fn(async () => null),
+        inspect,
+        listVisibleWindows,
+        captureWindow,
+        captureApprovedRegion,
+      },
+      permissions: {
+        permissions: {
+          status: () => [
+            {
+              id: "accessibility",
+              state: "granted",
+              prompt: "settings_only",
+              relaunch_required: false,
+            },
+            {
+              id: "screen_recording",
+              state: "granted",
+              prompt: "settings_only",
+              relaunch_required: false,
+            },
+          ],
+          prompt: vi.fn(),
+          openSettings: vi.fn(),
+        },
+      } as never,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => undefined,
+          stop: async () => undefined,
+        },
+        {
+          name: "Language",
+          dependsOn: [],
+          start: async () => undefined,
+          stop: async () => undefined,
+          current: () => "en",
+        } as never,
+        controller,
+      ],
+      { config, bus, log },
+    );
+    await host.start();
+
+    // ── 1. P1-4: Optimistic local-* message isolation (same appName + same prompt) ──
+    visibleWindowsQueue.push([
+      {
+        windowId: 101,
+        pid: 1001,
+        appName: "AppA",
+        bundleId: "com.acme.appA",
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        layer: 0,
+        isSecure: false,
+      },
+    ]);
+    startSideChatTurn.mockResolvedValueOnce({
+      ok: true,
+      sideChatId: "sc-opt-1",
+      parentRoomId: "room-a",
+      resolvedActorId: "agent-a",
+      messageId: "msg-srv-1",
+    });
+    await controller.startSession();
+    const ov1 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ov1.webContents, senderFrame: ov1.webContents.mainFrame },
+      { bounds: { x: 10, y: 10, width: 300, height: 200 } },
+    );
+    const cardWin = mockState.createdWindows.at(-1)!;
+    const cardEv = {
+      sender: cardWin.webContents,
+      senderFrame: cardWin.webContents.mainFrame,
+    };
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(cardEv, {
+        prompt: "Check this",
+      }),
+    ).toEqual({ ok: true });
+    // Watch confirms Turn 1 (msg-srv-1)
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "msg-srv-1",
+          role: "human",
+          body: "Check this",
+          createdAt: "2026-12-21T00:00:00Z",
+          captureSummary: {
+            mode: "region",
+            appName: "AppA",
+            label: "Selected region",
+            screenshotAttached: true,
+          },
+        },
+      ],
+      activeRun: null,
+      error: null,
+    });
+    expect(
+      controller.getCardState().messages[0]?.captureSummary?.screenshotDataUrl,
+    ).toMatch(/^data:image\/png;base64,/);
+
+    // Re-point to region that now includes small Window B (bundleId: com.acme.secretB)
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRepoint)!(cardEv);
+    visibleWindowsQueue.push([
+      {
+        windowId: 101,
+        pid: 1001,
+        appName: "AppA",
+        bundleId: "com.acme.appA",
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        layer: 0,
+        isSecure: false,
+      },
+      {
+        windowId: 102,
+        pid: 1002,
+        appName: "SmallB",
+        bundleId: "com.acme.secretB",
+        bounds: { x: 20, y: 20, width: 100, height: 100 },
+        layer: 0,
+        isSecure: false,
+      },
+    ]);
+    const ov2 = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ov2.webContents, senderFrame: ov2.webContents.mainFrame },
+      { bounds: { x: 10, y: 10, width: 300, height: 200 } },
+    );
+    // Submit SAME prompt ("Check this") -> optimistic local-* created BEFORE watch arrives
+    sendFollowUpTurn.mockResolvedValueOnce({
+      ok: true,
+      messageId: "msg-srv-2",
+    });
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(cardEv, {
+        prompt: "Check this",
+      }),
+    ).toEqual({ ok: true });
+    expect(controller.getCardState().messages).toHaveLength(2);
+    expect(controller.getCardState().messages[1]?.id).toMatch(/^local-/);
+    expect(
+      controller.getCardState().messages[1]?.captureSummary?.screenshotDataUrl,
+    ).toMatch(/^data:image\/png;base64,/);
+
+    // Hot-add block_all on SmallB's bundleId BEFORE Turn 2 watch arrives!
+    controller.updateSettings({
+      privacyExclusions: [
+        { id: "ex-b", pattern: "com.acme.secretB", policy: "block_all" },
+      ],
+    });
+    // Turn 1 (msg-srv-1, only AppA) MUST remain intact; Turn 2 (local-*, AppA+SmallB) MUST be scrubbed!
+    const afterHotRule = controller.getCardState().messages;
+    expect(afterHotRule[0]?.captureSummary?.screenshotDataUrl).toMatch(
+      /^data:image\/png;base64,/,
+    );
+    expect(afterHotRule[1]?.captureSummary?.screenshotAttached).toBe(false);
+    expect(afterHotRule[1]?.captureSummary?.screenshotDataUrl).toBeUndefined();
+    expect(afterHotRule[1]?.captureSummary?.isSecure).toBe(true);
+    expect(afterHotRule[1]?.captureSummary?.privacyExclusionPolicy).toBe(
+      "block_all",
+    );
+
+    // Watch delivers an unmapped historical message under active exclusions -> conservatively scrubbed (both image & text)
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "msg-unmapped",
+          role: "human",
+          body: "Check this",
+          createdAt: "2026-12-21T00:00:01Z",
+          captureSummary: {
+            mode: "element",
+            appName: "AppA",
+            label: "Unverified label",
+            windowTitle: "Secret Window",
+            text: "Leaked text",
+            screenshotAttached: true,
+          },
+        },
+      ],
+      activeRun: null,
+      error: null,
+    });
+    const scrubbedUnmapped =
+      controller.getCardState().messages[0]?.captureSummary;
+    expect(scrubbedUnmapped?.screenshotAttached).toBe(false);
+    expect(scrubbedUnmapped?.screenshotDataUrl).toBeUndefined();
+    expect(scrubbedUnmapped?.isSecure).toBe(true);
+    expect(scrubbedUnmapped?.windowTitle).toBeUndefined();
+    expect(scrubbedUnmapped?.text).toBeUndefined();
+
+    // Clear exclusions for subsequent checks
+    controller.updateSettings({ privacyExclusions: [] });
+
+    // ── 2. P1-4: Post-import("electron") clipboard guard (text AND image) ──
+    await controller.startSession();
+    const ovClipText = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitElement)!(
+      {
+        sender: ovClipText.webContents,
+        senderFrame: ovClipText.webContents.mainFrame,
+      },
+      {
+        x: 60,
+        y: 60,
+        bounds: { x: 40, y: 40, width: 200, height: 60 },
+        mode: "element",
+      },
+    );
+    const clipCard = mockState.createdWindows.at(-1)!;
+    const clipEv = {
+      sender: clipCard.webContents,
+      senderFrame: clipCard.webContents.mainFrame,
+    };
+    const copyTextPromise = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(clipEv, { kind: "local_copy" });
+    await Promise.resolve();
+    // Tighten rule to block_all while await import("electron") is suspended
+    controller.updateSettings({
+      privacyExclusions: [
+        {
+          id: "ex-clip-text",
+          pattern: "com.acme.clipApp",
+          policy: "block_all",
+        },
+      ],
+    });
+    electronGate.resolve?.();
+    const copyTextRes = await copyTextPromise;
+    expect(copyTextRes).toMatchObject({
+      ok: false,
+      errorCode: "PRIVACY_BLOCKED",
+    });
+    expect(electronWriteText).not.toHaveBeenCalled();
+
+    // Image clipboard guard: tighten to no_screenshot while await import("electron") is suspended
+    controller.updateSettings({ privacyExclusions: [] });
+    visibleWindowsQueue.push([
+      {
+        windowId: 205,
+        pid: 2005,
+        appName: "Preview",
+        bundleId: "com.acme.clipImg",
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        layer: 0,
+        isSecure: false,
+      },
+    ]);
+    await controller.startSession();
+    const ovClipImg = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      {
+        sender: ovClipImg.webContents,
+        senderFrame: ovClipImg.webContents.mainFrame,
+      },
+      { bounds: { x: 10, y: 10, width: 200, height: 120 } },
+    );
+    const clipImgCard = mockState.createdWindows.at(-1)!;
+    const copyImgPromise = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardRunLocalAction,
+    )!(
+      {
+        sender: clipImgCard.webContents,
+        senderFrame: clipImgCard.webContents.mainFrame,
+      },
+      { kind: "local_copy" },
+    );
+    await Promise.resolve();
+    controller.updateSettings({
+      privacyExclusions: [
+        {
+          id: "ex-clip-img",
+          pattern: "com.acme.clipImg",
+          policy: "no_screenshot",
+        },
+      ],
+    });
+    electronGate.resolve?.();
+    const copyImgRes = await copyImgPromise;
+    expect(copyImgRes).toMatchObject({
+      ok: false,
+      errorCode: "PRIVACY_BLOCKED",
+    });
+    expect(electronWrite).not.toHaveBeenCalled();
+    controller.updateSettings({ privacyExclusions: [] });
+
+    // ── 3. P1-6: Async Promise rejection during high-effort switch calls rollbackSubmit ──
+    startSideChatTurn.mockResolvedValueOnce({
+      ok: true,
+      sideChatId: "sc-rb-1",
+      parentRoomId: "room-a",
+      resolvedActorId: "agent-a",
+      messageId: "m-rb-1",
+    });
+    visibleWindowsQueue.push([
+      {
+        windowId: 101,
+        pid: 1001,
+        appName: "AppA",
+        bundleId: "com.acme.appA",
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        layer: 0,
+        isSecure: false,
+      },
+    ]);
+    await controller.startSession();
+    const ovRb = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ovRb.webContents, senderFrame: ovRb.webContents.mainFrame },
+      { bounds: { x: 20, y: 20, width: 220, height: 140 } },
+    );
+    const rbCard = mockState.createdWindows.at(-1)!;
+    const rbEv = {
+      sender: rbCard.webContents,
+      senderFrame: rbCard.webContents.mainFrame,
+    };
+    watchSideChat.mockClear();
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(rbEv, {
+        prompt: "Initial low effort",
+        reasoningEffort: "low",
+      }),
+    ).toEqual({ ok: true });
+    expect(watchSideChat).toHaveBeenCalledTimes(1);
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "m-rb-1",
+          role: "human",
+          body: "Initial low effort",
+          createdAt: "2026-12-21T00:00:00Z",
+        },
+        {
+          id: "m-rb-2",
+          role: "agent",
+          body: "First answer",
+          createdAt: "2026-12-21T00:00:02Z",
+        },
+      ],
+      activeRun: null,
+      error: null,
+    });
+    // Now switch to high effort and force an unexpected rejection from startSideChatTurn
+    startSideChatTurn.mockRejectedValueOnce(new Error("cookie read exploded"));
+    const rejRes = await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(
+      rbEv,
+      {
+        prompt: "Retry with high",
+        reasoningEffort: "high",
+      },
+    );
+    expect(rejRes).toMatchObject({ ok: false });
+    const afterRollback = controller.getCardState();
+    expect(afterRollback.sideChatId).toBe("sc-rb-1");
+    expect(afterRollback.messages).toHaveLength(2);
+    expect(afterRollback.messages[1]?.body).toBe("First answer");
+    expect(afterRollback.activeRun).toBeNull();
+    expect(watchSideChat).toHaveBeenCalledTimes(2);
+
+    // ── 4. P1-7: Explicit another-me Turn 1 locks actor A across alias reassignment + airgap.changed ──
+    startSideChatTurn.mockClear();
+    sendFollowUpTurn.mockClear();
+    startSideChatTurn.mockResolvedValueOnce({
+      ok: true,
+      sideChatId: "sc-am-lock",
+      parentRoomId: "room-a",
+      resolvedActorId: "agent-a",
+      messageId: "m-am-1",
+    });
+    visibleWindowsQueue.push([
+      {
+        windowId: 101,
+        pid: 1001,
+        appName: "AppA",
+        bundleId: "com.acme.appA",
+        bounds: { x: 0, y: 0, width: 600, height: 400 },
+        layer: 0,
+        isSecure: false,
+      },
+    ]);
+    await controller.startSession();
+    const ovAm = mockState.createdWindows.at(-1)!;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.overlayCommitRegion)!(
+      { sender: ovAm.webContents, senderFrame: ovAm.webContents.mainFrame },
+      { bounds: { x: 20, y: 20, width: 220, height: 140 } },
+    );
+    const amCard = mockState.createdWindows.at(-1)!;
+    const amEv = {
+      sender: amCard.webContents,
+      senderFrame: amCard.webContents.mainFrame,
+    };
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(amEv, {
+        prompt: "First turn via another-me",
+        targetAgentActorId: "another-me",
+      }),
+    ).toEqual({ ok: true });
+    expect(controller.getCardState().selectedAgentActorId).toBe("agent-a");
+
+    // Reassign another-me alias to Agent B and trigger airgap.changed refresh!
+    agentsList = [
+      {
+        actorId: "agent-a",
+        displayName: "Agent A",
+        isAnotherMe: false,
+        modelLabel: "Qwen3-VL",
+        isLocal: true,
+        supportsVision: true,
+        blockedByAirgap: false,
+      },
+      {
+        actorId: "agent-b",
+        displayName: "Agent B",
+        isAnotherMe: true,
+        modelLabel: "Qwen3-VL",
+        isLocal: true,
+        supportsVision: true,
+        blockedByAirgap: false,
+      },
+    ];
+    airgap = true;
+    bus.emit("airgap.changed");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.getCardState().selectedAgentActorId).toBe("agent-a");
+
+    // Ordinary follow-up MUST stay on sc-am-lock / agent-a (0 new startSideChatTurn!)
+    sendFollowUpTurn.mockResolvedValueOnce({
+      ok: true,
+      messageId: "m-am-2",
+    });
+    expect(
+      await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(amEv, {
+        prompt: "Follow up on A",
+      }),
+    ).toEqual({ ok: true });
+    expect(startSideChatTurn).toHaveBeenCalledTimes(1);
+    expect(sendFollowUpTurn).toHaveBeenCalledTimes(1);
+    expect(sendFollowUpTurn.mock.calls[0]?.[0]).toMatchObject({
+      sideChatId: "sc-am-lock",
+      actorId: "agent-a",
+    });
+
+    // ── 5. P2-13: Programmatic move-clamp async resize MUST preserve 524x410 preference ──
+    const smallDisplay = {
+      id: 7,
+      bounds: { x: 0, y: 0, width: 480, height: 360 },
+      workArea: { x: 0, y: 0, width: 480, height: 360 },
+      scaleFactor: 1,
+    };
+    const origGetDisplayNearest = vi.mocked(screen.getDisplayNearestPoint);
+    origGetDisplayNearest.mockReturnValue(smallDisplay as never);
+    amCard.bounds = { x: 0, y: 0, width: 556, height: 442 };
+    // Programmatic move triggers synchronous setBounds clamp to 480x360 (448x328 visible)
+    amCard.emit("move");
+    expect(amCard.bounds.width).toBe(480);
+    expect(amCard.bounds.height).toBe(360);
+    // Next tick (16ms later), Electron fires async resize with the clamped 480x360 bounds
+    nowMs += 16;
+    amCard.emit("resize");
+    // Saved 524x410 preference MUST be preserved (NOT overwritten with 448x328)!
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 524,
+      height: 410,
+    });
+
+    // Real user drag to a different size on large display DOES persist
+    origGetDisplayNearest.mockReturnValue({
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      workArea: { x: 0, y: 0, width: 1440, height: 900 },
+      scaleFactor: 1,
+    } as never);
+    amCard.bounds = { x: 100, y: 100, width: 532, height: 392 };
+    amCard.emit("resize");
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 500,
+      height: 360,
+    });
+
+    await host.stop("quit");
+  });
 });

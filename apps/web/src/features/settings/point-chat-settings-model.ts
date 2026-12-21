@@ -404,3 +404,14 @@ export function normalizeAndValidateExclusionPattern(raw: string):
   }
   return { ok: true, rawNormalized, normalized };
 }
+
+export function resolveStrictPointChatAgent(
+  agents: readonly PointChatAgentOption[],
+  requestedActorId: string | undefined,
+): PointChatAgentOption | undefined {
+  const trimmed = requestedActorId?.trim() || "";
+  if (!trimmed || trimmed === DEFAULT_POINT_CHAT_AGENT_VALUE) {
+    return agents.find((agent) => agent.isAnotherMe);
+  }
+  return agents.find((agent) => agent.actorId === trimmed);
+}

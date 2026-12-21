@@ -34,6 +34,7 @@ import {
   POINT_CHAT_MAX_ACTION_PROMPT_CHARS,
   POINT_CHAT_MAX_QUICK_ACTIONS,
   POINT_CHAT_QUICK_ACTION_ICONS,
+  resolveStrictPointChatAgent,
   type PointChatAgentOption,
 } from "./point-chat-settings-model";
 import { SettingRow, SettingsCard, SettingsSection } from "./settings-ui";
@@ -57,6 +58,7 @@ export interface PointChatQuickActionsSectionProps {
   readonly actions: readonly DesktopPointChatQuickAction[];
   readonly smartOrdering: boolean;
   readonly agents: readonly PointChatAgentOption[];
+  readonly agentsLoaded?: boolean;
   readonly saving: boolean;
   readonly onUpdateActions: (
     next: readonly DesktopPointChatQuickAction[],
@@ -68,6 +70,7 @@ export function PointChatQuickActionsSection({
   actions,
   smartOrdering,
   agents,
+  agentsLoaded = false,
   saving,
   onUpdateActions,
   onToggleSmartOrdering,
@@ -368,8 +371,11 @@ export function PointChatQuickActionsSection({
           const isLocalTool =
             action.kind === "local_copy" || action.kind === "local_note";
           const boundAgent = action.targetAgentActorId
-            ? agents.find((a) => a.actorId === action.targetAgentActorId)
+            ? resolveStrictPointChatAgent(agents, action.targetAgentActorId)
             : undefined;
+          const boundAgentUnavailable = Boolean(
+            action.targetAgentActorId && !boundAgent && agentsLoaded,
+          );
           const kindBadge =
             action.kind === "local_copy"
               ? t(m.actionKindLocalZeroToken)
@@ -426,6 +432,10 @@ export function PointChatQuickActionsSection({
                     {boundAgent ? (
                       <span className="inline-flex items-center rounded-full border border-border bg-background px-2 py-0.5 text-[10.5px] text-muted-foreground">
                         {boundAgent.displayName}
+                      </span>
+                    ) : boundAgentUnavailable ? (
+                      <span className="inline-flex items-center rounded-full bg-(--app-status-danger-surface) px-2 py-0.5 text-[10.5px] font-medium text-app-danger">
+                        {t(m.agentBadgeUnavailable)}
                       </span>
                     ) : null}
                   </div>
@@ -625,6 +635,15 @@ export function PointChatQuickActionsSection({
                       <SelectItem value={FOLLOW_DEFAULT_SENTINEL}>
                         {t(m.actionFieldTargetAgentDefault)}
                       </SelectItem>
+                      {editor.targetAgentActorId !== FOLLOW_DEFAULT_SENTINEL &&
+                      !resolveStrictPointChatAgent(
+                        agents,
+                        editor.targetAgentActorId,
+                      ) ? (
+                        <SelectItem value={editor.targetAgentActorId}>
+                          {t(m.agentBadgeUnavailable)}
+                        </SelectItem>
+                      ) : null}
                       {agents.map((agent) => (
                         <SelectItem key={agent.actorId} value={agent.actorId}>
                           {agent.displayName}

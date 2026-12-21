@@ -122,6 +122,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   agentBadgeCloud: "Cloud",
   agentBadgeVision: "Vision",
   agentBadgeTextOnly: "Text only",
+  agentBadgeUnavailable: "Target Agent unavailable",
   agentBadgeAirgapBlocked: "Air-Gap blocked",
   openModelSettings: "Model settings",
   reasoningEffortLabel: "Fast thinking effort",

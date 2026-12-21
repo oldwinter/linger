@@ -2321,5 +2321,67 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       (document.getElementById("btn-send") as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+
+    // Round 4 P2: missing another-me alias MUST show unavailable (never fall back to list[0] displayName or Local badge!)
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 7,
+      agents: [
+        {
+          actorId: "agent-only-other",
+          displayName: "Only Other Local",
+          isAnotherMe: false,
+          modelLabel: "Qwen3-8B",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "another-me",
+      quickActions: [
+        {
+          id: "fill-am",
+          kind: "prompt",
+          label: "Fill Another Me",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: false,
+          prompt: "Use another-me",
+          submitMode: "fill",
+          targetAgentActorId: "another-me",
+        },
+      ],
+    });
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-am"]',
+      )!
+      .click();
+    const draftPill = document.querySelector<HTMLElement>(
+      '[data-draft-override="true"]',
+    );
+    expect(draftPill?.dataset.tone).toBe("danger");
+    expect(draftPill?.textContent).toContain(
+      "\u76ee\u6807 Agent \u4e0d\u53ef\u7528",
+    );
+    expect(draftPill?.textContent).not.toContain("Only Other Local");
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Clearing draft override while selectedAgentActorId="another-me" is still missing MUST keep unavailable identity & disabled send
+    document.getElementById("btn-clear-draft-override")!.click();
+    expect(document.getElementById("chat-agent-name")?.textContent).toBe(
+      "\u76ee\u6807 Agent \u4e0d\u53ef\u7528",
+    );
+    expect(document.getElementById("chat-privacy-badge")?.dataset.tone).toBe(
+      "danger",
+    );
+    expect(
+      document.getElementById("chat-privacy-badge")?.textContent,
+    ).not.toContain("0 B");
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

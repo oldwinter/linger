@@ -569,4 +569,55 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
       ).toBeVisible(),
     );
   });
+
+  it("Round 4 P2: shows Target Agent unavailable without falling back to agents[0] when another-me alias or explicit target is missing", async () => {
+    const bridge = createStatefulPointChatBridge({
+      settings: {
+        defaultAgentActorId: "another-me",
+      },
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      pointChat: bridge,
+    };
+
+    renderPage({
+      agents: [
+        {
+          actorId: "actor-local-other",
+          displayName: "Other Local Agent",
+          isAnotherMe: false,
+          modelLabel: "Qwen3-8B",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("point-chat-settings-page")).toBeVisible(),
+    );
+
+    const agentMeta = screen.getByTestId("point-chat-default-agent-meta");
+    expect(
+      within(agentMeta).getByTestId("point-chat-default-agent-unavailable"),
+    ).toHaveTextContent("Target Agent unavailable");
+    expect(agentMeta).not.toHaveTextContent("Qwen3-8B");
+    expect(agentMeta).not.toHaveTextContent("Local · 0 B");
+    expect(agentMeta).not.toHaveTextContent("Cloud");
+
+    // Live preview Stage 1 & Stage 2 both show unavailable (never falling back to agents[0] or Local 0 B)
+    expect(
+      screen.getByTestId("preview-agent-unavailable-banner"),
+    ).toHaveTextContent("Target Agent unavailable");
+    fireEvent.click(screen.getByTestId("preview-stage-chat"));
+    const stage2Badge = screen.getByTestId("preview-stage2-agent-badge");
+    expect(stage2Badge).toHaveTextContent("Target Agent unavailable");
+    expect(stage2Badge).not.toHaveTextContent("Local · 0 B");
+    expect(stage2Badge).not.toHaveTextContent("Qwen3-8B");
+    expect(screen.getByTestId("point-chat-preview-card")).not.toHaveTextContent(
+      "Other Local Agent",
+    );
+  });
 });

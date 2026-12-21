@@ -127,6 +127,7 @@ export interface PermissionSnapshot {
 }
 
 export interface LocalCapturePreview {
+  readonly localId?: string;
   messageId?: string;
   readonly appName: string;
   readonly label?: string;
@@ -265,16 +266,11 @@ export function enrichMessagesWithLocalPreviews(
     ) {
       return msg;
     }
-    const matched =
-      previews.find((p) => p.messageId === msg.id) ??
-      previews.find(
-        (p) =>
-          p.appName === msg.captureSummary?.appName &&
-          (!p.label ||
-            !msg.captureSummary?.label ||
-            p.label === msg.captureSummary.label) &&
-          p.prompt === msg.body.trim(),
-      );
+    const matched = previews.find(
+      (p) =>
+        (p.messageId !== undefined && p.messageId === msg.id) ||
+        (p.localId !== undefined && p.localId === msg.id),
+    );
     if (!matched) return msg;
     return {
       ...msg,
@@ -485,12 +481,12 @@ export function reconcileActiveCardDisplays(params: {
   readonly capture: PointChatTargetCapture | null;
   readonly placement: PointChatAnchorPlacement;
   readonly onWorkAreaUpdated: (workArea: PointChatBounds) => void;
-}): void {
+}): PointChatBounds | undefined {
   const displays = (screen.getAllDisplays?.() ?? []).slice(
     0,
     POINT_CHAT_MAX_DISPLAYS,
   );
-  if (displays.length === 0) return;
+  if (displays.length === 0) return undefined;
 
   const byId = new Map(displays.map((d) => [String(d.id), d]));
   for (const [displayId, entry] of [...params.overlays.entries()]) {
@@ -512,7 +508,9 @@ export function reconcileActiveCardDisplays(params: {
   }
 
   const win = params.cardWindow;
-  if (!win || win.isDestroyed() || typeof win.getBounds !== "function") return;
+  if (!win || win.isDestroyed() || typeof win.getBounds !== "function") {
+    return undefined;
+  }
   const currentBounds = win.getBounds();
   // Use the card's current display when already open so cross-monitor drags
   // stay clamped to the active monitor rather than snapping back to capture display.
@@ -537,6 +535,7 @@ export function reconcileActiveCardDisplays(params: {
     allowUserResize: stage === "chat",
   });
   win.setBounds?.(morphed.bounds);
+  return morphed.bounds;
 }
 
 export function attachScreenTopologyListeners(
@@ -1153,6 +1152,7 @@ export function resolveCanonicalAgentActorId(
 }
 
 export function buildLocalCapturePreviewEntry(params: {
+  readonly localId?: string;
   readonly capture: PointChatTargetCapture;
   readonly prompt: string;
   readonly screenshotPreviewUrl?: string;
@@ -1161,6 +1161,7 @@ export function buildLocalCapturePreviewEntry(params: {
   readonly identitiesComplete?: boolean;
 }): LocalCapturePreview {
   return {
+    ...(params.localId ? { localId: params.localId } : {}),
     ...(params.messageId ? { messageId: params.messageId } : {}),
     appName: params.capture.appName,
     label: params.capture.label,
@@ -1588,9 +1589,11 @@ export function applyMorphBoundsToWindow(params: {
   readonly targetWidth?: number;
   readonly allowUserResize?: boolean;
   readonly compactMode?: boolean;
-}): void {
+}): PointChatBounds | undefined {
   const { win } = params;
-  if (!win || win.isDestroyed() || typeof win.getBounds !== "function") return;
+  if (!win || win.isDestroyed() || typeof win.getBounds !== "function") {
+    return undefined;
+  }
   const morphed = computeMorphedCardBounds({
     currentBounds: win.getBounds(),
     placement: params.placement,
@@ -1609,6 +1612,7 @@ export function applyMorphBoundsToWindow(params: {
       : {}),
   });
   win.setBounds?.(morphed.bounds);
+  return morphed.bounds;
 }
 
 export function createPointChatServiceForModule(params: {
@@ -1965,13 +1969,14 @@ export function resolveCommitElementFields(params: {
 export function reconcileSelectedAgentActorId(
   agents: readonly PointChatAgentOption[],
   currentActorId: string,
+  lockedSideChatActorId?: string | null,
 ): string {
+  // Once a Side Chat session is bound to a concrete actor, catalog refreshes
+  // (including airgap.changed or another-me alias reassignment) MUST NEVER
+  // switch the active session's target away from that bound actor.
+  if (lockedSideChatActorId) return lockedSideChatActorId;
   if (agents.length === 0) return currentActorId;
   if (currentActorId === "another-me") {
-    const anotherMe = agents.find((a) => a.isAnotherMe);
-    return anotherMe ? anotherMe.actorId : currentActorId;
-  }
-  if (!agents.some((a) => a.actorId === currentActorId)) {
     const anotherMe = agents.find((a) => a.isAnotherMe);
     return anotherMe ? anotherMe.actorId : currentActorId;
   }

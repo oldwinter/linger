@@ -145,7 +145,6 @@ export function toPointChatTurnMessage(msg: Message): PointChatTurnMessage {
 
 function resolveLocalModelForAgent(
   agent: TenantAgent,
-  computers: readonly LocalComputer[],
   modelsByComputer: ReadonlyMap<string, readonly LocalModelView[]>,
   resolvedRuntimeModelId?: string,
 ): {
@@ -155,14 +154,12 @@ function resolveLocalModelForAgent(
   const computerId = agent.runtime?.placement?.computer_id;
   const runtimeType = agent.runtime?.placement?.runtime_type;
   const modelId = agent.runtime?.model?.trim() ?? "";
-  let candidates: readonly LocalModelView[] = [];
-  if (computerId) {
-    candidates = modelsByComputer.get(computerId) ?? [];
-  } else if (computers.length === 1 && computers[0]?.computer_id) {
-    candidates = modelsByComputer.get(computers[0].computer_id) ?? [];
-  } else if (computers.length === 0 && modelsByComputer.size === 1) {
-    candidates = [...modelsByComputer.values()][0] ?? [];
-  }
+  // Strict computer_id parity with Web: never guess a sole computer when
+  // placement.computer_id is absent, so `used_by` cannot falsely certify
+  // an unplaced agent as local.
+  const candidates: readonly LocalModelView[] = computerId
+    ? (modelsByComputer.get(computerId) ?? [])
+    : [];
 
   const mapped = candidates.flatMap((entry) => {
     const id = entry.model?.id?.trim();
@@ -209,9 +206,7 @@ export function resolveAgentOption(
   const computerId = agent.runtime?.placement?.computer_id;
   const matchedComputer = computerId
     ? computers.find((c) => c.computer_id === computerId)
-    : computers.length === 1
-      ? computers[0]
-      : undefined;
+    : undefined;
   const matchedRuntime = runtimeType
     ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
     : undefined;
@@ -222,7 +217,6 @@ export function resolveAgentOption(
 
   const { isLocal, matchedLocalView } = resolveLocalModelForAgent(
     agent,
-    computers,
     modelsByComputer,
     matchedRuntimeModel?.id,
   );

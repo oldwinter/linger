@@ -56,12 +56,14 @@ const SCENARIO_CONTEXTS: Readonly<
 export interface PointChatLivePreviewProps {
   readonly settings: NormalizedPointChatSettings;
   readonly selectedAgent: PointChatAgentOption | undefined;
+  readonly selectedAgentUnavailable?: boolean;
   readonly airgapEnabled: boolean;
 }
 
 export function PointChatLivePreview({
   settings,
   selectedAgent,
+  selectedAgentUnavailable = false,
   airgapEnabled,
 }: PointChatLivePreviewProps) {
   const t = useT();
@@ -83,11 +85,19 @@ export function PointChatLivePreview({
   const effectiveOpacity =
     settings.opaqueOnHover && hovered ? 1 : settings.opacity;
   const opacityPercent = Math.round(effectiveOpacity * 100);
-  const agentName = selectedAgent?.displayName || t(m.defaultAgentAnotherMe);
-  const agentInitial = agentName.trim().charAt(0).toUpperCase() || "A";
+  const agentUnavailable = Boolean(selectedAgentUnavailable && !selectedAgent);
+  const agentName =
+    selectedAgent?.displayName ||
+    (agentUnavailable
+      ? t(m.agentBadgeUnavailable)
+      : t(m.defaultAgentAnotherMe));
+  const agentInitial = agentUnavailable
+    ? "!"
+    : agentName.trim().charAt(0).toUpperCase() || "A";
   const textOnly = selectedAgent?.supportsVision === false;
   const showScreenshotOn = settings.includeScreenshot && !textOnly;
   const airgapBlocked =
+    !agentUnavailable &&
     airgapEnabled &&
     Boolean(
       !selectedAgent || selectedAgent.blockedByAirgap || !selectedAgent.isLocal,
@@ -320,7 +330,14 @@ export function PointChatLivePreview({
                     settings.compactMode ? "py-2" : "py-2.5",
                   )}
                 >
-                  {airgapBlocked ? (
+                  {agentUnavailable ? (
+                    <div
+                      className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1 text-[11px] font-medium text-(--app-status-danger-text)"
+                      data-testid="preview-agent-unavailable-banner"
+                    >
+                      {t(m.agentBadgeUnavailable)}
+                    </div>
+                  ) : airgapBlocked ? (
                     <div
                       className="rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-1 text-[11px] font-medium text-(--app-status-danger-text)"
                       data-testid="preview-airgap-blocked-banner"
@@ -393,7 +410,7 @@ export function PointChatLivePreview({
                     <span
                       className={cn(
                         "shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium",
-                        airgapBlocked
+                        agentUnavailable || airgapBlocked
                           ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
                           : selectedAgent?.isLocal
                             ? "bg-(--app-status-success-surface) text-app-success"
@@ -401,11 +418,13 @@ export function PointChatLivePreview({
                       )}
                       data-testid="preview-stage2-agent-badge"
                     >
-                      {airgapBlocked
-                        ? t(m.previewAirgapBlockedBadge)
-                        : selectedAgent?.isLocal
-                          ? t(m.agentBadgeLocal)
-                          : selectedAgent?.modelLabel || t(m.agentBadgeCloud)}
+                      {agentUnavailable
+                        ? t(m.agentBadgeUnavailable)
+                        : airgapBlocked
+                          ? t(m.previewAirgapBlockedBadge)
+                          : selectedAgent?.isLocal
+                            ? t(m.agentBadgeLocal)
+                            : selectedAgent?.modelLabel || t(m.agentBadgeCloud)}
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">

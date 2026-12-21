@@ -354,6 +354,7 @@
     "activityThinking": "正在思考…",
     "activityWorking": "正在处理…",
     "agentLabel": "Agent",
+    "agentUnavailableLabel": "目标 Agent 不可用",
     "airgapBlockedBanner": "纯本地飞行模式已阻止云端 Agent。",
     "airgapNoLocalAgent": "请先添加或启用本地 Agent，再在纯本地飞行模式下继续。",
     "airgapSwitchLocal": "切换到 {name}",

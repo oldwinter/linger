@@ -1245,6 +1245,12 @@
         font-size: 11px;
       }
 
+      .draft-meta-pill[data-tone="danger"] {
+        border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+
       .draft-meta-btn {
         border: 0;
         padding: 0 3px;
@@ -2108,26 +2114,30 @@
         const targetId =
           typeof rawOverride === "string" ? rawOverride.trim() : "";
         if (targetId) {
-          if (targetId === "another-me") {
-            const found = list.find((a) => a.isAnotherMe) || null;
-            return {
-              agent: found,
-              actorId: found?.actorId || targetId,
-              missingOverride: !found,
-            };
-          }
-          const found = list.find((a) => a.actorId === targetId) || null;
+          const found =
+            targetId === "another-me"
+              ? list.find((a) => a.isAnotherMe) || null
+              : list.find((a) => a.actorId === targetId) || null;
           return {
             agent: found,
-            actorId: targetId,
+            actorId: found?.actorId || targetId,
             missingOverride: !found,
+            missingTarget: !found,
           };
         }
+        const selectedId =
+          typeof cardState.selectedAgentActorId === "string"
+            ? cardState.selectedAgentActorId.trim()
+            : "";
         const fallback = selectedAgent();
+        const missingSelected = Boolean(
+          selectedId && !fallback && list.length > 0,
+        );
         return {
           agent: fallback,
-          actorId: fallback?.actorId || cardState.selectedAgentActorId || "",
+          actorId: fallback?.actorId || selectedId,
           missingOverride: false,
+          missingTarget: missingSelected,
         };
       };
 
@@ -2188,9 +2198,13 @@
       };
 
       const privacyDescriptor = () => {
-        const { agent, missingOverride } = resolveEffectiveTarget();
+        const { agent, missingOverride, missingTarget } =
+          resolveEffectiveTarget();
         if (missingOverride) {
           return { tone: "danger", label: t("draftTargetAgentUnavailable") };
+        }
+        if (missingTarget) {
+          return { tone: "danger", label: t("agentUnavailableLabel") };
         }
         if (cardState.airgapEnabled) {
           if (!agent || agent.blockedByAirgap || !agent.isLocal) {
@@ -2216,7 +2230,9 @@
           return false;
         }
         const plan = resolveEffectiveSubmitPlan(options);
-        if (plan.target.missingOverride) return false;
+        if (plan.target.missingOverride || plan.target.missingTarget) {
+          return false;
+        }
         if (plan.blockedByPrivacy) return false;
         if (plan.blockedByAirgap) return false;
         return true;
@@ -3069,6 +3085,13 @@
           return;
         }
 
+        if (plan.target.missingTarget) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("agentUnavailableLabel");
+          return;
+        }
+
         if (plan.blockedByAirgap) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
@@ -3139,9 +3162,17 @@
       };
 
       const renderAgentIdentity = () => {
-        const agent = selectedAgent();
-        const name = agent?.displayName || t("agentLabel");
-        const initial = name.trim().charAt(0).toUpperCase() || "A";
+        const { agent, missingTarget } = resolveEffectiveTarget();
+        const name = agent
+          ? agent.displayName
+          : missingTarget
+            ? t("agentUnavailableLabel")
+            : t("agentLabel");
+        const initial = agent
+          ? name.trim().charAt(0).toUpperCase() || "A"
+          : missingTarget
+            ? "!"
+            : "A";
         composerAgentAvatar.textContent = initial;
         chatAgentAvatar.textContent = initial;
         chatAgentName.textContent = name;
@@ -3319,16 +3350,15 @@
           pill.dataset.draftOverride = "true";
           const parts = [];
           if (draftOverride.targetAgentActorId) {
-            const list = Array.isArray(cardState.agents)
-              ? cardState.agents
-              : [];
-            const match =
-              draftOverride.targetAgentActorId === "another-me"
-                ? list.find((a) => a.isAnotherMe) || list[0]
-                : list.find(
-                    (a) => a.actorId === draftOverride.targetAgentActorId,
-                  );
-            parts.push(match?.displayName || draftOverride.targetAgentActorId);
+            const resolved = resolveEffectiveTarget(
+              draftOverride.targetAgentActorId,
+            );
+            if (resolved.agent) {
+              parts.push(resolved.agent.displayName);
+            } else {
+              pill.dataset.tone = "danger";
+              parts.push(t("agentUnavailableLabel"));
+            }
           }
           if (draftOverride.reasoningEffort) {
             const effortKey =

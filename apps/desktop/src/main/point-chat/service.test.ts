@@ -1223,4 +1223,212 @@ describe("PointChatService", () => {
     expect(noteRes).toMatchObject({ ok: false, code: "PRIVACY_BLOCKED" });
     expect(putUrls).toHaveLength(1);
   });
+
+  it("Round 4 closure: non-Air-Gap explicit target bypasses 15s cache, sessionCookie rejection returns structured error, Air-Gap forces fresh catalog on every write & fails closed on refresh error, and missing computer_id never guesses sole computer", async () => {
+    let clock = 500_000;
+    let airgap = false;
+    let includeExplicitActor = true;
+    let actorAModel = "qwen3-8b";
+    let throwOnAgentsFetch = false;
+    let rejectCookie = false;
+    const postUrls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = init?.method ?? "GET";
+        if (method === "POST") postUrls.push(url);
+        if (url.endsWith("/another-me")) {
+          return jsonResponse({
+            agent_actor_id: "actor_a",
+            room_id: "room_am",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          if (throwOnAgentsFetch) {
+            throw new Error("network down during airgap write");
+          }
+          const items = [
+            {
+              actor: { id: "actor_a", display_name: "Agent A" },
+              runtime: {
+                model: actorAModel,
+                placement: {
+                  runtime_type: "pi",
+                  computer_id: "comp_1",
+                },
+              },
+            },
+            {
+              actor: { id: "actor_no_comp", display_name: "Unplaced Pi" },
+              runtime: {
+                model: "qwen3-8b",
+                placement: {
+                  runtime_type: "pi",
+                },
+              },
+            },
+            ...(includeExplicitActor
+              ? [
+                  {
+                    actor: {
+                      id: "actor_explicit",
+                      display_name: "Explicit Agent",
+                    },
+                    runtime: {
+                      model: "gpt-5",
+                      placement: {
+                        runtime_type: "pi",
+                        computer_id: "comp_1",
+                      },
+                    },
+                  },
+                ]
+              : []),
+          ];
+          return jsonResponse({ items });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [{ computer_id: "comp_1", status: "online", runtimes: [] }],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [
+                  { agent_id: "actor_a", name: "Agent A" },
+                  { agent_id: "actor_no_comp", name: "Unplaced Pi" },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/direct-rooms")) {
+          return jsonResponse({ id: "room_direct" });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_r4" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ id: "upl_r4" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_r4" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_r4",
+      }),
+      sessionCookie: async () => {
+        if (rejectCookie) throw new Error("keychain locked");
+        return "teamhub_session=tok";
+      },
+      isAirgapEnabled: () => airgap,
+      fetcher,
+      now: () => clock,
+    });
+
+    // 1. P1-7: Agent missing computer_id with sole computer + Pi used_by MUST NOT be classified as local!
+    const initialCtx = await service.resolveAgents();
+    const unplaced = initialCtx.agents.find(
+      (a) => a.actorId === "actor_no_comp",
+    );
+    expect(unplaced?.isLocal).toBe(false);
+
+    // 2. P1-6: Non-Air-Gap explicit target deleted 5s later (inside 15s TTL) forces refresh & rejects AGENT_UNAVAILABLE!
+    clock += 5_000;
+    includeExplicitActor = false;
+    const deletedRes = await service.startSideChatTurn({
+      actorId: "actor_explicit",
+      explicitTarget: true,
+      prompt: "Run on deleted target",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(deletedRes).toMatchObject({ ok: false, code: "AGENT_UNAVAILABLE" });
+    expect(postUrls).toEqual([]);
+
+    // 3. P1-6: sessionCookie rejection returns structured error instead of rejecting promise
+    rejectCookie = true;
+    const cookieStart = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Hello",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(cookieStart).toMatchObject({ ok: false, code: "AUTH_FAILED" });
+    const cookieFollow = await service.sendFollowUpTurn({
+      sideChatId: "sc_r4",
+      actorId: "actor_a",
+      prompt: "Follow up",
+    });
+    expect(cookieFollow).toMatchObject({ ok: false, code: "AUTH_FAILED" });
+    rejectCookie = false;
+
+    // 4. P1-7: Under Air-Gap, switching actor_a to BYOK AFTER createSideChat (with fresh cache NOT invalidated!)
+    // MUST abort uploadAttachment and postMessage with 0 upload/message POSTs!
+    airgap = true;
+    actorAModel = "qwen3-8b";
+    postUrls.length = 0;
+    const midByok = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Switch to BYOK after create",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        filename: "shot.png",
+        mediaType: "image/png",
+      },
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          // Do NOT call invalidateCache() — proves #verifyLiveAirgapBeforeWrite ignores TTL cache!
+          actorAModel = "localmodels-byok/gpt-5";
+        }
+        return { allow: true };
+      },
+    });
+    expect(midByok).toMatchObject({ ok: false, code: "AIRGAP_CLOUD_BLOCKED" });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 5. P1-7: Under Air-Gap, catalog refresh throwing AFTER createSideChat MUST fail closed (never reuse stale cache)!
+    actorAModel = "qwen3-8b";
+    postUrls.length = 0;
+    const midThrow = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Catalog throws after create",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+        filename: "shot.png",
+        mediaType: "image/png",
+      },
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          throwOnAgentsFetch = true;
+        }
+        return { allow: true };
+      },
+    });
+    throwOnAgentsFetch = false;
+    expect(midThrow).toMatchObject({ ok: false, code: "AIRGAP_CLOUD_BLOCKED" });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+  });
 });
