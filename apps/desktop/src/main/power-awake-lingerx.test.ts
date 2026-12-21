@@ -1,4 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3030,5 +3032,812 @@ describe("registerPowerAwakeIpc", () => {
     expect(h.guard.snapshot().blocking).toBe(false);
 
     await h.host.stop("quit");
+  });
+
+  it("R5 P1-1a (real loopback HTTP): reads each response body inside its worker slot so 9 slow-body rooms never exceed peak concurrency 4", async () => {
+    const runningTasks = Array.from({ length: 9 }, (_, idx) => ({
+      task_id: `slow-${String(idx + 1)}`,
+      title: `Slow ${String(idx + 1)}`,
+      status: "running",
+      origin_room_id: `room-${String(idx + 1)}`,
+    }));
+
+    let openBodies = 0;
+    let maxOpenBodies = 0;
+    const requestedRooms = new Set<string>();
+    const pendingTimers = new Set<NodeJS.Timeout>();
+
+    const server = http.createServer((req, res) => {
+      const pathname = req.url ?? "";
+      if (pathname.includes("/room-activity")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            running_room_ids: runningTasks.map((t) => t.origin_room_id),
+            running_tasks: runningTasks,
+            failed_rooms: [],
+          }),
+        );
+        return;
+      }
+      const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(pathname);
+      if (match) {
+        const roomId = decodeURIComponent(match[1]!);
+        const idx = Number(roomId.replace("room-", ""));
+        requestedRooms.add(roomId);
+        openBodies += 1;
+        maxOpenBodies = Math.max(maxOpenBodies, openBodies);
+        // Flush headers immediately, then delay the body so header-only
+        // worker pools would spike to concurrency 9.
+        res.writeHead(200, { "content-type": "application/json" });
+        res.flushHeaders();
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.writableEnded && !res.destroyed) {
+            res.end(
+              JSON.stringify({
+                items: [
+                  {
+                    id: `slow-${String(idx)}`,
+                    status: idx === 9 ? "running" : "queued",
+                  },
+                ],
+              }),
+            );
+          }
+          openBodies = Math.max(0, openBodies - 1);
+        }, 55);
+        pendingTimers.add(timer);
+        res.on("close", () => {
+          if (!res.writableEnded && pendingTimers.delete(timer)) {
+            clearTimeout(timer);
+            openBodies = Math.max(0, openBodies - 1);
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decisions: [] }));
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+    const blocker = createFakeBlocker();
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+    });
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl, tenantId: "tenant-1" },
+    );
+
+    try {
+      await host.start();
+      await pocket.refreshNow();
+      await guard.reconcileNow();
+
+      expect(requestedRooms.size).toBe(9);
+      expect(maxOpenBodies).toBeLessThanOrEqual(4);
+      expect(guard.activeRunIds()).toEqual(["task:slow-9"]);
+      expect(guard.snapshot().blocking).toBe(true);
+    } finally {
+      await host.stop("quit");
+      for (const t of pendingTimers) clearTimeout(t);
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("R5 P1-1b (real loopback HTTP): publishes fast room-1 running task immediately without per-request timeout kill while 8 slow 503 siblings outlive timeoutMs", async () => {
+    const runningTasks = Array.from({ length: 9 }, (_, idx) => ({
+      task_id: `fast-${String(idx + 1)}`,
+      title: `Task ${String(idx + 1)}`,
+      status: "running",
+      origin_room_id: `room-${String(idx + 1)}`,
+    }));
+
+    const pendingTimers = new Set<NodeJS.Timeout>();
+    const server = http.createServer((req, res) => {
+      const pathname = req.url ?? "";
+      if (pathname.includes("/room-activity")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            running_room_ids: runningTasks.map((t) => t.origin_room_id),
+            running_tasks: runningTasks,
+            failed_rooms: [],
+          }),
+        );
+        return;
+      }
+      const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(pathname);
+      if (match) {
+        const roomId = decodeURIComponent(match[1]!);
+        if (roomId === "room-1") {
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer);
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  items: [{ id: "fast-1", status: "running" }],
+                }),
+              );
+            }
+          }, 10);
+          pendingTimers.add(timer);
+          return;
+        }
+        // Rooms 2..9 each take 260ms (< 450ms individual timeout), so across
+        // 4 workers the full batch takes > 520ms (> 450ms inboxTimeoutMs!).
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "unavailable" }));
+          }
+        }, 260);
+        pendingTimers.add(timer);
+        res.on("close", () => {
+          if (!res.writableEnded && pendingTimers.delete(timer)) {
+            clearTimeout(timer);
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decisions: [] }));
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+    const blocker = createFakeBlocker();
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      inboxTimeoutMs: 450,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+    });
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl, tenantId: "tenant-1" },
+    );
+
+    try {
+      await host.start();
+      const refreshPromise = pocket.refreshNow();
+      // Fast room-1 MUST publish and acquire lock promptly BEFORE slow rooms 2..9 finish!
+      await vi.waitFor(
+        () => {
+          expect(guard.activeRunIds()).toEqual(["task:fast-1"]);
+          expect(guard.snapshot().blocking).toBe(true);
+        },
+        { timeout: 220 },
+      );
+
+      await refreshPromise;
+      // After the entire >520ms batch finishes, fast room-1 MUST still be held!
+      expect(guard.activeRunIds()).toEqual(["task:fast-1"]);
+      expect(guard.snapshot().blocking).toBe(true);
+      expect(blocker.active.size).toBe(1);
+    } finally {
+      await host.stop("quit");
+      for (const t of pendingTimers) clearTimeout(t);
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("R5 P1-1c (real loopback HTTP): 401 on room-1 immediately aborts slow sibling requests and clears authenticated + lock", async () => {
+    const runningTasks = Array.from({ length: 6 }, (_, idx) => ({
+      task_id: `auth-${String(idx + 1)}`,
+      title: `Task ${String(idx + 1)}`,
+      status: "running",
+      origin_room_id: `room-${String(idx + 1)}`,
+    }));
+
+    let trigger401 = false;
+    let abortedSlowSiblings = 0;
+    const pendingTimers = new Set<NodeJS.Timeout>();
+
+    const server = http.createServer((req, res) => {
+      const pathname = req.url ?? "";
+      if (pathname.includes("/room-activity")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            running_room_ids: runningTasks.map((t) => t.origin_room_id),
+            running_tasks: runningTasks,
+            failed_rooms: [],
+          }),
+        );
+        return;
+      }
+      const match = /\/v0\/rooms\/([^/]+)\/background-tasks/.exec(pathname);
+      if (match) {
+        const roomId = decodeURIComponent(match[1]!);
+        if (!trigger401) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              items: [
+                {
+                  id: `auth-${roomId.replace("room-", "")}`,
+                  status: roomId === "room-1" ? "running" : "queued",
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (roomId === "room-1") {
+          const timer = setTimeout(() => {
+            pendingTimers.delete(timer);
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "unauthorized" }));
+            }
+          }, 15);
+          pendingTimers.add(timer);
+          return;
+        }
+        // Slow sibling rooms hang for 4_000ms unless aborted!
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (!res.writableEnded && !res.destroyed) {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ items: [] }));
+          }
+        }, 4_000);
+        pendingTimers.add(timer);
+        res.on("close", () => {
+          if (!res.writableEnded && pendingTimers.delete(timer)) {
+            clearTimeout(timer);
+            abortedSlowSiblings += 1;
+          }
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decisions: [] }));
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+    const blocker = createFakeBlocker();
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      inboxTimeoutMs: 5_000,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+    });
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl, tenantId: "tenant-1" },
+    );
+
+    try {
+      await host.start();
+      await pocket.refreshNow();
+      expect(guard.activeRunIds()).toEqual(["task:auth-1"]);
+      expect(guard.snapshot().blocking).toBe(true);
+
+      // Now room-1 returns 401 while siblings would otherwise hang for 4s!
+      trigger401 = true;
+      const startedAt = Date.now();
+      await pocket.refreshNow();
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(pocket.powerAwakeActivity().authenticated).toBe(false);
+      expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+      expect(guard.activeRunIds()).toEqual([]);
+      expect(guard.snapshot().blocking).toBe(false);
+      expect(blocker.active.size).toBe(0);
+      await vi.waitFor(
+        () => {
+          expect(abortedSlowSiblings).toBeGreaterThan(0);
+        },
+        { timeout: 500 },
+      );
+    } finally {
+      await host.stop("quit");
+      for (const t of pendingTimers) clearTimeout(t);
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("R5 P1-2: refreshPowerAwakeIfLocal re-checks epoch, loopback URL, and tenant after awaiting hanging local refresh so switching to remote triggers zero extra remote requests", async () => {
+    const blocker = createFakeBlocker();
+    let resolveHangingLocal!: (res: Response) => void;
+    let hangingLocalStarted = false;
+    const remoteRequests: string[] = [];
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.startsWith("https://teamhub.example.com")) {
+          remoteRequests.push(url);
+          if (url.includes("/room-activity")) {
+            return new Response(
+              JSON.stringify({
+                running_room_ids: ["room-remote"],
+                running_tasks: [
+                  {
+                    task_id: "remote-1",
+                    title: "Remote Task",
+                    status: "running",
+                    origin_room_id: "room-remote",
+                  },
+                ],
+                failed_rooms: [],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ decisions: [] }), {
+            status: 200,
+          });
+        }
+        // Local loopback server: hang the initial /room-activity request!
+        if (url.includes("/room-activity") && !hangingLocalStarted) {
+          hangingLocalStarted = true;
+          return new Promise<Response>((resolve) => {
+            resolveHangingLocal = resolve;
+          });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      {
+        serverUrl: "http://127.0.0.1:8080",
+        tenantId: "tenant-1",
+        powerAwake: { mode: "off", pauseOnLowBattery: true },
+      },
+    );
+
+    await host.start();
+    await vi.waitFor(() => expect(hangingLocalStarted).toBe(true));
+
+    // While local refresh is hanging: enable Power Awake (off -> on) so
+    // refreshPowerAwakeIfLocal() awaits the hanging local refresh.
+    guard.updatePreferences({ mode: "prevent-app-suspension" });
+
+    // Before the old local refresh resolves, switch to a remote server!
+    host.ctx.config.update({ serverUrl: "https://teamhub.example.com" });
+    host.ctx.bus.emit("server.changed", "https://teamhub.example.com");
+    await vi.waitFor(() => expect(remoteRequests.length).toBeGreaterThan(0));
+    // Let the single legitimate remote server.changed sync settle.
+    await new Promise((r) => setTimeout(r, 20));
+    const remoteCountAfterSwitch = remoteRequests.length;
+
+    // Now release the old hanging local refresh -> refreshPowerAwakeIfLocal()
+    // MUST notice the epoch/URL change and issue ZERO additional remote requests!
+    resolveHangingLocal(
+      new Response(
+        JSON.stringify({
+          running_room_ids: ["room-local"],
+          running_tasks: [
+            {
+              task_id: "local-1",
+              title: "Local Task",
+              status: "running",
+              origin_room_id: "room-local",
+            },
+          ],
+          failed_rooms: [],
+        }),
+        { status: 200 },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(remoteRequests.length).toBe(remoteCountAfterSwitch);
+    expect(
+      remoteRequests.filter((u) => u.includes("/background-tasks")),
+    ).toEqual([]);
+
+    await host.stop("quit");
+  });
+
+  it("R5 P1-3: immediately clears verified running tasks when /background-tasks or /room-activity returns 501 instead of retaining as transient 5xx", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    let roomActivityStatus = 200;
+    let bgTaskStatus = 200;
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          if (roomActivityStatus !== 200) {
+            return new Response(JSON.stringify({ error: "not_implemented" }), {
+              status: roomActivityStatus,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              running_room_ids: ["room-1"],
+              running_tasks: [
+                {
+                  task_id: "exec-501",
+                  title: "Running Task",
+                  status: "running",
+                  origin_room_id: "room-1",
+                },
+              ],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/v0/rooms/room-1/background-tasks")) {
+          if (bgTaskStatus !== 200) {
+            return new Response(JSON.stringify({ error: "not_implemented" }), {
+              status: bgTaskStatus,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              items: [{ id: "exec-501", status: "running" }],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    await pocket.refreshNow();
+    expect(guard.activeRunIds()).toEqual(["task:exec-501"]);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    // 1. running -> 501 on /background-tasks MUST clear immediately (not kept as 5xx)!
+    nowMs += 5_000;
+    bgTaskStatus = 501;
+    await pocket.refreshNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    // 2. Re-verify running -> 501 on /room-activity MUST ALSO clear immediately!
+    nowMs += 5_000;
+    bgTaskStatus = 200;
+    await pocket.refreshNow();
+    expect(guard.activeRunIds()).toEqual(["task:exec-501"]);
+    expect(guard.snapshot().blocking).toBe(true);
+
+    nowMs += 5_000;
+    roomActivityStatus = 501;
+    await pocket.refreshNow();
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(blocker.active.size).toBe(0);
+
+    await host.stop("quit");
+  });
+
+  it("R5 P1-4: increments verifyEpoch and aborts in-flight verification on every mode -> off (even when cache is empty) so late running + fresh 503 stays idle", async () => {
+    const blocker = createFakeBlocker();
+    let nowMs = 1_700_000_000_000;
+    let bgCallCount = 0;
+    let firstBgSignal: AbortSignal | undefined;
+    let resolveFirstBg!: (res: Response) => void;
+
+    const pocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+      fetcher: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/room-activity")) {
+          return new Response(
+            JSON.stringify({
+              running_room_ids: ["room-1"],
+              running_tasks: [
+                {
+                  task_id: "stale-after-off",
+                  title: "Stale Task",
+                  status: "running",
+                  origin_room_id: "room-1",
+                },
+              ],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/v0/rooms/room-1/background-tasks")) {
+          bgCallCount += 1;
+          if (bgCallCount === 1) {
+            firstBgSignal = init?.signal ?? undefined;
+            // Intentionally ignore AbortSignal here so we prove BOTH
+            // AbortController cancellation AND epoch rejection on late resolve!
+            return new Promise<Response>((resolve) => {
+              resolveFirstBg = resolve;
+            });
+          }
+          // Second poll (after off -> on) returns 503!
+          return new Response(JSON.stringify({ error: "unavailable" }), {
+            status: 503,
+          });
+        }
+        return new Response(JSON.stringify({ decisions: [] }), { status: 200 });
+      },
+    });
+
+    const guard = new PowerAwakeLingerxModule({
+      host: { blocker: blocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket,
+        guard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+
+    await host.start();
+    // Wait for initial empty-cache verification call #1 to hang in-flight.
+    await vi.waitFor(() => expect(bgCallCount).toBe(1));
+    expect(guard.snapshot().blocking).toBe(false);
+    expect(firstBgSignal?.aborted).toBe(false);
+
+    // 1. Switch to "off" while cache is still EMPTY -> MUST abort batch #1 & bump verifyEpoch!
+    guard.updatePreferences({ mode: "off" });
+    expect(firstBgSignal?.aborted).toBe(true);
+
+    // 2. Immediately switch back to "prevent-app-suspension" -> triggers fresh poll #2 (503).
+    nowMs += 1_000;
+    guard.updatePreferences({ mode: "prevent-app-suspension" });
+
+    // 3. Stale poll #1 resolves late with 200 running -> MUST be discarded!
+    resolveFirstBg(
+      new Response(
+        JSON.stringify({
+          items: [{ id: "stale-after-off", status: "running" }],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    // Wait for poll #2 (503) to settle and reconcile.
+    await vi.waitFor(() => expect(bgCallCount).toBeGreaterThanOrEqual(2));
+    await new Promise((r) => setTimeout(r, 20));
+    await guard.reconcileNow();
+
+    // Guard MUST remain completely idle with 0 locks and 0 starts throughout!
+    expect(pocket.powerAwakeActivity().remoteActiveRunIds).toEqual([]);
+    expect(guard.activeRunIds()).toEqual([]);
+    expect(guard.snapshot()).toMatchObject({
+      effectiveState: "idle",
+      blocking: false,
+    });
+    expect(blocker.active.size).toBe(0);
+    expect(blocker.startedHistory).toHaveLength(0);
+
+    await host.stop("quit");
   });
 });
