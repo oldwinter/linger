@@ -1446,6 +1446,12 @@ func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]an
 		"available_providers": providers,
 		"device_label":        status.DeviceLabel,
 	}
+	if len(status.AppliesTo) > 0 {
+		res["applies_to"] = status.AppliesTo
+	}
+	if len(status.ExcludedEngines) > 0 {
+		res["excluded_engines"] = status.ExcludedEngines
+	}
 	if status.UpdatedAt != "" {
 		res["updated_at"] = status.UpdatedAt
 	}

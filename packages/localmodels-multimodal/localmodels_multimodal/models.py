@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
+import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import SCHEMA_EVENT
 from .catalog import MODELS, MODELS_BY_ID, ArtifactSpec, ModelSpec
@@ -21,6 +25,8 @@ from .engines import MultimodalError
 from .state import (
     RuntimePaths,
     TargetLock,
+    assert_no_symlink_in_tree,
+    atomic_swap_directory,
     atomic_write_json,
     clear_job_record,
     directory_size_bytes,
@@ -54,6 +60,31 @@ ALLOWED_HF_HOSTS = frozenset(
     }
 )
 
+ALLOWED_REDIRECT_EXACT_HOSTS = ALLOWED_HF_HOSTS | frozenset(
+    {
+        "hf.co",
+        "cdn-lfs.huggingface.co",
+        "cdn-lfs-us-1.huggingface.co",
+        "cdn-lfs-eu-1.huggingface.co",
+        "cas-bridge.xethub.hf.co",
+        "transfer.xethub.hf.co",
+        "cdn-lfs.hf-mirror.com",
+    }
+)
+
+ALLOWED_REDIRECT_SUFFIXES = (
+    ".huggingface.co",
+    ".hf.co",
+    ".hf-mirror.com",
+    ".modelscope.cn",
+    ".oss-cn-hangzhou.aliyuncs.com",
+    ".oss-cn-beijing.aliyuncs.com",
+    ".oss-cn-shanghai.aliyuncs.com",
+    ".oss-cn-shenzhen.aliyuncs.com",
+)
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
 WEIGHT_FILE_SUFFIXES = (
     ".safetensors",
     ".onnx",
@@ -66,9 +97,239 @@ WEIGHT_FILE_SUFFIXES = (
 )
 
 
+def _default_dns_resolver(host: str, port: int) -> List[str]:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ips: List[str] = []
+    seen = set()
+    for info in infos:
+        addr = info[4][0]
+        if addr and addr not in seen:
+            seen.add(addr)
+            ips.append(addr)
+    return ips
+
+
+# Injectable resolver hook for deterministic unit tests (production always uses socket.getaddrinfo).
+_DNS_RESOLVER: Callable[[str, int], Sequence[str]] = _default_dns_resolver
+
+
 def _is_loopback_host(host: str) -> bool:
     lower = host.strip().lower().strip("[]")
     return lower in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_blocked_ip(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(raw_ip.strip().strip("[]"))
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        mapped = ip.ipv4_mapped
+        if (
+            mapped.is_loopback
+            or mapped.is_private
+            or mapped.is_link_local
+            or mapped.is_unspecified
+            or mapped.is_multicast
+            or mapped.is_reserved
+        ):
+            return True
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_unspecified
+        or ip.is_multicast
+        or ip.is_reserved
+    )
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or ".." in host:
+        return False
+    labels = host.rstrip(".").split(".")
+    return all(bool(_HOSTNAME_LABEL_RE.match(label)) for label in labels)
+
+
+def _is_allowed_download_host(host: str, *, is_redirect: bool) -> bool:
+    lower = host.strip().lower().rstrip(".")
+    if not _is_valid_hostname(lower):
+        return False
+    if lower in ALLOWED_HF_HOSTS:
+        return True
+    if not is_redirect:
+        return False
+    if lower in ALLOWED_REDIRECT_EXACT_HOSTS:
+        return True
+    for suffix in ALLOWED_REDIRECT_SUFFIXES:
+        if lower.endswith(suffix) and len(lower) > len(suffix):
+            return True
+    return False
+
+
+def _validate_request_url(
+    raw_url: str,
+    *,
+    allow_loopback: bool = False,
+    pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
+    is_redirect: bool = False,
+    prev_scheme: Optional[str] = None,
+) -> Tuple[str, str]:
+    err_code = "REDIRECT_BLOCKED" if is_redirect else "INVALID_ENDPOINT"
+    cleaned = raw_url.strip()
+    if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise MultimodalError(err_code, "Malformed download URL.")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.username or parsed.password:
+        raise MultimodalError(err_code, "Download URL must not embed credentials.")
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().strip("[]")
+    if not host:
+        raise MultimodalError(err_code, "Download URL has an empty host.")
+    if prev_scheme == "https" and scheme != "https":
+        raise MultimodalError("REDIRECT_BLOCKED", f"Refusing HTTPS downgrade redirect to {scheme or 'unknown'}://.")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if (
+        not is_redirect
+        and allow_loopback
+        and pinned_loopback_origin is not None
+        and _is_loopback_host(host)
+        and (scheme, host, port) == pinned_loopback_origin
+    ):
+        return cleaned, host
+
+    if scheme != "https":
+        raise MultimodalError(err_code, f"Download URL must use HTTPS (got {scheme or 'empty'}).")
+    if not _is_allowed_download_host(host, is_redirect=is_redirect):
+        raise MultimodalError(err_code, f"Disallowed download host: {host}")
+
+    try:
+        ips = list(_DNS_RESOLVER(host, port))
+    except OSError as exc:
+        raise MultimodalError("NETWORK_UNAVAILABLE", f"DNS resolution failed for {host}: {exc}") from exc
+    if not ips:
+        raise MultimodalError("NETWORK_UNAVAILABLE", f"DNS resolution returned no addresses for {host}.")
+    for ip_str in ips:
+        if _is_blocked_ip(ip_str):
+            raise MultimodalError(
+                err_code,
+                f"Download host {host} resolved to a disallowed private or loopback IP address.",
+            )
+    return cleaned, host
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Per-hop redirect validator enforcing HTTPS-only, allowlisted CDN hosts, and public IPs."""
+
+    def __init__(self, max_redirects: int = MAX_REDIRECTS) -> None:
+        super().__init__()
+        self._max_redirects = max_redirects
+        self._redirects_seen = 0
+
+    def _check_hop(self, req: urllib.request.Request, newurl: str) -> str:
+        self._redirects_seen += 1
+        if self._redirects_seen > self._max_redirects:
+            raise MultimodalError(
+                "REDIRECT_BLOCKED",
+                f"Exceeded maximum HTTP redirect hops ({self._max_redirects}).",
+            )
+        target_url = urllib.parse.urljoin(req.full_url, newurl)
+        prev_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
+        _validate_request_url(
+            target_url,
+            allow_loopback=False,
+            pinned_loopback_origin=None,
+            is_redirect=True,
+            prev_scheme=prev_scheme,
+        )
+        return target_url
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: Any, headers: Any) -> Any:
+        location = headers.get("location") or headers.get("uri")
+        if not location:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise MultimodalError("REDIRECT_BLOCKED", "HTTP redirect response missing Location header.")
+        try:
+            self._check_hop(req, location)
+        except Exception:
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+            raise
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _pinned_origin_for_endpoint(endpoint: str) -> Tuple[bool, Optional[Tuple[str, str, int]]]:
+    parsed = urllib.parse.urlparse(endpoint.strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().strip("[]")
+    if _is_loopback_host(host) and scheme in ("http", "https"):
+        port = parsed.port or (443 if scheme == "https" else 80)
+        return True, (scheme, host, port)
+    return False, None
+
+
+def _safe_urlopen(
+    url: str,
+    headers: Dict[str, str],
+    *,
+    allow_loopback: bool = False,
+    pinned_loopback_origin: Optional[Tuple[str, str, int]] = None,
+    timeout: int = HTTP_TIMEOUT_SECONDS,
+) -> Any:
+    validated_url, _ = _validate_request_url(
+        url,
+        allow_loopback=allow_loopback,
+        pinned_loopback_origin=pinned_loopback_origin,
+        is_redirect=False,
+    )
+    req = urllib.request.Request(validated_url, headers=headers)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(max_redirects=MAX_REDIRECTS))
+    return opener.open(req, timeout=timeout)
+
+
+class _TransferTracker:
+    """Tracks actual received bytes per real connected host for networkactivity accounting."""
+
+    def __init__(self) -> None:
+        self._bytes_by_host: Dict[str, int] = {}
+        self._order: List[str] = []
+
+    def record(self, host: str, num_bytes: int) -> None:
+        clean = host.strip().lower().strip("[]")
+        if not clean:
+            return
+        if clean not in self._bytes_by_host:
+            self._bytes_by_host[clean] = 0
+            self._order.append(clean)
+        if num_bytes > 0:
+            self._bytes_by_host[clean] += int(num_bytes)
+
+    def hosts(self) -> List[str]:
+        return list(self._order)
+
+    def total_bytes(self) -> int:
+        return sum(self._bytes_by_host.values())
+
+    def snapshot(self, status: str, *, estimated: bool = False) -> List[Dict[str, Any]]:
+        return [
+            {
+                "host": host,
+                "bytes_received": self._bytes_by_host[host],
+                "status": status,
+                "estimated": estimated,
+            }
+            for host in self._order
+        ]
 
 
 def _source_for_host(host: str) -> str:
@@ -207,11 +468,91 @@ def _probe_external_model(spec: ModelSpec, home: Path) -> Optional[Path]:
     return None
 
 
+def _trusted_model_root(spec: ModelSpec, paths: RuntimePaths) -> Path:
+    if spec.engine == "omlx" and paths.omlx_model_dir is not None:
+        return paths.omlx_model_dir
+    return paths.base_dir
+
+
+def _manifest_covers_artifacts(
+    target: Path,
+    spec: ModelSpec,
+    manifest: Optional[Dict[str, Any]],
+    trusted_root: Path,
+) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    raw_artifacts = manifest.get("artifacts")
+    if not isinstance(raw_artifacts, list) or not raw_artifacts:
+        return False
+    expected_artifacts = spec.effective_artifacts()
+    by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for entry in raw_artifacts:
+        if not isinstance(entry, dict):
+            return False
+        repo = str(entry.get("repo_id") or "").strip()
+        subdir = str(entry.get("subdir") or "").strip()
+        if not repo:
+            return False
+        by_key[(repo, subdir)] = entry
+
+    for expected in expected_artifacts:
+        key = (expected.repo_id, expected.subdir)
+        entry = by_key.get(key)
+        if entry is None:
+            return False
+        files = entry.get("files")
+        if not isinstance(files, list) or not files:
+            return False
+        subdir_path = _safe_rel_path(expected.subdir) if expected.subdir else None
+        if expected.subdir and subdir_path is None:
+            return False
+        artifact_root = (target / subdir_path) if subdir_path is not None else target
+        listed_paths = set()
+        for fitem in files:
+            if not isinstance(fitem, dict):
+                return False
+            rel = str(fitem.get("path") or "").strip()
+            rel_obj = _safe_rel_path(rel)
+            if rel_obj is None:
+                return False
+            listed_paths.add(rel)
+            file_path = artifact_root / rel_obj
+            try:
+                assert_no_symlink_in_tree(file_path, trusted_root)
+                st = file_path.lstat()
+            except (OSError, ValueError):
+                return False
+            if not file_path.is_file() or file_path.is_symlink():
+                return False
+            declared_size = fitem.get("size")
+            if isinstance(declared_size, int) and declared_size > 0 and st.st_size != declared_size:
+                return False
+        for req_file in expected.files:
+            if req_file.strip() and req_file.strip() not in listed_paths:
+                return False
+    return True
+
+
 def _probe_managed_model(spec: ModelSpec, paths: RuntimePaths) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     target = paths.model_dir(spec.engine, spec.dir_name)
+    trusted_root = _trusted_model_root(spec, paths)
+    try:
+        assert_no_symlink_in_tree(target, trusted_root)
+    except ValueError:
+        return None, None
     if not target.is_dir() or target.is_symlink():
         return None, None
-    manifest = read_json_bounded(paths.model_manifest(target))
+    manifest = read_json_bounded(paths.model_manifest(target), trusted_root=trusted_root)
+    expected_artifacts = spec.effective_artifacts()
+    if len(expected_artifacts) > 1:
+        if _manifest_covers_artifacts(target, spec, manifest, trusted_root):
+            return target, manifest
+        return None, None
+    if isinstance(manifest, dict) and isinstance(manifest.get("artifacts"), list):
+        if _manifest_covers_artifacts(target, spec, manifest, trusted_root):
+            return target, manifest
+        return None, None
     if manifest is not None:
         return target, manifest
     if _dir_has_weights(target):
@@ -322,15 +663,26 @@ def _fetch_repo_tree(
     *,
     source: str = "huggingface",
     revision: str = "main",
+    tracker: Optional[_TransferTracker] = None,
 ) -> List[Dict[str, Any]]:
     rev = urllib.parse.quote(revision or "main", safe="")
     if source == "modelscope":
         url = f"{endpoint}/api/v1/models/{repo_id}/repo/files?Revision={rev}&Recursive=True"
     else:
         url = f"{endpoint}/api/models/{repo_id}/tree/{rev}?recursive=1"
-    req = urllib.request.Request(url, headers={"User-Agent": "linger-localmodels-multimodal/0.1"})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+    allow_loopback, pinned_origin = _pinned_origin_for_endpoint(endpoint)
+    headers = {"User-Agent": "linger-localmodels-multimodal/0.1"}
+    with _safe_urlopen(
+        url,
+        headers,
+        allow_loopback=allow_loopback,
+        pinned_loopback_origin=pinned_origin,
+        timeout=HTTP_TIMEOUT_SECONDS,
+    ) as resp:
+        actual_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
         raw = resp.read(MAX_TREE_RESPONSE_BYTES + 1)
+        if tracker is not None:
+            tracker.record(actual_host, len(raw))
         if len(raw) > MAX_TREE_RESPONSE_BYTES:
             raise MultimodalError("DOWNLOAD_FAILED", "Repository metadata response exceeded size cap.")
         parsed = json.loads(raw.decode("utf-8"))
@@ -382,8 +734,8 @@ def _fetch_repo_tree(
         return files
 
 
-def _check_disk_space(target_parent: Path, required_bytes: int) -> None:
-    ensure_private_dir(target_parent)
+def _check_disk_space(target_parent: Path, required_bytes: int, trusted_root: Optional[Path] = None) -> None:
+    ensure_private_dir(target_parent, trusted_root=trusted_root)
     usage = shutil.disk_usage(target_parent)
     needed = required_bytes + DISK_HEADROOM_BYTES
     if usage.free < needed:
@@ -393,6 +745,154 @@ def _check_disk_space(target_parent: Path, required_bytes: int) -> None:
             "DISK_INSUFFICIENT",
             f"Not enough free disk space ({free_gb:.1f} GB free, need ~{need_gb:.1f} GB).",
         )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            buf = handle.read(CHUNK_SIZE_BYTES)
+            if not buf:
+                break
+            digest.update(buf)
+    return digest.hexdigest().lower()
+
+
+def _download_file_with_metadata(
+    endpoint: str,
+    repo_id: str,
+    rel_path: str,
+    dest: Path,
+    expected_size: int,
+    expected_sha256: str,
+    on_bytes: Callable[[int], None],
+    *,
+    source: str = "huggingface",
+    revision: str = "main",
+    trusted_root: Optional[Path] = None,
+    tracker: Optional[_TransferTracker] = None,
+) -> Tuple[int, str]:
+    encoded = "/".join(urllib.parse.quote(part, safe="") for part in rel_path.split("/"))
+    rev = urllib.parse.quote(revision or "main", safe="")
+    if source == "modelscope":
+        url = f"{endpoint}/models/{repo_id}/resolve/{rev}/{encoded}"
+    else:
+        url = f"{endpoint}/{repo_id}/resolve/{rev}/{encoded}?download=true"
+
+    if trusted_root is not None:
+        try:
+            assert_no_symlink_in_tree(dest, trusted_root)
+            ensure_private_dir(dest.parent, trusted_root=trusted_root)
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    else:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.with_name(dest.name + ".part")
+    if trusted_root is not None:
+        try:
+            assert_no_symlink_in_tree(part_path, trusted_root)
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+
+    # Never skip solely on file size equality; require verified SHA-256 match.
+    if dest.is_file() and not dest.is_symlink() and expected_sha256:
+        dest_size = dest.stat().st_size
+        if (expected_size <= 0 or dest_size == expected_size) and _file_sha256(dest) == expected_sha256.lower():
+            on_bytes(dest_size)
+            return dest_size, expected_sha256.lower()
+
+    existing = 0
+    if part_path.is_file() and not part_path.is_symlink():
+        existing = part_path.stat().st_size
+        if expected_size > 0 and existing > expected_size:
+            part_path.unlink(missing_ok=True)
+            existing = 0
+
+    headers = {"User-Agent": "linger-localmodels-multimodal/0.1"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+
+    allow_loopback, pinned_origin = _pinned_origin_for_endpoint(endpoint)
+    with _safe_urlopen(
+        url,
+        headers,
+        allow_loopback=allow_loopback,
+        pinned_loopback_origin=pinned_origin,
+        timeout=HTTP_TIMEOUT_SECONDS,
+    ) as resp:
+        actual_host = (urllib.parse.urlparse(resp.geturl()).hostname or "").lower()
+        if tracker is not None:
+            tracker.record(actual_host, 0)
+        status = getattr(resp, "status", 200)
+        if existing > 0 and status == 206:
+            mode = "ab"
+            written = existing
+            on_bytes(existing)
+        else:
+            mode = "wb"
+            written = 0
+            existing = 0
+
+        digest = hashlib.sha256()
+        hashed_in_flight = False
+        if mode == "wb":
+            hashed_in_flight = True
+        elif mode == "ab":
+            prefix_bytes = 0
+            with open(part_path, "rb") as existing_handle:
+                while True:
+                    buf = existing_handle.read(CHUNK_SIZE_BYTES)
+                    if not buf:
+                        break
+                    digest.update(buf)
+                    prefix_bytes += len(buf)
+            hashed_in_flight = prefix_bytes == existing
+
+        with open(part_path, mode) as out:
+            while True:
+                try:
+                    chunk = resp.read(CHUNK_SIZE_BYTES)
+                except http.client.IncompleteRead as inc_exc:
+                    if inc_exc.partial:
+                        out.write(inc_exc.partial)
+                        if hashed_in_flight:
+                            digest.update(inc_exc.partial)
+                        written += len(inc_exc.partial)
+                        on_bytes(len(inc_exc.partial))
+                        if tracker is not None:
+                            tracker.record(actual_host, len(inc_exc.partial))
+                    raise MultimodalError(
+                        "DOWNLOAD_FAILED",
+                        f"Interrupted stream for {rel_path}: received {written} bytes before disconnect.",
+                    ) from inc_exc
+                if not chunk:
+                    break
+                out.write(chunk)
+                if hashed_in_flight:
+                    digest.update(chunk)
+                written += len(chunk)
+                on_bytes(len(chunk))
+                if tracker is not None:
+                    tracker.record(actual_host, len(chunk))
+
+    if expected_size > 0 and written != expected_size:
+        raise MultimodalError(
+            "DOWNLOAD_FAILED",
+            f"Size mismatch for {rel_path}: got {written} bytes, expected {expected_size}.",
+        )
+    actual_sha256 = digest.hexdigest().lower() if hashed_in_flight else _file_sha256(part_path)
+    if expected_sha256 and actual_sha256 != expected_sha256.lower():
+        part_path.unlink(missing_ok=True)
+        raise MultimodalError("CHECKSUM_MISMATCH", f"SHA-256 mismatch for {rel_path}.")
+
+    if trusted_root is not None:
+        try:
+            assert_no_symlink_in_tree(dest, trusted_root)
+        except ValueError as exc:
+            part_path.unlink(missing_ok=True)
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    os.replace(part_path, dest)
+    return written, actual_sha256
 
 
 def _download_file(
@@ -407,87 +907,17 @@ def _download_file(
     source: str = "huggingface",
     revision: str = "main",
 ) -> int:
-    encoded = "/".join(urllib.parse.quote(part, safe="") for part in rel_path.split("/"))
-    rev = urllib.parse.quote(revision or "main", safe="")
-    if source == "modelscope":
-        url = f"{endpoint}/models/{repo_id}/resolve/{rev}/{encoded}"
-    else:
-        url = f"{endpoint}/{repo_id}/resolve/{rev}/{encoded}?download=true"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dest.with_name(dest.name + ".part")
-
-    existing = 0
-    if dest.is_file() and expected_size > 0 and dest.stat().st_size == expected_size:
-        on_bytes(expected_size)
-        return expected_size
-    if part_path.is_file():
-        existing = part_path.stat().st_size
-        if expected_size > 0 and existing > expected_size:
-            part_path.unlink(missing_ok=True)
-            existing = 0
-
-    headers = {"User-Agent": "linger-localmodels-multimodal/0.1"}
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
-
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-        status = getattr(resp, "status", 200)
-        if existing > 0 and status == 206:
-            mode = "ab"
-            written = existing
-            on_bytes(existing)
-        else:
-            mode = "wb"
-            written = 0
-            existing = 0
-
-        digest = hashlib.sha256() if expected_sha256 else None
-        hashed_in_flight = False
-        if digest is not None:
-            if mode == "wb":
-                hashed_in_flight = True
-            elif mode == "ab":
-                prefix_bytes = 0
-                with open(part_path, "rb") as existing_handle:
-                    while True:
-                        buf = existing_handle.read(CHUNK_SIZE_BYTES)
-                        if not buf:
-                            break
-                        digest.update(buf)
-                        prefix_bytes += len(buf)
-                hashed_in_flight = prefix_bytes == existing
-
-        with open(part_path, mode) as out:
-            while True:
-                chunk = resp.read(CHUNK_SIZE_BYTES)
-                if not chunk:
-                    break
-                out.write(chunk)
-                if digest is not None and hashed_in_flight:
-                    digest.update(chunk)
-                written += len(chunk)
-                on_bytes(len(chunk))
-
-    if expected_size > 0 and written != expected_size:
-        raise MultimodalError(
-            "DOWNLOAD_FAILED",
-            f"Size mismatch for {rel_path}: got {written} bytes, expected {expected_size}.",
-        )
-    if expected_sha256:
-        if digest is None or not hashed_in_flight:
-            digest = hashlib.sha256()
-            with open(part_path, "rb") as handle:
-                while True:
-                    buf = handle.read(CHUNK_SIZE_BYTES)
-                    if not buf:
-                        break
-                    digest.update(buf)
-        if digest.hexdigest().lower() != expected_sha256.lower():
-            part_path.unlink(missing_ok=True)
-            raise MultimodalError("CHECKSUM_MISMATCH", f"SHA-256 mismatch for {rel_path}.")
-
-    os.replace(part_path, dest)
+    written, _ = _download_file_with_metadata(
+        endpoint,
+        repo_id,
+        rel_path,
+        dest,
+        expected_size,
+        expected_sha256,
+        on_bytes,
+        source=source,
+        revision=revision,
+    )
     return written
 
 
@@ -554,15 +984,26 @@ def download_model(
         return status
 
     lock = TargetLock(paths, "model", spec.id)
-    if not lock.acquire():
+    try:
+        acquired = lock.acquire()
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Model {spec.name} already has an active operation.")
 
     job_id = f"mdl-{uuid.uuid4().hex[:12]}"
     started_at = utc_now_iso()
     final_dir = paths.model_dir(spec.engine, spec.dir_name)
     managed_root = final_dir.parent
-    ensure_private_dir(managed_root)
+    trusted_root = _trusted_model_root(spec, paths)
     staging_dir = managed_root / f".{spec.dir_name}.tmp-{job_id}"
+    try:
+        assert_no_symlink_in_tree(final_dir, trusted_root)
+        ensure_private_dir(managed_root, trusted_root=trusted_root)
+        assert_no_symlink_in_tree(staging_dir, trusted_root)
+    except ValueError as exc:
+        lock.release()
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
 
     artifacts = spec.effective_artifacts()
     has_modelscope = any(bool(a.modelscope_repo_id) for a in artifacts)
@@ -573,8 +1014,24 @@ def download_model(
         include_modelscope=has_modelscope,
     )
 
+    tracker = _TransferTracker()
     last_emit = 0.0
     started_mono = time.monotonic()
+
+    def _emit_terminal_transfers(status: str) -> List[Dict[str, Any]]:
+        transfers = tracker.snapshot(status, estimated=False)
+        if transfers:
+            emit(
+                {
+                    "schema": SCHEMA_EVENT,
+                    "event": "transfer_summary",
+                    "target_type": "model",
+                    "target_id": spec.id,
+                    "job_id": job_id,
+                    "transfers": transfers,
+                }
+            )
+        return transfers
 
     def record_progress(phase: str, done: int, total: int, source: str, force: bool = False) -> None:
         nonlocal last_emit
@@ -651,13 +1108,18 @@ def download_model(
                         repo_for_endpoint,
                         source=source,
                         revision=artifact.revision,
+                        tracker=tracker,
                     )
                     files = _filter_artifact_files(artifact, raw_files)
                     chosen_endpoint = endpoint
                     chosen_source = source
                     chosen_repo_id = repo_for_endpoint
                     break
-                except (urllib.error.URLError, OSError, MultimodalError) as exc:
+                except MultimodalError as exc:
+                    if exc.code in ("REDIRECT_BLOCKED", "INVALID_ENDPOINT", "SYMLINK_FORBIDDEN", "ARTIFACT_COLLISION"):
+                        raise
+                    fetch_errors.append(f"{source}: {exc}")
+                except (urllib.error.URLError, OSError) as exc:
                     fetch_errors.append(f"{source}: {exc}")
 
             if not files or not chosen_endpoint:
@@ -670,21 +1132,39 @@ def download_model(
                 source_hosts.append(host)
             resolved_plan.append((artifact, chosen_endpoint, chosen_source, chosen_repo_id, files))
 
+        # Verify no cross-artifact (or duplicate) target path collisions before downloading.
+        seen_targets: Dict[str, str] = {}
+        for artifact, _, _, _, flist in resolved_plan:
+            subdir_obj = _safe_rel_path(artifact.subdir) if artifact.subdir else None
+            for fitem in flist:
+                rel_obj = _safe_rel_path(str(fitem["path"]))
+                if rel_obj is None:
+                    raise MultimodalError("DOWNLOAD_FAILED", f"Unsafe path in repo: {fitem['path']}")
+                combined = ((subdir_obj / rel_obj) if subdir_obj is not None else rel_obj).as_posix()
+                prev_repo = seen_targets.get(combined)
+                if prev_repo is not None:
+                    raise MultimodalError(
+                        "ARTIFACT_COLLISION",
+                        f"Composite model artifact {artifact.repo_id} collides on path {combined!r} with {prev_repo}.",
+                    )
+                seen_targets[combined] = artifact.repo_id
+
         total_bytes = sum(int(f["size"]) for _, _, _, _, flist in resolved_plan for f in flist)
         total_files = sum(len(flist) for _, _, _, _, flist in resolved_plan)
         primary_source = resolved_plan[0][2]
-        primary_host = source_hosts[0] if source_hosts else ""
         if total_bytes <= 0:
             total_bytes = spec.estimated_disk_bytes
-        _check_disk_space(managed_root, total_bytes)
+        _check_disk_space(managed_root, total_bytes, trusted_root=trusted_root)
 
-        ensure_private_dir(staging_dir)
+        ensure_private_dir(staging_dir, trusted_root=trusted_root)
         done_bytes = 0
         record_progress("download", 0, total_bytes, primary_source, force=True)
 
+        manifest_artifacts: List[Dict[str, Any]] = []
         for artifact, chosen_endpoint, chosen_source, chosen_repo_id, files in resolved_plan:
             subdir_path = _safe_rel_path(artifact.subdir) if artifact.subdir else None
             artifact_root = (staging_dir / subdir_path) if subdir_path is not None else staging_dir
+            artifact_files_manifest: List[Dict[str, Any]] = []
             for file_entry in files:
                 rel_obj = _safe_rel_path(str(file_entry["path"]))
                 if rel_obj is None:
@@ -696,7 +1176,7 @@ def download_model(
                     done_bytes += delta
                     record_progress("download", min(done_bytes, total_bytes), total_bytes, src)
 
-                _download_file(
+                written, actual_sha256 = _download_file_with_metadata(
                     chosen_endpoint,
                     chosen_repo_id,
                     str(file_entry["path"]),
@@ -706,10 +1186,30 @@ def download_model(
                     on_chunk,
                     source=chosen_source,
                     revision=artifact.revision,
+                    trusted_root=trusted_root,
+                    tracker=tracker,
                 )
+                artifact_files_manifest.append(
+                    {
+                        "path": str(file_entry["path"]),
+                        "size": written,
+                        "sha256": actual_sha256,
+                    }
+                )
+            manifest_artifacts.append(
+                {
+                    "repo_id": artifact.repo_id,
+                    "resolved_repo_id": chosen_repo_id,
+                    "subdir": artifact.subdir,
+                    "revision": artifact.revision,
+                    "files": artifact_files_manifest,
+                }
+            )
 
         record_progress("verify", total_bytes, total_bytes, primary_source, force=True)
         actual_bytes = directory_size_bytes(staging_dir)
+        real_hosts = tracker.hosts() or source_hosts
+        primary_host = real_hosts[0] if real_hosts else ""
         atomic_write_json(
             paths.model_manifest(staging_dir),
             {
@@ -718,21 +1218,22 @@ def download_model(
                 "upstream_repo_id": spec.effective_upstream_repo_id(),
                 "artifact_repo_id": spec.effective_artifact_repo_id(),
                 "artifacts_count": len(artifacts),
+                "artifacts": manifest_artifacts,
                 "engine": spec.engine,
                 "source": primary_source,
                 "source_host": primary_host,
-                "source_hosts": source_hosts,
+                "source_hosts": real_hosts,
                 "file_count": total_files,
                 "total_bytes": actual_bytes,
                 "downloaded_at": utc_now_iso(),
             },
+            trusted_root=trusted_root,
         )
 
-        if final_dir.exists():
-            safe_rmtree(final_dir, managed_root)
-        os.replace(staging_dir, final_dir)
+        atomic_swap_directory(staging_dir, final_dir, trusted_root, f".{spec.dir_name}.bak-{job_id}")
         clear_job_record(paths, "model", spec.id)
 
+        transfers = tracker.snapshot("complete", estimated=False)
         status = probe_model(spec, paths, platform_info)
         emit(
             {
@@ -742,19 +1243,29 @@ def download_model(
                 "target_id": spec.id,
                 "job_id": job_id,
                 "source_host": primary_host,
-                "source_hosts": source_hosts,
+                "source_hosts": real_hosts,
                 "transferred_bytes": done_bytes if done_bytes > 0 else actual_bytes,
+                "estimated": False,
+                "transfers": transfers,
                 "model": status,
             }
         )
         return status
     except KeyboardInterrupt:
-        safe_rmtree(staging_dir, managed_root)
+        transfers = _emit_terminal_transfers("cancelled")
+        try:
+            safe_rmtree(staging_dir, trusted_root)
+        except (OSError, ValueError):
+            pass
         clear_job_record(paths, "model", spec.id)
         code = "CANCELLED" if cancelled else "INTERRUPTED"
-        raise MultimodalError(code, f"Download for {spec.name} cancelled.")
+        raise MultimodalError(code, f"Download for {spec.name} cancelled.", transfers=transfers)
     except MultimodalError as exc:
-        safe_rmtree(staging_dir, managed_root)
+        transfers = exc.transfers or _emit_terminal_transfers("failed")
+        try:
+            safe_rmtree(staging_dir, trusted_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "model",
@@ -771,9 +1282,14 @@ def download_model(
                 "started_at": started_at,
             },
         )
+        exc.transfers = transfers
         raise
     except Exception as exc:
-        safe_rmtree(staging_dir, managed_root)
+        transfers = _emit_terminal_transfers("failed")
+        try:
+            safe_rmtree(staging_dir, trusted_root)
+        except (OSError, ValueError):
+            pass
         write_job_record(
             paths,
             "model",
@@ -790,7 +1306,7 @@ def download_model(
                 "started_at": started_at,
             },
         )
-        raise MultimodalError("DOWNLOAD_FAILED", str(exc)) from exc
+        raise MultimodalError("DOWNLOAD_FAILED", str(exc), transfers=transfers) from exc
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         lock.release()
@@ -806,13 +1322,17 @@ def remove_model(
         raise MultimodalError("MODEL_UNKNOWN", f"Unknown model: {model_id}")
 
     lock = TargetLock(paths, "model", spec.id)
-    if not lock.acquire():
+    try:
+        acquired = lock.acquire()
+    except ValueError as exc:
+        raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
+    if not acquired:
         raise MultimodalError("JOB_RUNNING", f"Model {spec.name} already has an active operation.")
 
     try:
         final_dir = paths.model_dir(spec.engine, spec.dir_name)
-        managed_root = final_dir.parent
-        if not final_dir.exists():
+        trusted_root = _trusted_model_root(spec, paths)
+        if not final_dir.exists() and not final_dir.is_symlink():
             status = probe_model(spec, paths, platform_info)
             if status["origin"] == "external":
                 raise MultimodalError(
@@ -822,7 +1342,10 @@ def remove_model(
             clear_job_record(paths, "model", spec.id)
             return probe_model(spec, paths, platform_info)
 
-        safe_rmtree(final_dir, managed_root)
+        try:
+            safe_rmtree(final_dir, trusted_root)
+        except ValueError as exc:
+            raise MultimodalError("SYMLINK_FORBIDDEN", str(exc)) from exc
         clear_job_record(paths, "model", spec.id)
         return probe_model(spec, paths, platform_info)
     finally:
@@ -846,12 +1369,13 @@ def cancel_model(
 
     final_dir = paths.model_dir(spec.engine, spec.dir_name)
     managed_root = final_dir.parent
+    trusted_root = _trusted_model_root(spec, paths)
     if managed_root.is_dir():
         prefix = f".{spec.dir_name}.tmp-"
         for entry in managed_root.iterdir():
             if entry.name.startswith(prefix):
                 try:
-                    safe_rmtree(entry, managed_root)
+                    safe_rmtree(entry, trusted_root)
                 except (OSError, ValueError):
                     pass
     clear_job_record(paths, "model", spec.id)

@@ -311,13 +311,28 @@ func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
 	}
 
 	accountID := currentPrincipal(c).Session.AccountID
-	fallbackEnabled, _ := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
+	fallbackEnabled, hasVoice := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
 	view := defaultLocalHardwareAccelView(computer.ComputerID, online, fallbackEnabled)
+	daemonSynced := false
+	voiceSynced := hasVoice
+	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
+
 	if online {
 		if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
 			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, fallbackEnabled)
+			daemonSynced = true
+			if hasVoice && fallbackEnabled != view.Enabled {
+				voiceSynced = false
+				syncState = httpapi.LocalHardwareAccelSyncPartial
+			} else {
+				voiceSynced = true
+				syncState = httpapi.LocalHardwareAccelSyncSynced
+			}
 		}
 	}
+	view.DaemonSynced = &daemonSynced
+	view.VoiceUseGpuSynced = &voiceSynced
+	view.SyncState = &syncState
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, view)
@@ -345,9 +360,7 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 	}
 	enabled := *req.Enabled
 	accountID := currentPrincipal(c).Session.AccountID
-	voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
 
-	view := defaultLocalHardwareAccelView(computer.ComputerID, online, enabled)
 	if online {
 		raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
 			"enabled": enabled,
@@ -355,16 +368,29 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 		if err != nil {
 			var upErr *localGatewayUpstreamError
 			if errors.As(err, &upErr) && isUnsupportedLocalGatewayDaemonError(upErr) {
-				// Older daemon without hardware_accel_set still honors synced VoiceSettings.use_gpu.
+				// Older daemon without hardware_accel_set: only succeed if VoiceSettings persists.
+				voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
+				if !voiceSynced {
+					a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Could not persist hardware acceleration preference to the computer or voice settings.")
+					return
+				}
+				daemonSynced := false
+				syncState := httpapi.LocalHardwareAccelSyncPartial
+				view := defaultLocalHardwareAccelView(computer.ComputerID, true, enabled)
+				view.DaemonSynced = &daemonSynced
 				view.VoiceUseGpuSynced = &voiceSynced
+				view.SyncState = &syncState
 				c.Header("Cache-Control", "no-store")
 				c.JSON(http.StatusOK, view)
 				return
 			}
+			// Daemon returned a real error: never mutate VoiceSettings out of sync.
 			a.writeLocalGatewayError(c, err)
 			return
 		}
-		view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
+
+		view := projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
+		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
 
 		// Best-effort sync to live local speech worker when online and enabled.
 		if a.voiceLocalSpeech {
@@ -382,14 +408,39 @@ func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
 				cancel()
 			}
 		}
+
+		daemonSynced := true
+		syncState := httpapi.LocalHardwareAccelSyncSynced
+		if !voiceSynced {
+			syncState = httpapi.LocalHardwareAccelSyncPartial
+		}
+		view.DaemonSynced = &daemonSynced
+		view.VoiceUseGpuSynced = &voiceSynced
+		view.SyncState = &syncState
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, view)
+		return
 	}
+
+	// Computer is offline: only succeed when VoiceSettings persists (pending daemon reconnect).
+	voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
+	if !voiceSynced {
+		a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Computer is offline and voice settings could not be persisted.")
+		return
+	}
+	daemonSynced := false
+	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
+	view := defaultLocalHardwareAccelView(computer.ComputerID, false, enabled)
+	view.DaemonSynced = &daemonSynced
 	view.VoiceUseGpuSynced = &voiceSynced
+	view.SyncState = &syncState
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, view)
 }
 
 func defaultLocalHardwareAccelView(computerID string, online, enabled bool) httpapi.LocalHardwareAccelView {
+	appliesTo := []string{"voice_asr", "voice_tts", "onnx_extensions"}
 	return httpapi.LocalHardwareAccelView{
 		ComputerId:         computerID,
 		Online:             online,
@@ -398,6 +449,7 @@ func defaultLocalHardwareAccelView(computerID string, online, enabled bool) http
 		EffectiveBackend:   httpapi.LocalHardwareAccelEffectiveCpu,
 		AvailableProviders: []string{"cpu"},
 		DeviceLabel:        "CPU",
+		AppliesTo:          &appliesTo,
 	}
 }
 
@@ -444,6 +496,11 @@ func projectLocalHardwareAccelView(
 	if label == "" {
 		label = "CPU"
 	}
+	appliesTo := localAiOptStringSlice(raw, "applies_to", 8, 32)
+	if appliesTo == nil {
+		def := []string{"voice_asr", "voice_tts", "onnx_extensions"}
+		appliesTo = &def
+	}
 	return httpapi.LocalHardwareAccelView{
 		ComputerId:         computerID,
 		Online:             online,
@@ -452,6 +509,8 @@ func projectLocalHardwareAccelView(
 		EffectiveBackend:   effective,
 		AvailableProviders: providers,
 		DeviceLabel:        label,
+		AppliesTo:          appliesTo,
+		ExcludedEngines:    localAiOptStringSlice(raw, "excluded_engines", 8, 32),
 		UpdatedAt:          localAiOptString(raw, "updated_at", 64),
 	}
 }

@@ -2171,6 +2171,192 @@ func TestLocalComputerHardwareAccelGetSetAndVoiceSync(t *testing.T) {
 	if offView.Online || offView.Enabled || offView.DetectedBackend != httpapi.LocalHardwareAccelBackendCpu {
 		t.Fatalf("unexpected offline fallback view: %+v", offView)
 	}
+	if offView.DaemonSynced == nil || *offView.DaemonSynced || offView.SyncState == nil || *offView.SyncState != httpapi.LocalHardwareAccelSyncPendingReconnect {
+		t.Fatalf("expected offline GET to report daemon_synced=false & pending_reconnect, got %+v", offView)
+	}
+}
+
+func TestLocalComputerHardwareAccelReconciliationAndNoFake200(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		daemonStatus    = http.StatusOK
+		daemonErrCode   = ""
+		daemonEnabled   = true
+		voiceEnabled    = true
+		voiceWriteOK    = true
+		voiceWriteCalls = 0
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Action  string         `json:"action"`
+			Payload map[string]any `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		st := daemonStatus
+		code := daemonErrCode
+		if body.Action == "hardware_accel_set" && st == http.StatusOK {
+			if v, ok := body.Payload["enabled"].(bool); ok {
+				daemonEnabled = v
+			}
+		}
+		cur := daemonEnabled
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if st != http.StatusOK {
+			w.WriteHeader(st)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    code,
+					"message": "daemon failed",
+				},
+			})
+			return
+		}
+		effective := "metal"
+		if !cur {
+			effective = "cpu"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"enabled":             cur,
+				"detected_backend":    "metal",
+				"effective_backend":   effective,
+				"available_providers": []string{"metal", "coreml", "cpu"},
+				"device_label":        "Apple Silicon · Metal / CoreML",
+				"applies_to":          []string{"voice_asr", "voice_tts", "onnx_extensions"},
+				"excluded_engines":    []string{"mflux", "mlx-video"},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	prevRead := readHardwareAccelVoiceUseGPU
+	prevSync := syncHardwareAccelVoiceUseGPU
+	readHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string) (bool, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return voiceEnabled, true
+	}
+	syncHardwareAccelVoiceUseGPU = func(_ context.Context, _ *App, _, _ string, enabled bool) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		voiceWriteCalls++
+		if !voiceWriteOK {
+			return false
+		}
+		voiceEnabled = enabled
+		return true
+	}
+	t.Cleanup(func() {
+		readHardwareAccelVoiceUseGPU = prevRead
+		syncHardwareAccelVoiceUseGPU = prevSync
+	})
+
+	now := time.Now().UTC()
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_on": {
+			ComputerID: "comp_on",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+		"comp_off": {
+			ComputerID: "comp_off",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	onParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_on"}}
+	offParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_off"}}
+
+	// 1. Daemon 503 must return 503 and NEVER mutate VoiceSettings.use_gpu.
+	mu.Lock()
+	daemonStatus = http.StatusServiceUnavailable
+	daemonErrCode = "SERVICE_UNAVAILABLE"
+	voiceWriteCalls = 0
+	voiceEnabled = true
+	mu.Unlock()
+
+	c503, rec503 := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_on/local-models/hardware-accel", map[string]any{"enabled": false}, onParams)
+	application.setLocalComputerHardwareAccel(c503)
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("daemon 503 status=%d want 503 body=%s", rec503.Code, rec503.Body.String())
+	}
+	mu.Lock()
+	if voiceWriteCalls != 0 || !voiceEnabled {
+		mu.Unlock()
+		t.Fatalf("VoiceSettings must not be mutated when daemon returns 503: calls=%d enabled=%v", voiceWriteCalls, voiceEnabled)
+	}
+	mu.Unlock()
+
+	// 2. Offline + VoiceSettings write failure must NEVER return fake 200 (must return 503).
+	mu.Lock()
+	voiceWriteOK = false
+	voiceWriteCalls = 0
+	mu.Unlock()
+	cDualFail, recDualFail := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_off/local-models/hardware-accel", map[string]any{"enabled": false}, offParams)
+	application.setLocalComputerHardwareAccel(cDualFail)
+	if recDualFail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline + voice write failure status=%d want 503 (never fake 200) body=%s", recDualFail.Code, recDualFail.Body.String())
+	}
+
+	// 3. Offline + VoiceSettings write succeeds -> 200 with daemon_synced=false, voice_use_gpu_synced=true, sync_state=pending_reconnect.
+	mu.Lock()
+	voiceWriteOK = true
+	mu.Unlock()
+	cOffOK, recOffOK := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_off/local-models/hardware-accel", map[string]any{"enabled": false}, offParams)
+	application.setLocalComputerHardwareAccel(cOffOK)
+	if recOffOK.Code != http.StatusOK {
+		t.Fatalf("offline + voice write ok status=%d want 200 body=%s", recOffOK.Code, recOffOK.Body.String())
+	}
+	var offView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recOffOK.Body.Bytes(), &offView); err != nil {
+		t.Fatalf("decode offView: %v", err)
+	}
+	if offView.DaemonSynced == nil || *offView.DaemonSynced || offView.VoiceUseGpuSynced == nil || !*offView.VoiceUseGpuSynced || offView.SyncState == nil || *offView.SyncState != httpapi.LocalHardwareAccelSyncPendingReconnect {
+		t.Fatalf("unexpected offline partial sync view: %+v", offView)
+	}
+
+	// 4. Online daemon succeeds + VoiceSettings fails -> 200 with daemon_synced=true, voice_use_gpu_synced=false, sync_state=partial.
+	mu.Lock()
+	daemonStatus = http.StatusOK
+	daemonErrCode = ""
+	voiceWriteOK = false
+	mu.Unlock()
+	cPartial, recPartial := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_on/local-models/hardware-accel", map[string]any{"enabled": false}, onParams)
+	application.setLocalComputerHardwareAccel(cPartial)
+	if recPartial.Code != http.StatusOK {
+		t.Fatalf("daemon ok + voice fail status=%d want 200 body=%s", recPartial.Code, recPartial.Body.String())
+	}
+	var partView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recPartial.Body.Bytes(), &partView); err != nil {
+		t.Fatalf("decode partView: %v", err)
+	}
+	if partView.DaemonSynced == nil || !*partView.DaemonSynced || partView.VoiceUseGpuSynced == nil || *partView.VoiceUseGpuSynced || partView.SyncState == nil || *partView.SyncState != httpapi.LocalHardwareAccelSyncPartial {
+		t.Fatalf("unexpected daemon-only partial sync view: %+v", partView)
+	}
+
+	// 5. GET detects drift when daemon.enabled (false) != voiceSettings.use_gpu (true).
+	mu.Lock()
+	daemonEnabled = false
+	voiceEnabled = true
+	mu.Unlock()
+	cDrift, recDrift := localAiTestContext(http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_on/local-models/hardware-accel", nil, onParams)
+	application.getLocalComputerHardwareAccel(cDrift)
+	if recDrift.Code != http.StatusOK {
+		t.Fatalf("drift GET status=%d want 200 body=%s", recDrift.Code, recDrift.Body.String())
+	}
+	var driftView httpapi.LocalHardwareAccelView
+	if err := json.Unmarshal(recDrift.Body.Bytes(), &driftView); err != nil {
+		t.Fatalf("decode driftView: %v", err)
+	}
+	if driftView.VoiceUseGpuSynced == nil || *driftView.VoiceUseGpuSynced || driftView.SyncState == nil || *driftView.SyncState != httpapi.LocalHardwareAccelSyncPartial {
+		t.Fatalf("expected GET to report drift as partial sync, got %+v", driftView)
+	}
 }
 
 func TestProjectLocalMultimodalProjectsPlatformAndArtifactMetadata(t *testing.T) {

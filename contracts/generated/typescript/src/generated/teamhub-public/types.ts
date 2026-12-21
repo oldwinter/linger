@@ -1356,7 +1356,7 @@ export interface paths {
     get: operations["getLocalComputerHardwareAccel"];
     /**
      * Enable or disable local hardware acceleration on an owned Local Computer.
-     * @description Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu so speech, vision, retrieval, and media inference follow a single unified acceleration switch.
+     * @description Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes. Native Apple Silicon MLX media engines continue using Metal scheduling.
      */
     put: operations["setLocalComputerHardwareAccel"];
     post?: never;
@@ -14049,7 +14049,12 @@ export interface components {
       available_providers: string[];
       device_label: string;
       updated_at?: string;
+      daemon_synced?: boolean;
       voice_use_gpu_synced?: boolean;
+      /** @enum {string} */
+      sync_state?: "synced" | "partial" | "pending_reconnect";
+      applies_to?: string[];
+      excluded_engines?: string[];
     };
     /** @description Toggle local hardware acceleration on or off for a Local Computer. */
     LocalHardwareAccelUpdateRequest: {
@@ -30996,6 +31001,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

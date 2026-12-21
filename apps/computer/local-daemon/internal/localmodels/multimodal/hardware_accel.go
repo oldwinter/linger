@@ -28,6 +28,8 @@ type HardwareAccelStatus struct {
 	EffectiveBackend   string   `json:"effective_backend"`
 	AvailableProviders []string `json:"available_providers"`
 	DeviceLabel        string   `json:"device_label"`
+	AppliesTo          []string `json:"applies_to,omitempty"`
+	ExcludedEngines    []string `json:"excluded_engines,omitempty"`
 	UpdatedAt          string   `json:"updated_at,omitempty"`
 }
 
@@ -69,7 +71,7 @@ func getHardwareAccelForHost(
 	hasNvidia func() bool,
 ) HardwareAccelStatus {
 	hardwareAccelMu.Lock()
-	rec := readHardwareAccelRecordLocked(HardwareAccelFilePath(stateDir))
+	rec := readHardwareAccelRecordLocked(stateDir, HardwareAccelFilePath(stateDir))
 	hardwareAccelMu.Unlock()
 	return buildHardwareAccelStatus(rec, goos, goarch, hasNvidia)
 }
@@ -92,7 +94,7 @@ func setHardwareAccelForHost(
 	path := HardwareAccelFilePath(stateDir)
 	if path != "" {
 		hardwareAccelMu.Lock()
-		err := writeHardwareAccelRecordLocked(path, rec)
+		err := writeHardwareAccelRecordLocked(stateDir, path, rec)
 		hardwareAccelMu.Unlock()
 		if err != nil {
 			return HardwareAccelStatus{}, err
@@ -101,12 +103,74 @@ func setHardwareAccelForHost(
 	return buildHardwareAccelStatus(rec, goos, goarch, hasNvidia), nil
 }
 
-func readHardwareAccelRecordLocked(path string) hardwareAccelDiskRecord {
+// ensureNoSymlinkPath verifies that trustedRoot and every existing path
+// component from trustedRoot down to targetPath is not a symlink, and that the
+// deepest existing ancestor resolves strictly inside trustedRoot.
+func ensureNoSymlinkPath(trustedRoot, targetPath string) error {
+	cleanRoot := filepath.Clean(strings.TrimSpace(trustedRoot))
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetPath))
+	if cleanRoot == "" || cleanRoot == "." {
+		return errors.New("trusted root directory is empty")
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes trusted root %q", cleanTarget, cleanRoot)
+	}
+	deepestExisting := ""
+	if info, err := os.Lstat(cleanRoot); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked trusted root %q", cleanRoot)
+		}
+		deepestExisting = cleanRoot
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("lstat trusted root: %w", err)
+	}
+	if rel != "." {
+		cur := cleanRoot
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if part == "" || part == "." {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			info, err := os.Lstat(cur)
+			if err != nil {
+				if os.IsNotExist(err) {
+					break
+				}
+				return fmt.Errorf("lstat %q: %w", cur, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing symlink path component %q", cur)
+			}
+			deepestExisting = cur
+		}
+	}
+	if deepestExisting != "" {
+		realRoot, err := filepath.EvalSymlinks(cleanRoot)
+		if err != nil {
+			return fmt.Errorf("resolve trusted root: %w", err)
+		}
+		realDeepest, err := filepath.EvalSymlinks(deepestExisting)
+		if err != nil {
+			return fmt.Errorf("resolve target ancestor: %w", err)
+		}
+		relReal, err := filepath.Rel(realRoot, realDeepest)
+		if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("resolved path %q escapes trusted root %q", realDeepest, realRoot)
+		}
+	}
+	return nil
+}
+
+func readHardwareAccelRecordLocked(stateDir, path string) hardwareAccelDiskRecord {
 	def := hardwareAccelDiskRecord{
 		Version: hardwareAccelSchemaVer,
 		Enabled: true,
 	}
 	if path == "" {
+		return def
+	}
+	if err := ensureNoSymlinkPath(stateDir, path); err != nil {
 		return def
 	}
 	info, err := os.Lstat(path)
@@ -136,10 +200,16 @@ func readHardwareAccelRecordLocked(path string) hardwareAccelDiskRecord {
 	}
 }
 
-func writeHardwareAccelRecordLocked(path string, rec hardwareAccelDiskRecord) error {
+func writeHardwareAccelRecordLocked(stateDir, path string, rec hardwareAccelDiskRecord) error {
+	if err := ensureNoSymlinkPath(stateDir, path); err != nil {
+		return fmt.Errorf("refusing to write hardware_accel.json: %w", err)
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create hardware accel dir: %w", err)
+	}
+	if err := ensureNoSymlinkPath(stateDir, path); err != nil {
+		return fmt.Errorf("refusing to write hardware_accel.json: %w", err)
 	}
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("refusing to write hardware_accel.json through symlink")
@@ -176,6 +246,9 @@ func writeHardwareAccelRecordLocked(path string, rec hardwareAccelDiskRecord) er
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp hardware accel file: %w", err)
+	}
+	if err := ensureNoSymlinkPath(stateDir, path); err != nil {
+		return fmt.Errorf("refusing to activate hardware_accel.json: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("activate hardware accel file: %w", err)
@@ -246,12 +319,18 @@ func buildHardwareAccelStatus(
 	if rec.Enabled {
 		effective = detected
 	}
+	var excluded []string
+	if strings.EqualFold(strings.TrimSpace(goos), "darwin") && strings.EqualFold(strings.TrimSpace(goarch), "arm64") {
+		excluded = []string{"mflux", "mlx-video"}
+	}
 	return HardwareAccelStatus{
 		Enabled:            rec.Enabled,
 		DetectedBackend:    detected,
 		EffectiveBackend:   effective,
 		AvailableProviders: providers,
 		DeviceLabel:        label,
+		AppliesTo:          []string{"voice_asr", "voice_tts", "onnx_extensions"},
+		ExcludedEngines:    excluded,
 		UpdatedAt:          rec.UpdatedAt,
 	}
 }

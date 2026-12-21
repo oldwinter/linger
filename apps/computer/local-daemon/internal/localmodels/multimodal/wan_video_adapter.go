@@ -24,6 +24,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -574,8 +576,10 @@ func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
 	}
 	if baseDir := strings.TrimSpace(a.cfg.ModelBaseDir); baseDir != "" {
 		managed := filepath.Join(filepath.Clean(baseDir), "multimodal", "mlx-video", "Wan2.1-T2V-1.3B")
-		if info, statErr := os.Lstat(managed); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			return managed
+		if err := ensureNoSymlinkPath(baseDir, managed); err == nil {
+			if info, statErr := os.Lstat(managed); statErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				return managed
+			}
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
@@ -635,11 +639,15 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	outputPath := filepath.Join(tmpDir, "output.mp4")
 	modelDir := a.resolveModelDir(preset)
+	if airgap.Enabled() && modelDir == preset.UpstreamModel {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "video_inference_weight_fetch", "huggingface.co")
+		return nil, "", fmt.Errorf("%w: %s: local weights for %s are not installed locally", ErrWanWorkerFailed, airgap.ErrorCodeBlocked, preset.ID)
+	}
 	args := buildWanCLIArgs(preset, req, modelDir, outputPath, a.cfg.ExtraArgs)
 
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.Env = appendOfflineInferenceEnv(buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs))
 	cmd.Stdout = outputBuf
 	cmd.Stderr = outputBuf
 	if err := process.Start(cmd); err != nil {

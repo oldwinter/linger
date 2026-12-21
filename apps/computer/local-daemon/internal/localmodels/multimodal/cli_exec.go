@@ -159,6 +159,32 @@ func buildIsolatedCLIEnv(hostEnv, extraEnv []string, resolvedBin string, extraPa
 	return append(filtered, "PATH="+joinedPath)
 }
 
+// appendOfflineInferenceEnv enforces HuggingFace/Transformers/Diffusers offline
+// mode on local media inference subprocesses so inference never triggers
+// implicit background weight downloads.
+func appendOfflineInferenceEnv(env []string) []string {
+	forced := map[string]string{
+		"HF_HUB_OFFLINE":           "1",
+		"TRANSFORMERS_OFFLINE":     "1",
+		"DIFFUSERS_OFFLINE":        "1",
+		"HF_HUB_DISABLE_TELEMETRY": "1",
+	}
+	out := make([]string, 0, len(env)+len(forced))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, override := forced[strings.ToUpper(strings.TrimSpace(key))]; override {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for _, key := range []string{"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "DIFFUSERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"} {
+		out = append(out, key+"="+forced[key])
+	}
+	return out
+}
+
 func createSecureTempDir(prefix string) (string, error) {
 	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {

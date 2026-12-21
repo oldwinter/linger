@@ -6647,6 +6647,27 @@ func (e LocalHardwareAccelViewEffectiveBackend) Valid() bool {
 	}
 }
 
+// Defines values for LocalHardwareAccelViewSyncState.
+const (
+	LocalHardwareAccelSyncPartial          LocalHardwareAccelViewSyncState = "partial"
+	LocalHardwareAccelSyncPendingReconnect LocalHardwareAccelViewSyncState = "pending_reconnect"
+	LocalHardwareAccelSyncSynced           LocalHardwareAccelViewSyncState = "synced"
+)
+
+// Valid indicates whether the value is a known member of the LocalHardwareAccelViewSyncState enum.
+func (e LocalHardwareAccelViewSyncState) Valid() bool {
+	switch e {
+	case LocalHardwareAccelSyncPartial:
+		return true
+	case LocalHardwareAccelSyncPendingReconnect:
+		return true
+	case LocalHardwareAccelSyncSynced:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalHealthActionKind.
 const (
 	LocalHealthActionKindApplyTuning LocalHealthActionKind = "apply_tuning"
@@ -25802,15 +25823,19 @@ type LocalHardwareAccelUpdateRequest struct {
 
 // LocalHardwareAccelView Local hardware acceleration preference and detected backend for a Local Computer.
 type LocalHardwareAccelView struct {
-	AvailableProviders []string `json:"available_providers"`
+	AppliesTo          *[]string `json:"applies_to,omitempty"`
+	AvailableProviders []string  `json:"available_providers"`
 
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ComputerId        Id                                     `json:"computer_id"`
+	DaemonSynced      *bool                                  `json:"daemon_synced,omitempty"`
 	DetectedBackend   LocalHardwareAccelViewDetectedBackend  `json:"detected_backend"`
 	DeviceLabel       string                                 `json:"device_label"`
 	EffectiveBackend  LocalHardwareAccelViewEffectiveBackend `json:"effective_backend"`
 	Enabled           bool                                   `json:"enabled"`
+	ExcludedEngines   *[]string                              `json:"excluded_engines,omitempty"`
 	Online            bool                                   `json:"online"`
+	SyncState         *LocalHardwareAccelViewSyncState       `json:"sync_state,omitempty"`
 	UpdatedAt         *string                                `json:"updated_at,omitempty"`
 	VoiceUseGpuSynced *bool                                  `json:"voice_use_gpu_synced,omitempty"`
 }
@@ -25820,6 +25845,9 @@ type LocalHardwareAccelViewDetectedBackend string
 
 // LocalHardwareAccelViewEffectiveBackend defines model for LocalHardwareAccelView.EffectiveBackend.
 type LocalHardwareAccelViewEffectiveBackend string
+
+// LocalHardwareAccelViewSyncState defines model for LocalHardwareAccelView.SyncState.
+type LocalHardwareAccelViewSyncState string
 
 // LocalHealthActionKind defines model for LocalHealthActionKind.
 type LocalHealthActionKind string

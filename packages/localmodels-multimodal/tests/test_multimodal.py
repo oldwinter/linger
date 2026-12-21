@@ -22,6 +22,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from unittest import mock
 
 from localmodels_multimodal import SCHEMA_ACTION, SCHEMA_EVENT, SCHEMA_STATUS  # noqa: E402
+from localmodels_multimodal import models as mm_models  # noqa: E402
 from localmodels_multimodal.catalog import (  # noqa: E402
     CROSS_PLATFORM_TARGETS,
     ENGINES,
@@ -36,6 +37,7 @@ from localmodels_multimodal.models import (  # noqa: E402
     _dir_has_weights,
     _download_file,
     _validate_hf_endpoint,
+    _validate_request_url,
     download_model,
     ordered_endpoints,
     probe_model,
@@ -284,6 +286,10 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertEqual(result_ev["engine"]["origin"], "managed")
         self.assertEqual(result_ev["engine"]["state"], "installed")
         self.assertTrue(result_ev["engine"]["can_uninstall"])
+        self.assertTrue(result_ev.get("estimated"))
+        self.assertTrue(result_ev.get("transfers"))
+        self.assertTrue(result_ev["transfers"][0]["estimated"])
+        self.assertEqual(result_ev["transfers"][0]["status"], "complete")
 
         after = uninstall_engine("mflux", self.paths, self.platform_supported)
         self.assertEqual(after["state"], "absent")
@@ -775,6 +781,346 @@ class MultimodalManagerTests(unittest.TestCase):
         doc = json.loads(proc.stdout)
         self.assertTrue(doc["ok"])
         self.assertTrue(doc["hardware_accel"]["enabled"])
+        self.assertIn("voice_asr", doc["hardware_accel"]["applies_to"])
+
+    def test_redirect_handler_rejects_disallowed_host_downgrade_and_private_ips(self) -> None:
+        redirect_targets = [
+            "https://evil.example.com/model.safetensors",
+            "http://huggingface.co/org/repo/resolve/main/model.safetensors",
+            "https://127.0.0.1/secret.bin",
+            "http://169.254.169.254/latest/meta-data/",
+        ]
+        current_target = {"location": redirect_targets[0]}
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(302)
+                self.send_header("Location", current_target["location"])
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+        try:
+            for loc in redirect_targets:
+                current_target["location"] = loc
+                dest = Path(self._tmp.name) / "redir" / "weights.safetensors"
+                with self.assertRaises(MultimodalError, msg=f"should block redirect to {loc}") as ctx:
+                    _download_file(
+                        endpoint,
+                        "org/repo",
+                        "weights.safetensors",
+                        dest,
+                        16,
+                        "",
+                        lambda _n: None,
+                    )
+                self.assertEqual(ctx.exception.code, "REDIRECT_BLOCKED")
+                self.assertFalse(dest.exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # DNS resolving an allowlisted domain to loopback or link-local metadata IP must be rejected.
+        with mock.patch.object(mm_models, "_DNS_RESOLVER", return_value=["169.254.169.254"]):
+            with self.assertRaises(MultimodalError) as meta_ctx:
+                _validate_request_url("https://cdn-lfs.huggingface.co/blob", is_redirect=True, prev_scheme="https")
+            self.assertEqual(meta_ctx.exception.code, "REDIRECT_BLOCKED")
+
+        with mock.patch.object(mm_models, "_DNS_RESOLVER", return_value=["127.0.0.1"]):
+            with self.assertRaises(MultimodalError) as lb_ctx:
+                _validate_request_url("https://huggingface.co/api/models/x", is_redirect=False)
+            self.assertEqual(lb_ctx.exception.code, "INVALID_ENDPOINT")
+
+        # HTTPS -> HTTP downgrade to an allowlisted domain is always rejected.
+        with mock.patch.object(mm_models, "_DNS_RESOLVER", return_value=["93.184.216.34"]):
+            with self.assertRaises(MultimodalError) as down_ctx:
+                _validate_request_url("http://cdn-lfs.huggingface.co/blob", is_redirect=True, prev_scheme="https")
+            self.assertEqual(down_ctx.exception.code, "REDIRECT_BLOCKED")
+
+            # Valid HTTPS CDN redirect resolving to a public IP succeeds validation.
+            validated_url, validated_host = _validate_request_url(
+                "https://cdn-lfs.huggingface.co/blob",
+                is_redirect=True,
+                prev_scheme="https",
+            )
+            self.assertEqual(validated_host, "cdn-lfs.huggingface.co")
+            self.assertEqual(validated_url, "https://cdn-lfs.huggingface.co/blob")
+
+    def test_parent_directory_symlink_rejected_for_hardware_accel_and_models(self) -> None:
+        outside_state = Path(self._tmp.name) / "outside-state"
+        outside_state.mkdir(parents=True, exist_ok=True)
+        self.paths.state_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_state, self.paths.multimodal_state_root)
+        with self.assertRaises(ValueError):
+            write_hardware_accel_pref(self.paths, False)
+        self.assertFalse((outside_state / "hardware_accel.json").exists())
+        self.paths.multimodal_state_root.unlink()
+
+        outside_models = Path(self._tmp.name) / "outside-models"
+        outside_models.mkdir(parents=True, exist_ok=True)
+        (self.paths.base_dir / "multimodal").mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_models, self.paths.base_dir / "multimodal" / "mflux")
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        with self.assertRaises(MultimodalError) as ctx:
+            download_model(
+                spec.id,
+                self.paths,
+                self.platform_supported,
+                lambda _e: None,
+                hf_endpoint="https://huggingface.co",
+            )
+        self.assertEqual(ctx.exception.code, "SYMLINK_FORBIDDEN")
+        self.assertEqual(list(outside_models.iterdir()), [])
+
+    def test_activation_rename_failure_preserves_existing_model_directory(self) -> None:
+        spec = [m for m in MODELS if m.id == "z-image-turbo"][0]
+        final_dir = self.paths.model_dir(spec.engine, spec.dir_name)
+        final_dir.mkdir(parents=True, exist_ok=True)
+        keep_file = final_dir / "keep.txt"
+        keep_file.write_text("preserve-me", encoding="utf-8")
+
+        payload = {"model.safetensors": b"NEWWEIGHTS" * 64}
+        srv = MockHFServer(payload, spec.repo_id)
+        real_replace = os.replace
+
+        def fail_on_activation(src: Any, dst: Any) -> None:
+            if Path(dst) == final_dir and ".tmp-" in Path(src).name:
+                raise OSError("simulated rename failure")
+            real_replace(src, dst)
+
+        try:
+            with mock.patch("os.replace", side_effect=fail_on_activation):
+                with self.assertRaises(MultimodalError):
+                    download_model(
+                        spec.id,
+                        self.paths,
+                        self.platform_supported,
+                        lambda _e: None,
+                        hf_endpoint=srv.url,
+                    )
+            self.assertTrue(keep_file.is_file(), "existing directory must be restored on activation failure")
+            self.assertEqual(keep_file.read_text(encoding="utf-8"), "preserve-me")
+        finally:
+            srv.close()
+
+    def test_composite_artifact_collision_and_partial_manifest_probe_rejected(self) -> None:
+        repo_a = "org/det-onnx"
+        repo_b = "org/rec-onnx"
+        bytes_a = b"AAAA" * 16
+        bytes_b = b"BBBB" * 16  # Same length as bytes_a, different content/SHA.
+        repos = {
+            repo_a: {"inference.onnx": bytes_a},
+            repo_b: {"inference.onnx": bytes_b},
+        }
+
+        class CollideHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                for repo_id, file_map in repos.items():
+                    if self.path.startswith(f"/api/models/{repo_id}/tree/main"):
+                        items = [
+                            {
+                                "type": "file",
+                                "path": rel,
+                                "size": len(data),
+                                "lfs": {"oid": hashlib.sha256(data).hexdigest(), "size": len(data)},
+                            }
+                            for rel, data in file_map.items()
+                        ]
+                        body = json.dumps(items).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    prefix = f"/{repo_id}/resolve/main/"
+                    if self.path.startswith(prefix):
+                        rel = self.path[len(prefix) :].split("?", 1)[0]
+                        if rel in file_map:
+                            data = file_map[rel]
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+                            return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CollideHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+
+        colliding_spec = ModelSpec(
+            id="colliding-composite",
+            name="Colliding Composite",
+            engine="onnx-runtime",
+            modality="ocr",
+            role="ocr",
+            license="Apache-2.0",
+            quantization="FP32",
+            repo_id=repo_a,
+            dir_name="colliding-composite",
+            estimated_disk_bytes=128,
+            estimated_peak_bytes=1024,
+            supported_platforms=CROSS_PLATFORM_TARGETS,
+            artifacts=(
+                ArtifactSpec(repo_id=repo_a, subdir=""),
+                ArtifactSpec(repo_id=repo_b, subdir=""),
+            ),
+        )
+        try:
+            with self.assertRaises(MultimodalError) as ctx:
+                download_model(
+                    colliding_spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    lambda _e: None,
+                    hf_endpoint=endpoint,
+                    spec_override=colliding_spec,
+                )
+            self.assertEqual(ctx.exception.code, "ARTIFACT_COLLISION")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Same-size existing file with mismatched SHA-256 must NOT be skipped.
+        overwrite_dest = Path(self._tmp.name) / "same-size-diff-sha" / "weights.safetensors"
+        overwrite_dest.parent.mkdir(parents=True, exist_ok=True)
+        overwrite_dest.write_bytes(b"ZZZZ" * 16)
+        srv_same_len = MockHFServer({"weights.safetensors": bytes_b}, repo_b)
+        try:
+            written = _download_file(
+                srv_same_len.url,
+                repo_b,
+                "weights.safetensors",
+                overwrite_dest,
+                len(bytes_b),
+                hashlib.sha256(bytes_b).hexdigest(),
+                lambda _n: None,
+            )
+            self.assertEqual(written, len(bytes_b))
+            self.assertEqual(overwrite_dest.read_bytes(), bytes_b)
+        finally:
+            srv_same_len.close()
+
+        # Partial multi-artifact directory (only det present, no complete manifest) must NOT probe as installed.
+        partial_spec = ModelSpec(
+            id="partial-ocr-composite",
+            name="Partial OCR Composite",
+            engine="onnx-runtime",
+            modality="ocr",
+            role="ocr",
+            license="Apache-2.0",
+            quantization="FP32",
+            repo_id=repo_a,
+            dir_name="partial-ocr-composite",
+            estimated_disk_bytes=128,
+            estimated_peak_bytes=1024,
+            supported_platforms=CROSS_PLATFORM_TARGETS,
+            artifacts=(
+                ArtifactSpec(repo_id=repo_a, subdir="det", files=("inference.onnx",)),
+                ArtifactSpec(repo_id=repo_b, subdir="rec", files=("inference.onnx",)),
+            ),
+        )
+        partial_dir = self.paths.model_dir(partial_spec.engine, partial_spec.dir_name)
+        (partial_dir / "det").mkdir(parents=True, exist_ok=True)
+        (partial_dir / "det" / "inference.onnx").write_bytes(bytes_a)
+        probed = probe_model(partial_spec, self.paths, self.platform_supported)
+        self.assertFalse(probed["installed"])
+        self.assertEqual(probed["state"], "absent")
+
+        # Even with a manifest listing only 1 of the 2 required artifacts, must NOT probe as installed.
+        atomic_write_json(
+            self.paths.model_manifest(partial_dir),
+            {
+                "model_id": partial_spec.id,
+                "artifacts": [
+                    {
+                        "repo_id": repo_a,
+                        "subdir": "det",
+                        "files": [{"path": "inference.onnx", "size": len(bytes_a), "sha256": hashlib.sha256(bytes_a).hexdigest()}],
+                    }
+                ],
+            },
+        )
+        probed_incomplete = probe_model(partial_spec, self.paths, self.platform_supported)
+        self.assertFalse(probed_incomplete["installed"])
+        self.assertEqual(probed_incomplete["state"], "absent")
+
+    def test_truncated_download_emits_failed_transfer_summary_with_real_bytes(self) -> None:
+        spec = [m for m in MODELS if m.id == "qwen3-embedding-0.6b"][0]
+        full_data = b"X" * 4096
+        partial_data = full_data[:1024]
+
+        class TruncatingHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith(f"/api/models/{spec.repo_id}/tree/main"):
+                    body = json.dumps(
+                        [
+                            {
+                                "type": "file",
+                                "path": "model.safetensors",
+                                "size": len(full_data),
+                                "lfs": {"oid": hashlib.sha256(full_data).hexdigest(), "size": len(full_data)},
+                            }
+                        ]
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith(f"/{spec.repo_id}/resolve/main/"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(full_data)))
+                    self.end_headers()
+                    self.wfile.write(partial_data)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TruncatingHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        host, port = srv.server_address
+        endpoint = f"http://{host}:{port}"
+        events: List[Dict[str, Any]] = []
+        try:
+            with self.assertRaises(MultimodalError) as ctx:
+                download_model(
+                    spec.id,
+                    self.paths,
+                    self.platform_supported,
+                    events.append,
+                    hf_endpoint=endpoint,
+                )
+            self.assertEqual(ctx.exception.code, "DOWNLOAD_FAILED")
+            summaries = [ev for ev in events if ev.get("event") == "transfer_summary"]
+            self.assertTrue(summaries, "failed truncated download must emit transfer_summary")
+            transfers = summaries[-1]["transfers"]
+            self.assertEqual(len(transfers), 1)
+            self.assertEqual(transfers[0]["host"], "127.0.0.1")
+            self.assertGreaterEqual(transfers[0]["bytes_received"], len(partial_data))
+            self.assertEqual(transfers[0]["status"], "failed")
+            self.assertFalse(transfers[0]["estimated"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

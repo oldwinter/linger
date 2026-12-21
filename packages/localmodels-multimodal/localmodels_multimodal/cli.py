@@ -252,5 +252,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "code": exc.code,
             "message": exc.message,
         }
+        if exc.transfers:
+            payload["transfers"] = exc.transfers
         _emit_json(payload)
         return 1

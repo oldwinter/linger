@@ -48,6 +48,38 @@ function backendShortLabel(
   }
 }
 
+function localizedDeviceLabel(
+  state: LocalHardwareAccelView,
+  t: Translate,
+): string {
+  switch (state.device_label) {
+    case "Apple Silicon · Metal / CoreML":
+      return t(m.deviceLabelAppleSilicon);
+    case "macOS Intel · CoreML":
+      return t(m.deviceLabelIntelMac);
+    case "NVIDIA CUDA / DirectML":
+      return t(m.deviceLabelNvidiaDirectml);
+    case "Windows DirectML":
+      return t(m.deviceLabelWindowsDirectml);
+    case "NVIDIA CUDA":
+      return t(m.deviceLabelNvidiaCuda);
+    case "CPU":
+      return t(m.fallbackDeviceCpu);
+    default:
+      if (state.device_label?.trim()) return state.device_label;
+      return backendShortLabel(state.detected_backend, t);
+  }
+}
+
+function isPartiallySynced(state: LocalHardwareAccelView): boolean {
+  return (
+    state.sync_state === "partial" ||
+    state.sync_state === "pending_reconnect" ||
+    state.voice_use_gpu_synced === false ||
+    state.daemon_synced === false
+  );
+}
+
 function fallbackHardwareAccel(
   computerId: string,
   offline: boolean,
@@ -112,7 +144,7 @@ export function HardwareAccelCard({
   const queryClient = useQueryClient();
   const [feedback, setFeedback] = useState<{
     message: string;
-    tone: "danger" | "info";
+    tone: "danger" | "info" | "warning";
   } | null>(null);
 
   const query = useQuery({
@@ -129,6 +161,14 @@ export function HardwareAccelCard({
         message: t(m.hardwareAccelSaveFailed),
         tone: "danger",
       });
+      void Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: localHardwareAccelQueryKey(tenantId, computerId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: voiceSettingsQueryKey(tenantId),
+        }),
+      ]);
     },
     onMutate: () => {
       setFeedback(null);
@@ -138,12 +178,6 @@ export function HardwareAccelCard({
         localHardwareAccelQueryKey(tenantId, computerId),
         updated,
       );
-      setFeedback({
-        message: updated.enabled
-          ? t(m.hardwareAccelSavedOn)
-          : t(m.hardwareAccelSavedOff),
-        tone: "info",
-      });
       void Promise.all([
         queryClient.invalidateQueries({
           queryKey: voiceSettingsQueryKey(tenantId),
@@ -158,6 +192,29 @@ export function HardwareAccelCard({
           queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
         }),
       ]);
+      if (updated.voice_use_gpu_synced === false) {
+        setFeedback({
+          message: t(m.hardwareAccelPartialVoiceUnsynced),
+          tone: "warning",
+        });
+        return;
+      }
+      if (
+        updated.daemon_synced === false ||
+        updated.sync_state === "pending_reconnect"
+      ) {
+        setFeedback({
+          message: t(m.hardwareAccelPartialDaemonPending),
+          tone: "warning",
+        });
+        return;
+      }
+      setFeedback({
+        message: updated.enabled
+          ? t(m.hardwareAccelSavedOn)
+          : t(m.hardwareAccelSavedOff),
+        tone: "info",
+      });
     },
   });
 
@@ -166,15 +223,21 @@ export function HardwareAccelCard({
   const enabled = state.enabled;
   const disabled = offline || readOnly || mutation.isPending;
   const activeBackendLabel = backendShortLabel(state.effective_backend, t);
+  const partialSync = !offline && isPartiallySynced(state);
+  const deviceLabel = localizedDeviceLabel(state, t);
 
-  const statusTone = enabled
-    ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
-    : "bg-muted text-muted-foreground";
+  const statusTone = partialSync
+    ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+    : enabled
+      ? "bg-(--app-status-success-surface) text-(--app-status-success-text)"
+      : "bg-muted text-muted-foreground";
   const statusText = mutation.isPending
     ? t(m.hardwareAccelStatusUpdating)
-    : enabled
-      ? t(m.hardwareAccelStatusActive, { backend: activeBackendLabel })
-      : t(m.hardwareAccelStatusCpuOnly);
+    : partialSync
+      ? t(m.hardwareAccelStatusPartial)
+      : enabled
+        ? t(m.hardwareAccelStatusActive, { backend: activeBackendLabel })
+        : t(m.hardwareAccelStatusCpuOnly);
 
   return (
     <section
@@ -199,7 +262,7 @@ export function HardwareAccelCard({
                 className="inline-flex max-w-full items-center truncate rounded-md border border-border/70 bg-muted/50 px-2 py-0.5 text-[11px] font-medium text-foreground/85"
                 data-hardware-accel-device=""
               >
-                {state.device_label}
+                {deviceLabel}
               </span>
               <span
                 className={cn(
@@ -214,6 +277,11 @@ export function HardwareAccelCard({
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {enabled ? t(m.hardwareAccelDescOn) : t(m.hardwareAccelDescOff)}
             </p>
+            {partialSync && !feedback ? (
+              <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
+                {t(m.hardwareAccelDriftHint)}
+              </p>
+            ) : null}
             {offline ? (
               <p className="mt-1 text-[11px] text-muted-foreground">
                 {t(m.hardwareAccelOfflineHint)}

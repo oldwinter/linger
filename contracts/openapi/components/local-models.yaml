@@ -1980,8 +1980,31 @@ components:
         updated_at:
           type: string
           maxLength: 64
+        daemon_synced:
+          type: boolean
         voice_use_gpu_synced:
           type: boolean
+        sync_state:
+          type: string
+          enum: [synced, partial, pending_reconnect]
+          x-enum-varnames:
+            [
+              LocalHardwareAccelSyncSynced,
+              LocalHardwareAccelSyncPartial,
+              LocalHardwareAccelSyncPendingReconnect,
+            ]
+        applies_to:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 32
+        excluded_engines:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 32
     LocalHardwareAccelUpdateRequest:
       description: Toggle local hardware acceleration on or off for a Local Computer.
       type: object

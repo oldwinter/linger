@@ -8,16 +8,23 @@ export const localModelsMultiAngleMessages = defineMessages(
     hardwareAccelTitle: "Hardware acceleration",
     hardwareAccelToggleAria: "Toggle hardware acceleration for local models",
     hardwareAccelDescOn:
-      "Prefer GPU and neural accelerators for faster local speech, vision, retrieval, and media inference.",
+      "Prefer GPU and neural accelerators for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes. Native Apple Silicon MLX media engines stay on Metal.",
     hardwareAccelDescOff:
-      "CPU-only mode is active to keep graphics and unified memory free for other apps.",
+      "CPU mode is active for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes to keep memory free. Native Apple Silicon MLX media engines continue using Metal.",
     hardwareAccelStatusActive: "Active · {backend}",
     hardwareAccelStatusCpuOnly: "CPU mode",
+    hardwareAccelStatusPartial: "Partial sync",
     hardwareAccelStatusUpdating: "Updating…",
     hardwareAccelSavedOn:
       "Hardware acceleration enabled and synced with voice settings.",
     hardwareAccelSavedOff:
-      "Switched to CPU-only mode and synced with voice settings.",
+      "Switched to CPU mode for speech and ONNX runtimes and synced with voice settings.",
+    hardwareAccelPartialVoiceUnsynced:
+      "Saved on this computer, but voice settings could not be synced yet. Try again to reconcile.",
+    hardwareAccelPartialDaemonPending:
+      "Saved to voice settings; this computer will sync automatically when it reconnects.",
+    hardwareAccelDriftHint:
+      "This computer and voice settings are currently out of sync. Toggle once to reconcile.",
     hardwareAccelSaveFailed:
       "Could not update hardware acceleration right now. Try again.",
     hardwareAccelOfflineHint:
@@ -29,6 +36,11 @@ export const localModelsMultiAngleMessages = defineMessages(
     backendLabelCuda: "CUDA",
     backendLabelDirectml: "DirectML",
     backendLabelCpu: "CPU",
+    deviceLabelAppleSilicon: "Apple Silicon · Metal / CoreML",
+    deviceLabelIntelMac: "macOS Intel · CoreML",
+    deviceLabelNvidiaDirectml: "NVIDIA CUDA / DirectML",
+    deviceLabelWindowsDirectml: "Windows DirectML",
+    deviceLabelNvidiaCuda: "NVIDIA CUDA",
     fallbackDeviceAppleSilicon: "Apple Silicon · Metal / CoreML",
     fallbackDeviceGpu: "GPU Acceleration",
     fallbackDeviceCpu: "CPU",
@@ -88,6 +100,15 @@ export const localModelsMultiAngleMessages = defineMessages(
     engineSupportedBadge: "Supported",
     engineUnsupportedBadge: "Unsupported on this host",
     enginePlatformsLabel: "Supported platforms: {platforms}",
+    engineDescOmlx:
+      "Apple Silicon MLX server for local embeddings, reranking, and chat.",
+    engineDescMflux:
+      "On-demand Apple Silicon MLX diffusion engine for local image generation and editing.",
+    engineDescMlxVideo:
+      "On-demand Apple Silicon MLX video engine for short-clip generation.",
+    unsupportedRequiresAppleSilicon:
+      "Requires Apple Silicon macOS (darwin/arm64).",
+    unsupportedPlatformsList: "Supported on {platforms}.",
     modelOriginRepoLabel: "Source: {repo}",
     modelMultiArtifactBadge: "{count} packages",
     multimodalEmptyConnect:

@@ -29,6 +29,7 @@ import {
   localTtsQueryOptions,
 } from "@/features/voice-settings/voice-tts-queries";
 import { VoiceTtsSection } from "@/features/voice-settings/voice-tts-section";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -434,6 +435,39 @@ export function useVoiceModelCounts({
   };
 }
 
+function localizedEngineDescription(
+  engine: LocalMultimodalEngineView,
+  t: Translate,
+): string | null {
+  switch (engine.id) {
+    case "omlx":
+      return t(m.engineDescOmlx);
+    case "mflux":
+      return t(m.engineDescMflux);
+    case "mlx-video":
+      return t(m.engineDescMlxVideo);
+    default:
+      return engine.description || null;
+  }
+}
+
+function localizedUnsupportedReason(
+  supportedPlatforms: readonly string[] | undefined,
+  rawReason: string | undefined,
+  t: Translate,
+): string | null {
+  const normalized = (supportedPlatforms ?? [])
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  if (normalized.length === 1 && normalized[0] === "darwin/arm64") {
+    return t(m.unsupportedRequiresAppleSilicon);
+  }
+  if (normalized.length > 0) {
+    return t(m.unsupportedPlatformsList, { platforms: normalized.join(", ") });
+  }
+  return rawReason || null;
+}
+
 function CrossPlatformEngineRow({
   canMutate,
   engine,
@@ -566,16 +600,28 @@ function CrossPlatformEngineRow({
         ) : null}
       </div>
 
-      {engine.description ? (
-        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-          {engine.description}
-        </p>
-      ) : null}
-      {!supported && engine.unsupported_reason ? (
-        <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
-          {engine.unsupported_reason}
-        </p>
-      ) : null}
+      {(() => {
+        const desc = localizedEngineDescription(engine, t);
+        return desc ? (
+          <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+            {desc}
+          </p>
+        ) : null;
+      })()}
+      {!supported
+        ? (() => {
+            const reason = localizedUnsupportedReason(
+              engine.supported_platforms,
+              engine.unsupported_reason,
+              t,
+            );
+            return reason ? (
+              <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
+                {reason}
+              </p>
+            ) : null;
+          })()
+        : null}
     </div>
   );
 }
@@ -711,11 +757,20 @@ function CrossPlatformModelRow({
         ) : null}
       </div>
 
-      {!supported && model.unsupported_reason ? (
-        <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
-          {model.unsupported_reason}
-        </p>
-      ) : null}
+      {!supported
+        ? (() => {
+            const reason = localizedUnsupportedReason(
+              model.supported_platforms,
+              model.unsupported_reason,
+              t,
+            );
+            return reason ? (
+              <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
+                {reason}
+              </p>
+            ) : null;
+          })()
+        : null}
     </li>
   );
 }

@@ -26,6 +26,9 @@ func TestHardwareAccelDefaultAndPersistenceRoundtrip(t *testing.T) {
 	if initial.DeviceLabel != "Apple Silicon · Metal / CoreML" {
 		t.Fatalf("unexpected device label: %q", initial.DeviceLabel)
 	}
+	if len(initial.AppliesTo) == 0 || len(initial.ExcludedEngines) != 2 {
+		t.Fatalf("expected explicit applies_to and apple silicon excluded_engines, got %+v", initial)
+	}
 
 	disabled, err := setHardwareAccelForHost(stateDir, false, "darwin", "arm64", func() bool { return false }, fixedNow)
 	if err != nil {
@@ -151,5 +154,34 @@ func TestHardwareAccelRejectsSymlinkWrite(t *testing.T) {
 	}
 	if _, err := SetHardwareAccel(stateDir, false); err == nil {
 		t.Fatal("expected symlink write refusal")
+	}
+}
+
+func TestHardwareAccelRejectsParentDirectorySymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	outsideDir := t.TempDir()
+	symlinkParent := filepath.Join(stateDir, hardwareAccelDirName)
+	if err := os.Symlink(outsideDir, symlinkParent); err != nil {
+		t.Fatalf("symlink parent: %v", err)
+	}
+	if _, err := SetHardwareAccel(stateDir, false); err == nil {
+		t.Fatal("expected parent directory symlink write refusal")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, hardwareAccelFileName)); !os.IsNotExist(err) {
+		t.Fatalf("expected nothing written outside stateDir, stat err=%v", err)
+	}
+
+	// Pre-populated file behind a parent symlink must also be ignored on read.
+	if err := os.WriteFile(filepath.Join(outsideDir, hardwareAccelFileName), []byte(`{"version":1,"enabled":false}`), 0o600); err != nil {
+		t.Fatalf("seed outside file: %v", err)
+	}
+	got := GetHardwareAccel(stateDir)
+	if !got.Enabled {
+		t.Fatalf("expected symlinked parent file to be ignored (default enabled=true), got %+v", got)
 	}
 }

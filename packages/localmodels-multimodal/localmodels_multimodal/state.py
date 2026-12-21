@@ -8,6 +8,7 @@ import os
 import platform
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -96,8 +97,54 @@ def utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def ensure_private_dir(path: Path) -> Path:
+def assert_no_symlink_in_tree(target: Path, trusted_root: Path) -> None:
+    """Verify neither trusted_root nor any path component down to target is a symlink,
+    and that the deepest existing ancestor resolves within trusted_root."""
+    root_abs = Path(os.path.abspath(str(trusted_root)))
+    target_abs = Path(os.path.abspath(str(target)))
+    try:
+        rel = target_abs.relative_to(root_abs)
+    except ValueError as exc:
+        raise ValueError(f"path {target} escapes trusted root {trusted_root}") from exc
+
+    try:
+        root_st = os.lstat(root_abs)
+        if stat.S_ISLNK(root_st.st_mode):
+            raise ValueError(f"refusing to use symlinked trusted root: {root_abs}")
+    except FileNotFoundError:
+        pass
+
+    cur = root_abs
+    deepest_existing: Optional[Path] = root_abs if root_abs.exists() else None
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"refusing to traverse symlink component: {cur}")
+        deepest_existing = cur
+
+    if deepest_existing is not None and root_abs.exists():
+        root_real = Path(os.path.realpath(str(root_abs)))
+        deepest_real = Path(os.path.realpath(str(deepest_existing)))
+        try:
+            deepest_real.relative_to(root_real)
+        except ValueError as exc:
+            raise ValueError(
+                f"resolved path {deepest_real} escapes trusted root {root_real}"
+            ) from exc
+
+
+def ensure_private_dir(path: Path, trusted_root: Optional[Path] = None) -> Path:
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
+    elif path.is_symlink():
+        raise ValueError(f"refusing to create directory through symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
     if os.name != "nt":
         try:
             os.chmod(path, PRIVATE_DIR_MODE)
@@ -119,6 +166,7 @@ def is_within(child: Path, root: Path) -> bool:
 def safe_rmtree(target: Path, allowed_root: Path) -> None:
     if not target.exists() and not target.is_symlink():
         return
+    assert_no_symlink_in_tree(target, allowed_root)
     if target.is_symlink():
         raise ValueError(f"refusing to delete symlinked path: {target}")
     if not is_within(target, allowed_root):
@@ -128,8 +176,45 @@ def safe_rmtree(target: Path, allowed_root: Path) -> None:
     shutil.rmtree(target)
 
 
-def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    ensure_private_dir(path.parent)
+def atomic_swap_directory(
+    staging_dir: Path,
+    final_dir: Path,
+    trusted_root: Path,
+    backup_name: str,
+) -> None:
+    """Two-phase transactional directory swap that preserves final_dir if activation fails."""
+    assert_no_symlink_in_tree(staging_dir, trusted_root)
+    assert_no_symlink_in_tree(final_dir, trusted_root)
+    backup_dir = final_dir.parent / backup_name
+    assert_no_symlink_in_tree(backup_dir, trusted_root)
+
+    had_existing = final_dir.exists()
+    if had_existing:
+        if backup_dir.exists() or backup_dir.is_symlink():
+            safe_rmtree(backup_dir, trusted_root)
+        os.replace(final_dir, backup_dir)
+    try:
+        os.replace(staging_dir, final_dir)
+    except Exception:
+        if had_existing and backup_dir.exists() and not final_dir.exists():
+            try:
+                os.replace(backup_dir, final_dir)
+            except OSError:
+                pass
+        raise
+    if had_existing and backup_dir.exists():
+        try:
+            safe_rmtree(backup_dir, trusted_root)
+        except (OSError, ValueError):
+            pass
+
+
+def atomic_write_json(path: Path, payload: Dict[str, Any], trusted_root: Optional[Path] = None) -> None:
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
+    elif path.is_symlink() or path.parent.is_symlink():
+        raise ValueError(f"refusing to write JSON through symlink: {path}")
+    ensure_private_dir(path.parent, trusted_root=trusted_root)
     data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -140,6 +225,8 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if trusted_root is not None:
+            assert_no_symlink_in_tree(path, trusted_root)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -149,7 +236,16 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
-def read_json_bounded(path: Path, max_bytes: int = MAX_STATE_FILE_BYTES) -> Optional[Dict[str, Any]]:
+def read_json_bounded(
+    path: Path,
+    max_bytes: int = MAX_STATE_FILE_BYTES,
+    trusted_root: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    if trusted_root is not None:
+        try:
+            assert_no_symlink_in_tree(path, trusted_root)
+        except ValueError:
+            return None
     try:
         st = path.lstat()
     except OSError:
@@ -302,7 +398,7 @@ def is_platform_supported(
 
 
 def read_hardware_accel_pref(paths: RuntimePaths) -> Dict[str, Any]:
-    record = read_json_bounded(paths.hardware_accel_file)
+    record = read_json_bounded(paths.hardware_accel_file, trusted_root=paths.state_dir)
     if isinstance(record, dict) and isinstance(record.get("enabled"), bool):
         return {
             "version": int(record.get("version") or 1),
@@ -322,7 +418,7 @@ def write_hardware_accel_pref(paths: RuntimePaths, enabled: bool) -> Dict[str, A
         "enabled": bool(enabled),
         "updated_at": utc_now_iso(),
     }
-    atomic_write_json(paths.hardware_accel_file, payload)
+    atomic_write_json(paths.hardware_accel_file, payload, trusted_root=paths.state_dir)
     return payload
 
 
@@ -374,19 +470,22 @@ def detect_hardware_accel(
         device_label = "CPU"
 
     enabled = bool(pref["enabled"])
+    excluded_engines = ["mflux", "mlx-video"] if (host_os == "darwin" and host_arch == "arm64") else []
     return {
         "enabled": enabled,
         "detected_backend": detected_backend,
         "effective_backend": detected_backend if enabled else "cpu",
         "available_providers": providers,
         "device_label": device_label,
+        "applies_to": ["voice_asr", "voice_tts", "onnx_extensions"],
+        "excluded_engines": excluded_engines,
         "updated_at": str(pref.get("updated_at") or ""),
     }
 
 
 def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Optional[Dict[str, Any]]:
     job_path = paths.job_file(target_type, target_id)
-    record = read_json_bounded(job_path)
+    record = read_json_bounded(job_path, trusted_root=paths.state_dir)
     if not record:
         return None
     status = record.get("status")
@@ -401,8 +500,8 @@ def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Op
             }
             record["updated_at"] = utc_now_iso()
             try:
-                atomic_write_json(job_path, record)
-            except OSError:
+                atomic_write_json(job_path, record, trusted_root=paths.state_dir)
+            except (OSError, ValueError):
                 pass
     return record
 
@@ -410,13 +509,15 @@ def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Op
 def write_job_record(paths: RuntimePaths, target_type: str, target_id: str, record: Dict[str, Any]) -> None:
     record = dict(record)
     record["updated_at"] = utc_now_iso()
-    atomic_write_json(paths.job_file(target_type, target_id), record)
+    atomic_write_json(paths.job_file(target_type, target_id), record, trusted_root=paths.state_dir)
 
 
 def clear_job_record(paths: RuntimePaths, target_type: str, target_id: str) -> None:
     try:
-        paths.job_file(target_type, target_id).unlink(missing_ok=True)
-    except OSError:
+        job_path = paths.job_file(target_type, target_id)
+        assert_no_symlink_in_tree(job_path, paths.state_dir)
+        job_path.unlink(missing_ok=True)
+    except (OSError, ValueError):
         pass
 
 
@@ -424,11 +525,13 @@ class TargetLock:
     """Non-blocking per-target file lock preventing concurrent mutations."""
 
     def __init__(self, paths: RuntimePaths, target_type: str, target_id: str) -> None:
+        self._state_dir = paths.state_dir
         self._path = paths.lock_file(target_type, target_id)
         self._fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        ensure_private_dir(self._path.parent)
+        ensure_private_dir(self._path.parent, trusted_root=self._state_dir)
+        assert_no_symlink_in_tree(self._path, self._state_dir)
         fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, PRIVATE_FILE_MODE)
         if fcntl is not None:
             try:

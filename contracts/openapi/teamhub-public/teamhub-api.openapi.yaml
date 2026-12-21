@@ -1521,7 +1521,8 @@ paths:
       summary: Enable or disable local hardware acceleration on an owned Local Computer.
       description: >-
         Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu
-        so speech, vision, retrieval, and media inference follow a single unified acceleration switch.
+        for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes. Native Apple Silicon MLX
+        media engines continue using Metal scheduling.
       requestBody:
         required: true
         content:
@@ -1543,6 +1544,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Forbidden'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
         '502':
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
