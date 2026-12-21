@@ -12,7 +12,7 @@ import {
   StopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import type { KeyboardEvent, ReactNode } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -75,6 +75,8 @@ import {
   liveCenterRoomChatPath,
   sidebarMessages as tm,
 } from "./live-center-ui";
+import { isExplicitJumpClick } from "./popover-lingerx/activity-popover-types";
+import { activityPopoverMessages as pm } from "./popover-lingerx/activity-popover.messages";
 import type { SnoozePresetId } from "./use-needs-you-inbox";
 
 export function roomChatHref(
@@ -218,14 +220,27 @@ export function LiveCenterFilterChip({
   );
 }
 
+function LiveCenterDraftBadge() {
+  const { t } = useTranslation();
+  return (
+    <span
+      className="inline-flex shrink-0 items-center rounded-full border border-border/80 bg-app-surface-soft px-1.5 py-px text-[10px] leading-3.5 font-medium text-foreground/80"
+      data-testid="live-center-row-draft"
+    >
+      {t(pm.draftBadge)}
+    </span>
+  );
+}
+
 /**
  * High-density cross-agent Work Item row mirroring Orca Bot Activity items.
- * Clicking the row opens the inline detail timeline inside Live Center without
- * switching the middle chat; jumping to the room is always an explicit action.
+ * Clicking the row opens the interactive popover beside Live Center without
+ * switching the middle chat; Cmd/Ctrl+Click or the hover link jumps directly.
  */
 export function LiveCenterWorkItemRow({
   currentActorId,
   entry,
+  hasDraft = false,
   locale,
   nowMs,
   onCloseItem,
@@ -238,10 +253,12 @@ export function LiveCenterWorkItemRow({
   onSnooze,
   pending,
   registerRef,
+  selected = false,
   tenantId,
 }: {
   currentActorId?: string;
   entry: LiveCenterWorkItemEntry;
+  hasDraft?: boolean;
   locale: string;
   nowMs: number;
   onCloseItem?: () => void;
@@ -254,6 +271,7 @@ export function LiveCenterWorkItemRow({
   onSnooze?: (preset?: AgentSidebarSnoozePreset, clear?: boolean) => void;
   pending?: boolean;
   registerRef?: (node: HTMLButtonElement | null) => void;
+  selected?: boolean;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -383,15 +401,41 @@ export function LiveCenterWorkItemRow({
     (!isClosed && Boolean(onCloseItem)) ||
     Boolean(roomId && onJumpToRoom);
 
+  const targetMessageId =
+    roomId && primaryDecision && primaryDecision.room_id === roomId
+      ? primaryDecision.message_id
+      : roomId && roomId === item.origin_room_id
+        ? item.origin_message_id
+        : undefined;
+
+  const handleRowClick = (event: MouseEvent<HTMLButtonElement>) => {
+    if (isExplicitJumpClick(event) && roomId && onJumpToRoom) {
+      event.preventDefault();
+      onJumpToRoom(roomId, targetMessageId);
+      return;
+    }
+    onOpen();
+  };
+
+  const handleRowAuxClick = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.button === 1 && roomId && onJumpToRoom) {
+      event.preventDefault();
+      onJumpToRoom(roomId, targetMessageId);
+    }
+  };
+
   return (
     <div
       className={cn(
         "group/item relative flex flex-col gap-1.5 rounded-lg px-2 py-1.5 transition-colors",
         primaryDecision &&
           "border border-border/80 bg-card/85 px-2.5 py-2 hover:border-border-hover",
-        "hover:bg-accent focus-within:bg-accent has-[[aria-expanded=true]]:bg-accent",
+        selected
+          ? "bg-accent ring-1 ring-inset ring-border-hover"
+          : "hover:bg-accent focus-within:bg-accent has-[[aria-expanded=true]]:bg-accent",
       )}
       data-item-number={item.number}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-work-item-${item.id}`}
       role="listitem"
     >
@@ -410,7 +454,8 @@ export function LiveCenterWorkItemRow({
             title: item.title,
           })}
           className="flex min-w-0 flex-1 flex-col gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          onClick={onOpen}
+          onAuxClick={handleRowAuxClick}
+          onClick={handleRowClick}
           onKeyDown={onKeyDown}
           ref={registerRef}
           title={item.title}
@@ -427,6 +472,7 @@ export function LiveCenterWorkItemRow({
             >
               {item.title}
             </span>
+            {hasDraft ? <LiveCenterDraftBadge /> : null}
             <span
               className={cn(
                 "shrink-0 text-[11px] tabular-nums text-muted-foreground/80",
@@ -710,26 +756,32 @@ export function LiveCenterWorkItemRow({
 export function LiveCenterDecisionCard({
   currentActorId,
   decision,
+  hasDraft = false,
   locale,
   onDecisionSubmitted,
   onInspect,
+  onJumpToRoom,
   onNavigate,
   onSnooze,
   onUnsnooze,
   pending,
   roomsById,
+  selected = false,
   tenantId,
 }: {
   currentActorId?: string;
   decision: TeamHubNeedsYouDecisionItem;
+  hasDraft?: boolean;
   locale: string;
   onDecisionSubmitted?: () => void;
   onInspect: () => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onNavigate: () => void;
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
   onUnsnooze?: () => Promise<void>;
   pending?: boolean;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
+  selected?: boolean;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -738,14 +790,37 @@ export function LiveCenterDecisionCard({
 
   return (
     <div
-      className="flex flex-col gap-2 rounded-xl border border-border/85 bg-card p-2.5 transition-colors hover:border-border-hover"
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
+        selected
+          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
+          : "border-border/85 hover:border-border-hover",
+      )}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-decision-${decision.decision_id}`}
       role="listitem"
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <button
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          onClick={onInspect}
+          onAuxClick={(event) => {
+            if (event.button === 1 && decision.room_id && onJumpToRoom) {
+              event.preventDefault();
+              onJumpToRoom(decision.room_id, decision.message_id);
+            }
+          }}
+          onClick={(event) => {
+            if (
+              isExplicitJumpClick(event) &&
+              decision.room_id &&
+              onJumpToRoom
+            ) {
+              event.preventDefault();
+              onJumpToRoom(decision.room_id, decision.message_id);
+              return;
+            }
+            onInspect();
+          }}
           title={decision.card?.title || decision.room_name}
           type="button"
         >
@@ -761,6 +836,7 @@ export function LiveCenterDecisionCard({
           <span className="truncate text-xs font-semibold text-foreground">
             {decision.room_name || requester?.display_name || ""}
           </span>
+          {hasDraft ? <LiveCenterDraftBadge /> : null}
           {decision.snoozed && decision.snoozed_until ? (
             <StatusPill tone="neutral">
               {t(m.snoozedUntil, {
@@ -814,20 +890,28 @@ export function LiveCenterDecisionCard({
  * inspection, one-click Stop, and explicit Open chat link.
  */
 export function LiveCenterRunningTaskRow({
+  hasDraft = false,
   now,
   onInspectWorkItem,
+  onJumpToRoom,
   onNavigate,
+  onSelectTask,
   onStop,
   originRoomName,
+  selected = false,
   stopping,
   task,
   tenantId,
 }: {
+  hasDraft?: boolean;
   now: number;
   onInspectWorkItem?: (workItemId: string) => void;
+  onJumpToRoom?: (roomId: string) => void;
   onNavigate: () => void;
+  onSelectTask?: (task: TenantRunningTask) => void;
   onStop?: () => Promise<void> | void;
   originRoomName?: string;
+  selected?: boolean;
   stopping?: boolean;
   task: TenantRunningTask;
   tenantId: string;
@@ -835,11 +919,32 @@ export function LiveCenterRunningTaskRow({
   const { t } = useTranslation();
   const elapsed = formatTaskElapsed(task.started_at, now);
   const waitingApproval = task.status === "waiting_for_approval";
-  const canInspect = Boolean(task.work_item_id && onInspectWorkItem);
+  const canInspect = Boolean(
+    onSelectTask || (task.work_item_id && onInspectWorkItem),
+  );
+
+  const openTaskPopover = (event?: MouseEvent<HTMLButtonElement>) => {
+    if (event && isExplicitJumpClick(event) && onJumpToRoom) {
+      event.preventDefault();
+      onJumpToRoom(task.origin_room_id);
+      return;
+    }
+    if (onSelectTask) {
+      onSelectTask(task);
+    } else if (task.work_item_id && onInspectWorkItem) {
+      onInspectWorkItem(task.work_item_id);
+    }
+  };
 
   return (
     <div
-      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border p-2.5 transition-colors",
+        selected
+          ? "border-border-hover bg-accent/65 ring-1 ring-inset ring-border-hover"
+          : "border-border/80 bg-app-surface-soft/50 hover:border-border-hover",
+      )}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-running-task-${task.task_id}`}
       role="listitem"
     >
@@ -856,7 +961,13 @@ export function LiveCenterRunningTaskRow({
             {canInspect ? (
               <button
                 className="min-w-0 truncate text-left text-[13px] leading-5 font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                onClick={() => onInspectWorkItem?.(task.work_item_id)}
+                onAuxClick={(event) => {
+                  if (event.button === 1 && onJumpToRoom) {
+                    event.preventDefault();
+                    onJumpToRoom(task.origin_room_id);
+                  }
+                }}
+                onClick={openTaskPopover}
                 type="button"
               >
                 {task.title}
@@ -866,6 +977,7 @@ export function LiveCenterRunningTaskRow({
                 {task.title}
               </span>
             )}
+            {hasDraft ? <LiveCenterDraftBadge /> : null}
             <StatusPill tone={waitingApproval ? "warning" : "success"}>
               {waitingApproval
                 ? t(m.waitingForApprovalBadge)
@@ -914,7 +1026,7 @@ export function LiveCenterRunningTaskRow({
           {canInspect ? (
             <button
               className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground`}
-              onClick={() => onInspectWorkItem?.(task.work_item_id)}
+              onClick={() => openTaskPopover()}
               type="button"
             >
               <span>{t(m.openTaskDetails)}</span>
@@ -942,17 +1054,25 @@ export function LiveCenterRunningTaskRow({
  */
 export function LiveCenterActiveRoomRow({
   entry,
+  hasDraft,
   now,
+  onJumpToRoom,
   onNavigate,
+  onSelectRoom,
   onStopRoom,
+  selectedTargetKey,
   sinceByRoomId,
   stoppingRoomIds,
   tenantId,
 }: {
   entry: ActiveRoomEntry;
+  hasDraft?: (key: string) => boolean;
   now: number;
+  onJumpToRoom?: (roomId: string) => void;
   onNavigate: () => void;
+  onSelectRoom?: (roomId: string, threadId?: string) => void;
   onStopRoom?: (roomId: string) => void;
+  selectedTargetKey?: string | null;
   sinceByRoomId: Readonly<Record<string, number>>;
   stoppingRoomIds: ReadonlySet<string>;
   tenantId: string;
@@ -967,36 +1087,73 @@ export function LiveCenterActiveRoomRow({
     ? markdownPlainText(room.latest_message.raw_message)
     : t(m.noLatestMessage);
   const stopping = stoppingRoomIds.has(room.id);
+  const roomKey = `active_room:${room.id}`;
+  const selected = selectedTargetKey === roomKey;
+  const roomHasDraft = Boolean(hasDraft?.(roomKey));
+
+  const mainContent = (
+    <div className="flex min-w-0 items-start gap-2">
+      <DrawerRoomAvatar room={room} />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+            {name}
+          </span>
+          {roomHasDraft ? <LiveCenterDraftBadge /> : null}
+          {room.kind === "thread" ? (
+            <StatusPill tone="neutral">{t(m.threadBadge)}</StatusPill>
+          ) : null}
+          <StatusPill tone="info">
+            {roomRunning
+              ? duration
+                ? t(m.workingFor, { duration: duration.short })
+                : t(m.workingNow)
+              : t(m.threadActiveBadge)}
+          </StatusPill>
+        </div>
+        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+          {preview}
+        </p>
+      </div>
+    </div>
+  );
 
   return (
     <div
-      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-app-surface-soft/50 p-2.5 transition-colors hover:border-border-hover"
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border p-2.5 transition-colors",
+        selected
+          ? "border-border-hover bg-accent/65 ring-1 ring-inset ring-border-hover"
+          : "border-border/80 bg-app-surface-soft/50 hover:border-border-hover",
+      )}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-active-room-${room.id}`}
       role="listitem"
     >
-      <div className="flex items-start gap-2">
-        <DrawerRoomAvatar room={room} />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate text-[13px] leading-5 font-medium text-foreground">
-              {name}
-            </span>
-            {room.kind === "thread" ? (
-              <StatusPill tone="neutral">{t(m.threadBadge)}</StatusPill>
-            ) : null}
-            <StatusPill tone="info">
-              {roomRunning
-                ? duration
-                  ? t(m.workingFor, { duration: duration.short })
-                  : t(m.workingNow)
-                : t(m.threadActiveBadge)}
-            </StatusPill>
-          </div>
-          <p className="mt-0.5 truncate text-xs text-muted-foreground">
-            {preview}
-          </p>
-        </div>
-      </div>
+      {onSelectRoom ? (
+        <button
+          className="w-full min-w-0 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onAuxClick={(event) => {
+            if (event.button === 1 && onJumpToRoom) {
+              event.preventDefault();
+              onJumpToRoom(room.id);
+            }
+          }}
+          onClick={(event) => {
+            if (isExplicitJumpClick(event) && onJumpToRoom) {
+              event.preventDefault();
+              onJumpToRoom(room.id);
+              return;
+            }
+            onSelectRoom(room.id);
+          }}
+          type="button"
+        >
+          {mainContent}
+        </button>
+      ) : (
+        mainContent
+      )}
 
       <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 pt-1.5">
         {roomRunning && onStopRoom ? (
@@ -1034,20 +1191,49 @@ export function LiveCenterActiveRoomRow({
             const threadStopping = stoppingRoomIds.has(thread.id);
             return (
               <li
-                className="flex items-center justify-between gap-2 rounded-lg bg-card/65 px-2 py-1.5"
+                className={cn(
+                  "flex items-center justify-between gap-2 rounded-lg px-2 py-1.5",
+                  selectedTargetKey === `active_room:${thread.id}`
+                    ? "bg-accent ring-1 ring-inset ring-border-hover"
+                    : "bg-card/65",
+                )}
                 key={thread.id}
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {threadName}
-                    </span>
-                    <StatusPill tone="info">
-                      {threadDuration
-                        ? t(m.workingFor, { duration: threadDuration.short })
-                        : t(m.workingNow)}
-                    </StatusPill>
-                  </div>
+                  {onSelectRoom ? (
+                    <button
+                      className="flex min-w-0 flex-wrap items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={(event) => {
+                        if (isExplicitJumpClick(event) && onJumpToRoom) {
+                          event.preventDefault();
+                          onJumpToRoom(thread.id);
+                          return;
+                        }
+                        onSelectRoom(room.id, thread.id);
+                      }}
+                      type="button"
+                    >
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {threadName}
+                      </span>
+                      <StatusPill tone="info">
+                        {threadDuration
+                          ? t(m.workingFor, { duration: threadDuration.short })
+                          : t(m.workingNow)}
+                      </StatusPill>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {threadName}
+                      </span>
+                      <StatusPill tone="info">
+                        {threadDuration
+                          ? t(m.workingFor, { duration: threadDuration.short })
+                          : t(m.workingNow)}
+                      </StatusPill>
+                    </div>
+                  )}
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   {onStopRoom ? (
@@ -1096,25 +1282,33 @@ export function LiveCenterAttentionRoomRow({
   dismissingAllFailed = false,
   dismissingRunIds = EMPTY_DISMISSING_RUN_IDS,
   entry,
+  hasDraft,
   markingReadRoomIds,
   onDismissFailedRun,
+  onJumpToRoom,
   onMarkRead,
   onNavigate,
   onOpenFailedRunLogs,
+  onSelectAttention,
+  selectedTargetKey,
   tenantId,
 }: {
   canMarkRead: (room: TeamHubRoomListItem) => boolean;
   dismissingAllFailed?: boolean;
   dismissingRunIds?: ReadonlySet<string>;
   entry: AttentionRoomEntry;
+  hasDraft?: (key: string) => boolean;
   markingReadRoomIds: ReadonlySet<string>;
   onDismissFailedRun?: (runId: string) => void;
+  onJumpToRoom?: (roomId: string) => void;
   onMarkRead: (room: TeamHubRoomListItem) => void;
   onNavigate: () => void;
   onOpenFailedRunLogs: (
     failedRun: TenantFailedRoomRun,
     targetHref?: string,
   ) => void;
+  onSelectAttention?: (roomId: string, threadId?: string) => void;
+  selectedTargetKey?: string | null;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -1126,29 +1320,72 @@ export function LiveCenterAttentionRoomRow({
   const dismissing =
     dismissingAllFailed ||
     Boolean(dismissRunId && dismissingRunIds.has(dismissRunId));
+  const attentionKey = `attention_room:${room.id}`;
+  const selected = selectedTargetKey === attentionKey;
+  const attentionHasDraft = Boolean(hasDraft?.(attentionKey));
 
   return (
     <div
-      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
+        selected
+          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
+          : "border-border/80 hover:border-border-hover",
+      )}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-attention-room-${room.id}`}
       role="listitem"
     >
       <div className="flex items-start gap-2">
         <DrawerRoomAvatar room={room} />
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="truncate text-[13px] leading-5 font-medium text-foreground">
-              {name}
-            </span>
-            {failed ? (
-              <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
-            ) : null}
-            {mentions > 0 ? (
-              <StatusPill tone="warning">
-                {t(m.unreadMentions, { count: mentions })}
-              </StatusPill>
-            ) : null}
-          </div>
+          {onSelectAttention ? (
+            <button
+              className="flex w-full min-w-0 flex-wrap items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              onAuxClick={(event) => {
+                if (event.button === 1 && onJumpToRoom) {
+                  event.preventDefault();
+                  onJumpToRoom(room.id);
+                }
+              }}
+              onClick={(event) => {
+                if (isExplicitJumpClick(event) && onJumpToRoom) {
+                  event.preventDefault();
+                  onJumpToRoom(room.id);
+                  return;
+                }
+                onSelectAttention(room.id);
+              }}
+              type="button"
+            >
+              <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+                {name}
+              </span>
+              {attentionHasDraft ? <LiveCenterDraftBadge /> : null}
+              {failed ? (
+                <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+              ) : null}
+              {mentions > 0 ? (
+                <StatusPill tone="warning">
+                  {t(m.unreadMentions, { count: mentions })}
+                </StatusPill>
+              ) : null}
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+                {name}
+              </span>
+              {failed ? (
+                <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+              ) : null}
+              {mentions > 0 ? (
+                <StatusPill tone="warning">
+                  {t(m.unreadMentions, { count: mentions })}
+                </StatusPill>
+              ) : null}
+            </div>
+          )}
           {failedRun ? (
             <div className="mt-1.5">
               <RuntimeFailureDiagnosticsDetails
@@ -1239,19 +1476,46 @@ export function LiveCenterAttentionRoomRow({
                 key={child.room.id}
               >
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1">
-                    <span className="truncate text-xs font-medium text-foreground">
-                      {childName}
-                    </span>
-                    {child.failed ? (
-                      <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
-                    ) : null}
-                    {child.mentions > 0 ? (
-                      <StatusPill tone="warning">
-                        {t(m.unreadMentions, { count: child.mentions })}
-                      </StatusPill>
-                    ) : null}
-                  </div>
+                  {onSelectAttention ? (
+                    <button
+                      className="flex min-w-0 flex-wrap items-center gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={(event) => {
+                        if (isExplicitJumpClick(event) && onJumpToRoom) {
+                          event.preventDefault();
+                          onJumpToRoom(child.room.id);
+                          return;
+                        }
+                        onSelectAttention(room.id, child.room.id);
+                      }}
+                      type="button"
+                    >
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {childName}
+                      </span>
+                      {child.failed ? (
+                        <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+                      ) : null}
+                      {child.mentions > 0 ? (
+                        <StatusPill tone="warning">
+                          {t(m.unreadMentions, { count: child.mentions })}
+                        </StatusPill>
+                      ) : null}
+                    </button>
+                  ) : (
+                    <div className="flex min-w-0 flex-wrap items-center gap-1">
+                      <span className="truncate text-xs font-medium text-foreground">
+                        {childName}
+                      </span>
+                      {child.failed ? (
+                        <StatusPill tone="danger">{t(m.runFailed)}</StatusPill>
+                      ) : null}
+                      {child.mentions > 0 ? (
+                        <StatusPill tone="warning">
+                          {t(m.unreadMentions, { count: child.mentions })}
+                        </StatusPill>
+                      ) : null}
+                    </div>
+                  )}
                   <div className="flex shrink-0 flex-wrap items-center gap-1">
                     {childDismissRunId && onDismissFailedRun ? (
                       <button
@@ -1651,22 +1915,28 @@ function trackingKindLabel(
  * Due tracking follow-up row from the Needs You inbox.
  */
 export function LiveCenterDueTrackingRow({
+  hasDraft = false,
   item,
   locale,
   onNavigate,
+  onSelectTracking,
   onSnooze,
   onUnsnooze,
   pending,
   roomsById,
+  selected = false,
   tenantId,
 }: {
+  hasDraft?: boolean;
   item: TeamHubNeedsYouTrackingItem;
   locale: string;
   onNavigate?: () => void;
+  onSelectTracking?: (item: TeamHubNeedsYouTrackingItem) => void;
   onSnooze?: (preset: SnoozePresetId) => Promise<void>;
   onUnsnooze?: () => Promise<void>;
   pending?: boolean;
   roomsById?: ReadonlyMap<string, TeamHubRoomListItem>;
+  selected?: boolean;
   tenantId?: string;
 }) {
   const { t } = useTranslation();
@@ -1686,47 +1956,68 @@ export function LiveCenterDueTrackingRow({
     "min-w-0 max-w-44",
   );
 
+  const trackingBody = (
+    <>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Icon
+          className={cn(
+            "shrink-0",
+            item.overdue && !item.snoozed
+              ? "text-app-danger"
+              : "text-app-warning",
+          )}
+          icon={AlertCircleIcon}
+          size={13}
+        />
+        <StatusPill tone="neutral">
+          {trackingKindLabel(item.kind, t)}
+        </StatusPill>
+        {hasDraft ? <LiveCenterDraftBadge /> : null}
+        {item.overdue && !item.snoozed ? (
+          <StatusPill tone="danger">{t(m.trackingOverdueBadge)}</StatusPill>
+        ) : null}
+        {item.snoozed && item.snoozed_until ? (
+          <StatusPill tone="neutral">
+            {t(m.snoozedUntil, {
+              time: formatDateTime(item.snoozed_until, undefined, locale),
+            })}
+          </StatusPill>
+        ) : null}
+      </div>
+      <p className="mt-1 line-clamp-2 min-w-0 text-[13px] leading-5 font-medium text-foreground [overflow-wrap:anywhere]">
+        {item.content}
+      </p>
+      {dueLabel ? (
+        <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
+          {dueLabel}
+        </p>
+      ) : null}
+    </>
+  );
+
   return (
     <div
-      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
+      className={cn(
+        "flex flex-col gap-2 rounded-xl border bg-card p-2.5 transition-colors",
+        selected
+          ? "border-border-hover bg-accent/55 ring-1 ring-inset ring-border-hover"
+          : "border-border/80 hover:border-border-hover",
+      )}
+      data-popover-selected={selected ? "true" : undefined}
       data-testid={`live-center-tracking-${item.id}`}
       role="listitem"
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Icon
-            className={cn(
-              "shrink-0",
-              item.overdue && !item.snoozed
-                ? "text-app-danger"
-                : "text-app-warning",
-            )}
-            icon={AlertCircleIcon}
-            size={13}
-          />
-          <StatusPill tone="neutral">
-            {trackingKindLabel(item.kind, t)}
-          </StatusPill>
-          {item.overdue && !item.snoozed ? (
-            <StatusPill tone="danger">{t(m.trackingOverdueBadge)}</StatusPill>
-          ) : null}
-          {item.snoozed && item.snoozed_until ? (
-            <StatusPill tone="neutral">
-              {t(m.snoozedUntil, {
-                time: formatDateTime(item.snoozed_until, undefined, locale),
-              })}
-            </StatusPill>
-          ) : null}
-        </div>
-        <p className="mt-1 line-clamp-2 min-w-0 text-[13px] leading-5 font-medium text-foreground [overflow-wrap:anywhere]">
-          {item.content}
-        </p>
-        {dueLabel ? (
-          <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
-            {dueLabel}
-          </p>
-        ) : null}
-      </div>
+      {onSelectTracking ? (
+        <button
+          className="min-w-0 flex-1 rounded-md text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={() => onSelectTracking(item)}
+          type="button"
+        >
+          {trackingBody}
+        </button>
+      ) : (
+        <div className="min-w-0 flex-1">{trackingBody}</div>
+      )}
 
       {onSnooze || onUnsnooze || sourceLink ? (
         <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/60 pt-2">

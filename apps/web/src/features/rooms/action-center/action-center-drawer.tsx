@@ -85,6 +85,9 @@ function isVisiblePopupElement(element: HTMLElement): boolean {
 }
 
 function hasOpenNestedDismissible(dialog: HTMLElement | null): boolean {
+  if (document.querySelector('[data-activity-popover-open="true"]')) {
+    return true;
+  }
   if (getOpenModalDialogs().some((modal) => modal !== dialog)) return true;
   if (dialog?.querySelector('[data-snooze-preset-open="true"]')) return true;
   if (dialog?.querySelector('[data-testid="live-center-filter-popover"]')) {

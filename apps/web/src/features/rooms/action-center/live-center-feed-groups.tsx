@@ -6,6 +6,7 @@ import { Icon } from "@/components/ui/icon";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubNeedsYouHerdrTerminalItem,
+  TeamHubNeedsYouTrackingItem,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import type { Message } from "@/i18n/messages";
@@ -58,43 +59,53 @@ export function LiveCenterNeedsYouGroup({
   collapsed,
   currentActorId,
   desktopComputerId,
+  hasDraft,
   hideHeader = false,
   inbox,
   locale,
   model,
   onExplicitJump,
   onInspectDecision,
+  onJumpToRoom,
   onOpenFailedRunLogs,
   onOpenRoomTerminals,
   onOpenTerminal,
+  onSelectAttention,
+  onSelectTracking,
   onToggleCollapse,
   queryClient,
   renderWorkItemRow,
   roomsById,
   runtime,
+  selectedTargetKey,
   tenantId,
 }: {
   actions: LiveCenterActions;
   collapsed: boolean;
   currentActorId?: string;
   desktopComputerId?: string;
+  hasDraft?: (key: string) => boolean;
   hideHeader?: boolean;
   inbox: NeedsYouInboxController;
   locale: string;
   model: LiveCenterModel;
   onExplicitJump: () => void;
   onInspectDecision: (decisionId: string) => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onOpenFailedRunLogs: (
     failedRun: TenantFailedRoomRun,
     targetHref?: string,
   ) => void;
   onOpenRoomTerminals: (roomId: string) => void;
   onOpenTerminal: (terminal: TeamHubNeedsYouHerdrTerminalItem) => void;
+  onSelectAttention?: (roomId: string, threadId?: string) => void;
+  onSelectTracking?: (item: TeamHubNeedsYouTrackingItem) => void;
   onToggleCollapse: () => void;
   queryClient?: QueryClient | null;
   renderWorkItemRow: (entry: LiveCenterWorkItemEntry) => ReactNode;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
   runtime: TeamHubRuntime | null;
+  selectedTargetKey?: string | null;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -133,10 +144,12 @@ export function LiveCenterNeedsYouGroup({
             <LiveCenterDecisionCard
               currentActorId={currentActorId}
               decision={decision}
+              hasDraft={Boolean(hasDraft?.(`decision:${decision.decision_id}`))}
               key={`decision:${decision.decision_id}`}
               locale={locale}
               onDecisionSubmitted={actions.handleDecisionSubmitted}
               onInspect={() => onInspectDecision(decision.decision_id)}
+              onJumpToRoom={onJumpToRoom}
               onNavigate={onExplicitJump}
               onSnooze={
                 inbox.isAvailable
@@ -147,6 +160,9 @@ export function LiveCenterNeedsYouGroup({
                 `snooze:decision:${decision.decision_id}`,
               )}
               roomsById={roomsById}
+              selected={
+                selectedTargetKey === `decision:${decision.decision_id}`
+              }
               tenantId={tenantId}
             />
           ))}
@@ -199,10 +215,12 @@ export function LiveCenterNeedsYouGroup({
           ) : null}
           {model.dueTrackingItems.map((item) => (
             <LiveCenterDueTrackingRow
+              hasDraft={Boolean(hasDraft?.(`tracking:${item.id}`))}
               item={item}
               key={`tracking:${item.id}`}
               locale={locale}
               onNavigate={onExplicitJump}
+              onSelectTracking={onSelectTracking}
               onSnooze={
                 inbox.isAvailable
                   ? actions.handleSnooze("tracking_item", item.id)
@@ -210,6 +228,7 @@ export function LiveCenterNeedsYouGroup({
               }
               pending={inbox.pendingKeys.has(`snooze:tracking_item:${item.id}`)}
               roomsById={roomsById}
+              selected={selectedTargetKey === `tracking:${item.id}`}
               tenantId={tenantId}
             />
           ))}
@@ -260,6 +279,7 @@ export function LiveCenterNeedsYouGroup({
                   dismissingAllFailed={actions.dismissingAllFailed}
                   dismissingRunIds={actions.dismissingRunIds}
                   entry={entry}
+                  hasDraft={hasDraft}
                   key={`attention:${entry.room.id}`}
                   markingReadRoomIds={actions.markingReadRoomIds}
                   onDismissFailedRun={
@@ -267,9 +287,12 @@ export function LiveCenterNeedsYouGroup({
                       ? (runId) => void actions.handleDismissFailedRun(runId)
                       : undefined
                   }
+                  onJumpToRoom={onJumpToRoom}
                   onMarkRead={(room) => void actions.handleMarkRoomRead(room)}
                   onNavigate={onExplicitJump}
                   onOpenFailedRunLogs={onOpenFailedRunLogs}
+                  onSelectAttention={onSelectAttention}
+                  selectedTargetKey={selectedTargetKey}
                   tenantId={tenantId}
                 />
               ))}
@@ -284,24 +307,32 @@ export function LiveCenterNeedsYouGroup({
 export function LiveCenterSnoozedExtrasGroup({
   actions,
   currentActorId,
+  hasDraft,
   inbox,
   locale,
   model,
   onExplicitJump,
   onInspectDecision,
+  onJumpToRoom,
   onOpenRoomTerminals,
+  onSelectTracking,
   roomsById,
+  selectedTargetKey,
   tenantId,
 }: {
   actions: LiveCenterActions;
   currentActorId?: string;
+  hasDraft?: (key: string) => boolean;
   inbox: NeedsYouInboxController;
   locale: string;
   model: LiveCenterModel;
   onExplicitJump: () => void;
   onInspectDecision: (decisionId: string) => void;
+  onJumpToRoom?: (roomId: string, messageId?: string) => void;
   onOpenRoomTerminals: (roomId: string) => void;
+  onSelectTracking?: (item: TeamHubNeedsYouTrackingItem) => void;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
+  selectedTargetKey?: string | null;
   tenantId: string;
 }) {
   const { t } = useTranslation();
@@ -333,10 +364,12 @@ export function LiveCenterSnoozedExtrasGroup({
           <LiveCenterDecisionCard
             currentActorId={currentActorId}
             decision={decision}
+            hasDraft={Boolean(hasDraft?.(`decision:${decision.decision_id}`))}
             key={`snoozed-decision:${decision.decision_id}`}
             locale={locale}
             onDecisionSubmitted={actions.handleDecisionSubmitted}
             onInspect={() => onInspectDecision(decision.decision_id)}
+            onJumpToRoom={onJumpToRoom}
             onNavigate={onExplicitJump}
             onUnsnooze={
               inbox.isAvailable
@@ -347,6 +380,7 @@ export function LiveCenterSnoozedExtrasGroup({
               `unsnooze:decision:${decision.decision_id}`,
             )}
             roomsById={roomsById}
+            selected={selectedTargetKey === `decision:${decision.decision_id}`}
             tenantId={tenantId}
           />
         ))}
@@ -388,10 +422,12 @@ export function LiveCenterSnoozedExtrasGroup({
         ) : null}
         {model.snoozedTrackingItems.map((item) => (
           <LiveCenterDueTrackingRow
+            hasDraft={Boolean(hasDraft?.(`tracking:${item.id}`))}
             item={item}
             key={`snoozed-tracking:${item.id}`}
             locale={locale}
             onNavigate={onExplicitJump}
+            onSelectTracking={onSelectTracking}
             onUnsnooze={
               inbox.isAvailable
                 ? actions.handleUnsnooze("tracking_item", item.id)
@@ -399,6 +435,7 @@ export function LiveCenterSnoozedExtrasGroup({
             }
             pending={inbox.pendingKeys.has(`unsnooze:tracking_item:${item.id}`)}
             roomsById={roomsById}
+            selected={selectedTargetKey === `tracking:${item.id}`}
             tenantId={tenantId}
           />
         ))}
@@ -410,16 +447,21 @@ export function LiveCenterSnoozedExtrasGroup({
 export function LiveCenterInProgressGroup({
   canFetch,
   collapsed,
+  hasDraft,
   hideHeader = false,
   model,
   now,
   onExplicitJump,
   onInspectWorkItem,
+  onJumpToRoom,
+  onSelectActiveRoom,
+  onSelectRunningTask,
   onStopBackgroundTask,
   onStopRoomRuns,
   onToggleCollapse,
   renderWorkItemRow,
   roomsById,
+  selectedTargetKey,
   sinceByRoomId,
   stoppingRoomIds,
   stoppingTaskIds,
@@ -427,16 +469,21 @@ export function LiveCenterInProgressGroup({
 }: {
   canFetch: boolean;
   collapsed: boolean;
+  hasDraft?: (key: string) => boolean;
   hideHeader?: boolean;
   model: LiveCenterModel;
   now: number;
   onExplicitJump: () => void;
   onInspectWorkItem: (workItemId: string) => void;
+  onJumpToRoom?: (roomId: string) => void;
+  onSelectActiveRoom?: (roomId: string, threadId?: string) => void;
+  onSelectRunningTask?: (task: TenantRunningTask) => void;
   onStopBackgroundTask?: (task: TenantRunningTask) => Promise<void>;
   onStopRoomRuns?: (roomId: string) => void;
   onToggleCollapse: () => void;
   renderWorkItemRow: (entry: LiveCenterWorkItemEntry) => ReactNode;
   roomsById: ReadonlyMap<string, TeamHubRoomListItem>;
+  selectedTargetKey?: string | null;
   sinceByRoomId: Readonly<Record<string, number>>;
   stoppingRoomIds: ReadonlySet<string>;
   stoppingTaskIds: ReadonlySet<string>;
@@ -487,12 +534,16 @@ export function LiveCenterInProgressGroup({
         >
           {runningTasks.map((task) => {
             const originRoom = roomsById.get(task.origin_room_id);
+            const taskKey = `running_task:${task.task_id}`;
             return (
               <LiveCenterRunningTaskRow
+                hasDraft={Boolean(hasDraft?.(taskKey))}
                 key={task.task_id}
                 now={now}
                 onInspectWorkItem={canFetch ? onInspectWorkItem : undefined}
+                onJumpToRoom={onJumpToRoom}
                 onNavigate={onExplicitJump}
+                onSelectTask={onSelectRunningTask}
                 onStop={
                   onStopBackgroundTask
                     ? () => onStopBackgroundTask(task)
@@ -501,6 +552,7 @@ export function LiveCenterInProgressGroup({
                 originRoomName={
                   originRoom ? roomDisplayName(originRoom) : undefined
                 }
+                selected={selectedTargetKey === taskKey}
                 stopping={stoppingTaskIds.has(task.task_id)}
                 task={task}
                 tenantId={tenantId}
@@ -510,10 +562,14 @@ export function LiveCenterInProgressGroup({
           {model.activeRoomRuns.map((entry) => (
             <LiveCenterActiveRoomRow
               entry={entry}
+              hasDraft={hasDraft}
               key={`room-run:${entry.room.id}`}
               now={now}
+              onJumpToRoom={onJumpToRoom}
               onNavigate={onExplicitJump}
+              onSelectRoom={onSelectActiveRoom}
               onStopRoom={onStopRoomRuns}
+              selectedTargetKey={selectedTargetKey}
               sinceByRoomId={sinceByRoomId}
               stoppingRoomIds={stoppingRoomIds}
               tenantId={tenantId}
