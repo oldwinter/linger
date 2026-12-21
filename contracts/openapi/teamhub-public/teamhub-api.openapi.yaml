@@ -3453,6 +3453,15 @@ paths:
       description: >-
         Authorizes the committed Message through ordinary Room membership, resolves its source
         Runtime run, and returns only records linked to that run by Activity identity.
+      parameters:
+        - name: include_instructions
+          in: query
+          required: false
+          description: >-
+            When true, include sanitized system and developer instruction blocks extracted from
+            the Runtime session for Developer Mode trace inspection.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Exact Message activity log or an explicit unavailable state.
@@ -3856,6 +3865,15 @@ paths:
         Requires ordinary Room membership. Resolves native turns only through trusted
         invocation identities in persisted Runtime events. History may be unavailable
         until the Run has recorded such an identity. A Task Run reads its AlterEgo's history.
+      parameters:
+        - name: include_instructions
+          in: query
+          required: false
+          description: >-
+            When true, include sanitized system and developer instruction blocks extracted from
+            the Runtime session for Developer Mode trace inspection.
+          schema:
+            type: boolean
       responses:
         '200':
           description: Native execution records with explicit availability and truncation.

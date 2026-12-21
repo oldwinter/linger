@@ -557,6 +557,17 @@ export class WindowManagerModule implements Module {
     return this.#content?.webContents;
   }
 
+  openDevTools(): boolean {
+    const contents = this.#content?.webContents;
+    if (!contents || contents.isDestroyed()) return false;
+    if (contents.isDevToolsOpened()) {
+      contents.devToolsWebContents?.focus();
+      return true;
+    }
+    contents.openDevTools({ mode: "detach" });
+    return true;
+  }
+
   // Reports whether a floating Voice Mode or Recording window is currently open.
   hasVoiceWindow(): boolean {
     return Boolean(this.#voiceWindow && !this.#voiceWindow.child.isDestroyed());

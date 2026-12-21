@@ -19028,6 +19028,29 @@ export interface components {
       /** @description true to archive the Room; false to restore it. */
       archived: boolean;
     };
+    MessageActivityInstructionBlock: {
+      record_ordinal: number;
+      record_type: string;
+      field: string;
+      content_ordinal?: number;
+      timestamp?: components["schemas"]["Timestamp"];
+      text: string;
+    };
+    /** @description Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true. */
+    MessageActivityInstructions: {
+      /** @enum {string} */
+      status: "available" | "unavailable";
+      source: string;
+      reason?: string;
+      /** @description True when instruction blocks were truncated to stay within the response byte budget. */
+      truncated?: boolean;
+      blocks: components["schemas"]["MessageActivityInstructionBlock"][];
+    };
+    /** @description Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime presentation activity ID. */
+    MessageActivityCallActivityId: {
+      call_id: string;
+      activity_id: string;
+    };
     MessageActivityRedactedField: {
       path: string;
       /** @enum {string} */
@@ -19056,6 +19079,10 @@ export interface components {
         | "compaction";
       native_type: string;
       tool_call_id?: string;
+      /** @description Canonical published runtime presentation activity_id correlated with this native tool record when available. */
+      activity_id?: string;
+      /** @description Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages). */
+      call_activity_ids?: components["schemas"]["MessageActivityCallActivityId"][];
       tool_name?: string;
       role?: string;
       phase?: string;
@@ -19068,11 +19095,14 @@ export interface components {
       /** @enum {string} */
       status: "available" | "unsupported" | "unavailable";
       provider_kind: string;
+      /** @description Server-authoritative Room Run ID linked to this activity log, when known. */
+      run_id?: components["schemas"]["Id"];
       reason?: string;
       /** @description True when Activity identity resolved a Provider-native turn. */
       has_native_turn: boolean;
       /** @description True when the response reached the bounded record limit. */
       truncated: boolean;
+      instructions?: components["schemas"]["MessageActivityInstructions"];
       /** @description Sanitized Provider-native records for the exact turn. When the Provider omits native turn identity, only exact tool-call records are returned. */
       records: components["schemas"]["MessageActivityRecord"][];
     };
@@ -34236,7 +34266,10 @@ export interface operations {
   };
   getMessageActivities: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection. */
+        include_instructions?: boolean;
+      };
       header?: never;
       path: {
         roomId: components["parameters"]["RoomId"];
@@ -34658,7 +34691,10 @@ export interface operations {
   };
   getRunActivities: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection. */
+        include_instructions?: boolean;
+      };
       header?: never;
       path: {
         roomId: components["parameters"]["RoomId"];

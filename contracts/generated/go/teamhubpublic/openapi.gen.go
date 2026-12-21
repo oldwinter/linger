@@ -9857,6 +9857,24 @@ func (e MessageCardKind) Valid() bool {
 	}
 }
 
+// Defines values for MessageActivityInstructionsStatus.
+const (
+	MessageActivityInstructionsStatusAvailable   MessageActivityInstructionsStatus = "available"
+	MessageActivityInstructionsStatusUnavailable MessageActivityInstructionsStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the MessageActivityInstructionsStatus enum.
+func (e MessageActivityInstructionsStatus) Valid() bool {
+	switch e {
+	case MessageActivityInstructionsStatusAvailable:
+		return true
+	case MessageActivityInstructionsStatusUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MessageActivityLogStatus.
 const (
 	MessageActivityLogStatusAvailable   MessageActivityLogStatus = "available"
@@ -28117,16 +28135,54 @@ type Message struct {
 // MessageCardKind Present only with card_title. profile marks the Agent's delivery of the Human's Personal Profile; Web shows the Wiki Profile entry only for it.
 type MessageCardKind string
 
+// MessageActivityCallActivityId Links one native tool call ID inside a compound MessageActivityRecord to its canonical published runtime presentation activity ID.
+type MessageActivityCallActivityId struct {
+	ActivityId string `json:"activity_id"`
+	CallId     string `json:"call_id"`
+}
+
+// MessageActivityInstructionBlock defines model for MessageActivityInstructionBlock.
+type MessageActivityInstructionBlock struct {
+	ContentOrdinal *int   `json:"content_ordinal,omitempty"`
+	Field          string `json:"field"`
+	RecordOrdinal  int    `json:"record_ordinal"`
+	RecordType     string `json:"record_type"`
+	Text           string `json:"text"`
+
+	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
+	Timestamp *Timestamp `json:"timestamp,omitempty"`
+}
+
+// MessageActivityInstructions Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true.
+type MessageActivityInstructions struct {
+	Blocks []MessageActivityInstructionBlock `json:"blocks"`
+	Reason *string                           `json:"reason,omitempty"`
+	Source string                            `json:"source"`
+	Status MessageActivityInstructionsStatus `json:"status"`
+
+	// Truncated True when instruction blocks were truncated to stay within the response byte budget.
+	Truncated *bool `json:"truncated,omitempty"`
+}
+
+// MessageActivityInstructionsStatus defines model for MessageActivityInstructions.Status.
+type MessageActivityInstructionsStatus string
+
 // MessageActivityLog defines model for MessageActivityLog.
 type MessageActivityLog struct {
 	// HasNativeTurn True when Activity identity resolved a Provider-native turn.
-	HasNativeTurn bool    `json:"has_native_turn"`
-	ProviderKind  string  `json:"provider_kind"`
-	Reason        *string `json:"reason,omitempty"`
+	HasNativeTurn bool `json:"has_native_turn"`
+
+	// Instructions Sanitized system and developer instruction blocks extracted from the native Runtime session when explicitly requested via include_instructions=true.
+	Instructions *MessageActivityInstructions `json:"instructions,omitempty"`
+	ProviderKind string                       `json:"provider_kind"`
+	Reason       *string                      `json:"reason,omitempty"`
 
 	// Records Sanitized Provider-native records for the exact turn. When the Provider omits native turn identity, only exact tool-call records are returned.
-	Records []MessageActivityRecord  `json:"records"`
-	Status  MessageActivityLogStatus `json:"status"`
+	Records []MessageActivityRecord `json:"records"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  *Id                      `json:"run_id,omitempty"`
+	Status MessageActivityLogStatus `json:"status"`
 
 	// Truncated True when the response reached the bounded record limit.
 	Truncated bool `json:"truncated"`
@@ -28137,13 +28193,18 @@ type MessageActivityLogStatus string
 
 // MessageActivityRecord defines model for MessageActivityRecord.
 type MessageActivityRecord struct {
-	Category       MessageActivityRecordCategory  `json:"category"`
-	NativeRecord   map[string]interface{}         `json:"native_record"`
-	NativeType     string                         `json:"native_type"`
-	Ordinal        int                            `json:"ordinal"`
-	Phase          *string                        `json:"phase,omitempty"`
-	RedactedFields []MessageActivityRedactedField `json:"redacted_fields"`
-	Role           *string                        `json:"role,omitempty"`
+	// ActivityId Canonical published runtime presentation activity_id correlated with this native tool record when available.
+	ActivityId *string `json:"activity_id,omitempty"`
+
+	// CallActivityIds Ordered per-call correlations between native tool call IDs and published runtime presentation activity IDs for compound records (such as Antigravity PLANNER_RESPONSE or multi-block assistant messages).
+	CallActivityIds *[]MessageActivityCallActivityId `json:"call_activity_ids,omitempty"`
+	Category        MessageActivityRecordCategory    `json:"category"`
+	NativeRecord    map[string]interface{}           `json:"native_record"`
+	NativeType      string                           `json:"native_type"`
+	Ordinal         int                              `json:"ordinal"`
+	Phase           *string                          `json:"phase,omitempty"`
+	RedactedFields  []MessageActivityRedactedField   `json:"redacted_fields"`
+	Role            *string                          `json:"role,omitempty"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 	Timestamp  *Timestamp `json:"timestamp,omitempty"`
@@ -37258,6 +37319,12 @@ type CreateMessageParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// GetMessageActivitiesParams defines parameters for GetMessageActivities.
+type GetMessageActivitiesParams struct {
+	// IncludeInstructions When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection.
+	IncludeInstructions *bool `form:"include_instructions,omitempty" json:"include_instructions,omitempty"`
+}
+
 // ForwardRoomMessageParams defines parameters for ForwardRoomMessage.
 type ForwardRoomMessageParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -37276,6 +37343,12 @@ type NotifyRoomPresenceJSONBodyIntent string
 type ListRoomRoutinesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetRunActivitiesParams defines parameters for GetRunActivities.
+type GetRunActivitiesParams struct {
+	// IncludeInstructions When true, include sanitized system and developer instruction blocks extracted from the Runtime session for Developer Mode trace inspection.
+	IncludeInstructions *bool `form:"include_instructions,omitempty" json:"include_instructions,omitempty"`
 }
 
 // ListRoomRuntimePresentationEventsParams defines parameters for ListRoomRuntimePresentationEvents.

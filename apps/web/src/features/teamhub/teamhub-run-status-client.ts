@@ -11,11 +11,15 @@ type TeamHubRoomRunStatusList =
   TeamHubPublicOperations["listRoomRunStatuses"]["responses"][200]["content"]["application/json"];
 
 export interface TeamHubRunStatusClient {
-  listRoomRunStatuses(roomId: string): Promise<TeamHubRunStatusList>;
+  listRoomRunStatuses(
+    roomId: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<TeamHubRunStatusList>;
   listRoomRuntimePresentationRuns(
     roomId: string,
     messageIds: readonly string[],
     runId?: string,
+    options?: { signal?: AbortSignal },
   ): Promise<TeamHubRunStatusList>;
   workItems: {
     listActivities(
@@ -35,15 +39,21 @@ export function createTeamHubRunStatusClient(
   api: TeamHubApi,
 ): TeamHubRunStatusClient {
   return {
-    listRoomRunStatuses: async (roomId) =>
+    listRoomRunStatuses: async (roomId, requestOptions) =>
       runStatusList(
         await teamHubData(
           api.GET("/v0/rooms/{roomId}/run-statuses", {
             params: { path: { roomId } },
+            signal: requestOptions?.signal,
           }),
         ),
       ),
-    listRoomRuntimePresentationRuns: async (roomId, messageIds, runId) =>
+    listRoomRuntimePresentationRuns: async (
+      roomId,
+      messageIds,
+      runId,
+      requestOptions,
+    ) =>
       runStatusList(
         await teamHubData(
           api.GET("/v0/rooms/{roomId}/runtime-presentation-runs", {
@@ -51,6 +61,7 @@ export function createTeamHubRunStatusClient(
               path: { roomId },
               query: { message_id: [...messageIds], run_id: runId },
             },
+            signal: requestOptions?.signal,
           }),
         ),
       ),
