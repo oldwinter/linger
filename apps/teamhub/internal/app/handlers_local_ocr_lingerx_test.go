@@ -8,6 +8,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,6 +336,195 @@ func TestRunAgentLocalOcrMultipartAndAuth(t *testing.T) {
 	}
 	if out.Text != "Agent OCR OK" || out.Provider != "CPUExecutionProvider" {
 		t.Fatalf("unexpected agent ocr output: %+v", out)
+	}
+
+	// 3. Unknown model ID rejected with HTTP 400 (never echoed).
+	badModelBody, _ := json.Marshal(map[string]any{
+		"image_base64": base64.StdEncoding.EncodeToString(ocrTestPNGBytes),
+		"model":        "alternative-ocr",
+	})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(badModelBody))
+	req.Header.Set("Authorization", "Bearer th_agent_ocr_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown model status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRunAgentLocalOcrStrictMultiComputerRoutingAndErrorCodes(t *testing.T) {
+	localACalls := 0
+	localADaemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		localACalls++
+		// Simulate local computer A lacking PP-OCRv6 weights (503).
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    "LOCAL_MEDIA_NOT_INSTALLED",
+				"message": "Computer A does not have PP-OCRv6 installed.",
+			},
+		})
+	}))
+	defer localADaemon.Close()
+
+	var (
+		runnerTargetComputer string
+		runnerMode           string
+	)
+	runnerGateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Path: /v1/tenants/{t}/owners/{o}/local-computers/{computerId}/local-ai-control
+		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+		if len(parts) >= 7 {
+			runnerTargetComputer = parts[6]
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch runnerMode {
+		case "airgap":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "AIRGAP_BLOCKED",
+					"message": "Air-gapped mode blocks missing PP-OCRv6 weights on remote computer.",
+				},
+			})
+			return
+		case "not_installed":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "LOCAL_MEDIA_NOT_INSTALLED",
+					"message": "PP-OCRv6 not installed on computer B.",
+				},
+			})
+			return
+		case "timeout":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "LOCAL_MEDIA_TIMEOUT",
+					"message": "OCR timed out on computer B.",
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"text":       "Remote Computer B OCR",
+				"lines":      []any{},
+				"latency_ms": 140.0,
+				"provider":   "CPUExecutionProvider",
+				"model":      localmedia.DefaultOCRModel,
+			},
+		})
+	}))
+	defer runnerGateway.Close()
+
+	descPath := filepath.Join(t.TempDir(), "gateway.json")
+	if err := os.WriteFile(descPath, []byte(`{"url":"`+localADaemon.URL+`","token":"tok-a","computer_id":"comp_local_A"}`), 0o600); err != nil {
+		t.Fatalf("write gateway.json: %v", err)
+	}
+
+	stubAuth := &stubLocalOcrAgentAuth{
+		token: "th_agent_multi_ok",
+		auth: agentauth.Authorization{
+			Principal: &agentcredential.Principal{
+				TenantID:     "tenant_1",
+				AgentID:      "agent_1",
+				AgentActorID: "actor_agent_1",
+				AgentType:    "general",
+			},
+		},
+	}
+	placedComputer := "comp_remote_B"
+	application := &App{
+		cfg: config.Config{
+			NodeServicesURL:           runnerGateway.URL,
+			NodeServicesInternalToken: "internal-secret",
+		},
+		agentAuth:  stubAuth,
+		localMedia: localmedia.NewService(localmedia.Config{GatewayDescriptorFile: descPath}),
+		localMediaPlacement: func(_ context.Context, _ string, _ string) (string, string, error) {
+			return placedComputer, "actor_owner_1", nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-ocr-multi") })
+	engine.POST("/api/agent/v1/computer/local-ocr", application.agentAPITarget, application.runAgentLocalOcr)
+
+	smallJSON, _ := json.Marshal(map[string]any{
+		"image_base64": base64.StdEncoding.EncodeToString(ocrTestPNGBytes),
+	})
+
+	// 1. Target computer B routes strictly to computer B via Runner Gateway (local A is NEVER touched even though A lacks weights).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("remote B status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if localACalls != 0 {
+		t.Fatalf("local computer A MUST NOT be called for target computer B, calls=%d", localACalls)
+	}
+	if runnerTargetComputer != "comp_remote_B" {
+		t.Fatalf("runnerTargetComputer=%q want comp_remote_B", runnerTargetComputer)
+	}
+	var out localmedia.OCRResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Text != "Remote Computer B OCR" {
+		t.Fatalf("unexpected remote B response: err=%v out=%+v", err, out)
+	}
+
+	// 2. Remote computer B with image > 2.5 MiB returns clear HTTP 413 transfer ceiling error and NEVER touches local A.
+	bigImg := make([]byte, localmedia.MaxOCRControlPlaneImageBytes+1024)
+	copy(bigImg, ocrTestPNGBytes)
+	bigJSON, _ := json.Marshal(map[string]any{
+		"image_base64": base64.StdEncoding.EncodeToString(bigImg),
+	})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(bigJSON))
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("remote B oversized status=%d want 413 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if localACalls != 0 {
+		t.Fatalf("local computer A MUST NOT be called for oversized remote B request, calls=%d", localACalls)
+	}
+
+	// 3. Structured status code preservation over Runner Gateway: AIRGAP_BLOCKED=409, NOT_INSTALLED=503, TIMEOUT=504.
+	for _, tc := range []struct {
+		mode       string
+		wantStatus int
+	}{
+		{"airgap", http.StatusConflict},
+		{"not_installed", http.StatusServiceUnavailable},
+		{"timeout", http.StatusGatewayTimeout},
+	} {
+		runnerMode = tc.mode
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
+		req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+		req.Header.Set("Content-Type", "application/json")
+		engine.ServeHTTP(rec, req)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("runner mode %s status=%d want %d (body=%s)", tc.mode, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+
+	// 4. Target computer A hits local computer A directly and surfaces A's 503 LOCAL_MEDIA_NOT_INSTALLED (without misrouting).
+	placedComputer = "comp_local_A"
+	runnerMode = ""
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-ocr", bytes.NewReader(smallJSON))
+	req.Header.Set("Authorization", "Bearer th_agent_multi_ok")
+	req.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || localACalls != 1 {
+		t.Fatalf("local A missing weights status=%d calls=%d, want (503, 1) (body=%s)", rec.Code, localACalls, rec.Body.String())
 	}
 }
 

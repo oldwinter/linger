@@ -474,15 +474,15 @@ function localizedUnsupportedReason(
 }
 
 function CrossPlatformEngineRow({
-  activeOnnxAccelLabel,
   canMutate,
   engine,
+  onnxAccelBadgeText,
   onManageAction,
   pendingTargetKey,
 }: {
-  readonly activeOnnxAccelLabel?: string | null;
   readonly canMutate: boolean;
   readonly engine: LocalMultimodalEngineView;
+  readonly onnxAccelBadgeText?: string | null;
   readonly onManageAction?: (request: LocalMultimodalActionRequest) => void;
   readonly pendingTargetKey?: string | null;
 }) {
@@ -533,12 +533,13 @@ function CrossPlatformEngineRow({
               ? t(m.engineBadgeCrossPlatform)
               : t(m.engineBadgeAppleSiliconMlx)}
           </span>
-          {isOnnx && activeOnnxAccelLabel ? (
-            <span className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+          {isOnnx && onnxAccelBadgeText ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground"
+              data-onnx-accel-badge=""
+            >
               <Icon icon={CpuIcon} size={11} />
-              <span>
-                {t(m.engineBadgeOnnxAccel, { backend: activeOnnxAccelLabel })}
-              </span>
+              <span>{onnxAccelBadgeText}</span>
             </span>
           ) : null}
         </div>
@@ -893,10 +894,17 @@ export function MultiAngleMultimodalPanel({
     !readOnly &&
     onManageAction,
   );
-  const activeOnnxAccelLabel = formatOcrProviderLabel(
-    liveStatus?.ocr?.active_provider ?? hardwareAccel?.effective_backend,
-    t,
-  );
+  const onnxAccelBadgeText = (() => {
+    if (hardwareAccel?.enabled === false) {
+      return t(m.engineBadgeOnnxAccel, { backend: t(m.backendLabelCpu) });
+    }
+    if (focus === "ocr" && liveStatus?.ocr?.active_provider) {
+      return t(m.engineBadgeOnnxAccel, {
+        backend: formatOcrProviderLabel(liveStatus.ocr.active_provider, t),
+      });
+    }
+    return t(m.engineBadgeFollowsHardwareAccel);
+  })();
 
   const title =
     focus === "retrieval"
@@ -947,10 +955,10 @@ export function MultiAngleMultimodalPanel({
             >
               {engines.map((engine) => (
                 <CrossPlatformEngineRow
-                  activeOnnxAccelLabel={activeOnnxAccelLabel}
                   canMutate={canMutate}
                   engine={engine}
                   key={engine.id}
+                  onnxAccelBadgeText={onnxAccelBadgeText}
                   onManageAction={onManageAction}
                   pendingTargetKey={pendingTargetKey}
                 />

@@ -45,6 +45,7 @@ class EngineSpec:
     packages: Tuple[str, ...] = ()
     verify_imports: Tuple[str, ...] = ()
     python_version_spec: str = ""
+    platform_python_version_specs: Tuple[Tuple[str, str], ...] = ()
     prefer_binary_wheels: bool = False
     launcher_name: str = ""
     launcher_module: str = ""

@@ -103,6 +103,7 @@ export const localModelsMultiAngleMessages = defineMessages(
     engineBadgeCrossPlatform: "Cross-platform",
     engineBadgeAppleSiliconMlx: "Apple Silicon · MLX",
     engineBadgeOnnxAccel: "Backend · {backend}",
+    engineBadgeFollowsHardwareAccel: "Follows hardware acceleration setting",
     engineDescOmlx:
       "Apple Silicon MLX server for local embeddings, reranking, and chat.",
     engineDescMflux:
@@ -146,7 +147,10 @@ export const localModelsMultiAngleMessages = defineMessages(
     ocrTesterReplaceImageAction: "Change image",
     ocrTesterRunAction: "Recognize text",
     ocrTesterRunningAction: "Recognizing…",
+    ocrTesterCancelAction: "Cancel recognition",
     ocrTesterClearAction: "Clear",
+    ocrTesterActionUnavailableHint:
+      "Installation is currently unavailable for this computer.",
     ocrTesterOfflineHint: "Connect this computer to run a live OCR test.",
     ocrTesterReadOnlyHint: "Only the computer owner can run live OCR tests.",
     ocrTesterUnsupportedType:
@@ -162,6 +166,8 @@ export const localModelsMultiAngleMessages = defineMessages(
     ocrTesterLineCount: "{count} lines",
     ocrTesterCopyAction: "Copy text",
     ocrTesterCopiedAction: "Copied",
+    ocrTesterCopyFailed:
+      "Could not access the clipboard. Select and copy the recognized text manually.",
     ocrTesterNoTextDetected: "No readable text was detected in this image.",
     ocrTesterLinesBreakdown: "Detected lines and confidence",
 

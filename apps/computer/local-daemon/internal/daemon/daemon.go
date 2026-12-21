@@ -785,6 +785,9 @@ func New(options Options) (*Daemon, error) {
 			d.localAiControl.SetStateDir(d.stateDirectory)
 		}
 		if d.localMedia != nil {
+			if strings.TrimSpace(d.computerID) != "" {
+				d.localMedia.SetComputerID(d.computerID)
+			}
 			d.localAiControl.SetLocalMedia(d.localMedia)
 		}
 		if d.stateDirectory != "" {

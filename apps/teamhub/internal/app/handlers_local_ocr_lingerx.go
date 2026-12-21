@@ -77,6 +77,10 @@ func (a *App) runLocalComputerOcr(c *gin.Context) {
 		Model:      model,
 	}, localmedia.MaxOCRControlPlaneImageBytes)
 	if err != nil {
+		if errors.Is(err, localmedia.ErrPayloadTooLarge) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Image exceeds the 2.5 MiB live-test limit.")
+			return
+		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 		return
 	}
@@ -164,47 +168,71 @@ func (a *App) runAgentLocalOcr(c *gin.Context) {
 	}
 	validated, err := localmedia.ValidateOCRRequest(req, localmedia.MaxOCRImageBytes)
 	if err != nil {
+		if errors.Is(err, localmedia.ErrPayloadTooLarge) {
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, agentapi.AgentApiErrorCodeInvalidInput, err.Error())
+			return
+		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, err.Error())
 		return
 	}
 
 	result, err := a.localMediaService().RunOCR(c.Request.Context(), scope, validated)
 	if err != nil {
-		// When the co-located daemon loopback gateway is not configured or reachable,
-		// fall back seamlessly over the Runner Gateway control plane if the image fits.
-		if errors.Is(err, localmedia.ErrUnavailable) &&
-			len(validated.ImageBytes) <= localmedia.MaxOCRControlPlaneImageBytes &&
-			strings.TrimSpace(a.cfg.NodeServicesURL) != "" &&
-			strings.TrimSpace(a.cfg.NodeServicesInternalToken) != "" &&
-			strings.TrimSpace(ownerID) != "" {
-			computer := agentruntimestate.LocalComputer{
-				ComputerID: scope.ComputerID,
-				Owner: agentruntimestate.LocalComputerOwner{
-					TenantID:     auth.TenantID,
-					OwnerActorID: ownerID,
-				},
-			}
-			raw, ctrlErr := a.dispatchLocalGatewayControlWithTimeout(
-				c.Request.Context(),
-				computer,
-				"local_ocr",
-				map[string]any{
-					"image_base64": base64.StdEncoding.EncodeToString(validated.ImageBytes),
-					"mime_type":    validated.MimeType,
-					"model":        validated.Model,
-				},
-				localmedia.DefaultOCRTimeout,
-			)
-			if ctrlErr == nil {
-				projected := projectLocalOcrResponse(raw, validated.Model)
-				c.Header("Cache-Control", "no-store")
-				c.JSON(http.StatusOK, projected)
+		// Route over the Runner Gateway targeting scope.ComputerID whenever:
+		//  - the co-located local media gateway belongs to a different computer
+		//    (ErrComputerMismatch — never misroute computer B onto local computer A), OR
+		//  - the co-located loopback gateway is not configured / unreachable (ErrUnavailable).
+		if errors.Is(err, localmedia.ErrComputerMismatch) || errors.Is(err, localmedia.ErrUnavailable) {
+			if len(validated.ImageBytes) > localmedia.MaxOCRControlPlaneImageBytes {
+				a.writeAgentAPIError(
+					c,
+					http.StatusRequestEntityTooLarge,
+					agentapi.AgentApiErrorCodeInvalidInput,
+					"Image exceeds the 2.5 MiB remote Local Computer OCR transfer limit; resize or run directly on the target computer.",
+				)
 				return
 			}
-			a.writeAgentLocalOcrGatewayError(c, ctrlErr)
-			return
+			if strings.TrimSpace(a.cfg.NodeServicesURL) != "" &&
+				strings.TrimSpace(a.cfg.NodeServicesInternalToken) != "" &&
+				strings.TrimSpace(ownerID) != "" {
+				computer := agentruntimestate.LocalComputer{
+					ComputerID: scope.ComputerID,
+					Owner: agentruntimestate.LocalComputerOwner{
+						TenantID:     auth.TenantID,
+						OwnerActorID: ownerID,
+					},
+				}
+				raw, ctrlErr := a.dispatchLocalGatewayControlWithTimeout(
+					c.Request.Context(),
+					computer,
+					"local_ocr",
+					map[string]any{
+						"image_base64": base64.StdEncoding.EncodeToString(validated.ImageBytes),
+						"mime_type":    validated.MimeType,
+						"model":        validated.Model,
+					},
+					localmedia.DefaultOCRTimeout,
+				)
+				if ctrlErr == nil {
+					projected := projectLocalOcrResponse(raw, validated.Model)
+					c.Header("Cache-Control", "no-store")
+					c.JSON(http.StatusOK, projected)
+					return
+				}
+				a.writeAgentLocalOcrGatewayError(c, ctrlErr)
+				return
+			}
+			if errors.Is(err, localmedia.ErrComputerMismatch) {
+				a.writeAgentAPIError(
+					c,
+					http.StatusServiceUnavailable,
+					agentapi.AgentApiErrorCodeDependencyUnavailable,
+					"Target Local Computer requires Runner Gateway routing, which is unavailable.",
+				)
+				return
+			}
 		}
-		a.writeLocalMediaError(c, err)
+		a.writeAgentLocalOcrMediaError(c, err)
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -297,6 +325,24 @@ func (a *App) decodeAgentLocalOcrRequest(c *gin.Context) (localmedia.OCRRequest,
 	}, true
 }
 
+func (a *App) writeAgentLocalOcrMediaError(c *gin.Context, err error) {
+	var upstream *localmedia.UpstreamError
+	msg := err.Error()
+	if errors.As(err, &upstream) && strings.TrimSpace(upstream.Message) != "" {
+		msg = upstream.Message
+	}
+	switch {
+	case errors.Is(err, localmedia.ErrAirgapBlocked):
+		a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, msg)
+	case errors.Is(err, localmedia.ErrPayloadTooLarge):
+		a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, agentapi.AgentApiErrorCodeInvalidInput, msg)
+	case errors.Is(err, localmedia.ErrTimeout):
+		a.writeAgentAPIError(c, http.StatusGatewayTimeout, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
+	default:
+		a.writeLocalMediaError(c, err)
+	}
+}
+
 func (a *App) writeAgentLocalOcrGatewayError(c *gin.Context, err error) {
 	var upErr *localGatewayUpstreamError
 	if errors.As(err, &upErr) {
@@ -306,9 +352,15 @@ func (a *App) writeAgentLocalOcrGatewayError(c *gin.Context, err error) {
 		case http.StatusRequestEntityTooLarge:
 			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, agentapi.AgentApiErrorCodeInvalidInput, upErr.Message)
 		case http.StatusConflict:
+			if upErr.Code == "AIRGAP_BLOCKED" {
+				a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, upErr.Message)
+				return
+			}
 			a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
 		case http.StatusServiceUnavailable:
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
+		case http.StatusGatewayTimeout:
+			a.writeAgentAPIError(c, http.StatusGatewayTimeout, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
 		default:
 			a.writeAgentAPIError(c, http.StatusBadGateway, agentapi.AgentApiErrorCodeDependencyUnavailable, upErr.Message)
 		}

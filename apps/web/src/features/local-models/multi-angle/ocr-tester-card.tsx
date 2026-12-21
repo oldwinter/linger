@@ -6,7 +6,6 @@ import {
   Tick02Icon,
   Upload04Icon,
 } from "@hugeicons/core-free-icons";
-import { useMutation } from "@tanstack/react-query";
 import {
   type ChangeEvent,
   type ClipboardEvent,
@@ -100,6 +99,43 @@ function extractBase64Payload(dataUrl: string): string {
   return commaIndex >= 0 ? dataUrl.slice(commaIndex + 1) : dataUrl;
 }
 
+async function copyTextHonest(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === "function"
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (
+    typeof document !== "undefined" &&
+    document.body &&
+    typeof document.execCommand === "function"
+  ) {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    document.body.appendChild(textarea);
+    try {
+      textarea.select();
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  }
+  return false;
+}
+
 export function OcrTesterCard({
   computerId,
   hardwareAccel,
@@ -126,17 +162,25 @@ export function OcrTesterCard({
   const fileInputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectionSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const [selectedFile, setSelectedFile] = useState<SelectedImageFile | null>(
     null,
   );
   const [dragging, setDragging] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+  const [recognizing, setRecognizing] = useState(false);
   const [result, setResult] = useState<LocalOcrResponse | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
+      selectionSeqRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -172,23 +216,78 @@ export function OcrTesterCard({
     onManageAction,
   );
 
-  const ocrMutation = useMutation({
-    mutationFn: (payload: { base64: string; mimeType: string }) =>
-      runLocalComputerOcr(client, tenantId, computerId, {
-        image_base64: payload.base64,
-        mime_type: payload.mimeType,
-        model: ocrModel?.id ?? PP_OCRV6_MODEL_ID,
-      }),
-    onSuccess: (response) => {
+  function invalidateSelectionAndAbort(): number {
+    selectionSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setRecognizing(false);
+    setRunError(null);
+    setCopyError(null);
+    setCopied(false);
+    return selectionSeqRef.current;
+  }
+
+  async function handleRunOcr() {
+    if (!selectedFile || offline || readOnly) return;
+    const seq = selectionSeqRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setRecognizing(true);
+    setRunError(null);
+    setFileError(null);
+    setCopyError(null);
+    setCopied(false);
+
+    try {
+      const response = await runLocalComputerOcr(
+        client,
+        tenantId,
+        computerId,
+        {
+          image_base64: selectedFile.base64,
+          mime_type: selectedFile.mimeType,
+          model: ocrModel?.id ?? PP_OCRV6_MODEL_ID,
+        },
+        controller.signal,
+      );
+      if (seq !== selectionSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setRecognizing(false);
       setResult(response);
-      setFileError(null);
-    },
-  });
+      setRunError(null);
+    } catch (error) {
+      if (seq !== selectionSeqRef.current || controller.signal.aborted) {
+        return;
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setRecognizing(false);
+      setRunError(
+        error instanceof Error && error.message
+          ? error.message
+          : t(m.ocrTesterRunFailed),
+      );
+    }
+  }
+
+  function handleCancelOcr() {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setRecognizing(false);
+    setRunError(null);
+  }
 
   async function acceptFile(file: File | null | undefined) {
     if (!file) return;
+    const seq = invalidateSelectionAndAbort();
     setFileError(null);
-    ocrMutation.reset();
+    setResult(null);
     if (!isAllowedImageFile(file)) {
       setFileError(t(m.ocrTesterUnsupportedType));
       return;
@@ -203,6 +302,7 @@ export function OcrTesterCard({
     }
     try {
       const dataUrl = await readFileAsDataUrl(file);
+      if (seq !== selectionSeqRef.current) return;
       const mimeType = inferMimeType(file);
       const base64 = extractBase64Payload(dataUrl);
       setSelectedFile({
@@ -214,6 +314,7 @@ export function OcrTesterCard({
       });
       setResult(null);
     } catch {
+      if (seq !== selectionSeqRef.current) return;
       setFileError(t(m.ocrTesterReadFailed));
     }
   }
@@ -247,34 +348,54 @@ export function OcrTesterCard({
   }
 
   function handleClear() {
+    invalidateSelectionAndAbort();
     setSelectedFile(null);
     setResult(null);
     setFileError(null);
-    ocrMutation.reset();
   }
 
   async function handleCopyText() {
     if (!result?.text) return;
-    try {
-      await navigator.clipboard?.writeText(result.text);
+    const seq = selectionSeqRef.current;
+    setCopyError(null);
+    const ok = await copyTextHonest(result.text);
+    if (seq !== selectionSeqRef.current) return;
+    if (ok) {
       setCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard API may be unavailable in insecure contexts.
+    } else {
+      setCopied(false);
+      setCopyError(t(m.ocrTesterCopyFailed));
     }
   }
 
-  const activeProviderLabel = formatOcrProviderLabel(
-    result?.provider ??
-      liveStatus?.ocr?.active_provider ??
-      hardwareAccel?.effective_backend,
-    t,
-  );
+  const probedOcrProvider =
+    result?.provider ?? liveStatus?.ocr?.active_provider;
+  const activeProviderLabel = probedOcrProvider
+    ? formatOcrProviderLabel(probedOcrProvider, t)
+    : hardwareAccel?.enabled === false
+      ? t(m.backendLabelCpu)
+      : null;
 
   if (!ocrReady) {
     const needsEngine = !engineInstalled;
     const actionPending = needsEngine ? engineInstalling : modelDownloading;
+    const engineSupported = onnxEngine?.supported ?? true;
+    const engineCanInstall = onnxEngine?.can_install ?? true;
+    const modelSupported = ocrModel?.supported ?? true;
+    const modelCanDownload = ocrModel?.can_download ?? true;
+    const actionAllowed = needsEngine
+      ? engineSupported && engineCanInstall
+      : modelSupported && modelCanDownload;
+    const disabledReason = !actionAllowed
+      ? needsEngine
+        ? onnxEngine?.unsupported_reason?.trim() ||
+          t(m.ocrTesterActionUnavailableHint)
+        : ocrModel?.unsupported_reason?.trim() ||
+          t(m.ocrTesterActionUnavailableHint)
+      : null;
+
     return (
       <section
         aria-label={t(m.ocrTesterTitle)}
@@ -294,15 +415,26 @@ export function OcrTesterCard({
           </div>
           <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
             <Icon icon={CpuIcon} size={12} />
-            <span>{activeProviderLabel}</span>
+            <span>
+              {activeProviderLabel ?? t(m.engineBadgeFollowsHardwareAccel)}
+            </span>
           </span>
         </div>
+
+        {disabledReason ? (
+          <p
+            className="mt-2.5 text-[11px] text-(--app-status-warning-text)"
+            data-ocr-setup-disabled-reason=""
+          >
+            {disabledReason}
+          </p>
+        ) : null}
 
         <div className="mt-3.5 flex flex-wrap items-center gap-2">
           {canManage ? (
             needsEngine ? (
               <Button
-                disabled={actionPending}
+                disabled={actionPending || !actionAllowed}
                 loading={actionPending}
                 onClick={() =>
                   onManageAction?.({
@@ -318,7 +450,7 @@ export function OcrTesterCard({
               </Button>
             ) : (
               <Button
-                disabled={actionPending}
+                disabled={actionPending || !actionAllowed}
                 loading={actionPending}
                 onClick={() =>
                   onManageAction?.({
@@ -365,7 +497,9 @@ export function OcrTesterCard({
         >
           <Icon icon={CpuIcon} size={12} />
           <span>
-            {t(m.ocrTesterProviderBadge, { provider: activeProviderLabel })}
+            {activeProviderLabel
+              ? t(m.ocrTesterProviderBadge, { provider: activeProviderLabel })
+              : t(m.engineBadgeFollowsHardwareAccel)}
           </span>
         </span>
       </div>
@@ -412,23 +546,29 @@ export function OcrTesterCard({
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <Button
-                  disabled={offline || readOnly || ocrMutation.isPending}
-                  loading={ocrMutation.isPending}
-                  onClick={() =>
-                    ocrMutation.mutate({
-                      base64: selectedFile.base64,
-                      mimeType: selectedFile.mimeType,
-                    })
-                  }
+                  disabled={offline || readOnly || recognizing}
+                  loading={recognizing}
+                  onClick={() => void handleRunOcr()}
                   size="compact"
                   tone="primary"
                 >
-                  {ocrMutation.isPending
+                  {recognizing
                     ? t(m.ocrTesterRunningAction)
                     : t(m.ocrTesterRunAction)}
                 </Button>
+                {recognizing ? (
+                  <Button
+                    data-ocr-cancel-button=""
+                    data-voice-close=""
+                    onClick={handleCancelOcr}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={Cancel01Icon} size={13} />
+                    <span>{t(m.ocrTesterCancelAction)}</span>
+                  </Button>
+                ) : null}
                 <Button
-                  disabled={ocrMutation.isPending}
                   onClick={() => fileInputRef.current?.click()}
                   size="compact"
                   tone="secondary"
@@ -436,7 +576,7 @@ export function OcrTesterCard({
                   {t(m.ocrTesterReplaceImageAction)}
                 </Button>
                 <Button
-                  disabled={ocrMutation.isPending}
+                  data-voice-close=""
                   onClick={handleClear}
                   size="compact"
                   tone="ghost"
@@ -491,13 +631,15 @@ export function OcrTesterCard({
         </div>
       ) : null}
 
-      {ocrMutation.isError ? (
+      {runError ? (
         <div className="mt-3">
-          <FormFeedback tone="danger">
-            {ocrMutation.error instanceof Error && ocrMutation.error.message
-              ? ocrMutation.error.message
-              : t(m.ocrTesterRunFailed)}
-          </FormFeedback>
+          <FormFeedback tone="danger">{runError}</FormFeedback>
+        </div>
+      ) : null}
+
+      {copyError ? (
+        <div className="mt-3">
+          <FormFeedback tone="danger">{copyError}</FormFeedback>
         </div>
       ) : null}
 

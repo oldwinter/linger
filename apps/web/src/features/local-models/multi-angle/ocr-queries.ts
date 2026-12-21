@@ -30,11 +30,13 @@ export function runLocalComputerOcr(
   tenantId: string,
   computerId: string,
   body: LocalOcrRequest,
+  signal?: AbortSignal,
 ) {
   return teamHubData(
     client.api.POST(localComputerOcrPath, {
       body,
       params: { path: { computerId, tenantId } },
+      signal,
     }),
   );
 }

@@ -36,6 +36,8 @@ ONNX_ENGINES: Tuple[EngineSpec, ...] = (
         packages=("onnxruntime", "tokenizers", "numpy", "pillow"),
         verify_imports=("onnxruntime", "tokenizers", "numpy", "PIL"),
         python_version_spec=">=3.11,<3.15",
+        # Prebuilt onnxruntime wheels for Intel macOS (x86_64) stop at Python 3.13.
+        platform_python_version_specs=(("darwin/x86_64", ">=3.11,<3.14"),),
         prefer_binary_wheels=True,
         launcher_name=ONNX_LAUNCHER_NAME,
         launcher_module=ONNX_LAUNCHER_MODULE,

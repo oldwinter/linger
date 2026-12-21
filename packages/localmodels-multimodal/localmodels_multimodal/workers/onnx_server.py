@@ -741,12 +741,16 @@ class ONNXInferenceRuntime:
             char_list = [""] + raw_chars + [" "]
             active_provider = (
                 det_provider
-                if det_provider != "CPUExecutionProvider"
-                else rec_provider
+                if det_provider == rec_provider
+                else "CPUExecutionProvider"
             )
+            self._active_provider = active_provider
             self._ocr_bundle = {
                 "det_sess": det_sess,
                 "rec_sess": rec_sess,
+                "det_onnx_path": det_onnx,
+                "rec_onnx_path": rec_onnx,
+                "trusted_root": trusted_root,
                 "det_input": det_sess.get_inputs()[0].name,
                 "rec_input": rec_sess.get_inputs()[0].name,
                 "det_cfg": det_cfg,
@@ -804,6 +808,18 @@ class ONNXInferenceRuntime:
             },
         }
 
+    def _create_cpu_session(self, onnx_path: Path, trusted_root: Path) -> Any:
+        import onnxruntime as ort
+
+        assert_no_symlink_in_tree(onnx_path, trusted_root)
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        return ort.InferenceSession(
+            str(onnx_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+
     def _run_with_cpu_fallback(
         self,
         bundle: Dict[str, Any],
@@ -813,8 +829,6 @@ class ONNXInferenceRuntime:
         """Run an ONNX session and gracefully fall back to CPUExecutionProvider
         if an accelerated EP (CoreML/DirectML/CUDA) fails at execution time
         (e.g. dynamic zero-length KV-cache tensors rejected by CoreML)."""
-        import onnxruntime as ort
-
         sess = bundle["sess"]
         try:
             return list(sess.run(list(output_names), feed))
@@ -827,18 +841,52 @@ class ONNXInferenceRuntime:
                 raise
             with self._lock:
                 if bundle.get("provider") != "CPUExecutionProvider":
-                    assert_no_symlink_in_tree(onnx_path, trusted_root)
-                    opts = ort.SessionOptions()
-                    opts.log_severity_level = 3
-                    cpu_sess = ort.InferenceSession(
-                        str(onnx_path),
-                        sess_options=opts,
-                        providers=["CPUExecutionProvider"],
-                    )
+                    cpu_sess = self._create_cpu_session(onnx_path, trusted_root)
                     bundle["sess"] = cpu_sess
                     bundle["provider"] = "CPUExecutionProvider"
+                    self._active_provider = "CPUExecutionProvider"
                 sess = bundle["sess"]
             return list(sess.run(list(output_names), feed))
+
+    def _run_ocr_stage_with_cpu_fallback(
+        self,
+        bundle: Dict[str, Any],
+        stage: str,
+        tensor: Any,
+    ) -> List[Any]:
+        """Run one PP-OCRv6 stage (det or rec) and fall back ONLY that stage to
+        CPUExecutionProvider + retry once if an accelerated EP throws at runtime."""
+        sess_key = f"{stage}_sess"
+        input_key = f"{stage}_input"
+        provider_key = f"{stage}_provider"
+        path_key = f"{stage}_onnx_path"
+
+        sess = bundle[sess_key]
+        input_name = bundle[input_key]
+        try:
+            return list(sess.run(None, {input_name: tensor}))
+        except Exception:
+            if bundle.get(provider_key) == "CPUExecutionProvider":
+                raise
+            onnx_path = bundle.get(path_key)
+            trusted_root = bundle.get("trusted_root")
+            if not isinstance(onnx_path, Path) or not isinstance(trusted_root, Path):
+                raise
+            with self._lock:
+                if bundle.get(provider_key) != "CPUExecutionProvider":
+                    cpu_sess = self._create_cpu_session(onnx_path, trusted_root)
+                    bundle[sess_key] = cpu_sess
+                    inputs = cpu_sess.get_inputs()
+                    if inputs:
+                        bundle[input_key] = inputs[0].name
+                    bundle[provider_key] = "CPUExecutionProvider"
+                    det_p = bundle.get("det_provider", "CPUExecutionProvider")
+                    rec_p = bundle.get("rec_provider", "CPUExecutionProvider")
+                    bundle["provider"] = det_p if det_p == rec_p else "CPUExecutionProvider"
+                    self._active_provider = bundle["provider"]
+                sess = bundle[sess_key]
+                input_name = bundle[input_key]
+            return list(sess.run(None, {input_name: tensor}))
 
     def embed(
         self,
@@ -1072,6 +1120,14 @@ class ONNXInferenceRuntime:
         }
 
     def ocr(self, image_bytes: bytes, *, requested_model: Optional[str] = None) -> Dict[str, Any]:
+        if requested_model is not None and requested_model.strip():
+            candidate_model = requested_model.strip()
+            if candidate_model != ONNX_MODEL_OCR_ID:
+                raise RequestValidationError(
+                    HTTPStatus.BAD_REQUEST,
+                    "UNKNOWN_OCR_MODEL",
+                    f"Unsupported local OCR model {candidate_model!r}. Supported local OCR model: {ONNX_MODEL_OCR_ID}.",
+                )
         if not image_bytes:
             raise RequestValidationError(HTTPStatus.BAD_REQUEST, "INVALID_INPUT", "Image payload is empty.")
         if len(image_bytes) > MAX_IMAGE_BYTES:
@@ -1125,8 +1181,6 @@ class ONNXInferenceRuntime:
 
         t0 = time.monotonic()
         bundle = self._ensure_ocr()
-        det_sess = bundle["det_sess"]
-        rec_sess = bundle["rec_sess"]
         det_cfg = bundle["det_cfg"]
         char_list = bundle["char_list"]
 
@@ -1147,7 +1201,7 @@ class ONNXInferenceRuntime:
         arr_norm = (arr_bgr - mean) / std
         det_tensor = np.transpose(arr_norm, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
 
-        det_out = det_sess.run(None, {bundle["det_input"]: det_tensor})[0]
+        det_out = self._run_ocr_stage_with_cpu_fallback(bundle, "det", det_tensor)[0]
         prob_map = np.asarray(det_out[0, 0], dtype=np.float32)
 
         boxes = _extract_connected_boxes(
@@ -1184,7 +1238,10 @@ class ONNXInferenceRuntime:
             rec_norm = (rec_bgr / 255.0 - 0.5) / 0.5
             rec_tensor = np.transpose(rec_norm, (2, 0, 1))[np.newaxis, :, :, :].astype(np.float32)
 
-            rec_out = np.asarray(rec_sess.run(None, {bundle["rec_input"]: rec_tensor})[0], dtype=np.float32)
+            rec_out = np.asarray(
+                self._run_ocr_stage_with_cpu_fallback(bundle, "rec", rec_tensor)[0],
+                dtype=np.float32,
+            )
             # rec_out shape: [1, T, C]
             seq = rec_out[0]
             # Check if output is already softmax probabilities or raw logits.
@@ -1233,7 +1290,7 @@ class ONNXInferenceRuntime:
             "lines": lines,
             "latency_ms": latency_ms,
             "provider": bundle["provider"],
-            "model": requested_model or bundle["model_id"],
+            "model": bundle["model_id"],
         }
 
 

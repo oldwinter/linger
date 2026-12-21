@@ -275,11 +275,140 @@ func TestONNXAdapterAirgapAndMissingWeightsRefusal(t *testing.T) {
 	t.Cleanup(func() { _, _ = airgap.SetEnabled(prevAirgap, "onnx-test-restore", false) })
 
 	_, ocrErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: makeTestPNGBytes(t)})
-	if !errors.Is(ocrErr, ErrONNXModelNotInstalled) || !strings.Contains(ocrErr.Error(), airgap.ErrorCodeBlocked) {
-		t.Fatalf("expected AIRGAP_BLOCKED ErrONNXModelNotInstalled, got %v", ocrErr)
+	if !errors.Is(ocrErr, ErrONNXAirgapBlocked) {
+		t.Fatalf("expected ErrONNXAirgapBlocked under airgap mode, got %v", ocrErr)
+	}
+	if errors.Is(ocrErr, ErrONNXModelNotInstalled) {
+		t.Fatalf("airgap refusal must not collapse into ErrONNXModelNotInstalled: %v", ocrErr)
 	}
 	if adapter.Running() {
 		t.Fatal("refused OCR must never spawn onnx_server")
+	}
+
+	// Retrieval proxy must also return HTTP 409 AIRGAP_BLOCKED when airgap is enabled and weights are missing.
+	proxyURL, token, err := adapter.StartRetrievalProxy()
+	if err != nil {
+		t.Fatalf("StartRetrievalProxy: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, proxyURL+"/v1/embeddings", strings.NewReader(`{"input":["hello"]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post embeddings under airgap: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("airgap missing embedding status = %d, want 409", resp.StatusCode)
+	}
+	var errEnv struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&errEnv)
+	if errEnv.Error.Code != airgap.ErrorCodeBlocked {
+		t.Fatalf("airgap missing embedding code = %q, want %q", errEnv.Error.Code, airgap.ErrorCodeBlocked)
+	}
+
+	// With airgap OFF, missing OCR weights returns ordinary ErrONNXModelNotInstalled.
+	if _, err := airgap.SetEnabled(false, "onnx-test-off", false); err != nil {
+		t.Fatalf("airgap.SetEnabled(false): %v", err)
+	}
+	_, notInstalledErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: makeTestPNGBytes(t)})
+	if !errors.Is(notInstalledErr, ErrONNXModelNotInstalled) || errors.Is(notInstalledErr, ErrONNXAirgapBlocked) {
+		t.Fatalf("expected ErrONNXModelNotInstalled when airgap off, got %v", notInstalledErr)
+	}
+
+	// Oversized image payload maps strictly to ErrOCRPayloadTooLarge (413), not ErrInvalidOCRRequest (400).
+	oversized := make([]byte, MaxOCRImageBytes+1)
+	copy(oversized, makeTestPNGBytes(t))
+	_, tooLargeErr := adapter.OCR(context.Background(), OCRRequest{ImageBytes: oversized})
+	if !errors.Is(tooLargeErr, ErrOCRPayloadTooLarge) || errors.Is(tooLargeErr, ErrInvalidOCRRequest) {
+		t.Fatalf("expected ErrOCRPayloadTooLarge for oversized payload, got %v", tooLargeErr)
+	}
+}
+
+func TestONNXAdapterCompositeManifestParityForPPOCRv6(t *testing.T) {
+	stateDir, baseDir, toolsDir, modDir := setupStubONNXEnv(t, true, false, false)
+	adapter, err := NewONNXAdapter(ONNXConfig{
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+		ToolsDirectory:  toolsDir,
+		PythonPath:      "python3",
+		ModuleDirectory: modDir,
+	})
+	if err != nil {
+		t.Fatalf("NewONNXAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close(context.Background()) }()
+
+	ocrDir := filepath.Join(baseDir, "multimodal", ONNXEngineID, onnxModelOCRDirName)
+	detInfo, err := os.Stat(filepath.Join(ocrDir, "det", "inference.onnx"))
+	if err != nil {
+		t.Fatalf("stat det: %v", err)
+	}
+	recInfo, err := os.Stat(filepath.Join(ocrDir, "rec", "inference.onnx"))
+	if err != nil {
+		t.Fatalf("stat rec: %v", err)
+	}
+	recYmlInfo, err := os.Stat(filepath.Join(ocrDir, "rec", "inference.yml"))
+	if err != nil {
+		t.Fatalf("stat rec yml: %v", err)
+	}
+
+	// 1. A single-repo partial v2 manifest covering only det MUST be rejected as NOT installed,
+	// even though rec files happen to exist on disk.
+	partialManifest := map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detInfo.Size()},
+				},
+			},
+		},
+	}
+	rawPartial, _ := json.Marshal(partialManifest)
+	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), rawPartial, 0o600); err != nil {
+		t.Fatalf("write partial manifest: %v", err)
+	}
+	if adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("partial single-repo .complete.json for pp-ocrv6-medium must NOT be treated as installed")
+	}
+
+	// 2. A full v2 composite manifest covering BOTH det and rec repos MUST pass.
+	fullManifest := map[string]any{
+		"schema_version": 2,
+		"artifacts": []map[string]any{
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_det_onnx",
+				"subdir":   "det",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": detInfo.Size()},
+				},
+			},
+			{
+				"repo_id":  "PaddlePaddle/PP-OCRv6_medium_rec_onnx",
+				"subdir":   "rec",
+				"revision": "main",
+				"files": []map[string]any{
+					{"path": "inference.onnx", "size": recInfo.Size()},
+					{"path": "inference.yml", "size": recYmlInfo.Size()},
+				},
+			},
+		},
+	}
+	rawFull, _ := json.Marshal(fullManifest)
+	if err := os.WriteFile(filepath.Join(ocrDir, ".complete.json"), rawFull, 0o600); err != nil {
+		t.Fatalf("write full manifest: %v", err)
+	}
+	if !adapter.ModelInstalled(ONNXModelOCRID) {
+		t.Fatal("complete v2 det+rec manifest for pp-ocrv6-medium must be recognized as installed")
 	}
 }
 

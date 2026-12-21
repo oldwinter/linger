@@ -178,6 +178,7 @@ type ManagerConfig struct {
 	ActivityLedger           *networkactivity.Ledger
 	OnOMLXServiceControl     func(ctx context.Context, action string) error
 	OMLXRunningProbe         func() bool
+	OnAsyncActionSettled     func(req ManagerActionRequest, err error)
 }
 
 type activeChildJob struct {
@@ -233,11 +234,23 @@ type Manager struct {
 	extractOnce        sync.Once
 	extractedModuleDir string
 	extractErr         error
-	mu                 sync.Mutex
-	closed             bool
-	airgapGen          uint64
-	activeJobs         map[*activeChildJob]struct{}
-	unsubAirgap        func()
+	mu                   sync.Mutex
+	closed               bool
+	airgapGen            uint64
+	activeJobs           map[*activeChildJob]struct{}
+	unsubAirgap          func()
+	onAsyncActionSettled func(req ManagerActionRequest, err error)
+}
+
+// SetOnAsyncActionSettled registers a callback fired after any background
+// install or download action settles and its disk commit/cleanup finishes.
+func (m *Manager) SetOnAsyncActionSettled(fn func(req ManagerActionRequest, err error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onAsyncActionSettled = fn
+	m.mu.Unlock()
 }
 
 // NewManager constructs a multimodal package manager rooted under cfg.StateDirectory.
@@ -266,15 +279,16 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		omlxModelDir = filepath.Clean(omlxModelDir)
 	}
 	mgr := &Manager{
-		cfg:              cfg,
-		stateDir:         cleanState,
-		baseDir:          baseDir,
-		toolsDir:         toolsDir,
-		omlxModelDir:     omlxModelDir,
-		extraPathDirs:    dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
-		pythonPath:       strings.TrimSpace(cfg.PythonPath),
-		configuredModDir: strings.TrimSpace(cfg.ModuleDirectory),
-		activeJobs:       make(map[*activeChildJob]struct{}),
+		cfg:                  cfg,
+		stateDir:             cleanState,
+		baseDir:              baseDir,
+		toolsDir:             toolsDir,
+		omlxModelDir:         omlxModelDir,
+		extraPathDirs:        dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
+		pythonPath:           strings.TrimSpace(cfg.PythonPath),
+		configuredModDir:     strings.TrimSpace(cfg.ModuleDirectory),
+		activeJobs:           make(map[*activeChildJob]struct{}),
+		onAsyncActionSettled: cfg.OnAsyncActionSettled,
 	}
 	mgr.unsubAirgap = airgap.OnChange(mgr.handleAirgapChange)
 	return mgr, nil
@@ -1018,10 +1032,16 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 	ackCh := make(chan firstEvent, 1)
 
 	go func() {
+		var settledErr error
 		defer func() {
 			m.mu.Lock()
 			delete(m.activeJobs, job)
+			onSettled := m.onAsyncActionSettled
+			closed := m.closed
 			m.mu.Unlock()
+			if onSettled != nil && !closed {
+				onSettled(req, settledErr)
+			}
 			close(job.done)
 		}()
 		scanner := bufio.NewScanner(stdoutPipe)
@@ -1155,7 +1175,10 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 			)
 		}
 		if waitErr != nil {
+			settledErr = waitErr
 			slog.Debug("local_media.multimodal_job_exited", "target_type", req.TargetType, "target_id", req.TargetID, "action", req.Action, "error", waitErr)
+		} else if errorCode != "" {
+			settledErr = &ManagerActionError{Code: errorCode}
 		}
 	}()
 

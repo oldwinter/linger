@@ -86,10 +86,28 @@ export function resolveLocalOcrGateway(
         path.join(path.resolve(stateDir), "local-media", "gateway.json"),
       );
     }
+    const omlxDescriptor = env.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim();
+    if (omlxDescriptor && !/[\r\n\0]/u.test(omlxDescriptor)) {
+      const resolvedDesc = path.resolve(omlxDescriptor);
+      if (
+        path.basename(resolvedDesc) === "omlx-runtime.json" &&
+        path.basename(path.dirname(resolvedDesc)) === "local-models"
+      ) {
+        const derivedStateDir = path.dirname(path.dirname(resolvedDesc));
+        candidates.push(
+          path.join(derivedStateDir, "local-media", "gateway.json"),
+        );
+      }
+    }
   }
 
   for (const descriptorPath of candidates) {
     try {
+      const parentDir = path.dirname(descriptorPath);
+      const parentStat = fs.lstatSync(parentDir);
+      if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
+        continue;
+      }
       const stat = fs.lstatSync(descriptorPath);
       if (
         !stat.isFile() ||
@@ -179,12 +197,16 @@ export function detectRasterImageMime(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+export interface LocalOcrOutcome {
+  readonly status: "ok" | "empty" | "unconfigured" | "unavailable";
+  readonly text: string | null;
+}
+
 /**
- * Best-effort on-device local OCR fallback via the co-located Local Computer
- * Daemon loopback gateway (`POST /v1/local-media/ocr`). Never throws: returns
- * `null` whenever local OCR is unavailable, not installed, or times out.
+ * Structured on-device local OCR fallback that distinguishes unconfigured
+ * environments from empty recognition results and transient unavailability.
  */
-export async function recognizeImageViaLocalOcr(
+export async function recognizeImageViaLocalOcrDetailed(
   imageBytes: Uint8Array,
   options?: {
     readonly mimeType?: string;
@@ -192,34 +214,39 @@ export async function recognizeImageViaLocalOcr(
     readonly timeoutMs?: number;
     readonly env?: NodeJS.ProcessEnv;
   },
-): Promise<string | null> {
+): Promise<LocalOcrOutcome> {
   if (
     imageBytes.byteLength === 0 ||
     imageBytes.byteLength > MAX_LOCAL_OCR_IMAGE_BYTES
   ) {
-    return null;
+    return { status: "unavailable", text: null };
   }
   const mimeType = options?.mimeType ?? detectRasterImageMime(imageBytes);
   if (!mimeType) {
-    return null;
+    return { status: "unavailable", text: null };
   }
 
   if (testOverrideRecognizer) {
     try {
       const text = await testOverrideRecognizer(imageBytes, mimeType);
       const trimmed = typeof text === "string" ? text.trim() : "";
-      return trimmed.length > 0 ? trimmed : null;
+      return trimmed.length > 0
+        ? { status: "ok", text: trimmed }
+        : { status: "empty", text: null };
     } catch {
-      return null;
+      return { status: "unavailable", text: null };
     }
   }
 
   const gateway = resolveLocalOcrGateway(options?.env);
   if (!gateway) {
-    return null;
+    return { status: "unconfigured", text: null };
   }
 
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_LOCAL_OCR_TIMEOUT_MS;
+  const timeoutMs = Math.max(
+    1,
+    options?.timeoutMs ?? DEFAULT_LOCAL_OCR_TIMEOUT_MS,
+  );
   try {
     const response = await fetch(`${gateway.url}/v1/local-media/ocr`, {
       method: "POST",
@@ -235,18 +262,39 @@ export async function recognizeImageViaLocalOcr(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      return null;
+      await response.body?.cancel().catch(() => undefined);
+      return { status: "unavailable", text: null };
     }
     const parsed: unknown = await response.json();
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
+      return { status: "unavailable", text: null };
     }
     const rawText = (parsed as Record<string, unknown>).text;
     const trimmed = typeof rawText === "string" ? rawText.trim() : "";
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0
+      ? { status: "ok", text: trimmed }
+      : { status: "empty", text: null };
   } catch {
-    return null;
+    return { status: "unavailable", text: null };
   }
+}
+
+/**
+ * Best-effort on-device local OCR fallback via the co-located Local Computer
+ * Daemon loopback gateway (`POST /v1/local-media/ocr`). Never throws: returns
+ * `null` whenever local OCR is unavailable, not installed, or times out.
+ */
+export async function recognizeImageViaLocalOcr(
+  imageBytes: Uint8Array,
+  options?: {
+    readonly mimeType?: string;
+    readonly model?: string;
+    readonly timeoutMs?: number;
+    readonly env?: NodeJS.ProcessEnv;
+  },
+): Promise<string | null> {
+  const outcome = await recognizeImageViaLocalOcrDetailed(imageBytes, options);
+  return outcome.text;
 }
 
 const CRC32_TABLE = (() => {

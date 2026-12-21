@@ -1616,13 +1616,18 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (
     code === "LOCAL_AI_CONTROL_TIMEOUT" ||
     code === "LOCAL_AI_CONTROL_EXPIRED" ||
-    code === "HUB_SEARCH_TIMEOUT"
+    code === "HUB_SEARCH_TIMEOUT" ||
+    code === "LOCAL_MEDIA_TIMEOUT"
   )
     return 504;
   if (code === "POLICY_LOCKED" || code === "AUTOREVIEW_POLICY_LOCKED")
     return 403;
   if (code === "LOCAL_HEALTH_NOT_FOUND") return 404;
-  if (code === "HUB_SEARCH_RATE_LIMITED") return 503;
+  if (
+    code === "HUB_SEARCH_RATE_LIMITED" ||
+    code === "LOCAL_MEDIA_NOT_INSTALLED"
+  )
+    return 503;
   if (LOCAL_AI_CONTROL_400_CODES.has(code)) return 400;
   if (LOCAL_AI_CONTROL_409_CODES.has(code)) return 409;
   return 502;

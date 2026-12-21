@@ -324,6 +324,86 @@ def _parse_python_version_bounds(spec_str: str) -> Tuple[Optional[Tuple[int, int
     return min_ver, max_exc
 
 
+def _effective_python_version_spec(spec: EngineSpec, platform_info: Dict[str, Any]) -> str:
+    os_name = str(platform_info.get("os") or "").strip().lower()
+    raw_arch = str(platform_info.get("arch") or "").strip().lower()
+    arch = "x86_64" if raw_arch in ("x64", "amd64", "x86_64") else ("arm64" if raw_arch in ("aarch64", "arm64") else raw_arch)
+    key = f"{os_name}/{arch}"
+    for plat, py_spec in spec.platform_python_version_specs:
+        if plat.strip().lower() == key and py_spec.strip():
+            return py_spec.strip()
+    return spec.python_version_spec.strip()
+
+
+def _find_compatible_system_python(
+    min_ver: Optional[Tuple[int, int]],
+    max_exc: Optional[Tuple[int, int]],
+) -> Optional[str]:
+    candidates: List[str] = []
+    # Prefer the highest supported Python 3.x minor version within bounds.
+    preferred_names = ["python3.13", "python3.12", "python3.11", "python3"]
+    if max_exc is not None and max_exc >= (3, 15):
+        preferred_names.insert(0, "python3.14")
+    for name in preferred_names:
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    if sys.platform == "darwin":
+        for prefix in ("/usr/local/bin", "/opt/homebrew/bin", "/Library/Frameworks/Python.framework/Versions/3.13/bin", "/Library/Frameworks/Python.framework/Versions/3.12/bin", "/Library/Frameworks/Python.framework/Versions/3.11/bin"):
+            for name in ("python3.13", "python3.12", "python3.11"):
+                cand = os.path.join(prefix, name)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    candidates.append(cand)
+    seen = set()
+    for cand in candidates:
+        norm = os.path.abspath(cand)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if _python_fits_version_bounds(norm, min_ver, max_exc):
+            return norm
+    return None
+
+
+def _resolve_engine_python_selector(
+    spec: EngineSpec,
+    platform_info: Dict[str, Any],
+    *,
+    python_bin: Optional[str],
+    uv_path: Optional[str],
+) -> Tuple[str, str]:
+    """Return (base_python, venv_python_selector) enforcing per-platform Python bounds.
+
+    Raises MultimodalError(PYTHON_VERSION_UNSUPPORTED) when no compatible Python
+    exists and uv cannot provision one (e.g. Intel Mac running Python 3.14
+    without uv, where onnxruntime has no cp314 wheel).
+    """
+    base_python = python_bin or sys.executable
+    effective_spec = _effective_python_version_spec(spec, platform_info)
+    if not effective_spec:
+        return base_python, base_python
+
+    min_v, max_v = _parse_python_version_bounds(effective_spec)
+    if _python_fits_version_bounds(base_python, min_v, max_v):
+        return base_python, base_python
+
+    if uv_path and not python_bin:
+        return base_python, effective_spec
+
+    if not python_bin:
+        alt = _find_compatible_system_python(min_v, max_v)
+        if alt:
+            return alt, alt
+
+    os_name = str(platform_info.get("os") or "").strip().lower()
+    raw_arch = str(platform_info.get("arch") or "").strip().lower()
+    arch = "x86_64" if raw_arch in ("x64", "amd64", "x86_64") else raw_arch
+    raise MultimodalError(
+        "PYTHON_VERSION_UNSUPPORTED",
+        f"{spec.name} on {os_name}/{arch} requires Python {effective_spec} for prebuilt wheels; install uv or a compatible Python version (e.g. Python 3.11-3.13) and retry.",
+    )
+
+
 def _write_engine_launcher(
     venv_bin: Path,
     launcher_name: str,
@@ -487,12 +567,16 @@ def install_engine(
         venv_python = venv_bin / ("python.exe" if os.name == "nt" else "python")
 
         uv_path = None if disable_uv else _find_uv(paths.resolved_home())
-        base_python = python_bin or sys.executable
-        venv_python_selector = base_python
-        if uv_path and not python_bin and spec.python_version_spec:
-            min_v, max_v = _parse_python_version_bounds(spec.python_version_spec)
-            if not _python_fits_version_bounds(base_python, min_v, max_v):
-                venv_python_selector = spec.python_version_spec
+        if package_override:
+            base_python = python_bin or sys.executable
+            venv_python_selector = base_python
+        else:
+            base_python, venv_python_selector = _resolve_engine_python_selector(
+                spec,
+                platform_info,
+                python_bin=python_bin,
+                uv_path=uv_path,
+            )
 
         install_packages: List[str] = (
             [package_override]

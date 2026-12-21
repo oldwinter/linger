@@ -26,6 +26,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -49,10 +50,11 @@ var localMediaIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$`
 // co-located TeamHub instances can relay large images without using the 4 MiB
 // WebSocket control frame channel.
 type LocalMediaGatewayDescriptor struct {
-	URL       string `json:"url"`
-	Token     string `json:"token"`
-	PID       int    `json:"pid"`
-	UpdatedAt string `json:"updated_at"`
+	URL        string `json:"url"`
+	Token      string `json:"token"`
+	ComputerID string `json:"computer_id,omitempty"`
+	PID        int    `json:"pid"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 // LocalMediaJobRecord captures the status and integrity metadata of one local
@@ -98,6 +100,7 @@ type LocalMediaOptions struct {
 	Manager             *multimodal.Manager
 	ExtraPathDirs       []string
 	StateDirectory      string
+	ComputerID          string
 	BaseDirectory       string
 	ToolsDirectory      string
 	PythonPath          string
@@ -125,6 +128,8 @@ type LocalMediaService struct {
 	omlxRunningProbe    func() bool
 	onOMLXControl       func(ctx context.Context, action string) error
 	stateDirectory      string
+	computerID          string
+	onnxInstanceID      string
 	listenAddress       string
 	bearerToken         string
 	maxCachedBytes      int
@@ -135,6 +140,7 @@ type LocalMediaService struct {
 	serviceCtx    context.Context
 	serviceCancel context.CancelFunc
 	videoWG       sync.WaitGroup
+	onnxSyncMu    sync.Mutex
 
 	mu               sync.Mutex
 	closed           bool
@@ -269,8 +275,12 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	instanceID, err := randomHexToken(12)
+	if err != nil {
+		instanceID = fmt.Sprintf("onnx-%d-%d", os.Getpid(), time.Now().UnixNano())
+	}
 	serviceCtx, serviceCancel := context.WithCancel(context.Background())
-	return &LocalMediaService{
+	svc := &LocalMediaService{
 		arbiter:             arbiter,
 		mflux:               mflux,
 		wanVideo:            wanVideo,
@@ -279,6 +289,8 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		omlxRunningProbe:    opts.OMLXRunningProbe,
 		onOMLXControl:       opts.OnOMLXControl,
 		stateDirectory:      strings.TrimSpace(opts.StateDirectory),
+		computerID:          strings.TrimSpace(opts.ComputerID),
+		onnxInstanceID:      instanceID,
 		listenAddress:       listenAddr,
 		bearerToken:         token,
 		maxCachedBytes:      maxCached,
@@ -289,7 +301,13 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 		serviceCancel:       serviceCancel,
 		jobs:                make(map[string]LocalMediaJobRecord),
 		artifacts:           make(map[string]cachedLocalMediaArtifact),
-	}, nil
+	}
+	if manager != nil {
+		manager.SetOnAsyncActionSettled(func(_ multimodal.ManagerActionRequest, _ error) {
+			svc.SyncONNXRetrievalFallback()
+		})
+	}
+	return svc, nil
 }
 
 func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string, lib LocalModelLibrary) *LocalMediaService {
@@ -400,6 +418,29 @@ func (s *LocalMediaService) Start() error {
 	return nil
 }
 
+// SetComputerID binds this gateway instance to a specific Local Computer ID
+// and refreshes gateway.json if the loopback HTTP gateway is already running.
+func (s *LocalMediaService) SetComputerID(computerID string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(computerID)
+	s.mu.Lock()
+	if s.computerID == trimmed {
+		s.mu.Unlock()
+		return
+	}
+	s.computerID = trimmed
+	url := s.gatewayURL
+	closed := s.closed
+	s.mu.Unlock()
+	if !closed && url != "" && s.stateDirectory != "" {
+		if err := s.writeGatewayDescriptor(url); err != nil {
+			slog.Warn("local_media.gateway_descriptor_refresh_failed", "error", err)
+		}
+	}
+}
+
 // SyncONNXRetrievalFallback reconciles the cross-platform ONNX retrieval
 // fallback descriptor at <stateDir>/local-models/omlx-runtime.json whenever
 // oMLX is not active and ONNX embedding or reranking weights are installed.
@@ -407,9 +448,16 @@ func (s *LocalMediaService) SyncONNXRetrievalFallback() {
 	if s == nil || s.onnx == nil || strings.TrimSpace(s.stateDirectory) == "" {
 		return
 	}
+	s.onnxSyncMu.Lock()
+	defer s.onnxSyncMu.Unlock()
+
 	s.mu.Lock()
+	closed := s.closed
 	omlxProbe := s.omlxRunningProbe
 	s.mu.Unlock()
+	if closed {
+		return
+	}
 	omlxActive := omlxProbe != nil && omlxProbe()
 	localModelsStateDir := filepath.Join(filepath.Clean(s.stateDirectory), "local-models")
 
@@ -425,13 +473,15 @@ func (s *LocalMediaService) SyncONNXRetrievalFallback() {
 		}
 	}
 	if _, err := localmodels.SyncONNXRetrievalFallbackDescriptor(localmodels.ONNXRetrievalFallbackOptions{
-		StateDirectory: localModelsStateDir,
-		BaseURL:        baseURL,
-		APIKey:         token,
-		EmbeddingModel: st.EmbeddingModel,
-		RerankModel:    st.RerankModel,
-		OMLXActive:     omlxActive,
-		Now:            s.now,
+		StateDirectory:  localModelsStateDir,
+		BaseURL:         baseURL,
+		APIKey:          token,
+		EmbeddingModel:  st.EmbeddingModel,
+		RerankModel:     st.RerankModel,
+		OMLXActive:      omlxActive,
+		OMLXActiveProbe: omlxProbe,
+		OwnerID:         s.onnxInstanceID,
+		Now:             s.now,
 	}); err != nil {
 		slog.Warn("local_media.onnx_retrieval_descriptor_sync_failed", "error", err)
 	}
@@ -674,6 +724,7 @@ func (s *LocalMediaService) Manage(ctx context.Context, rawPayload json.RawMessa
 					Message: err.Error(),
 				}
 			}
+			s.SyncONNXRetrievalFallback()
 			return map[string]any{
 				"accepted": true,
 				"status":   s.StatusPayloadContext(ctx),
@@ -713,8 +764,9 @@ func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage)
 	}
 	imgBytes, err := decodeBase64OCRImage(body.ImageBase64)
 	if err != nil {
+		_, code := classifyLocalMediaError(err)
 		return nil, &multimodal.ManagerActionError{
-			Code:    "INVALID_INPUT",
+			Code:    code,
 			Message: err.Error(),
 		}
 	}
@@ -788,6 +840,14 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 		if err := s.manager.Close(ctx); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if strings.TrimSpace(s.stateDirectory) != "" {
+		s.onnxSyncMu.Lock()
+		localModelsStateDir := filepath.Join(filepath.Clean(s.stateDirectory), "local-models")
+		if revErr := localmodels.RevokeONNXRetrievalFallbackDescriptor(localModelsStateDir, s.onnxInstanceID); revErr != nil {
+			errs = append(errs, revErr)
+		}
+		s.onnxSyncMu.Unlock()
 	}
 	if s.arbiter != nil {
 		s.arbiter.Close()
@@ -934,7 +994,8 @@ func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := parseOCRHTTPRequest(w, r)
 	if err != nil {
-		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		status, code := classifyLocalMediaError(err)
+		writeLocalMediaError(w, status, code, err.Error())
 		return
 	}
 	res, err := s.onnx.OCR(r.Context(), req)
@@ -949,7 +1010,7 @@ func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
 func decodeBase64OCRImage(raw string) ([]byte, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return nil, errors.New("image_base64 is required")
+		return nil, fmt.Errorf("%w: image_base64 is required", multimodal.ErrInvalidOCRRequest)
 	}
 	if strings.HasPrefix(trimmed, "data:") {
 		if idx := strings.IndexByte(trimmed, ','); idx >= 0 {
@@ -957,14 +1018,17 @@ func decodeBase64OCRImage(raw string) ([]byte, error) {
 		}
 	}
 	if base64.StdEncoding.DecodedLen(len(trimmed)) > multimodal.MaxOCRImageBytes+4 {
-		return nil, fmt.Errorf("image exceeds %d byte limit", multimodal.MaxOCRImageBytes)
+		return nil, fmt.Errorf("%w: image exceeds %d byte limit", multimodal.ErrOCRPayloadTooLarge, multimodal.MaxOCRImageBytes)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(trimmed)
 	if err != nil {
-		return nil, errors.New("image_base64 must be valid standard base64")
+		return nil, fmt.Errorf("%w: image_base64 must be valid standard base64", multimodal.ErrInvalidOCRRequest)
 	}
-	if len(decoded) == 0 || len(decoded) > multimodal.MaxOCRImageBytes {
-		return nil, fmt.Errorf("image must be between 1 and %d bytes", multimodal.MaxOCRImageBytes)
+	if len(decoded) == 0 {
+		return nil, fmt.Errorf("%w: image payload is empty", multimodal.ErrInvalidOCRRequest)
+	}
+	if len(decoded) > multimodal.MaxOCRImageBytes {
+		return nil, fmt.Errorf("%w: image exceeds %d byte limit", multimodal.ErrOCRPayloadTooLarge, multimodal.MaxOCRImageBytes)
 	}
 	return decoded, nil
 }
@@ -976,7 +1040,7 @@ func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCR
 		r.Body = http.MaxBytesReader(w, r.Body, localMediaMaxMultipartBytes)
 		mr, err := r.MultipartReader()
 		if err != nil {
-			return multimodal.OCRRequest{}, errors.New("invalid multipart OCR request")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: invalid multipart OCR request", multimodal.ErrInvalidOCRRequest)
 		}
 		var req multimodal.OCRRequest
 		partCount := 0
@@ -986,19 +1050,30 @@ func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCR
 				break
 			}
 			if nextErr != nil {
-				return multimodal.OCRRequest{}, errors.New("invalid multipart OCR request")
+				var maxErr *http.MaxBytesError
+				if errors.As(nextErr, &maxErr) {
+					return multimodal.OCRRequest{}, fmt.Errorf("%w: multipart OCR request exceeds size limit", multimodal.ErrOCRPayloadTooLarge)
+				}
+				return multimodal.OCRRequest{}, fmt.Errorf("%w: invalid multipart OCR request", multimodal.ErrInvalidOCRRequest)
 			}
 			partCount++
 			if partCount > localMediaMaxMultipartParts {
 				_ = part.Close()
-				return multimodal.OCRRequest{}, errors.New("multipart request contains too many parts")
+				return multimodal.OCRRequest{}, fmt.Errorf("%w: multipart request contains too many parts", multimodal.ErrInvalidOCRRequest)
 			}
 			name := part.FormName()
 			if name == "image" || name == "file" {
 				raw, readErr := io.ReadAll(io.LimitReader(part, multimodal.MaxOCRImageBytes+1))
 				_ = part.Close()
-				if readErr != nil || len(raw) > multimodal.MaxOCRImageBytes {
-					return multimodal.OCRRequest{}, errors.New("OCR image exceeds 12 MiB limit")
+				if readErr != nil {
+					var maxErr *http.MaxBytesError
+					if errors.As(readErr, &maxErr) {
+						return multimodal.OCRRequest{}, fmt.Errorf("%w: OCR image exceeds 12 MiB limit", multimodal.ErrOCRPayloadTooLarge)
+					}
+					return multimodal.OCRRequest{}, fmt.Errorf("%w: failed to read OCR image part", multimodal.ErrInvalidOCRRequest)
+				}
+				if len(raw) > multimodal.MaxOCRImageBytes {
+					return multimodal.OCRRequest{}, fmt.Errorf("%w: OCR image exceeds 12 MiB limit", multimodal.ErrOCRPayloadTooLarge)
 				}
 				req.ImageBytes = raw
 				continue
@@ -1006,7 +1081,7 @@ func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCR
 			valBytes, readErr := io.ReadAll(io.LimitReader(part, 1024))
 			_ = part.Close()
 			if readErr != nil {
-				return multimodal.OCRRequest{}, errors.New("failed to read multipart field")
+				return multimodal.OCRRequest{}, fmt.Errorf("%w: failed to read multipart field", multimodal.ErrInvalidOCRRequest)
 			}
 			if name == "model" {
 				req.Model = strings.TrimSpace(string(valBytes))
@@ -1015,25 +1090,28 @@ func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCR
 			}
 		}
 		if len(req.ImageBytes) == 0 {
-			return multimodal.OCRRequest{}, errors.New("image file part is required")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: image file part is required", multimodal.ErrInvalidOCRRequest)
 		}
 		return req, nil
 	case strings.HasPrefix(ct, "image/") || ct == "application/octet-stream":
 		raw, err := io.ReadAll(io.LimitReader(r.Body, multimodal.MaxOCRImageBytes+1))
 		if err != nil {
-			return multimodal.OCRRequest{}, errors.New("failed to read image body")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: failed to read image body", multimodal.ErrInvalidOCRRequest)
 		}
-		if len(raw) == 0 || len(raw) > multimodal.MaxOCRImageBytes {
-			return multimodal.OCRRequest{}, errors.New("OCR image exceeds 12 MiB limit")
+		if len(raw) == 0 {
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: image payload is empty", multimodal.ErrInvalidOCRRequest)
+		}
+		if len(raw) > multimodal.MaxOCRImageBytes {
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: OCR image exceeds 12 MiB limit", multimodal.ErrOCRPayloadTooLarge)
 		}
 		return multimodal.OCRRequest{ImageBytes: raw, MimeType: ct}, nil
 	default:
 		rawBody, err := io.ReadAll(io.LimitReader(r.Body, localMediaMaxJSONBodyBytes+1))
 		if err != nil {
-			return multimodal.OCRRequest{}, errors.New("failed to read JSON request body")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: failed to read JSON request body", multimodal.ErrInvalidOCRRequest)
 		}
 		if len(rawBody) > localMediaMaxJSONBodyBytes {
-			return multimodal.OCRRequest{}, errors.New("JSON request body exceeds size limit")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: JSON request body exceeds size limit", multimodal.ErrOCRPayloadTooLarge)
 		}
 		var body struct {
 			ImageBase64 string `json:"image_base64"`
@@ -1041,7 +1119,7 @@ func parseOCRHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.OCR
 			Model       string `json:"model,omitempty"`
 		}
 		if err := json.Unmarshal(rawBody, &body); err != nil {
-			return multimodal.OCRRequest{}, errors.New("invalid JSON request body")
+			return multimodal.OCRRequest{}, fmt.Errorf("%w: invalid JSON request body", multimodal.ErrInvalidOCRRequest)
 		}
 		imgBytes, err := decodeBase64OCRImage(body.ImageBase64)
 		if err != nil {
@@ -1363,11 +1441,15 @@ func (s *LocalMediaService) writeGatewayDescriptor(gatewayURL string) error {
 	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("local media gateway descriptor %q is a symlink", target)
 	}
+	s.mu.Lock()
+	computerID := s.computerID
+	s.mu.Unlock()
 	desc := LocalMediaGatewayDescriptor{
-		URL:       gatewayURL,
-		Token:     s.bearerToken,
-		PID:       os.Getpid(),
-		UpdatedAt: s.now().UTC().Format(time.RFC3339),
+		URL:        gatewayURL,
+		Token:      s.bearerToken,
+		ComputerID: computerID,
+		PID:        os.Getpid(),
+		UpdatedAt:  s.now().UTC().Format(time.RFC3339),
 	}
 	data, err := json.MarshalIndent(desc, "", "  ")
 	if err != nil {
@@ -1534,6 +1616,10 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 
 func classifyLocalMediaError(err error) (int, string) {
 	switch {
+	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):
+		return http.StatusConflict, airgap.ErrorCodeBlocked
+	case errors.Is(err, multimodal.ErrOCRPayloadTooLarge):
+		return http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE"
 	case errors.Is(err, multimodal.ErrUnknownImagePreset),
 		errors.Is(err, multimodal.ErrInvalidImageRequest),
 		errors.Is(err, multimodal.ErrUnknownVideoPreset),

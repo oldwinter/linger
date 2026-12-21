@@ -77,8 +77,12 @@ var (
 	ErrONNXNotInstalled = errors.New("onnx-runtime engine is not installed")
 	// ErrONNXModelNotInstalled reports that the requested ONNX model weights are absent or incomplete.
 	ErrONNXModelNotInstalled = errors.New("required local ONNX model weights are not installed")
+	// ErrONNXAirgapBlocked reports that air-gapped mode blocks missing local ONNX engine/model fetch.
+	ErrONNXAirgapBlocked = errors.New("local ONNX inference blocked by air-gapped mode")
 	// ErrInvalidOCRRequest reports invalid or unsupported OCR input bytes.
 	ErrInvalidOCRRequest = errors.New("invalid local OCR request")
+	// ErrOCRPayloadTooLarge reports an OCR input exceeding size or resolution bounds (HTTP 413).
+	ErrOCRPayloadTooLarge = errors.New("local OCR payload exceeds size limit")
 	// ErrONNXServerFailed reports a loopback ONNX server launch or inference failure.
 	ErrONNXServerFailed = errors.New("local ONNX inference server failed")
 )
@@ -174,6 +178,7 @@ type ONNXAdapter struct {
 	hasRunningAccel bool
 	inFlight        int
 	idleTimer       *time.Timer
+	stopWg          sync.WaitGroup
 
 	// Stable authenticated loopback proxy for LocalRetrievalClient (/v1/embeddings, /v1/rerank).
 	proxyListener net.Listener
@@ -278,6 +283,14 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 		return false
 	}
 	if modelID == ONNXModelOCRID {
+		// Enforce parity with Python's v2 composite manifest verification when
+		// .complete.json is present: reject single-repo or partial manifests.
+		if !verifyCompositeManifestIfPresent(a.baseDir, candidate, []expectedCompositeArtifact{
+			{RepoID: "PaddlePaddle/PP-OCRv6_medium_det_onnx", Subdir: "det"},
+			{RepoID: "PaddlePaddle/PP-OCRv6_medium_rec_onnx", Subdir: "rec"},
+		}) {
+			return false
+		}
 		// Composite PP-OCRv6 pack must have both det and rec ONNX weights + rec vocab.
 		for _, rel := range []string{
 			filepath.Join("det", "inference.onnx"),
@@ -292,6 +305,105 @@ func (a *ONNXAdapter) ModelInstalled(modelID string) bool {
 			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+type expectedCompositeArtifact struct {
+	RepoID string
+	Subdir string
+}
+
+// verifyCompositeManifestIfPresent enforces that if a multi-repo model directory
+// has a .complete.json manifest, it must be a valid v2 manifest whose artifacts
+// array covers every expected (repo_id, subdir) component with non-empty verified
+// files (matching packages/localmodels-multimodal/models.py:_manifest_covers_artifacts).
+func verifyCompositeManifestIfPresent(baseDir, candidateDir string, expected []expectedCompositeArtifact) bool {
+	if len(expected) == 0 {
+		return true
+	}
+	cleanCandidate := filepath.Clean(candidateDir)
+	manifestPath := filepath.Join(cleanCandidate, ".complete.json")
+	mInfo, mErr := os.Lstat(manifestPath)
+	if mErr != nil {
+		return os.IsNotExist(mErr)
+	}
+	if ensureNoSymlinkPath(baseDir, manifestPath) != nil || mInfo.Mode()&os.ModeSymlink != 0 || !mInfo.Mode().IsRegular() || mInfo.Size() <= 0 || mInfo.Size() > 256<<10 {
+		return false
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || len(raw) == 0 || len(raw) > 256<<10 {
+		return false
+	}
+	var manifest struct {
+		SchemaVersion int `json:"schema_version"`
+		Artifacts     []struct {
+			RepoID   string `json:"repo_id"`
+			Subdir   string `json:"subdir"`
+			Revision string `json:"revision"`
+			Files    []struct {
+				Path string `json:"path"`
+				Size int64  `json:"size"`
+			} `json:"files"`
+		} `json:"artifacts"`
+	}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return false
+	}
+	if manifest.SchemaVersion != 2 || len(manifest.Artifacts) != len(expected) {
+		return false
+	}
+	type artKey struct {
+		repoID string
+		subdir string
+	}
+	found := make(map[artKey]bool, len(manifest.Artifacts))
+	for _, art := range manifest.Artifacts {
+		repo := strings.TrimSpace(art.RepoID)
+		sub := strings.TrimSpace(art.Subdir)
+		if repo == "" || strings.TrimSpace(art.Revision) == "" || len(art.Files) == 0 {
+			return false
+		}
+		if sub != "" && !isSafeRelModelPath(sub) {
+			return false
+		}
+		k := artKey{repoID: repo, subdir: sub}
+		if found[k] {
+			return false
+		}
+		hasWeight := false
+		for _, f := range art.Files {
+			if !isSafeRelModelPath(f.Path) {
+				return false
+			}
+			full := filepath.Join(cleanCandidate, filepath.FromSlash(f.Path))
+			if sub != "" {
+				full = filepath.Join(cleanCandidate, filepath.FromSlash(sub), filepath.FromSlash(f.Path))
+			}
+			if ensureNoSymlinkPath(cleanCandidate, full) != nil {
+				return false
+			}
+			fInfo, fErr := os.Lstat(full)
+			if fErr != nil || fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() || fInfo.Size() <= 0 {
+				return false
+			}
+			if f.Size > 0 && fInfo.Size() != f.Size {
+				return false
+			}
+			ext := strings.ToLower(filepath.Ext(f.Path))
+			if ext == ".onnx" || ext == ".ort" || ext == ".safetensors" || ext == ".gguf" || ext == ".bin" {
+				hasWeight = true
+			}
+		}
+		if !hasWeight {
+			return false
+		}
+		found[k] = true
+	}
+	for _, exp := range expected {
+		if !found[artKey{repoID: exp.RepoID, subdir: exp.Subdir}] {
+			return false
 		}
 	}
 	return true
@@ -445,7 +557,9 @@ func (a *ONNXAdapter) ReloadHardwareAccel(enabled bool) {
 	cmd := a.cmd
 	exited := a.exited
 	a.clearServerLocked()
+	a.stopWg.Add(1)
 	a.mu.Unlock()
+	defer a.stopWg.Done()
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 	defer cancel()
@@ -467,19 +581,26 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 		return OCRResult{}, fmt.Errorf("%w: image payload is empty", ErrInvalidOCRRequest)
 	}
 	if len(req.ImageBytes) > MaxOCRImageBytes {
-		return OCRResult{}, fmt.Errorf("%w: image exceeds %d byte limit", ErrInvalidOCRRequest, MaxOCRImageBytes)
+		return OCRResult{}, fmt.Errorf("%w: image exceeds %d byte limit", ErrOCRPayloadTooLarge, MaxOCRImageBytes)
 	}
 	detectedMime, ok := detectOCRImageMimeType(req.ImageBytes)
 	if !ok {
 		return OCRResult{}, fmt.Errorf("%w: image must be PNG, JPEG, WebP, BMP, or TIFF", ErrInvalidOCRRequest)
 	}
+	if reqModel := strings.TrimSpace(req.Model); reqModel != "" && reqModel != ONNXModelOCRID {
+		return OCRResult{}, fmt.Errorf("%w: unsupported local OCR model %q (supported: %s)", ErrInvalidOCRRequest, reqModel, ONNXModelOCRID)
+	}
 	if !a.Installed() {
+		if airgap.Enabled() {
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "ocr_engine_install", "pypi.org")
+			return OCRResult{}, fmt.Errorf("%w: local ONNX Runtime engine is not installed locally", ErrONNXAirgapBlocked)
+		}
 		return OCRResult{}, fmt.Errorf("%w: %s", ErrONNXNotInstalled, ONNXInstallHint)
 	}
 	if !a.ModelInstalled(ONNXModelOCRID) {
 		if airgap.Enabled() {
 			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "ocr_inference_weight_fetch", "huggingface.co")
-			return OCRResult{}, fmt.Errorf("%w: %s: local PP-OCRv6 weights are not installed locally", ErrONNXModelNotInstalled, airgap.ErrorCodeBlocked)
+			return OCRResult{}, fmt.Errorf("%w: local PP-OCRv6 weights are not installed locally", ErrONNXAirgapBlocked)
 		}
 		return OCRResult{}, fmt.Errorf("%w: download %s in Settings > Models > Local model first", ErrONNXModelNotInstalled, ONNXModelOCRID)
 	}
@@ -532,7 +653,10 @@ func (a *ONNXAdapter) OCR(ctx context.Context, req OCRRequest) (OCRResult, error
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := extractONNXErrorMessage(rawBody)
-		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+		if resp.StatusCode == http.StatusRequestEntityTooLarge {
+			return OCRResult{}, fmt.Errorf("%w: %s", ErrOCRPayloadTooLarge, msg)
+		}
+		if resp.StatusCode == http.StatusBadRequest {
 			return OCRResult{}, fmt.Errorf("%w: %s", ErrInvalidOCRRequest, msg)
 		}
 		return OCRResult{}, fmt.Errorf("%w: HTTP %d: %s", ErrONNXServerFailed, resp.StatusCode, msg)
@@ -583,6 +707,7 @@ func (a *ONNXAdapter) Close(ctx context.Context) error {
 	if err := a.stopProcess(ctx, cmd, exited); err != nil {
 		errs = append(errs, err)
 	}
+	a.stopWg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -638,6 +763,11 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			return
 		}
 		if !a.Installed() || !a.ModelInstalled(requiredModelID) {
+			if airgap.Enabled() {
+				airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "onnx_retrieval_weight_fetch", "huggingface.co")
+				writeONNXProxyError(w, http.StatusConflict, airgap.ErrorCodeBlocked, "Air-Gapped Mode is active: required local ONNX model is not installed locally.")
+				return
+			}
 			writeONNXProxyError(w, http.StatusServiceUnavailable, "MODEL_NOT_INSTALLED", "Required local ONNX model is not installed.")
 			return
 		}
@@ -739,10 +869,12 @@ func (a *ONNXAdapter) acquireServer(ctx context.Context) (baseURL, token string,
 		oldCmd := a.cmd
 		oldExited := a.exited
 		a.clearServerLocked()
+		a.stopWg.Add(1)
 		a.mu.Unlock()
 		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 		_ = a.stopProcess(stopCtx, oldCmd, oldExited)
 		cancel()
+		a.stopWg.Done()
 	} else {
 		a.mu.Unlock()
 	}
@@ -801,7 +933,9 @@ func (a *ONNXAdapter) reclaimIfIdle(expectedCmd *exec.Cmd) {
 	cmd := a.cmd
 	exited := a.exited
 	a.clearServerLocked()
+	a.stopWg.Add(1)
 	a.mu.Unlock()
+	defer a.stopWg.Done()
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
 	defer cancel()

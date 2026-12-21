@@ -27,7 +27,10 @@ function resolvePdfjsAssetDirectory(relativeDirectory: string): string {
   );
 }
 
-export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
+export async function extractPdfMarkdown(
+  source: Uint8Array,
+  options?: { readonly ocrBudgetMs?: number },
+): Promise<string> {
   if (!Buffer.from(source.subarray(0, 1024)).includes(Buffer.from("%PDF-"))) {
     throw new DocumentNormalizationError("DOCUMENT_SOURCE_INVALID");
   }
@@ -46,6 +49,12 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
     if (document.numPages > MAX_DOCUMENT_PAGES) {
       throw new DocumentNormalizationError("DOCUMENT_SOURCE_TOO_LARGE");
     }
+    const ocrConfigured = isLocalOcrFallbackConfigured();
+    const ocrBudgetMs = Math.max(
+      0,
+      options?.ocrBudgetMs ?? MAX_PDF_DOCUMENT_OCR_BUDGET_MS,
+    );
+    const ocrDeadlineMs = ocrConfigured ? Date.now() + ocrBudgetMs : 0;
     const pages: string[] = [];
     for (let number = 1; number <= document.numPages; number++) {
       const page = await document.getPage(number);
@@ -60,8 +69,8 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
           .trim();
         if (native) {
           pages.push(native);
-        } else if (isLocalOcrFallbackConfigured()) {
-          const ocrText = await extractPdfPageOcrFallback(page);
+        } else if (ocrConfigured && Date.now() < ocrDeadlineMs) {
+          const ocrText = await extractPdfPageOcrFallback(page, ocrDeadlineMs);
           pages.push(ocrText);
         } else {
           pages.push("");
@@ -80,6 +89,8 @@ export async function extractPdfMarkdown(source: Uint8Array): Promise<string> {
 }
 
 const MAX_OCR_IMAGES_PER_PDF_PAGE = 4;
+const MAX_PDF_DOCUMENT_OCR_BUDGET_MS = 45_000;
+const MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS = 20_000;
 
 interface PdfImageObjectLike {
   readonly width?: number;
@@ -120,15 +131,21 @@ function resolvePdfImageObject(
   return null;
 }
 
-async function extractPdfPageOcrFallback(page: PdfPageLike): Promise<string> {
+async function extractPdfPageOcrFallback(
+  page: PdfPageLike,
+  ocrDeadlineMs: number,
+): Promise<string> {
   try {
     const { OPS } = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const opList = await page.getOperatorList();
     const seen = new Set<string>();
     const snippets: string[] = [];
+    let attempts = 0;
 
     for (let i = 0; i < opList.fnArray.length; i++) {
-      if (snippets.length >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
+      if (attempts >= MAX_OCR_IMAGES_PER_PDF_PAGE) break;
+      const remainingMs = ocrDeadlineMs - Date.now();
+      if (remainingMs <= 0) break;
       const fn = opList.fnArray[i];
       const args = opList.argsArray[i];
       let imageObj: PdfImageObjectLike | null = null;
@@ -171,8 +188,10 @@ async function extractPdfPageOcrFallback(page: PdfPageLike): Promise<string> {
       );
       if (!pngBytes) continue;
 
+      attempts += 1;
       const text = await recognizeImageViaLocalOcr(pngBytes, {
         mimeType: "image/png",
+        timeoutMs: Math.min(MAX_SINGLE_PDF_IMAGE_OCR_TIMEOUT_MS, remainingMs),
       });
       if (text) {
         snippets.push(text);

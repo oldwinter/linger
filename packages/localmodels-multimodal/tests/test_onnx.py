@@ -10,11 +10,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from localmodels_multimodal import engines  # noqa: E402
 from localmodels_multimodal.catalog import ENGINES_BY_ID, MODELS_BY_ID  # noqa: E402
 from localmodels_multimodal.catalog_onnx import (  # noqa: E402
     ONNX_ENGINE_ID,
@@ -53,13 +55,83 @@ class TestONNXCatalog(unittest.TestCase):
             ("windows", "x64"),
             ("windows", "x86_64"),
         ):
-            self.assertTrue(
-                is_platform_supported(
-                    eng.supported_platforms,
-                    {"os": os_name, "arch": arch, "allow_unsupported": False},
-                ),
-                f"expected onnx-runtime to support {os_name}/{arch}",
+            ok, reason = is_platform_supported(
+                eng.supported_platforms,
+                {"os": os_name, "arch": arch, "allow_unsupported": False},
             )
+            self.assertTrue(
+                ok,
+                f"expected onnx-runtime to support {os_name}/{arch}: {reason}",
+            )
+            self.assertEqual(reason, "")
+
+        # Negative cases: unsupported platforms must unpack to ok=False with a non-empty reason.
+        for os_name, arch in (("windows", "arm64"), ("freebsd", "x86_64")):
+            ok, reason = is_platform_supported(
+                eng.supported_platforms,
+                {"os": os_name, "arch": arch, "allow_unsupported": False},
+            )
+            self.assertFalse(
+                ok,
+                f"expected onnx-runtime NOT to support {os_name}/{arch}",
+            )
+            self.assertTrue(reason, f"expected non-empty reason for {os_name}/{arch}")
+
+    def test_intel_mac_caps_onnx_python_version_to_3_13(self) -> None:
+        eng = ENGINES_BY_ID[ONNX_ENGINE_ID]
+        # Intel Mac (x64 / x86_64) must cap at <3.14 because onnxruntime has no cp314 Intel Mac wheel.
+        self.assertEqual(
+            engines._effective_python_version_spec(eng, {"os": "darwin", "arch": "x64"}),
+            ">=3.11,<3.14",
+        )
+        self.assertEqual(
+            engines._effective_python_version_spec(eng, {"os": "darwin", "arch": "x86_64"}),
+            ">=3.11,<3.14",
+        )
+        # Apple Silicon macOS still allows Python 3.14.
+        self.assertEqual(
+            engines._effective_python_version_spec(eng, {"os": "darwin", "arch": "arm64"}),
+            ">=3.11,<3.15",
+        )
+
+        # On Intel Mac with Python 3.14 + uv available, selector must ask uv for >=3.11,<3.14.
+        with mock.patch.object(engines, "_python_fits_version_bounds", return_value=False):
+            _, selector = engines._resolve_engine_python_selector(
+                eng,
+                {"os": "darwin", "arch": "x64"},
+                python_bin=None,
+                uv_path="/usr/local/bin/uv",
+            )
+            self.assertEqual(selector, ">=3.11,<3.14")
+
+        # Without uv, Intel Mac on Python 3.14 must prefer a discovered Python 3.11-3.13.
+        with (
+            mock.patch.object(engines, "_python_fits_version_bounds", return_value=False),
+            mock.patch.object(engines, "_find_compatible_system_python", return_value="/usr/local/bin/python3.13"),
+        ):
+            base_py, selector = engines._resolve_engine_python_selector(
+                eng,
+                {"os": "darwin", "arch": "x64"},
+                python_bin=None,
+                uv_path=None,
+            )
+            self.assertEqual(base_py, "/usr/local/bin/python3.13")
+            self.assertEqual(selector, "/usr/local/bin/python3.13")
+
+        # Without uv and without any 3.11-3.13 interpreter, fail fast with a clear guidance code.
+        with (
+            mock.patch.object(engines, "_python_fits_version_bounds", return_value=False),
+            mock.patch.object(engines, "_find_compatible_system_python", return_value=None),
+        ):
+            with self.assertRaises(engines.MultimodalError) as ctx:
+                engines._resolve_engine_python_selector(
+                    eng,
+                    {"os": "darwin", "arch": "x64"},
+                    python_bin=None,
+                    uv_path=None,
+                )
+            self.assertEqual(ctx.exception.code, "PYTHON_VERSION_UNSUPPORTED")
+            self.assertIn(">=3.11,<3.14", ctx.exception.message)
 
         for model_id in (
             ONNX_MODEL_EMBEDDING_ID,
@@ -131,6 +203,119 @@ class TestONNXWorkerHelpers(unittest.TestCase):
             ),
             ["DmlExecutionProvider", "CPUExecutionProvider"],
         )
+
+    def test_ocr_stage_runtime_failure_falls_back_single_stage_to_cpu_and_retries(self) -> None:
+        class _FakeInput:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _FakeSession:
+            def __init__(self, name: str, *, fail_once: bool, counter: list[int], output: list[object]) -> None:
+                self._name = name
+                self._fail_once = fail_once
+                self._counter = counter
+                self._output = output
+
+            def get_inputs(self) -> list[_FakeInput]:
+                return [_FakeInput(self._name)]
+
+            def run(self, _outputs: object, _feed: dict[str, object]) -> list[object]:
+                self._counter[0] += 1
+                if self._fail_once:
+                    raise RuntimeError("CoreML execution error")
+                return self._output
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            det_path = root / "det.onnx"
+            rec_path = root / "rec.onnx"
+            det_path.write_bytes(b"det")
+            rec_path.write_bytes(b"rec")
+
+            # Case 1: det fails on CoreML -> only det rebuilt on CPU (det=2, rec=1).
+            det_calls = [0]
+            rec_calls = [0]
+            rebuilt_paths: list[Path] = []
+            rt = onnx_server.ONNXInferenceRuntime(models_root=root, hardware_accel_mode="gpu")
+            bundle: dict[str, object] = {
+                "det_sess": _FakeSession("det_in", fail_once=True, counter=det_calls, output=["det_ok"]),
+                "rec_sess": _FakeSession("rec_in", fail_once=False, counter=rec_calls, output=["rec_ok"]),
+                "det_input": "det_in",
+                "rec_input": "rec_in",
+                "det_onnx_path": det_path,
+                "rec_onnx_path": rec_path,
+                "trusted_root": root,
+                "det_provider": "CoreMLExecutionProvider",
+                "rec_provider": "CoreMLExecutionProvider",
+                "provider": "CoreMLExecutionProvider",
+            }
+
+            def fake_cpu_factory(path: Path, _trusted: Path) -> _FakeSession:
+                rebuilt_paths.append(path)
+                if path == det_path:
+                    return _FakeSession("det_in", fail_once=False, counter=det_calls, output=["det_cpu_ok"])
+                return _FakeSession("rec_in", fail_once=False, counter=rec_calls, output=["rec_cpu_ok"])
+
+            with mock.patch.object(rt, "_create_cpu_session", side_effect=fake_cpu_factory):
+                det_res = rt._run_ocr_stage_with_cpu_fallback(bundle, "det", "tensor_det")
+                rec_res = rt._run_ocr_stage_with_cpu_fallback(bundle, "rec", "tensor_rec")
+            self.assertEqual(det_res, ["det_cpu_ok"])
+            self.assertEqual(rec_res, ["rec_ok"])
+            self.assertEqual((det_calls[0], rec_calls[0]), (2, 1))
+            self.assertEqual(rebuilt_paths, [det_path])
+            self.assertEqual(bundle["det_provider"], "CPUExecutionProvider")
+            self.assertEqual(bundle["rec_provider"], "CoreMLExecutionProvider")
+            self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+
+            # Case 2: rec fails on CoreML -> only rec rebuilt on CPU (det=1, rec=2).
+            det_calls_2 = [0]
+            rec_calls_2 = [0]
+            rebuilt_paths_2: list[Path] = []
+            rt2 = onnx_server.ONNXInferenceRuntime(models_root=root, hardware_accel_mode="gpu")
+            bundle2: dict[str, object] = {
+                "det_sess": _FakeSession("det_in", fail_once=False, counter=det_calls_2, output=["det_ok"]),
+                "rec_sess": _FakeSession("rec_in", fail_once=True, counter=rec_calls_2, output=["rec_ok"]),
+                "det_input": "det_in",
+                "rec_input": "rec_in",
+                "det_onnx_path": det_path,
+                "rec_onnx_path": rec_path,
+                "trusted_root": root,
+                "det_provider": "CoreMLExecutionProvider",
+                "rec_provider": "CoreMLExecutionProvider",
+                "provider": "CoreMLExecutionProvider",
+            }
+
+            def fake_cpu_factory_2(path: Path, _trusted: Path) -> _FakeSession:
+                rebuilt_paths_2.append(path)
+                if path == rec_path:
+                    return _FakeSession("rec_in", fail_once=False, counter=rec_calls_2, output=["rec_cpu_ok"])
+                return _FakeSession("det_in", fail_once=False, counter=det_calls_2, output=["det_cpu_ok"])
+
+            with mock.patch.object(rt2, "_create_cpu_session", side_effect=fake_cpu_factory_2):
+                det_res2 = rt2._run_ocr_stage_with_cpu_fallback(bundle2, "det", "tensor_det")
+                rec_res2 = rt2._run_ocr_stage_with_cpu_fallback(bundle2, "rec", "tensor_rec")
+            self.assertEqual(det_res2, ["det_ok"])
+            self.assertEqual(rec_res2, ["rec_cpu_ok"])
+            self.assertEqual((det_calls_2[0], rec_calls_2[0]), (1, 2))
+            self.assertEqual(rebuilt_paths_2, [rec_path])
+            self.assertEqual(bundle2["det_provider"], "CoreMLExecutionProvider")
+            self.assertEqual(bundle2["rec_provider"], "CPUExecutionProvider")
+            self.assertEqual(bundle2["provider"], "CPUExecutionProvider")
+
+            # Case 3: CPU session failure must not retry endlessly.
+            cpu_calls = [0]
+            bundle3: dict[str, object] = {
+                "det_sess": _FakeSession("det_in", fail_once=True, counter=cpu_calls, output=[]),
+                "det_input": "det_in",
+                "det_onnx_path": det_path,
+                "trusted_root": root,
+                "det_provider": "CPUExecutionProvider",
+                "rec_provider": "CPUExecutionProvider",
+                "provider": "CPUExecutionProvider",
+            }
+            with self.assertRaises(RuntimeError):
+                rt2._run_ocr_stage_with_cpu_fallback(bundle3, "det", "tensor_det")
+            self.assertEqual(cpu_calls[0], 1)
 
 
 class TestONNXServerSecurityBoundary(unittest.TestCase):
@@ -232,6 +417,30 @@ class TestONNXServerSecurityBoundary(unittest.TestCase):
             body=body,
         )
         self.assertIn(status, (400, 409))
+
+        # 7. Unknown requested OCR model ID must be rejected with 400 (never echoed).
+        unknown_body = json.dumps(
+            {
+                "image_base64": base64.b64encode(
+                    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                ).decode("ascii"),
+                "model": "alternative-ocr",
+            }
+        ).encode("utf-8")
+        status, err_payload = self._request(
+            "POST",
+            "/v1/ocr",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+            body=unknown_body,
+        )
+        self.assertEqual(status, 400)
+        err_obj = err_payload.get("error")
+        self.assertIsInstance(err_obj, dict)
+        assert isinstance(err_obj, dict)
+        self.assertEqual(err_obj.get("code"), "UNKNOWN_OCR_MODEL")
 
 
 if __name__ == "__main__":

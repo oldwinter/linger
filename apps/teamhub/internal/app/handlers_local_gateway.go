@@ -162,7 +162,9 @@ func mapLocalGatewayErrorStatus(upstreamStatus int, code string) int {
 		"LOCAL_BENCHMARK_MEMORY_PRESSURE", "LOCAL_BENCHMARK_NOT_RUNNING",
 		"HUB_SEARCH_AIRGAP_BLOCKED", "AIRGAP_BLOCKED":
 		return http.StatusConflict
-	case "LOCAL_AI_CONTROL_UNSUPPORTED", "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE", "HUB_SEARCH_TIMEOUT":
+	case "LOCAL_MEDIA_TIMEOUT":
+		return http.StatusGatewayTimeout
+	case "LOCAL_MEDIA_NOT_INSTALLED", "LOCAL_AI_CONTROL_UNSUPPORTED", "LOCAL_AI_CONTROL_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE", "HUB_SEARCH_TIMEOUT":
 		return http.StatusServiceUnavailable
 	}
 	if upstreamStatus == http.StatusTooManyRequests {
