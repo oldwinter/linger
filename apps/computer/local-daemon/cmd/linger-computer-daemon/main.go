@@ -597,6 +597,7 @@ func run(args []string) (resultErr error) {
 		func() *localtools.Manager { return toolManager },
 	)
 	views.SetAssistantWorkspaceResolver(storageManager.ResolveOrCreateAssistantWorkspaceForNewContext)
+	views.SetAssistantWorkspaceValidator(storageManager.EnsureSafeExistingVisibleWorkspace)
 	resolver := lingercontext.ExecutionResolver{
 		ServiceCommand:           serviceCommand,
 		TeamHubCLIBin:            teamhubBin,

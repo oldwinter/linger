@@ -380,6 +380,67 @@ export interface EnsureAuthorizedPathResult {
   readonly created: boolean;
 }
 
+/**
+ * Checks whether an auto-managed `assistant_workspaces` grant is still
+ * referenced by ANY persisted instance (`scoped[*]` or legacy unscoped fields)
+ * either via `autoGrantRefs` or via an active `defaultRoot` / `customPath`.
+ */
+export function isAssistantAutoGrantReferencedAcrossConfig(
+  assistantWorkspaces:
+    | import("./config.js").AssistantWorkspacesConfig
+    | undefined,
+  grant: Pick<WorkspaceGrant, "grantId" | "path">,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (!assistantWorkspaces) return false;
+  const entries: readonly import("./config.js").AssistantWorkspacesScopedConfig[] =
+    assistantWorkspaces.scoped &&
+    Object.keys(assistantWorkspaces.scoped).length > 0
+      ? Object.values(assistantWorkspaces.scoped)
+      : [
+          {
+            ...(assistantWorkspaces.defaultRoot
+              ? { defaultRoot: assistantWorkspaces.defaultRoot }
+              : {}),
+            ...(assistantWorkspaces.overrides
+              ? { overrides: assistantWorkspaces.overrides }
+              : {}),
+            ...(assistantWorkspaces.autoGrantRefs
+              ? { autoGrantRefs: assistantWorkspaces.autoGrantRefs }
+              : {}),
+          },
+        ];
+
+  const normalizedGrantPath = normalizeWorkspacePath(grant.path, platform);
+  for (const entry of entries) {
+    if ((entry.autoGrantRefs?.[grant.grantId]?.length ?? 0) > 0) {
+      return true;
+    }
+    if (entry.defaultRoot) {
+      const normDefault = normalizeWorkspacePath(entry.defaultRoot, platform);
+      if (
+        normDefault === normalizedGrantPath ||
+        isWithinWorkspaceGrant(normalizedGrantPath, normDefault, platform)
+      ) {
+        return true;
+      }
+    }
+    if (entry.overrides) {
+      for (const ov of Object.values(entry.overrides)) {
+        if (!ov?.customPath) continue;
+        const normCustom = normalizeWorkspacePath(ov.customPath, platform);
+        if (
+          normCustom === normalizedGrantPath ||
+          isWithinWorkspaceGrant(normalizedGrantPath, normCustom, platform)
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export class WorkspaceGrantsModule implements Module {
   readonly name = "WorkspaceGrants";
   readonly dependsOn = ["Config"];
@@ -396,6 +457,7 @@ export class WorkspaceGrantsModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    await this.reconcileOrphanedAssistantAutoGrants();
     this.#offComputerChanged = ctx.bus.on("computer.changed", (computerId) => {
       if (computerId) void this.ensureDefault();
     });
@@ -492,15 +554,68 @@ export class WorkspaceGrantsModule implements Module {
   }
 
   /**
-   * Revokes a grant ONLY if it was auto-created by `assistant_workspaces`.
+   * Startup and on-demand reconciliation: compares all `assistant_workspaces`
+   * auto-managed grants against EVERY persisted instance's `autoGrantRefs` and
+   * configured paths, reclaiming crash-orphaned auto-grants while never
+   * touching user-added grants or grants still used by any instance.
+   */
+  reconcileOrphanedAssistantAutoGrants(): Promise<readonly string[]> {
+    const run = this.#mutationChain.then(() => {
+      const ctx = this.#ctx;
+      if (!ctx) return [];
+      const cfg = ctx.config.get();
+      const current = cfg.workspaceGrants;
+      const removedIds: string[] = [];
+      const remaining: WorkspaceGrant[] = [];
+      for (const grant of current) {
+        if (
+          grant.managedBy === "assistant_workspaces" &&
+          !isAssistantAutoGrantReferencedAcrossConfig(
+            cfg.assistantWorkspaces,
+            grant,
+            process.platform,
+          )
+        ) {
+          removedIds.push(grant.grantId);
+          continue;
+        }
+        remaining.push(grant);
+      }
+      if (removedIds.length > 0) {
+        ctx.config.update({ workspaceGrants: remaining });
+        ctx.bus.emit("grants.changed");
+        ctx.log.info("workspace_grant.auto_reconciled_orphans", {
+          count: removedIds.length,
+          grant_ids: removedIds,
+        });
+      }
+      return removedIds;
+    });
+    this.#mutationChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Revokes a grant ONLY if it was auto-created by `assistant_workspaces` and
+   * is no longer referenced by ANY persisted instance in `config.assistantWorkspaces`.
    * User-added grants (`managedBy === undefined`) are never removed.
    */
   revokeAutoManaged(grantId: string): Promise<boolean> {
     const run = this.#mutationChain.then(() => {
       const ctx = this.#ctx!;
-      const current = this.list();
+      const cfg = ctx.config.get();
+      const current = cfg.workspaceGrants;
       const target = current.find((g) => g.grantId === grantId);
       if (!target || target.managedBy !== "assistant_workspaces") {
+        return false;
+      }
+      if (
+        isAssistantAutoGrantReferencedAcrossConfig(
+          cfg.assistantWorkspaces,
+          target,
+          process.platform,
+        )
+      ) {
         return false;
       }
       const remaining = current.filter((g) => g.grantId !== grantId);

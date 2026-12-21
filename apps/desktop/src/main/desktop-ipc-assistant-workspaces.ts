@@ -44,6 +44,12 @@ const openFolderRequestSchema = z
     target: z.enum(ALLOWED_ASSISTANT_WORKSPACE_OPEN_TARGETS),
     agentId: opaqueAgentIdSchema.optional(),
     displayName: optionalDisplayNameSchema,
+    migrationId: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^[a-zA-Z0-9_-]+$/u, "Invalid migration identifier")
+      .optional(),
   })
   .strict()
   .superRefine((val, ctx) => {

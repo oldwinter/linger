@@ -35,6 +35,7 @@ import { storageManagerMessages as m } from "./storage-manager.messages";
 export interface AssistantMigrationReceipt {
   readonly agentId: string;
   readonly agentName: string;
+  readonly migrationId?: string;
   readonly status?: AssistantWorkspaceMigrationStatus;
   readonly destinationPath?: string;
   readonly copiedFiles: number;
@@ -101,6 +102,7 @@ export interface StorageAssistantFoldersPanelProps {
     target: AllowedAssistantWorkspaceOpenTarget,
     agentId?: string,
     displayName?: string,
+    migrationId?: string,
   ) => void;
   readonly onPickDefaultRoot: () => void;
   readonly onPickOverride: (agentId: string, displayName: string) => void;
@@ -133,6 +135,14 @@ function AssistantRowAvatar({
       />
     </span>
   );
+}
+
+function sanitizeFallbackFolderSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[/\\:*?"<>|]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .replace(/^[.\s]+|[.\s]+$/gu, "");
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : "Assistant";
 }
 
 function joinFriendlyChildPath(rootPath: string, childName: string): string {
@@ -218,7 +228,9 @@ export function StorageAssistantFoldersPanel({
 
       seenManagementIds.add(managementId);
       const local = byManagementId.get(managementId);
-      const fallbackFolder = displayName.trim() || managementId;
+      const fallbackFolder = sanitizeFallbackFolderSegment(
+        displayName.trim() || managementId,
+      );
       rows.push({
         rowKey: managementId,
         agentId: managementId,
@@ -580,6 +592,7 @@ export function StorageAssistantFoldersPanel({
                         : "assistant_current",
                       migrationReceipt.agentId,
                       migrationReceipt.agentName,
+                      migrationReceipt.migrationId,
                     )
                   }
                   size="compact"

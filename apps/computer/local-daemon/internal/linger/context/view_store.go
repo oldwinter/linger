@@ -167,18 +167,19 @@ type ViewStore struct {
 	ensureLocks map[string]*sync.Mutex
 	// verifiedMu guards the verified-file cache and its read counter. Downloads
 	// run without mu, so digest checks can run concurrently for different keys.
-	verifiedMu                 sync.Mutex
-	verifiedProjectionFiles    map[string]verifiedProjectionFile
-	projectionDigestReads      uint64
-	projectionFault            func(projectionMutationKind) error
-	projectionSyncDir          func(*os.Root, string) error
-	warm                       downloadWarmer
-	shared                     sharedTaskState
-	skills                     skillPackageCache
-	connectedMu                sync.Mutex
-	connected                  time.Time
-	assistantWorkspaceResolver func(agentID string) (string, error)
-	visibleCommitFault         func() error
+	verifiedMu                  sync.Mutex
+	verifiedProjectionFiles     map[string]verifiedProjectionFile
+	projectionDigestReads       uint64
+	projectionFault             func(projectionMutationKind) error
+	projectionSyncDir           func(*os.Root, string) error
+	warm                        downloadWarmer
+	shared                      sharedTaskState
+	skills                      skillPackageCache
+	connectedMu                 sync.Mutex
+	connected                   time.Time
+	assistantWorkspaceResolver  func(agentID string) (string, error)
+	assistantWorkspaceValidator func(dir string) error
+	visibleCommitFault          func() error
 }
 
 // SetAssistantWorkspaceResolver wires the resolver used when creating a brand
@@ -188,6 +189,15 @@ func (s *ViewStore) SetAssistantWorkspaceResolver(resolver func(agentID string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.assistantWorkspaceResolver = resolver
+}
+
+// SetAssistantWorkspaceValidator wires the validator/recreator used on same-
+// digest reuse when an already-bound visible workspace directory disappeared
+// externally and needs to be safely restored without rebinding to a new path.
+func (s *ViewStore) SetAssistantWorkspaceValidator(validator func(dir string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.assistantWorkspaceValidator = validator
 }
 
 // AgentContextSnapshots returns a read-only point-in-time list of all retained
@@ -459,9 +469,36 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 			return ViewRecord{}, err
 		}
 		if rebuildReason == "" {
-			s.refreshSharedTaskOnReuse(ctx, current)
+			if err := s.refreshSharedTaskOnReuse(ctx, current); err != nil {
+				return ViewRecord{}, err
+			}
 			s.ensureAgentProject(current)
 			return current, nil
+		}
+		if isVisibleWorkspaceRebuildReason(rebuildReason) {
+			s.sharedTaskLogger().Warn("runner.context_view.missing_visible_workspace_repair",
+				"agent_id", current.View.AgentID,
+				"execution_context_key", current.View.ExecutionContextKey,
+				"view_digest", current.View.ViewDigest,
+				"visible_workspace_path", current.VisibleWorkspacePath,
+				"reason", rebuildReason,
+				"error", missingErr)
+			if err := s.repairBoundVisibleWorkspace(current); err != nil {
+				return ViewRecord{}, err
+			}
+			if err := s.refreshSharedTaskOnReuse(ctx, current); err != nil {
+				return ViewRecord{}, err
+			}
+			recheckReason, recheckMissing, recheckErr := s.validateReadyWorkspace(current)
+			if recheckErr != nil {
+				return ViewRecord{}, recheckErr
+			}
+			if recheckReason == "" {
+				s.ensureAgentProject(current)
+				return current, nil
+			}
+			rebuildReason = recheckReason
+			missingErr = recheckMissing
 		}
 		s.sharedTaskLogger().Warn("runner.context_view.missing_workspace_rebuild",
 			"agent_id", current.View.AgentID,
@@ -1007,7 +1044,78 @@ func (s *ViewStore) validateReadyWorkspace(record ViewRecord) (rebuildReason str
 			}
 		}
 	}
+	if vis := strings.TrimSpace(record.VisibleWorkspacePath); vis != "" {
+		visInfo, visErr := os.Lstat(vis)
+		if errors.Is(visErr, os.ErrNotExist) {
+			return "visible_workspace_missing", visErr, nil
+		}
+		if visErr != nil {
+			return "", nil, visErr
+		}
+		if !realDirectory(visInfo) {
+			return "", nil, errors.New("Context visible workspace is unsafe")
+		}
+		if record.View.SharedTaskScope != nil || viewHasPlaygroundMapping(record.View.Mappings) {
+			pgPath := filepath.Join(vis, sharedTaskPlayground)
+			pgInfo, pgErr := os.Lstat(pgPath)
+			if errors.Is(pgErr, os.ErrNotExist) {
+				return "visible_playground_missing", pgErr, nil
+			}
+			if pgErr != nil {
+				return "", nil, pgErr
+			}
+			if !realDirectory(pgInfo) {
+				return "", nil, errors.New("Context visible playground is unsafe")
+			}
+		}
+	}
+	if scope := record.View.SharedTaskScope; scope != nil && scope.Role == sharedTaskRoleAlterEgo {
+		ownLink := filepath.Join(record.EffectiveWorkspacePath(), sharedTaskPlayground, scope.TaskID)
+		if _, linkErr := os.Lstat(ownLink); errors.Is(linkErr, os.ErrNotExist) {
+			return "shared_task_link_missing", linkErr, nil
+		} else if linkErr != nil {
+			return "", nil, linkErr
+		}
+	}
 	return "", nil, nil
+}
+
+func isVisibleWorkspaceRebuildReason(reason string) bool {
+	return reason == "visible_workspace_missing" ||
+		reason == "visible_playground_missing" ||
+		reason == "shared_task_link_missing"
+}
+
+func (s *ViewStore) repairBoundVisibleWorkspace(record ViewRecord) error {
+	vis := strings.TrimSpace(record.VisibleWorkspacePath)
+	if vis == "" {
+		return nil
+	}
+	s.mu.Lock()
+	validator := s.assistantWorkspaceValidator
+	s.mu.Unlock()
+	if validator != nil {
+		if err := validator(vis); err != nil {
+			return fmt.Errorf("repair assistant visible workspace: %w", err)
+		}
+	} else {
+		if err := os.MkdirAll(vis, 0o750); err != nil {
+			return err
+		}
+		info, err := os.Lstat(vis)
+		if err != nil {
+			return err
+		}
+		if !realDirectory(info) {
+			return errors.New("Context visible workspace is unsafe")
+		}
+	}
+	if record.View.SharedTaskScope != nil || viewHasPlaygroundMapping(record.View.Mappings) {
+		if err := ensureRealPlaygroundDirectory(vis); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkRealDirectoryPath inspects every path component of relative under root.

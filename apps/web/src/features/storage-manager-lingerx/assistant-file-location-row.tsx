@@ -18,6 +18,7 @@ import {
   formatFriendlyHomePath,
   getDesktopAssistantWorkspacesApi,
   resolveAssistantWorkspaceErrorMessage,
+  type DesktopAssistantWorkspacesSummary,
   type WebDesktopAssistantWorkspacesApi,
 } from "./storage-manager-client";
 import { storageManagerMessages as m } from "./storage-manager.messages";
@@ -59,9 +60,13 @@ export function AssistantFileLocationRow({
 
   const scopeRef = useRef({ tenantId, agentId: trimmedAgentId });
   const requestGenRef = useRef(0);
+  const pendingMarkedSummaryRef = useRef<
+    DesktopAssistantWorkspacesSummary | undefined
+  >(undefined);
   useEffect(() => {
     scopeRef.current = { tenantId, agentId: trimmedAgentId };
     requestGenRef.current += 1;
+    pendingMarkedSummaryRef.current = undefined;
     setLocalPendingSync(false);
   }, [tenantId, trimmedAgentId]);
 
@@ -71,6 +76,22 @@ export function AssistantFileLocationRow({
     queryKey: assistantWorkspacesQueryKey(tenantId),
     staleTime: 30_000,
   });
+
+  // Clear local pending sync indicator as soon as a fresh confirmed synced
+  // summary arrives (different snapshot from when pending was marked).
+  useEffect(() => {
+    const nextSummary = summaryQuery.data;
+    if (
+      localPendingSync &&
+      nextSummary &&
+      nextSummary !== pendingMarkedSummaryRef.current &&
+      nextSummary.daemonStatus === "online" &&
+      nextSummary.hasPendingSync !== true
+    ) {
+      pendingMarkedSummaryRef.current = undefined;
+      setLocalPendingSync(false);
+    }
+  }, [localPendingSync, summaryQuery.data]);
 
   if (!api || !trimmedAgentId) return null;
 
@@ -174,6 +195,9 @@ export function AssistantFileLocationRow({
         res.syncState === "pending_sync" ||
         res.summary?.hasPendingSync === true ||
         res.summary?.daemonStatus === "offline";
+      pendingMarkedSummaryRef.current = pending
+        ? (res.summary ?? summaryQuery.data)
+        : undefined;
       setLocalPendingSync(pending);
       showToast({
         message: t(
@@ -240,6 +264,9 @@ export function AssistantFileLocationRow({
         res.syncState === "pending_sync" ||
         res.summary?.hasPendingSync === true ||
         res.summary?.daemonStatus === "offline";
+      pendingMarkedSummaryRef.current = pending
+        ? (res.summary ?? summaryQuery.data)
+        : undefined;
       setLocalPendingSync(pending);
       showToast({
         message: t(

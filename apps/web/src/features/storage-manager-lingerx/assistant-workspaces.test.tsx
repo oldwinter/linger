@@ -21,6 +21,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AssistantFileLocationRow } from "./assistant-file-location-row";
 import {
+  assistantWorkspacesQueryKey,
   type DesktopAssistantWorkspacesSummary,
   type DesktopStorageSummary,
   type WebDesktopAssistantWorkspacesApi,
@@ -1013,8 +1014,199 @@ describe("AssistantFileLocationRow (EditAgentRuntimeDialog integration)", () => 
       expect(
         await screen.findByTestId("assistant-dialog-pending-sync-badge"),
       ).toBeVisible();
+
+      // Once a fresh confirmed synced summary arrives, localPendingSync clears automatically (P2-1).
+      queryClient.setQueryData(
+        assistantWorkspacesQueryKey(TENANT_ID),
+        makeAssistantWorkspacesSummary({
+          daemonStatus: "online",
+          hasPendingSync: false,
+          configRevision: 3,
+          assistants: [
+            {
+              agentId: "mgmt-dialog-77",
+              displayName: "Coder",
+              folderName: "Coder",
+              effectivePath: "/Users/alice/Documents/CoderPending",
+              isCustomOverride: true,
+              customPath: "/Users/alice/Documents/CoderPending",
+              exists: true,
+              bytes: 0,
+              entryCount: 0,
+              incomplete: false,
+              activeTask: false,
+              legacy: {
+                hasLegacyOutputs: false,
+                bytes: 0,
+                fileCount: 0,
+                incomplete: false,
+              },
+            },
+          ],
+        }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("assistant-dialog-pending-sync-badge"),
+        ).not.toBeInTheDocument(),
+      );
     } finally {
       (window as { lingerDesktop?: unknown }).lingerDesktop = prevDesktop;
     }
+  });
+
+  it("freezes authoritative preview target for unregistered assistants (P1-11) and passes exact migrationId when opening receipt folder (P2-2)", async () => {
+    const awClient = makeAssistantWorkspacesClient(
+      makeAssistantWorkspacesSummary({
+        configRevision: 4,
+        assistants: [
+          {
+            agentId: "mgmt-unreg-11",
+            folderName: "mgmt-unreg-11",
+            effectivePath: "/Users/alice/LingerX/Assistants/mgmt-unreg-11",
+            isCustomOverride: false,
+            exists: false,
+            bytes: 0,
+            entryCount: 0,
+            incomplete: false,
+            activeTask: false,
+            legacy: {
+              hasLegacyOutputs: true,
+              bytes: 2048,
+              fileCount: 2,
+              incomplete: false,
+              legacyPath:
+                "/Users/alice/state/context-views/ctx-u/workspace/playground",
+            },
+          },
+        ],
+      }),
+    );
+    (
+      awClient.migrateLegacyOutputs as ReturnType<typeof vi.fn>
+    ).mockResolvedValueOnce({
+      ok: true,
+      status: "completed",
+      migrationId: "mig_exact_receipt_01",
+      destinationPath:
+        "/Users/alice/LingerX/Assistants/mgmt-unreg-11/Migrated-20261221-100000",
+      copiedFiles: 2,
+      copiedBytes: 2048,
+      skippedItems: 0,
+      errorCodes: [],
+      errors: [],
+    });
+
+    const unregAgent: TeamHubTenantAgent = {
+      actor: {
+        id: "actor-unreg-ui-11",
+        tenant_id: TENANT_ID,
+        kind: "agent",
+        display_name: "Research Lab",
+        created_at: "2026-12-20T00:00:00Z",
+      },
+      agent_management_id: "mgmt-unreg-11",
+      agent_type: "general",
+      description: "",
+      configuration_revision: 1,
+      instructions: "",
+      runtime: {
+        model: "m1",
+        placement: {
+          type: "local",
+          computer_id: "comp-1",
+          runtime_type: "pi",
+        },
+      },
+      skill_bindings: [],
+      created_by: {
+        id: "u1",
+        tenant_id: TENANT_ID,
+        kind: "human",
+        display_name: "Alice",
+      },
+      created_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+      visibility_scope: "workspace",
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () => ({
+      active_documents_count: 1,
+      active_logical_bytes: 10 * MB,
+      active_unique_bytes: 10 * MB,
+      owned: {
+        documents_count: 1,
+        logical_bytes: 10 * MB,
+        unique_bytes: 10 * MB,
+      },
+      shared: { documents_count: 0, logical_bytes: 0, unique_bytes: 0 },
+      trash_documents_count: 0,
+      trash_reclaimable_bytes: 0,
+      trash_logical_bytes: 0,
+      trash_snapshot_token: "snap-1",
+      top_large_documents: [],
+      by_owner: [],
+      database_size_bytes: 20 * MB,
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      tenant_id: TENANT_ID,
+      items: [unregAgent],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <StorageManagerTab
+              assistantWorkspacesClient={awClient}
+              desktopClient={makeStorageClient()}
+              initialView="simple"
+              tenantId={TENANT_ID}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      await screen.findByTestId("storage-subtab-assistant-folders"),
+    );
+    const row = await screen.findByTestId("assistant-folder-row-mgmt-unreg-11");
+    await waitFor(() => expect(row).toHaveTextContent("Research Lab"));
+    fireEvent.click(
+      within(row).getByRole("button", { name: "Migrate previous files" }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("~/LingerX/Assistants/mgmt-unreg-11");
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Start safe migration" }),
+    );
+    await waitFor(() =>
+      expect(awClient.migrateLegacyOutputs).toHaveBeenCalledWith({
+        agentId: "mgmt-unreg-11",
+        displayName: "Research Lab",
+        expectedConfigRevision: 4,
+        expectedTargetPath: "/Users/alice/LingerX/Assistants/mgmt-unreg-11",
+      }),
+    );
+
+    // Receipt open button passes exact migrationId (P2-2).
+    const openDest = await screen.findByTestId(
+      "assistant-migration-receipt-open-dest",
+    );
+    fireEvent.click(openDest);
+    await waitFor(() =>
+      expect(awClient.openFolder).toHaveBeenCalledWith({
+        target: "assistant_migrated",
+        agentId: "mgmt-unreg-11",
+        displayName: "Research Lab",
+        migrationId: "mig_exact_receipt_01",
+      }),
+    );
   });
 });

@@ -731,6 +731,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     expectedAppVersion: initialDaemon.appVersion || shellVersion,
     credentials,
     directory: daemonDirectory,
+    resolveLingerHome: () => localServer.home,
     // The staged/store teamhub CLI, run by isolated Node so runtimes reply with
     // a matching version without depending on LingerX.app / LingerX.exe.
     teamhubCliDirectory: initialDaemon.teamhubCliDirectory,

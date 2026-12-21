@@ -427,3 +427,128 @@ func TestAssistantVisibleWorkspaceRetriesPendingBindingAfterInterruptWithoutMovi
 		t.Fatalf("pre-existing legacy context was unexpectedly moved to %q", legacyAgain.VisibleWorkspacePath)
 	}
 }
+
+func TestAssistantVisibleWorkspaceSameDigestReuseRepairsDeletedDirAndSingleAlterEgoLink(t *testing.T) {
+	root := t.TempDir()
+	store, err := OpenViewStore(filepath.Join(root, "context-views.sqlite"), filepath.Join(root, "context-views"), nil)
+	if err != nil {
+		t.Fatalf("OpenViewStore: %v", err)
+	}
+	defer store.Close()
+
+	storage := LocalSharedTaskStorage(filepath.Join(root, "task-workspaces"))
+	if err := store.UseSharedTaskStorage(storage); err != nil {
+		t.Fatalf("UseSharedTaskStorage: %v", err)
+	}
+
+	boundVisibleDir := filepath.Join(root, "visible", "SoloAlterEgo")
+	newerRootDir := filepath.Join(root, "visible", "NewerRootShouldNotRebind")
+	activeTarget := boundVisibleDir
+	store.SetAssistantWorkspaceResolver(func(agentID string) (string, error) {
+		if err := os.MkdirAll(activeTarget, 0o750); err != nil {
+			return "", err
+		}
+		return activeTarget, nil
+	})
+	validatorCalls := 0
+	store.SetAssistantWorkspaceValidator(func(dir string) error {
+		validatorCalls++
+		return os.MkdirAll(dir, 0o750)
+	})
+
+	alterKeyBytes, _ := json.Marshal([]string{"alter_ego", "agent-solo", "task-solo-1"})
+	alterKey := string(alterKeyBytes)
+	manifestDoc := map[string]any{
+		"version":               1,
+		"execution_context_key": alterKey,
+		"runtime_instance_id":   "inst-1",
+		"shared_task_scope": map[string]any{
+			"version":        1,
+			"tenant_id":      "ten-1",
+			"agent_id":       "agent-solo",
+			"origin_room_id": "room-solo",
+			"role":           "alter_ego",
+			"task_id":        "task-solo-1",
+		},
+		"mappings": []map[string]any{
+			{"kind": "playground", "target_path": "playground", "access": "read_write", "files": []any{}},
+		},
+		"skills": []any{},
+	}
+	raw, _ := json.Marshal(manifestDoc)
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+
+	manifestFetches := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/views/"+digest {
+			manifestFetches++
+			_, _ = w.Write(raw)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	req := ViewRequest{
+		TenantID:            "ten-1",
+		RunnerID:            "runner-1",
+		AgentID:             "agent-solo",
+		WorkspaceGrantID:    "grant-1",
+		ExecutionContextKey: alterKey,
+		RuntimeInstanceID:   "inst-1",
+		ViewDigest:          digest,
+	}
+
+	first, err := store.Ensure(context.Background(), req, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("initial Ensure failed: %v", err)
+	}
+	if first.VisibleWorkspacePath != boundVisibleDir {
+		t.Fatalf("VisibleWorkspacePath=%q want %q", first.VisibleWorkspacePath, boundVisibleDir)
+	}
+	ownLink := filepath.Join(boundVisibleDir, "playground", "task-solo-1")
+	if _, err := os.Lstat(ownLink); err != nil {
+		t.Fatalf("expected initial alter_ego own task link at %s: %v", ownLink, err)
+	}
+
+	// Switch global resolver target to verify same-digest reuse repairs original
+	// boundVisibleDir instead of rebinding to newerRootDir.
+	activeTarget = newerRootDir
+
+	// Externally delete the entire visible workspace directory!
+	if err := os.RemoveAll(boundVisibleDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-digest Ensure must repair boundVisibleDir, playground/, AND the single
+	// AlterEgo's own task-solo-1 link cleanly without refetching the manifest (P1-1).
+	reused, err := store.Ensure(context.Background(), req, ContentSource{ContentURL: srv.URL})
+	if err != nil {
+		t.Fatalf("same-digest Ensure after external deletion failed: %v", err)
+	}
+	if reused.VisibleWorkspacePath != boundVisibleDir {
+		t.Fatalf("same-digest reuse changed bound path to %q want %q", reused.VisibleWorkspacePath, boundVisibleDir)
+	}
+	if validatorCalls != 1 {
+		t.Fatalf("expected assistantWorkspaceValidator to repair missing bound dir once, got %d", validatorCalls)
+	}
+	if manifestFetches != 1 {
+		t.Fatalf("expected same-digest repair without remote manifest refetch, got %d fetches", manifestFetches)
+	}
+	pgInfo, err := os.Lstat(filepath.Join(boundVisibleDir, "playground"))
+	if err != nil || !realDirectory(pgInfo) {
+		t.Fatalf("playground directory not restored as real dir: info=%v err=%v", pgInfo, err)
+	}
+	linkTarget, err := os.Readlink(ownLink)
+	if err != nil {
+		t.Fatalf("single alter_ego own task link was NOT restored at %s: %v", ownLink, err)
+	}
+	expectedTaskDir := storage.taskDirectory(*first.View.SharedTaskScope, "task-solo-1")
+	if filepath.Clean(linkTarget) != filepath.Clean(expectedTaskDir) {
+		t.Fatalf("restored link target=%q want %q", linkTarget, expectedTaskDir)
+	}
+	if _, err := store.CurrentView(context.Background(), alterKey, digest); err != nil {
+		t.Fatalf("CurrentView after same-digest repair failed: %v", err)
+	}
+}

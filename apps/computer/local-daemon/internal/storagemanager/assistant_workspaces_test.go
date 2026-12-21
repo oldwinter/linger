@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -586,18 +587,39 @@ func TestMigrationAtomicPublishPreservesConcurrentUserFilesAndCleansTemp(t *test
 	}
 	assertNoTempMigrationFiles(t, destDir)
 
-	// 3. Hardlink-unsupported fallback path also preserves existing user file and writes report-1.md.
-	svcFallback := NewService(Dependencies{StateDirectory: stateDir, HomeDirectory: homeDir})
-	svcFallback.disableHardlinkPublish = true
-	if _, copyErr := svcFallback.copyFileVerifiedRoot(context.Background(), srcRoot, dstRoot, "report.md", 1024, &migrationByteBudget{remaining: 10_000}); copyErr != nil {
-		t.Fatalf("fallback publish failed: %v", copyErr)
+	// 3. Hardlink-unsupported filesystem fails closed with ErrHardlinkUnsupported:
+	// NEVER deletes existing user file, NEVER writes unverified copy to cand,
+	// and cleans up all private temp files (P0-1 + P1-10).
+	svcUnsupported := NewService(Dependencies{StateDirectory: stateDir, HomeDirectory: homeDir})
+	svcUnsupported.disableHardlinkPublish = true
+	_, unsupportedErr := svcUnsupported.copyFileVerifiedRoot(context.Background(), srcRoot, dstRoot, "report.md", 1024, &migrationByteBudget{remaining: 10_000})
+	if !errors.Is(unsupportedErr, ErrHardlinkUnsupported) {
+		t.Fatalf("expected ErrHardlinkUnsupported when hardlinks unsupported, got: %v", unsupportedErr)
 	}
 	preserved2, err := os.ReadFile(filepath.Join(destDir, "report.md"))
 	if err != nil || string(preserved2) != "EXISTING-USER-DATA" {
-		t.Fatalf("fallback overwrote existing user file: data=%q err=%v", string(preserved2), err)
+		t.Fatalf("existing user file was modified/deleted on hardlink unsupported: data=%q err=%v", string(preserved2), err)
 	}
-	if _, err := os.Stat(filepath.Join(destDir, "report-1.md")); err != nil {
-		t.Fatalf("fallback did not publish report-1.md: %v", err)
+	if _, err := os.Stat(filepath.Join(destDir, "report-1.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("must not create fallback report-1.md when hardlink unsupported, err=%v", err)
+	}
+	assertNoTempMigrationFiles(t, destDir)
+
+	// 4. Context cancelled right before publish exits immediately, leaves existing
+	// user file untouched, and cleans up private temp file (P1-10).
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	svcCancel := NewService(Dependencies{StateDirectory: stateDir, HomeDirectory: homeDir})
+	svcCancel.onBeforePublishMigrationFile = func(*os.Root, string) error {
+		cancel()
+		return cancelCtx.Err()
+	}
+	_, cancelErr := svcCancel.copyFileVerifiedRoot(cancelCtx, srcRoot, dstRoot, "report.md", 1024, &migrationByteBudget{remaining: 10_000})
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled during publish, got: %v", cancelErr)
+	}
+	preserved3, err := os.ReadFile(filepath.Join(destDir, "report.md"))
+	if err != nil || string(preserved3) != "EXISTING-USER-DATA" {
+		t.Fatalf("existing user file was modified/deleted on publish cancel: data=%q err=%v", string(preserved3), err)
 	}
 	assertNoTempMigrationFiles(t, destDir)
 }
@@ -1044,5 +1066,339 @@ func TestMigrationSkipsAllInternalEntries(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(res.DestinationPath, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("internal entry %q should have been skipped", name)
 		}
+	}
+}
+
+func TestAssistantWorkspacesCommitJournalRecoveryAndRollbackErrors(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config.json")
+	rawCfg := `{"runner_id":"r-journal","display_name":"Mac","gateway":{"url":"wss://gw.example/v1","token_env":"TOKEN"},"state_directory":` + mustMarshalJSON(stateDir) + `,"workspace_grants":[]}`
+	if err := os.WriteFile(configPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootInitial := filepath.Join(homeDir, "InitialRoot")
+	rootHalfCommit := filepath.Join(homeDir, "HalfCommitRoot")
+	rootRollbackFail := filepath.Join(homeDir, "RollbackFailRoot")
+	for _, d := range []string{rootInitial, rootHalfCommit, rootRollbackFail} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		ConfigPath:     configPath,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir, base},
+	})
+	sum1, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &rootInitial,
+	})
+	if err != nil || sum1.ConfigRevision != 1 {
+		t.Fatalf("initial commit failed: sum=%+v err=%v", sum1, err)
+	}
+
+	// 1. Simulate abrupt crash AFTER ConfigPath mirror wrote rootHalfCommit but BEFORE stateFile rename (P1-2).
+	svc.injectCrashAfterConfigMirror = true
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &rootHalfCommit,
+	}); err == nil {
+		t.Fatal("expected simulated crash error")
+	}
+	svc.injectCrashAfterConfigMirror = false
+
+	// Confirm ConfigPath temporarily has rootHalfCommit and commit journal exists on disk.
+	cfgRootRaw, _, _ := readAssistantConfigTupleFromDisk(configPath)
+	if cfgRootRaw != filepath.Clean(rootHalfCommit) {
+		t.Fatalf("expected simulated half-committed mirror on disk, got %q", cfgRootRaw)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, assistantWorkspacesCommitJournalFile)); statErr != nil {
+		t.Fatalf("expected commit journal to exist after crash: %v", statErr)
+	}
+
+	// Restarting with a brand-new Service must recover by rolling back the half-committed mirror
+	// and MUST NOT misclassify it as an offline edit!
+	svcRecovered := NewService(Dependencies{
+		StateDirectory: stateDir,
+		ConfigPath:     configPath,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir, base},
+	})
+	sumRecovered, err := svcRecovered.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("recovery summary failed: %v", err)
+	}
+	if sumRecovered.ConfigRevision != 1 || sumRecovered.EffectiveDefaultRoot != filepath.Clean(rootInitial) {
+		t.Fatalf("half-commit was misclassified as offline edit: rev=%d root=%q want rev=1 root=%q",
+			sumRecovered.ConfigRevision, sumRecovered.EffectiveDefaultRoot, rootInitial)
+	}
+	cfgRootAfter, _, _ := readAssistantConfigTupleFromDisk(configPath)
+	if cfgRootAfter != filepath.Clean(rootInitial) {
+		t.Fatalf("ConfigPath mirror was not rolled back during recovery: got %q want %q", cfgRootAfter, rootInitial)
+	}
+
+	// 2. Rename error + rollback error must surface BOTH errors (never swallow rollback error),
+	// keep commit journal, and recover once rollback succeeds.
+	svcRecovered.injectStateRenameError = func() error { return errors.New("rename boom") }
+	svcRecovered.injectConfigRollbackError = func() error { return errors.New("rollback boom") }
+	_, err = svcRecovered.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &rootRollbackFail,
+	})
+	if err == nil || !strings.Contains(err.Error(), "rename boom") || !strings.Contains(err.Error(), "rollback boom") {
+		t.Fatalf("expected joined rename + rollback error, got: %v", err)
+	}
+	svcRecovered.injectStateRenameError = nil
+	svcRecovered.injectConfigRollbackError = nil
+
+	sumAfterRollbackRecover, err := svcRecovered.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatalf("post-rollback-error recovery failed: %v", err)
+	}
+	if sumAfterRollbackRecover.ConfigRevision != 1 || sumAfterRollbackRecover.EffectiveDefaultRoot != filepath.Clean(rootInitial) {
+		t.Fatalf("expected clean recovery back to rev=1 root=%q, got rev=%d root=%q",
+			rootInitial, sumAfterRollbackRecover.ConfigRevision, sumAfterRollbackRecover.EffectiveDefaultRoot)
+	}
+}
+
+func TestAssistantWorkspacesConsecutiveOfflineEditsAndLegacyEmptyDigest(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(base, "config.json")
+	rawCfg := `{"runner_id":"r-off","display_name":"Mac","gateway":{"url":"wss://gw.example/v1","token_env":"TOKEN"},"state_directory":` + mustMarshalJSON(stateDir) + `,"workspace_grants":[]}`
+	if err := os.WriteFile(configPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	root1 := filepath.Join(homeDir, "OffRoot1")
+	root2 := filepath.Join(homeDir, "OffRoot2")
+	root3 := filepath.Join(homeDir, "OffRoot3")
+	rootLegacy := filepath.Join(homeDir, "LegacyMergeRoot")
+	for _, d := range []string{root1, root2, root3, rootLegacy} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		ConfigPath:     configPath,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir, base},
+	})
+	sum1, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &root1,
+	})
+	if err != nil || sum1.ConfigRevision != 1 {
+		t.Fatalf("initial update failed: sum=%+v err=%v", sum1, err)
+	}
+
+	// Offline edit #1 -> must immediately persist revision 2 on disk (P1-3).
+	if err := computerconfig.UpdateAssistantWorkspaces(configPath, root2, nil); err != nil {
+		t.Fatal(err)
+	}
+	sum2, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum2.ConfigRevision != 2 || sum2.EffectiveDefaultRoot != filepath.Clean(root2) {
+		t.Fatalf("offline edit #1 want rev=2 root=%q, got rev=%d root=%q", root2, sum2.ConfigRevision, sum2.EffectiveDefaultRoot)
+	}
+
+	// Offline edit #2 -> must advance monotonically to revision 3 (NOT repeat 2!).
+	if err := computerconfig.UpdateAssistantWorkspaces(configPath, root3, nil); err != nil {
+		t.Fatal(err)
+	}
+	sum3, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum3.ConfigRevision != 3 || sum3.EffectiveDefaultRoot != filepath.Clean(root3) {
+		t.Fatalf("offline edit #2 want rev=3 root=%q, got rev=%d root=%q", root3, sum3.ConfigRevision, sum3.EffectiveDefaultRoot)
+	}
+
+	// Legacy state file with empty SyncedConfigDigest must still detect and merge offline edit.
+	legacyState := persistedAssistantWorkspaces{
+		Version:            1,
+		Revision:           5,
+		SyncedConfigDigest: "",
+		DefaultRoot:        root1,
+		Assistants:         map[string]persistedAssistantEntry{},
+	}
+	rawLegacy, _ := json.MarshalIndent(legacyState, "", "  ")
+	if err := os.WriteFile(filepath.Join(stateDir, assistantWorkspacesStateFile), rawLegacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := computerconfig.UpdateAssistantWorkspaces(configPath, rootLegacy, nil); err != nil {
+		t.Fatal(err)
+	}
+	sumLegacy, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sumLegacy.ConfigRevision != 6 || sumLegacy.EffectiveDefaultRoot != filepath.Clean(rootLegacy) {
+		t.Fatalf("legacy empty SyncedConfigDigest skipped offline merge: rev=%d root=%q want rev=6 root=%q",
+			sumLegacy.ConfigRevision, sumLegacy.EffectiveDefaultRoot, rootLegacy)
+	}
+}
+
+func TestUpdateAssistantWorkspaceConfigPostCommitSummaryErrorStillSucceeds(t *testing.T) {
+	base := t.TempDir()
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newRoot := filepath.Join(homeDir, "CommittedRoot")
+	if err := os.MkdirAll(newRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+	})
+	svc.injectPostCommitSummaryError = func() error {
+		return errors.New("post-commit scan transient failure")
+	}
+	sum, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &newRoot,
+	})
+	if err != nil {
+		t.Fatalf("committed PUT must not return error on post-commit summary failure: %v", err)
+	}
+	if sum.ConfigRevision != 1 || sum.EffectiveDefaultRoot != filepath.Clean(newRoot) || !sum.Incomplete {
+		t.Fatalf("unexpected fallback committed summary: %+v", sum)
+	}
+}
+
+func TestMigrationPrescanCancelAndTruncationNeverReportEmpty(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	ctxWS := filepath.Join(stateDir, "context-views", "ctx-prescan", "workspace")
+	pg := filepath.Join(ctxWS, "playground")
+	for _, sub := range []string{"dir-a", "dir-b", "dir-c", "dir-d"} {
+		if err := os.MkdirAll(filepath.Join(pg, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeBytes(t, filepath.Join(pg, "dir-d", "real.txt"), 32)
+
+	// 1. Pre-scan cancelled context MUST return Status=failed + CANCELLED (NEVER empty!).
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{ExecutionContextKey: "k-pre", AgentID: "agent-pre", WorkspacePath: ctxWS}}, nil
+		},
+	})
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelRes, err := svc.MigrateAssistantLegacyOutputs(cancelledCtx, AssistantWorkspaceMigrateRequest{AgentID: "agent-pre"})
+	if err != nil {
+		t.Fatalf("cancelled prescan returned unexpected transport error: %v", err)
+	}
+	if cancelRes.Status != MigrationStatusFailed || !slices.Contains(cancelRes.ErrorCodes, MigrationErrCancelled) {
+		t.Fatalf("cancelled prescan must fail with CANCELLED (never empty), got %+v", cancelRes)
+	}
+
+	// 2. Pre-scan hitting MaxMigrationFiles limit before finding regular files MUST return failed + MIGRATION_LIMIT_EXCEEDED (NEVER empty!).
+	svcTight := NewService(Dependencies{
+		StateDirectory:    stateDir,
+		HomeDirectory:     homeDir,
+		ProtectedPaths:    []string{stateDir},
+		MaxMigrationFiles: 2,
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{ExecutionContextKey: "k-pre", AgentID: "agent-pre", WorkspacePath: ctxWS}}, nil
+		},
+	})
+	truncRes, err := svcTight.MigrateAssistantLegacyOutputs(context.Background(), AssistantWorkspaceMigrateRequest{AgentID: "agent-pre"})
+	if err != nil {
+		t.Fatalf("truncated prescan returned unexpected error: %v", err)
+	}
+	if truncRes.Status != MigrationStatusFailed || !slices.Contains(truncRes.ErrorCodes, MigrationErrLimitExceeded) {
+		t.Fatalf("truncated prescan must fail with MIGRATION_LIMIT_EXCEEDED (never empty), got %+v", truncRes)
+	}
+}
+
+func TestMigrationUnregisteredAssistantPreviewToConfirmSucceedsWithoutFalse409(t *testing.T) {
+	base := t.TempDir()
+	homeDir := filepath.Join(base, "home")
+	stateDir := filepath.Join(base, "state")
+	ctxWS := filepath.Join(stateDir, "context-views", "ctx-unreg", "workspace")
+	writeBytes(t, filepath.Join(ctxWS, "playground", "notes.md"), 64)
+
+	svc := NewService(Dependencies{
+		StateDirectory: stateDir,
+		HomeDirectory:  homeDir,
+		ProtectedPaths: []string{stateDir},
+		AgentContexts: func(context.Context) ([]AgentContextSnapshot, error) {
+			return []AgentContextSnapshot{{ExecutionContextKey: "k-u", AgentID: "mgmt-unreg-99", WorkspacePath: ctxWS}}, nil
+		},
+	})
+	handler := svc.HTTPHandler()
+
+	// 1. Unregistered assistant: GET summary previews path using agentId because displayName is unknown to Daemon.
+	sum, err := svc.AssistantWorkspacesSummary(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Assistants) != 1 {
+		t.Fatalf("expected 1 assistant in summary, got %+v", sum.Assistants)
+	}
+	previewPath := sum.Assistants[0].EffectivePath
+	frozenRev := sum.ConfigRevision
+
+	// 2. Submitting migrate with DisplayName != AgentID AND frozen previewPath MUST succeed on first try (0 false 409!).
+	body := mustMarshalJSON(AssistantWorkspaceMigrateRequest{
+		AgentID:                "mgmt-unreg-99",
+		DisplayName:            "Research Helper",
+		ExpectedConfigRevision: &frozenRev,
+		ExpectedTargetPath:     previewPath,
+	})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/storage/assistant-workspaces/migrate", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unregistered assistant migrate hit false error %d body=%s", rec.Code, rec.Body.String())
+	}
+	var migRes AssistantWorkspaceMigrateResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &migRes); err != nil {
+		t.Fatal(err)
+	}
+	if migRes.Status != MigrationStatusCompleted || migRes.CopiedFiles != 1 || filepath.Dir(migRes.DestinationPath) != filepath.Clean(previewPath) {
+		t.Fatalf("unexpected migrate result: %+v want parent=%q", migRes, previewPath)
+	}
+
+	// 3. Real target drift (changing default root) MUST still fail closed with 409 CONFIG_CONFLICT.
+	otherRoot := filepath.Join(homeDir, "MovedElsewhere")
+	if err := os.MkdirAll(otherRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateAssistantWorkspaceConfig(context.Background(), AssistantWorkspaceConfigUpdateRequest{
+		SetDefaultRoot: &otherRoot,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recDrift := httptest.NewRecorder()
+	handler.ServeHTTP(recDrift, httptest.NewRequest(http.MethodPost, "/v1/storage/assistant-workspaces/migrate", strings.NewReader(body)))
+	if recDrift.Code != http.StatusConflict || !strings.Contains(recDrift.Body.String(), "CONFIG_CONFLICT") {
+		t.Fatalf("expected 409 CONFIG_CONFLICT after real drift, got %d body=%s", recDrift.Code, recDrift.Body.String())
 	}
 }

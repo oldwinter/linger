@@ -280,6 +280,7 @@
     "assistantErrDaemonOffline": "本机助手服务当前未连接，请恢复连接后重试。",
     "assistantErrOutcomeUnknown": "未能确认本次操作结果，请刷新查看最新状态。",
     "assistantErrMigrationLimit": "已达到单次迁移体积上限，剩余文件仍安全保留在旧文件位置中。",
+    "assistantErrAtomicPublishUnsupported": "当前磁盘不支持安全防覆盖传输，原文件仍安全保留在旧文件位置中。",
     "assistantErrPermissionDenied": "部分文件因权限不足未能读取或复制。",
     "assistantErrReadError": "旧文件位置中有部分文件无法读取。",
     "assistantErrCopyFailed": "部分文件未能完成安全复制。",

@@ -98,6 +98,10 @@ import { windowsTreeTermination } from "@linger/local-installation/process";
 import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-proxy";
 
 import type { RuntimeState } from "../shared/api.js";
+import {
+  computeAssistantWorkspacesInstanceId,
+  resolveScopedAssistantWorkspacesConfig,
+} from "./assistant-workspaces.js";
 import type {
   ComputerCredential,
   CredentialStore,
@@ -235,6 +239,9 @@ export interface ComputerDaemonOptions {
   readonly expectedBinarySha256?: string | (() => Promise<string | undefined>);
   // Bounds how long attach-first waits for the first status frame on a live socket.
   readonly attachStatusTimeoutMs?: number;
+  // Resolves the currently active Linger home directory so daemonConfig reads
+  // assistant workspaces strictly from `scoped[instanceId]` for the active home.
+  readonly resolveLingerHome?: () => string | undefined;
   // Minimum acceptable desktop-bridge protocol version when attaching to a
   // surviving detached Daemon (defaults to 0 so pre-protocol-versioned Daemons
   // remain attachable across a first upgrade hop; negative values are rejected).
@@ -412,6 +419,8 @@ export const daemonConfig = (
     readonly platformPath?: typeof path;
     readonly cuaSocket?: string;
     readonly cuaDaemonHosted?: boolean;
+    readonly activeLingerHome?: string;
+    readonly assistantWorkspacesInstanceId?: string;
   },
 ) => {
   const platformPath = options.platformPath ?? path;
@@ -421,13 +430,25 @@ export const daemonConfig = (
     if (value && platformPath.isAbsolute(value)) runtimePaths[runtime] = value;
   }
   const localModels = localmodelsToolFromEnvironment(options.env, platformPath);
+  const resolvedInstanceId =
+    options.assistantWorkspacesInstanceId ??
+    (options.activeLingerHome
+      ? computeAssistantWorkspacesInstanceId({
+          activeHome: options.activeLingerHome,
+          daemonStateDir: platformPath.join(options.directory, "state"),
+        })
+      : undefined);
+  const scopedAssistantWorkspaces = resolveScopedAssistantWorkspacesConfig(
+    config.assistantWorkspaces,
+    resolvedInstanceId,
+  );
   const assistantOverrides: Record<
     string,
     { readonly custom_path?: string; readonly folder_name?: string }
   > = {};
-  if (config.assistantWorkspaces?.overrides) {
+  if (scopedAssistantWorkspaces.overrides) {
     for (const [agentId, entry] of Object.entries(
-      config.assistantWorkspaces.overrides,
+      scopedAssistantWorkspaces.overrides,
     )) {
       if (
         !agentId ||
@@ -458,9 +479,9 @@ export const daemonConfig = (
     }
   }
   const defaultAssistantRoot =
-    config.assistantWorkspaces?.defaultRoot &&
-    platformPath.isAbsolute(config.assistantWorkspaces.defaultRoot)
-      ? config.assistantWorkspaces.defaultRoot
+    scopedAssistantWorkspaces.defaultRoot &&
+    platformPath.isAbsolute(scopedAssistantWorkspaces.defaultRoot)
+      ? scopedAssistantWorkspaces.defaultRoot
       : undefined;
   return {
     runner_id: credential.computerId,
@@ -2484,6 +2505,9 @@ export class ComputerDaemonModule implements Module {
             : {}),
           ...(this.#options.defaultDisplayName
             ? { defaultDisplayName: this.#options.defaultDisplayName }
+            : {}),
+          ...(this.#options.resolveLingerHome?.()
+            ? { activeLingerHome: this.#options.resolveLingerHome()! }
             : {}),
           env,
         }),

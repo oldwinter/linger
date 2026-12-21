@@ -1107,6 +1107,7 @@ export function StorageManagerTab({
       target: AllowedAssistantWorkspaceOpenTarget,
       agentId?: string,
       displayName?: string,
+      migrationId?: string,
     ) => {
       if (!resolvedAssistantWorkspacesApi) return;
       const reqTenantId = tenantId;
@@ -1117,6 +1118,7 @@ export function StorageManagerTab({
           target,
           ...(agentId ? { agentId } : {}),
           ...(displayName ? { displayName } : {}),
+          ...(migrationId ? { migrationId } : {}),
         });
         if (activeTenantIdRef.current !== reqTenantId) return;
         if (!res.ok) {
@@ -1214,6 +1216,7 @@ export function StorageManagerTab({
         setMigrationReceipt({
           agentId,
           agentName: displayName,
+          ...(res.migrationId ? { migrationId: res.migrationId } : {}),
           ...(res.status ? { status: res.status } : {}),
           ...(res.destinationPath
             ? { destinationPath: res.destinationPath }
@@ -1415,8 +1418,8 @@ export function StorageManagerTab({
           }
           onDismissMigrationReceipt={() => setMigrationReceipt(null)}
           onMigrateLegacy={handleMigrateAssistantLegacy}
-          onOpenFolder={(target, id, name) =>
-            void handleOpenAssistantFolder(target, id, name)
+          onOpenFolder={(target, id, name, migrationId) =>
+            void handleOpenAssistantFolder(target, id, name, migrationId)
           }
           onPickDefaultRoot={() => void handlePickDefaultAssistantRoot()}
           onPickOverride={(id, name) =>

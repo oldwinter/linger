@@ -44,6 +44,7 @@ type Dependencies struct {
 	TransientGraceWindow                 time.Duration
 	MaxScanEntries                       int
 	MaxMigrationBytes                    int64
+	MaxMigrationFiles                    int
 	// OnScanExecuted is an optional test hook called once per physical disk scan.
 	OnScanExecuted func()
 }
@@ -76,7 +77,10 @@ type Service struct {
 	onMigrationChunkCopied       func(chunkBytes int64) error
 	disableHardlinkPublish       bool
 	injectConfigSyncError        func() error
+	injectConfigRollbackError    func() error
 	injectStateRenameError       func() error
+	injectCrashAfterConfigMirror bool
+	injectPostCommitSummaryError func() error
 }
 
 // NewService creates a Local Daemon Storage Manager service.
@@ -98,6 +102,9 @@ func NewService(deps Dependencies) *Service {
 	}
 	if deps.MaxMigrationBytes <= 0 {
 		deps.MaxMigrationBytes = defaultMaxMigrationBytes
+	}
+	if deps.MaxMigrationFiles <= 0 {
+		deps.MaxMigrationFiles = maxMigrationFiles
 	}
 	return &Service{deps: deps}
 }

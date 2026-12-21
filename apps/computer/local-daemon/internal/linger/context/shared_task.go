@@ -525,16 +525,17 @@ func (s *ViewStore) UseSharedTaskStorage(storage SharedTaskStorage) error {
 
 // refreshSharedTaskOnReuse brings a reused ready View's shared Task links up
 // to date before an Operation starts and restarts Meta discovery when stopped
-// (for example, after ForgetAgent or right after a delegated Task started or
-// finished before the next discovery tick).
-func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRecord) {
+// (for example, after ForgetAgent, right after a delegated Task started or
+// finished before the next discovery tick, or after an externally deleted
+// visible workspace was restored on same-digest reuse).
+func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRecord) error {
 	scope := record.View.SharedTaskScope
 	if scope == nil {
-		return
+		return nil
 	}
 	storage := s.sharedTaskStorage()
 	if storage == nil {
-		return
+		return nil
 	}
 	if scope.Role == sharedTaskRoleMeta {
 		logger := s.sharedTaskLogger()
@@ -561,9 +562,28 @@ func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRec
 			}
 		}
 		s.startMetaDiscovery(record.View.ExecutionContextKey, *scope)
-		return
+		return nil
+	}
+	// AlterEgo reuse: repair the AlterEgo's own task link and any missing room
+	// task links in its effective workspace (including after external deletion
+	// of a bound visible workspace), then notify Meta and sibling tasks.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrContextClosed
+	}
+	tasks, err := s.prepareSharedTask(*scope)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	err = s.linkSharedTasks(ctx, record.View, record.EffectiveWorkspacePath(), tasks)
+	s.mu.Unlock()
+	if err != nil {
+		return err
 	}
 	s.afterSharedTaskApply(record)
+	return nil
 }
 
 // afterSharedTaskApply runs without s.mu once a View has been published.

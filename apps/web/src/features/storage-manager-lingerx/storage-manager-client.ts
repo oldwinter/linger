@@ -221,6 +221,7 @@ export interface DesktopAssistantWorkspaceActionResult {
     | "READ_ONLY_GRANT"
     | "CONFIG_CONFLICT"
     | "DAEMON_OFFLINE"
+    | "OUTCOME_UNKNOWN"
     | "FAILED";
   readonly message?: string;
   readonly summary?: DesktopAssistantWorkspacesSummary;
@@ -242,6 +243,7 @@ export interface DesktopAssistantWorkspaceOpenFolderResult {
 export interface DesktopAssistantWorkspaceMigrateResult {
   readonly ok: boolean;
   readonly status?: AssistantWorkspaceMigrationStatus;
+  readonly migrationId?: string;
   readonly code?:
     | "INVALID_AGENT_ID"
     | "ASSISTANT_ACTIVE"
@@ -249,6 +251,8 @@ export interface DesktopAssistantWorkspaceMigrateResult {
     | "DAEMON_OFFLINE"
     | "UNSAFE_PATH"
     | "MIGRATION_LIMIT_EXCEEDED"
+    | "ATOMIC_PUBLISH_UNSUPPORTED"
+    | "CANCELLED"
     | "PERMISSION_DENIED"
     | "READ_ERROR"
     | "OUTCOME_UNKNOWN"
@@ -280,6 +284,7 @@ export interface WebDesktopAssistantWorkspacesApi {
     readonly target: AllowedAssistantWorkspaceOpenTarget;
     readonly agentId?: string;
     readonly displayName?: string;
+    readonly migrationId?: string;
   }): Promise<DesktopAssistantWorkspaceOpenFolderResult>;
   migrateLegacyOutputs(request: {
     readonly agentId: string;
@@ -314,6 +319,8 @@ export function resolveAssistantWorkspaceErrorMessage(
       return t(m.assistantErrOutcomeUnknown);
     case "MIGRATION_LIMIT_EXCEEDED":
       return t(m.assistantErrMigrationLimit);
+    case "ATOMIC_PUBLISH_UNSUPPORTED":
+      return t(m.assistantErrAtomicPublishUnsupported);
     case "PERMISSION_DENIED":
       return t(m.assistantErrPermissionDenied);
     case "READ_ERROR":

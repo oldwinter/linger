@@ -80,12 +80,41 @@ export type AssistantWorkspaceOverrideConfig = z.infer<
   typeof assistantWorkspaceOverrideConfig
 >;
 
+const assistantWorkspacePendingOp = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("set_default_root"),
+    path: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal("reset_default_root"),
+  }),
+  z.object({
+    kind: z.literal("set_custom_path"),
+    agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+    path: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal("clear_custom_path"),
+    agentId: z.string().min(1).max(128),
+  }),
+  z.object({
+    kind: z.literal("ensure_agent"),
+    agentId: z.string().min(1).max(128),
+    displayName: z.string().max(160).optional(),
+  }),
+]);
+export type AssistantWorkspacePendingOp = z.infer<
+  typeof assistantWorkspacePendingOp
+>;
+
 const assistantWorkspacesScopedEntry = z.object({
   defaultRoot: z.string().min(1).max(4096).optional(),
   overrides: z
     .record(z.string().min(1).max(128), assistantWorkspaceOverrideConfig)
     .optional(),
   pendingSync: z.boolean().optional(),
+  pendingOps: z.array(assistantWorkspacePendingOp).max(256).optional(),
   autoGrantRefs: z
     .record(z.string().min(1).max(128), z.array(z.string().min(1).max(200)))
     .optional(),
