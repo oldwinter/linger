@@ -1765,6 +1765,17 @@ components:
           type: boolean
         running:
           type: boolean
+        supported:
+          type: boolean
+        unsupported_reason:
+          type: string
+          maxLength: 256
+        supported_platforms:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 32
         can_install:
           type: boolean
         can_uninstall:
@@ -1775,6 +1786,9 @@ components:
           type: string
           maxLength: 64
         install_hint:
+          type: string
+          maxLength: 512
+        description:
           type: string
           maxLength: 512
         job:
@@ -1842,6 +1856,26 @@ components:
         repo_id:
           type: string
           maxLength: 256
+        upstream_repo_id:
+          type: string
+          maxLength: 256
+        artifact_repo_id:
+          type: string
+          maxLength: 256
+        artifacts_count:
+          type: integer
+          minimum: 1
+        supported:
+          type: boolean
+        unsupported_reason:
+          type: string
+          maxLength: 256
+        supported_platforms:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 32
         estimated_disk_bytes:
           type: integer
           format: int64
@@ -1886,10 +1920,99 @@ components:
           type: boolean
         requires_exclusive_lease:
           type: boolean
+        description:
+          type: string
+          maxLength: 512
         job:
           $ref: "#/components/schemas/LocalMultimodalJobStatus"
         error:
           $ref: "#/components/schemas/LocalMultimodalError"
+    LocalHardwareAccelView:
+      description: Local hardware acceleration preference and detected backend for a Local Computer.
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - online
+        - enabled
+        - detected_backend
+        - effective_backend
+        - available_providers
+        - device_label
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        enabled:
+          type: boolean
+        detected_backend:
+          type: string
+          enum: [metal, coreml, cuda, directml, cpu]
+          x-enum-varnames:
+            [
+              LocalHardwareAccelBackendMetal,
+              LocalHardwareAccelBackendCoreml,
+              LocalHardwareAccelBackendCuda,
+              LocalHardwareAccelBackendDirectml,
+              LocalHardwareAccelBackendCpu,
+            ]
+        effective_backend:
+          type: string
+          enum: [metal, coreml, cuda, directml, cpu]
+          x-enum-varnames:
+            [
+              LocalHardwareAccelEffectiveMetal,
+              LocalHardwareAccelEffectiveCoreml,
+              LocalHardwareAccelEffectiveCuda,
+              LocalHardwareAccelEffectiveDirectml,
+              LocalHardwareAccelEffectiveCpu,
+            ]
+        available_providers:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 32
+        device_label:
+          type: string
+          maxLength: 128
+        updated_at:
+          type: string
+          maxLength: 64
+        daemon_synced:
+          type: boolean
+        voice_use_gpu_synced:
+          type: boolean
+        sync_state:
+          type: string
+          enum: [synced, partial, pending_reconnect]
+          x-enum-varnames:
+            [
+              LocalHardwareAccelSyncSynced,
+              LocalHardwareAccelSyncPartial,
+              LocalHardwareAccelSyncPendingReconnect,
+            ]
+        applies_to:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 32
+        excluded_engines:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 32
+    LocalHardwareAccelUpdateRequest:
+      description: Toggle local hardware acceleration on or off for a Local Computer.
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
     LocalMultimodalActionRequest:
       description: Owner-initiated install, uninstall, download, remove, cancel, start, or stop command for a non-LLM multimodal engine or model.
       type: object

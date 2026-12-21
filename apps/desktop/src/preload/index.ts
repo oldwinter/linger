@@ -615,6 +615,14 @@ const api: LingerDesktopApi = {
     setPolicy: (policy) => ipcRenderer.invoke(IPC.resourcesSetPolicy, policy),
     exportSnapshot: () => ipcRenderer.invoke(IPC.resourcesExportSnapshot),
   },
+  storageManager: {
+    getSummary: (request) =>
+      ipcRenderer.invoke(IPC.storageManagerGetSummary, request),
+    cleanup: (request) =>
+      ipcRenderer.invoke(IPC.storageManagerCleanup, request),
+    openFolder: (request) =>
+      ipcRenderer.invoke(IPC.storageManagerOpenFolder, request),
+  },
   unifiedGateway: {
     getStatus: () => ipcRenderer.invoke(IPC.unifiedGatewayStatus),
     getSecret: () => ipcRenderer.invoke(IPC.unifiedGatewaySecret),

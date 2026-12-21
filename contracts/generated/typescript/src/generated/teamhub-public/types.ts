@@ -1339,6 +1339,33 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read local hardware acceleration preference and detected accelerator backend for an owned Local Computer.
+     * @description Only the Computer owner may read hardware acceleration settings. When the Computer is offline, returns the persisted voice GPU preference with a safe CPU fallback label.
+     */
+    get: operations["getLocalComputerHardwareAccel"];
+    /**
+     * Enable or disable local hardware acceleration on an owned Local Computer.
+     * @description Persists the owner preference on the Local Computer daemon and synchronizes VoiceSettings.use_gpu for local speech (ASR/TTS) and cross-platform ONNX/extension runtimes. Native Apple Silicon MLX media engines continue using Metal scheduling.
+     */
+    put: operations["setLocalComputerHardwareAccel"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models": {
     parameters: {
       query?: never;
@@ -4912,6 +4939,25 @@ export interface paths {
     put?: never;
     /** Permanently clear payloads and reclaim unreferenced artifact objects for trashed Documents while retaining root tombstones. */
     post: operations["purgeLibraryTrashDocuments"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/storage/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Summarize accessible active Library Document storage, Trash reclaimable footprint, Top 20 largest Documents, and per-owner attribution in one Tenant. */
+    get: operations["getTenantStorageSummary"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -14028,11 +14074,15 @@ export interface components {
       origin: "none" | "managed" | "external";
       installed: boolean;
       running: boolean;
+      supported?: boolean;
+      unsupported_reason?: string;
+      supported_platforms?: string[];
       can_install: boolean;
       can_uninstall: boolean;
       supports_service_control: boolean;
       version?: string;
       install_hint?: string;
+      description?: string;
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
@@ -14048,6 +14098,12 @@ export interface components {
       license: string;
       quantization: string;
       repo_id: string;
+      upstream_repo_id?: string;
+      artifact_repo_id?: string;
+      artifacts_count?: number;
+      supported?: boolean;
+      unsupported_reason?: string;
+      supported_platforms?: string[];
       /** Format: int64 */
       estimated_disk_bytes: number;
       /** Format: int64 */
@@ -14064,6 +14120,7 @@ export interface components {
       resident: boolean;
       supports_edit: boolean;
       requires_exclusive_lease: boolean;
+      description?: string;
       job?: components["schemas"]["LocalMultimodalJobStatus"];
       error?: components["schemas"]["LocalMultimodalError"];
     };
@@ -14099,6 +14156,29 @@ export interface components {
     LocalMultimodalActionResponse: {
       accepted: boolean;
       status: components["schemas"]["LocalMultimodalStatusView"];
+    };
+    /** @description Local hardware acceleration preference and detected backend for a Local Computer. */
+    LocalHardwareAccelView: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      enabled: boolean;
+      /** @enum {string} */
+      detected_backend: "metal" | "coreml" | "cuda" | "directml" | "cpu";
+      /** @enum {string} */
+      effective_backend: "metal" | "coreml" | "cuda" | "directml" | "cpu";
+      available_providers: string[];
+      device_label: string;
+      updated_at?: string;
+      daemon_synced?: boolean;
+      voice_use_gpu_synced?: boolean;
+      /** @enum {string} */
+      sync_state?: "synced" | "partial" | "pending_reconnect";
+      applies_to?: string[];
+      excluded_engines?: string[];
+    };
+    /** @description Toggle local hardware acceleration on or off for a Local Computer. */
+    LocalHardwareAccelUpdateRequest: {
+      enabled: boolean;
     };
     LocalModelGpu: {
       index: number;
@@ -21193,6 +21273,62 @@ export interface components {
       /** Format: int64 */
       freed_bytes: number;
       skipped_documents: number;
+    };
+    TenantStorageScopeBreakdown: {
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /** @enum {string} */
+    StorageDocumentScope: "owned" | "shared";
+    StorageLargeDocumentCapabilities: {
+      delete: boolean;
+      can_restore: boolean;
+    };
+    StorageLargeDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["UnifiedDocumentActor"];
+      scope: components["schemas"]["StorageDocumentScope"];
+      capabilities: components["schemas"]["StorageLargeDocumentCapabilities"];
+    };
+    StorageOwnerBreakdown: {
+      owner: components["schemas"]["UnifiedDocumentActor"];
+      scope: components["schemas"]["StorageDocumentScope"];
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    TenantStorageSummary: {
+      active_documents_count: number;
+      /** Format: int64 */
+      active_logical_bytes: number;
+      /** Format: int64 */
+      active_unique_bytes: number;
+      owned: components["schemas"]["TenantStorageScopeBreakdown"];
+      shared: components["schemas"]["TenantStorageScopeBreakdown"];
+      trash_documents_count: number;
+      /** Format: int64 */
+      trash_reclaimable_bytes: number;
+      /** Format: int64 */
+      trash_logical_bytes: number;
+      trash_snapshot_token: string;
+      top_large_documents: components["schemas"]["StorageLargeDocument"][];
+      by_owner: components["schemas"]["StorageOwnerBreakdown"][];
+      /**
+       * Format: int64
+       * @description Optional managed PostgreSQL database size in bytes on local installations; null when unavailable or on remote deployments.
+       */
+      database_size_bytes: number | null;
     };
     SharedDocumentMoveRequest: {
       parent_id?: components["schemas"]["Id"];
@@ -31092,6 +31228,67 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  getLocalComputerHardwareAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current hardware acceleration preference and detected host accelerator. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHardwareAccelView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  setLocalComputerHardwareAccel: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalHardwareAccelUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated hardware acceleration preference and detected accelerator backend. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalHardwareAccelView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   getLocalComputerModels: {
     parameters: {
       query?: never;
@@ -37098,6 +37295,31 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getTenantStorageSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant storage summary scoped to Documents the current Human can read. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantStorageSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   moveMySharedDocument: {

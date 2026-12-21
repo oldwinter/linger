@@ -6,14 +6,30 @@ import errno
 import json
 import os
 import platform
+import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def normalize_job_id(raw: Optional[str], default_prefix: str) -> str:
+    """Validate an explicit caller-provided job ID or generate a fresh one."""
+    if raw is None or not raw.strip():
+        return f"{default_prefix}-{uuid.uuid4().hex[:12]}"
+    cleaned = raw.strip()
+    if not _JOB_ID_RE.match(cleaned):
+        raise ValueError(f"invalid job_id: {cleaned!r}")
+    return cleaned
 
 try:
     import fcntl
@@ -54,6 +70,10 @@ class RuntimePaths:
     def locks_dir(self) -> Path:
         return self.multimodal_state_root / "locks"
 
+    @property
+    def hardware_accel_file(self) -> Path:
+        return self.multimodal_state_root / "hardware_accel.json"
+
     def resolved_home(self) -> Path:
         if self.home_dir is not None:
             return self.home_dir
@@ -87,13 +107,85 @@ class RuntimePaths:
     def lock_file(self, target_type: str, target_id: str) -> Path:
         return self.locks_dir / f"{target_type}-{target_id}.lock"
 
+    def trusted_root_for(self, target: Path, fallback_root: Path) -> Path:
+        """Return a lexical trusted root enclosing fallback_root and target,
+        catching parent symlinks between shared workspace roots while avoiding
+        OS-level system symlinks such as /var -> /private/var on macOS."""
+        roots = [
+            os.path.abspath(str(p))
+            for p in (self.base_dir, self.state_dir, self.tools_dir, self.omlx_model_dir)
+            if p is not None
+        ]
+        target_abs = os.path.abspath(str(target))
+        fallback_abs = os.path.abspath(str(fallback_root))
+        try:
+            common = os.path.commonpath(roots + [target_abs])
+        except ValueError:
+            return Path(fallback_abs)
+        os_roots = {"/", "/tmp", "/var", "/private", "/private/tmp", "/private/var", "/Users", "/home"}
+        if common and common not in os_roots and len(Path(common).parts) >= 2:
+            # Ensure target is lexically under common and common is at or above fallback_root.
+            try:
+                Path(target_abs).relative_to(Path(common))
+                Path(fallback_abs).relative_to(Path(common))
+                return Path(common)
+            except ValueError:
+                pass
+        return Path(fallback_abs)
+
 
 def utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def ensure_private_dir(path: Path) -> Path:
+def assert_no_symlink_in_tree(target: Path, trusted_root: Path) -> None:
+    """Verify neither trusted_root nor any path component down to target is a symlink,
+    and that the deepest existing ancestor resolves within trusted_root."""
+    root_abs = Path(os.path.abspath(str(trusted_root)))
+    target_abs = Path(os.path.abspath(str(target)))
+    try:
+        rel = target_abs.relative_to(root_abs)
+    except ValueError as exc:
+        raise ValueError(f"path {target} escapes trusted root {trusted_root}") from exc
+
+    try:
+        root_st = os.lstat(root_abs)
+        if stat.S_ISLNK(root_st.st_mode):
+            raise ValueError(f"refusing to use symlinked trusted root: {root_abs}")
+    except FileNotFoundError:
+        pass
+
+    cur = root_abs
+    deepest_existing: Optional[Path] = root_abs if root_abs.exists() else None
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"refusing to traverse symlink component: {cur}")
+        deepest_existing = cur
+
+    if deepest_existing is not None and root_abs.exists():
+        root_real = Path(os.path.realpath(str(root_abs)))
+        deepest_real = Path(os.path.realpath(str(deepest_existing)))
+        try:
+            deepest_real.relative_to(root_real)
+        except ValueError as exc:
+            raise ValueError(
+                f"resolved path {deepest_real} escapes trusted root {root_real}"
+            ) from exc
+
+
+def ensure_private_dir(path: Path, trusted_root: Optional[Path] = None) -> Path:
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
+    elif path.is_symlink():
+        raise ValueError(f"refusing to create directory through symlink: {path}")
     path.mkdir(parents=True, exist_ok=True)
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
     if os.name != "nt":
         try:
             os.chmod(path, PRIVATE_DIR_MODE)
@@ -115,6 +207,7 @@ def is_within(child: Path, root: Path) -> bool:
 def safe_rmtree(target: Path, allowed_root: Path) -> None:
     if not target.exists() and not target.is_symlink():
         return
+    assert_no_symlink_in_tree(target, allowed_root)
     if target.is_symlink():
         raise ValueError(f"refusing to delete symlinked path: {target}")
     if not is_within(target, allowed_root):
@@ -124,8 +217,123 @@ def safe_rmtree(target: Path, allowed_root: Path) -> None:
     shutil.rmtree(target)
 
 
-def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    ensure_private_dir(path.parent)
+def recover_interrupted_swap(
+    final_dir: Path,
+    trusted_root: Path,
+    dir_name: str,
+) -> bool:
+    """Restore a transactional .<dir_name>.bak-* backup if final_dir is missing
+    after an abrupt process kill between the two rename steps.
+
+    Callers MUST hold the exclusive TargetLock for this target before invoking
+    this function; read-only probe/status paths must never invoke it."""
+    try:
+        assert_no_symlink_in_tree(final_dir, trusted_root)
+    except ValueError:
+        return False
+    if final_dir.exists() or final_dir.is_symlink() or not final_dir.parent.is_dir():
+        return False
+    prefix = f".{dir_name}.bak-"
+    backups: List[Path] = []
+    try:
+        for entry in final_dir.parent.iterdir():
+            if entry.name.startswith(prefix) and not entry.is_symlink() and entry.is_dir():
+                backups.append(entry)
+    except OSError:
+        return False
+    if not backups:
+        return False
+    backups.sort(key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    candidate = backups[0]
+    try:
+        assert_no_symlink_in_tree(candidate, trusted_root)
+        os.replace(candidate, final_dir)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def atomic_swap_directory(
+    staging_dir: Path,
+    final_dir: Path,
+    trusted_root: Path,
+    backup_name: str,
+    *,
+    on_committed: Optional[Callable[[], None]] = None,
+) -> None:
+    """Signal-safe two-phase transactional directory swap that preserves final_dir
+    if activation fails or is interrupted by KeyboardInterrupt / SIGTERM."""
+    assert_no_symlink_in_tree(staging_dir, trusted_root)
+    assert_no_symlink_in_tree(final_dir, trusted_root)
+    backup_dir = final_dir.parent / backup_name
+    assert_no_symlink_in_tree(backup_dir, trusted_root)
+
+    had_existing = final_dir.exists()
+    if had_existing:
+        if backup_dir.exists() or backup_dir.is_symlink():
+            safe_rmtree(backup_dir, trusted_root)
+
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    pending_signals: List[int] = []
+    prev_handlers: Dict[int, Any] = {}
+
+    def _defer_signal(signum: int, _frame: Any) -> None:
+        if signum not in pending_signals:
+            pending_signals.append(signum)
+
+    if on_main_thread:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.signal(sig, _defer_signal)
+            except (OSError, ValueError):
+                pass
+
+    moved_to_backup = False
+    activated = False
+    propagating = False
+    try:
+        if had_existing:
+            os.replace(final_dir, backup_dir)
+            moved_to_backup = True
+        os.replace(staging_dir, final_dir)
+        activated = True
+        if on_committed is not None:
+            on_committed()
+    except BaseException:
+        propagating = True
+        if moved_to_backup and backup_dir.exists() and not final_dir.exists():
+            try:
+                os.replace(backup_dir, final_dir)
+            except OSError:
+                pass
+        raise
+    finally:
+        if activated and moved_to_backup and backup_dir.exists():
+            try:
+                safe_rmtree(backup_dir, trusted_root)
+            except (OSError, ValueError):
+                pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
+        if pending_signals and not propagating:
+            # Re-deliver the first deferred termination signal now that final_dir
+            # is safely in a consistent state.
+            sig_to_raise = pending_signals[0]
+            if hasattr(signal, "raise_signal"):
+                signal.raise_signal(sig_to_raise)
+            else:
+                os.kill(os.getpid(), sig_to_raise)
+
+
+def atomic_write_json(path: Path, payload: Dict[str, Any], trusted_root: Optional[Path] = None) -> None:
+    if trusted_root is not None:
+        assert_no_symlink_in_tree(path, trusted_root)
+    elif path.is_symlink() or path.parent.is_symlink():
+        raise ValueError(f"refusing to write JSON through symlink: {path}")
+    ensure_private_dir(path.parent, trusted_root=trusted_root)
     data = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
     tmp_path = Path(tmp_name)
@@ -136,6 +344,8 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if trusted_root is not None:
+            assert_no_symlink_in_tree(path, trusted_root)
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -145,20 +355,52 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         raise
 
 
-def read_json_bounded(path: Path, max_bytes: int = MAX_STATE_FILE_BYTES) -> Optional[Dict[str, Any]]:
+def read_json_bounded(
+    path: Path,
+    max_bytes: int = MAX_STATE_FILE_BYTES,
+    trusted_root: Optional[Path] = None,
+    *,
+    raise_on_io_error: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if trusted_root is not None:
+        try:
+            assert_no_symlink_in_tree(path, trusted_root)
+        except ValueError:
+            if raise_on_io_error:
+                raise
+            return None
+        except OSError:
+            if raise_on_io_error:
+                raise
+            return None
     try:
         st = path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return None
-    if not path.is_file() or path.is_symlink() or st.st_size > max_bytes:
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if raise_on_io_error:
+            raise ValueError(f"refusing to read symlinked JSON file: {path}")
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
         return None
     try:
         raw = path.read_bytes()
-        if len(raw) > max_bytes:
-            return None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
@@ -232,51 +474,198 @@ def terminate_process_group(pid: int, grace_seconds: float = 2.0) -> bool:
     return True
 
 
+def normalize_os_name(raw_os: str) -> str:
+    lower = raw_os.strip().lower()
+    if lower.startswith("darwin"):
+        return "darwin"
+    if lower.startswith("win") or lower in ("cygwin", "msys"):
+        return "windows"
+    if lower.startswith("linux"):
+        return "linux"
+    return lower or "unknown"
+
+
+def normalize_arch_name(raw_arch: str) -> str:
+    lower = raw_arch.strip().lower()
+    if lower in ("arm64", "aarch64"):
+        return "arm64"
+    if lower in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    return lower or "unknown"
+
+
 def detect_platform(allow_unsupported: bool = False) -> Dict[str, Any]:
     os_name = sys.platform
-    arch = platform.machine().lower()
-    apple_silicon = os_name == "darwin" and arch in ("arm64", "aarch64")
+    norm_os = normalize_os_name(os_name)
+    raw_arch = platform.machine().lower()
+    norm_arch = normalize_arch_name(raw_arch)
+    apple_silicon = norm_os == "darwin" and norm_arch == "arm64"
+    platform_key = f"{norm_os}/{norm_arch}"
+    desktop_supported = norm_os in ("darwin", "linux", "windows")
     return {
         "os": os_name,
-        "arch": arch,
+        "arch": raw_arch,
+        "platform_key": platform_key,
         "apple_silicon": apple_silicon,
-        "supported": apple_silicon or allow_unsupported,
+        "allow_unsupported": bool(allow_unsupported),
+        "supported": desktop_supported or bool(allow_unsupported),
+    }
+
+
+def is_platform_supported(
+    supported_platforms: Sequence[str],
+    platform_info: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """Evaluate per-engine or per-model platform compatibility."""
+    if bool(platform_info.get("allow_unsupported")):
+        return True, ""
+    if not supported_platforms:
+        return True, ""
+    normalized_targets = [str(p).strip().lower() for p in supported_platforms if str(p).strip()]
+    if not normalized_targets or "all" in normalized_targets or "*" in normalized_targets:
+        return True, ""
+
+    key = str(platform_info.get("platform_key") or "").strip().lower()
+    if not key:
+        norm_os = normalize_os_name(str(platform_info.get("os") or sys.platform))
+        norm_arch = normalize_arch_name(str(platform_info.get("arch") or platform.machine()))
+        key = f"{norm_os}/{norm_arch}"
+    host_os = key.split("/", 1)[0]
+
+    if key in normalized_targets or host_os in normalized_targets:
+        return True, ""
+    if normalized_targets == ["darwin/arm64"]:
+        return False, f"Requires Apple Silicon macOS (darwin/arm64); current host is {key}."
+    return False, f"Supported on {', '.join(normalized_targets)}; current host is {key}."
+
+
+def read_hardware_accel_pref(paths: RuntimePaths) -> Dict[str, Any]:
+    record = read_json_bounded(paths.hardware_accel_file, trusted_root=paths.state_dir)
+    if isinstance(record, dict) and isinstance(record.get("enabled"), bool):
+        raw_seq = record.get("seq")
+        seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > 0 else 0
+        return {
+            "version": int(record.get("version") or 1),
+            "enabled": bool(record["enabled"]),
+            "seq": seq,
+            "updated_at": str(record.get("updated_at") or ""),
+        }
+    return {
+        "version": 1,
+        "enabled": True,
+        "seq": 0,
+        "updated_at": "",
+    }
+
+
+def write_hardware_accel_pref(paths: RuntimePaths, enabled: bool) -> Dict[str, Any]:
+    existing = read_hardware_accel_pref(paths)
+    payload: Dict[str, Any] = {
+        "version": 1,
+        "enabled": bool(enabled),
+        "updated_at": utc_now_iso(),
+    }
+    if existing.get("seq", 0) > 0:
+        payload["seq"] = int(existing["seq"])
+    atomic_write_json(paths.hardware_accel_file, payload, trusted_root=paths.state_dir)
+    return payload
+
+
+def _has_nvidia_gpu() -> bool:
+    if shutil.which("nvidia-smi"):
+        return True
+    if os.name != "nt" and Path("/dev/nvidia0").exists():
+        return True
+    return False
+
+
+def detect_hardware_accel(
+    paths: RuntimePaths,
+    platform_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    info = platform_info or detect_platform()
+    pref = read_hardware_accel_pref(paths)
+    key = str(info.get("platform_key") or "").strip().lower()
+    if not key:
+        norm_os = normalize_os_name(str(info.get("os") or sys.platform))
+        norm_arch = normalize_arch_name(str(info.get("arch") or platform.machine()))
+        key = f"{norm_os}/{norm_arch}"
+    host_os, host_arch = (key.split("/", 1) + [""])[:2]
+
+    if host_os == "darwin" and host_arch == "arm64":
+        detected_backend = "metal"
+        providers = ["metal", "coreml", "cpu"]
+        device_label = "Apple Silicon · Metal / CoreML"
+    elif host_os == "darwin":
+        detected_backend = "coreml"
+        providers = ["coreml", "cpu"]
+        device_label = "macOS Intel · CoreML"
+    elif host_os == "windows":
+        if _has_nvidia_gpu():
+            detected_backend = "cuda"
+            providers = ["cuda", "directml", "cpu"]
+            device_label = "NVIDIA CUDA / DirectML"
+        else:
+            detected_backend = "directml"
+            providers = ["directml", "cpu"]
+            device_label = "Windows DirectML"
+    elif host_os == "linux" and _has_nvidia_gpu():
+        detected_backend = "cuda"
+        providers = ["cuda", "cpu"]
+        device_label = "NVIDIA CUDA"
+    else:
+        detected_backend = "cpu"
+        providers = ["cpu"]
+        device_label = "CPU"
+
+    enabled = bool(pref["enabled"])
+    excluded_engines = ["mflux", "mlx-video"] if (host_os == "darwin" and host_arch == "arm64") else []
+    return {
+        "enabled": enabled,
+        "detected_backend": detected_backend,
+        "effective_backend": detected_backend if enabled else "cpu",
+        "available_providers": providers,
+        "device_label": device_label,
+        "applies_to": ["voice_asr", "voice_tts", "onnx_extensions"],
+        "excluded_engines": excluded_engines,
+        "updated_at": str(pref.get("updated_at") or ""),
     }
 
 
 def read_active_job(paths: RuntimePaths, target_type: str, target_id: str) -> Optional[Dict[str, Any]]:
+    """Read-only job status probe. Never mutates disk even when a recorded PID
+    is dead, so concurrent read-only status calls cannot clobber a newly started
+    job written under TargetLock."""
     job_path = paths.job_file(target_type, target_id)
-    record = read_json_bounded(job_path)
+    record = read_json_bounded(job_path, trusted_root=paths.state_dir)
     if not record:
         return None
     status = record.get("status")
     if status == "running":
         pid = record.get("pid")
         if isinstance(pid, int) and pid > 0 and not is_pid_alive(pid):
-            record = dict(record)
-            record["status"] = "failed"
-            record["error"] = {
+            projected = dict(record)
+            projected["status"] = "failed"
+            projected["error"] = {
                 "code": "INTERRUPTED",
                 "message": "The background task exited unexpectedly before finishing.",
             }
-            record["updated_at"] = utc_now_iso()
-            try:
-                atomic_write_json(job_path, record)
-            except OSError:
-                pass
+            return projected
     return record
 
 
 def write_job_record(paths: RuntimePaths, target_type: str, target_id: str, record: Dict[str, Any]) -> None:
     record = dict(record)
     record["updated_at"] = utc_now_iso()
-    atomic_write_json(paths.job_file(target_type, target_id), record)
+    atomic_write_json(paths.job_file(target_type, target_id), record, trusted_root=paths.state_dir)
 
 
 def clear_job_record(paths: RuntimePaths, target_type: str, target_id: str) -> None:
     try:
-        paths.job_file(target_type, target_id).unlink(missing_ok=True)
-    except OSError:
+        job_path = paths.job_file(target_type, target_id)
+        assert_no_symlink_in_tree(job_path, paths.state_dir)
+        job_path.unlink(missing_ok=True)
+    except (OSError, ValueError):
         pass
 
 
@@ -284,11 +673,13 @@ class TargetLock:
     """Non-blocking per-target file lock preventing concurrent mutations."""
 
     def __init__(self, paths: RuntimePaths, target_type: str, target_id: str) -> None:
+        self._state_dir = paths.state_dir
         self._path = paths.lock_file(target_type, target_id)
         self._fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        ensure_private_dir(self._path.parent)
+        ensure_private_dir(self._path.parent, trusted_root=self._state_dir)
+        assert_no_symlink_in_tree(self._path, self._state_dir)
         fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, PRIVATE_FILE_MODE)
         if fcntl is not None:
             try:
@@ -358,6 +749,10 @@ def sanitized_subprocess_env(extra_bin_dirs: Optional[List[Path]] = None) -> Dic
         "PIP_INDEX_URL",
         "PIP_EXTRA_INDEX_URL",
         "HF_ENDPOINT",
+        "LINGERX_MANAGED",
+        "LINGERX_DAEMON_INSTANCE",
+        "LINGERX_DAEMON_PID",
+        "LINGERX_OP_ID",
     }
     env = {k: v for k, v in os.environ.items() if k in allowed and v}
     env["PYTHONUTF8"] = "1"

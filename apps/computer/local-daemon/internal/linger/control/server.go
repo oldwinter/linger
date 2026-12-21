@@ -145,6 +145,7 @@ type Server struct {
 	openKitchenHandler     http.Handler
 	credentialVaultHandler http.Handler
 	resourceManagerHandler http.Handler
+	storageManagerHandler  http.Handler
 	unifiedGatewayHandler  http.Handler
 	server                 *http.Server
 	listener               net.Listener
@@ -179,6 +180,12 @@ func (s *Server) SetCredentialVaultHandler(handler http.Handler) {
 // under /v1/resources on the control server.
 func (s *Server) SetResourceManagerHandler(handler http.Handler) {
 	s.resourceManagerHandler = handler
+}
+
+// SetStorageManagerHandler mounts the owner-only Storage Manager handler
+// under /v1/storage on the control server.
+func (s *Server) SetStorageManagerHandler(handler http.Handler) {
+	s.storageManagerHandler = handler
 }
 
 // SetUnifiedGatewayHandler mounts the owner-only Unified Gateway management
@@ -217,6 +224,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.resourceManagerHandler != nil && (request.URL.Path == "/v1/resources" || strings.HasPrefix(request.URL.Path, "/v1/resources/")) {
 		s.resourceManagerHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.storageManagerHandler != nil && (request.URL.Path == "/v1/storage" || strings.HasPrefix(request.URL.Path, "/v1/storage/")) {
+		s.storageManagerHandler.ServeHTTP(writer, request)
 		return
 	}
 	if s.unifiedGatewayHandler != nil && (request.URL.Path == "/v1/unified-gateway" || strings.HasPrefix(request.URL.Path, "/v1/unified-gateway/")) {

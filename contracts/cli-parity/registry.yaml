@@ -2675,6 +2675,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Interactive HuggingFace and ModelScope hub browser with 24GB fit grading in Settings > Models.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel
+    operation_id: getLocalComputerHardwareAccel
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive hardware acceleration status card in Settings > Models; CLI flag lands in Phase 4.
+  - method: PUT
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hardware-accel
+    operation_id: setLocalComputerHardwareAccel
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive hardware acceleration switch in Settings > Models synced with VoiceSettings.use_gpu.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
     operation_id: getLocalComputerMultimodalStatus
     domain: models
@@ -3202,6 +3216,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/storage/summary
+    operation_id: getTenantStorageSummary
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Storage Manager UI breakdown of accessible Library documents, Trash reclaimable footprint, and helper attribution.
   - method: GET
     path: /v0/tenants/{tenantId}/me/shared-document-tree
     operation_id: getMySharedDocumentTree

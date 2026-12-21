@@ -905,7 +905,7 @@ func TestDarwinSeatbeltAllowsPTYAllocationWhileKeepingSecretsDenied(t *testing.T
 	}
 
 	probeScript := `
-import errno, json, os, pty, subprocess, sys
+import errno, json, os, pty, select, subprocess, sys, time
 
 ws, ro_file, outside_file = sys.argv[1], sys.argv[2], sys.argv[3]
 denied_reads = sys.argv[4:]
@@ -914,28 +914,116 @@ report = {}
 # 1. Allocate a real macOS PTY and execute a child attached to the slave device.
 try:
     master_fd, slave_fd = pty.openpty()
-    tty_name = os.ttyname(slave_fd)
-    proc = subprocess.Popen(
-        ["/bin/echo", "pty-seatbelt-ok"],
-        stdin=slave_fd,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-    )
-    os.close(slave_fd)
+    proc = None
     chunks = []
-    while True:
-        try:
-            data = os.read(master_fd, 1024)
+    read_err = None
+    rc = None
+    tty_name = ""
+    deadline = time.monotonic() + 10.0
+
+    def drain_nonblocking():
+        while True:
+            try:
+                data = os.read(master_fd, 4096)
+            except BlockingIOError:
+                return None, False
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    return None, True
+                return f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}", True
             if not data:
-                break
+                return None, True
             chunks.append(data)
-        except OSError:
-            break
-    rc = proc.wait()
-    os.close(master_fd)
-    report["pty_ok"] = (rc == 0 and b"pty-seatbelt-ok" in b"".join(chunks))
+
+    try:
+        tty_name = os.ttyname(slave_fd)
+        os.set_blocking(master_fd, False)
+        proc = subprocess.Popen(
+            ["/bin/echo", "pty-seatbelt-ok"],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+        )
+
+        # Phase 1: keep slave_fd open while draining master_fd until child exits.
+        # Check proc.poll() before draining so once exited=True we always perform
+        # a complete non-blocking drain to EAGAIN/EOF/EIO while still holding
+        # slave_fd, preventing macOS XNU's ptsclose()/ttywait() from flushing
+        # unread t_outq bytes on last slave close.
+        eof_seen = False
+        while True:
+            exited = proc.poll() is not None
+            read_err, eof_seen = drain_nonblocking()
+            if read_err is not None or eof_seen or exited:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                read_err = "timed out waiting for PTY child output"
+                break
+            select.select([master_fd], [], [], min(0.02, remaining))
+
+        # Phase 2: close slave_fd and drain until genuine EOF/EIO or deadline
+        # (never treating a brief select idle as EOF).
+        if read_err is None:
+            fd, slave_fd = slave_fd, None
+            os.close(fd)
+            while not eof_seen:
+                read_err, eof_seen = drain_nonblocking()
+                if read_err is not None or eof_seen:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    read_err = "timed out waiting for PTY EOF after slave close"
+                    break
+                select.select([master_fd], [], [], min(0.05, remaining))
+
+        if read_err is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                rc = proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                rc = -1
+        else:
+            try:
+                rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                read_err = "timed out waiting for PTY child exit"
+                proc.kill()
+                try:
+                    rc = proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    rc = -1
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if slave_fd is not None:
+            fd, slave_fd = slave_fd, None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if master_fd is not None:
+            fd, master_fd = master_fd, None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    raw = b"".join(chunks)
+    pty_ok = (
+        rc == 0
+        and read_err is None
+        and tty_name.startswith("/dev/ttys")
+        and b"pty-seatbelt-ok" in raw
+    )
+    report["pty_ok"] = pty_ok
     report["pty_name"] = tty_name
+    if not pty_ok:
+        report["pty_err"] = f"rc={rc} read_err={read_err} tty={tty_name!r} output={raw!r}"
 except OSError as exc:
     report["pty_ok"] = False
     report["pty_err"] = f"{errno.errorcode.get(exc.errno, exc.errno)}: {exc.strerror}"

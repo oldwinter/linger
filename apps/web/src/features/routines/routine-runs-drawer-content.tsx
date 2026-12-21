@@ -261,8 +261,9 @@ export default function RoutineRunsDrawerContent({
   );
 
   // Bounded convergence fallback while the drawer is open and displays any
-  // in-flight or canceling run. Stops automatically once all runs reach a
-  // terminal state, after MAX_CONVERGENCE_POLLS, or on drawer unmount.
+  // in-flight or canceling run. Pauses while the tab is hidden and stops
+  // automatically once all runs reach a terminal state, after
+  // MAX_CONVERGENCE_POLLS, or on drawer unmount.
   useEffect(() => {
     if (!hasActiveRunning) return;
     const intervalMs = hasCancelingRun
@@ -270,7 +271,15 @@ export default function RoutineRunsDrawerContent({
       : RUNNING_POLL_INTERVAL_MS;
     const targetQueryKey = routineRunsQueryKey(tenantId, routine.id);
     let polls = 0;
-    const timer = window.setInterval(() => {
+    let timer: number | undefined;
+
+    const stop = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+    };
+
+    const tick = () => {
       polls += 1;
       setNowMs(Date.now());
       void queryClient.invalidateQueries({
@@ -278,10 +287,32 @@ export default function RoutineRunsDrawerContent({
         refetchType: "active",
       });
       if (polls >= MAX_CONVERGENCE_POLLS) {
-        window.clearInterval(timer);
+        stop();
       }
-    }, intervalMs);
-    return () => window.clearInterval(timer);
+    };
+
+    const start = () => {
+      if (timer !== undefined || polls >= MAX_CONVERGENCE_POLLS) return;
+      timer = window.setInterval(tick, intervalMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else if (polls < MAX_CONVERGENCE_POLLS) {
+        tick();
+        start();
+      }
+    };
+
+    if (!document.hidden) {
+      start();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [hasActiveRunning, hasCancelingRun, queryClient, routine.id, tenantId]);
 
   const cancelRunMutation = useMutation({

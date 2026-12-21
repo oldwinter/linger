@@ -1094,6 +1094,8 @@ const (
 	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
 	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
 	FlushEnterpriseAudit        LocalAiControlRequestAction = "flush_enterprise_audit"
+	HardwareAccelGet            LocalAiControlRequestAction = "hardware_accel_get"
+	HardwareAccelSet            LocalAiControlRequestAction = "hardware_accel_set"
 	LocalBenchmarkCancel        LocalAiControlRequestAction = "local_benchmark_cancel"
 	LocalBenchmarkStart         LocalAiControlRequestAction = "local_benchmark_start"
 	LocalBenchmarkStatus        LocalAiControlRequestAction = "local_benchmark_status"
@@ -1153,6 +1155,10 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case AutoreviewUpsertRule:
 		return true
 	case FlushEnterpriseAudit:
+		return true
+	case HardwareAccelGet:
+		return true
+	case HardwareAccelSet:
 		return true
 	case LocalBenchmarkCancel:
 		return true

@@ -217,6 +217,12 @@ export type TeamHubLibraryTrashDocument =
 export type TeamHubLibraryTrashPage = components["schemas"]["LibraryTrashPage"];
 export type TeamHubLibraryTrashPurgeResult =
   components["schemas"]["LibraryTrashPurgeResult"];
+export type TeamHubTenantStorageSummary =
+  components["schemas"]["TenantStorageSummary"];
+export type TeamHubStorageLargeDocument =
+  components["schemas"]["StorageLargeDocument"];
+export type TeamHubStorageOwnerBreakdown =
+  components["schemas"]["StorageOwnerBreakdown"];
 export type TeamHubVoiceSession = components["schemas"]["VoiceSession"];
 export type TeamHubVoiceMediaPolicy = components["schemas"]["VoiceMediaPolicy"];
 export type TeamHubVoiceSpeechProvider =

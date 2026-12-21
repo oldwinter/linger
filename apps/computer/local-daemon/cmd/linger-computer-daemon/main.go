@@ -1202,7 +1202,6 @@ func run(args []string) (resultErr error) {
 			unifiedGateway.GracefulClose(closeCtx)
 		}()
 	}
-
 	var (
 		fullSubsystemsMu     sync.Mutex
 		fullSubsystemsCancel context.CancelFunc
@@ -1321,7 +1320,7 @@ func run(args []string) (resultErr error) {
 	modeChangeHook.Store(&onModeChange)
 	defer stopFullSubsystems()
 
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), unifiedGatewayHandler)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon).HTTPHandler(), unifiedGatewayHandler)
 	if err != nil {
 		return err
 	}

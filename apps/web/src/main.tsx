@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import { createBrowserRouter } from "react-router";
 import { RouterProvider } from "react-router/dom";
 
-import { createAppRoutes, InitialAppLoading } from "@/app/router";
+import { bootstrapBrowserApp } from "@/app/browser-bootstrap";
+import { createAppRoutes } from "@/app/router";
 import { startTeamHubSessionActivity } from "@/app/teamhub-session-activity";
 import { startTeamHubAuthenticationRuntime } from "@/app/teamhub-authentication-runtime";
 import { createAppQueryClient } from "@/app/query-client";
@@ -46,22 +47,23 @@ if (!rootElement) {
 }
 
 const root = createRoot(rootElement);
-// The remembered language is loaded before the first paint, so its reader
-// never sees the interface flash by in English. English loads nothing.
-void restoreLanguage().then(() => {
-  reportLanguageToDesktop();
-  root.render(
-    <StrictMode>
-      <InitialAppLoading />
-    </StrictMode>,
-  );
-  startBrowserApp().catch(() => {
+// Restore the remembered language in parallel with router/session bootstrap so
+// `/v0/session` and route loaders start immediately, while holding the first
+// render until translations are ready (preventing English-to-localized FOUC).
+void bootstrapBrowserApp({
+  onError: () => {
     root.render(
       <StrictMode>
         <AppUnavailable />
       </StrictMode>,
     );
-  });
+  },
+  onLanguageReady: () => {
+    reportLanguageToDesktop();
+  },
+  prepareApp: prepareBrowserApp,
+  renderApp: renderBrowserApp,
+  restoreLanguage,
 });
 
 function AppUnavailable() {
@@ -100,7 +102,13 @@ function AppToastHost() {
   );
 }
 
-async function startBrowserApp() {
+interface PreparedBrowserApp {
+  readonly queryClient: ReturnType<typeof createAppQueryClient>;
+  readonly router: ReturnType<typeof createBrowserRouter>;
+  readonly runtime: ReturnType<typeof createBrowserTeamHubRuntime>;
+}
+
+function prepareBrowserApp(): PreparedBrowserApp {
   const queryClient = createAppQueryClient();
   const runtime = createBrowserTeamHubRuntime();
   const router = createBrowserRouter(createAppRoutes(queryClient, runtime));
@@ -120,6 +128,14 @@ async function startBrowserApp() {
     renewSession: () => teamHubData(runtime.client.api.POST("/v0/session")),
   });
 
+  return { queryClient, router, runtime };
+}
+
+function renderBrowserApp({
+  queryClient,
+  router,
+  runtime,
+}: PreparedBrowserApp) {
   root.render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>

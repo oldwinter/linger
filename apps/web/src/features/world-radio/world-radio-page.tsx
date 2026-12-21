@@ -27,7 +27,9 @@ import {
 } from "@hugeicons/core-free-icons";
 import {
   lazy,
+  memo,
   Suspense,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -92,6 +94,7 @@ import {
 import type {
   WorldRadioResolvedGlobeTheme,
   WorldRadioSolarPhase,
+  WorldRadioStation,
 } from "./types";
 import { radioControls } from "./world-radio-controls.messages";
 import { radioTelemetry } from "./world-radio-telemetry";
@@ -112,6 +115,250 @@ const LazyPostcardModal = lazy(() =>
 
 const BREAK_PRESETS = [5, 10, 15] as const;
 const VERNIER_TICKS = Array.from({ length: 73 }, (_, i) => i);
+const TRANSLATE_RING_CIRCUMFERENCE = 2 * Math.PI * 6;
+
+/**
+ * Tracks the current UTC minute index and pauses scheduling while the tab is
+ * hidden so minute-granularity displays (local clock, solar phase, time filters)
+ * never trigger 1 Hz page re-renders.
+ */
+function useMinuteBucket(): number {
+  const [minuteBucket, setMinuteBucket] = useState(() =>
+    Math.floor(Date.now() / 60_000),
+  );
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const syncAndSchedule = () => {
+      clearTimer();
+      const now = Date.now();
+      const nextBucket = Math.floor(now / 60_000);
+      setMinuteBucket((prev) => (prev === nextBucket ? prev : nextBucket));
+      if (document.hidden) return;
+      const delayMs = Math.max(100, 60_000 - (now % 60_000) + 25);
+      timer = setTimeout(syncAndSchedule, delayMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        syncAndSchedule();
+      }
+    };
+
+    if (!document.hidden) {
+      const now = Date.now();
+      const delayMs = Math.max(100, 60_000 - (now % 60_000) + 25);
+      timer = setTimeout(syncAndSchedule, delayMs);
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  return minuteBucket;
+}
+
+const WorldRadioBreakCountdown = memo(function WorldRadioBreakCountdown({
+  durationMinutes,
+  endsAtMs,
+  onCancel,
+}: {
+  readonly durationMinutes: number;
+  readonly endsAtMs: number | null;
+  readonly onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    let timer: number | undefined;
+
+    const start = () => {
+      if (timer !== undefined) return;
+      timer = window.setInterval(() => {
+        setNowMs(Date.now());
+      }, 1_000);
+    };
+
+    const stop = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        setNowMs(Date.now());
+        start();
+      }
+    };
+
+    if (!document.hidden) {
+      start();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  const maxBreakDurationMs = Math.max(0, durationMinutes * 60_000);
+  const breakRemainingMs = endsAtMs
+    ? Math.min(maxBreakDurationMs, Math.max(0, endsAtMs - nowMs))
+    : 0;
+
+  return (
+    <button
+      className="wr-segmented-btn"
+      data-active="true"
+      onClick={onCancel}
+      title={t(m.breakCancel)}
+      type="button"
+    >
+      <Icon icon={Timer02Icon} size={12} />
+      <span className="wr-mono-meta">
+        {t(m.breakActiveRemaining, {
+          remaining: formatCountdown(breakRemainingMs),
+        })}
+      </span>
+      <Icon icon={Cancel01Icon} size={11} />
+    </button>
+  );
+});
+
+const WorldRadioTranslateButton = memo(function WorldRadioTranslateButton({
+  playbackStatus,
+  sourceMode,
+  translationBusy,
+}: {
+  readonly playbackStatus: ReturnType<
+    typeof useWorldRadioState
+  >["playbackStatus"];
+  readonly sourceMode: ReturnType<typeof useWorldRadioState>["sourceMode"];
+  readonly translationBusy: boolean;
+}) {
+  const { language, t } = useTranslation();
+  const playFirstId = useId();
+  const [bufferFill, setBufferFill] = useState(() =>
+    readWorldRadioBufferFillRatio(),
+  );
+
+  useEffect(() => {
+    const syncBuffer = () => {
+      const next = readWorldRadioBufferFillRatio();
+      setBufferFill((prev) => (prev === next ? prev : next));
+    };
+    syncBuffer();
+
+    if (sourceMode !== "world-radio" || playbackStatus !== "playing") {
+      return;
+    }
+
+    let timer: number | undefined;
+
+    const start = () => {
+      if (timer !== undefined) return;
+      timer = window.setInterval(syncBuffer, 1_000);
+    };
+
+    const stop = () => {
+      if (timer === undefined) return;
+      window.clearInterval(timer);
+      timer = undefined;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop();
+      } else {
+        syncBuffer();
+        start();
+      }
+    };
+
+    if (!document.hidden) {
+      start();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [playbackStatus, sourceMode]);
+
+  const playFirst =
+    sourceMode !== "world-radio" ||
+    (playbackStatus !== "playing" && bufferFill === 0)
+      ? t(m.translatePlayFirst)
+      : undefined;
+  const ringDashOffset =
+    TRANSLATE_RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, bufferFill)));
+
+  return (
+    <>
+      {playFirst ? (
+        <span className="sr-only" id={playFirstId}>
+          {playFirst}
+        </span>
+      ) : null}
+      <button
+        className="wr-translate-btn"
+        data-testid="world-radio-translate-15s"
+        aria-describedby={playFirst ? playFirstId : undefined}
+        disabled={translationBusy || Boolean(playFirst)}
+        title={playFirst}
+        onClick={() => void translateWorldRadioRecent15s(language)}
+        type="button"
+      >
+        <svg
+          aria-hidden="true"
+          className="wr-translate-ring"
+          viewBox="0 0 16 16"
+        >
+          <circle
+            cx="8"
+            cy="8"
+            fill="none"
+            opacity="0.22"
+            r="6"
+            stroke="currentColor"
+            strokeWidth="1.5"
+          />
+          <circle
+            cx="8"
+            cy="8"
+            fill="none"
+            r="6"
+            stroke="var(--wr-accent)"
+            strokeDasharray={TRANSLATE_RING_CIRCUMFERENCE}
+            strokeDashoffset={ringDashOffset}
+            strokeLinecap="round"
+            strokeWidth="1.5"
+          />
+        </svg>
+        <Icon icon={TranslateIcon} size={13} />
+        <span>
+          {translationBusy ? t(m.translateBusy) : t(m.translateRecentButton)}
+        </span>
+      </button>
+    </>
+  );
+});
 
 function solarIcon(phase: WorldRadioSolarPhase) {
   switch (phase) {
@@ -186,17 +433,33 @@ export function WorldRadioPage({
     radio.currentStation?.lon ?? 139.69,
   );
   const [externalGlobeLon, setExternalGlobeLon] = useState<number | null>(null);
-  const playFirstId = useId();
-  const [bufferFill, setBufferFill] = useState(0);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const minuteBucket = useMinuteBucket();
 
   const aiInputRef = useRef<HTMLInputElement>(null);
   const vernierRef = useRef<HTMLDivElement>(null);
   const scrubbingRef = useRef(false);
+  const countryLockRef = useRef(radio.countryLock);
+  useEffect(() => {
+    countryLockRef.current = radio.countryLock;
+  }, [radio.countryLock]);
   const lastDetentTickRef = useRef(-1);
   const watchedRoomsRef = useRef<Set<string>>(new Set());
   const baselineNeedsYouRef = useRef<number | null>(null);
   const breakQueryHandledRef = useRef(false);
+
+  const handleGlobeClickCountry = useCallback((cc: string) => {
+    const next = countryLockRef.current === cc ? null : cc;
+    setWorldRadioCountryLock(next);
+    if (next) void roamNextWorldRadioStation({ playStatic: true });
+  }, []);
+
+  const handleGlobeRotationChange = useCallback((lon: number) => {
+    if (!scrubbingRef.current) setDialLon(lon);
+  }, []);
+
+  const handleGlobeSelectStation = useCallback((picked: WorldRadioStation) => {
+    void tuneWorldRadioStation(picked, { playStatic: true });
+  }, []);
 
   // Hydrate account preferences + lazy-load full curated catalog.
   useEffect(() => {
@@ -215,7 +478,6 @@ export function WorldRadioPage({
     const mins = Number(raw);
     if (Number.isFinite(mins) && mins >= 1 && mins <= 60) {
       breakQueryHandledRef.current = true;
-      setNowMs(Date.now());
       startWorldRadioBreak({
         durationMinutes: mins,
         recallOnAgentReady: activity.runningRoomIds.length > 0,
@@ -235,15 +497,6 @@ export function WorldRadioPage({
       setDialLon(radio.currentStation.lon);
     }
   }, [radio.currentStation]);
-
-  // 1s clock / break countdown / 15s RAM buffer ring updater.
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-      setBufferFill(readWorldRadioBufferFillRatio());
-    }, 1_000);
-    return () => clearInterval(timer);
-  }, []);
 
   // Break-until-Agent-Ready watcher: cached room-activity + Needs You + SSE signals.
   useEffect(() => {
@@ -379,7 +632,6 @@ export function WorldRadioPage({
   }, [embedded, navigate, postcardOpen, tenantId]);
 
   const resolvedTheme = resolveWorldRadioGlobeTheme(radio.globeTheme, appTheme);
-  const minuteBucket = Math.floor(nowMs / 60_000);
   const minuteDate = useMemo(
     () => new Date(minuteBucket * 60_000),
     [minuteBucket],
@@ -431,11 +683,6 @@ export function WorldRadioPage({
     radio.sourceMode === "world-radio"
       ? radio.playbackStatus === "playing"
       : botFm.enabled;
-  const playFirst =
-    radio.sourceMode !== "world-radio" ||
-    (radio.playbackStatus !== "playing" && bufferFill === 0)
-      ? t(m.translatePlayFirst)
-      : undefined;
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
@@ -476,17 +723,6 @@ export function WorldRadioPage({
     ? `/t/${encodedTenant}/rooms/${encodeURIComponent(radio.breakState.recallRoomId)}/chat`
     : roomsHref;
 
-  const maxBreakDurationMs = Math.max(
-    0,
-    radio.breakState.durationMinutes * 60_000,
-  );
-  const breakRemainingMs =
-    radio.breakState.active && radio.breakState.endsAtMs
-      ? Math.min(
-          maxBreakDurationMs,
-          Math.max(0, radio.breakState.endsAtMs - nowMs),
-        )
-      : 0;
   const hasAiTuneClearable = Boolean(
     aiInput.trim() ||
     radio.aiTunePrompt ||
@@ -551,9 +787,6 @@ export function WorldRadioPage({
   }
 
   const needlePct = ((dialLon + 180) / 360) * 100;
-  const ringCircumference = 2 * Math.PI * 6;
-  const ringDashOffset =
-    ringCircumference * (1 - Math.max(0, Math.min(1, bufferFill)));
 
   const StageRoot = embedded ? "section" : "main";
 
@@ -633,28 +866,18 @@ export function WorldRadioPage({
             role="group"
           >
             {radio.breakState.active ? (
-              <button
-                className="wr-segmented-btn"
-                data-active="true"
-                onClick={stopWorldRadioBreak}
-                title={t(m.breakCancel)}
-                type="button"
-              >
-                <Icon icon={Timer02Icon} size={12} />
-                <span className="wr-mono-meta">
-                  {t(m.breakActiveRemaining, {
-                    remaining: formatCountdown(breakRemainingMs),
-                  })}
-                </span>
-                <Icon icon={Cancel01Icon} size={11} />
-              </button>
+              <WorldRadioBreakCountdown
+                durationMinutes={radio.breakState.durationMinutes}
+                endsAtMs={radio.breakState.endsAtMs}
+                key={radio.breakState.endsAtMs ?? "active"}
+                onCancel={stopWorldRadioBreak}
+              />
             ) : (
               BREAK_PRESETS.map((mins) => (
                 <button
                   className="wr-segmented-btn"
                   key={mins}
                   onClick={() => {
-                    setNowMs(Date.now());
                     startWorldRadioBreak({
                       durationMinutes: mins,
                       recallOnAgentReady: radio.breakState.recallOnAgentReady,
@@ -845,17 +1068,9 @@ export function WorldRadioPage({
           externalRotationLon={externalGlobeLon}
           favorites={radio.favorites}
           favoritesOnly={favoritesOnly}
-          onClickCountry={(cc) => {
-            const next = radio.countryLock === cc ? null : cc;
-            setWorldRadioCountryLock(next);
-            if (next) void roamNextWorldRadioStation({ playStatic: true });
-          }}
-          onRotationChange={(lon) => {
-            if (!scrubbingRef.current) setDialLon(lon);
-          }}
-          onSelectStation={(picked) => {
-            void tuneWorldRadioStation(picked, { playStatic: true });
-          }}
+          onClickCountry={handleGlobeClickCountry}
+          onRotationChange={handleGlobeRotationChange}
+          onSelectStation={handleGlobeSelectStation}
           showReticle
           stations={visibleStations}
           theme={resolvedTheme}
@@ -1192,53 +1407,11 @@ export function WorldRadioPage({
 
             <div className="wr-dock-actions">
               {/* 15s On-Device Translate Trigger with live RAM fill ring */}
-              {playFirst ? (
-                <span className="sr-only" id={playFirstId}>
-                  {playFirst}
-                </span>
-              ) : null}
-              <button
-                className="wr-translate-btn"
-                data-testid="world-radio-translate-15s"
-                aria-describedby={playFirst ? playFirstId : undefined}
-                disabled={radio.translationBusy || Boolean(playFirst)}
-                title={playFirst}
-                onClick={() => void translateWorldRadioRecent15s(language)}
-                type="button"
-              >
-                <svg
-                  aria-hidden="true"
-                  className="wr-translate-ring"
-                  viewBox="0 0 16 16"
-                >
-                  <circle
-                    cx="8"
-                    cy="8"
-                    fill="none"
-                    opacity="0.22"
-                    r="6"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                  />
-                  <circle
-                    cx="8"
-                    cy="8"
-                    fill="none"
-                    r="6"
-                    stroke="var(--wr-accent)"
-                    strokeDasharray={ringCircumference}
-                    strokeDashoffset={ringDashOffset}
-                    strokeLinecap="round"
-                    strokeWidth="1.5"
-                  />
-                </svg>
-                <Icon icon={TranslateIcon} size={13} />
-                <span>
-                  {radio.translationBusy
-                    ? t(m.translateBusy)
-                    : t(m.translateRecentButton)}
-                </span>
-              </button>
+              <WorldRadioTranslateButton
+                playbackStatus={radio.playbackStatus}
+                sourceMode={radio.sourceMode}
+                translationBusy={radio.translationBusy}
+              />
 
               <button
                 aria-label={t(m.roamNext)}

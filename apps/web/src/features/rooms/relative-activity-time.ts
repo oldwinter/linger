@@ -27,6 +27,30 @@ export function formatRelativeActivityTime(
   return `${Math.floor(hours / DAY_HOURS)}d`;
 }
 
+const MAX_FORMATTER_CACHE_SIZE = 32;
+const relativeTitleFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getRelativeTitleFormatter(
+  locale: string,
+  sameYear: boolean,
+): Intl.DateTimeFormat {
+  const key = `${locale}|${sameYear ? "same" : "diff"}`;
+  const cached = relativeTitleFormatters.get(key);
+  if (cached) return cached;
+  const formatter = new Intl.DateTimeFormat(locale, {
+    ...(sameYear ? {} : { year: "numeric" }),
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  if (relativeTitleFormatters.size >= MAX_FORMATTER_CACHE_SIZE) {
+    relativeTitleFormatters.clear();
+  }
+  relativeTitleFormatters.set(key, formatter);
+  return formatter;
+}
+
 /**
  * Formats a full localized tooltip for a compact relative timestamp using the
  * active UI locale.
@@ -42,13 +66,7 @@ export function formatRelativeActivityTitle(
   const date = new Date(parsed);
   const sameYear = date.getFullYear() === new Date(nowMs).getFullYear();
   try {
-    return new Intl.DateTimeFormat(locale, {
-      ...(sameYear ? {} : { year: "numeric" }),
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date);
+    return getRelativeTitleFormatter(locale, sameYear).format(date);
   } catch {
     return date.toLocaleString();
   }

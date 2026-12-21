@@ -3880,6 +3880,8 @@ export const runnerGatewayEnvelopeSchema = {
         "local_media_status",
         "local_media_models",
         "local_media_manage",
+        "hardware_accel_get",
+        "hardware_accel_set",
         "local_benchmark_start",
         "local_benchmark_status",
         "local_benchmark_cancel",

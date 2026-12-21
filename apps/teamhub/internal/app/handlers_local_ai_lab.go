@@ -12,13 +12,17 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -51,6 +55,33 @@ var (
 			return "", errLocalAiHostOwnerUnavailable
 		}
 		return a.sessions.OwnerAccountID(ctx)
+	}
+
+	readHardwareAccelVoiceUseGPU = func(ctx context.Context, a *App, accountID, tenantID string) (bool, bool) {
+		if a == nil || a.voice == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(tenantID) == "" {
+			return true, false
+		}
+		settings, err := a.voice.VoiceSettings(ctx, accountID, tenantID)
+		if err != nil {
+			return true, false
+		}
+		return settings.UseGPU, true
+	}
+
+	syncHardwareAccelVoiceUseGPU = func(ctx context.Context, a *App, accountID, tenantID string, enabled bool) bool {
+		if a == nil || a.voice == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(tenantID) == "" {
+			return false
+		}
+		_, err := a.voice.UpdateVoiceSettings(ctx, accountID, tenantID, voice.SettingsUpdate{
+			UseGPU: &enabled,
+		})
+		if err != nil {
+			if a.logger != nil {
+				a.logger.Warn("local_models.hardware_accel_voice_sync_failed", "tenant_id", tenantID, "error", err)
+			}
+			return false
+		}
+		return true
 	}
 )
 
@@ -270,6 +301,494 @@ func (a *App) actOnLocalComputerMultimodal(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+const hardwareAccelReconcileTimeout = 5 * time.Second
+
+type hardwareAccelComputerEntry struct {
+	sem        chan struct{}
+	hasPending bool
+	pendingVal bool
+	pendingSeq int64
+	lastSeq    int64
+	generation uint64
+}
+
+type hardwareAccelPendingStore struct {
+	mu      sync.Mutex
+	entries map[string]*hardwareAccelComputerEntry
+}
+
+func hardwareAccelPendingKey(tenantID, computerID string) string {
+	return strings.TrimSpace(tenantID) + "\x00" + strings.TrimSpace(computerID)
+}
+
+func (s *hardwareAccelPendingStore) entryLocked(key string) *hardwareAccelComputerEntry {
+	if s.entries == nil {
+		s.entries = make(map[string]*hardwareAccelComputerEntry)
+	}
+	entry, ok := s.entries[key]
+	if !ok {
+		entry = &hardwareAccelComputerEntry{
+			sem: make(chan struct{}, 1),
+		}
+		s.entries[key] = entry
+	}
+	return entry
+}
+
+func (e *hardwareAccelComputerEntry) nextSeqLocked() int64 {
+	nowSeq := time.Now().UTC().UnixMicro()
+	if nowSeq <= e.lastSeq {
+		nowSeq = e.lastSeq + 1
+	}
+	if nowSeq <= 0 {
+		nowSeq = 1
+	}
+	e.lastSeq = nowSeq
+	return nowSeq
+}
+
+// Acquire serializes PUT and GET auto-reconciliation for one (tenant, computer)
+// pair while respecting request cancellation.
+func (s *hardwareAccelPendingStore) Acquire(ctx context.Context, tenantID, computerID string) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	entry := s.entryLocked(key)
+	s.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case entry.sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-entry.sem
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *hardwareAccelPendingStore) NextSeq(tenantID, computerID string) int64 {
+	if s == nil {
+		return time.Now().UTC().UnixMicro()
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.entryLocked(key).nextSeqLocked()
+}
+
+func (s *hardwareAccelPendingStore) ObserveSeq(tenantID, computerID string, seq int64) {
+	if s == nil || seq <= 0 {
+		return
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entryLocked(key)
+	if seq > entry.lastSeq {
+		entry.lastSeq = seq
+	}
+}
+
+func (s *hardwareAccelPendingStore) Set(tenantID, computerID string, enabled bool) uint64 {
+	if s == nil {
+		return 0
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entryLocked(key)
+	entry.generation++
+	entry.hasPending = true
+	entry.pendingVal = enabled
+	entry.pendingSeq = entry.nextSeqLocked()
+	return entry.generation
+}
+
+func (s *hardwareAccelPendingStore) Get(tenantID, computerID string) (bool, bool, uint64) {
+	val, ok, gen, _ := s.GetWithSeq(tenantID, computerID)
+	return val, ok, gen
+}
+
+func (s *hardwareAccelPendingStore) GetWithSeq(tenantID, computerID string) (bool, bool, uint64, int64) {
+	if s == nil {
+		return false, false, 0, 0
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok {
+		return false, false, 0, 0
+	}
+	return entry.pendingVal, entry.hasPending, entry.generation, entry.pendingSeq
+}
+
+func (s *hardwareAccelPendingStore) Clear(tenantID, computerID string) uint64 {
+	if s == nil {
+		return 0
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entryLocked(key)
+	entry.generation++
+	entry.hasPending = false
+	entry.pendingSeq = 0
+	return entry.generation
+}
+
+func (s *hardwareAccelPendingStore) ClearIfGen(tenantID, computerID string, expectedGen uint64) bool {
+	if s == nil {
+		return false
+	}
+	key := hardwareAccelPendingKey(tenantID, computerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[key]
+	if !ok || entry.generation != expectedGen {
+		return false
+	}
+	entry.generation++
+	entry.hasPending = false
+	entry.pendingSeq = 0
+	return true
+}
+
+func parseHardwareAccelRawSeq(raw map[string]any) int64 {
+	if raw == nil {
+		return 0
+	}
+	switch v := raw["seq"].(type) {
+	case float64:
+		if v > 0 {
+			return int64(v)
+		}
+	case int64:
+		if v > 0 {
+			return v
+		}
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+	}
+	return 0
+}
+
+func (a *App) getLocalComputerHardwareAccel(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	viewerID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	release, lockErr := a.hardwareAccelPendingSync.Acquire(c.Request.Context(), tenantID, computer.ComputerID)
+	if lockErr != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "REQUEST_CANCELLED", "Request cancelled while synchronizing hardware acceleration.")
+		return
+	}
+	defer release()
+
+	accountID := currentPrincipal(c).Session.AccountID
+	// Re-read VoiceSettings and pending state AFTER acquiring the per-computer
+	// lock so a concurrent PUT that settled before us is always observed fresh.
+	voiceEnabled, hasVoice := readHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID)
+	pendingEnabled, hasPending, pendingGen, pendingSeq := a.hardwareAccelPendingSync.GetWithSeq(tenantID, computer.ComputerID)
+
+	effectiveFallback := voiceEnabled
+	if hasPending {
+		effectiveFallback = pendingEnabled
+	}
+	view := defaultLocalHardwareAccelView(computer.ComputerID, online, effectiveFallback)
+	daemonSynced := false
+	voiceSynced := hasVoice
+	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
+
+	if online {
+		if hasPending {
+			// Automatically reconcile any pending offline preference once the
+			// Local Computer reconnects. Use WithoutCancel + bounded timeout so
+			// client cancellation (e.g. Web cancelQueries) never releases the
+			// per-computer lock while an in-flight daemon set RPC is still running.
+			if pendingSeq <= 0 {
+				pendingSeq = a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
+			}
+			reconcileCtx, reconcileCancel := context.WithTimeout(
+				context.WithoutCancel(c.Request.Context()),
+				hardwareAccelReconcileTimeout,
+			)
+			raw, err := a.dispatchLocalGatewayControl(reconcileCtx, computer, "hardware_accel_set", map[string]any{
+				"enabled": pendingEnabled,
+				"seq":     pendingSeq,
+			})
+			reconcileCancel()
+			if err == nil {
+				a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
+				a.hardwareAccelPendingSync.ClearIfGen(tenantID, computer.ComputerID, pendingGen)
+				view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, pendingEnabled)
+				daemonSynced = true
+				a.pushLocalSpeechHardwareAccelBestEffort(context.WithoutCancel(c.Request.Context()), tenantID, viewerID, computer.ComputerID, view.Enabled)
+				if !hasVoice || voiceEnabled != view.Enabled {
+					voiceSynced = false
+					syncState = httpapi.LocalHardwareAccelSyncPartial
+				} else {
+					voiceSynced = true
+					syncState = httpapi.LocalHardwareAccelSyncSynced
+				}
+			} else {
+				// Still unable to reconcile with daemon; preserve pending state.
+				daemonSynced = false
+				voiceSynced = hasVoice
+				syncState = httpapi.LocalHardwareAccelSyncPendingReconnect
+			}
+		} else if raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "hardware_accel_get", nil); err == nil {
+			a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(raw))
+			view = projectLocalHardwareAccelView(computer.ComputerID, true, raw, effectiveFallback)
+			daemonSynced = true
+			if !hasVoice || voiceEnabled != view.Enabled {
+				voiceSynced = false
+				syncState = httpapi.LocalHardwareAccelSyncPartial
+			} else {
+				voiceSynced = true
+				syncState = httpapi.LocalHardwareAccelSyncSynced
+			}
+		} else if !hasVoice {
+			syncState = httpapi.LocalHardwareAccelSyncPartial
+		}
+	}
+	view.DaemonSynced = &daemonSynced
+	view.VoiceUseGpuSynced = &voiceSynced
+	view.SyncState = &syncState
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func (a *App) pushLocalSpeechHardwareAccelBestEffort(ctx context.Context, tenantID, viewerID, computerID string, enabled bool) {
+	if !a.voiceLocalSpeech {
+		return
+	}
+	speechGateway, hasGateway := a.localComputers.(roomagent.LocalSpeechManagement)
+	if !hasGateway {
+		return
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _ = speechGateway.ActOnLocalSpeech(pushCtx, roomagent.LocalSpeechActionCommand{
+		TenantID:     tenantID,
+		OwnerActorID: viewerID,
+		ComputerID:   computerID,
+		RequestID:    ids.New("local_speech_action"),
+		ExpiresAt:    time.Now().UTC().Add(localSpeechActionLifetime),
+		Action:       "configure",
+		UseGPU:       &enabled,
+	})
+}
+
+func (a *App) setLocalComputerHardwareAccel(c *gin.Context) {
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	viewerID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid hardware acceleration payload.") || req.Enabled == nil {
+		if req.Enabled == nil && !c.IsAborted() && c.Writer.Status() < 400 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "enabled boolean is required")
+		}
+		return
+	}
+	enabled := *req.Enabled
+	accountID := currentPrincipal(c).Session.AccountID
+
+	release, lockErr := a.hardwareAccelPendingSync.Acquire(c.Request.Context(), tenantID, computer.ComputerID)
+	if lockErr != nil {
+		a.writeError(c, http.StatusServiceUnavailable, "REQUEST_CANCELLED", "Request cancelled while synchronizing hardware acceleration.")
+		return
+	}
+	defer release()
+
+	if online {
+		writeSeq := a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
+		raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+			"enabled": enabled,
+			"seq":     writeSeq,
+		})
+		if err != nil {
+			var upErr *localGatewayUpstreamError
+			if errors.As(err, &upErr) && isUnsupportedLocalGatewayDaemonError(upErr) {
+				// Older daemon without hardware_accel_set: only succeed if VoiceSettings persists.
+				voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
+				if !voiceSynced {
+					a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Could not persist hardware acceleration preference to the computer or voice settings.")
+					return
+				}
+				a.hardwareAccelPendingSync.Set(tenantID, computer.ComputerID, enabled)
+				daemonSynced := false
+				syncState := httpapi.LocalHardwareAccelSyncPartial
+				view := defaultLocalHardwareAccelView(computer.ComputerID, true, enabled)
+				view.DaemonSynced = &daemonSynced
+				view.VoiceUseGpuSynced = &voiceSynced
+				view.SyncState = &syncState
+				c.Header("Cache-Control", "no-store")
+				c.JSON(http.StatusOK, view)
+				return
+			}
+			// Daemon returned a real error: never mutate VoiceSettings out of sync.
+			a.writeLocalGatewayError(c, err)
+			return
+		}
+
+		observedSeq := parseHardwareAccelRawSeq(raw)
+		a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, observedSeq)
+		view := projectLocalHardwareAccelView(computer.ComputerID, true, raw, enabled)
+		if observedSeq > writeSeq && view.Enabled != enabled {
+			// TeamHub restarted with a seq behind the daemon's persisted seq:
+			// catch up and re-apply the user's explicit PUT once so the newer
+			// preference takes effect cleanly.
+			retrySeq := a.hardwareAccelPendingSync.NextSeq(tenantID, computer.ComputerID)
+			retryRaw, retryErr := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "hardware_accel_set", map[string]any{
+				"enabled": enabled,
+				"seq":     retrySeq,
+			})
+			if retryErr != nil {
+				a.writeLocalGatewayError(c, retryErr)
+				return
+			}
+			a.hardwareAccelPendingSync.ObserveSeq(tenantID, computer.ComputerID, parseHardwareAccelRawSeq(retryRaw))
+			view = projectLocalHardwareAccelView(computer.ComputerID, true, retryRaw, enabled)
+		}
+
+		a.hardwareAccelPendingSync.Clear(tenantID, computer.ComputerID)
+		effectiveEnabled := view.Enabled
+		voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, effectiveEnabled)
+		a.pushLocalSpeechHardwareAccelBestEffort(c.Request.Context(), tenantID, viewerID, computer.ComputerID, effectiveEnabled)
+
+		daemonSynced := true
+		syncState := httpapi.LocalHardwareAccelSyncSynced
+		if !voiceSynced {
+			syncState = httpapi.LocalHardwareAccelSyncPartial
+		}
+		view.DaemonSynced = &daemonSynced
+		view.VoiceUseGpuSynced = &voiceSynced
+		view.SyncState = &syncState
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, view)
+		return
+	}
+
+	// Computer is offline: only succeed when VoiceSettings persists (pending daemon reconnect).
+	voiceSynced := syncHardwareAccelVoiceUseGPU(c.Request.Context(), a, accountID, tenantID, enabled)
+	if !voiceSynced {
+		a.writeError(c, http.StatusServiceUnavailable, "HARDWARE_ACCEL_SAVE_FAILED", "Computer is offline and voice settings could not be persisted.")
+		return
+	}
+	a.hardwareAccelPendingSync.Set(tenantID, computer.ComputerID, enabled)
+	daemonSynced := false
+	syncState := httpapi.LocalHardwareAccelSyncPendingReconnect
+	view := defaultLocalHardwareAccelView(computer.ComputerID, false, enabled)
+	view.DaemonSynced = &daemonSynced
+	view.VoiceUseGpuSynced = &voiceSynced
+	view.SyncState = &syncState
+
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+func defaultLocalHardwareAccelView(computerID string, online, enabled bool) httpapi.LocalHardwareAccelView {
+	appliesTo := []string{"voice_asr", "voice_tts", "onnx_extensions"}
+	return httpapi.LocalHardwareAccelView{
+		ComputerId:         computerID,
+		Online:             online,
+		Enabled:            enabled,
+		DetectedBackend:    httpapi.LocalHardwareAccelBackendCpu,
+		EffectiveBackend:   httpapi.LocalHardwareAccelEffectiveCpu,
+		AvailableProviders: []string{"cpu"},
+		DeviceLabel:        "CPU",
+		AppliesTo:          &appliesTo,
+	}
+}
+
+func parseHardwareAccelDetectedBackend(raw string) httpapi.LocalHardwareAccelViewDetectedBackend {
+	val := httpapi.LocalHardwareAccelViewDetectedBackend(strings.ToLower(strings.TrimSpace(raw)))
+	if val.Valid() {
+		return val
+	}
+	return httpapi.LocalHardwareAccelBackendCpu
+}
+
+func parseHardwareAccelEffectiveBackend(raw string, enabled bool, detected httpapi.LocalHardwareAccelViewDetectedBackend) httpapi.LocalHardwareAccelViewEffectiveBackend {
+	val := httpapi.LocalHardwareAccelViewEffectiveBackend(strings.ToLower(strings.TrimSpace(raw)))
+	if val.Valid() {
+		return val
+	}
+	if !enabled {
+		return httpapi.LocalHardwareAccelEffectiveCpu
+	}
+	fallback := httpapi.LocalHardwareAccelViewEffectiveBackend(detected)
+	if fallback.Valid() {
+		return fallback
+	}
+	return httpapi.LocalHardwareAccelEffectiveCpu
+}
+
+func projectLocalHardwareAccelView(
+	computerID string,
+	online bool,
+	raw map[string]any,
+	fallbackEnabled bool,
+) httpapi.LocalHardwareAccelView {
+	enabled := fallbackEnabled
+	if v, ok := raw["enabled"].(bool); ok {
+		enabled = v
+	}
+	detected := parseHardwareAccelDetectedBackend(localAiTrimmedString(raw, "detected_backend", 32))
+	effective := parseHardwareAccelEffectiveBackend(localAiTrimmedString(raw, "effective_backend", 32), enabled, detected)
+	providers := []string{"cpu"}
+	if parsed := localAiOptStringSlice(raw, "available_providers", 8, 32); parsed != nil && len(*parsed) > 0 {
+		providers = *parsed
+	}
+	label := localAiTrimmedString(raw, "device_label", 128)
+	if label == "" {
+		label = "CPU"
+	}
+	appliesTo := localAiOptStringSlice(raw, "applies_to", 8, 32)
+	if appliesTo == nil {
+		def := []string{"voice_asr", "voice_tts", "onnx_extensions"}
+		appliesTo = &def
+	}
+	return httpapi.LocalHardwareAccelView{
+		ComputerId:         computerID,
+		Online:             online,
+		Enabled:            enabled,
+		DetectedBackend:    detected,
+		EffectiveBackend:   effective,
+		AvailableProviders: providers,
+		DeviceLabel:        label,
+		AppliesTo:          appliesTo,
+		ExcludedEngines:    localAiOptStringSlice(raw, "excluded_engines", 8, 32),
+		UpdatedAt:          localAiOptString(raw, "updated_at", 64),
+	}
+}
+
 func validMultimodalActionRequest(targetType, targetID, action string) bool {
 	switch targetType {
 	case "engine":
@@ -481,7 +1000,7 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 		default:
 			origin = httpapi.LocalMultimodalEngineViewOriginNone
 		}
-		out = append(out, httpapi.LocalMultimodalEngineView{
+		engineView := httpapi.LocalMultimodalEngineView{
 			Id:                     id,
 			Name:                   localAiTrimmedString(m, "name", 64),
 			Modality:               modality,
@@ -494,9 +1013,16 @@ func projectLocalMultimodalEngines(raw any) []httpapi.LocalMultimodalEngineView 
 			SupportsServiceControl: localAiBool(m, "supports_service_control"),
 			Version:                localAiOptString(m, "version", 64),
 			InstallHint:            localAiOptString(m, "install_hint", 512),
+			Description:            localAiOptString(m, "description", 512),
+			UnsupportedReason:      localAiOptString(m, "unsupported_reason", 256),
+			SupportedPlatforms:     localAiOptStringSlice(m, "supported_platforms", 16, 32),
 			Job:                    projectLocalMultimodalJob(m["job"]),
 			Error:                  projectLocalMultimodalError(m["error"]),
-		})
+		}
+		if v, ok := m["supported"].(bool); ok {
+			engineView.Supported = &v
+		}
+		out = append(out, engineView)
 	}
 	return out
 }
@@ -553,7 +1079,7 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 		default:
 			origin = httpapi.LocalMultimodalModelViewOriginNone
 		}
-		out = append(out, httpapi.LocalMultimodalModelView{
+		modelView := httpapi.LocalMultimodalModelView{
 			Id:                     id,
 			Name:                   localAiTrimmedString(m, "name", 128),
 			Engine:                 engine,
@@ -562,6 +1088,11 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 			License:                localAiTrimmedString(m, "license", 64),
 			Quantization:           localAiTrimmedString(m, "quantization", 64),
 			RepoId:                 localAiTrimmedString(m, "repo_id", 256),
+			UpstreamRepoId:         localAiOptString(m, "upstream_repo_id", 256),
+			ArtifactRepoId:         localAiOptString(m, "artifact_repo_id", 256),
+			UnsupportedReason:      localAiOptString(m, "unsupported_reason", 256),
+			SupportedPlatforms:     localAiOptStringSlice(m, "supported_platforms", 16, 32),
+			Description:            localAiOptString(m, "description", 512),
 			EstimatedDiskBytes:     localAiNonNegInt64(m, "estimated_disk_bytes"),
 			EstimatedPeakBytes:     localAiNonNegInt64(m, "estimated_peak_bytes"),
 			DiskBytes:              localAiNonNegInt64(m, "disk_bytes"),
@@ -575,7 +1106,14 @@ func projectLocalMultimodalModels(raw any) []httpapi.LocalMultimodalModelView {
 			RequiresExclusiveLease: localAiBool(m, "requires_exclusive_lease"),
 			Job:                    projectLocalMultimodalJob(m["job"]),
 			Error:                  projectLocalMultimodalError(m["error"]),
-		})
+		}
+		if v, ok := m["supported"].(bool); ok {
+			modelView.Supported = &v
+		}
+		if count, ok := localAiOptNonNegInt(m, "artifacts_count"); ok && count >= 1 {
+			modelView.ArtifactsCount = &count
+		}
+		out = append(out, modelView)
 	}
 	return out
 }

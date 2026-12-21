@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -1364,6 +1365,17 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		svc := c.localMedia
 		c.mu.RUnlock()
 		return svc.Manage(ctx, rawPayload)
+	case "hardware_accel_get":
+		return c.hardwareAccelGet(), nil
+	case "hardware_accel_set":
+		var req struct {
+			Enabled *bool `json:"enabled"`
+			Seq     int64 `json:"seq,omitempty"`
+		}
+		if len(rawPayload) == 0 || json.Unmarshal(rawPayload, &req) != nil || req.Enabled == nil {
+			return nil, errors.New("invalid hardware_accel_set payload")
+		}
+		return c.hardwareAccelSet(*req.Enabled, req.Seq)
 	case "local_gateway_status":
 		c.mu.RLock()
 		svc := c.externalGateway
@@ -1387,6 +1399,67 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 	default:
 		return c.executeEnterpriseOrP2Action(ctx, action, rawPayload)
 	}
+}
+
+func (c *LocalAiController) hardwareAccelGet() map[string]any {
+	c.mu.RLock()
+	svc := c.localMedia
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	var status multimodal.HardwareAccelStatus
+	if svc != nil {
+		status = svc.HardwareAccelStatus()
+	} else {
+		status = multimodal.GetHardwareAccel(stateDir)
+	}
+	return hardwareAccelStatusMap(status)
+}
+
+func (c *LocalAiController) hardwareAccelSet(enabled bool, seq int64) (map[string]any, error) {
+	c.mu.RLock()
+	svc := c.localMedia
+	stateDir := c.stateDir
+	c.mu.RUnlock()
+	var (
+		status multimodal.HardwareAccelStatus
+		err    error
+	)
+	if svc != nil {
+		status, err = svc.SetHardwareAccelWithSeq(enabled, seq)
+	} else {
+		status, err = multimodal.SetHardwareAccelWithSeq(stateDir, enabled, seq)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return hardwareAccelStatusMap(status), nil
+}
+
+func hardwareAccelStatusMap(status multimodal.HardwareAccelStatus) map[string]any {
+	providers := status.AvailableProviders
+	if providers == nil {
+		providers = []string{"cpu"}
+	}
+	res := map[string]any{
+		"enabled":             status.Enabled,
+		"detected_backend":    status.DetectedBackend,
+		"effective_backend":   status.EffectiveBackend,
+		"available_providers": providers,
+		"device_label":        status.DeviceLabel,
+	}
+	if len(status.AppliesTo) > 0 {
+		res["applies_to"] = status.AppliesTo
+	}
+	if len(status.ExcludedEngines) > 0 {
+		res["excluded_engines"] = status.ExcludedEngines
+	}
+	if status.Seq > 0 {
+		res["seq"] = status.Seq
+	}
+	if status.UpdatedAt != "" {
+		res["updated_at"] = status.UpdatedAt
+	}
+	return res
 }
 
 func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {

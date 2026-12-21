@@ -1050,6 +1050,160 @@ components:
         skipped_documents:
           type: integer
           minimum: 0
+    StorageDocumentScope:
+      type: string
+      enum: [owned, shared]
+      x-enum-varnames:
+        - StorageDocumentScopeOwned
+        - StorageDocumentScopeShared
+    TenantStorageScopeBreakdown:
+      type: object
+      additionalProperties: false
+      required: [documents_count, logical_bytes, unique_bytes]
+      properties:
+        documents_count:
+          type: integer
+          minimum: 0
+        logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+    StorageLargeDocumentCapabilities:
+      type: object
+      additionalProperties: false
+      required: [delete, can_restore]
+      properties:
+        delete:
+          type: boolean
+        can_restore:
+          type: boolean
+    StorageLargeDocument:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - format
+        - representation_format
+        - size_bytes
+        - updated_at
+        - owner
+        - scope
+        - capabilities
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 255
+        format:
+          type: string
+          minLength: 1
+          maxLength: 120
+        representation_format:
+          type: string
+          minLength: 1
+          maxLength: 120
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        owner:
+          $ref: "#/components/schemas/UnifiedDocumentActor"
+        scope:
+          $ref: "#/components/schemas/StorageDocumentScope"
+        capabilities:
+          $ref: "#/components/schemas/StorageLargeDocumentCapabilities"
+    StorageOwnerBreakdown:
+      type: object
+      additionalProperties: false
+      required: [owner, scope, documents_count, logical_bytes, unique_bytes]
+      properties:
+        owner:
+          $ref: "#/components/schemas/UnifiedDocumentActor"
+        scope:
+          $ref: "#/components/schemas/StorageDocumentScope"
+        documents_count:
+          type: integer
+          minimum: 0
+        logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+    TenantStorageSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - active_documents_count
+        - active_logical_bytes
+        - active_unique_bytes
+        - owned
+        - shared
+        - trash_documents_count
+        - trash_reclaimable_bytes
+        - trash_logical_bytes
+        - trash_snapshot_token
+        - top_large_documents
+        - by_owner
+        - database_size_bytes
+      properties:
+        active_documents_count:
+          type: integer
+          minimum: 0
+        active_logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        active_unique_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        owned:
+          $ref: "#/components/schemas/TenantStorageScopeBreakdown"
+        shared:
+          $ref: "#/components/schemas/TenantStorageScopeBreakdown"
+        trash_documents_count:
+          type: integer
+          minimum: 0
+        trash_reclaimable_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trash_logical_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        trash_snapshot_token:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: "^[A-Za-z0-9][A-Za-z0-9:_-]*$"
+        top_large_documents:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/StorageLargeDocument"
+        by_owner:
+          type: array
+          items:
+            $ref: "#/components/schemas/StorageOwnerBreakdown"
+        database_size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+          description: Optional managed PostgreSQL database size in bytes on local installations; null when unavailable or on remote deployments.
     DocumentPlacementNode:
       oneOf:
         - $ref: "#/components/schemas/DocumentPlacementFolder"
