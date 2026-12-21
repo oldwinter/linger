@@ -1,6 +1,7 @@
 package imchannel
 
 import (
+	"errors"
 	"net/http"
 	"testing"
 )
@@ -20,7 +21,7 @@ func TestLingerXSelfHostedClientDisablesRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = client.CheckRedirect(&http.Request{}, nil)
-	if err != http.ErrUseLastResponse {
+	if !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatalf("CheckRedirect error = %v, want ErrUseLastResponse", err)
 	}
 	if _, err := NewLingerXSelfHostedHTTPClient("https://169.254.169.254", true); err == nil {
