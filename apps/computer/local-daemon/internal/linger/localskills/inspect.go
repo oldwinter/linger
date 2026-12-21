@@ -98,9 +98,19 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 	irregularSource := sourceInfoErr == nil && sourceInfo.Mode()&os.ModeIrregular != 0
 	canonicalRoot, rootErr := filepath.EvalSymlinks(root)
 	canonicalSource, sourceErr := filepath.EvalSymlinks(source)
-	if !irregularSource && rootErr == nil && sourceErr == nil && isPathInside(canonicalRoot, canonicalSource) {
-		if err := assertOwnedAndPrivate(canonicalRoot, canonicalSource, currentUID); err == nil {
-			if inspected, err := inspectSkill(canonicalSource, currentUID); err == nil {
+	var (
+		dir           *skillDir
+		dirErr        error
+		inspectErr    error
+		pathValidated = !irregularSource && rootErr == nil && sourceErr == nil && isPathInside(canonicalRoot, canonicalSource)
+	)
+	if pathValidated {
+		dir, dirErr = openOwnedAndPrivateSkillDir(canonicalRoot, canonicalSource, currentUID)
+		if dirErr == nil {
+			defer dir.Close()
+			var inspected *InspectedSkill
+			inspected, inspectErr = inspectSkillDir(dir, currentUID)
+			if inspectErr == nil {
 				return &Candidate{
 					CandidateRef: candidateRef, Name: inspected.Name, Description: inspected.Description,
 					PackageSHA256: inspected.PackageSHA256, FileCount: len(inspected.Files), SizeBytes: inspected.SizeBytes,
@@ -110,18 +120,24 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 			}
 		}
 	}
-	if !containsSkillManifest(source) {
+	var hasManifest bool
+	if dir != nil {
+		hasManifest = dir.hasRegularFile("SKILL.md")
+	} else {
+		hasManifest = containsSkillManifest(source)
+	}
+	if !hasManifest {
 		return nil
 	}
 	errorCode, errorDetail := "LOCAL_SKILL_INVALID", "Local Skill does not satisfy the import contract"
-	if irregularSource || rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
+	if !pathValidated {
 		errorCode, errorDetail = "LOCAL_SKILL_UNSAFE_PATH", "Skill source resolves outside an allowed Skill root"
-	} else if err := assertOwnedAndPrivate(canonicalRoot, canonicalSource, currentUID); err != nil {
-		if typed := asCatalogError(err); typed != nil {
+	} else if dirErr != nil {
+		if typed := asCatalogError(dirErr); typed != nil {
 			errorCode, errorDetail = typed.Code, typed.Message
 		}
-	} else if _, err := inspectSkill(canonicalSource, currentUID); err != nil {
-		if typed := asCatalogError(err); typed != nil {
+	} else if inspectErr != nil {
+		if typed := asCatalogError(inspectErr); typed != nil {
 			errorCode, errorDetail = typed.Code, typed.Message
 		}
 	}
@@ -131,14 +147,23 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 		PackageSHA256: strings.Repeat("0", 64), FileCount: 1, SizeBytes: 1,
 		Normalizations: []string{}, RiskFlags: []string{}, Importability: "unsupported",
 		ErrorCode: errorCode, ErrorDetail: errorDetail,
-		ManifestExcerpt: readSafeManifestExcerpt(canonicalRoot, canonicalSource, currentUID),
+		ManifestExcerpt: readSafeManifestExcerptFromDir(dir, currentUID),
 	}
 }
 
 func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
+	dir, err := openSkillDir(source, currentUID)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return inspectSkillDir(dir, currentUID)
+}
+
+func inspectSkillDir(dir *skillDir, currentUID int) (*InspectedSkill, error) {
 	files := make([]SkillFile, 0)
 	total := int64(0)
-	if err := collectFiles(source, source, currentUID, &files, &total); err != nil {
+	if err := collectFilesFromDir(dir.path, dir, currentUID, &files, &total); err != nil {
 		return nil, err
 	}
 	sort.Slice(files, func(i, j int) bool {
@@ -158,7 +183,7 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 	if err != nil {
 		return nil, err
 	}
-	if filepath.Base(source) != name {
+	if filepath.Base(dir.path) != name {
 		return nil, &catalogError{Code: "LOCAL_SKILL_NAME_MISMATCH", Message: "Local Skill name does not match its directory"}
 	}
 	risks := make([]string, 0, 2)
@@ -177,15 +202,6 @@ func inspectSkill(source string, currentUID int) (*InspectedSkill, error) {
 		Name: name, Description: description, Files: files, SizeBytes: total,
 		PackageSHA256: canonicalPackageDigest(files), Normalizations: []string{}, RiskFlags: risks,
 	}, nil
-}
-
-func collectFiles(root, directory string, currentUID int, files *[]SkillFile, total *int64) error {
-	dir, err := openSkillDir(directory, currentUID)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return collectFilesFromDir(root, dir, currentUID, files, total)
 }
 
 func collectFilesFromDir(root string, dir *skillDir, currentUID int, files *[]SkillFile, total *int64) error {
@@ -318,36 +334,36 @@ func parseSkillFrontmatter(content []byte) (string, string, error) {
 	return name, description, nil
 }
 
-func assertOwnedAndPrivate(root, source string, currentUID int) error {
+func openOwnedAndPrivateSkillDir(root, source string, currentUID int) (*skillDir, error) {
+	if root == "" || source == "" || !isPathInside(root, source) {
+		return nil, &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
+	}
 	relative, err := filepath.Rel(root, source)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dir, err := openSkillDir(root, currentUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() {
-		if dir != nil {
-			_ = dir.Close()
-		}
-	}()
 	for _, segment := range strings.Split(relative, string(filepath.Separator)) {
 		if segment == "" || segment == "." {
 			continue
 		}
 		file, subDir, _, err := dir.openChild(segment, currentUID)
 		if err != nil {
-			return err
+			_ = dir.Close()
+			return nil, err
 		}
 		if file != nil {
 			_ = file.Close()
-			return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
+			_ = dir.Close()
+			return nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
 		}
 		_ = dir.Close()
 		dir = subDir
 	}
-	return nil
+	return dir, nil
 }
 
 func isScriptDirectoryPath(relativePath string) bool {
@@ -465,16 +481,23 @@ func isCompiledBinaryFile(relativePath string, content []byte) bool {
 	return false
 }
 
-func isSupportedPackagePath(path string) bool {
-	if path == "SKILL.md" {
+func isSupportedPackagePath(relativePath string) bool {
+	if relativePath == "SKILL.md" {
 		return true
 	}
-	for _, prefix := range []string{"agents/", "scripts/", "references/", "assets/"} {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
+	firstSegment, rest, hasSlash := strings.Cut(relativePath, "/")
+	if !hasSlash || rest == "" {
+		return false
 	}
-	return false
+	if strings.EqualFold(firstSegment, "scripts") {
+		return true
+	}
+	switch firstSegment {
+	case "agents", "references", "assets":
+		return true
+	default:
+		return false
+	}
 }
 
 func validPackageName(value string) bool {
@@ -503,10 +526,19 @@ func containsSkillManifest(source string) bool {
 }
 
 func readSafeManifestExcerpt(root, source string, currentUID int) string {
-	if root == "" || source == "" || !isPathInside(root, source) || assertOwnedAndPrivate(root, source, currentUID) != nil {
+	dir, err := openOwnedAndPrivateSkillDir(root, source, currentUID)
+	if err != nil {
 		return ""
 	}
-	file, _, err := openSkillFile(filepath.Join(source, "SKILL.md"), currentUID)
+	defer dir.Close()
+	return readSafeManifestExcerptFromDir(dir, currentUID)
+}
+
+func readSafeManifestExcerptFromDir(dir *skillDir, currentUID int) string {
+	if dir == nil {
+		return ""
+	}
+	file, _, err := dir.openChildFile("SKILL.md", currentUID)
 	if err != nil {
 		return ""
 	}

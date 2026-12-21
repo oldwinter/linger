@@ -271,6 +271,18 @@ func TestCatalogFlagsNonExecutableScriptsShebangsAndCaseInsensitiveScriptDirs(t 
 			wantFlags: []string{"contains_executables"},
 		},
 		{
+			skillName: "top-level-mixed-scripts",
+			relPath:   filepath.Join("Scripts", "helper.txt"),
+			content:   "plain helper in mixed-case Scripts\n",
+			wantFlags: []string{"contains_scripts"},
+		},
+		{
+			skillName: "top-level-upper-scripts",
+			relPath:   filepath.Join("SCRIPTS", "nested", "task.txt"),
+			content:   "plain helper in uppercase SCRIPTS\n",
+			wantFlags: []string{"contains_scripts"},
+		},
+		{
 			skillName: "assets-nested-scripts",
 			relPath:   filepath.Join("assets", "Scripts", "helper.txt"),
 			content:   "plain text\n",
@@ -288,6 +300,19 @@ func TestCatalogFlagsNonExecutableScriptsShebangsAndCaseInsensitiveScriptDirs(t 
 		skillDir := filepath.Join(root, tc.skillName)
 		writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: "+tc.skillName+"\ndescription: Script parity test\n---\n", 0o644)
 		writeSkillFile(t, filepath.Join(skillDir, tc.relPath), tc.content, 0o644)
+	}
+
+	// Non-whitelisted top-level directories must remain rejected even with mixed casing.
+	for _, rejected := range []struct {
+		skillName string
+		relPath   string
+	}{
+		{skillName: "rejected-docs-dir", relPath: filepath.Join("docs", "readme.md")},
+		{skillName: "rejected-mixed-assets", relPath: filepath.Join("Assets", "note.txt")},
+	} {
+		skillDir := filepath.Join(root, rejected.skillName)
+		writeSkillFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: "+rejected.skillName+"\ndescription: Rejected top-level dir\n---\n", 0o644)
+		writeSkillFile(t, filepath.Join(skillDir, rejected.relPath), "unsupported\n", 0o644)
 	}
 
 	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
@@ -329,6 +354,36 @@ func TestCatalogFlagsNonExecutableScriptsShebangsAndCaseInsensitiveScriptDirs(t 
 			if packaged.RiskFlags[i] != tc.wantFlags[i] {
 				t.Fatalf("package %q: risk_flags=%v, want %v", tc.skillName, packaged.RiskFlags, tc.wantFlags)
 			}
+		}
+		if tc.skillName == "top-level-mixed-scripts" {
+			archiveBytes, err := base64.StdEncoding.DecodeString(packaged.ArchiveZIPBase64)
+			if err != nil {
+				t.Fatalf("decode top-level-mixed-scripts zip: %v", err)
+			}
+			reader, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+			if err != nil {
+				t.Fatalf("open top-level-mixed-scripts zip: %v", err)
+			}
+			foundHelper := false
+			for _, entry := range reader.File {
+				if entry.Name == "top-level-mixed-scripts/Scripts/helper.txt" {
+					foundHelper = true
+				}
+			}
+			if !foundHelper {
+				t.Fatalf("expected top-level-mixed-scripts/Scripts/helper.txt in archive")
+			}
+		}
+	}
+
+	for _, rejectedName := range []string{"rejected-docs-dir", "rejected-mixed-assets"} {
+		cand, ok := byName[rejectedName]
+		if !ok || cand.Importability != "unsupported" || cand.ErrorCode != "LOCAL_SKILL_FILE_UNSUPPORTED" {
+			t.Fatalf("scan %q: want unsupported/LOCAL_SKILL_FILE_UNSUPPORTED, got %+v", rejectedName, cand)
+		}
+		failed := handleOutcome[failedOutcome](t, catalog, testPackageCommand(now, "codex", rejectedName))
+		if failed.Outcome != wire.OutcomeFailed || failed.Error.Code != "LOCAL_SKILL_FILE_UNSUPPORTED" {
+			t.Fatalf("package %q: want LOCAL_SKILL_FILE_UNSUPPORTED, got %+v", rejectedName, failed)
 		}
 	}
 }

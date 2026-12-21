@@ -132,13 +132,8 @@ func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, 
 	return file, nil, info, nil
 }
 
-func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {
-	dir, err := openSkillDir(filepath.Dir(path), currentUID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer dir.Close()
-	file, subDir, info, err := dir.openChild(filepath.Base(path), currentUID)
+func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.FileInfo, error) {
+	file, subDir, info, err := d.openChild(name, currentUID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -147,6 +142,40 @@ func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {
 		return nil, nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
 	}
 	return file, info, nil
+}
+
+func (d *skillDir) hasRegularFile(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
+		return false
+	}
+	rawConn, err := d.file.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var (
+		stat    unix.Stat_t
+		statErr error
+	)
+	if controlErr := rawConn.Control(func(dirFD uintptr) {
+		for {
+			statErr = unix.Fstatat(int(dirFD), name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+			if !errors.Is(statErr, unix.EINTR) {
+				break
+			}
+		}
+	}); controlErr != nil || statErr != nil {
+		return false
+	}
+	return (stat.Mode & unix.S_IFMT) == unix.S_IFREG
+}
+
+func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {
+	dir, err := openSkillDir(filepath.Dir(path), currentUID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer dir.Close()
+	return dir.openChildFile(filepath.Base(path), currentUID)
 }
 
 func skillFileExecutable(filePath string, info fs.FileInfo, content []byte) bool {

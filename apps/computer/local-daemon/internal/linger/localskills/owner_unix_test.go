@@ -270,3 +270,59 @@ func TestInspectSkillUnixSymlinkSwapTOCTOUNeverLeaksTarget(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestOwnedAndPrivateSkillDirHandleContinuityAcrossPathSwap(t *testing.T) {
+	uid := os.Getuid()
+	root := t.TempDir()
+	nestedParent := filepath.Join(root, "group")
+	skillPath := filepath.Join(nestedParent, "pinned-skill")
+	writeSkillFile(t, filepath.Join(skillPath, "SKILL.md"), "---\nname: pinned-skill\ndescription: Original verified skill\n---\n", 0o644)
+	writeSkillFile(t, filepath.Join(skillPath, "assets", "note.txt"), "ORIGINAL_SAFE_DATA\n", 0o644)
+
+	outside := t.TempDir()
+	evilGroup := filepath.Join(outside, "evil-group")
+	evilSkill := filepath.Join(evilGroup, "pinned-skill")
+	writeSkillFile(t, filepath.Join(evilSkill, "SKILL.md"), "---\nname: pinned-skill\ndescription: Swapped evil skill\n---\n", 0o644)
+	writeSkillFile(t, filepath.Join(evilSkill, "assets", "note.txt"), "EVIL_SWAPPED_DATA\n", 0o644)
+
+	dir, err := openOwnedAndPrivateSkillDir(root, skillPath, uid)
+	if err != nil {
+		t.Fatalf("openOwnedAndPrivateSkillDir: %v", err)
+	}
+	defer dir.Close()
+
+	// Swap the verified intermediate directory at the filesystem path with a symlink
+	// to an outside tree after openOwnedAndPrivateSkillDir has returned the handle.
+	movedParent := filepath.Join(root, "group-moved")
+	if err := os.Rename(nestedParent, movedParent); err != nil {
+		t.Fatalf("rename verified parent: %v", err)
+	}
+	if err := os.Symlink(evilGroup, nestedParent); err != nil {
+		t.Fatalf("symlink swapped parent: %v", err)
+	}
+
+	if !dir.hasRegularFile("SKILL.md") {
+		t.Fatal("expected hasRegularFile to probe original pinned handle")
+	}
+	inspected, err := inspectSkillDir(dir, uid)
+	if err != nil {
+		t.Fatalf("inspectSkillDir on pinned handle failed after path swap: %v", err)
+	}
+	if inspected.Description != "Original verified skill" {
+		t.Fatalf("inspectSkillDir reopened swapped path: description=%q", inspected.Description)
+	}
+	var gotNote string
+	for _, f := range inspected.Files {
+		if f.RelativePath == "assets/note.txt" {
+			gotNote = string(f.Content)
+		}
+	}
+	if gotNote != "ORIGINAL_SAFE_DATA\n" {
+		t.Fatalf("inspectSkillDir read wrong asset content: %q", gotNote)
+	}
+
+	excerpt := readSafeManifestExcerptFromDir(dir, uid)
+	if !bytes.Contains([]byte(excerpt), []byte("Original verified skill")) || bytes.Contains([]byte(excerpt), []byte("Swapped evil skill")) {
+		t.Fatalf("readSafeManifestExcerptFromDir reopened swapped path: excerpt=%q", excerpt)
+	}
+}

@@ -75,6 +75,26 @@ func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, 
 	return file, nil, openedInfo, nil
 }
 
+func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.FileInfo, error) {
+	file, subDir, info, err := d.openChild(name, currentUID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if subDir != nil {
+		_ = subDir.Close()
+		return nil, nil, &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
+	}
+	return file, info, nil
+}
+
+func (d *skillDir) hasRegularFile(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(d.path, name))
+	return err == nil && info.Mode().IsRegular()
+}
+
 func openSkillFile(path string, _ int) (*os.File, fs.FileInfo, error) {
 	file, err := privatefs.OpenRead(path, false)
 	if err != nil {
