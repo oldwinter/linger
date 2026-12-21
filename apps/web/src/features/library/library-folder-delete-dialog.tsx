@@ -323,6 +323,7 @@ export function RecursiveDeleteFolderDialog({
 export function BulkRecursiveDeleteDialog({
   client,
   documents,
+  error,
   folders,
   items,
   onCancel,
@@ -333,6 +334,7 @@ export function BulkRecursiveDeleteDialog({
 }: {
   client: TeamHubClient;
   documents: readonly TeamHubDocumentTreeSummary[];
+  error?: string | null;
   folders: readonly LibraryFolder[];
   items: readonly TeamHubDocumentPlacementNode[];
   onCancel: () => void;
@@ -562,6 +564,11 @@ export function BulkRecursiveDeleteDialog({
               </p>
             ) : null}
           </div>
+        ) : null}
+        {error ? (
+          <p className="text-sm text-app-danger" role="alert">
+            {error}
+          </p>
         ) : null}
       </div>
     </ModalDialog>

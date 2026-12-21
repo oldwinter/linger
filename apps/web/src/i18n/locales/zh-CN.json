@@ -8353,6 +8353,9 @@
     "trashLoadMore": "加载更多",
     "trashLoadingMore": "正在加载更多…",
     "trashSnapshotChanged": "回收站内容在你打开期间发生了变化，已刷新列表，请核对后重新确认。",
+    "trashSelectionChangedNotice": {
+      "other": "有 {count} 个已选文件的状态发生变化，已自动取消勾选，请核对后再操作。"
+    },
     "trashPurgedPartialToast": {
       "other": "已彻底清理 {count} 个文件，释放 {size}；另有 {skipped} 个文件因仍在使用或受保护而被跳过。"
     },
@@ -8362,9 +8365,16 @@
     "trashPurgePartialFailure": {
       "other": "已确认彻底清理 {count} 个文件（释放 {size}），但后续批次失败（{reason}），列表已刷新。"
     },
+    "trashPurgePartialFailureRefreshFailed": {
+      "other": "已确认彻底清理 {count} 个文件（释放 {size}），但后续批次失败（{reason}），且刷新列表也失败，请手动刷新后再重试。"
+    },
     "trashPurgePartialSnapshotConflict": {
       "other": "已确认彻底清理 {count} 个文件（释放 {size}），但剩余批次执行前回收站内容已变化，已刷新列表，请核对后重新确认。"
     },
+    "trashPurgePartialSnapshotConflictRefreshFailed": {
+      "other": "已确认彻底清理 {count} 个文件（释放 {size}），但剩余批次执行前回收站内容已变化，且自动刷新列表失败，请手动刷新后再重试。"
+    },
+    "trashPurgeRefreshFailed": "彻底清理已完成，但刷新回收站列表失败，请手动刷新查看最新状态。",
     "deleteFolderLoadingSummary": "正在统计文件夹内容…",
     "deleteFolderSummaryFailed": "无法获取文件夹内容统计，请重试。",
     "deleteFolderNotEmptyChanged": "该文件夹已不再为空，已刷新最新内容，请核对后重新确认。",

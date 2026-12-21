@@ -52,6 +52,33 @@ func (s *Service) planAgentDocumentAssets(commandID, documentID, markdown string
 	return request, assets, nil
 }
 
+// preRegisterAgentAssetOrphanGuards writes delayed GC guard rows outside the
+// committing creation transaction before PutIfAbsent writes bytes to disk.
+// On commit, commitAgentDocumentCreation deletes these rows atomically alongside
+// document_assets; on rollback or crash, either the rollback defer drains them
+// immediately or the periodic sweep reclaims them once next_attempt_at passes.
+func (s *Service) preRegisterAgentAssetOrphanGuards(ctx context.Context, assets []agentDocumentAsset) ([]string, error) {
+	if len(assets) == 0 || s.pool == nil {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(assets))
+	for _, asset := range assets {
+		objectKey := assetObjectID(asset.Plan.IdempotencyKey)
+		if objectKey == "" {
+			continue
+		}
+		if _, err := s.pool.Exec(ctx, `
+			INSERT INTO document_purge_object_gc (object_key, expected_size_bytes, enqueued_at, next_attempt_at)
+			VALUES ($1, $2, clock_timestamp(), clock_timestamp() + interval '1 minute')
+			ON CONFLICT (object_key) DO NOTHING
+		`, objectKey, int64(len(asset.Contents))); err != nil {
+			return nil, err
+		}
+		keys = append(keys, objectKey)
+	}
+	return keys, nil
+}
+
 // storeAgentDocumentAssetsTx acquires canonical artifact-object advisory locks
 // inside the committing creation transaction (after idempotency replay checks
 // have already passed) and writes each embedded image before DB asset rows

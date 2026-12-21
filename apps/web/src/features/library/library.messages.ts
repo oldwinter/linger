@@ -84,6 +84,11 @@ export const libraryMessages = defineMessages("library", {
   trashLoadingMore: "Loading more…",
   trashSnapshotChanged:
     "Trash changed while this dialog was open. Review the updated list and confirm again.",
+  trashSelectionChangedNotice: {
+    one: "{count} selected file changed state and was deselected. Review the updated list before continuing.",
+    other:
+      "{count} selected files changed state and were deselected. Review the updated list before continuing.",
+  },
   trashLoading: "Loading Trash…",
   trashUnavailable: "Trash is unavailable.",
   trashRestore: "Restore",
@@ -122,11 +127,23 @@ export const libraryMessages = defineMessages("library", {
     other:
       "Permanently cleared {count} files ({size}), then a later batch failed ({reason}). The list has been refreshed.",
   },
+  trashPurgePartialFailureRefreshFailed: {
+    one: "Permanently cleared {count} file ({size}), then a later batch failed ({reason}). Refreshing the list also failed; reload manually before retrying.",
+    other:
+      "Permanently cleared {count} files ({size}), then a later batch failed ({reason}). Refreshing the list also failed; reload manually before retrying.",
+  },
   trashPurgePartialSnapshotConflict: {
     one: "Permanently cleared {count} file ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
     other:
       "Permanently cleared {count} files ({size}), then Trash changed before the remaining batch completed. Review the refreshed list and confirm again.",
   },
+  trashPurgePartialSnapshotConflictRefreshFailed: {
+    one: "Permanently cleared {count} file ({size}), then Trash changed before the remaining batch completed, and refreshing the list failed. Reload manually before retrying.",
+    other:
+      "Permanently cleared {count} files ({size}), then Trash changed before the remaining batch completed, and refreshing the list failed. Reload manually before retrying.",
+  },
+  trashPurgeRefreshFailed:
+    "Permanent deletion completed, but refreshing Trash failed. Reload manually to see the latest list.",
   trashDeletedAt: "Deleted {time}",
   deleteFolderLoadingSummary: "Checking folder contents…",
   deleteFolderSummaryFailed: "Could not check folder contents. Try again.",

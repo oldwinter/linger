@@ -272,7 +272,6 @@ function UnifiedDocumentPageView({
           />
         </DocumentScrollContainer>
         <UnifiedDocumentPageDialogs
-          actorId={model.actor?.id}
           client={client}
           document={document}
           documentId={documentId}
@@ -322,7 +321,6 @@ function DocumentScrollContainer({
 }
 
 function UnifiedDocumentPageDialogs({
-  actorId,
   client,
   document,
   documentId,
@@ -336,7 +334,6 @@ function UnifiedDocumentPageDialogs({
   trashError,
   trashPending,
 }: {
-  actorId?: string;
   client: TeamHubClient;
   document: TeamHubDocument | undefined;
   documentId: string;
@@ -380,12 +377,7 @@ function UnifiedDocumentPageDialogs({
       ) : null}
       {trashConfirmOpen && document && !isWikiPage ? (
         <DocumentDeleteDialog
-          canRestore={
-            document.capabilities?.can_restore ??
-            (document.owner.kind !== "human" ||
-              !actorId ||
-              document.owner.id === actorId)
-          }
+          canRestore={Boolean(document.capabilities?.can_restore)}
           error={trashError}
           onCancel={() => setTrashConfirmOpen(false)}
           onConfirm={() => void trashDocument()}

@@ -28,7 +28,7 @@ import {
   type TestRouteRequest,
 } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
 import { documentPageMessages } from "./document-page.messages";
 import { documentCommentsMessages } from "./document-comments.messages";
 
@@ -2157,7 +2157,15 @@ describe("Unified Document page", () => {
   it("confirms owner-only deletion and opens the next Document in My pages", async () => {
     const runtime = createDocumentTestRuntime();
 
-    const document = seedNativeDocument(runtime, "trash");
+    const baseDocument = seedNativeDocument(runtime, "trash");
+    const document = {
+      ...baseDocument,
+      capabilities: {
+        ...baseDocument.capabilities,
+        can_restore: true,
+      },
+    };
+    showDocument(runtime, document);
     const trash = vi.fn((_request: { params: Record<string, string> }) => {
       showDocument(runtime, { ...document, status: "trashed" });
     });
@@ -2231,6 +2239,63 @@ describe("Unified Document page", () => {
         expect.objectContaining({ params: { documentId: managedDoc.id } }),
       ),
     );
+  });
+
+  it("conservatively falls back to non-restorable warning in English and Chinese when capabilities.can_restore is omitted", async () => {
+    for (const language of ["en", "zh-CN"] as const) {
+      await setLanguage(language);
+      try {
+        const runtime = createDocumentTestRuntime();
+        const baseDoc = seedNativeDocument(
+          runtime,
+          `omitted-can-restore-${language}`,
+        );
+        const { can_restore: _omitted, ...capsWithoutCanRestore } =
+          baseDoc.capabilities;
+        const agentDoc = {
+          ...baseDoc,
+          capabilities: {
+            ...capsWithoutCanRestore,
+            delete: true,
+          },
+          owner: {
+            display_name: "External Agent",
+            id: "actor-other-agent",
+            kind: "agent" as const,
+            tenant_id: "tenant-northstar",
+          },
+        };
+        showDocument(runtime, agentDoc);
+        const { unmount } = renderUnifiedDocumentPage(
+          runtime,
+          `/t/tenant-northstar/documents/${agentDoc.id}`,
+        );
+
+        expect(await screen.findByText("Room BlockNote editor")).toBeVisible();
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: translate(documentPageMessages.moreActions),
+          }),
+        );
+        fireEvent.click(
+          await screen.findByRole("menuitem", {
+            name: translate(commonMessages.delete),
+          }),
+        );
+        const dialog = screen.getByRole("dialog", {
+          name: translate(libraryMessages.deleteDocumentTitle),
+        });
+        expect(dialog).toBeVisible();
+        expect(dialog).toHaveTextContent(
+          translate(libraryMessages.deleteDocumentBodyNonRestorable, {
+            title: agentDoc.title,
+          }),
+        );
+        unmount();
+      } finally {
+        await setLanguage("en");
+      }
+    }
   });
 
   it("keeps the personal tree collapsed until opened and reveals ancestors on a stable Document deep link", async () => {

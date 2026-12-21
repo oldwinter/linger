@@ -61,7 +61,8 @@ func trashDocumentInTx(
 ) error {
 	commandID := idgen.New("document_lifecycle")
 	updated, err := tx.Exec(ctx, `UPDATE documents SET status='trashed',
-		trashed_at=GREATEST(updated_at,clock_timestamp()),updated_at=GREATEST(updated_at,clock_timestamp())
+		trashed_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz)),
+		updated_at=GREATEST(clock_timestamp(),updated_at,COALESCE(trashed_at+interval '1 microsecond','-infinity'::timestamptz))
 		WHERE id=$1 AND status='active'`, documentID)
 	if err != nil {
 		return err
@@ -115,9 +116,16 @@ func (s *Service) Restore(ctx context.Context, input RestoreDocumentInput) error
 	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) {
 		return ErrInvalidInput
 	}
-	return retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+	return normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
 		return s.restoreOnce(ctx, input)
-	})
+	}))
+}
+
+func normalizeDocumentTransactionError(err error) error {
+	if isRetryableDocumentTransactionError(err) {
+		return ErrConflict
+	}
+	return err
 }
 
 func (s *Service) restoreOnce(ctx context.Context, input RestoreDocumentInput) error {

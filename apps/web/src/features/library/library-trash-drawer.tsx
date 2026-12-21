@@ -139,17 +139,48 @@ export function LibraryTrashDrawer({
   const logicalSizeBytes = firstPage?.logical_size_bytes ?? totalSizeBytes;
   const snapshotToken = firstPage?.snapshot_token ?? "";
 
-  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  // Freeze trashed_at per selected document ID at selection time so a background
+  // refresh cannot silently swap a restored-and-re-trashed newer generation
+  // underneath an existing selection count.
+  const [selectedById, setSelectedById] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
   );
+  const [lastSyncedItems, setLastSyncedItems] = useState(items);
+  const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<PurgeConfirmState>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const itemsById = useMemo(
+    () => new Map(items.map((item) => [item.id, item])),
+    [items],
+  );
+  if (lastSyncedItems !== items) {
+    setLastSyncedItems(items);
+    if (!bulkBusy && selectedById.size > 0) {
+      let driftedCount = 0;
+      const next = new Map<string, string>();
+      for (const [id, frozenTrashedAt] of selectedById) {
+        const current = itemsById.get(id);
+        if (current && current.trashed_at === frozenTrashedAt) {
+          next.set(id, frozenTrashedAt);
+        } else {
+          driftedCount += 1;
+        }
+      }
+      if (driftedCount > 0) {
+        setSelectedById(next);
+        setSelectionNotice(
+          t(m.trashSelectionChangedNotice, { count: driftedCount }),
+        );
+      }
+    }
+  }
+
   const selectedItems = useMemo(
-    () => items.filter((item) => selectedIds.has(item.id)),
-    [items, selectedIds],
+    () => items.filter((item) => selectedById.get(item.id) === item.trashed_at),
+    [items, selectedById],
   );
 
   async function invalidateAll() {
@@ -170,11 +201,12 @@ export function LibraryTrashDrawer({
     ]);
   }
 
-  function toggleItem(id: string) {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+  function toggleItem(item: TeamHubLibraryTrashDocument) {
+    setSelectionNotice(null);
+    setSelectedById((prev) => {
+      const next = new Map(prev);
+      if (next.get(item.id) === item.trashed_at) next.delete(item.id);
+      else next.set(item.id, item.trashed_at);
       return next;
     });
   }
@@ -183,15 +215,16 @@ export function LibraryTrashDrawer({
     if (restoringId || bulkBusy) return;
     setRestoringId(item.id);
     setError(null);
+    setSelectionNotice(null);
     try {
       await teamHubDone(
         client.api.POST("/v0/documents/{documentId}/restore", {
           params: { path: { documentId: item.id } },
         }),
       );
-      setSelectedIds((prev) => {
+      setSelectedById((prev) => {
         if (!prev.has(item.id)) return prev;
-        const next = new Set(prev);
+        const next = new Map(prev);
         next.delete(item.id);
         return next;
       });
@@ -215,6 +248,7 @@ export function LibraryTrashDrawer({
     if (selectedItems.length === 0 || bulkBusy) return;
     setBulkBusy(true);
     setError(null);
+    setSelectionNotice(null);
     try {
       const restored: TeamHubLibraryTrashDocument[] = [];
       for (
@@ -239,8 +273,8 @@ export function LibraryTrashDrawer({
           if (results[index]?.status === "fulfilled") restored.push(item);
         });
       }
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
+      setSelectedById((prev) => {
+        const next = new Map(prev);
         for (const item of restored) next.delete(item.id);
         return next;
       });
@@ -272,11 +306,13 @@ export function LibraryTrashDrawer({
     if (bulkBusy) return;
     setBulkBusy(true);
     setError(null);
+    setSelectionNotice(null);
     let purgedTotal = 0;
     let freedTotal = 0;
     let skippedTotal = 0;
     const processedIds = new Set<string>();
     let failureCause: unknown = null;
+    let refreshFailed = false;
     try {
       if (state.kind === "all") {
         const result = await teamHubData(
@@ -316,8 +352,8 @@ export function LibraryTrashDrawer({
           freedTotal += result.freed_bytes;
           skippedTotal += result.skipped_documents;
           for (const item of chunk) processedIds.add(item.documentId);
-          setSelectedIds((prev) => {
-            const next = new Set(prev);
+          setSelectedById((prev) => {
+            const next = new Map(prev);
             for (const item of chunk) next.delete(item.documentId);
             return next;
           });
@@ -327,12 +363,15 @@ export function LibraryTrashDrawer({
       failureCause = cause;
     } finally {
       setConfirmState(null);
-      setSelectedIds(new Set());
+      setSelectedById(new Map());
       try {
         await invalidateAll();
-        await trash.refetch();
+        const refetchResult = await trash.refetch();
+        if (refetchResult.isError) {
+          refreshFailed = true;
+        }
       } catch {
-        // Best-effort refresh even if network is degraded.
+        refreshFailed = true;
       }
       setBulkBusy(false);
     }
@@ -341,11 +380,18 @@ export function LibraryTrashDrawer({
       if (isTrashSnapshotConflict(failureCause)) {
         setError(
           purgedTotal > 0
-            ? t(m.trashPurgePartialSnapshotConflict, {
-                count: purgedTotal,
-                size: formatBytes(freedTotal),
-              })
-            : t(m.trashSnapshotChanged),
+            ? t(
+                refreshFailed
+                  ? m.trashPurgePartialSnapshotConflictRefreshFailed
+                  : m.trashPurgePartialSnapshotConflict,
+                {
+                  count: purgedTotal,
+                  size: formatBytes(freedTotal),
+                },
+              )
+            : refreshFailed
+              ? t(m.trashPurgeRefreshFailed)
+              : t(m.trashSnapshotChanged),
         );
       } else {
         const reason =
@@ -354,15 +400,24 @@ export function LibraryTrashDrawer({
             : t(m.trashPurgeFailed);
         setError(
           purgedTotal > 0 || processedIds.size > 0
-            ? t(m.trashPurgePartialFailure, {
-                count: purgedTotal,
-                reason,
-                size: formatBytes(freedTotal),
-              })
+            ? t(
+                refreshFailed
+                  ? m.trashPurgePartialFailureRefreshFailed
+                  : m.trashPurgePartialFailure,
+                {
+                  count: purgedTotal,
+                  reason,
+                  size: formatBytes(freedTotal),
+                },
+              )
             : reason,
         );
       }
       return;
+    }
+
+    if (refreshFailed) {
+      setError(t(m.trashPurgeRefreshFailed));
     }
 
     if (purgedTotal === 0 && skippedTotal > 0) {
@@ -432,7 +487,8 @@ export function LibraryTrashDrawer({
                         kind: "selected",
                         targets: selectedItems.map((item) => ({
                           documentId: item.id,
-                          trashedAt: item.trashed_at,
+                          trashedAt:
+                            selectedById.get(item.id) ?? item.trashed_at,
                         })),
                       })
                     }
@@ -492,6 +548,14 @@ export function LibraryTrashDrawer({
               {error}
             </p>
           ) : null}
+          {selectionNotice ? (
+            <p
+              className="mb-3 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs text-app-body"
+              role="status"
+            >
+              {selectionNotice}
+            </p>
+          ) : null}
           {trash.isPending ? (
             <div
               className="flex items-center justify-center gap-2 py-12 text-sm text-app-muted"
@@ -531,10 +595,15 @@ export function LibraryTrashDrawer({
                     className="size-4 shrink-0 accent-primary"
                     disabled={busy}
                     onChange={() => {
+                      setSelectionNotice(null);
                       if (selectedItems.length === items.length) {
-                        setSelectedIds(new Set());
+                        setSelectedById(new Map());
                       } else {
-                        setSelectedIds(new Set(items.map((item) => item.id)));
+                        setSelectedById(
+                          new Map(
+                            items.map((item) => [item.id, item.trashed_at]),
+                          ),
+                        );
                       }
                     }}
                     ref={(el) => {
@@ -573,10 +642,10 @@ export function LibraryTrashDrawer({
                     >
                       <input
                         aria-label={t(m.selectFile, { fileName: item.title })}
-                        checked={selectedIds.has(item.id)}
+                        checked={selectedById.get(item.id) === item.trashed_at}
                         className="size-4 shrink-0 accent-primary"
                         disabled={busy}
-                        onChange={() => toggleItem(item.id)}
+                        onChange={() => toggleItem(item)}
                         type="checkbox"
                       />
                       <WorkspaceFileIcon filename={item.title} />

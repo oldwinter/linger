@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -13,6 +21,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 import {
   type LibraryFolder,
   folderDescendantDocuments,
+  folderDescendantFolders,
 } from "./library-folder-browser";
 import {
   type SharedFolderDeleteMode,
@@ -71,6 +80,7 @@ export function useLibraryBulkActions({
   useBatchTrash = false,
 }: LibraryBulkActionsInput) {
   const accountId = useRecentDocumentsAccountId();
+  const queryClient = useContext(QueryClientContext);
   const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const [selection, setSelection] = useState<{
     documentIds: ReadonlySet<string>;
@@ -82,6 +92,7 @@ export function useLibraryBulkActions({
     key: resetKey,
   });
   const [targets, setTargets] = useState<BulkTarget | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
   if (prevResetKey !== resetKey) {
     setPrevResetKey(resetKey);
     setSelection({
@@ -90,6 +101,7 @@ export function useLibraryBulkActions({
       key: resetKey,
     });
     setTargets(null);
+    setConflictError(null);
   }
   const selectedIds =
     selection.key === resetKey ? selection.documentIds : EMPTY_SELECTION;
@@ -250,6 +262,7 @@ export function useLibraryBulkActions({
   function beginTrash() {
     if (selected.length === 0 && selectedFolders.length === 0) return;
     setOutcome(null);
+    setConflictError(null);
     setTargets({
       documents: selected,
       folders: selectedFolders,
@@ -435,7 +448,7 @@ export function useLibraryBulkActions({
       return;
     }
     runningRef.current = true;
-    setTargets(null);
+    setConflictError(null);
     setPending(true);
     try {
       // Collapse overlapping ancestor/descendant folders so flat-search bulk
@@ -446,18 +459,52 @@ export function useLibraryBulkActions({
           ? (options?.sharedFolderMode ?? "include_deletable_documents")
           : "include_deletable_documents";
 
-      // ALWAYS exclude selected documents located inside a folded folder in
-      // BOTH include_deletable_documents and folder_only modes so folder_only
-      // never trashes files inside selected folders via batch-trash.
+      // Snapshot descendants upfront BEFORE any DELETE mutates the tree so
+      // folder_only reparenting never loses track of which docs belonged to
+      // a succeeded folder if a sibling folder fails and the user retries.
+      const descendantDocsByFolderId = new Map<string, string[]>();
+      const descendantFoldersByFolderId = new Map<string, string[]>();
       const coveredDocIds = new Set<string>();
       for (const folder of foldedFolders) {
-        for (const descendant of folderDescendantDocuments(items, folder.id)) {
-          coveredDocIds.add(descendant.id);
+        const descDocs = folderDescendantDocuments(items, folder.id).map(
+          (doc) => doc.id,
+        );
+        descendantDocsByFolderId.set(folder.id, descDocs);
+        descendantFoldersByFolderId.set(
+          folder.id,
+          folderDescendantFolders(items, folder.id).map((sub) => sub.id),
+        );
+        for (const docId of descDocs) {
+          coveredDocIds.add(docId);
         }
       }
       const standaloneDocs = visibleDocs.filter(
         (doc) => !coveredDocIds.has(doc.id),
       );
+
+      const removeSelectionIds = (
+        docIdsToRemove: ReadonlySet<string>,
+        folderIdsToRemove: ReadonlySet<string>,
+      ) => {
+        if (docIdsToRemove.size === 0 && folderIdsToRemove.size === 0) return;
+        setSelection((current) => ({
+          documentIds: new Set(
+            [
+              ...(current.key === resetKey
+                ? current.documentIds
+                : EMPTY_SELECTION),
+            ].filter((id) => !docIdsToRemove.has(id)),
+          ),
+          folderIds: new Set(
+            [
+              ...(current.key === resetKey
+                ? current.folderIds
+                : EMPTY_SELECTION),
+            ].filter((id) => !folderIdsToRemove.has(id)),
+          ),
+          key: resetKey,
+        }));
+      };
 
       const docOutcome =
         standaloneDocs.length > 0
@@ -468,9 +515,13 @@ export function useLibraryBulkActions({
               failed: [] as TeamHubDocumentTreeSummary[],
               succeeded: new Set<string>(),
             };
+      if (docOutcome.succeeded.size > 0) {
+        removeSelectionIds(docOutcome.succeeded, EMPTY_SELECTION);
+      }
 
       const succeededFolderIds = new Set<string>();
       const failedFolders: LibraryFolder[] = [];
+      const conflictFolders: LibraryFolder[] = [];
       let totalDeletedFolders = 0;
       let totalFolderTrashedDocs = 0;
       let totalFolderKeptDocs = 0;
@@ -538,50 +589,84 @@ export function useLibraryBulkActions({
             totalFolderTrashedDocs += result?.trashed_documents ?? 0;
             totalFolderKeptDocs += result?.kept_documents ?? 0;
           }
-        } catch {
-          failedFolders.push(folder);
-        }
-      }
 
-      // Clear succeeded folders, any collapsed descendants of succeeded folders,
-      // and succeeded or folder-covered documents from selection.
-      const clearedFolderIds = new Set<string>(succeededFolderIds);
-      for (const folder of visibleFolders) {
-        if (!succeededFolderIds.has(folder.id)) {
-          const remaining = collapseOverlappingFolders(items, [
-            ...foldedFolders.filter((f) => succeededFolderIds.has(f.id)),
-            folder,
+          // Immediately drop the succeeded folder, all collapsed descendant
+          // folders, and ALL covered descendant documents (in BOTH
+          // include_deletable_documents AND folder_only modes!) from selection
+          // so a retry of a later failed folder can NEVER reclassify files
+          // returned to root by folder_only as standalone files to trash.
+          const folderCleared = new Set<string>([
+            folder.id,
+            ...(descendantFoldersByFolderId.get(folder.id) ?? []),
           ]);
-          if (!remaining.some((f) => f.id === folder.id)) {
-            clearedFolderIds.add(folder.id);
-          }
-        }
-      }
-      const clearedDocIds = new Set<string>(docOutcome.succeeded);
-      if (effectiveSharedMode !== "folder_only") {
-        for (const folderId of succeededFolderIds) {
-          for (const descendant of folderDescendantDocuments(items, folderId)) {
-            clearedDocIds.add(descendant.id);
+          const docsCleared = new Set<string>(
+            descendantDocsByFolderId.get(folder.id) ?? [],
+          );
+          removeSelectionIds(docsCleared, folderCleared);
+        } catch (deleteError) {
+          const code =
+            typeof deleteError === "object" &&
+            deleteError !== null &&
+            "code" in deleteError
+              ? (deleteError as { code?: unknown }).code
+              : undefined;
+          const status =
+            typeof deleteError === "object" &&
+            deleteError !== null &&
+            "status" in deleteError
+              ? (deleteError as { status?: unknown }).status
+              : undefined;
+          if (
+            isEmpty &&
+            (status === 409 || code === "DOCUMENT_FOLDER_NOT_EMPTY")
+          ) {
+            conflictFolders.push(folder);
+          } else {
+            failedFolders.push(folder);
           }
         }
       }
 
-      setSelection((current) => ({
-        documentIds: new Set(
-          [
-            ...(current.key === resetKey
-              ? current.documentIds
-              : EMPTY_SELECTION),
-          ].filter((id) => !clearedDocIds.has(id)),
-        ),
-        folderIds: new Set(
-          [
-            ...(current.key === resetKey ? current.folderIds : EMPTY_SELECTION),
-          ].filter((id) => !clearedFolderIds.has(id)),
-        ),
-        key: resetKey,
-      }));
+      if (conflictFolders.length > 0) {
+        if (queryClient) {
+          await Promise.all(
+            conflictFolders.map((folder) =>
+              queryClient.invalidateQueries({
+                queryKey: [
+                  "teamhub",
+                  tenantId,
+                  "folder-summary",
+                  scope,
+                  folder.id,
+                ],
+              }),
+            ),
+          );
+        }
+        setConflictError(translate(m.deleteFolderNotEmptyChanged));
+        setTargets({
+          documents: docOutcome.failed,
+          folders: conflictFolders,
+          kind: "trash",
+        });
+        if (failedFolders.length > 0 || docOutcome.failed.length > 0) {
+          setOutcome(
+            describeMixedTrashOutcome({
+              deletedFolders: totalDeletedFolders,
+              failedDocs: docOutcome.failed,
+              failedFolders: [...conflictFolders, ...failedFolders],
+              folderTotal: foldedFolders.length,
+              keptDocs: totalFolderKeptDocs,
+              standaloneDocTotal: standaloneDocs.length,
+              trashedDocs: totalFolderTrashedDocs + docOutcome.succeeded.size,
+            }),
+          );
+        }
+        await onChanged();
+        return;
+      }
 
+      setTargets(null);
       if (foldedFolders.length === 0) {
         setOutcome(
           describeOutcome("trash", standaloneDocs.length, docOutcome.failed),
@@ -643,8 +728,12 @@ export function useLibraryBulkActions({
     beginTrash,
     canMove,
     canTrash,
-    cancel: () => setTargets(null),
+    cancel: () => {
+      setTargets(null);
+      setConflictError(null);
+    },
     clear,
+    conflictError,
     copyLinks,
     count: selected.length,
     folderCount: selectedFolders.length,

@@ -3,11 +3,13 @@ package document
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,12 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -91,17 +95,56 @@ func splitGooseMigration(raw string) (upSQL, downSQL string) {
 	return stripDirectives(raw[upIdx:downIdx]), stripDirectives(raw[downIdx:])
 }
 
-func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
-	dbURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
-	if dbURL == "" {
+// setupIsolatedLibraryTrashPool creates a fresh isolated PostgreSQL database
+// and runs all migrations so table-wide sweeps (GC, AssetCollector, 01033 Down)
+// cannot interfere with any other test running against TEST_DATABASE_URL.
+func setupIsolatedLibraryTrashPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	controlURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if controlURL == "" {
 		t.Skip("TEST_DATABASE_URL not set")
 	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dbURL)
+	ctx := t.Context()
+	controlPool, err := pgxpool.New(ctx, controlURL)
 	if err != nil {
-		t.Fatalf("connect test db: %v", err)
+		t.Fatalf("connect control db: %v", err)
 	}
-	defer pool.Close()
+	t.Cleanup(controlPool.Close)
+
+	var randBuf [6]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatalf("rand db suffix: %v", err)
+	}
+	dbName := "library_trash_it_" + hex.EncodeToString(randBuf[:])
+	if _, err := controlPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+		t.Fatalf("create isolated test db %s: %v", dbName, err)
+	}
+	t.Cleanup(func() {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
+	})
+
+	parsed, err := url.Parse(controlURL)
+	if err != nil {
+		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+	}
+	parsed.Path = "/" + dbName
+	testDBURL := parsed.String()
+	if err := migrations.Up(ctx, testDBURL); err != nil {
+		t.Fatalf("migrations.Up(%s): %v", dbName, err)
+	}
+	pool, err := pgxpool.New(ctx, testDBURL)
+	if err != nil {
+		t.Fatalf("connect isolated test db: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
+	ctx := context.Background()
+	pool := setupIsolatedLibraryTrashPool(t)
 
 	objStore, err := artifactstore.NewLocalStore(t.TempDir(), 64<<20)
 	if err != nil {
@@ -1563,6 +1606,185 @@ func TestLibraryBatchTrashRecursiveDeleteAndPurgePostgres(t *testing.T) {
 		// Re-run real Up SQL cleanly.
 		if _, err := tx2.Exec(ctx, upSQL); err != nil {
 			t.Fatalf("real 01033 Up SQL failed after Down: %v", err)
+		}
+	})
+
+	// 19. [P1-3] finalizeAssetUpload context cancellation / non-ErrAssetUnavailable failure
+	// runs WithoutCancel orphan/lease cleanup and leaves zero orphan on disk.
+	t.Run("P1-3 finalizeAssetUpload cancellation and non-ErrAssetUnavailable errors clean up objects", func(t *testing.T) {
+		// 19a. Client cancels ctx right after PutIfAbsent writes bytes to disk (row still exists).
+		docCancel := "doc_ast_cancel_" + suffix
+		payloadA := []byte("cancel-after-put-payload-" + suffix)
+		sumA := sha256.Sum256(payloadA)
+		shaA := hex.EncodeToString(sumA[:])
+		assetA := "ast_cancel_a_" + suffix
+		objKeyA := assetObjectID(assetA)
+		tokA := sha256.Sum256([]byte("tok-cancel-a-" + suffix))
+
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,'cancel-asset-a','blocknote',$3,'human',$3,'human','active')`, docCancel, tenantID, actorAlice)
+		mustExec(`INSERT INTO document_assets(
+			id,tenant_id,document_id,created_by_actor_id,filename,media_type,sha256,size_bytes,content_object_id,status,
+			upload_attempt_count,upload_attempt_id,upload_lease_token_hash,upload_lease_expires_at,upload_started_at
+		) VALUES($1,$2,$3,$4,'a.bin','application/octet-stream',$5,$6,$7,'planned',1,'att_ca',$8,clock_timestamp()+interval '5 minutes',clock_timestamp())`,
+			assetA, tenantID, docCancel, actorAlice, shaA, int64(len(payloadA)), objKeyA, tokA[:])
+
+		cancelCtxA, cancelA := context.WithCancel(ctx)
+		svcCancel := NewWithObjectStore(pool, objStore)
+		svcCancel.testHooks.afterAssetPutIfAbsent = func(id string) {
+			if id == assetA {
+				cancelA()
+			}
+		}
+		recA := assetRecord{
+			Asset:    Asset{ID: assetA, DocumentID: docCancel, Filename: "a.bin", MediaType: "application/octet-stream", SHA256: shaA, SizeBytes: int64(len(payloadA)), Status: "planned"},
+			TenantID: tenantID,
+			ObjectID: objKeyA,
+		}
+		if _, err := svcCancel.storeAssetUpload(cancelCtxA, bytes.NewReader(payloadA), recA, "att_ca", tokA[:], false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("storeAssetUpload cancel A err=%v want context.Canceled", err)
+		}
+		if _, headErr := objStore.Head(ctx, objKeyA); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("canceled upload A left orphan object on disk: %v", headErr)
+		}
+		var leaseAfter pgtype.Text
+		if err := pool.QueryRow(ctx, `SELECT upload_attempt_id FROM document_assets WHERE id=$1`, assetA).Scan(&leaseAfter); err != nil || leaseAfter.Valid {
+			t.Fatalf("canceled upload A did not clear lease: valid=%v err=%v", leaseAfter.Valid, err)
+		}
+
+		// 19b. Late write after lease expiry + Purge deleted asset row, AND ctx canceled before finalize!
+		docCancelPurged := "doc_ast_cancel_p_" + suffix
+		payloadB := []byte("cancel-after-purge-payload-" + suffix)
+		sumB := sha256.Sum256(payloadB)
+		shaB := hex.EncodeToString(sumB[:])
+		assetB := "ast_cancel_b_" + suffix
+		objKeyB := assetObjectID(assetB)
+		tokB := sha256.Sum256([]byte("tok-cancel-b-" + suffix))
+
+		mustExec(`INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status)
+			VALUES($1,$2,'cancel-asset-b','blocknote',$3,'human',$3,'human','active')`, docCancelPurged, tenantID, actorAlice)
+		mustExec(`INSERT INTO document_assets(
+			id,tenant_id,document_id,created_by_actor_id,filename,media_type,sha256,size_bytes,content_object_id,status,
+			upload_attempt_count,upload_attempt_id,upload_lease_token_hash,upload_lease_expires_at,upload_started_at
+		) VALUES($1,$2,$3,$4,'b.bin','application/octet-stream',$5,$6,$7,'planned',1,'att_cb',$8,clock_timestamp()-interval '1 minute',clock_timestamp()-interval '6 minutes')`,
+			assetB, tenantID, docCancelPurged, actorAlice, shaB, int64(len(payloadB)), objKeyB, tokB[:])
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docCancelPurged}); err != nil {
+			t.Fatalf("Trash docCancelPurged: %v", err)
+		}
+		if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{AccountID: accAlice, TenantID: tenantID, DocumentIDs: []string{docCancelPurged}}); err != nil {
+			t.Fatalf("PurgeTrash docCancelPurged: %v", err)
+		}
+
+		cancelCtxB, cancelB := context.WithCancel(ctx)
+		svcCancel.testHooks.afterAssetPutIfAbsent = func(id string) {
+			if id == assetB {
+				cancelB()
+			}
+		}
+		recB := assetRecord{
+			Asset:    Asset{ID: assetB, DocumentID: docCancelPurged, Filename: "b.bin", MediaType: "application/octet-stream", SHA256: shaB, SizeBytes: int64(len(payloadB)), Status: "planned"},
+			TenantID: tenantID,
+			ObjectID: objKeyB,
+		}
+		if _, err := svcCancel.storeAssetUpload(cancelCtxB, bytes.NewReader(payloadB), recB, "att_cb", tokB[:], false); !errors.Is(err, context.Canceled) {
+			t.Fatalf("storeAssetUpload cancel B err=%v want context.Canceled", err)
+		}
+		if _, headErr := objStore.Head(ctx, objKeyB); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("canceled late upload B after purge left orphan object on disk: %v", headErr)
+		}
+	})
+
+	// 20. [P2-1] Monotonic trashed_at prevents same-document generation collision even if clock steps backward.
+	t.Run("P2-1 monotonic trashed_at advances strictly under backward clock skew", func(t *testing.T) {
+		docClock := "doc_clock_skew_" + suffix
+		objClock := putObject("clock-skew-body-" + suffix)
+		insertFileDoc(docClock, "clock.txt", actorAlice, "human", objClock, nil)
+
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docClock}); err != nil {
+			t.Fatalf("first Trash: %v", err)
+		}
+		// Simulate wall clock stepping backward by shifting stored trashed_at + updated_at 10 seconds into the future.
+		futureTS := time.Now().UTC().Add(10 * time.Second).Truncate(time.Microsecond)
+		mustExec(`ALTER TABLE public.documents DISABLE TRIGGER USER`)
+		mustExec(`UPDATE public.documents SET trashed_at=$2, updated_at=$2 WHERE id=$1`, docClock, futureTS)
+		mustExec(`ALTER TABLE public.documents ENABLE TRIGGER USER`)
+
+		if err := svc.Restore(ctx, RestoreDocumentInput{AccountID: accAlice, DocumentID: docClock}); err != nil {
+			t.Fatalf("Restore after clock skew: %v", err)
+		}
+		if err := svc.Trash(ctx, TrashDocumentInput{AccountID: accAlice, DocumentID: docClock}); err != nil {
+			t.Fatalf("second Trash under backward clock skew: %v", err)
+		}
+		var secondTrashedAt time.Time
+		if err := pool.QueryRow(ctx, `SELECT trashed_at FROM documents WHERE id=$1`, docClock).Scan(&secondTrashedAt); err != nil {
+			t.Fatalf("read second trashed_at: %v", err)
+		}
+		if !secondTrashedAt.After(futureTS) {
+			t.Fatalf("second trashed_at=%v must be strictly after prior future trashed_at=%v", secondTrashedAt, futureTS)
+		}
+		// Stale selective purge with generation 1 (futureTS) must fail with 409 ErrTrashSnapshotChanged.
+		if _, err := svc.PurgeTrash(ctx, PurgeTrashInput{
+			AccountID:      accAlice,
+			TenantID:       tenantID,
+			Targets:        []PurgeTrashTarget{{DocumentID: docClock, ExpectedTrashedAt: futureTS}},
+			TargetsPresent: true,
+		}); !errors.Is(err, ErrTrashSnapshotChanged) {
+			t.Fatalf("selective purge with stale pre-skew trashed_at err=%v want ErrTrashSnapshotChanged", err)
+		}
+	})
+
+	// 21. [P2-5] agent_create pre-registers GC guard before PutIfAbsent and cleans up orphan on rollback.
+	t.Run("P2-5 agent_create rollback pre-registers GC guard and reclaims disk object", func(t *testing.T) {
+		roomRB := "room_ag_rb_" + suffix
+		mustExec(`INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES($1,$2,'AgRollbackRoom',$3)`, roomRB, tenantID, actorAlice)
+		mustExec(`INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+			($1,$2,$3,'owner',$3),($1,$2,$4,'member',$3)`, roomRB, tenantID, actorAlice, actorAgent)
+		credRB := "cred_ag_rb_" + suffix
+		credRBHash := sha256.Sum256([]byte("cred-rb-" + suffix))
+		mustExec(`INSERT INTO agent_access_credentials(id,token_hash,tenant_id,agent_actor_id,agent_management_id,label,expires_at)
+			VALUES($1,$2,$3,$4,$5,'rb-test',clock_timestamp()+interval '1 hour')`,
+			credRB, credRBHash[:], tenantID, actorAgent, agentMgmt)
+
+		invRB := "inv_rb_" + suffix
+		mdRB := "![rb](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4DwAAAQEBAQUY2E4AAAAASUVORK5CYII=)\n"
+		cmdRB := stableCreateID("document_agent_creation_", actorAgent, invRB)
+		docRB := stableCreateID("document_", actorAgent, invRB)
+		preparedRB, err := PrepareImport([]byte(mdRB))
+		if err != nil {
+			t.Fatalf("PrepareImport rb: %v", err)
+		}
+		_, plannedRB, err := svc.planAgentDocumentAssets(cmdRB, docRB, mdRB, preparedRB)
+		if err != nil || len(plannedRB) != 1 {
+			t.Fatalf("planAgentDocumentAssets rb=(%d, %v)", len(plannedRB), err)
+		}
+		expectedKeyRB := assetObjectID(plannedRB[0].Plan.IdempotencyKey)
+
+		var sawPreRegisteredRow bool
+		injectedErr := errors.New("simulated failure after PutIfAbsent")
+		svcRB := NewWithRuntime(pool, stubAgentImportRuntime{assetID: plannedRB[0].Plan.IdempotencyKey}, objStore)
+		svcRB.testHooks.afterAgentAssetsStored = func(docID string) error {
+			if docID == docRB {
+				_ = pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_purge_object_gc WHERE object_key=$1)`, expectedKeyRB).Scan(&sawPreRegisteredRow)
+				return injectedErr
+			}
+			return nil
+		}
+		_, err = svcRB.CreateAgentDocument(ctx, CreateAgentDocumentInput{
+			Principal:          &agentcredential.Principal{TenantID: tenantID, AgentActorID: actorAgent, AgentID: agentMgmt, CredentialID: credRB},
+			SourceInvocationID: invRB,
+			TargetKind:         "room",
+			TargetID:           roomRB,
+			Title:              "Agent Rollback Doc",
+			Markdown:           mdRB,
+		})
+		if !errors.Is(err, injectedErr) {
+			t.Fatalf("CreateAgentDocument rollback err=%v want %v", err, injectedErr)
+		}
+		if !sawPreRegisteredRow {
+			t.Fatalf("expected pre-registered GC guard row in document_purge_object_gc before rollback")
+		}
+		if _, headErr := objStore.Head(ctx, expectedKeyRB); !errors.Is(headErr, os.ErrNotExist) {
+			t.Fatalf("agent_create rollback left orphan object on disk: %v", headErr)
 		}
 	})
 }

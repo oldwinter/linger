@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"strings"
 	"unicode/utf8"
 
@@ -150,12 +151,20 @@ func (s *Service) commitAgentDocumentCreation(
 	commandID, documentID string,
 	assets []agentDocumentAsset,
 	computed ImportedState,
-) (CreateAgentDocumentResult, error) {
+) (res CreateAgentDocumentResult, retErr error) {
 	var writtenAssetObjects []purgeObjectCandidate
 	committed := false
 	defer func() {
 		if !committed && len(writtenAssetObjects) > 0 {
-			_ = s.enqueueAndDrainOrphanObjects(ctx, writtenAssetObjects)
+			if compErr := s.enqueueAndDrainOrphanObjects(ctx, writtenAssetObjects); compErr != nil {
+				slog.Error(
+					"agent document creation failed to compensate orphan objects",
+					"document_id", documentID,
+					"object_count", len(writtenAssetObjects),
+					"error", compErr,
+				)
+				retErr = errors.Join(retErr, compErr)
+			}
 		}
 	}()
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -192,9 +201,21 @@ func (s *Service) commitAgentDocumentCreation(
 	if current != preflight {
 		return CreateAgentDocumentResult{}, ErrNotFound
 	}
+	// Pre-register delayed GC guard rows before writing any bytes to disk so
+	// even a hard crash or DB disconnect during rollback leaves durable rows
+	// for the periodic sweep to reclaim.
+	preRegisteredKeys, err := s.preRegisterAgentAssetOrphanGuards(ctx, assets)
+	if err != nil {
+		return CreateAgentDocumentResult{}, err
+	}
 	writtenAssetObjects, err = s.storeAgentDocumentAssetsTx(ctx, tx, assets)
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
+	}
+	if s.testHooks.afterAgentAssetsStored != nil {
+		if err := s.testHooks.afterAgentAssetsStored(documentID); err != nil {
+			return CreateAgentDocumentResult{}, err
+		}
 	}
 	tenantID, agentActorID := current.TenantID, current.AgentActorID
 	revisionID := stableCreateID("document_revision_", documentID, commandID)
@@ -210,6 +231,11 @@ func (s *Service) commitAgentDocumentCreation(
 		assets, computed.CompleteAssetIDs)
 	if err != nil {
 		return CreateAgentDocumentResult{}, err
+	}
+	if len(preRegisteredKeys) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM document_purge_object_gc WHERE object_key = ANY($1)`, preRegisteredKeys); err != nil {
+			return CreateAgentDocumentResult{}, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO document_revisions(
 		id,tenant_id,document_id,persisted_seq,state_vector,full_state_fingerprint,

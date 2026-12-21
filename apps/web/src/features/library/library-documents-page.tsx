@@ -613,6 +613,7 @@ export function LibraryDocumentsPage() {
           <BulkRecursiveDeleteDialog
             client={client}
             documents={bulk.trashing ?? []}
+            error={bulk.conflictError}
             folders={bulk.trashingFolders ?? []}
             items={tab === "shared" ? browsedItems : treeItems}
             onCancel={bulk.cancel}

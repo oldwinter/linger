@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
@@ -122,5 +124,28 @@ func TestLibraryBatchTrashAndFolderInputValidation(t *testing.T) {
 		ExpectedSnapshotToken: "trash_abc",
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PurgeTrash targets combined with purge_all err=%v want ErrInvalidInput", err)
+	}
+}
+
+func TestRestoreRetryExhaustionMapsToErrConflict(t *testing.T) {
+	ctx := context.Background()
+	attempts := 0
+	rawErr := retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		attempts++
+		return &pgconn.PgError{Code: "40001", Message: "could not serialize access due to concurrent update"}
+	})
+	if attempts != documentTransactionAttempts {
+		t.Fatalf("attempts=%d want %d", attempts, documentTransactionAttempts)
+	}
+	if !errors.Is(normalizeDocumentTransactionError(rawErr), ErrConflict) {
+		t.Fatalf("normalizeDocumentTransactionError(40001)=%v want ErrConflict", normalizeDocumentTransactionError(rawErr))
+	}
+	deadlockErr := &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
+	if !errors.Is(normalizeDocumentTransactionError(deadlockErr), ErrConflict) {
+		t.Fatalf("normalizeDocumentTransactionError(40P01)=%v want ErrConflict", normalizeDocumentTransactionError(deadlockErr))
+	}
+	otherErr := errors.New("unexpected db error")
+	if !errors.Is(normalizeDocumentTransactionError(otherErr), otherErr) {
+		t.Fatalf("non-retryable error altered: %v", normalizeDocumentTransactionError(otherErr))
 	}
 }

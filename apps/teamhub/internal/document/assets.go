@@ -292,11 +292,15 @@ func (s *Service) storeAssetUpload(ctx context.Context, contents io.Reader, reco
 		_ = s.releaseAssetUpload(ctx, record.ID, attemptID, tokenHash)
 		return AssetResult{}, err
 	}
+	if s.testHooks.afterAssetPutIfAbsent != nil {
+		s.testHooks.afterAssetPutIfAbsent(record.ID)
+	}
 	available, err := s.finalizeAssetUpload(ctx, record.ID, attemptID, tokenHash, object)
 	if err != nil {
-		if errors.Is(err, ErrAssetUnavailable) {
-			err = errors.Join(err, s.cleanupFailedAssetUpload(ctx, record.ID, attemptID, tokenHash, record.ObjectID, object.Size))
-		}
+		// Always run bounded WithoutCancel orphan/lease cleanup after PutIfAbsent
+		// wrote bytes to disk (covers ErrAssetUnavailable, context.Canceled,
+		// DeadlineExceeded, and transient DB failures after late writes).
+		err = errors.Join(err, s.cleanupFailedAssetUpload(ctx, record.ID, attemptID, tokenHash, record.ObjectID, object.Size))
 		return AssetResult{}, err
 	}
 	body, err := json.Marshal(available.Asset)
