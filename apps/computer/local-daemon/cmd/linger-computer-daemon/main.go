@@ -1771,7 +1771,9 @@ func applyRuntimeDiscovery(
 	trigger := runtimeHealthTrigger(previousDiagnostics, next.Diagnostics)
 	if trigger == provider.HealthTriggerAutomatic {
 		next.Diagnostics = retainRuntimeHealth(previousDiagnostics, next.Diagnostics)
-		next.Diagnostics = enrichMissingRuntimeHealth(publishCtx, next.Diagnostics)
+		if runtimeHealthNeedsRefresh(previousDiagnostics, next.Diagnostics) {
+			next.Diagnostics = enrichMissingRuntimeHealth(publishCtx, next.Diagnostics)
+		}
 	} else {
 		next.Diagnostics = provider.EnrichRuntimeDiagnostics(publishCtx, next.Diagnostics, trigger)
 	}
@@ -1804,6 +1806,20 @@ func runtimeHealthTrigger(previous, next []provider.RuntimeDiagnostic) string {
 		}
 	}
 	return provider.HealthTriggerAutomatic
+}
+
+func runtimeHealthNeedsRefresh(previous, next []provider.RuntimeDiagnostic) bool {
+	for _, current := range next {
+		for _, old := range previous {
+			if old.Type != current.Type {
+				continue
+			}
+			if old.Status != current.Status || old.Version != current.Version || old.Protocol != current.Protocol || old.Preferred != current.Preferred || (len(old.Models) > 0) != (len(current.Models) > 0) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func retainRuntimeHealth(previous, next []provider.RuntimeDiagnostic) []provider.RuntimeDiagnostic {

@@ -88,10 +88,10 @@ func TestRuntimeHealthTriggerFollowsInstallAndUpgrade(t *testing.T) {
 func TestRuntimeInventoryPublishHealthMergesOnlyMatchingHealth(t *testing.T) {
 	current := provider.RuntimeDiagnostic{Type: "codex", Status: "ready", Version: "1"}
 	inventory := &runtimeInventory{
-		runtimes: []string{"codex"},
-		diagnostics: []provider.RuntimeDiagnostic{current},
+		runtimes:             []string{"codex"},
+		diagnostics:          []provider.RuntimeDiagnostic{current},
 		publishedDiagnostics: []provider.RuntimeDiagnostic{current},
-		hasPublished: true,
+		hasPublished:         true,
 	}
 	health := provider.RuntimeHealth{Overall: provider.HealthStateHealthy, Trigger: provider.HealthTriggerManual}
 	incoming := current

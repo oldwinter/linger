@@ -1133,7 +1133,7 @@ function RuntimeHealthSummary({
                   ? "bg-[var(--app-status-warning-surface)] text-app-warning"
                   : "bg-muted text-muted-foreground",
             )}
-            key={name}
+            key={name.id}
             title={t(stateMessage(probe.state))}
           >
             {t(name)}
