@@ -13,12 +13,14 @@ import {
   MAX_INBOUND_ATTACHMENT_BYTES,
   type InboundAttachment,
 } from "./imessage-attachments.js";
-import { handleIMessageRunCommand } from "./imessage-commands-lingerx.js";
+import {
+  handleIMessageRunCommand,
+  type IMessageCommandContext,
+} from "./imessage-commands-lingerx.js";
 import {
   IMESSAGE_CHUNK_MAX,
   sendIMessageOne,
   sendPairedGreeting,
-  type IMessageOutboundContext,
 } from "./imessage-outbound.js";
 import {
   admitInbound,
@@ -47,23 +49,18 @@ type UploadResult =
   | { readonly ok: true; readonly uploadIds: readonly string[] }
   | { readonly ok: false; readonly step: InboundStep };
 
-export interface IMessageInboundContext {
+export interface IMessageInboundContext extends IMessageCommandContext {
   readonly store: ChannelStore;
   readonly teamhub: IMessageTeamHub;
   readonly log: Logger;
   readonly t: Translate;
   readonly handles: readonly string[];
   readonly pairing?: IMessagePairingHooks;
-  readonly outboundCtx: IMessageOutboundContext;
   readonly readAttachment: (
     filePath: string,
     maxBytes: number,
   ) => Promise<Uint8Array | undefined>;
   readonly getRoomId: () => string | undefined;
-  readonly roomId?: string;
-  readonly commandAgentId?: string;
-  readonly isAccountCurrent?: () => boolean;
-  readonly isRoomCurrent?: () => boolean;
   readonly recordSelfHandle: (raw: string | undefined) => void;
   readonly ensureLocalHandlesLoaded: () => Promise<void>;
   readonly knownSelfHandles: () => Set<string>;

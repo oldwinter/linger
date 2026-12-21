@@ -5,9 +5,19 @@ import {
   type RunCommand,
 } from "@linger/service-kit/channel-bridge";
 
-import type { IMessageInboundContext } from "./imessage-inbound.js";
-import { sendIMessageOne } from "./imessage-outbound.js";
+import {
+  sendIMessageOne,
+  type IMessageOutboundContext,
+} from "./imessage-outbound.js";
 import type { TeamHubRoomRun } from "./imessage-teamhub.js";
+
+export interface IMessageCommandContext {
+  readonly outboundCtx: IMessageOutboundContext;
+  readonly roomId?: string;
+  readonly commandAgentId?: string;
+  readonly isAccountCurrent?: () => boolean;
+  readonly isRoomCurrent?: () => boolean;
+}
 
 function phase(run: TeamHubRoomRun): ChannelRunSummary["phase"] {
   if (run.queued) return "queued";
@@ -27,7 +37,7 @@ function summary(run: TeamHubRoomRun): ChannelRunSummary {
   };
 }
 
-function current(ctx: IMessageInboundContext) {
+function current(ctx: IMessageCommandContext) {
   return (
     !ctx.outboundCtx.isStopped() &&
     !ctx.outboundCtx.isSessionExpired() &&
@@ -37,10 +47,11 @@ function current(ctx: IMessageInboundContext) {
 }
 
 async function receipt(
-  ctx: IMessageInboundContext,
+  ctx: IMessageCommandContext,
   command: RunCommand,
 ): Promise<string | undefined> {
-  const { roomId, commandAgentId, teamhub } = ctx;
+  const { roomId, commandAgentId } = ctx;
+  const { teamhub, onSignedOut } = ctx.outboundCtx;
   // Older servers forward ordinary messages to a primary Chat. Never let a
   // command read or stop work there.
   if (!roomId || !commandAgentId || !teamhub.roomRuns)
@@ -48,7 +59,7 @@ async function receipt(
   const result = await teamhub.roomRuns(roomId);
   if (!current(ctx)) return;
   if (!result.ok) {
-    if (result.status === 401) ctx.onSignedOut();
+    if (result.status === 401) onSignedOut();
     return "Could not get the current status from TeamHub.";
   }
   const active = result.value.items.filter(
@@ -75,7 +86,7 @@ async function receipt(
     channelIdempotencyKey("imessage-stop", run.run_id),
   );
   if (!current(ctx)) return;
-  if (!stopped.ok && stopped.status === 401) ctx.onSignedOut();
+  if (!stopped.ok && stopped.status === 401) onSignedOut();
   const status =
     stopped.ok &&
     stopped.value.run_id === run.run_id &&
@@ -86,7 +97,7 @@ async function receipt(
 }
 
 export async function handleIMessageRunCommand(
-  ctx: IMessageInboundContext,
+  ctx: IMessageCommandContext,
   command: RunCommand,
   chatId: number,
 ): Promise<void> {
@@ -101,5 +112,7 @@ export async function handleIMessageRunCommand(
     { ...ctx.outboundCtx, isStopped: () => !current(ctx) },
     { chatId },
     text,
-  ).catch(() => ctx.log.warn("imessage.command_notice_failed", { command }));
+  ).catch(() =>
+    ctx.outboundCtx.log.warn("imessage.command_notice_failed", { command }),
+  );
 }

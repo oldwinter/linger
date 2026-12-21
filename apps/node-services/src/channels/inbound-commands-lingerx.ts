@@ -3,18 +3,31 @@ import {
   parseChannelRunCommand,
   type RunCommand,
 } from "@linger/service-kit/channel-bridge";
+import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
-import type {
-  InboundDeliveryContext,
-  InboundDeliveryRunner,
-} from "./inbound-delivery.js";
+import type { OutboundRunnerState } from "./outbound-delivery.js";
 import type { PersistedInboundIntentEntry } from "./pending-card-codec.js";
 import { constantTimeStringEqual } from "./reaction-approval-lingerx.js";
+import type { ChannelsTeamHubClient } from "./teamhub-client.js";
+
+export interface CommandRunner extends OutboundRunnerState {
+  readonly controller: AbortController;
+  readonly persistedInboundIntentIds: Set<string>;
+  ownerExternalId?: string | undefined;
+  readonly botUsername?: string;
+  readonly botId?: string;
+}
+
+export interface CommandContext {
+  readonly teamHub: ChannelsTeamHubClient;
+  readonly logger: JsonLogger;
+  readonly sendNotice: (text: string) => Promise<void>;
+}
 
 export function parseRunCommand(
   msg: InboundChannelMessage,
-  runner: Pick<InboundDeliveryRunner, "adapter" | "botUsername" | "botId">,
+  runner: Pick<CommandRunner, "adapter" | "botUsername" | "botId">,
 ): RunCommand | undefined {
   if (
     msg.hasMedia ||
@@ -34,9 +47,9 @@ export function parseRunCommand(
 }
 
 export async function handleRunCommand(
-  runner: InboundDeliveryRunner,
+  runner: CommandRunner,
   msg: InboundChannelMessage,
-  ctx: InboundDeliveryContext,
+  ctx: CommandContext,
   command: RunCommand,
   remember: () => readonly PersistedInboundIntentEntry[],
 ): Promise<boolean> {

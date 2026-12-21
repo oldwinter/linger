@@ -4,14 +4,14 @@ import {
   matchQuotedRoomMessage,
   type PendingCardState,
 } from "@linger/service-kit/channel-bridge";
-import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { InboundChannelMessage } from "./adapter.js";
 import {
   handleRunCommand,
   parseRunCommand,
+  type CommandRunner,
+  type CommandContext,
 } from "./inbound-commands-lingerx.js";
-import type { OutboundRunnerState } from "./outbound-delivery.js";
 import {
   matchesPendingCardTarget,
   readPendingCardOriginMeta,
@@ -36,29 +36,20 @@ import {
   hasUncommittedQuestionDelivery,
   isPendingCardSuperseded,
 } from "./supervisor-room-state.js";
-import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 const MAX_INBOUND_ATTACHMENTS = 5;
 export const MAX_INBOUND_INTENTS = 100;
 
-export interface InboundDeliveryRunner extends OutboundRunnerState {
-  readonly controller: AbortController;
+export interface InboundDeliveryRunner extends CommandRunner {
   readonly handledCardExternalIds: Set<string>;
   readonly inboundIntents: Map<string, BoundInboundIntent>;
-  readonly persistedInboundIntentIds: Set<string>;
-  ownerExternalId?: string | undefined;
-  readonly botUsername?: string;
-  readonly botId?: string;
   initialOutboundSynced: boolean;
 }
 
-export interface InboundDeliveryContext {
-  readonly teamHub: ChannelsTeamHubClient;
-  readonly logger: JsonLogger;
+export interface InboundDeliveryContext extends CommandContext {
   readonly drainOutbound: () => Promise<void>;
   readonly resetRunnerForRoomSwitch: (newRoomId: string) => void;
   readonly rememberHandledCard: (externalId: string) => void;
-  readonly sendNotice: (text: string) => Promise<void>;
   readonly setTypingBestEffort: (active: boolean) => void;
   readonly tryHandleEmojiReaction?: (
     msg: InboundChannelMessage,
