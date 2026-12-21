@@ -2172,7 +2172,7 @@ describe("Unified Document page", () => {
     expect(
       screen.getByRole("dialog", { name: "Delete Document?" }),
     ).toBeVisible();
-    expect(screen.getByText(/cannot currently be restored/i)).toBeVisible();
+    expect(screen.getByText(/restore it from Trash/i)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Delete" }));
 
     await waitFor(() =>

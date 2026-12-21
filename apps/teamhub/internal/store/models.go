@@ -935,6 +935,7 @@ type Document struct {
 	LinkShareRole               pgtype.Text        `json:"link_share_role"`
 	LinkShareStatus             pgtype.Text        `json:"link_share_status"`
 	LinkShareVersion            pgtype.Int8        `json:"link_share_version"`
+	PurgedAt                    pgtype.Timestamptz `json:"purged_at"`
 }
 
 type DocumentAsset struct {

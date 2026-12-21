@@ -232,6 +232,10 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 }
 
 func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFolderInput) error {
+	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) {
+		return ErrInvalidInput
+	}
 	_, err := s.DeleteSharedFolderWithResult(ctx, input)
 	return err
 }

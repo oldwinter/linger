@@ -78,6 +78,7 @@ const trashDocumentSizeBytesExprSQL = `(
 	)
 )`
 
+// FolderSummary reports active descendant folder and Document counts and bytes under a Folder.
 type FolderSummary struct {
 	FolderCount            int
 	DocumentCount          int
@@ -85,43 +86,52 @@ type FolderSummary struct {
 	TotalSizeBytes         int64
 }
 
+// DeleteFolderResult summarizes folders deleted and Documents trashed or kept at root.
 type DeleteFolderResult struct {
 	DeletedFolders   int
 	TrashedDocuments int
 	KeptDocuments    int
 }
 
+// SharedFolderDeleteMode selects how recursive deletion handles Documents in a shared Folder.
 type SharedFolderDeleteMode string
 
+// SharedFolderDeleteMode options for recursive deletion of shared-view Folders.
 const (
 	SharedFolderDeleteIncludeDeletableDocuments SharedFolderDeleteMode = "include_deletable_documents"
 	SharedFolderDeleteFolderOnly                SharedFolderDeleteMode = "folder_only"
 )
 
+// FolderSummaryInput identifies a personal Folder whose active subtree is summarized.
 type FolderSummaryInput struct {
 	AccountID, TenantID, PlacementID string
 }
 
+// SharedFolderSummaryInput identifies a shared-view Folder whose active subtree is summarized.
 type SharedFolderSummaryInput struct {
 	AccountID, TenantID, FolderID string
 }
 
+// BatchTrashInput specifies up to 200 Documents to move to Trash in one request.
 type BatchTrashInput struct {
 	AccountID   string
 	DocumentIDs []string
 }
 
+// BatchTrashFailure describes why one Document in a batch trash request was not trashed.
 type BatchTrashFailure struct {
 	DocumentID string
 	Code       string
 	Message    string
 }
 
+// BatchTrashResult splits a batch trash request into trashed IDs and per-Document failures.
 type BatchTrashResult struct {
 	Succeeded []string
 	Failed    []BatchTrashFailure
 }
 
+// TrashDocument describes one trashed Document shown in a Human's Library Trash.
 type TrashDocument struct {
 	ID, Title, Format, RepresentationFormat string
 	Owner                                   Actor
@@ -129,11 +139,13 @@ type TrashDocument struct {
 	TrashedAt                               time.Time
 }
 
+// ListTrashInput paginates a Human's Library Trash within one Tenant.
 type ListTrashInput struct {
 	AccountID, TenantID, Cursor string
 	Limit                       int
 }
 
+// TrashPage returns a page of trashed Documents plus overall Trash count and reclaimable size.
 type TrashPage struct {
 	Items          []TrashDocument
 	TotalCount     int
@@ -142,6 +154,7 @@ type TrashPage struct {
 	HasMore        bool
 }
 
+// PurgeTrashInput selects specific trashed Documents or all Trash entries to purge.
 type PurgeTrashInput struct {
 	AccountID   string
 	TenantID    string
@@ -149,6 +162,7 @@ type PurgeTrashInput struct {
 	PurgeAll    bool
 }
 
+// PurgeTrashResult reports how many trashed Documents were purged, skipped, and bytes reclaimed.
 type PurgeTrashResult struct {
 	PurgedDocuments  int
 	FreedBytes       int64

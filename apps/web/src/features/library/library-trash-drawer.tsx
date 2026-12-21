@@ -266,7 +266,12 @@ export function LibraryTrashDrawer({
                   })}
                 </Button>
               ) : null}
-              <Button disabled={busy} onClick={onClose} tone="secondary">
+              <Button
+                data-voice-close="true"
+                disabled={busy}
+                onClick={onClose}
+                tone="secondary"
+              >
                 {t(commonMessages.close)}
               </Button>
             </div>

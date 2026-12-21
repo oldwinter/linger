@@ -133,6 +133,9 @@ export function useLibraryBulkActions({
       shiftKey?: boolean,
       orderedKeys?: readonly LibrarySelectionKey[],
     ) => {
+      const anchor =
+        anchorRef.current?.key === resetKey ? anchorRef.current.target : null;
+      anchorRef.current = { key: resetKey, target };
       setSelection((current) => {
         const docIds = new Set(
           current.key === resetKey ? current.documentIds : EMPTY_SELECTION,
@@ -140,8 +143,6 @@ export function useLibraryBulkActions({
         const folderIds = new Set(
           current.key === resetKey ? current.folderIds : EMPTY_SELECTION,
         );
-        const anchor =
-          anchorRef.current?.key === resetKey ? anchorRef.current.target : null;
         if (shiftKey && anchor && orderedKeys && orderedKeys.length > 0) {
           const start = orderedKeys.indexOf(anchor);
           const end = orderedKeys.indexOf(target);
@@ -162,7 +163,6 @@ export function useLibraryBulkActions({
                 else folderIds.delete(id);
               }
             }
-            anchorRef.current = { key: resetKey, target };
             return { documentIds: docIds, folderIds, key: resetKey };
           }
         }
@@ -175,7 +175,6 @@ export function useLibraryBulkActions({
           if (folderIds.has(id)) folderIds.delete(id);
           else folderIds.add(id);
         }
-        anchorRef.current = { key: resetKey, target };
         return { documentIds: docIds, folderIds, key: resetKey };
       });
     },
