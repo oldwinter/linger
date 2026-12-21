@@ -239,6 +239,7 @@ type ProcessNode struct {
 	PGID               int           `json:"pgid"`
 	StartTimeNS        int64         `json:"start_time_ns,string"`
 	Name               string        `json:"name"`
+	BinaryName         string        `json:"binary_name,omitempty"`
 	Role               string        `json:"role"`
 	Category           string        `json:"category"`
 	AttributionTier    int           `json:"attribution_tier"`
