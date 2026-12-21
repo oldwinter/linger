@@ -415,18 +415,27 @@ def install_engine(
 
         uv_path = None if disable_uv else _find_uv(paths.resolved_home())
         base_python = python_bin or sys.executable
+        install_specs = [pkg_spec] if package_override else [pkg_spec, *spec.extra_packages]
 
         if uv_path:
-            _run_checked([uv_path, "venv", "--python", base_python, str(staging_venv)], env)
+            uv_python_arg = base_python
+            if not python_bin and spec.min_python:
+                try:
+                    req_parts = tuple(int(p) for p in spec.min_python.split(".")[:2])
+                    if sys.version_info[:2] < req_parts:
+                        uv_python_arg = f">={spec.min_python}"
+                except ValueError:
+                    pass
+            _run_checked([uv_path, "venv", "--python", uv_python_arg, str(staging_venv)], env)
             record_progress("install", f"Installing {spec.name} via uv")
             install_attempted = True
-            _run_checked([uv_path, "pip", "install", "--python", str(venv_python), pkg_spec], env)
+            _run_checked([uv_path, "pip", "install", "--python", str(venv_python), *install_specs], env)
         else:
             _run_checked([base_python, "-m", "venv", str(staging_venv)], env)
             pip_bin = venv_bin / ("pip.exe" if os.name == "nt" else "pip")
             record_progress("install", f"Installing {spec.name} via pip")
             install_attempted = True
-            _run_checked([str(pip_bin), "install", "--no-cache-dir", pkg_spec], env)
+            _run_checked([str(pip_bin), "install", "--no-cache-dir", *install_specs], env)
 
         record_progress("verify", f"Verifying {spec.name} CLI executables")
         found_bin = _find_in_dir(venv_bin, spec.executables)

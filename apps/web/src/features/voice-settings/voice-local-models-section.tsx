@@ -14,6 +14,11 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import {
+  isPhase3VoiceModelSupportedOnHost,
+  type VoiceHostPlatform,
+  VoiceModelEngineMetadataStrip,
+} from "@/features/local-models/multi-angle/voice-models-enhanced";
 import { SaveDiagnosticsButton } from "@/features/settings/save-diagnostics-button";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -722,6 +727,7 @@ export function VoiceLocalModelsSection({
           return (
             <SpeechModelRow
               canAct={canAct}
+              host={view?.computer?.host}
               isSelected={isSelected}
               key={voiceModelRowKey(computerId, model.id)}
               label={labelOf(model)}
@@ -781,6 +787,7 @@ export function VoiceLocalModelsSection({
 
 function SpeechModelRow({
   canAct,
+  host,
   isSelected,
   label,
   loadFailed = false,
@@ -793,6 +800,7 @@ function SpeechModelRow({
   rowKey,
 }: {
   canAct: boolean;
+  host?: VoiceHostPlatform | null;
   isSelected: boolean;
   label: string;
   /** The runtime could not load this model; it is not in use. */
@@ -845,13 +853,17 @@ function SpeechModelRow({
       ? t(m.statusFailed)
       : undefined;
 
+  const supportedOnHost = isPhase3VoiceModelSupportedOnHost(model.id, host);
+
   return (
     <ModelChoiceRow
       action={
         isAbsent ? (
           <Button
             aria-label={`${t(m.actionDownload)} ${label}`}
-            disabled={!canAct || pendingAction !== undefined}
+            disabled={
+              !canAct || !supportedOnHost || pendingAction !== undefined
+            }
             onClick={onDownload}
             size="compact"
             tone="subtle"
@@ -929,7 +941,12 @@ function SpeechModelRow({
         (isIdle || isLoaded) &&
         !isLoadFailed
       }
-      specs={<SpeechModelSpecStrip model={model} />}
+      specs={
+        <>
+          <VoiceModelEngineMetadataStrip host={host} modelId={model.id} />
+          <SpeechModelSpecStrip model={model} />
+        </>
+      }
     />
   );
 }

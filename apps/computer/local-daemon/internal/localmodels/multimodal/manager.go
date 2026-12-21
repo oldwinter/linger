@@ -355,11 +355,12 @@ func (m *Manager) ManagedBinDirs() []string {
 	if runtime.GOOS == "windows" {
 		binSubdir = "Scripts"
 	}
-	return []string{
+	dirs := []string{
 		filepath.Join(m.toolsDir, "multimodal", "omlx", "venv", binSubdir),
 		filepath.Join(m.toolsDir, "multimodal", "mflux", "venv", binSubdir),
 		filepath.Join(m.toolsDir, "multimodal", "mlx-video", "venv", binSubdir),
 	}
+	return append(dirs, audioManagedBinDirs(m.toolsDir, binSubdir)...)
 }
 
 func (m *Manager) activityLedger() *networkactivity.Ledger {
@@ -655,8 +656,8 @@ func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, erro
 	}
 	switch norm.TargetType {
 	case "engine":
-		switch norm.TargetID {
-		case "omlx", "mflux", "mlx-video":
+		switch {
+		case norm.TargetID == "omlx" || norm.TargetID == "mflux" || norm.TargetID == "mlx-video" || IsAudioEngineID(norm.TargetID):
 		default:
 			return ManagerActionRequest{}, &ManagerActionError{
 				Code:    "ENGINE_UNKNOWN",
@@ -679,8 +680,8 @@ func ValidateActionRequest(req ManagerActionRequest) (ManagerActionRequest, erro
 			}
 		}
 	case "model":
-		switch norm.TargetID {
-		case "qwen3-embedding-0.6b", "qwen3-reranker-0.6b", "flux2-klein-4b", "z-image-turbo", "wan2.1-t2v-1.3b":
+		switch {
+		case norm.TargetID == "qwen3-embedding-0.6b" || norm.TargetID == "qwen3-reranker-0.6b" || norm.TargetID == "flux2-klein-4b" || norm.TargetID == "z-image-turbo" || norm.TargetID == "wan2.1-t2v-1.3b" || IsAudioModelID(norm.TargetID):
 		default:
 			return ManagerActionRequest{}, &ManagerActionError{
 				Code:    "MODEL_UNKNOWN",
@@ -860,7 +861,11 @@ func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
 			trustedRoot = m.baseDir
 			prefix = ".Wan2.1-T2V-1.3B.tmp-"
 		default:
-			return
+			var ok bool
+			parentDir, trustedRoot, prefix, ok = audioModelStagingSpec(m.baseDir, req.TargetID)
+			if !ok {
+				return
+			}
 		}
 	default:
 		return

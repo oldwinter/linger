@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-//go:embed localmodels_multimodal/*.py
+//go:embed localmodels_multimodal/*.py localmodels_multimodal/workers/*.py
 var pythonFS embed.FS
 
 const (
@@ -25,31 +25,42 @@ const (
 	digestFilename  = ".digest"
 )
 
+func embeddedPythonPaths() ([]string, error) {
+	paths := make([]string, 0, 16)
+	err := fs.WalkDir(pythonFS, "localmodels_multimodal", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".py") {
+			return nil
+		}
+		paths = append(paths, path)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk embedded localmodels_multimodal: %w", err)
+	}
+	sort.Strings(paths)
+	if len(paths) == 0 {
+		return nil, errors.New("no embedded python files in localmodels_multimodal")
+	}
+	return paths, nil
+}
+
 // ContentDigest returns a deterministic SHA-256 hex digest over all embedded
 // Python source files.
 func ContentDigest() (string, error) {
-	entries, err := fs.ReadDir(pythonFS, "localmodels_multimodal")
+	paths, err := embeddedPythonPaths()
 	if err != nil {
-		return "", fmt.Errorf("read embedded localmodels_multimodal: %w", err)
-	}
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".py") {
-			continue
-		}
-		names = append(names, entry.Name())
-	}
-	sort.Strings(names)
-	if len(names) == 0 {
-		return "", errors.New("no embedded python files in localmodels_multimodal")
+		return "", err
 	}
 	sum := sha256.New()
-	for _, name := range names {
-		data, readErr := pythonFS.ReadFile("localmodels_multimodal/" + name)
+	for _, relPath := range paths {
+		data, readErr := pythonFS.ReadFile(relPath)
 		if readErr != nil {
-			return "", fmt.Errorf("read embedded %s: %w", name, readErr)
+			return "", fmt.Errorf("read embedded %s: %w", relPath, readErr)
 		}
-		_, _ = sum.Write([]byte(name))
+		_, _ = sum.Write([]byte(relPath))
 		_, _ = sum.Write([]byte{0})
 		_, _ = sum.Write(data)
 		_, _ = sum.Write([]byte{0})
@@ -93,24 +104,21 @@ func EnsureExtracted(stateDir string) (string, error) {
 		}
 	}()
 
-	pkgDir := filepath.Join(staging, "localmodels_multimodal")
-	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
-		return "", fmt.Errorf("create staging package dir: %w", err)
-	}
-	entries, err := fs.ReadDir(pythonFS, "localmodels_multimodal")
+	paths, err := embeddedPythonPaths()
 	if err != nil {
-		return "", fmt.Errorf("read embedded package dir: %w", err)
+		return "", err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".py") {
-			continue
-		}
-		data, readErr := pythonFS.ReadFile("localmodels_multimodal/" + entry.Name())
+	for _, relPath := range paths {
+		data, readErr := pythonFS.ReadFile(relPath)
 		if readErr != nil {
-			return "", fmt.Errorf("read embedded %s: %w", entry.Name(), readErr)
+			return "", fmt.Errorf("read embedded %s: %w", relPath, readErr)
 		}
-		if writeErr := os.WriteFile(filepath.Join(pkgDir, entry.Name()), data, 0o600); writeErr != nil {
-			return "", fmt.Errorf("write %s: %w", entry.Name(), writeErr)
+		dest := filepath.Join(staging, filepath.FromSlash(relPath))
+		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o700); mkErr != nil {
+			return "", fmt.Errorf("create dir for %s: %w", relPath, mkErr)
+		}
+		if writeErr := os.WriteFile(dest, data, 0o600); writeErr != nil {
+			return "", fmt.Errorf("write %s: %w", relPath, writeErr)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(staging, digestFilename), []byte(digest+"\n"), 0o600); err != nil {

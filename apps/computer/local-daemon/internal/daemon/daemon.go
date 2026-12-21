@@ -21,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	lhealth "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
@@ -184,6 +185,9 @@ type Options struct {
 	HostRAMBytes func() uint64
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
 	LocalVaults *localVaultService
+	// AudioProvider optionally injects the Phase 3 Sherpa-ONNX / MLX Audio provider.
+	// When nil and StateDirectory is set, Daemon initializes a default instance.
+	AudioProvider *multimodal.AudioProvider
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -489,6 +493,7 @@ type Daemon struct {
 	localModelsKit      LocalModelsKitUpdater
 	localSpeech         LocalSpeechLibrary
 	localTts            LocalTtsLibrary
+	audioProvider       *multimodal.AudioProvider
 	localMedia          *LocalMediaService
 	worldRadio          *worldradio.Gateway
 	atlasVideos         *atlasvideos.Gateway
@@ -515,9 +520,11 @@ type Daemon struct {
 	// localSpeechMu orders runner.local_speech sends with their revision.
 	localSpeechMu       sync.Mutex
 	localSpeechRevision uint64
+	lastSpeechBase      *wire.LocalSpeechSnapshot
 	// localTtsMu orders runner.local_tts sends with their revision.
 	localTtsMu       sync.Mutex
 	localTtsRevision uint64
+	lastTtsBase      *wire.LocalTtsSnapshot
 	ttsStreamsMu     sync.Mutex
 	ttsStreams       map[string]*ttsStreamEntry
 	ttsStreamsWG     sync.WaitGroup
@@ -702,6 +709,7 @@ func New(options Options) (*Daemon, error) {
 		basePiAgentDir:                 options.BasePiAgentDir,
 		localSpeech:                    options.LocalSpeech,
 		localTts:                       options.LocalTts,
+		audioProvider:                  resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModels),
 		localMedia:                     resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
 		ttsStreams:                     make(map[string]*ttsStreamEntry),
 		modelSource:                    options.ModelSource,
@@ -786,6 +794,12 @@ func New(options Options) (*Daemon, error) {
 		}
 		if d.localMedia != nil {
 			d.localAiControl.SetLocalMedia(d.localMedia)
+		}
+		if d.audioProvider != nil {
+			d.audioProvider.SetChangeCallbacks(d.republishMergedLocalSpeech, d.republishMergedLocalTts)
+			d.localAiControl.SetOnHardwareAccelChange(func(enabled bool) {
+				d.audioProvider.ReloadHardwareAccel(enabled)
+			})
 		}
 		if d.stateDirectory != "" {
 			d.externalGateway = NewExternalGatewayService(ExternalGatewayServiceOptions{
@@ -951,6 +965,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		<-meshDone
 		if d.externalGateway != nil {
 			d.externalGateway.Close()
+		}
+		if d.audioProvider != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.audioProvider.Close(closeCtx)
+			closeCancel()
 		}
 		if d.localMedia != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)

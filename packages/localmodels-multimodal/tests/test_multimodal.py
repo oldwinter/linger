@@ -174,17 +174,20 @@ class MultimodalManagerTests(unittest.TestCase):
     def test_catalog_contains_expected_non_llm_engines_and_models(self) -> None:
         engine_ids = [e.id for e in ENGINES]
         model_ids = [m.id for m in MODELS]
-        self.assertEqual(engine_ids, ["omlx", "mflux", "mlx-video"])
-        self.assertEqual(
-            model_ids,
-            [
-                "qwen3-embedding-0.6b",
-                "qwen3-reranker-0.6b",
-                "flux2-klein-4b",
-                "z-image-turbo",
-                "wan2.1-t2v-1.3b",
-            ],
-        )
+        for expected in ("omlx", "mflux", "mlx-video", "sherpa-onnx", "mlx-audio"):
+            self.assertIn(expected, engine_ids)
+        for expected in (
+            "qwen3-embedding-0.6b",
+            "qwen3-reranker-0.6b",
+            "flux2-klein-4b",
+            "z-image-turbo",
+            "wan2.1-t2v-1.3b",
+            "lx-kokoro-v1.1-multi",
+            "lx-funasr-nano-int8",
+            "lx-qwen3-asr-1.7b-8bit",
+            "lx-qwen3-tts-0.6b-customvoice",
+        ):
+            self.assertIn(expected, model_ids)
 
     def test_cli_status_json_shape_and_isolation(self) -> None:
         proc = subprocess.run(
@@ -220,8 +223,8 @@ class MultimodalManagerTests(unittest.TestCase):
         )
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["schema"], SCHEMA_STATUS)
-        self.assertEqual(len(doc["engines"]), 3)
-        self.assertEqual(len(doc["models"]), 5)
+        self.assertEqual(len(doc["engines"]), len(ENGINES))
+        self.assertEqual(len(doc["models"]), len(MODELS))
         omlx_app = Path("/Applications/oMLX.app/Contents/MacOS/omlx-cli")
         for eng in doc["engines"]:
             if eng["id"] == "omlx" and omlx_app.is_file():

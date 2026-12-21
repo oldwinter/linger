@@ -11,6 +11,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -43,11 +44,16 @@ type LocalTtsStreamer interface {
 func (d *Daemon) PublishLocalTts(snapshot wire.LocalTtsSnapshot) {
 	d.localTtsMu.Lock()
 	defer d.localTtsMu.Unlock()
+	baseCopy := snapshot
+	d.lastTtsBase = &baseCopy
 	d.connectionMu.Lock()
 	stream := d.localTtsStream
 	d.connectionMu.Unlock()
 	if stream == nil {
 		return
+	}
+	if d.audioProvider != nil {
+		snapshot = d.audioProvider.MergeTtsSnapshot(context.Background(), snapshot)
 	}
 	d.localTtsRevision++
 	sentAt := time.Now().UTC()
@@ -73,6 +79,25 @@ func (d *Daemon) PublishLocalTts(snapshot wire.LocalTtsSnapshot) {
 	if err != nil {
 		slog.Warn("local_tts.snapshot_not_sent", "revision", d.localTtsRevision, "error", err)
 	}
+}
+
+func (d *Daemon) republishMergedLocalTts() {
+	if d == nil {
+		return
+	}
+	d.localTtsMu.Lock()
+	var base wire.LocalTtsSnapshot
+	if d.lastTtsBase != nil {
+		base = *d.lastTtsBase
+	} else {
+		base = wire.LocalTtsSnapshot{
+			Available:  false,
+			ObservedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			Models:     []wire.LocalTtsModel{},
+		}
+	}
+	d.localTtsMu.Unlock()
+	d.PublishLocalTts(base)
 }
 
 func (d *Daemon) acceptsLocalTts(stream transport.Stream) bool {
@@ -116,10 +141,27 @@ func (d *Daemon) handleLocalTtsActionCommand(ctx context.Context, stream transpo
 	case !d.acceptsLocalTts(stream):
 		slog.Warn("local_tts.command_rejected", "reason", "service_features", "action", request.Action)
 		refusal = &wire.LocalTtsActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the Agent Service did not announce local_voice_tts on this connection"}
-	case d.localTts == nil:
+	case d.audioProvider != nil && multimodal.IsAudioTtsModelID(action.Model):
+		slog.Info("local_tts.audio_provider_command_received", "action", action.Name, "model", action.Model)
+		var answered bool
+		refusal, answered = d.audioProvider.ActTts(ctx, action, expiresAt)
+		if !answered {
+			slog.Info("local_tts.answer_missed_deadline", "action", action.Name, "model", action.Model)
+			return nil
+		}
+	case d.localTts == nil && d.audioProvider == nil:
 		refusal = &wire.LocalTtsActionRefusal{Code: localmodels.CodeToolNotInstalled}
+	case d.localTts == nil && d.audioProvider != nil:
+		var answered bool
+		refusal, answered = d.audioProvider.ActTts(ctx, action, expiresAt)
+		if !answered {
+			return nil
+		}
 	default:
 		slog.Info("local_tts.command_received", "action", action.Name, "model", action.Model)
+		if d.audioProvider != nil && (action.Name == localmodels.TtsActionRefresh || action.Name == localmodels.TtsActionUnload || action.Name == localmodels.TtsActionConfigure) {
+			_, _ = d.audioProvider.ActTts(ctx, action, expiresAt)
+		}
 		var answered bool
 		refusal, answered = d.localTts.Act(ctx, action, expiresAt)
 		if !answered {
@@ -226,12 +268,13 @@ func (d *Daemon) handleLocalTtsSynthesizeCommand(ctx context.Context, stream tra
 		})
 	}
 
+	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
 		return sendFailed("OWNER_MISMATCH", "the command does not name this Computer's owner", false)
 	case !d.acceptsLocalTts(stream):
 		return sendFailed("LOCAL_VOICE_TTS_UNSUPPORTED", "the Agent Service did not announce local_voice_tts on this connection", false)
-	case d.localTts == nil:
+	case !useAudioProvider && d.localTts == nil:
 		return sendFailed(localmodels.CodeToolNotInstalled, "localmodels tool is not installed", false)
 	case strings.TrimSpace(request.Input) == "":
 		return sendFailed("INVALID_INPUT", "input text is required", false)
@@ -250,7 +293,12 @@ func (d *Daemon) handleLocalTtsSynthesizeCommand(ctx context.Context, stream tra
 		Instructions:      request.Instructions,
 		ContextID:         request.ContextID,
 	}
-	result, err := d.localTts.Synthesize(runCtx, synthReq)
+	var result localmodels.TtsSynthesizeResult
+	if useAudioProvider {
+		result, err = d.audioProvider.Synthesize(runCtx, synthReq)
+	} else {
+		result, err = d.localTts.Synthesize(runCtx, synthReq)
+	}
 	if err != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !expiresAt.After(time.Now()) {
 			return nil
@@ -409,8 +457,11 @@ func (d *Daemon) handleLocalTtsStreamCommand(parentCtx, streamCtx context.Contex
 		})
 	}
 
+	useAudioProvider := d.audioProvider != nil && d.audioProvider.ShouldHandleTtsSynthesize(request.ModelID)
 	var streamer LocalTtsStreamer
-	if d.localTts != nil {
+	if useAudioProvider {
+		streamer = d.audioProvider
+	} else if d.localTts != nil {
 		streamer, _ = d.localTts.(LocalTtsStreamer)
 	}
 	switch {
@@ -418,7 +469,7 @@ func (d *Daemon) handleLocalTtsStreamCommand(parentCtx, streamCtx context.Contex
 		return sendFailed("OWNER_MISMATCH", "the command does not name this Computer's owner", false)
 	case !d.acceptsLocalTts(stream):
 		return sendFailed("LOCAL_VOICE_TTS_UNSUPPORTED", "the Agent Service did not announce local_voice_tts on this connection", false)
-	case d.localTts == nil:
+	case !useAudioProvider && d.localTts == nil:
 		return sendFailed(localmodels.CodeToolNotInstalled, "localmodels tool is not installed", false)
 	case streamer == nil:
 		return sendFailed("LOCAL_TTS_STREAM_UNSUPPORTED", "local TTS backend does not support streaming PCM", false)
