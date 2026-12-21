@@ -974,11 +974,6 @@ func readTelemetryAPIKey(path string) string {
 	return key
 }
 
-func scrapeEngineTarget(ctx context.Context, client *http.Client, target engineTelemetryTarget) EngineModelTelemetry {
-	model, _ := scrapeEngineTargetWithAuthRefresh(ctx, client, target)
-	return model
-}
-
 func scrapeEngineTargetWithAuthRefresh(ctx context.Context, client *http.Client, target engineTelemetryTarget) (EngineModelTelemetry, string) {
 	model := targetToModelTelemetry(target)
 	if target.skipReason != "" {

@@ -128,11 +128,15 @@ export function isLocalPiModelWakeableStandby(
 
 /**
  * Decides whether a model invocation may wake a standby local model on demand.
- * - Voice/meeting interactive work always wakes.
+ * - Interactive work (`approval`, `voice_live`, `voice_ask`, `meeting_notes`)
+ *   always wakes if dispatched directly to Pi (note: under `fallback_route`,
+ *   `RuntimeModelCall` still proactively reroutes `approval` to a ready
+ *   fallback first so permission checks stay low-latency whenever a fallback
+ *   exists, while waking Pi when Pi is the sole/forced target).
  * - Explicit `wake_on_demand` wakes all calls; `skip_when_standby` never wakes
- *   background calls (while keeping interactive `approval` runnable).
- * - Under default `fallback_route`, real-time calls (`triage` and `approval`)
- *   stay non-waking so they immediately fall back for low latency, while
+ *   background calls.
+ * - Under default `fallback_route`, real-time background `triage` stays
+ *   non-waking so it never cold-loads a local model for pre-filtering, while
  *   offline async batch work (`agent_memory`, `memory`, `wiki`, `profile`,
  *   `insight`) wakes a healthy standby (`idle`/`loading`) local model on demand
  *   when no other local model is already loaded.
@@ -142,12 +146,10 @@ export function shouldWakeLocalModel(
   snapshot?: Partial<LocalModelsSnapshot>,
   model?: string,
 ): boolean {
-  if (!isStandbyManagedCall(kind)) return true;
+  if (!isBackgroundModelCall(kind)) return true;
   const policy = resolveStandbyPolicy(snapshot);
   if (policy === "wake_on_demand") return true;
-  if (policy === "skip_when_standby") {
-    return !isBackgroundModelCall(kind);
-  }
+  if (policy === "skip_when_standby") return false;
   if (isRealtimeStandbyFallbackCall(kind)) {
     return false;
   }

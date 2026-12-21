@@ -183,8 +183,13 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
     );
   });
 
-  it("wakes voice/meeting calls unconditionally, aligns approval with real-time fallback_route, and gates background calls on standby_policy", () => {
-    for (const kind of ["voice_live", "voice_ask", "meeting_notes"]) {
+  it("wakes interactive calls when dispatched directly to Pi while gating background calls on standby_policy", () => {
+    for (const kind of [
+      "approval",
+      "voice_live",
+      "voice_ask",
+      "meeting_notes",
+    ]) {
       expect(shouldWakeLocalModel(kind, undefined)).toBe(true);
       expect(
         shouldWakeLocalModel(kind, { standby_policy: "skip_when_standby" }),
@@ -192,20 +197,10 @@ describe("standby-policy pure classification and wake decisions (Issue #944)", (
       expect(
         shouldWakeLocalModel(kind, { standby_policy: "fallback_route" }),
       ).toBe(true);
+      expect(
+        shouldWakeLocalModel(kind, { standby_policy: "wake_on_demand" }),
+      ).toBe(true);
     }
-    // Real-time permission review (`approval`) avoids cold local loads under
-    // fallback_route so it falls back immediately like `triage`, while staying
-    // runnable under explicit skip_when_standby and wake_on_demand.
-    expect(shouldWakeLocalModel("approval", undefined)).toBe(false);
-    expect(
-      shouldWakeLocalModel("approval", { standby_policy: "fallback_route" }),
-    ).toBe(false);
-    expect(
-      shouldWakeLocalModel("approval", { standby_policy: "skip_when_standby" }),
-    ).toBe(true);
-    expect(
-      shouldWakeLocalModel("approval", { standby_policy: "wake_on_demand" }),
-    ).toBe(true);
     for (const kind of [
       "memory",
       "agent_memory",
