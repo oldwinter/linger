@@ -141,6 +141,12 @@ export function ExpertProcessTree({
   }, [confirmKillTarget, processes, t]);
 
   useEffect(() => {
+    if (searchOpen) {
+      searchInputRef.current?.focus();
+    }
+  }, [searchOpen]);
+
+  useEffect(() => {
     if (copiedPid === null) return;
     const timer = window.setTimeout(() => setCopiedPid(null), 1500);
     return () => window.clearTimeout(timer);
@@ -854,15 +860,7 @@ export function ExpertProcessTree({
                   "bg-app-hover text-foreground",
               )}
               data-testid="expert-search-toggle"
-              onClick={() => {
-                setSearchOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    window.setTimeout(() => searchInputRef.current?.focus(), 0);
-                  }
-                  return next;
-                });
-              }}
+              onClick={() => setSearchOpen((prev) => !prev)}
               title={t(m.searchToggleLabel)}
               type="button"
             >
