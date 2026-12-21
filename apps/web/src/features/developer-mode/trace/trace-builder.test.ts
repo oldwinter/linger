@@ -1749,4 +1749,310 @@ describe("trace-builder", () => {
     expect(trace.totals.toolCount).toBe(2);
     expect(trace.totals.toolErrorCount).toBe(1);
   });
+
+  it("preserves interleaved scoped failure and success when Call A -> Call B -> Result A(error) -> Result B(ok) share call_id with started-only live events (P1-1)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const trace = buildRunTraceView({
+      traceId: "run-r6-p1-1-interleaved",
+      roomId: "room-1",
+      agentName: "Codex",
+      runStatus: "completed",
+      presentationEvents: [
+        {
+          event_ordinal: "1",
+          created_at: new Date(start + 100).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-scope-a",
+            kind: "tool",
+            title: "root exec_command",
+          },
+        },
+        {
+          event_ordinal: "2",
+          created_at: new Date(start + 200).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: "activity-scope-b",
+            kind: "tool",
+            title: "sub exec_command",
+          },
+        },
+      ] as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "codex",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 100).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "shared-interleaved",
+            activity_id: "activity-scope-a",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { name: "exec_command", arguments: '{"cmd":"root"}' },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 2,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 200).toISOString(),
+            category: "tool_call",
+            native_type: "response_item.function_call",
+            tool_call_id: "shared-interleaved",
+            activity_id: "activity-scope-b",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: "sub-1",
+              payload: { name: "exec_command", arguments: '{"cmd":"sub"}' },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 3,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 300).toISOString(),
+            category: "tool_result",
+            native_type: "response_item.function_call_output",
+            tool_call_id: "shared-interleaved",
+            activity_id: "activity-scope-a",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: null,
+              payload: { exit_code: 1, output: "root failed" },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 4,
+            turn_id: "turn-1",
+            timestamp: new Date(start + 400).toISOString(),
+            category: "tool_result",
+            native_type: "response_item.function_call_output",
+            tool_call_id: "shared-interleaved",
+            activity_id: "activity-scope-b",
+            tool_name: "exec_command",
+            native_record: {
+              parent_tool_use_id: "sub-1",
+              payload: { exit_code: 0, output: "sub ok" },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+
+    const toolSpans = trace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(toolSpans).toHaveLength(2);
+    expect(toolSpans[0]?.metadata?.activityId).toBe("activity-scope-a");
+    expect(toolSpans[0]?.status).toBe("error");
+    expect(toolSpans[1]?.metadata?.activityId).toBe("activity-scope-b");
+    expect(toolSpans[1]?.status).toBe("ok");
+    expect(trace.totals.toolCount).toBe(2);
+    expect(trace.totals.toolErrorCount).toBe(1);
+  });
+
+  it("reconciles chunked 257-call PLANNER_RESPONSE and message.content records into exact 257 tool spans (P1-2)", () => {
+    const start = Date.parse("2026-12-21T09:00:00.000Z");
+    const total = 257;
+
+    const buildLiveEvents = (prefix: string) =>
+      Array.from({ length: total }, (_, i) => [
+        {
+          event_ordinal: String(i * 2 + 1),
+          created_at: new Date(start + i * 10).toISOString(),
+          event: {
+            type: "activity.started",
+            activity_id: `${prefix}-act-${i}`,
+            kind: "tool",
+            title: `call ${i}`,
+          },
+        },
+        {
+          event_ordinal: String(i * 2 + 2),
+          created_at: new Date(start + i * 10 + 5).toISOString(),
+          event: {
+            type: "activity.finished",
+            activity_id: `${prefix}-act-${i}`,
+            kind: "tool",
+            title: `call ${i}`,
+            outcome: "completed",
+          },
+        },
+      ]).flat();
+
+    // Case 1: Chunked Antigravity PLANNER_RESPONSE (256 + 1).
+    const plannerCalls0 = Array.from({ length: 256 }, (_, i) => ({
+      id: `agy-${i}`,
+      name: "view_file",
+      args: { path: `f-${i}.ts` },
+    }));
+    const plannerCorrs0 = Array.from({ length: 256 }, (_, i) => ({
+      call_id: `agy-${i}`,
+      activity_id: `agy-act-${i}`,
+    }));
+    const plannerTrace = buildRunTraceView({
+      traceId: "run-r6-p1-2-planner",
+      roomId: "room-1",
+      agentName: "Antigravity",
+      runStatus: "completed",
+      presentationEvents: buildLiveEvents("agy") as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "antigravity",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start).toISOString(),
+            category: "tool_call",
+            native_type: "PLANNER_RESPONSE",
+            tool_call_id: "agy-0",
+            call_activity_ids: plannerCorrs0,
+            native_record: {
+              type: "PLANNER_RESPONSE",
+              content: "Inspecting 257 targets",
+              step_index: 1,
+              tool_calls: plannerCalls0,
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 1,
+            timestamp: new Date(start).toISOString(),
+            category: "tool_call",
+            native_type: "PLANNER_RESPONSE",
+            tool_call_id: "agy-256",
+            activity_id: "agy-act-256",
+            call_activity_ids: [
+              { call_id: "agy-256", activity_id: "agy-act-256" },
+            ],
+            native_record: {
+              type: "PLANNER_RESPONSE",
+              step_index: 1,
+              tool_calls: [
+                {
+                  id: "agy-256",
+                  name: "view_file",
+                  args: { path: "f-256.ts" },
+                },
+              ],
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+    const plannerSpans = plannerTrace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    expect(plannerSpans).toHaveLength(257);
+    expect(plannerTrace.totals.toolCount).toBe(257);
+    const plannerActIds = new Set(
+      plannerSpans.map((s) => s.metadata?.activityId),
+    );
+    expect(plannerActIds.size).toBe(257);
+    expect(plannerActIds.has("agy-act-0")).toBe(true);
+    expect(plannerActIds.has("agy-act-255")).toBe(true);
+    expect(plannerActIds.has("agy-act-256")).toBe(true);
+
+    // Case 2: Chunked Claude/Pi message.content (256 + 1).
+    const claudeBlocks0 = [
+      { type: "thinking", thinking: "plan" },
+      { type: "text", text: "Checking 257 items" },
+      ...Array.from({ length: 256 }, (_, i) => ({
+        type: "tool_use",
+        id: `toolu-${i}`,
+        name: "read_file",
+        input: { idx: i },
+      })),
+    ];
+    const claudeCorrs0 = Array.from({ length: 256 }, (_, i) => ({
+      call_id: `toolu-${i}`,
+      activity_id: `claude-act-${i}`,
+    }));
+    const claudeTrace = buildRunTraceView({
+      traceId: "run-r6-p1-2-claude",
+      roomId: "room-1",
+      agentName: "Claude",
+      runStatus: "completed",
+      presentationEvents: buildLiveEvents("claude") as never,
+      activityLog: {
+        status: "available",
+        provider_kind: "claude",
+        has_native_turn: true,
+        truncated: false,
+        records: [
+          {
+            ordinal: 1,
+            timestamp: new Date(start).toISOString(),
+            category: "message",
+            native_type: "assistant",
+            tool_call_id: "toolu-0",
+            call_activity_ids: claudeCorrs0,
+            native_record: {
+              type: "assistant",
+              message: {
+                role: "assistant",
+                content: claudeBlocks0,
+              },
+            },
+            redacted_fields: [],
+          },
+          {
+            ordinal: 1,
+            timestamp: new Date(start).toISOString(),
+            category: "message",
+            native_type: "assistant",
+            tool_call_id: "toolu-256",
+            activity_id: "claude-act-256",
+            call_activity_ids: [
+              { call_id: "toolu-256", activity_id: "claude-act-256" },
+            ],
+            native_record: {
+              type: "assistant",
+              message: {
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "toolu-256",
+                    name: "read_file",
+                    input: { idx: 256 },
+                  },
+                ],
+              },
+            },
+            redacted_fields: [],
+          },
+        ],
+      },
+    });
+    const claudeSpans = claudeTrace.rootSpan.children.filter(
+      (s) => s.kind === "tool_call",
+    );
+    const claudeReasoningSpans = claudeTrace.rootSpan.children.filter(
+      (s) => s.kind === "reasoning",
+    );
+    expect(claudeSpans).toHaveLength(257);
+    expect(claudeTrace.totals.toolCount).toBe(257);
+    const claudeActIds = new Set(
+      claudeSpans.map((s) => s.metadata?.activityId),
+    );
+    expect(claudeActIds.size).toBe(257);
+    expect(claudeActIds.has("claude-act-0")).toBe(true);
+    expect(claudeActIds.has("claude-act-255")).toBe(true);
+    expect(claudeActIds.has("claude-act-256")).toBe(true);
+    expect(claudeReasoningSpans).toHaveLength(1);
+  });
 });

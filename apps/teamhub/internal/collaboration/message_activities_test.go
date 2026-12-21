@@ -894,17 +894,120 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		}
 	})
 
-	t.Run("caps serialized call_activity_ids at OpenAPI maxItems 256 (P1-3)", func(t *testing.T) {
-		const totalCalls = 270
+	t.Run("isolates interleaved active call_id result matching by (turn_id, parent_tool_use_id, call_id) (P1-1)", func(t *testing.T) {
+		hashOp := func(opID, rawCallID string) string {
+			localDigest := sha256.Sum256([]byte(opID + "\x00" + rawCallID))
+			return "activity-" + hex.EncodeToString(localDigest[:16])
+		}
+		actA := hashOp("op-root", "shared-interleaved")
+		actB := hashOp("op-sub", "shared-interleaved")
+
+		// Case 1: Interleaved root (parent_tool_use_id=nil) and delegated (parent_tool_use_id="sub-1") in same turn.
+		parentInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal: 1, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-interleaved",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"cmd": "root"}},
+					},
+					{
+						Ordinal: 2, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-interleaved",
+						NativeRecord: map[string]any{"parent_tool_use_id": "sub-1", "payload": map[string]any{"cmd": "sub"}},
+					},
+					{
+						Ordinal: 3, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-interleaved",
+						NativeRecord: map[string]any{"parent_tool_use_id": nil, "payload": map[string]any{"exit_code": 1, "output": "root failed"}},
+					},
+					{
+						Ordinal: 4, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-interleaved",
+						NativeRecord: map[string]any{"parent_tool_use_id": "sub-1", "payload": map[string]any{"exit_code": 0, "output": "sub ok"}},
+					},
+				},
+			},
+		}}
+		ordinals := map[string]int64{actA: 10, actB: 20}
+		identity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			parentInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1"},
+			[]string{"op-root", "op-sub"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, _, err := readMessageActivityRecords(context.Background(), parentInspector, roomagent.RuntimeContextTarget{}, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := messageActivityLogFromIdentity(identity, records, false, false, "run-interleaved-parent")
+		wantOrder := []string{actA, actB, actA, actB}
+		if len(out.Records) != len(wantOrder) {
+			t.Fatalf("expected %d records, got %d", len(wantOrder), len(out.Records))
+		}
+		for i, want := range wantOrder {
+			if out.Records[i].ActivityId == nil || *out.Records[i].ActivityId != want {
+				t.Fatalf("parent-scoped record[%d] bound %v, want %s", i, out.Records[i].ActivityId, want)
+			}
+		}
+
+		// Case 2: Interleaved across turn-1 and turn-2 with the same call_id.
+		turnInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "codex",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{Ordinal: 1, TurnID: "turn-1", Category: "tool_call", ToolCallID: "shared-interleaved"},
+					{Ordinal: 2, TurnID: "turn-2", Category: "tool_call", ToolCallID: "shared-interleaved"},
+					{Ordinal: 3, TurnID: "turn-1", Category: "tool_result", ToolCallID: "shared-interleaved"},
+					{Ordinal: 4, TurnID: "turn-2", Category: "tool_result", ToolCallID: "shared-interleaved"},
+				},
+			},
+		}}
+		turnIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			turnInspector,
+			roomagent.RuntimeContextTarget{},
+			ordinals,
+			[]string{"turn-1", "turn-2"},
+			[]string{"op-root", "op-sub"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnRecords, _, err := readMessageActivityRecords(context.Background(), turnInspector, roomagent.RuntimeContextTarget{}, turnIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnOut := messageActivityLogFromIdentity(turnIdentity, turnRecords, false, false, "run-interleaved-turn")
+		if len(turnOut.Records) != len(wantOrder) {
+			t.Fatalf("expected %d turn records, got %d", len(wantOrder), len(turnOut.Records))
+		}
+		for i, want := range wantOrder {
+			if turnOut.Records[i].ActivityId == nil || *turnOut.Records[i].ActivityId != want {
+				t.Fatalf("turn-scoped record[%d] bound %v, want %s", i, turnOut.Records[i].ActivityId, want)
+			}
+		}
+	})
+
+	t.Run("chunks oversized 257-call PLANNER_RESPONSE and message.content records together with call_activity_ids <= 256 (P1-2, P1-3)", func(t *testing.T) {
+		const totalCalls = 257
+
+		// Case 1: Antigravity PLANNER_RESPONSE with 257 tool_calls + assistant content.
 		toolCalls := make([]any, 0, totalCalls)
 		ordinals := make(map[string]int64, totalCalls)
+		wantActIDs := make([]string, 0, totalCalls)
 		for i := 0; i < totalCalls; i++ {
 			cid := fmt.Sprintf("agy_bulk_%03d", i)
 			actID := hashActivity("op-bulk", "antigravity-call-", cid)
 			ordinals[actID] = int64(i + 1)
+			wantActIDs = append(wantActIDs, actID)
 			toolCalls = append(toolCalls, map[string]any{"id": cid, "name": "view_file"})
 		}
-		inspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+		plannerInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
 			"": {
 				Status:       "available",
 				ProviderKind: "antigravity",
@@ -916,15 +1019,20 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 						ToolCallID: "agy_bulk_000",
 						NativeRecord: map[string]any{
 							"type":       "PLANNER_RESPONSE",
+							"content":    "Inspecting 257 targets",
+							"step_index": 1,
 							"tool_calls": toolCalls,
+						},
+						RedactedFields: []roomagent.RuntimeHistoryRedactedField{
+							{Path: "/thinking", Reason: "reasoning_content"},
 						},
 					},
 				},
 			},
 		}}
-		identity, err := findMessageActivityIdentityWithOrdinals(
+		plannerIdentity, err := findMessageActivityIdentityWithOrdinals(
 			context.Background(),
-			inspector,
+			plannerInspector,
 			roomagent.RuntimeContextTarget{},
 			ordinals,
 			[]string{"step-bulk"},
@@ -933,16 +1041,109 @@ func TestMessageActivityHistoryLinksPiAndAntigravityHashedCallsAndMultiTurnIsola
 		if err != nil {
 			t.Fatal(err)
 		}
-		records, _, err := readMessageActivityRecords(context.Background(), inspector, roomagent.RuntimeContextTarget{}, identity)
+		plannerRecords, _, err := readMessageActivityRecords(context.Background(), plannerInspector, roomagent.RuntimeContextTarget{}, plannerIdentity)
 		if err != nil {
 			t.Fatal(err)
 		}
-		out := messageActivityLogFromIdentity(identity, records, false, false, "run-bulk")
-		if len(out.Records) != 1 || out.Records[0].CallActivityIds == nil {
-			t.Fatalf("expected CallActivityIds on compound record, got %+v", out.Records)
+		plannerOut := messageActivityLogFromIdentity(plannerIdentity, plannerRecords, false, false, "run-bulk-planner")
+		if len(plannerOut.Records) != 2 {
+			t.Fatalf("PLANNER_RESPONSE 257 calls split into %d records, want 2", len(plannerOut.Records))
 		}
-		if gotLen := len(*out.Records[0].CallActivityIds); gotLen != 256 {
-			t.Fatalf("len(CallActivityIds) = %d, want exact OpenAPI maxItems cap 256", gotLen)
+		chunk0Corrs := *plannerOut.Records[0].CallActivityIds
+		chunk1Corrs := *plannerOut.Records[1].CallActivityIds
+		if len(chunk0Corrs) != 256 || len(chunk1Corrs) != 1 {
+			t.Fatalf("PLANNER_RESPONSE chunk CallActivityIds = (%d, %d), want (256, 1)", len(chunk0Corrs), len(chunk1Corrs))
+		}
+		if len(plannerOut.Records[0].NativeRecord["tool_calls"].([]any)) != 256 ||
+			len(plannerOut.Records[1].NativeRecord["tool_calls"].([]any)) != 1 {
+			t.Fatalf("PLANNER_RESPONSE native tool_calls did not split (256, 1)")
+		}
+		if plannerOut.Records[0].NativeRecord["content"] != "Inspecting 257 targets" {
+			t.Fatalf("chunk 0 lost assistant content")
+		}
+		if _, duplicated := plannerOut.Records[1].NativeRecord["content"]; duplicated {
+			t.Fatalf("chunk 1 must not duplicate assistant content")
+		}
+		if len(plannerOut.Records[0].RedactedFields) != 1 || len(plannerOut.Records[1].RedactedFields) != 0 {
+			t.Fatalf("RedactedFields must stay on chunk 0 only")
+		}
+		if chunk1Corrs[0].CallId != "agy_bulk_256" || chunk1Corrs[0].ActivityId != wantActIDs[256] {
+			t.Fatalf("chunk 1 correlation = %+v, want (agy_bulk_256, %s)", chunk1Corrs[0], wantActIDs[256])
+		}
+
+		// Case 2: Claude/Pi message.content with leading thinking+text and 257 tool_use blocks.
+		contentBlocks := make([]any, 0, totalCalls+2)
+		contentBlocks = append(contentBlocks,
+			map[string]any{"type": "thinking", "thinking": "plan"},
+			map[string]any{"type": "text", "text": "Checking 257 items"},
+		)
+		claudeOrdinals := make(map[string]int64, totalCalls)
+		claudeActIDs := make([]string, 0, totalCalls)
+		for i := 0; i < totalCalls; i++ {
+			cid := fmt.Sprintf("toolu_bulk_%03d", i)
+			localDigest := sha256.Sum256([]byte("op-claude\x00" + cid))
+			actID := "activity-" + hex.EncodeToString(localDigest[:16])
+			claudeOrdinals[actID] = int64(i + 1)
+			claudeActIDs = append(claudeActIDs, actID)
+			contentBlocks = append(contentBlocks, map[string]any{
+				"type":  "tool_use",
+				"id":    cid,
+				"name":  "read_file",
+				"input": map[string]any{"idx": i},
+			})
+		}
+		claudeInspector := &messageActivityInspectorStub{pages: map[string]roomagent.RuntimeHistory{
+			"": {
+				Status:       "available",
+				ProviderKind: "claude",
+				Records: []roomagent.RuntimeHistoryRecord{
+					{
+						Ordinal:    1,
+						TurnID:     "turn-claude-bulk",
+						Category:   "message",
+						ToolCallID: "toolu_bulk_000",
+						NativeRecord: map[string]any{
+							"type": "assistant",
+							"message": map[string]any{
+								"role":    "assistant",
+								"content": contentBlocks,
+							},
+						},
+					},
+				},
+			},
+		}}
+		claudeIdentity, err := findMessageActivityIdentityWithOrdinals(
+			context.Background(),
+			claudeInspector,
+			roomagent.RuntimeContextTarget{},
+			claudeOrdinals,
+			[]string{"turn-claude-bulk"},
+			[]string{"op-claude"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claudeRecords, _, err := readMessageActivityRecords(context.Background(), claudeInspector, roomagent.RuntimeContextTarget{}, claudeIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claudeOut := messageActivityLogFromIdentity(claudeIdentity, claudeRecords, false, false, "run-bulk-claude")
+		if len(claudeOut.Records) != 2 {
+			t.Fatalf("message.content 257 calls split into %d records, want 2", len(claudeOut.Records))
+		}
+		c0Corrs := *claudeOut.Records[0].CallActivityIds
+		c1Corrs := *claudeOut.Records[1].CallActivityIds
+		if len(c0Corrs) != 256 || len(c1Corrs) != 1 {
+			t.Fatalf("message.content chunk CallActivityIds = (%d, %d), want (256, 1)", len(c0Corrs), len(c1Corrs))
+		}
+		c0Blocks := claudeOut.Records[0].NativeRecord["message"].(map[string]any)["content"].([]any)
+		c1Blocks := claudeOut.Records[1].NativeRecord["message"].(map[string]any)["content"].([]any)
+		if len(c0Blocks) != 258 || len(c1Blocks) != 1 {
+			t.Fatalf("message.content blocks split = (%d, %d), want (258, 1)", len(c0Blocks), len(c1Blocks))
+		}
+		if c1Corrs[0].CallId != "toolu_bulk_256" || c1Corrs[0].ActivityId != claudeActIDs[256] {
+			t.Fatalf("chunk 1 claude correlation = %+v, want (toolu_bulk_256, %s)", c1Corrs[0], claudeActIDs[256])
 		}
 	})
 }

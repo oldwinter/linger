@@ -432,150 +432,459 @@ func distinctRecordTurnCount(records []roomagent.RuntimeHistoryRecord) int {
 
 const maxMessageActivityCallActivityIDs = 256
 
-type recordToolCallEntry struct {
-	callID   string
-	isResult bool
+type toolCallScopeKey struct {
+	turnID          string
+	parentToolUseID string
+	callID          string
 }
 
-// recordToolCallEntries extracts ordered per-block tool call / tool result
-// entries from a native record so compound records (Antigravity
-// PLANNER_RESPONSE, Claude/Pi multi-block messages) correlate every block
-// individually with its own canonical activity_id (P1-2), while non-tool
-// categories such as Codex provider_event never advance the queue (P1-1).
-func recordToolCallEntries(record roomagent.RuntimeHistoryRecord) ([]recordToolCallEntry, bool) {
-	switch record.Category {
-	case "provider_event", "usage", "compaction", "reasoning":
-		return nil, false
+type activeToolCallBinding struct {
+	scope      toolCallScopeKey
+	activityID string
+}
+
+type recordToolCallEntry struct {
+	callID          string
+	turnID          string
+	parentToolUseID string
+	isResult        bool
+}
+
+type activityCorrelationState struct {
+	callActivityIDs  map[string][]string
+	callOccurrence   map[string]int
+	activeByScope    map[toolCallScopeKey]string
+	activeHistory    map[string][]activeToolCallBinding
+	resultOccurrence map[toolCallScopeKey]int
+}
+
+func newActivityCorrelationState(callActivityIDs map[string][]string) *activityCorrelationState {
+	return &activityCorrelationState{
+		callActivityIDs:  callActivityIDs,
+		callOccurrence:   map[string]int{},
+		activeByScope:    map[toolCallScopeKey]string{},
+		activeHistory:    map[string][]activeToolCallBinding{},
+		resultOccurrence: map[toolCallScopeKey]int{},
+	}
+}
+
+func mapStringField(obj map[string]any, key string) string {
+	if obj == nil {
+		return ""
+	}
+	v, _ := obj[key].(string)
+	return v
+}
+
+func isRowLevelTurnID(record roomagent.RuntimeHistoryRecord) bool {
+	turn := record.TurnID
+	if turn == "" || record.NativeRecord == nil {
+		return false
 	}
 	native := record.NativeRecord
-	if native != nil {
-		if nativeType, _ := native["type"].(string); nativeType == "PLANNER_RESPONSE" {
-			if toolCalls, ok := native["tool_calls"].([]any); ok && len(toolCalls) > 0 {
-				entries := make([]recordToolCallEntry, 0, min(len(toolCalls), maxMessageActivityCallActivityIDs))
-				for _, item := range toolCalls {
-					call, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					if id, ok := call["id"].(string); ok && id != "" {
-						entries = append(entries, recordToolCallEntry{callID: id, isResult: false})
-					}
-				}
-				return entries, true
-			}
+	nativeType := mapStringField(native, "type")
+	switch nativeType {
+	case "message":
+		return turn == mapStringField(native, "id")
+	case "assistant", "user":
+		return turn == mapStringField(native, "uuid")
+	case "PLANNER_RESPONSE", "GENERIC":
+		switch step := native["step_index"].(type) {
+		case int:
+			return turn == fmt.Sprintf("step-%d", step)
+		case int64:
+			return turn == fmt.Sprintf("step-%d", step)
+		case float64:
+			return turn == fmt.Sprintf("step-%d", int64(step))
+		default:
+			return turn == fmt.Sprintf("ordinal-%d", record.Ordinal)
 		}
-		if message, ok := native["message"].(map[string]any); ok {
-			if content, ok := message["content"].([]any); ok && len(content) > 0 {
-				var entries []recordToolCallEntry
-				for _, item := range content {
-					block, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					blockType, _ := block["type"].(string)
-					switch blockType {
-					case "tool_use", "server_tool_use", "toolCall":
-						if id, ok := block["id"].(string); ok && id != "" {
-							entries = append(entries, recordToolCallEntry{callID: id, isResult: false})
-						}
-					case "tool_result":
-						id, _ := block["tool_use_id"].(string)
-						if id == "" {
-							id, _ = block["id"].(string)
-						}
-						if id != "" {
-							entries = append(entries, recordToolCallEntry{callID: id, isResult: true})
-						}
-					default:
-						if len(blockType) > len("_tool_result") && blockType[len(blockType)-len("_tool_result"):] == "_tool_result" {
-							id, _ := block["tool_use_id"].(string)
-							if id == "" {
-								id, _ = block["id"].(string)
-							}
-							if id != "" {
-								entries = append(entries, recordToolCallEntry{callID: id, isResult: true})
-							}
-						}
-					}
-				}
-				if len(entries) > 0 {
-					return entries, true
-				}
-			}
-		}
+	default:
+		return false
 	}
-
-	if record.Category != "tool_call" && record.Category != "tool_result" {
-		return nil, false
-	}
-	callID := record.ToolCallID
-	if callID == "" && native != nil {
-		callID, _ = native["tool_call_id"].(string)
-	}
-	if callID == "" {
-		return nil, false
-	}
-	return []recordToolCallEntry{{callID: callID, isResult: record.Category == "tool_result"}}, false
 }
 
-func correlatedActivityIDsForRecord(
-	record roomagent.RuntimeHistoryRecord,
-	callActivityIDs map[string][]string,
-	callOccurrence map[string]int,
-	activeCallActivity map[string]string,
-	resultOccurrence map[string]int,
-) (string, []httpapi.MessageActivityCallActivityId) {
-	if len(callActivityIDs) == 0 {
-		return "", nil
+// recordToolScope extracts (turn_id, parent_tool_use_id) matching the frontend
+// native-activity-records toolScope semantics so interleaved calls across turns
+// or parent/sub-agent scopes never overwrite each other's active binding (P1-1).
+func recordToolScope(record roomagent.RuntimeHistoryRecord, block map[string]any) (string, string) {
+	native := record.NativeRecord
+	var payload map[string]any
+	var message map[string]any
+	if native != nil {
+		payload, _ = native["payload"].(map[string]any)
+		message, _ = native["message"].(map[string]any)
 	}
-	entries, compound := recordToolCallEntries(record)
-	if len(entries) == 0 {
-		return "", nil
+	turnID := mapStringField(block, "turn_id")
+	if turnID == "" && record.TurnID != "" && !isRowLevelTurnID(record) {
+		turnID = record.TurnID
 	}
-	correlations := make([]httpapi.MessageActivityCallActivityId, 0, min(len(entries), maxMessageActivityCallActivityIDs))
-	for _, entry := range entries {
-		matches := callActivityIDs[entry.callID]
-		if len(matches) == 0 {
+	if turnID == "" {
+		turnID = mapStringField(payload, "turn_id")
+	}
+	if turnID == "" {
+		turnID = mapStringField(message, "turn_id")
+	}
+	if turnID == "" {
+		turnID = mapStringField(native, "turn_id")
+	}
+
+	parentID := ""
+	for _, obj := range []map[string]any{block, native, payload, message} {
+		if obj == nil {
 			continue
 		}
-		var actID string
-		if entry.isResult {
-			if active, ok := activeCallActivity[entry.callID]; ok {
-				actID = active
-			} else {
-				index := resultOccurrence[entry.callID]
-				resultOccurrence[entry.callID] = index + 1
-				if index >= len(matches) {
-					index = len(matches) - 1
+		raw, exists := obj["parent_tool_use_id"]
+		if !exists {
+			continue
+		}
+		if raw == nil {
+			parentID = ""
+			break
+		}
+		if s, ok := raw.(string); ok && s != "" {
+			parentID = s
+			break
+		}
+	}
+	return turnID, parentID
+}
+
+func (st *activityCorrelationState) resolve(entry recordToolCallEntry) string {
+	if len(st.callActivityIDs) == 0 || entry.callID == "" {
+		return ""
+	}
+	matches := st.callActivityIDs[entry.callID]
+	if len(matches) == 0 {
+		return ""
+	}
+	scope := toolCallScopeKey{
+		turnID:          entry.turnID,
+		parentToolUseID: entry.parentToolUseID,
+		callID:          entry.callID,
+	}
+	if !entry.isResult {
+		index := st.callOccurrence[entry.callID]
+		st.callOccurrence[entry.callID] = index + 1
+		if index >= len(matches) {
+			index = len(matches) - 1
+		}
+		actID := matches[index]
+		st.activeByScope[scope] = actID
+		st.activeHistory[entry.callID] = append(st.activeHistory[entry.callID], activeToolCallBinding{
+			scope:      scope,
+			activityID: actID,
+		})
+		return actID
+	}
+	// P1-1: Match tool_result strictly by (turn_id, parent_tool_use_id, call_id).
+	if active, ok := st.activeByScope[scope]; ok {
+		return active
+	}
+	// Fall back only when turn_id is missing on one side while parent matches.
+	history := st.activeHistory[entry.callID]
+	for i := len(history) - 1; i >= 0; i-- {
+		prev := history[i]
+		if prev.scope.parentToolUseID != scope.parentToolUseID {
+			continue
+		}
+		if prev.scope.turnID != "" && scope.turnID != "" && prev.scope.turnID != scope.turnID {
+			continue
+		}
+		return prev.activityID
+	}
+	index := st.resultOccurrence[scope]
+	st.resultOccurrence[scope] = index + 1
+	if index >= len(matches) {
+		index = len(matches) - 1
+	}
+	return matches[index]
+}
+
+func toolCallEntryFromContentBlock(
+	record roomagent.RuntimeHistoryRecord,
+	block map[string]any,
+) (recordToolCallEntry, bool) {
+	blockType := mapStringField(block, "type")
+	switch blockType {
+	case "tool_use", "server_tool_use", "toolCall":
+		id := mapStringField(block, "id")
+		if id == "" {
+			return recordToolCallEntry{}, false
+		}
+		turnID, parentID := recordToolScope(record, block)
+		return recordToolCallEntry{
+			callID:          id,
+			turnID:          turnID,
+			parentToolUseID: parentID,
+			isResult:        false,
+		}, true
+	case "tool_result":
+		id := mapStringField(block, "tool_use_id")
+		if id == "" {
+			id = mapStringField(block, "id")
+		}
+		if id == "" {
+			return recordToolCallEntry{}, false
+		}
+		turnID, parentID := recordToolScope(record, block)
+		return recordToolCallEntry{
+			callID:          id,
+			turnID:          turnID,
+			parentToolUseID: parentID,
+			isResult:        true,
+		}, true
+	default:
+		if len(blockType) > len("_tool_result") && blockType[len(blockType)-len("_tool_result"):] == "_tool_result" {
+			id := mapStringField(block, "tool_use_id")
+			if id == "" {
+				id = mapStringField(block, "id")
+			}
+			if id == "" {
+				return recordToolCallEntry{}, false
+			}
+			turnID, parentID := recordToolScope(record, block)
+			return recordToolCallEntry{
+				callID:          id,
+				turnID:          turnID,
+				parentToolUseID: parentID,
+				isResult:        true,
+			}, true
+		}
+		return recordToolCallEntry{}, false
+	}
+}
+
+func shallowCopyMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func copyPlannerContinuationNative(src map[string]any, calls []any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		switch k {
+		case "content", "text", "thinking", "summary", "reasoning", "tool_calls":
+			continue
+		default:
+			dst[k] = v
+		}
+	}
+	dst["tool_calls"] = calls
+	return dst
+}
+
+func compoundRecordModels(
+	record roomagent.RuntimeHistoryRecord,
+	st *activityCorrelationState,
+) ([]httpapi.MessageActivityRecord, bool) {
+	native := record.NativeRecord
+	if native == nil {
+		return nil, false
+	}
+	// Format A: Antigravity PLANNER_RESPONSE with tool_calls array.
+	if mapStringField(native, "type") == "PLANNER_RESPONSE" {
+		toolCalls, ok := native["tool_calls"].([]any)
+		if !ok || len(toolCalls) == 0 {
+			return nil, false
+		}
+		type plannerChunk struct {
+			calls        []any
+			correlations []httpapi.MessageActivityCallActivityId
+			firstCallID  string
+		}
+		var chunks []plannerChunk
+		cur := plannerChunk{}
+		for _, item := range toolCalls {
+			call, _ := item.(map[string]any)
+			var corr *httpapi.MessageActivityCallActivityId
+			callID := ""
+			if call != nil {
+				callID = mapStringField(call, "id")
+				if callID != "" {
+					turnID, parentID := recordToolScope(record, call)
+					if actID := st.resolve(recordToolCallEntry{
+						callID:          callID,
+						turnID:          turnID,
+						parentToolUseID: parentID,
+						isResult:        false,
+					}); actID != "" {
+						c := httpapi.MessageActivityCallActivityId{CallId: callID, ActivityId: actID}
+						corr = &c
+					}
 				}
-				actID = matches[index]
 			}
-		} else {
-			index := callOccurrence[entry.callID]
-			callOccurrence[entry.callID] = index + 1
-			if index >= len(matches) {
-				index = len(matches) - 1
+			// P1-2: Keep native blocks and call_activity_ids chunked together <= 256.
+			if corr != nil && len(cur.correlations) >= maxMessageActivityCallActivityIDs {
+				chunks = append(chunks, cur)
+				cur = plannerChunk{}
 			}
-			actID = matches[index]
-			activeCallActivity[entry.callID] = actID
+			if cur.firstCallID == "" && callID != "" {
+				cur.firstCallID = callID
+			}
+			cur.calls = append(cur.calls, item)
+			if corr != nil {
+				cur.correlations = append(cur.correlations, *corr)
+			}
 		}
-		if len(correlations) < maxMessageActivityCallActivityIDs {
-			correlations = append(correlations, httpapi.MessageActivityCallActivityId{
-				CallId:     entry.callID,
-				ActivityId: actID,
-			})
+		if len(cur.calls) > 0 {
+			chunks = append(chunks, cur)
+		}
+		if len(chunks) <= 1 {
+			var corrs []httpapi.MessageActivityCallActivityId
+			if len(chunks) == 1 {
+				corrs = chunks[0].correlations
+			}
+			scalar := ""
+			if len(corrs) == 1 && record.ToolCallID == corrs[0].CallId {
+				scalar = corrs[0].ActivityId
+			}
+			return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, scalar, corrs)}, true
+		}
+		out := make([]httpapi.MessageActivityRecord, 0, len(chunks))
+		for idx, ch := range chunks {
+			chunkRec := record
+			if idx == 0 {
+				nativeCopy := shallowCopyMap(native)
+				nativeCopy["tool_calls"] = ch.calls
+				chunkRec.NativeRecord = nativeCopy
+			} else {
+				chunkRec.NativeRecord = copyPlannerContinuationNative(native, ch.calls)
+				chunkRec.RedactedFields = nil
+			}
+			chunkRec.ToolCallID = ch.firstCallID
+			scalar := ""
+			if len(ch.correlations) == 1 && chunkRec.ToolCallID == ch.correlations[0].CallId {
+				scalar = ch.correlations[0].ActivityId
+			}
+			out = append(out, messageActivityRecordModel(chunkRec, scalar, ch.correlations))
+		}
+		return out, true
+	}
+
+	// Format B: Claude / Pi message.content blocks array.
+	message, ok := native["message"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	content, ok := message["content"].([]any)
+	if !ok || len(content) == 0 {
+		return nil, false
+	}
+	hasToolBlock := false
+	for _, item := range content {
+		block, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, isTool := toolCallEntryFromContentBlock(record, block); isTool {
+			hasToolBlock = true
+			break
 		}
 	}
-	if len(correlations) == 0 {
-		return "", nil
+	if !hasToolBlock {
+		return nil, false
 	}
-	if compound {
-		if len(correlations) == 1 && record.ToolCallID == correlations[0].CallId {
-			return correlations[0].ActivityId, correlations
+
+	type contentChunk struct {
+		blocks       []any
+		correlations []httpapi.MessageActivityCallActivityId
+		firstCallID  string
+	}
+	var chunks []contentChunk
+	cur := contentChunk{}
+	for _, item := range content {
+		block, _ := item.(map[string]any)
+		var corr *httpapi.MessageActivityCallActivityId
+		callID := ""
+		if block != nil {
+			if entry, isTool := toolCallEntryFromContentBlock(record, block); isTool {
+				callID = entry.callID
+				if actID := st.resolve(entry); actID != "" {
+					c := httpapi.MessageActivityCallActivityId{CallId: entry.callID, ActivityId: actID}
+					corr = &c
+				}
+			}
 		}
-		return "", correlations
+		if corr != nil && len(cur.correlations) >= maxMessageActivityCallActivityIDs {
+			chunks = append(chunks, cur)
+			cur = contentChunk{}
+		}
+		if cur.firstCallID == "" && callID != "" {
+			cur.firstCallID = callID
+		}
+		cur.blocks = append(cur.blocks, item)
+		if corr != nil {
+			cur.correlations = append(cur.correlations, *corr)
+		}
 	}
-	return correlations[0].ActivityId, nil
+	if len(cur.blocks) > 0 {
+		chunks = append(chunks, cur)
+	}
+	if len(chunks) <= 1 {
+		var corrs []httpapi.MessageActivityCallActivityId
+		if len(chunks) == 1 {
+			corrs = chunks[0].correlations
+		}
+		scalar := ""
+		if len(corrs) == 1 && record.ToolCallID == corrs[0].CallId {
+			scalar = corrs[0].ActivityId
+		}
+		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, scalar, corrs)}, true
+	}
+	out := make([]httpapi.MessageActivityRecord, 0, len(chunks))
+	for idx, ch := range chunks {
+		chunkRec := record
+		msgCopy := shallowCopyMap(message)
+		msgCopy["content"] = ch.blocks
+		nativeCopy := shallowCopyMap(native)
+		nativeCopy["message"] = msgCopy
+		chunkRec.NativeRecord = nativeCopy
+		if idx > 0 {
+			chunkRec.RedactedFields = nil
+		}
+		chunkRec.ToolCallID = ch.firstCallID
+		scalar := ""
+		if len(ch.correlations) == 1 && chunkRec.ToolCallID == ch.correlations[0].CallId {
+			scalar = ch.correlations[0].ActivityId
+		}
+		out = append(out, messageActivityRecordModel(chunkRec, scalar, ch.correlations))
+	}
+	return out, true
+}
+
+func expandRecordModels(
+	record roomagent.RuntimeHistoryRecord,
+	st *activityCorrelationState,
+) []httpapi.MessageActivityRecord {
+	switch record.Category {
+	case "provider_event", "usage", "compaction", "reasoning":
+		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+	}
+	if models, handled := compoundRecordModels(record, st); handled {
+		return models
+	}
+	if record.Category != "tool_call" && record.Category != "tool_result" {
+		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+	}
+	callID := record.ToolCallID
+	if callID == "" && record.NativeRecord != nil {
+		callID = mapStringField(record.NativeRecord, "tool_call_id")
+	}
+	if callID == "" {
+		return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, "", nil)}
+	}
+	turnID, parentID := recordToolScope(record, nil)
+	actID := st.resolve(recordToolCallEntry{
+		callID:          callID,
+		turnID:          turnID,
+		parentToolUseID: parentID,
+		isResult:        record.Category == "tool_result",
+	})
+	return []httpapi.MessageActivityRecord{messageActivityRecordModel(record, actID, nil)}
 }
 
 func messageActivityLogFromIdentity(
@@ -608,12 +917,20 @@ func messageActivityLogFromIdentity(
 		!ambiguousMultiTurnWithoutAuthority {
 		model.Instructions = messageActivityInstructionsModel(*identity.instructions, records)
 	}
-	callOccurrence := map[string]int{}
-	activeCallActivity := map[string]string{}
-	resultOccurrence := map[string]int{}
+	corrState := newActivityCorrelationState(identity.callActivityIDs)
 	for _, record := range records {
-		activityID, callCorrelations := correlatedActivityIDsForRecord(record, identity.callActivityIDs, callOccurrence, activeCallActivity, resultOccurrence)
-		model.Records = append(model.Records, messageActivityRecordModel(record, activityID, callCorrelations))
+		expanded := expandRecordModels(record, corrState)
+		remaining := messageActivityRecordLimit - len(model.Records)
+		if remaining <= 0 {
+			model.Truncated = true
+			break
+		}
+		if len(expanded) > remaining {
+			model.Records = append(model.Records, expanded[:remaining]...)
+			model.Truncated = true
+			break
+		}
+		model.Records = append(model.Records, expanded...)
 	}
 	return model
 }
