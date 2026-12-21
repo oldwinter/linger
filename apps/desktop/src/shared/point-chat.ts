@@ -583,6 +583,7 @@ export interface PointChatCardState {
   readonly includeScreenshot: boolean;
   readonly includeSurrounding: boolean;
   readonly agents: readonly PointChatAgentOption[];
+  readonly agentsLoaded?: boolean;
   readonly selectedAgentActorId: string;
   readonly sideChatId: string | null;
   readonly sideChatAgentActorId?: string | null;

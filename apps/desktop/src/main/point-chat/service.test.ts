@@ -1431,4 +1431,209 @@ describe("PointChatService", () => {
     ).toBe(false);
     expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
   });
+
+  it("Round 5 P1-7: hard-aborts turn when pre-upload resolveAgents rejects or resolveConfig throws NOT_CONNECTED, while pure upload HTTP 500 still degrades softly", async () => {
+    let airgap = true;
+    let throwConfigNext = false;
+    let uploadHttpStatus = 201;
+    const postUrls: string[] = [];
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if ((init?.method ?? "GET") === "POST") postUrls.push(url);
+        if (url.endsWith("/another-me")) {
+          return jsonResponse({
+            agent_actor_id: "actor_a",
+            room_id: "room_am",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          return jsonResponse({
+            items: [
+              {
+                actor: { id: "actor_a", display_name: "Agent A" },
+                runtime: {
+                  model: "qwen3-8b",
+                  placement: { runtime_type: "pi", computer_id: "comp_1" },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [{ computer_id: "comp_1", status: "online", runtimes: [] }],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                used_by: [{ agent_id: "actor_a", name: "Agent A" }],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_r5" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse(
+            uploadHttpStatus === 201 ? { id: "upl_r5" } : { error: "boom" },
+            uploadHttpStatus,
+          );
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_r5" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => {
+        if (throwConfigNext) {
+          throwConfigNext = false;
+          throw new Error("config read failed once");
+        }
+        return {
+          serverUrl: "http://127.0.0.1:4100",
+          tenantId: "t_r5",
+        };
+      },
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => airgap,
+      fetcher,
+    });
+
+    const sampleAttachment = {
+      bytes: new Uint8Array([1, 2, 3, 4, 5, 6]),
+      filename: "cap.png",
+      mediaType: "image/png" as const,
+    };
+
+    // 1. Pre-upload resolveAgents single rejection MUST hard-abort startSideChatTurn & sendFollowUpTurn (0 /messages POSTs!)
+    const origResolveAgents = service.resolveAgents.bind(service);
+    let rejectResolveAgentsOnce = false;
+    vi.spyOn(service, "resolveAgents").mockImplementation(async (opts) => {
+      if (rejectResolveAgentsOnce) {
+        rejectResolveAgentsOnce = false;
+        throw new Error("transient catalog reject before upload");
+      }
+      return origResolveAgents(opts);
+    });
+
+    postUrls.length = 0;
+    const startRejectRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Start with pre-upload resolveAgents reject",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          rejectResolveAgentsOnce = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(startRejectRes).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const followRejectRes = await service.sendFollowUpTurn({
+      sideChatId: "sc_r5",
+      actorId: "actor_a",
+      prompt: "Follow-up with pre-upload resolveAgents reject",
+      attachment: sampleAttachment,
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          rejectResolveAgentsOnce = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(followRejectRes).toMatchObject({
+      ok: false,
+      code: "AIRGAP_CLOUD_BLOCKED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 2. Pre-upload resolveConfig single throw (NOT_CONNECTED) MUST hard-abort BOTH startSideChatTurn & sendFollowUpTurn!
+    postUrls.length = 0;
+    const startConfigThrowRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Start with config throw before upload",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          throwConfigNext = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(startConfigThrowRes).toMatchObject({
+      ok: false,
+      code: "NOT_CONNECTED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    postUrls.length = 0;
+    const followConfigThrowRes = await service.sendFollowUpTurn({
+      sideChatId: "sc_r5",
+      actorId: "actor_a",
+      prompt: "Follow-up with config throw before upload",
+      attachment: sampleAttachment,
+      beforeStep: (step) => {
+        if (step === "upload_attachment") {
+          throwConfigNext = true;
+        }
+        return { allow: true };
+      },
+    });
+    expect(followConfigThrowRes).toMatchObject({
+      ok: false,
+      code: "NOT_CONNECTED",
+    });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+
+    // 3. Contrast: after all prechecks pass, a pure HTTP 500 attachment upload error still degrades softly to /messages
+    airgap = false;
+    uploadHttpStatus = 500;
+    postUrls.length = 0;
+    const softDegradeRes = await service.startSideChatTurn({
+      actorId: "actor_a",
+      prompt: "Pure upload 500 degrades softly",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: sampleAttachment,
+    });
+    expect(softDegradeRes).toMatchObject({ ok: true, sideChatId: "sc_r5" });
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(true);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(true);
+  });
 });

@@ -103,7 +103,6 @@ const MAX_HOVER_CACHE = 16;
 const DEFAULT_RESIZE_PERSIST_DEBOUNCE_MS = 250;
 const DICTATION_STARTING_GUARD_MS = 4_000;
 const DEFAULT_BLUR_PROBE_TIMEOUT_MS = 120;
-const PROGRAMMATIC_RESIZE_MATCH_WINDOW_MS = 400;
 
 export interface PointChatClipboardWriter {
   writeText(text: string): void | Promise<void>;
@@ -191,7 +190,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #programmaticOuterSize: {
     readonly width: number;
     readonly height: number;
-    readonly expiresAtMs: number;
   } | null = null;
   #resizePersistTimer: ReturnType<typeof setTimeout> | undefined;
   #pendingCardResize: PointChatCardSize | null = null;
@@ -220,6 +218,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #connected = false;
   #signedIn = false;
   #agents: readonly PointChatAgentOption[] = [];
+  #agentsLoaded = false;
   #selectedAgentActorId = DEFAULT_POINT_CHAT_SETTINGS.defaultAgentActorId;
   #includeScreenshot = DEFAULT_POINT_CHAT_SETTINGS.includeScreenshot;
   #includeSurrounding = DEFAULT_POINT_CHAT_SETTINGS.includeSurroundingContext;
@@ -249,6 +248,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
   readonly #localCapturePreviews: LocalCapturePreview[] = [];
   #messages: readonly PointChatTurnMessage[] = [];
   #activeRun: PointChatActiveRunInfo | null = null;
+  #watchSnapshotSeq = 0;
+  #lastWatchActiveRun: PointChatActiveRunInfo | null = null;
   #error: { readonly code: string; readonly message: string } | null = null;
   #watchAbort: AbortController | undefined;
   #shortcutRegistered = false;
@@ -299,6 +300,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#includeScreenshot = saved.includeScreenshot;
     this.#includeSurrounding = saved.includeSurroundingContext;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#agentsLoaded = false;
     this.#cardPinned = saved.autoPin;
 
     this.#service =
@@ -412,7 +414,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#service?.invalidateCache();
         if (this.#stage !== "idle") void this.#refreshAgents(true);
       }),
-      ctx.bus.on("server.changed", () => this.#service?.invalidateCache()),
+      ctx.bus.on("server.changed", () => {
+        this.#agentsLoaded = false;
+        this.#service?.invalidateCache();
+      }),
       ctx.bus.on("quick-panel.shown", () => {
         if (this.#stage === "picking") this.cancelSession();
       }),
@@ -574,6 +579,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#sessionScreenshotOverridden = false;
     this.#sessionSurroundingOverridden = false;
     this.#selectedAgentActorId = saved.defaultAgentActorId;
+    this.#agentsLoaded = false;
     this.#cardPinned = saved.autoPin;
     this.#manuallyPinned = false;
     this.#resetTransientSessionState("picking");
@@ -652,6 +658,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       includeSurrounding: this.#includeSurrounding,
       pendingScreenshot: this.#pendingScreenshot,
       agents: this.#agents,
+      agentsLoaded: this.#agentsLoaded,
       selectedAgentActorId: this.#selectedAgentActorId,
       sideChatId: this.#sideChatId,
       sideChatAgentActorId: this.#sideChatAgentActorId,
@@ -696,9 +703,13 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#pendingRunSinceMs = null;
     this.#pendingRunMinAgentMsgs = 0;
     this.#dictationArmedUntil = 0;
+    if (stage === "idle") {
+      this.#agentsLoaded = false;
+    }
     this.#localCapturePreviews.length = 0;
     this.#messages = [];
     this.#activeRun = null;
+    this.#lastWatchActiveRun = null;
     this.#error = null;
   }
 
@@ -1746,17 +1757,12 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#programmaticOuterSize = {
       width: bounds.width,
       height: bounds.height,
-      expiresAtMs: this.#now() + PROGRAMMATIC_RESIZE_MATCH_WINDOW_MS,
     };
   }
 
   #matchesProgrammaticOuterSize(outer: PointChatBounds): boolean {
     const expected = this.#programmaticOuterSize;
     if (!expected) return false;
-    if (this.#now() > expected.expiresAtMs) {
-      this.#programmaticOuterSize = null;
-      return false;
-    }
     return (
       Math.abs(outer.width - expected.width) <= 2 &&
       Math.abs(outer.height - expected.height) <= 2
@@ -2356,6 +2362,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#connected = resolved.connected;
     this.#signedIn = resolved.signedIn;
     this.#agents = resolved.agents;
+    this.#agentsLoaded = resolved.connected && resolved.signedIn;
     if (resolved.error && !this.#error) {
       this.#error = resolved.error;
     } else if (!resolved.error && this.#error?.code === "AGENTS_LOAD_FAILED") {
@@ -2392,6 +2399,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#sideChatReasoningEffort = null;
     this.#messages = [];
     this.#activeRun = null;
+    this.#lastWatchActiveRun = null;
     this.#pendingRunSinceMs = null;
     this.#pendingRunMinAgentMsgs = 0;
     this.#localCapturePreviews.length = 0;
@@ -2665,6 +2673,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const prev = {
       stage: this.#stage,
       messages: this.#messages,
+      activeRun: this.#activeRun,
       pendingTurnCapture: this.#pendingTurnCapture,
       pendingRunSinceMs: this.#pendingRunSinceMs,
       pendingRunMinAgentMsgs: this.#pendingRunMinAgentMsgs,
@@ -2676,6 +2685,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
       sideChatReasoningEffort: this.#sideChatReasoningEffort,
       localCapturePreviews: [...this.#localCapturePreviews],
     };
+    const watchSeqAtSubmit = this.#watchSnapshotSeq;
+    const optimisticLocalId = `local-${this.#uuid()}`;
 
     if (explicitTargetId) {
       this.#selectedAgentActorId = effectiveActorId;
@@ -2730,30 +2741,60 @@ export class PointChatController implements Module, PointChatDesktopHost {
         this.#parentRoomId = prev.parentRoomId;
         this.#sideChatAgentActorId = prev.sideChatAgentActorId;
         this.#sideChatReasoningEffort = prev.sideChatReasoningEffort;
-        this.#localCapturePreviews.length = 0;
-        this.#localCapturePreviews.push(...prev.localCapturePreviews);
-        this.#scrubHistoricalPreviewsForCurrentPrivacy();
-        this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
-          prev.messages,
-        );
         this.#pendingTurnCapture = prev.pendingTurnCapture;
-        this.#pendingRunSinceMs = prev.pendingRunSinceMs;
-        this.#pendingRunMinAgentMsgs = prev.pendingRunMinAgentMsgs;
-        this.#activeRun = null;
-        if (wasComposer) {
-          this.#stage = "composer";
-          this.#withSuppressedResizePersist(() => {
-            this.#configureCardWindowResizability("composer");
-            this.#applyCardMorph(
-              "composer",
-              saved.compactMode
-                ? POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT
-                : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
-              POINT_CHAT_CARD_COMPACT_WIDTH,
-            );
-          });
-        } else if (switchingExistingSideChat && prev.sideChatId) {
-          this.#startWatching(prev.sideChatId, gen);
+
+        if (willStartNewSideChat) {
+          // Session switch / new Side Chat failed: restore full prior session
+          // history, capture previews, and prior activeRun intact.
+          this.#localCapturePreviews.length = 0;
+          this.#localCapturePreviews.push(...prev.localCapturePreviews);
+          this.#scrubHistoricalPreviewsForCurrentPrivacy();
+          this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
+            prev.messages,
+          );
+          this.#pendingRunSinceMs = prev.pendingRunSinceMs;
+          this.#pendingRunMinAgentMsgs = prev.pendingRunMinAgentMsgs;
+          this.#activeRun = prev.activeRun;
+          if (wasComposer) {
+            this.#stage = "composer";
+            this.#withSuppressedResizePersist(() => {
+              this.#configureCardWindowResizability("composer");
+              this.#applyCardMorph(
+                "composer",
+                saved.compactMode
+                  ? POINT_CHAT_CARD_COMPACT_BAR_DEFAULT_HEIGHT
+                  : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+                POINT_CHAT_CARD_COMPACT_WIDTH,
+              );
+            });
+          } else if (switchingExistingSideChat && prev.sideChatId) {
+            this.#startWatching(prev.sideChatId, gen);
+          }
+        } else {
+          // Same-session follow-up failed: never overwrite newer watch messages
+          // with stale prev.messages. Remove only this failed optimistic entry
+          // and its temporary preview, and keep live watch messages + activeRun.
+          const previewIdx = this.#localCapturePreviews.findIndex(
+            (p) => p.localId === optimisticLocalId,
+          );
+          if (previewIdx >= 0) {
+            this.#localCapturePreviews.splice(previewIdx, 1);
+          }
+          this.#scrubHistoricalPreviewsForCurrentPrivacy();
+          this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
+            this.#messages.filter((m) => m.id !== optimisticLocalId),
+          );
+          if (this.#watchSnapshotSeq !== watchSeqAtSubmit) {
+            this.#activeRun = this.#lastWatchActiveRun;
+            this.#pendingRunSinceMs = null;
+            this.#pendingRunMinAgentMsgs = this.#messages.filter(
+              (m) => m.role === "agent",
+            ).length;
+          } else {
+            this.#activeRun = prev.activeRun;
+            this.#pendingRunSinceMs = prev.pendingRunSinceMs;
+            this.#pendingRunMinAgentMsgs = prev.pendingRunMinAgentMsgs;
+          }
         }
         this.#error = { code, message };
         this.#pushCardState();
@@ -2818,7 +2859,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
         ? 0
         : prev.messages.filter((m) => m.role === "agent").length;
       this.#activeRun = ch.createPendingSubmitRun();
-      const optimisticLocalId = `local-${this.#uuid()}`;
       if (switchingExistingSideChat) {
         this.#localCapturePreviews.length = 0;
       }
@@ -2889,6 +2929,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           this.#sideChatAgentActorId = lockedActorId;
           this.#selectedAgentActorId = lockedActorId;
           this.#sideChatReasoningEffort = effectiveReasoningEffort;
+          this.#lastWatchActiveRun = null;
           this.#pendingTurnCapture = false;
           this.#bindPreviewServerMessageId(optimisticLocalId, res.messageId);
           this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
@@ -3173,6 +3214,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     ) {
       return;
     }
+    this.#watchSnapshotSeq += 1;
+    this.#lastWatchActiveRun = snapshot.activeRun;
     if (snapshot.messages.length > 0) {
       this.#messages = this.#sanitizeTurnMessagesForCurrentPrivacy(
         ch.enrichMessagesWithLocalPreviews(
@@ -3218,6 +3261,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #destroyCardWindow(): void {
     const win = this.#cardWindow;
     this.#cardWindow = undefined;
+    this.#programmaticOuterSize = null;
     if (win && !win.isDestroyed()) win.destroy();
   }
 

@@ -2383,5 +2383,62 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(
       (document.getElementById("btn-send") as HTMLButtonElement).disabled,
     ).toBe(true);
+
+    // Round 5 New P2: distinguish loading (agentsLoaded=false) vs loaded empty catalog (agentsLoaded=true, agents=[])
+    input.value = "Check empty loaded catalog";
+    input.dispatchEvent(new Event("input"));
+
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 8,
+      airgapEnabled: false,
+      agents: [],
+      agentsLoaded: false,
+      selectedAgentActorId: "another-me",
+    });
+    // Still loading: must NOT flash unavailable error banner yet
+    expect(document.getElementById("guard-banner")?.hidden).toBe(true);
+
+    // Once loaded with agents = [] (another-me missing), MUST show unavailable (never privacyCloud!) & disable send
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 8,
+      airgapEnabled: false,
+      agents: [],
+      agentsLoaded: true,
+      selectedAgentActorId: "another-me",
+    });
+    expect(document.getElementById("chat-agent-name")?.textContent).toBe(
+      "\u76ee\u6807 Agent \u4e0d\u53ef\u7528",
+    );
+    expect(document.getElementById("chat-privacy-badge")?.dataset.tone).toBe(
+      "danger",
+    );
+    expect(document.getElementById("chat-privacy-badge")?.textContent).toBe(
+      "\u76ee\u6807 Agent \u4e0d\u53ef\u7528",
+    );
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+    expect(document.getElementById("guard-banner")?.textContent).toBe(
+      "\u76ee\u6807 Agent \u4e0d\u53ef\u7528",
+    );
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Same for a deleted explicit actor ID when agentsLoaded=true and agents=[]
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 8,
+      airgapEnabled: false,
+      agents: [],
+      agentsLoaded: true,
+      selectedAgentActorId: "actor-deleted",
+    });
+    expect(document.getElementById("chat-privacy-badge")?.dataset.tone).toBe(
+      "danger",
+    );
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });

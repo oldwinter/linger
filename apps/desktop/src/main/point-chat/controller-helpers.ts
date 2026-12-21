@@ -1768,6 +1768,7 @@ export function buildPointChatCardState(params: {
   readonly includeSurrounding: boolean;
   readonly pendingScreenshot: CroppedScreenshot | null;
   readonly agents: readonly PointChatAgentOption[];
+  readonly agentsLoaded?: boolean;
   readonly selectedAgentActorId: string;
   readonly sideChatId: string | null;
   readonly sideChatAgentActorId?: string | null;
@@ -1824,6 +1825,9 @@ export function buildPointChatCardState(params: {
         : params.includeScreenshot,
     includeSurrounding: params.includeSurrounding,
     agents: params.agents,
+    ...(params.agentsLoaded !== undefined
+      ? { agentsLoaded: params.agentsLoaded }
+      : {}),
     selectedAgentActorId: params.selectedAgentActorId,
     sideChatId: params.sideChatId,
     ...(params.sideChatAgentActorId !== undefined

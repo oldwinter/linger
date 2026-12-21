@@ -4032,6 +4032,135 @@ describe("PointChatController Phase 1 & 2 interactive runtime behaviors", () => 
       height: 360,
     });
 
+    // ── Round 5 P2-13: 401ms+ delayed async resize from programmatic move-clamp MUST NOT overwrite saved size ──
+    controller.updateSettings({
+      rememberWindowSize: true,
+      cardSize: { width: 524, height: 410 },
+    });
+    origGetDisplayNearest.mockReturnValue(smallDisplay as never);
+    amCard.bounds = { x: 0, y: 0, width: 556, height: 442 };
+    amCard.emit("move");
+    expect(amCard.bounds.width).toBe(480);
+    expect(amCard.bounds.height).toBe(360);
+    // Advance clock past the former 400ms TTL (401ms and 2000ms) -> still matches programmatic outer bounds!
+    nowMs += 401;
+    amCard.emit("resize");
+    nowMs += 2000;
+    amCard.emit("resize");
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 524,
+      height: 410,
+    });
+    // Real user drag to a distinct size persists immediately
+    origGetDisplayNearest.mockReturnValue({
+      id: 1,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      workArea: { x: 0, y: 0, width: 1440, height: 900 },
+      scaleFactor: 1,
+    } as never);
+    amCard.bounds = { x: 80, y: 80, width: 510, height: 370 };
+    amCard.emit("resize");
+    expect(config.get().pointChat?.cardSize).toEqual({
+      width: 478,
+      height: 338,
+    });
+
+    // ── Round 5 P1-6 Repro 1: Failed effort switch while run_live is active MUST restore run_live & history ──
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "m-am-1",
+          role: "human",
+          body: "First turn via another-me",
+          createdAt: "2026-12-21T00:00:00Z",
+        },
+      ],
+      activeRun: {
+        runId: "run_live",
+        status: "running",
+        activityKind: "thinking",
+        activityLabel: "Thinking…",
+      },
+      error: null,
+    });
+    expect(controller.getCardState().activeRun?.runId).toBe("run_live");
+    startSideChatTurn.mockResolvedValueOnce({
+      ok: false,
+      code: "SIDE_CHAT_CREATE_FAILED",
+      error: "Failed to switch effort",
+    });
+    const switchFailRes = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.cardSubmit,
+    )!(amEv, {
+      prompt: "Switch effort during live run",
+      reasoningEffort: "high",
+    });
+    expect(switchFailRes).toMatchObject({ ok: false });
+    expect(controller.getCardState().sideChatId).toBe("sc-am-lock");
+    expect(controller.getCardState().activeRun?.runId).toBe("run_live");
+    expect(controller.getCardState().messages).toHaveLength(1);
+
+    // ── Round 5 P1-6 Repro 2: Same-session follow-up receives watch answer mid-flight then fails AUTH_FAILED ──
+    const followGate: {
+      resolve?: (res: { ok: false; code: string; error: string }) => void;
+    } = {};
+    sendFollowUpTurn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          followGate.resolve = resolve;
+        }),
+    );
+    const followPromise = mockState.ipcHandlers.get(POINT_CHAT_IPC.cardSubmit)!(
+      amEv,
+      { prompt: "Follow-up that will fail auth" },
+    );
+    await Promise.resolve();
+    // Mid-flight, watch delivers Turn 1's final agent reply and clears activeRun!
+    watchHolder.cb?.({
+      messages: [
+        {
+          id: "m-am-1",
+          role: "human",
+          body: "First turn via another-me",
+          createdAt: "2026-12-21T00:00:00Z",
+        },
+        {
+          id: "m-am-reply-final",
+          role: "agent",
+          body: "Final answer from Turn 1",
+          createdAt: "2026-12-21T00:00:05Z",
+        },
+      ],
+      activeRun: null,
+      error: null,
+    });
+    followGate.resolve?.({
+      ok: false,
+      code: "AUTH_FAILED",
+      error: "Could not read credentials.",
+    });
+    const followFailRes = await followPromise;
+    expect(followFailRes).toMatchObject({ ok: false });
+    const afterFollowRollback = controller.getCardState();
+    // Newly arrived Turn 1 final answer MUST be preserved (NOT overwritten by stale prev.messages!)
+    expect(afterFollowRollback.messages).toHaveLength(2);
+    expect(afterFollowRollback.messages[1]?.id).toBe("m-am-reply-final");
+    expect(afterFollowRollback.messages[1]?.body).toBe(
+      "Final answer from Turn 1",
+    );
+    expect(
+      afterFollowRollback.messages.some((m) => m.id.startsWith("local-")),
+    ).toBe(false);
+    expect(afterFollowRollback.activeRun).toBeNull();
+
+    // ── Round 5 New P2: Signed-in empty agents catalog emits agentsLoaded: true with agents: [] ──
+    agentsList = [];
+    bus.emit("airgap.changed");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.getCardState().agentsLoaded).toBe(true);
+    expect(controller.getCardState().agents).toEqual([]);
+
     await host.stop("quit");
   });
 });

@@ -649,20 +649,59 @@ export class PointChatService {
         },
   ): Promise<
     | { readonly ok: true; readonly uploadId: string }
-    | { readonly ok: false; readonly code: string; readonly error: string }
+    | {
+        readonly ok: false;
+        readonly code: string;
+        readonly error: string;
+        readonly abortTurn?: boolean;
+      }
   > {
+    // Phase 1: Pre-upload auth, config, Air-Gap, catalog, and privacy gates.
+    // Any failure or thrown error here MUST hard-abort the turn (never degrade
+    // to skipping the attachment and continuing to POST /messages).
+    let auth: ResolvedAuth;
     try {
       const authResult = await this.#resolveAuth();
       if (!authResult.ok) {
-        return { ok: false, code: authResult.code, error: authResult.message };
+        return {
+          ok: false,
+          code: authResult.code,
+          error: authResult.message,
+          abortTurn: true,
+        };
       }
-      const { auth } = authResult;
+      auth = authResult.auth;
       if (beforeUpload) {
         const verdict = await beforeUpload();
         if (!verdict.allow) {
-          return { ok: false, code: verdict.code, error: verdict.error };
+          return {
+            ok: false,
+            code: verdict.code,
+            error: verdict.error,
+            abortTurn: true,
+          };
         }
       }
+    } catch (error) {
+      this.#options.log?.warn("point_chat.attachment_precheck_threw", {
+        sideChatId,
+        error: String(error),
+      });
+      const airgapOn = this.#isAirgapEnabled();
+      return {
+        ok: false,
+        code: airgapOn ? "AIRGAP_CLOUD_BLOCKED" : "UPLOAD_PRECHECK_FAILED",
+        error: airgapOn
+          ? "Air-Gapped Mode could not verify local model availability."
+          : "Pre-upload verification failed.",
+        abortTurn: true,
+      };
+    }
+
+    // Phase 2: All pre-upload security/auth checks passed. Pure attachment
+    // upload transport/HTTP errors (other than 401 session expiry or Air-Gap
+    // remote-server blocks) may degrade softly to text-only delivery.
+    try {
       const formData = new FormData();
       formData.set("filename", attachment.filename);
       formData.set("media_type", attachment.mediaType);
@@ -688,6 +727,7 @@ export class PointChatService {
           ok: false,
           code: "SESSION_EXPIRED",
           error: "Your LingerX session expired. Sign in again.",
+          abortTurn: true,
         };
       }
       if (!res.ok) {
@@ -695,6 +735,7 @@ export class PointChatService {
           ok: false,
           code: "ATTACHMENT_UPLOAD_FAILED",
           error: `Screenshot upload failed (${res.status}).`,
+          abortTurn: false,
         };
       }
       const uploaded = (await res.json()) as Partial<MessageAttachmentUpload>;
@@ -703,6 +744,7 @@ export class PointChatService {
           ok: false,
           code: "ATTACHMENT_UPLOAD_INVALID",
           error: "Screenshot upload response lacked an upload ID.",
+          abortTurn: false,
         };
       }
       return { ok: true, uploadId: uploaded.id };
@@ -711,10 +753,19 @@ export class PointChatService {
         sideChatId,
         error: String(error),
       });
+      if (this.#isAirgapEnabled() && !isAirgapPermittedUrl(auth.serverUrl)) {
+        return {
+          ok: false,
+          code: "AIRGAP_REMOTE_SERVER",
+          error: "Air-Gapped Mode blocks remote servers.",
+          abortTurn: true,
+        };
+      }
       return {
         ok: false,
         code: "ATTACHMENT_UPLOAD_FAILED",
         error: "Screenshot upload failed.",
+        abortTurn: false,
       };
     }
   }
@@ -909,14 +960,7 @@ export class PointChatService {
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
-        } else if (
-          uploaded.code === "PRIVACY_EXCLUSION_BLOCKED" ||
-          uploaded.code === "AIRGAP_CLOUD_BLOCKED" ||
-          uploaded.code === "SESSION_CANCELLED" ||
-          uploaded.code === "NOT_SIGNED_IN" ||
-          uploaded.code === "SESSION_EXPIRED" ||
-          uploaded.code === "AUTH_FAILED"
-        ) {
+        } else if (uploaded.abortTurn) {
           return {
             ok: false,
             sideChatId: created.id,
@@ -1104,14 +1148,7 @@ export class PointChatService {
         if (uploaded.ok) {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
-        } else if (
-          uploaded.code === "PRIVACY_EXCLUSION_BLOCKED" ||
-          uploaded.code === "AIRGAP_CLOUD_BLOCKED" ||
-          uploaded.code === "SESSION_CANCELLED" ||
-          uploaded.code === "NOT_SIGNED_IN" ||
-          uploaded.code === "SESSION_EXPIRED" ||
-          uploaded.code === "AUTH_FAILED"
-        ) {
+        } else if (uploaded.abortTurn) {
           return { ok: false, code: uploaded.code, error: uploaded.error };
         }
       }

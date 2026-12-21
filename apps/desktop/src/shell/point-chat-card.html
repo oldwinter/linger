@@ -2105,6 +2105,14 @@
         return list.find((a) => a.isLocal && !a.blockedByAirgap) || null;
       };
 
+      const isAgentsCatalogLoaded = () => {
+        if (typeof cardState.agentsLoaded === "boolean") {
+          return cardState.agentsLoaded;
+        }
+        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        return list.length > 0;
+      };
+
       const resolveEffectiveTarget = (overrideTargetId) => {
         const list = Array.isArray(cardState.agents) ? cardState.agents : [];
         const rawOverride =
@@ -2130,8 +2138,13 @@
             ? cardState.selectedAgentActorId.trim()
             : "";
         const fallback = selectedAgent();
+        const catalogLoaded = isAgentsCatalogLoaded();
         const missingSelected = Boolean(
-          selectedId && !fallback && list.length > 0,
+          catalogLoaded &&
+          !fallback &&
+          cardState.connected !== false &&
+          cardState.signedIn !== false &&
+          (selectedId || list.length === 0),
         );
         return {
           agent: fallback,
