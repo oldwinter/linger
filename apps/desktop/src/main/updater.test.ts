@@ -1548,6 +1548,94 @@ describe("UpdaterModule with the Windows setup program", () => {
     await expect(fsPromises.access(staleA)).rejects.toThrow();
     await expect(fsPromises.access(staleB)).rejects.toThrow();
   });
+
+  it("re-verifies canCleanupReplacedBundles mid-tree and before onCleanupReplacedBundlesAllowed, enforces deadline in per-item loop, and never counts ENOENT as removed (P1-3, P2-1, P2-3)", async () => {
+    const feed = release("0.17.0", { target: "win32-x64", file: SETUP });
+    let allowCalls = 0;
+    let flipAfterN = 2;
+    const onAllowed = vi.fn();
+    const nowMs = 1_000;
+    const { updater, downloads } = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      install: { kind: "windows-setup" },
+      spawn: recorder().spawn,
+      now: () => nowMs,
+      canCleanupReplacedBundles: () => {
+        allowCalls += 1;
+        return allowCalls <= flipAfterN;
+      },
+      onCleanupReplacedBundlesAllowed: onAllowed,
+    });
+
+    // 1. P1-3: Replaced bundle with multiple files; permission flips false mid-delete!
+    const oldBundle = path.join(downloads, ".LingerX-old-0.15.0");
+    await fsPromises.mkdir(oldBundle, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(oldBundle, "a.bin"),
+      Buffer.alloc(256, 0x61),
+    );
+    await fsPromises.writeFile(
+      path.join(oldBundle, "b.bin"),
+      Buffer.alloc(256, 0x62),
+    );
+    await fsPromises.writeFile(
+      path.join(oldBundle, "c.bin"),
+      Buffer.alloc(256, 0x63),
+    );
+
+    // During pruneStaleUpdateDownloads: allowCalls=1 (collect plan -> true),
+    // allowCalls=2 (pre-delete check -> true), allowCalls=3 (mid-tree shouldContinue -> false -> abort!).
+    flipAfterN = 2;
+    const pruneRes = await updater.pruneStaleUpdateDownloads();
+    expect(pruneRes.cleanedItems).toBe(0);
+    expect(pruneRes.skippedActiveItems).toBeGreaterThanOrEqual(1);
+    // Bundle directory and at least one file MUST still exist because mid-tree guard aborted!
+    const remaining = await fsPromises.readdir(oldBundle);
+    expect(remaining.length).toBeGreaterThanOrEqual(2);
+
+    // 2. P1-3: Automatic cleanup (via requestDeferredCleanup) MUST re-check
+    //    canCleanupReplacedBundles before deleting and before invoking onCleanupReplacedBundlesAllowed!
+    allowCalls = 0;
+    // Allow initial requestDeferredCleanup() entry guard + directory enumeration check,
+    // then flip false right before deleting leftover and before onAllowed callback!
+    flipAfterN = 2;
+    updater.requestDeferredCleanup();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(onAllowed).not.toHaveBeenCalled();
+    await expect(fsPromises.access(oldBundle)).resolves.toBeUndefined();
+
+    // 3. P2-3: Per-item inspection loop MUST honor budget.deadlineMs after directory enumeration.
+    await fsPromises.writeFile(
+      path.join(downloads, "expired-1.bin"),
+      Buffer.alloc(128, 0x70),
+    );
+    await fsPromises.writeFile(
+      path.join(downloads, "expired-2.bin"),
+      Buffer.alloc(128, 0x71),
+    );
+    const expiredDeadlineBudget = {
+      remainingEntries: 100,
+      deadlineMs: nowMs - 1, // already past deadline!
+      truncated: false,
+    };
+    const deadlineInspect = await updater.inspectStaleUpdateDownloads(
+      expiredDeadlineBudget,
+    );
+    expect(deadlineInspect.truncated).toBe(true);
+    expect(expiredDeadlineBudget.truncated).toBe(true);
+
+    // 4. P2-1: Concurrent ENOENT during pruneStaleUpdateDownloads never counts as removed.
+    const racingFile = path.join(downloads, "vanish-race.bin");
+    await fsPromises.writeFile(racingFile, Buffer.alloc(512, 0x72));
+    await fsPromises.rm(oldBundle, { recursive: true, force: true });
+    await fsPromises.rm(path.join(downloads, "expired-1.bin"), { force: true });
+    await fsPromises.rm(path.join(downloads, "expired-2.bin"), { force: true });
+    await fsPromises.unlink(racingFile);
+    const emptyPrune = await updater.pruneStaleUpdateDownloads();
+    expect(emptyPrune.cleanedItems).toBe(0);
+    expect(emptyPrune.freedBytes).toBe(0);
+  });
 });
 
 describe("UpdaterModule with Windows archive self-update", () => {

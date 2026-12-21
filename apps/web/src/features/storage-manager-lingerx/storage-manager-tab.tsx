@@ -33,6 +33,7 @@ import {
   getDesktopStorageManagerApi,
   isIndeterminatePurgeError,
   isTrashSnapshotConflict,
+  parseTrashPurgeReceipt,
   type AllowedStorageFolderTarget,
   type DesktopStorageSummary,
   type StorageCleanupCategory,
@@ -95,12 +96,11 @@ export function StorageManagerTab({
   const [openingTarget, setOpeningTarget] =
     useState<AllowedStorageFolderTarget | null>(null);
   const [receipt, setReceipt] = useState<CleanupExecutionReceipt | null>(null);
-  // P2-1: Never cache truncated/incomplete Desktop summaries for 30s.
-  const [desktopTruncated, setDesktopTruncated] = useState(false);
 
-  // P2-1 & P2-3: Stable query key + monotonic request epoch and
-  // (instanceId, scanGeneration) watermark so late responses from before a
-  // cleanup or an activeHome switch never overwrite fresher post-cleanup views.
+  // P2-1 & P2-5: Stable query key + monotonic request epoch, (instanceId,
+  // scanGeneration) watermark, and cleanup generation floor so late responses
+  // from before a cleanup (even if a higher-epoch manual refresh raced during
+  // cleanup) or from an old activeHome never overwrite fresher views.
   const forceNextDesktopRefreshRef = useRef(false);
   const desktopEpochRef = useRef(0);
   const latestDesktopWatermarkRef = useRef<{
@@ -108,6 +108,8 @@ export function StorageManagerTab({
     readonly tenantId: string;
     readonly instanceId?: string;
     readonly scanGeneration?: number;
+    readonly cleanupFloorInstanceId?: string;
+    readonly cleanupFloorGeneration?: number;
   }>({ epoch: 0, tenantId });
 
   if (trackedTenantId !== tenantId) {
@@ -115,7 +117,6 @@ export function StorageManagerTab({
     setReceipt(null);
     setSelectedSegmentId(null);
     setActiveSection("overview");
-    setDesktopTruncated(false);
   }
   if (!initialView && trackedDefaultMode !== defaultMode) {
     setTrackedDefaultMode(defaultMode);
@@ -139,29 +140,74 @@ export function StorageManagerTab({
       reqTenantId: string,
     ): boolean => {
       const current = latestDesktopWatermarkRef.current;
+      let nextCleanupFloorInstanceId = current.cleanupFloorInstanceId;
+      let nextCleanupFloorGeneration = current.cleanupFloorGeneration;
+
       if (current.tenantId === reqTenantId) {
-        if (reqEpoch < current.epoch) {
-          return false;
-        }
-        if (
-          reqEpoch === current.epoch &&
+        const hasSameInstance =
           summary.instanceId !== undefined &&
           current.instanceId !== undefined &&
-          summary.instanceId === current.instanceId &&
-          typeof summary.scanGeneration === "number" &&
-          typeof current.scanGeneration === "number" &&
-          summary.scanGeneration < current.scanGeneration
+          summary.instanceId === current.instanceId;
+        const hasGeneration = typeof summary.scanGeneration === "number";
+
+        // P2-5: Enforce cleanup generation floor strictly regardless of epoch.
+        if (
+          summary.instanceId !== undefined &&
+          current.cleanupFloorInstanceId === summary.instanceId &&
+          typeof current.cleanupFloorGeneration === "number" &&
+          hasGeneration &&
+          summary.scanGeneration <= current.cleanupFloorGeneration
         ) {
           return false;
         }
+
+        // P2-5: For the same instanceId, NEVER allow a lower scanGeneration to
+        // overwrite a higher one even when a manual refresh bumped reqEpoch!
+        if (
+          hasSameInstance &&
+          hasGeneration &&
+          typeof current.scanGeneration === "number"
+        ) {
+          if (summary.scanGeneration < current.scanGeneration) {
+            return false;
+          }
+          if (
+            summary.scanGeneration === current.scanGeneration &&
+            reqEpoch < current.epoch
+          ) {
+            return false;
+          }
+        } else if (reqEpoch < current.epoch) {
+          return false;
+        }
+
+        // Clear cleanup floor once a strictly newer generation (or new instance) lands.
+        if (
+          current.cleanupFloorInstanceId !== undefined &&
+          (summary.instanceId !== current.cleanupFloorInstanceId ||
+            (hasGeneration &&
+              typeof current.cleanupFloorGeneration === "number" &&
+              summary.scanGeneration > current.cleanupFloorGeneration))
+        ) {
+          nextCleanupFloorInstanceId = undefined;
+          nextCleanupFloorGeneration = undefined;
+        }
+      } else {
+        nextCleanupFloorInstanceId = undefined;
+        nextCleanupFloorGeneration = undefined;
       }
+
       latestDesktopWatermarkRef.current = {
-        epoch: reqEpoch,
+        epoch: Math.max(
+          reqEpoch,
+          current.tenantId === reqTenantId ? current.epoch : 0,
+        ),
         tenantId: reqTenantId,
         instanceId: summary.instanceId,
         scanGeneration: summary.scanGeneration,
+        cleanupFloorInstanceId: nextCleanupFloorInstanceId,
+        cleanupFloorGeneration: nextCleanupFloorGeneration,
       };
-      setDesktopTruncated(summary.truncated === true);
       return true;
     },
     [],
@@ -196,7 +242,10 @@ export function StorageManagerTab({
       return fetched;
     },
     queryKey: desktopStorageSummaryQueryKey(tenantId),
-    staleTime: desktopTruncated ? 0 : 30_000,
+    // P2-4: Derive staleness directly from the cached query object so truncated
+    // or incomplete scans stay immediately stale even across unmount/remount.
+    staleTime: (query) =>
+      query.state.data?.truncated || query.state.data?.incomplete ? 0 : 30_000,
   });
 
   const handleRetryDesktop = useCallback(() => {
@@ -232,10 +281,35 @@ export function StorageManagerTab({
     async (frozen: FrozenCleanupConfirmation) => {
       if (frozen.items.length === 0) return;
       setCleanupBusy(true);
-      // P2-3: Advance request epoch and cancel in-flight summary scans so a
-      // late pre-cleanup getSummary response can NEVER overwrite post-cleanup UI.
+      // P2-5: Advance request epoch, pin cleanup generation floor for the
+      // active instance, and cancel any in-flight desktop summary scans so
+      // earlier scans (even from a manual refresh during cleanup) can NEVER
+      // overwrite the post-cleanup view.
       desktopEpochRef.current += 1;
       const cleanupEpoch = desktopEpochRef.current;
+      const preCleanupSummary = desktopQuery.data;
+      if (
+        preCleanupSummary?.instanceId !== undefined &&
+        typeof preCleanupSummary.scanGeneration === "number"
+      ) {
+        const prev = latestDesktopWatermarkRef.current;
+        const floorGen =
+          prev.tenantId === tenantId &&
+          prev.cleanupFloorInstanceId === preCleanupSummary.instanceId &&
+          typeof prev.cleanupFloorGeneration === "number"
+            ? Math.max(
+                prev.cleanupFloorGeneration,
+                preCleanupSummary.scanGeneration,
+              )
+            : preCleanupSummary.scanGeneration;
+        latestDesktopWatermarkRef.current = {
+          ...prev,
+          epoch: cleanupEpoch,
+          tenantId,
+          cleanupFloorInstanceId: preCleanupSummary.instanceId,
+          cleanupFloorGeneration: floorGen,
+        };
+      }
       if (resolvedDesktopApi) {
         await queryClient.cancelQueries({
           queryKey: desktopStorageSummaryQueryKey(tenantId),
@@ -369,11 +443,12 @@ export function StorageManagerTab({
           }
         }
 
-        // P0-2: Submit strictly the FROZEN snapshot token & tenantId captured
-        // when the confirmation modal opened — NEVER read live query data here!
+        // P0-2 & P1-4: Submit strictly the FROZEN snapshot token & tenantId and
+        // validate the returned receipt fields so an HTTP 200 body stream drop,
+        // JSON decode error, or incomplete receipt is classified outcome_unknown.
         if (includeTrash && frozen.trashSnapshotToken) {
           try {
-            const purgeRes = await teamHubData(
+            const rawPurgeRes = await teamHubData(
               client.api.POST("/v0/tenants/{tenantId}/library/trash/purge", {
                 body: {
                   purge_all: true,
@@ -382,6 +457,7 @@ export function StorageManagerTab({
                 params: { path: { tenantId: frozen.tenantId } },
               }),
             );
+            const purgeRes = parseTrashPurgeReceipt(rawPurgeRes);
             cleanedItems += purgeRes.purged_documents;
             skippedItems += purgeRes.skipped_documents;
             skippedActiveItems += purgeRes.skipped_documents;

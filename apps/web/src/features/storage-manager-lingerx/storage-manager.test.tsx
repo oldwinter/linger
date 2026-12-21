@@ -857,6 +857,77 @@ describe("StorageManagerTab", () => {
     ).toBe("outcome_unknown");
   });
 
+  it("classifies HTTP 200 truncated JSON or incomplete Trash purge receipt as outcome_unknown (P1-4)", async () => {
+    // Case A: HTTP 200 with malformed/truncated JSON body.
+    renderStorageTab({
+      desktopClient: null,
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+        server.on(
+          "POST",
+          "/v0/tenants/{tenantId}/library/trash/purge",
+          () =>
+            new Response('{"purged_documents": 1', {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        );
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-empty_library_trash"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    expect(
+      await screen.findByTestId("storage-cleanup-receipt-trash-unknown"),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("storage-cleanup-receipt-item-empty_library_trash")
+        .getAttribute("data-status"),
+    ).toBe("outcome_unknown");
+    cleanup();
+
+    // Case B: HTTP 200 JSON missing required freed_bytes / skipped_documents fields.
+    renderStorageTab({
+      desktopClient: null,
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+        server.on("POST", "/v0/tenants/{tenantId}/library/trash/purge", () => ({
+          purged_documents: 1,
+        }));
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-empty_library_trash"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    expect(
+      await screen.findByTestId("storage-cleanup-receipt-trash-unknown"),
+    ).toBeTruthy();
+    expect(
+      screen
+        .getByTestId("storage-cleanup-receipt-item-empty_library_trash")
+        .getAttribute("data-status"),
+    ).toBe("outcome_unknown");
+  });
+
   it("permanently invalidates non-owner large-file confirm modal on first drift even if dropped doc re-enters Top 20 (P1-7)", async () => {
     let phase = 1;
     const batchTrashSpy = vi.fn();
@@ -1084,6 +1155,184 @@ describe("StorageManagerTab", () => {
 
     // Now the late pre-cleanup response resolves with stale 4.5 GB -> MUST NOT overwrite 3.00 GB!
     releaseLateRefresh(preCleanupSummary);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "3.00 GB",
+    );
+  });
+
+  it("refetches truncated Desktop summaries immediately across unmount/remount (P2-4) and rejects older scanGeneration from a higher-epoch manual refresh during cleanup (P2-5)", async () => {
+    // 1. P2-4: Truncated summary in shared QueryClient cache stays stale across unmount/remount.
+    const sharedQueryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const testRuntime = createTestTeamHubRuntime();
+    testRuntime.server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+      makeTenantSummary(),
+    );
+    const getSummaryTrunc = vi
+      .fn<WebDesktopStorageManagerApi["getSummary"]>()
+      .mockResolvedValueOnce(
+        makeDesktopSummary({ scanGeneration: 1, truncated: true }),
+      )
+      .mockResolvedValueOnce(
+        makeDesktopSummary({ scanGeneration: 2, truncated: false }),
+      );
+    const desktopTruncApi: WebDesktopStorageManagerApi = {
+      getSummary: getSummaryTrunc,
+      cleanup: vi.fn(),
+      openFolder: vi.fn(async () => ({ ok: true })),
+    };
+
+    const mountTree = () => (
+      <QueryClientProvider client={sharedQueryClient}>
+        <TeamHubRuntimeProvider runtime={testRuntime}>
+          <MemoryRouter
+            initialEntries={[`/t/${TENANT_ID}/settings/system?tab=storage`]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <StorageManagerTab
+                    desktopClient={desktopTruncApi}
+                    tenantId={TENANT_ID}
+                  />
+                }
+                path="/t/:tenantId/settings/system"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    const firstMount = render(mountTree());
+    expect(
+      await screen.findByTestId("storage-partial-scan-notice"),
+    ).toBeTruthy();
+    expect(getSummaryTrunc).toHaveBeenCalledTimes(1);
+    firstMount.unmount();
+
+    // Remount with the same QueryClient: truncated cached entry MUST trigger an immediate refetch!
+    render(mountTree());
+    await waitFor(() => {
+      expect(getSummaryTrunc).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("storage-partial-scan-notice")).toBeNull();
+    });
+    cleanup();
+
+    // 2. P2-5: Manual Refresh clicked DURING cleanup (bumping epoch higher than cleanup's epoch)
+    //    resolves later with an older scanGeneration (1) for the same instanceId -> MUST NOT
+    //    overwrite the post-cleanup scanGeneration (2) view!
+    let resolveCleanup!: (res: DesktopStorageCleanupResult) => void;
+    let resolveMidCleanupRefresh!: (res: DesktopStorageSummary) => void;
+    let summaryCalls = 0;
+
+    const gen1Summary = makeDesktopSummary({
+      instanceId: "inst-same",
+      scanGeneration: 1,
+      totalLingerBytes: 4 * GB + 500 * MB,
+    });
+    const gen2Summary = makeDesktopSummary({
+      instanceId: "inst-same",
+      scanGeneration: 2,
+      totalLingerBytes: 3 * GB,
+      buckets: {
+        libraryBytes: 512 * MB,
+        assistantsBytes: 512 * MB,
+        modelsBytes: 1 * GB + 512 * MB,
+        databaseBackupsBytes: 256 * MB,
+        logsPreviewsBytes: 256 * MB,
+        reclaimableBytes: 0,
+        userWorkspaceBytes: 150 * MB,
+      },
+    });
+
+    const getSummaryP25 = vi.fn(async () => {
+      summaryCalls += 1;
+      if (summaryCalls === 1) return gen1Summary;
+      return await new Promise<DesktopStorageSummary>((resolve) => {
+        resolveMidCleanupRefresh = resolve;
+      });
+    });
+    const cleanupP25 = vi.fn(
+      () =>
+        new Promise<DesktopStorageCleanupResult>((resolve) => {
+          resolveCleanup = resolve;
+        }),
+    );
+
+    renderStorageTab({
+      desktopClient: {
+        getSummary: getSummaryP25,
+        cleanup: cleanupP25,
+        openFolder: vi.fn(async () => ({ ok: true })),
+      },
+      configureServer: (server) => {
+        server.on("GET", "/v0/tenants/{tenantId}/storage/summary", () =>
+          makeTenantSummary(),
+        );
+      },
+    });
+
+    await screen.findByTestId("storage-cleanup-panel");
+    fireEvent.click(
+      screen.getByTestId("storage-cleanup-checkbox-old_logs_and_updates"),
+    );
+    fireEvent.click(screen.getByTestId("storage-run-cleanup-button"));
+    fireEvent.click(
+      await screen.findByTestId("storage-confirm-cleanup-proceed"),
+    );
+
+    await waitFor(() => {
+      expect(cleanupP25).toHaveBeenCalledTimes(1);
+    });
+
+    // While cleanup is still in flight, click manual Refresh (bumps epoch HIGHER than cleanupEpoch!).
+    fireEvent.click(screen.getByTestId("storage-refresh-button"));
+    await waitFor(() => {
+      expect(getSummaryP25).toHaveBeenCalledTimes(2);
+    });
+
+    // Cleanup completes first with scanGeneration: 2 (3.00 GB).
+    resolveCleanup({
+      beforeBytes: 4 * GB + 500 * MB,
+      afterBytes: 3 * GB,
+      freedBytes: 80 * MB,
+      incomplete: false,
+      cleanedItems: 1,
+      skippedItems: 0,
+      skippedActiveItems: 0,
+      errors: [],
+      items: [
+        {
+          category: "old_logs_and_updates",
+          status: "succeeded",
+          beforeBytes: 80 * MB,
+          afterBytes: 0,
+          freedBytes: 80 * MB,
+          cleanedItems: 1,
+          skippedItems: 0,
+          skippedActiveItems: 0,
+          errors: [],
+        },
+      ],
+      daemonOfflineSkippedCategories: [],
+      daemonOutcomeUnknownCategories: [],
+      daemonOutdatedCategories: [],
+      summary: gen2Summary,
+    });
+
+    await screen.findByTestId("storage-cleanup-receipt");
+    expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
+      "3.00 GB",
+    );
+
+    // Now the higher-epoch manual refresh resolves with stale pre-cleanup scanGeneration: 1 ->
+    // MUST be rejected so 3.00 GB stays intact!
+    resolveMidCleanupRefresh(gen1Summary);
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(screen.getByTestId("storage-total-footprint").textContent).toBe(
       "3.00 GB",

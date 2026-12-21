@@ -760,3 +760,77 @@ func TestCleanupOperationTmpFailureReportedAsFailed(t *testing.T) {
 		t.Fatalf("expected CleanupStatusFailed with error details, got %+v", res.Results)
 	}
 }
+
+// TestCleanupSkipsToolCacheOnSubtreeReadError proves P1-2:
+// when scanning a tool cache subtree encounters a non-ENOENT read error (e.g.
+// unreadable nested directory that could hide a recently written file),
+// scanRootTreeSafe marks Incomplete=true and cleanupStaleToolCaches refuses to
+// delete the directory or its files.
+func TestCleanupSkipsToolCacheOnSubtreeReadError(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory permission enforcement required")
+	}
+	stateDir := t.TempDir()
+	verifyDir := filepath.Join(stateDir, "computer-tools", "browser-verify-unreadable")
+	staleFile := filepath.Join(verifyDir, "stale.bin")
+	hiddenSubdir := filepath.Join(verifyDir, "sealed-sub")
+	hiddenRecent := filepath.Join(hiddenSubdir, "recent.txt")
+	writeStaleBytes(t, staleFile, 2_048, 30*time.Minute)
+	writeBytes(t, hiddenRecent, 256)
+	old := time.Now().Add(-30 * time.Minute)
+	_ = os.Chtimes(hiddenSubdir, old, old)
+	_ = os.Chtimes(verifyDir, old, old)
+
+	// Seal nested subdir (0000) so reading its entries fails with EACCES.
+	if err := os.Chmod(hiddenSubdir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hiddenSubdir, 0o700) })
+
+	svc := NewService(Dependencies{
+		StateDirectory:       stateDir,
+		TransientGraceWindow: 10 * time.Minute,
+	})
+	summary, err := svc.Summary(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if !summary.Truncated {
+		t.Fatalf("expected Summary.Truncated=true when subtree read fails with EACCES")
+	}
+	if summary.ReclaimableBytes != 0 {
+		t.Fatalf("expected ReclaimableBytes=0 on incomplete subtree, got %d", summary.ReclaimableBytes)
+	}
+
+	res, err := svc.Cleanup(context.Background(), CleanupRequest{
+		Categories: []CleanupCategory{CategoryStaleToolCachesV2},
+	})
+	if err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if res.FreedBytes != 0 || res.CleanedItems != 0 {
+		t.Fatalf("expected 0 freed/cleaned when subtree scan had read error, got %+v", res)
+	}
+	if len(res.Results) != 1 || res.Results[0].SkippedItems == 0 || len(res.Results[0].Errors) == 0 {
+		t.Fatalf("expected skipped + error recorded on incomplete subtree, got %+v", res.Results)
+	}
+	if _, statErr := os.Stat(staleFile); statErr != nil {
+		t.Fatalf("file inside incomplete subtree was deleted: %v", statErr)
+	}
+}
+
+// TestRemoveSubtreeRootCountedNoCountOnENOENT proves P2-1:
+// removing an already-vanished child dir does not falsely increment removedItems.
+func TestRemoveSubtreeRootCountedNoCountOnENOENT(t *testing.T) {
+	base := t.TempDir()
+	baseRoot, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	removed, skipped, freed, errs := removeSubtreeRootCounted(baseRoot, "already-gone")
+	if removed != 0 || skipped != 0 || freed != 0 || len(errs) != 0 {
+		t.Fatalf("expected all zeros on ENOENT, got removed=%d skipped=%d freed=%d errs=%v", removed, skipped, freed, errs)
+	}
+}

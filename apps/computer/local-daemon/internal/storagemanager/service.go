@@ -326,7 +326,7 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 			Bytes:      res.Bytes,
 			EntryCount: res.EntryCount,
 			Exists:     res.Exists,
-			Truncated:  res.Truncated,
+			Truncated:  res.Truncated || res.Incomplete,
 			Path:       filepath.Join(stateDir, spec.dir),
 		})
 	}
@@ -357,7 +357,7 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 		toolsStat.ReclaimableBytes = toolsReclaimable
 		toolsStat.EntryCount = toolsRes.EntryCount
 		toolsStat.ActiveCount = toolsActiveCount
-		toolsStat.Truncated = toolsRes.Truncated || toolsCacheTruncated
+		toolsStat.Truncated = toolsRes.Truncated || toolsRes.Incomplete || toolsCacheTruncated
 
 		// Descend into computer-tools/browser-profiles ONLY through the verified toolsSubRoot!
 		bpNestedRes = scanChildTreeSafe(scanCtx, toolsSubRoot, "browser-profiles", treeScanOptions{Budget: budget})
@@ -378,7 +378,7 @@ func (s *Service) scanFresh(ctx context.Context, stateDir string) (StorageSummar
 		Bytes:      bpNestedRes.Bytes + bpTopRes.Bytes,
 		EntryCount: bpNestedRes.EntryCount + bpTopRes.EntryCount,
 		Exists:     bpNestedRes.Exists || bpTopRes.Exists,
-		Truncated:  bpNestedRes.Truncated || bpTopRes.Truncated,
+		Truncated:  bpNestedRes.Truncated || bpNestedRes.Incomplete || bpTopRes.Truncated || bpTopRes.Incomplete,
 		Path:       bpPath,
 	})
 
@@ -597,7 +597,7 @@ func (s *Service) cleanupStaleToolCaches(ctx context.Context, stateDir string) C
 
 		_, _, active := s.activeSnapshot()
 		sub := scanRootTreeSafe(ctx, catalogRoot, treeScanOptions{Budget: cleanupBudget})
-		if sub.Truncated {
+		if sub.Truncated || sub.Incomplete {
 			res.SkippedItems++
 			res.Errors = append(res.Errors, "skipped computer-tools/catalog cleanup because directory scan was incomplete")
 			return
@@ -664,7 +664,7 @@ func (s *Service) cleanupStaleToolCaches(ctx context.Context, stateDir string) C
 			// Close childRoot handle before deciding/deleting so Windows rmdir succeeds.
 			_ = childRoot.Close()
 
-			if sub.Truncated {
+			if sub.Truncated || sub.Incomplete {
 				res.SkippedItems++
 				res.Errors = append(res.Errors, fmt.Sprintf("skipped %s cleanup because directory scan was incomplete", name))
 				return

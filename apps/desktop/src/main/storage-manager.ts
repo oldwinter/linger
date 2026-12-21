@@ -601,25 +601,56 @@ function classifyDaemonRequestError(err: unknown): "offline" | "unknown" {
   return "unknown";
 }
 
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+function sanitizeSafeToken(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  return SAFE_IDENTIFIER_RE.test(trimmed) ? trimmed : "";
+}
+
+/**
+ * Extracts structured Daemon HTTP error metadata without forwarding raw 5xx
+ * response bodies or stack traces to the renderer (P2-2).
+ */
 function extractDaemonErrorInfo(
   body: unknown,
   status: number,
-): { readonly code: string; readonly message: string } {
+): {
+  readonly code: string;
+  readonly requestId: string;
+  readonly safeMessage: string;
+} {
+  let code = "";
+  let requestId = "";
   if (body && typeof body === "object") {
     const record = body as {
-      readonly error?: { readonly code?: unknown; readonly message?: unknown };
+      readonly request_id?: unknown;
+      readonly error?: {
+        readonly code?: unknown;
+        readonly request_id?: unknown;
+      };
     };
-    const code =
-      typeof record.error?.code === "string" ? record.error.code.trim() : "";
-    const message =
-      typeof record.error?.message === "string" && record.error.message.trim()
-        ? record.error.message.trim()
-        : `Local Computer Daemon cleanup failed with HTTP ${status}`;
-    return { code, message };
+    code = sanitizeSafeToken(record.error?.code);
+    requestId =
+      sanitizeSafeToken(record.error?.request_id) ||
+      sanitizeSafeToken(record.request_id);
   }
+  const refParts = [`HTTP ${status}`];
+  if (status >= 400 && status < 500 && code) {
+    refParts.push(code);
+  }
+  if (requestId) {
+    refParts.push(requestId);
+  }
+  const prefix =
+    status >= 400 && status < 500
+      ? "Local Computer Daemon rejected cleanup"
+      : "Local Computer Daemon cleanup error";
   return {
-    code: "",
-    message: `Local Computer Daemon cleanup failed with HTTP ${status}`,
+    code,
+    requestId,
+    safeMessage: `${prefix} (${refParts.join(" · ")})`,
   };
 }
 
@@ -1706,9 +1737,9 @@ export class StorageManagerBridge {
             cleanedItems: 0,
             skippedItems: 0,
             skippedActiveItems: 0,
-            errors: [errInfo.message],
+            errors: [errInfo.safeMessage],
           })),
-          errors: [errInfo.message],
+          errors: [errInfo.safeMessage],
           offlineSkippedCategories: [],
           outcomeUnknownCategories: [],
           outdatedCategories: [],
@@ -1723,7 +1754,8 @@ export class StorageManagerBridge {
         typeof response.body !== "object"
       ) {
         // 5xx or malformed response after request submission: side effects on
-        // disk are indeterminate, so report outcome_unknown (never skipped!).
+        // disk are indeterminate, so report outcome_unknown (never skipped!)
+        // using ONLY safe HTTP status + request_id (P2-2).
         const errInfo = extractDaemonErrorInfo(response.body, response.status);
         return {
           receipts: categories.map((category) => ({
@@ -1735,9 +1767,9 @@ export class StorageManagerBridge {
             cleanedItems: 0,
             skippedItems: 0,
             skippedActiveItems: 0,
-            errors: [errInfo.message],
+            errors: [errInfo.safeMessage],
           })),
-          errors: [errInfo.message],
+          errors: [errInfo.safeMessage],
           offlineSkippedCategories: [],
           outcomeUnknownCategories: categories,
           outdatedCategories: [],

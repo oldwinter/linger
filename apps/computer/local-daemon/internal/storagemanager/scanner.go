@@ -155,6 +155,7 @@ type treeScanResult struct {
 	EntryCount int
 	Exists     bool
 	Truncated  bool
+	Incomplete bool
 	IsSymlink  bool
 	ModTime    time.Time
 }
@@ -218,7 +219,10 @@ func scanRootTreeSafe(ctx context.Context, dirRoot *os.Root, opts treeScanOption
 	}
 	rootInfo, err := dirRoot.Stat(".")
 	if err != nil {
-		return treeScanResult{}
+		if errors.Is(err, fs.ErrNotExist) {
+			return treeScanResult{}
+		}
+		return treeScanResult{Exists: true, Incomplete: true}
 	}
 	res := treeScanResult{Exists: true, ModTime: rootInfo.ModTime()}
 	scanRootTreeDepth(ctx, dirRoot, 0, opts, budget, &res)
@@ -248,6 +252,9 @@ func scanRootTreeDepth(
 		}
 		childInfo, statErr := dirRoot.Lstat(name)
 		if statErr != nil {
+			if !errors.Is(statErr, fs.ErrNotExist) {
+				res.Incomplete = true
+			}
 			return true
 		}
 		if isSymlinkOrReparse(childInfo) {
@@ -260,7 +267,16 @@ func scanRootTreeDepth(
 		if childInfo.IsDir() {
 			if depth < opts.MaxDepth {
 				childRoot, exists, unsafeLink, openErr := openRealSubroot(dirRoot, name)
-				if openErr != nil || unsafeLink || !exists || childRoot == nil {
+				if unsafeLink {
+					return true
+				}
+				if openErr != nil {
+					if !errors.Is(openErr, fs.ErrNotExist) {
+						res.Incomplete = true
+					}
+					return true
+				}
+				if !exists || childRoot == nil {
 					return true
 				}
 				scanRootTreeDepth(ctx, childRoot, depth+1, opts, budget, res)
@@ -283,7 +299,9 @@ func scanRootTreeDepth(
 	if batchTruncated {
 		res.Truncated = true
 	}
-	_ = readErr
+	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+		res.Incomplete = true
+	}
 }
 
 func scanChildTreeSafe(ctx context.Context, parentRoot *os.Root, name string, opts treeScanOptions) treeScanResult {
@@ -292,7 +310,10 @@ func scanChildTreeSafe(ctx context.Context, parentRoot *os.Root, name string, op
 	}
 	info, err := parentRoot.Lstat(name)
 	if err != nil {
-		return treeScanResult{}
+		if errors.Is(err, fs.ErrNotExist) {
+			return treeScanResult{}
+		}
+		return treeScanResult{Exists: true, Incomplete: true}
 	}
 	if isSymlinkOrReparse(info) {
 		return treeScanResult{Exists: true, IsSymlink: true, ModTime: info.ModTime()}
@@ -309,7 +330,13 @@ func scanChildTreeSafe(ctx context.Context, parentRoot *os.Root, name string, op
 	if unsafeLink {
 		return treeScanResult{Exists: true, IsSymlink: true, ModTime: info.ModTime()}
 	}
-	if openErr != nil || !exists || childRoot == nil {
+	if openErr != nil {
+		if errors.Is(openErr, fs.ErrNotExist) {
+			return treeScanResult{}
+		}
+		return treeScanResult{Exists: exists, Incomplete: true, ModTime: info.ModTime()}
+	}
+	if !exists || childRoot == nil {
 		return treeScanResult{Exists: exists, ModTime: info.ModTime()}
 	}
 	defer func() { _ = childRoot.Close() }()
@@ -643,7 +670,12 @@ func removeSubtreeRootCounted(parentRoot *os.Root, name string) (removedItems in
 	if preservedChild {
 		return removedItems, skippedItems, freedBytes, errs
 	}
-	if rmErr := rmdirInRoot(parentRoot, name); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+	// P2-1: ENOENT during rmdir means another actor already removed the dir;
+	// return idempotently WITHOUT incrementing removedItems.
+	if rmErr := rmdirInRoot(parentRoot, name); rmErr != nil {
+		if errors.Is(rmErr, fs.ErrNotExist) {
+			return removedItems, skippedItems, freedBytes, errs
+		}
 		if isDirNotEmptyErr(rmErr) || isNotDirErr(rmErr) {
 			skippedItems++
 		} else {
@@ -985,41 +1017,52 @@ func scanComputerToolsCachesReclaimableRoot(
 	if catalogRoot, exists, unsafeLink, err := openRealSubroot(toolsRoot, "catalog"); err == nil && exists && !unsafeLink && catalogRoot != nil {
 		sub := scanRootTreeSafe(ctx, catalogRoot, treeScanOptions{Budget: budget})
 		_ = catalogRoot.Close()
-		if sub.Truncated {
+		if sub.Truncated || sub.Incomplete {
 			truncated = true
 		}
 		if sub.Bytes > 0 {
-			if active.hasActiveOps || active.isToolDirActive(catalogPath) || directoryHasActiveLock(catalogPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
+			if sub.Incomplete || active.hasActiveOps || active.isToolDirActive(catalogPath) || directoryHasActiveLock(catalogPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
 				activeCount++
 			} else {
 				reclaimable += sub.Bytes
 			}
 		}
+	} else if err != nil && !unsafeLink && !errors.Is(err, fs.ErrNotExist) {
+		truncated = true
 	}
 
-	batchTrunc, _ := readRootDirBatched(ctx, toolsRoot, budget, func(entry os.DirEntry) bool {
+	batchTrunc, batchErr := readRootDirBatched(ctx, toolsRoot, budget, func(entry os.DirEntry) bool {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "browser-verify-") || !isSinglePathSegment(name) {
 			return true
 		}
 		childRoot, exists, unsafeLink, err := openRealSubroot(toolsRoot, name)
-		if err != nil || !exists || unsafeLink || childRoot == nil {
+		if unsafeLink {
+			return true
+		}
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				truncated = true
+			}
+			return true
+		}
+		if !exists || childRoot == nil {
 			return true
 		}
 		sub := scanRootTreeSafe(ctx, childRoot, treeScanOptions{Budget: budget})
 		_ = childRoot.Close()
-		if sub.Truncated {
+		if sub.Truncated || sub.Incomplete {
 			truncated = true
 		}
 		childPath := filepath.Join(toolsDisplayPath, name)
-		if active.hasActiveOps || active.isToolDirActive(childPath) || directoryHasActiveLock(childPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
+		if sub.Incomplete || active.hasActiveOps || active.isToolDirActive(childPath) || directoryHasActiveLock(childPath) || isWithinGraceWindow(now, sub.ModTime, grace) {
 			activeCount++
 			return true
 		}
 		reclaimable += sub.Bytes
 		return true
 	})
-	if batchTrunc {
+	if batchTrunc || (batchErr != nil && !errors.Is(batchErr, fs.ErrNotExist)) {
 		truncated = true
 	}
 	return reclaimable, activeCount, truncated

@@ -87,6 +87,9 @@ func RemoveTaskTempDir(dir string) error {
 		return errors.New("operation temp root is not a directory")
 	}
 	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -96,12 +99,12 @@ func RemoveTaskTempDir(dir string) error {
 		}
 		// RemoveAll removes a symlink itself and never descends into its target.
 		child := filepath.Join(dir, entry.Name())
-		if err := os.RemoveAll(child); err != nil {
+		if err := os.RemoveAll(child); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			if runtime.GOOS == "windows" {
 				return err
 			}
 			makeOwnerWritable(child)
-			if retryErr := os.RemoveAll(child); retryErr != nil {
+			if retryErr := os.RemoveAll(child); retryErr != nil && !errors.Is(retryErr, fs.ErrNotExist) {
 				return retryErr
 			}
 		}

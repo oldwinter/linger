@@ -91,6 +91,7 @@ export interface DesktopStorageSummary {
   readonly scanGeneration?: number;
   readonly cached: boolean;
   readonly truncated?: boolean;
+  readonly incomplete?: boolean;
   readonly disk: DesktopStorageDiskSpace;
   readonly totalLingerBytes: number;
   readonly totalReclaimableBytes: number;
@@ -227,11 +228,71 @@ export function isTrashSnapshotConflict(cause: unknown): boolean {
 }
 
 /**
+ * Thrown when `POST /v0/tenants/{tenantId}/library/trash/purge` succeeded at
+ * the HTTP transport layer (200) but the body could not be decoded or missed
+ * required receipt fields, leaving the purge outcome indeterminate (P1-4).
+ */
+export class TrashPurgeIndeterminateError extends Error {
+  constructor(message = "Trash purge response was incomplete") {
+    super(message);
+    this.name = "TrashPurgeIndeterminateError";
+  }
+}
+
+export interface ValidatedTrashPurgeReceipt {
+  readonly purged_documents: number;
+  readonly freed_bytes: number;
+  readonly skipped_documents: number;
+}
+
+function isFiniteNonNegNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/**
+ * Validates the Library Trash purge receipt fields. Missing or non-numeric
+ * fields after a submitted HTTP 200 request throw `TrashPurgeIndeterminateError`
+ * so the caller classifies the purge as `outcome_unknown` rather than `failed`.
+ */
+export function parseTrashPurgeReceipt(
+  raw: unknown,
+): ValidatedTrashPurgeReceipt {
+  if (!raw || typeof raw !== "object") {
+    throw new TrashPurgeIndeterminateError(
+      "Library Trash purge returned an empty or unreadable receipt",
+    );
+  }
+  const rec = raw as {
+    readonly purged_documents?: unknown;
+    readonly freed_bytes?: unknown;
+    readonly skipped_documents?: unknown;
+  };
+  if (
+    !isFiniteNonNegNumber(rec.purged_documents) ||
+    !isFiniteNonNegNumber(rec.freed_bytes) ||
+    !isFiniteNonNegNumber(rec.skipped_documents)
+  ) {
+    throw new TrashPurgeIndeterminateError(
+      "Library Trash purge receipt was missing required counts",
+    );
+  }
+  return {
+    purged_documents: rec.purged_documents,
+    freed_bytes: rec.freed_bytes,
+    skipped_documents: rec.skipped_documents,
+  };
+}
+
+/**
  * Reports whether a Trash purge failure happened after request submission
- * without a definitive server verdict (network drop, abort, or gateway timeout).
+ * without a definitive server verdict (network drop, abort, HTTP 200 body
+ * stream/JSON decode failure, incomplete receipt, or gateway timeout).
  */
 export function isIndeterminatePurgeError(cause: unknown): boolean {
+  if (cause instanceof TrashPurgeIndeterminateError) return true;
   if (cause instanceof TeamHubTransportError) return true;
+  if (cause instanceof SyntaxError) return true;
+  if (cause instanceof TypeError) return true;
   if (cause instanceof TeamHubError) {
     return cause.status === 408 || cause.status === 502 || cause.status === 504;
   }

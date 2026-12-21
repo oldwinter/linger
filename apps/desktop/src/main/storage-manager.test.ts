@@ -611,6 +611,57 @@ describe("StorageManagerBridge", () => {
     ).toBe(true);
   });
 
+  it("redacts raw Daemon 5xx response body text and returns only safe HTTP status + request_id (P2-2)", async () => {
+    const root = await makeTempDir("linger-sm-5xx-redact-");
+    const userDataDir = path.join(root, "userData");
+    const homeDir = path.join(root, "home");
+    const lingerHomeDir = path.join(homeDir, ".lingerx");
+
+    const bridge = new StorageManagerBridge({
+      requestDaemon: vi.fn(async (method: string) => {
+        if (method === "GET") {
+          return {
+            status: 200,
+            body: {
+              scanned_at_ms: Date.now(),
+              cached: false,
+              truncated: false,
+              state_directory: root,
+              total_bytes: 0,
+              reclaimable_bytes: 0,
+              active_operations_count: 0,
+              categories: [],
+              contexts: [],
+            },
+          };
+        }
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            error: {
+              code: "storage_cleanup_failed",
+              request_id: "req_daemon_987",
+              message: "panic: internal path /Users/secret/private.sqlite",
+            },
+          },
+        };
+      }),
+      userDataDir,
+      homeDir,
+      lingerHomeDir,
+      openPath: vi.fn(async () => ""),
+    });
+
+    const res = await bridge.cleanup({ categories: ["runtime_homes_idle"] });
+    expect(res.daemonOutcomeUnknownCategories).toEqual(["runtime_homes_idle"]);
+    expect(res.items[0]?.status).toBe("outcome_unknown");
+    expect(res.errors[0]).toContain("HTTP 500");
+    expect(res.errors[0]).toContain("req_daemon_987");
+    expect(res.errors.join(" ")).not.toContain("/Users/secret");
+    expect(res.errors.join(" ")).not.toContain("panic:");
+  });
+
   it("enforces shared global entry budget across branches and never caches truncated scans (P2-2)", async () => {
     const root = await makeTempDir("linger-sm-budget-");
     const userDataDir = path.join(root, "userData");

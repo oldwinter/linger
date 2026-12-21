@@ -434,38 +434,61 @@ func (m *Manager) verifyUserChrome(ctx context.Context, connection *browserConne
 		releaseDir()
 		return err
 	}
-	var closeErr error
+	op := &operation{
+		manager:             m,
+		directory:           directory,
+		spec:                provider.OperationSpec{WorkingDirectory: directory},
+		cancel:              func() {},
+		releaseTransientDir: releaseDir,
+	}
+	retainDir := false
 	defer func() {
-		// Retain the directory lease if child transport close failed so Storage
-		// Manager never deletes a directory with an unconfirmed child process.
-		if closeErr == nil {
+		// Retain the directory, sockets dir, child handle, and active lease
+		// whenever child transport cleanup failed (including start-plus-close
+		// double failure returning client != nil && err != nil).
+		if !retainDir {
 			_ = os.RemoveAll(directory)
-			releaseDir()
-		}
-	}()
-	op := &operation{manager: m, directory: directory, spec: provider.OperationSpec{WorkingDirectory: directory}}
-	defer func() {
-		if closeErr == nil {
 			op.releaseSocketsDir()
+			releaseDir()
 		}
 	}()
 	verifyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	client, err := op.startUserChromeBrowser(verifyCtx, connection)
+	startClient := op.startUserChromeBrowser
+	if m.startVerifyUserChromeClientFn != nil {
+		startClient = func(ctx context.Context, conn *browserConnection) (*mcpClient, error) {
+			return m.startVerifyUserChromeClientFn(ctx, op, conn)
+		}
+	}
+	client, err := startClient(verifyCtx, connection)
+	if err != nil {
+		if client != nil {
+			op.browser = client
+			retainDir = true
+			m.mu.Lock()
+			m.operations[op] = true
+			m.mu.Unlock()
+		}
+		return classifyUserChromeError(err, connection.effectiveExtensionKind())
+	}
+	var result json.RawMessage
+	result, err = client.request(verifyCtx, "tools/call", map[string]any{"name": "browser_tabs", "arguments": map[string]string{"action": "list"}})
 	if err == nil {
-		var result json.RawMessage
-		result, err = client.request(verifyCtx, "tools/call", map[string]any{"name": "browser_tabs", "arguments": map[string]string{"action": "list"}})
-		if err == nil {
-			err = toolResultError(result)
+		err = toolResultError(result)
+	}
+	if reason := client.rejectionReason(); reason != "" {
+		if reason == "profile_mismatch" {
+			err = &BrowserCommandError{"BROWSER_PROFILE_MISMATCH", "the Chrome profile did not match the authorized Linger profile; approve pairing in the active profile", false}
+		} else {
+			err = &BrowserCommandError{"BROWSER_TOKEN_REJECTED", "the Linger Chrome extension rejected the connection; reconnect Chrome and try again", false}
 		}
-		if reason := client.rejectionReason(); reason != "" {
-			if reason == "profile_mismatch" {
-				err = &BrowserCommandError{"BROWSER_PROFILE_MISMATCH", "the Chrome profile did not match the authorized Linger profile; approve pairing in the active profile", false}
-			} else {
-				err = &BrowserCommandError{"BROWSER_TOKEN_REJECTED", "the Linger Chrome extension rejected the connection; reconnect Chrome and try again", false}
-			}
-		}
-		closeErr = client.close()
+	}
+	if closeErr := client.close(); closeErr != nil {
+		op.browser = client
+		retainDir = true
+		m.mu.Lock()
+		m.operations[op] = true
+		m.mu.Unlock()
 		err = errors.Join(err, closeErr)
 	}
 	if err != nil {

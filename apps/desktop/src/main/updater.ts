@@ -1370,34 +1370,100 @@ async function measureRegularBytesNoFollow(
 async function removeTreeNoFollowCounted(
   targetPath: string,
   depth = 0,
+  shouldContinue?: () => boolean,
 ): Promise<{
   readonly removed: boolean;
   readonly freedBytes: number;
   readonly skippedSymlink: boolean;
+  readonly aborted: boolean;
 }> {
   if (depth > 16) {
-    return { removed: false, freedBytes: 0, skippedSymlink: false };
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: false,
+    };
+  }
+  if (shouldContinue && !shouldContinue()) {
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: true,
+    };
   }
   const info = await lstat(targetPath).catch((err: unknown) => {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw err;
   });
   if (info === null) {
-    return { removed: false, freedBytes: 0, skippedSymlink: false };
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: false,
+      aborted: false,
+    };
   }
   if (info.isSymbolicLink()) {
-    return { removed: false, freedBytes: 0, skippedSymlink: true };
+    return {
+      removed: false,
+      freedBytes: 0,
+      skippedSymlink: true,
+      aborted: false,
+    };
   }
   if (!info.isDirectory()) {
+    if (shouldContinue && !shouldContinue()) {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: true,
+      };
+    }
     const size = info.isFile() ? info.size : 0;
-    await unlink(targetPath);
-    return { removed: true, freedBytes: size, skippedSymlink: false };
+    try {
+      await unlink(targetPath);
+    } catch (err) {
+      // P2-1: ENOENT during unlink means another actor already deleted the file;
+      // succeed idempotently without crediting removed or freedBytes.
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return {
+          removed: false,
+          freedBytes: 0,
+          skippedSymlink: false,
+          aborted: false,
+        };
+      }
+      throw err;
+    }
+    return {
+      removed: true,
+      freedBytes: size,
+      skippedSymlink: false,
+      aborted: false,
+    };
   }
 
   let freedBytes = 0;
   let skippedSymlink = false;
+  let aborted = false;
   const childNames: string[] = [];
-  const dir = await opendir(targetPath, { bufferSize: 128 });
+  let dir;
+  try {
+    dir = await opendir(targetPath, { bufferSize: 128 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return {
+        removed: false,
+        freedBytes: 0,
+        skippedSymlink: false,
+        aborted: false,
+      };
+    }
+    throw err;
+  }
   try {
     for await (const entry of dir) {
       childNames.push(entry.name);
@@ -1406,24 +1472,42 @@ async function removeTreeNoFollowCounted(
     await dir.close().catch(() => {});
   }
   for (const name of childNames) {
+    if (shouldContinue && !shouldContinue()) {
+      aborted = true;
+      break;
+    }
     const child = await removeTreeNoFollowCounted(
       path.join(targetPath, name),
       depth + 1,
+      shouldContinue,
     );
     freedBytes += child.freedBytes;
     if (child.skippedSymlink) {
       skippedSymlink = true;
     }
+    if (child.aborted) {
+      aborted = true;
+      break;
+    }
   }
-  if (skippedSymlink) {
-    return { removed: false, freedBytes, skippedSymlink: true };
+  if (skippedSymlink || aborted) {
+    return { removed: false, freedBytes, skippedSymlink, aborted };
+  }
+  if (shouldContinue && !shouldContinue()) {
+    return { removed: false, freedBytes, skippedSymlink: false, aborted: true };
   }
   try {
     await rmdir(targetPath);
-    return { removed: true, freedBytes, skippedSymlink: false };
+    return { removed: true, freedBytes, skippedSymlink: false, aborted: false };
   } catch (err) {
+    // P2-1: ENOENT during rmdir is idempotent and MUST NOT increment removed count.
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { removed: true, freedBytes, skippedSymlink: false };
+      return {
+        removed: false,
+        freedBytes,
+        skippedSymlink: false,
+        aborted: false,
+      };
     }
     throw err;
   }
@@ -5226,12 +5310,23 @@ export class UpdaterModule implements Module {
     }
 
     for (const name of names) {
+      // P2-3: Enforce global scan deadline inside the per-item inspection loop too.
+      if (budget && now() > budget.deadlineMs) {
+        budget.truncated = true;
+        truncated = true;
+        break;
+      }
       const candidate = path.join(downloadDir, name);
       if (
         await this.#isProtectedDownloadCandidate(downloadDir, name, candidate)
       ) {
         protectedItems += 1;
         continue;
+      }
+      if (budget && now() > budget.deadlineMs) {
+        budget.truncated = true;
+        truncated = true;
+        break;
       }
       const info = await lstat(candidate).catch(() => undefined);
       if (!info || info.isSymbolicLink()) {
@@ -5259,6 +5354,21 @@ export class UpdaterModule implements Module {
     return { cleanable, protectedItems, truncated };
   }
 
+  #canCleanupReplacedBundlesNow(): boolean {
+    return this.#options.canCleanupReplacedBundles
+      ? this.#options.canCleanupReplacedBundles()
+      : true;
+  }
+
+  #isReplacedBundleName(name: string): boolean {
+    const isWindows = this.#options.platform === "win32";
+    const normalized = isWindows ? name.toLowerCase() : name;
+    const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map((prefix) =>
+      isWindows ? prefix.toLowerCase() : prefix,
+    );
+    return oldPrefixes.some((prefix) => normalized.startsWith(prefix));
+  }
+
   /**
    * Inspects expired files inside `downloadDirectory` using the updater's own
    * active, staged (including pending Windows setup `.exe`), and resumable
@@ -5283,7 +5393,8 @@ export class UpdaterModule implements Module {
   /**
    * Removes only verified stale update downloads while serialized against
    * `#cleanup`, `#runSetup`, and `#runWindowsArchiveApply`, re-checking live
-   * active/staged/replaced-bundle protection right before every deletion.
+   * active/staged/replaced-bundle protection right before and throughout every
+   * deletion.
    */
   async pruneStaleUpdateDownloads(): Promise<UpdaterStaleDownloadsPruneResult> {
     return await this.#withDownloadCleanupLock(async () => {
@@ -5307,12 +5418,25 @@ export class UpdaterModule implements Module {
           skippedActiveItems += 1;
           continue;
         }
+        const isReplacedBundle = this.#isReplacedBundleName(item.name);
+        const shouldContinue = (): boolean => {
+          if (this.#isProtectedCleanupPath(item.targetPath)) return false;
+          if (isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
+            this.#deferredReplacedCleanup = true;
+            return false;
+          }
+          return true;
+        };
         try {
-          const outcome = await removeTreeNoFollowCounted(item.targetPath);
+          const outcome = await removeTreeNoFollowCounted(
+            item.targetPath,
+            0,
+            shouldContinue,
+          );
           freedBytes += outcome.freedBytes;
           if (outcome.removed) {
             cleanedItems += 1;
-          } else if (outcome.skippedSymlink) {
+          } else if (outcome.skippedSymlink || outcome.aborted) {
             skippedActiveItems += 1;
           }
         } catch (err) {
@@ -5351,14 +5475,17 @@ export class UpdaterModule implements Module {
     const preserveVerifiedNewer =
       options?.preserveVerifiedNewer ?? this.#allowPreserveStaged;
     const seen = new Set<string>();
-    const leftovers: string[] = [];
-    const collect = (candidate: string): void => {
+    const leftovers: Array<{
+      readonly path: string;
+      readonly isReplacedBundle: boolean;
+    }> = [];
+    const collect = (candidate: string, isReplacedBundle: boolean): void => {
       const normalized = this.#normalizeCleanupPath(candidate);
       if (seen.has(normalized) || this.#isProtectedCleanupPath(candidate)) {
         return;
       }
       seen.add(normalized);
-      leftovers.push(candidate);
+      leftovers.push({ path: candidate, isReplacedBundle });
     };
     const install = this.#options.install;
     const isWindows = this.#options.platform === "win32";
@@ -5366,9 +5493,6 @@ export class UpdaterModule implements Module {
       isWindows ? value.toLowerCase() : value;
     const oldPrefixes = [OLD_PREFIX, LEGACY_OLD_PREFIX].map(normalize);
     const stagedPrefixes = [STAGED_PREFIX, LEGACY_STAGED_PREFIX].map(normalize);
-    const allowReplacedBundleCleanup = this.#options.canCleanupReplacedBundles
-      ? this.#options.canCleanupReplacedBundles()
-      : true;
     try {
       const downloadInfo = await lstat(this.#options.downloadDirectory);
       if (downloadInfo.isSymbolicLink() || !downloadInfo.isDirectory()) {
@@ -5378,8 +5502,11 @@ export class UpdaterModule implements Module {
       } else {
         for (const name of await readdir(this.#options.downloadDirectory)) {
           const normalized = normalize(name);
-          if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
-            if (!allowReplacedBundleCleanup) {
+          const isOld = oldPrefixes.some((prefix) =>
+            normalized.startsWith(prefix),
+          );
+          if (isOld) {
+            if (!this.#canCleanupReplacedBundlesNow()) {
               this.#deferredReplacedCleanup = true;
               continue;
             }
@@ -5407,7 +5534,7 @@ export class UpdaterModule implements Module {
             this.#preservedStaged = true;
             continue;
           }
-          collect(path.join(this.#options.downloadDirectory, name));
+          collect(path.join(this.#options.downloadDirectory, name), isOld);
         }
       }
     } catch (error) {
@@ -5425,11 +5552,11 @@ export class UpdaterModule implements Module {
         for (const name of await readdir(swapParent)) {
           const normalized = normalize(name);
           if (oldPrefixes.some((prefix) => normalized.startsWith(prefix))) {
-            if (!allowReplacedBundleCleanup) {
+            if (!this.#canCleanupReplacedBundlesNow()) {
               this.#deferredReplacedCleanup = true;
               continue;
             }
-            collect(path.join(swapParent, name));
+            collect(path.join(swapParent, name), true);
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
           ) {
@@ -5441,7 +5568,7 @@ export class UpdaterModule implements Module {
               this.#preservedStaged = true;
               continue;
             }
-            collect(path.join(swapParent, name));
+            collect(path.join(swapParent, name), false);
           }
         }
       }
@@ -5450,13 +5577,30 @@ export class UpdaterModule implements Module {
         this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
     }
     for (const leftover of leftovers) {
-      if (this.#isProtectedCleanupPath(leftover)) continue;
+      if (this.#isProtectedCleanupPath(leftover.path)) continue;
+      // P1-3: Re-verify live replaced-bundle permission right before and
+      // throughout every deletion so a mid-cleanup hold stops removal at once.
+      if (leftover.isReplacedBundle && !this.#canCleanupReplacedBundlesNow()) {
+        this.#deferredReplacedCleanup = true;
+        continue;
+      }
       try {
-        const info = await lstat(leftover).catch(() => undefined);
-        if (info?.isSymbolicLink()) {
-          await rm(leftover, { force: true });
+        const info = await lstat(leftover.path).catch(() => undefined);
+        if (!info) continue;
+        if (info.isSymbolicLink()) {
+          await rm(leftover.path, { force: true });
+        } else if (leftover.isReplacedBundle) {
+          const shouldContinue = (): boolean => {
+            if (this.#isProtectedCleanupPath(leftover.path)) return false;
+            if (!this.#canCleanupReplacedBundlesNow()) {
+              this.#deferredReplacedCleanup = true;
+              return false;
+            }
+            return true;
+          };
+          await removeTreeNoFollowCounted(leftover.path, 0, shouldContinue);
         } else {
-          await rm(leftover, this.#rmOptions(true));
+          await rm(leftover.path, this.#rmOptions(true));
         }
       } catch (error) {
         this.#ctx?.log.warn("update.cleanup_failed", {
@@ -5464,8 +5608,9 @@ export class UpdaterModule implements Module {
         });
       }
     }
+    // P1-3: Re-verify live replaced-bundle permission right before callback.
     if (this.#options.onCleanupReplacedBundlesAllowed) {
-      if (!allowReplacedBundleCleanup) {
+      if (!this.#canCleanupReplacedBundlesNow()) {
         this.#deferredReplacedCleanup = true;
       } else {
         await Promise.resolve(

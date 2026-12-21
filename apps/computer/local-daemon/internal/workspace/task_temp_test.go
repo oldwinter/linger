@@ -166,3 +166,24 @@ func TestPruneTaskTempDirsDetailedSurfacesRemovalFailure(t *testing.T) {
 		t.Fatalf("expected Failed=1 with structured error, got %+v", report)
 	}
 }
+
+// TestRemoveTaskTempDirIdempotentOnConcurrentClaimENOENT proves P2-1:
+// if a concurrent PruneTaskTempDirsDetailed claims/renames an Operation temp
+// dir away right before or during RemoveTaskTempDir, Close() succeeds without error.
+func TestRemoveTaskTempDirIdempotentOnConcurrentClaimENOENT(t *testing.T) {
+	base := t.TempDir()
+	opTemp, err := PrepareOperationTemp(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(opTemp.Path, "data.bin"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate concurrent rename/removal of opTemp.Path right before Close().
+	if err := os.RemoveAll(opTemp.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := opTemp.Close(); err != nil {
+		t.Fatalf("expected idempotent nil error from opTemp.Close after ENOENT, got %v", err)
+	}
+}
