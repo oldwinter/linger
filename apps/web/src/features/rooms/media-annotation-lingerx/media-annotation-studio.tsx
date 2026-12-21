@@ -83,14 +83,16 @@ function isMacPlatform(): boolean {
 function isSidebarTabShortcut(event: KeyboardEvent): boolean {
   const mod = event.metaKey || event.ctrlKey;
   if (!mod) return false;
+  // Match TaskSidebar's exact predicates in task-sidebar.tsx (without extra
+  // !shiftKey / !altKey exclusions so combinations like Ctrl+Alt+Shift+Right or
+  // Ctrl+Alt+Shift+T cannot leak through while the annotation modal is open).
   if (
     event.altKey &&
-    !event.shiftKey &&
     (event.key === "ArrowLeft" || event.key === "ArrowRight")
   ) {
     return true;
   }
-  return event.shiftKey && !event.altKey && event.key.toLowerCase() === "t";
+  return event.shiftKey && event.key.toLowerCase() === "t";
 }
 
 /**

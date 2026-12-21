@@ -27,6 +27,7 @@ import {
   MIN_BOX_DRAG_PX,
   MIN_BOX_SIZE_NORMALIZED,
   clampBoxRect,
+  clampNormalized,
   pixelToNormalizedPoint,
   type AnnotationHistorySnapshot,
   type NormalizedBoxRect,
@@ -96,6 +97,8 @@ type DragInteraction =
       readonly pointerId: number;
       readonly startClientX: number;
       readonly startClientY: number;
+      readonly originX: number;
+      readonly originY: number;
       readonly moved: boolean;
       readonly snapshot: AnnotationHistorySnapshot;
     }
@@ -275,16 +278,23 @@ export function MediaAnnotationStage({
     if (disabled) return;
     const drag = dragRef.current;
     if (drag && drag.pointerId === event.pointerId) {
-      const coords = getSurfaceCoords(event.clientX, event.clientY);
-      if (!coords) return;
+      const surface = surfaceRef.current;
+      const rect = surface?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
       if (drag.kind === "move_pin") {
-        const dist = Math.hypot(
-          event.clientX - drag.startClientX,
-          event.clientY - drag.startClientY,
-        );
-        if (!drag.moved && dist < DRAG_CLICK_THRESHOLD_PX) return;
+        const dxPx = event.clientX - drag.startClientX;
+        const dyPx = event.clientY - drag.startClientY;
+        if (!drag.moved && Math.hypot(dxPx, dyPx) < DRAG_CLICK_THRESHOLD_PX) {
+          return;
+        }
         dragRef.current = { ...drag, moved: true };
-        onMovePin(drag.id, coords.nx, coords.ny);
+        const dxNorm = dxPx / rect.width;
+        const dyNorm = dyPx / rect.height;
+        onMovePin(
+          drag.id,
+          clampNormalized(drag.originX + dxNorm),
+          clampNormalized(drag.originY + dyNorm),
+        );
         return;
       }
       if (drag.kind === "move_box") {
@@ -294,8 +304,8 @@ export function MediaAnnotationStage({
           return;
         }
         dragRef.current = { ...drag, moved: true };
-        const dxNorm = dxPx / coords.rect.width;
-        const dyNorm = dyPx / coords.rect.height;
+        const dxNorm = dxPx / rect.width;
+        const dyNorm = dyPx / rect.height;
         onUpdateBox(drag.id, {
           x: drag.origin.x + dxNorm,
           y: drag.origin.y + dyNorm,
@@ -305,6 +315,8 @@ export function MediaAnnotationStage({
         return;
       }
       if (drag.kind === "resize_box") {
+        const coords = getSurfaceCoords(event.clientX, event.clientY);
+        if (!coords) return;
         dragRef.current = { ...drag, moved: true };
         const nextWidth = Math.max(
           MIN_BOX_SIZE_NORMALIZED,
@@ -400,6 +412,8 @@ export function MediaAnnotationStage({
       pointerId: event.pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
+      originX: pin.x,
+      originY: pin.y,
       moved: false,
       snapshot: onCaptureHistorySnapshot(),
     };
@@ -574,12 +588,22 @@ export function MediaAnnotationStage({
 
         {timestampLabel && timestampPlacement ? (
           <div
-            className={`pointer-events-none absolute z-10 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/80 px-2.5 py-1 font-mono text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur-xs ${TIMESTAMP_CORNER_CLASS[timestampPlacement.corner]}`}
+            className={`pointer-events-none absolute z-10 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-black/80 font-mono text-xs font-semibold tabular-nums text-white shadow-md backdrop-blur-xs ${
+              timestampPlacement.orientation === "vertical"
+                ? "px-1 py-2"
+                : "px-2.5 py-1"
+            } ${TIMESTAMP_CORNER_CLASS[timestampPlacement.corner]}`}
             data-corner={timestampPlacement.corner}
+            data-orientation={timestampPlacement.orientation}
             data-testid="media-annotation-stage-timestamp"
+            style={
+              timestampPlacement.orientation === "vertical"
+                ? { writingMode: "vertical-rl" }
+                : undefined
+            }
           >
             <span
-              className="size-2 rounded-full"
+              className="size-2 shrink-0 rounded-full"
               style={{ backgroundColor: ANNOTATION_MARKER_FILL }}
             />
             <span>{timestampLabel}</span>
@@ -594,36 +618,57 @@ export function MediaAnnotationStage({
             preserveAspectRatio="none"
             viewBox={`0 0 ${renderStageSize.width} ${renderStageSize.height}`}
           >
-            {calloutPins.map((placement) => (
-              <g key={placement.id}>
-                <line
-                  stroke="rgba(255, 255, 255, 0.92)"
-                  strokeLinecap="round"
-                  strokeWidth={3.5}
-                  x1={placement.badgeX}
-                  x2={placement.anchorX}
-                  y1={placement.badgeY}
-                  y2={placement.anchorY}
-                />
-                <line
-                  stroke={ANNOTATION_MARKER_FILL}
-                  strokeLinecap="round"
-                  strokeWidth={1.75}
-                  x1={placement.badgeX}
-                  x2={placement.anchorX}
-                  y1={placement.badgeY}
-                  y2={placement.anchorY}
-                />
-                <circle
-                  cx={placement.anchorX}
-                  cy={placement.anchorY}
-                  fill={ANNOTATION_MARKER_FILL}
-                  r={Math.max(2.5, Math.min(4, placement.radius * 0.28))}
-                  stroke={ANNOTATION_MARKER_RING}
-                  strokeWidth={1.25}
-                />
-              </g>
-            ))}
+            {calloutPins.map((placement) => {
+              const dist = Math.hypot(
+                placement.anchorX - placement.badgeX,
+                placement.anchorY - placement.badgeY,
+              );
+              const renderedRadius =
+                Math.max(12, Math.min(28, Math.round(placement.radius * 2))) /
+                2;
+              const startX =
+                dist > renderedRadius
+                  ? placement.badgeX +
+                    ((placement.anchorX - placement.badgeX) / dist) *
+                      renderedRadius
+                  : placement.badgeX;
+              const startY =
+                dist > renderedRadius
+                  ? placement.badgeY +
+                    ((placement.anchorY - placement.badgeY) / dist) *
+                      renderedRadius
+                  : placement.badgeY;
+              return (
+                <g key={placement.id}>
+                  <line
+                    stroke="rgba(255, 255, 255, 0.92)"
+                    strokeLinecap="round"
+                    strokeWidth={3.5}
+                    x1={startX}
+                    x2={placement.anchorX}
+                    y1={startY}
+                    y2={placement.anchorY}
+                  />
+                  <line
+                    stroke={ANNOTATION_MARKER_FILL}
+                    strokeLinecap="round"
+                    strokeWidth={1.75}
+                    x1={startX}
+                    x2={placement.anchorX}
+                    y1={startY}
+                    y2={placement.anchorY}
+                  />
+                  <circle
+                    cx={placement.anchorX}
+                    cy={placement.anchorY}
+                    fill={ANNOTATION_MARKER_FILL}
+                    r={placement.anchorDotRadius}
+                    stroke={ANNOTATION_MARKER_RING}
+                    strokeWidth={1.25}
+                  />
+                </g>
+              );
+            })}
           </svg>
         ) : null}
 

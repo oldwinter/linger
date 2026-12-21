@@ -9,4 +9,6 @@ export const mediaAnnotationEntryMessages = defineMessages("mediaAnnotation", {
   annotateFile: "Annotate {name}",
   annotateFrame: "Annotate frame",
   annotateFrameFor: "Annotate current frame of {name}",
+  videoCaptureUnavailable:
+    "Could not open video frame annotation. Please try again.",
 });

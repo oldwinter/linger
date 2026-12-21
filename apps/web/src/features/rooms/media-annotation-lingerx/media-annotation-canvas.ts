@@ -144,14 +144,11 @@ function drawPinAnnotation(
   unit: number,
 ) {
   if (placement.hasCallout) {
-    // Draw a crisp leader line + anchor dot pointing to the exact original edge coordinate.
-    const dotRadius = Math.min(
-      Math.max(2, placement.radius * 0.28),
-      Math.max(2.5, unit * 3.5),
-    );
+    // Draw a crisp leader line from the outer rim of the badge to the exact
+    // anchor dot so the pointer stem and origin stay completely unobstructed.
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(placement.badgeX, placement.badgeY);
+    ctx.moveTo(placement.calloutStartX, placement.calloutStartY);
     ctx.lineTo(placement.anchorX, placement.anchorY);
     ctx.lineWidth = Math.max(3, unit * 4);
     ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
@@ -163,7 +160,13 @@ function drawPinAnnotation(
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.arc(placement.anchorX, placement.anchorY, dotRadius, 0, Math.PI * 2);
+    ctx.arc(
+      placement.anchorX,
+      placement.anchorY,
+      placement.anchorDotRadius,
+      0,
+      Math.PI * 2,
+    );
     ctx.fillStyle = ANNOTATION_MARKER_FILL;
     ctx.fill();
     ctx.lineWidth = Math.max(1.25, unit * 1.4);
@@ -186,12 +189,18 @@ function drawTimestampBadge(
   pill: TimestampPillGeometry,
   label: string,
 ) {
-  const radius = pill.height / 2;
+  const radius = Math.min(pill.width, pill.height) / 2;
 
   ctx.save();
   ctx.shadowColor = "rgba(0, 0, 0, 0.35)";
-  ctx.shadowBlur = Math.max(4, Math.round(pill.height * 0.3));
-  ctx.shadowOffsetY = Math.max(1, Math.round(pill.height * 0.08));
+  ctx.shadowBlur = Math.max(
+    3,
+    Math.round(Math.min(pill.width, pill.height) * 0.3),
+  );
+  ctx.shadowOffsetY = Math.max(
+    1,
+    Math.round(Math.min(pill.width, pill.height) * 0.08),
+  );
 
   drawRoundedRectPath(ctx, pill.x, pill.y, pill.width, pill.height, radius);
   ctx.fillStyle = TIMESTAMP_BG;
@@ -202,6 +211,26 @@ function drawTimestampBadge(
   ctx.strokeStyle = TIMESTAMP_BORDER;
   ctx.stroke();
 
+  ctx.font = `600 ${pill.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+
+  if (pill.orientation === "vertical") {
+    const centerX = pill.x + pill.width / 2;
+    const dotY = pill.y + pill.padX + pill.dotRadius;
+    ctx.beginPath();
+    ctx.arc(centerX, dotY, pill.dotRadius, 0, Math.PI * 2);
+    ctx.fillStyle = ANNOTATION_MARKER_FILL;
+    ctx.fill();
+
+    ctx.translate(centerX, dotY + pill.dotRadius + pill.dotGap);
+    ctx.rotate(Math.PI / 2);
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, 0, 0, pill.maxTextWidth);
+    ctx.restore();
+    return;
+  }
+
   const dotX = pill.x + pill.padX + pill.dotRadius;
   const centerY = pill.y + pill.height / 2;
   ctx.beginPath();
@@ -209,11 +238,15 @@ function drawTimestampBadge(
   ctx.fillStyle = ANNOTATION_MARKER_FILL;
   ctx.fill();
 
-  ctx.font = `600 ${pill.fontSize}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText(label, dotX + pill.dotRadius + pill.dotGap, centerY + 0.5);
+  ctx.fillText(
+    label,
+    dotX + pill.dotRadius + pill.dotGap,
+    centerY + 0.5,
+    pill.maxTextWidth,
+  );
   ctx.restore();
 }
 

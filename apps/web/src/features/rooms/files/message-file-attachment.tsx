@@ -211,6 +211,7 @@ function MessageVideo({
   const videoRef = useRef<HTMLVideoElement>(null);
   const [url, setUrl] = useState<string>();
   const [failed, setFailed] = useState(false);
+  const [annotateError, setAnnotateError] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -236,6 +237,7 @@ function MessageVideo({
 
   async function handleAnnotateFrame() {
     if (!mediaAnnotation?.canAnnotate || !url) return;
+    setAnnotateError(false);
     const videoEl = videoRef.current;
     videoEl?.pause();
     const currentTime =
@@ -277,13 +279,9 @@ function MessageVideo({
         videoUrl: url,
       });
     } catch {
-      mediaAnnotation.openVideoAnnotation({
-        durationSec: duration,
-        filename,
-        initialError: "capture_failed",
-        initialTimestampSec: currentTime,
-        videoUrl: url,
-      });
+      // Surface an independent inline alert without relying on another lazy
+      // module chunk that may fail under the same offline/load condition.
+      setAnnotateError(true);
     }
   }
 
@@ -302,19 +300,41 @@ function MessageVideo({
         src={url}
       />
       {mediaAnnotation?.canAnnotate && url ? (
-        <div className="flex items-center justify-end border-t border-app-border bg-app-surface px-2.5 py-1.5">
-          <Button
-            aria-label={t(mediaAnnotationEntryMessages.annotateFrameFor, {
-              name: filename,
-            })}
-            data-testid="message-video-annotate-frame"
-            onClick={() => void handleAnnotateFrame()}
-            size="compact"
-            tone="subtle"
-          >
-            <Icon icon={Camera01Icon} size={14} />
-            <span>{t(mediaAnnotationEntryMessages.annotateFrame)}</span>
-          </Button>
+        <div className="flex flex-col border-t border-app-border bg-app-surface">
+          <div className="flex items-center justify-end px-2.5 py-1.5">
+            <Button
+              aria-label={t(mediaAnnotationEntryMessages.annotateFrameFor, {
+                name: filename,
+              })}
+              data-testid="message-video-annotate-frame"
+              onClick={() => void handleAnnotateFrame()}
+              size="compact"
+              tone="subtle"
+            >
+              <Icon icon={Camera01Icon} size={14} />
+              <span>{t(mediaAnnotationEntryMessages.annotateFrame)}</span>
+            </Button>
+          </div>
+          {annotateError ? (
+            <div
+              className="flex items-center justify-between gap-2 border-t border-app-danger-border bg-app-status-danger-surface px-2.5 py-1.5 text-xs text-app-danger"
+              data-testid="message-video-annotate-error"
+              role="alert"
+            >
+              <span>
+                {t(mediaAnnotationEntryMessages.videoCaptureUnavailable)}
+              </span>
+              <Button
+                aria-label={t(commonMessages.close)}
+                data-voice-close
+                onClick={() => setAnnotateError(false)}
+                size="compactIcon"
+                tone="ghost"
+              >
+                <Icon icon={Cancel01Icon} size={12} />
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </div>

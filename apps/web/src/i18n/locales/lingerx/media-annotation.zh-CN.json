@@ -56,6 +56,7 @@
     "undo": "撤销",
     "undoShortcut": "撤销（{shortcut}）",
     "videoCaptureFailed": "暂时无法截取该视频画面，请稍后重试",
+    "videoCaptureUnavailable": "暂时无法打开视频帧批注，请稍后重试",
     "videoCorsRestricted": "该外部视频受安全限制无法截取画面",
     "videoPause": "暂停视频",
     "videoPlay": "播放视频",

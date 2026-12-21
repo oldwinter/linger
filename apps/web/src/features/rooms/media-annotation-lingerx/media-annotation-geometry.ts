@@ -22,10 +22,13 @@ export interface MarkerMetrics {
 }
 
 export interface ResolvedPinPlacement {
+  readonly anchorDotRadius: number;
   readonly anchorX: number;
   readonly anchorY: number;
   readonly badgeX: number;
   readonly badgeY: number;
+  readonly calloutStartX: number;
+  readonly calloutStartY: number;
   readonly hasCallout: boolean;
   readonly id: string;
   readonly number: number;
@@ -50,12 +53,16 @@ export type TimestampCorner =
   | "bottom-left"
   | "bottom-right";
 
+export type TimestampOrientation = "horizontal" | "vertical";
+
 export interface TimestampPillGeometry {
   readonly corner: TimestampCorner;
   readonly dotGap: number;
   readonly dotRadius: number;
   readonly fontSize: number;
   readonly height: number;
+  readonly maxTextWidth: number;
+  readonly orientation: TimestampOrientation;
   readonly padX: number;
   readonly padY: number;
   readonly width: number;
@@ -115,11 +122,84 @@ export function computeMarkerMetrics(
   };
 }
 
+const EIGHT_DIRECTIONS: readonly (readonly [number, number])[] = [
+  [-1, 0],
+  [1, 0],
+  [0, -1],
+  [0, 1],
+  [-Math.SQRT1_2, -Math.SQRT1_2],
+  [-Math.SQRT1_2, Math.SQRT1_2],
+  [Math.SQRT1_2, -Math.SQRT1_2],
+  [Math.SQRT1_2, Math.SQRT1_2],
+];
+
+const RING_MULTIPLIERS: readonly number[] = [
+  1.0, 1.35, 1.8, 2.3, 2.9, 3.6, 4.5, 5.6,
+];
+
+function computeIdealBadgeCenter(input: {
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly minCalloutDist: number;
+  readonly minX: number;
+  readonly minY: number;
+}): { readonly needsCallout: boolean; readonly x: number; readonly y: number } {
+  const { anchorX, anchorY, maxX, maxY, minCalloutDist, minX, minY } = input;
+  const clampedX = clamp(anchorX, minX, maxX);
+  const clampedY = clamp(anchorY, minY, maxY);
+  const rawShift = Math.hypot(clampedX - anchorX, clampedY - anchorY);
+
+  // Interior anchor: badge sits right on the exact anchor with no callout needed.
+  if (rawShift <= 0.5) {
+    return { needsCallout: false, x: anchorX, y: anchorY };
+  }
+
+  // Edge/corner anchor already displaced far enough to expose leader stem + dot.
+  if (rawShift >= minCalloutDist) {
+    return { needsCallout: true, x: clampedX, y: clampedY };
+  }
+
+  // Push badge cleanly inward along the edge normal so its circle never covers
+  // the exact anchor dot and leader stem.
+  const inX = (clampedX - anchorX) / rawShift;
+  const inY = (clampedY - anchorY) / rawShift;
+  const pushedX = clamp(anchorX + inX * minCalloutDist, minX, maxX);
+  const pushedY = clamp(anchorY + inY * minCalloutDist, minY, maxY);
+  if (
+    Math.hypot(pushedX - anchorX, pushedY - anchorY) >=
+    minCalloutDist - 0.5
+  ) {
+    return { needsCallout: true, x: pushedX, y: pushedY };
+  }
+
+  // Thin strip fallback (e.g. 2048x32 or 32x2048): pick the closest in-bounds
+  // direction along the available axis that still exposes the callout cleanly.
+  let bestX = pushedX;
+  let bestY = pushedY;
+  let bestDist = Math.hypot(pushedX - anchorX, pushedY - anchorY);
+  for (const [dx, dy] of EIGHT_DIRECTIONS) {
+    const cx = clamp(anchorX + dx * minCalloutDist, minX, maxX);
+    const cy = clamp(anchorY + dy * minCalloutDist, minY, maxY);
+    const dist = Math.hypot(cx - anchorX, cy - anchorY);
+    if (dist > bestDist + 0.25) {
+      bestDist = dist;
+      bestX = cx;
+      bestY = cy;
+    }
+  }
+  return { needsCallout: true, x: bestX, y: bestY };
+}
+
 /**
- * Computes exact pixel placements for all pins, clamping badges inside the
- * canvas bounds, separating overlapping edge-clamped badges deterministically,
- * and flagging `hasCallout` whenever a badge shifts away from its raw anchor
- * so a leader line & dot point precisely to the original normalized coordinate.
+ * Computes exact pixel placements for all pins:
+ * - clamps every badge strictly within `[0, width] x [0, height]`;
+ * - offsets edge pins far enough inward so the exact anchor dot and leader stem
+ *   remain visibly exposed outside the badge circle;
+ * - resolves badge collisions in all 8 directions (left/right/up/down +
+ *   diagonals across expanding rings) so any two pins along any of the 4 edges,
+ *   in either placement order, stay non-overlapping.
  */
 export function resolvePinPlacements(
   pins: readonly PinAnnotation[],
@@ -135,96 +215,206 @@ export function resolvePinPlacements(
   const minY = Math.min(safeHeight / 2, pinRadius + edgePad);
   const maxY = Math.max(safeHeight / 2, safeHeight - pinRadius - edgePad);
 
-  const placements = pins.map((pin) => {
-    const anchorX = clampNorm(pin.x) * safeWidth;
-    const anchorY = clampNorm(pin.y) * safeHeight;
-    const badgeX = clamp(anchorX, minX, maxX);
-    const badgeY = clamp(anchorY, minY, maxY);
-    return {
+  const anchorDotRadius = Math.min(
+    Math.max(2, pinRadius * 0.28),
+    Math.max(2.5, metrics.unit * 3.5),
+  );
+  const minCalloutDist =
+    pinRadius + anchorDotRadius + Math.max(4, Math.round(pinRadius * 0.3));
+  const minSeparation = pinRadius * 2.15;
+  const anchorClearance = pinRadius + anchorDotRadius + 2;
+
+  const anchors = pins.map((pin) => ({
+    anchorX: clampNorm(pin.x) * safeWidth,
+    anchorY: clampNorm(pin.y) * safeHeight,
+    pin,
+  }));
+
+  const placed: {
+    readonly anchorX: number;
+    readonly anchorY: number;
+    readonly badgeX: number;
+    readonly badgeY: number;
+    readonly id: string;
+    readonly number: number;
+  }[] = [];
+
+  for (let index = 0; index < anchors.length; index += 1) {
+    const { anchorX, anchorY, pin } = anchors[index]!;
+    const ideal = computeIdealBadgeCenter({
       anchorX,
       anchorY,
-      badgeX,
-      badgeY,
-      hasCallout: Math.hypot(badgeX - anchorX, badgeY - anchorY) > 1.5,
-      id: pin.id,
-      number: pin.number,
-      radius: pinRadius,
+      maxX,
+      maxY,
+      minCalloutDist,
+      minX,
+      minY,
+    });
+
+    const isBadgeClear = (cx: number, cy: number): boolean => {
+      for (const other of placed) {
+        if (Math.hypot(cx - other.badgeX, cy - other.badgeY) < minSeparation) {
+          return false;
+        }
+      }
+      return true;
     };
-  });
 
-  // Separate pins whose clamped badge centers collide (e.g. (0, 0) vs (1%, 1%)).
-  const minSeparation = pinRadius * 2.15;
-  for (let pass = 0; pass < 4; pass += 1) {
-    let adjusted = false;
-    for (let i = 0; i < placements.length; i += 1) {
-      for (let j = i + 1; j < placements.length; j += 1) {
-        const first = placements[i]!;
-        const second = placements[j]!;
-        const dx = second.badgeX - first.badgeX;
-        const dy = second.badgeY - first.badgeY;
-        const dist = Math.hypot(dx, dy);
-        if (dist >= minSeparation) continue;
+    const isOwnAnchorExposed = (cx: number, cy: number): boolean => {
+      const dist = Math.hypot(cx - anchorX, cy - anchorY);
+      if (!ideal.needsCallout && dist <= 0.5) return true;
+      return dist >= minCalloutDist - 0.5;
+    };
 
-        // Pick a deterministic direction away from the anchor delta (or diagonal fallback).
-        const anchorDx = second.anchorX - first.anchorX;
-        const anchorDy = second.anchorY - first.anchorY;
-        const anchorDist = Math.hypot(anchorDx, anchorDy);
-        let ux: number;
-        let uy: number;
-        if (dist > 0.5) {
-          ux = dx / dist;
-          uy = dy / dist;
-        } else if (anchorDist > 0.25) {
-          ux = anchorDx / anchorDist;
-          uy = anchorDy / anchorDist;
+    const avoidsOtherAnchors = (cx: number, cy: number): boolean => {
+      for (let otherIdx = 0; otherIdx < anchors.length; otherIdx += 1) {
+        if (otherIdx === index) continue;
+        const other = anchors[otherIdx]!;
+        if (
+          Math.hypot(cx - other.anchorX, cy - other.anchorY) < anchorClearance
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    let chosenX = ideal.x;
+    let chosenY = ideal.y;
+
+    const idealValid =
+      isBadgeClear(ideal.x, ideal.y) &&
+      isOwnAnchorExposed(ideal.x, ideal.y) &&
+      avoidsOtherAnchors(ideal.x, ideal.y);
+
+    if (!idealValid) {
+      const candidates: { readonly x: number; readonly y: number }[] = [
+        { x: ideal.x, y: ideal.y },
+      ];
+      // Search outward from both the ideal point and raw anchor across all 8
+      // directions so no edge wall (left, right, top, bottom) can trap placement.
+      for (const [dx, dy] of EIGHT_DIRECTIONS) {
+        candidates.push({
+          x: clamp(anchorX + dx * minCalloutDist, minX, maxX),
+          y: clamp(anchorY + dy * minCalloutDist, minY, maxY),
+        });
+      }
+      for (const mult of RING_MULTIPLIERS) {
+        const radius = minSeparation * mult;
+        for (const [dx, dy] of EIGHT_DIRECTIONS) {
+          candidates.push({
+            x: clamp(ideal.x + dx * radius, minX, maxX),
+            y: clamp(ideal.y + dy * radius, minY, maxY),
+          });
+          candidates.push({
+            x: clamp(anchorX + dx * radius, minX, maxX),
+            y: clamp(anchorY + dy * radius, minY, maxY),
+          });
+        }
+      }
+
+      let bestTier = 0;
+      let bestAnchorDist = Number.POSITIVE_INFINITY;
+      let bestMinPlacedDist = -1;
+
+      for (const cand of candidates) {
+        const badgeClear = isBadgeClear(cand.x, cand.y);
+        const ownExposed = isOwnAnchorExposed(cand.x, cand.y);
+        const otherClear = avoidsOtherAnchors(cand.x, cand.y);
+        const anchorDist = Math.hypot(cand.x - anchorX, cand.y - anchorY);
+
+        let tier: number;
+        if (badgeClear && ownExposed && otherClear) {
+          tier = 4;
+        } else if (badgeClear && ownExposed) {
+          tier = 3;
+        } else if (badgeClear) {
+          tier = 2;
         } else {
-          ux = 0.78;
-          uy = 0.62;
+          tier = 1;
         }
 
-        const push = minSeparation - dist;
-        // Prefer nudging the second pin outward from the first; if constrained
-        // by a wall, try sliding along the longer axis inside bounds.
-        const nextSecondX = clamp(second.badgeX + ux * push, minX, maxX);
-        const nextSecondY = clamp(second.badgeY + uy * push, minY, maxY);
-        if (
-          Math.hypot(nextSecondX - first.badgeX, nextSecondY - first.badgeY) >
-          dist + 0.5
-        ) {
-          second.badgeX = nextSecondX;
-          second.badgeY = nextSecondY;
-          adjusted = true;
-        } else {
-          const altX = clamp(
-            second.badgeX + (safeWidth >= safeHeight ? push : 0),
-            minX,
-            maxX,
-          );
-          const altY = clamp(
-            second.badgeY + (safeHeight > safeWidth ? push : 0),
-            minY,
-            maxY,
-          );
-          if (
-            Math.hypot(altX - first.badgeX, altY - first.badgeY) >
-            dist + 0.5
-          ) {
-            second.badgeX = altX;
-            second.badgeY = altY;
-            adjusted = true;
+        if (tier > bestTier) {
+          bestTier = tier;
+          bestAnchorDist = anchorDist;
+          bestMinPlacedDist =
+            placed.length === 0
+              ? Number.POSITIVE_INFINITY
+              : Math.min(
+                  ...placed.map((other) =>
+                    Math.hypot(cand.x - other.badgeX, cand.y - other.badgeY),
+                  ),
+                );
+          chosenX = cand.x;
+          chosenY = cand.y;
+          continue;
+        }
+
+        if (tier === bestTier) {
+          if (tier >= 2) {
+            if (anchorDist < bestAnchorDist - 0.25) {
+              bestAnchorDist = anchorDist;
+              chosenX = cand.x;
+              chosenY = cand.y;
+            }
+          } else {
+            const minPlacedDist =
+              placed.length === 0
+                ? Number.POSITIVE_INFINITY
+                : Math.min(
+                    ...placed.map((other) =>
+                      Math.hypot(cand.x - other.badgeX, cand.y - other.badgeY),
+                    ),
+                  );
+            if (minPlacedDist > bestMinPlacedDist + 0.25) {
+              bestMinPlacedDist = minPlacedDist;
+              bestAnchorDist = anchorDist;
+              chosenX = cand.x;
+              chosenY = cand.y;
+            }
           }
         }
       }
     }
-    if (!adjusted) break;
+
+    placed.push({
+      anchorX,
+      anchorY,
+      badgeX: chosenX,
+      badgeY: chosenY,
+      id: pin.id,
+      number: pin.number,
+    });
   }
 
-  for (const item of placements) {
-    item.hasCallout =
-      Math.hypot(item.badgeX - item.anchorX, item.badgeY - item.anchorY) > 1.5;
-  }
-
-  return placements;
+  return placed.map((item) => {
+    const dist = Math.hypot(
+      item.badgeX - item.anchorX,
+      item.badgeY - item.anchorY,
+    );
+    const hasCallout = dist > 0.5;
+    const calloutStartX =
+      hasCallout && dist > pinRadius
+        ? item.badgeX + ((item.anchorX - item.badgeX) / dist) * pinRadius
+        : item.badgeX;
+    const calloutStartY =
+      hasCallout && dist > pinRadius
+        ? item.badgeY + ((item.anchorY - item.badgeY) / dist) * pinRadius
+        : item.badgeY;
+    return {
+      anchorDotRadius,
+      anchorX: item.anchorX,
+      anchorY: item.anchorY,
+      badgeX: item.badgeX,
+      badgeY: item.badgeY,
+      calloutStartX,
+      calloutStartY,
+      hasCallout,
+      id: item.id,
+      number: item.number,
+      radius: pinRadius,
+    };
+  });
 }
 
 /**
@@ -276,8 +466,9 @@ function overlapArea(a: ObstacleRect, b: ObstacleRect): number {
 
 /**
  * Chooses the cleanest corner (`top-left`, `top-right`, `bottom-left`,
- * `bottom-right`) for the video timestamp pill so it avoids overlapping
- * annotation pins and boxes in both live preview and exported PNGs.
+ * `bottom-right`) and orientation (`horizontal` or `vertical` for ultra-narrow
+ * portrait frames such as `32x2048`) for the video timestamp pill, ensuring
+ * the pill and its text stay strictly within `[0, width] x [0, height]`.
  */
 export function resolveTimestampBadgePlacement(input: {
   readonly annotations: readonly MediaAnnotationItem[];
@@ -288,25 +479,90 @@ export function resolveTimestampBadgePlacement(input: {
 }): TimestampPillGeometry {
   const safeWidth = Math.max(1, input.width);
   const safeHeight = Math.max(1, input.height);
+  const minEdge = Math.min(safeWidth, safeHeight);
   const metrics = computeMarkerMetrics(safeWidth, safeHeight);
+
   const scaleCap = Math.min(1, safeHeight / 80, safeWidth / 220);
   const unit = metrics.unit * Math.max(0.45, scaleCap);
-  const fontSize = Math.max(10, Math.round(unit * 19));
-  const padX = Math.max(7, Math.round(unit * 15));
-  const padY = Math.max(4, Math.round(unit * 9));
-  const dotRadius = Math.max(2.5, Math.round(unit * 5));
-  const dotGap = Math.max(5, Math.round(unit * 10));
-  const margin = Math.max(
-    4,
-    Math.min(Math.round(unit * 18), Math.floor(safeHeight * 0.12)),
+  const maxMargin = Math.max(1, Math.floor(minEdge * 0.12));
+  const margin = Math.min(maxMargin, Math.max(1, Math.round(unit * 18)));
+  const maxBoxW = Math.max(1, safeWidth - margin * 2);
+  const maxBoxH = Math.max(1, safeHeight - margin * 2);
+
+  // Switch to vertical 90-degree pill when canvas is an ultra-narrow portrait
+  // strip (e.g. 32x2048) that cannot fit a legible horizontal timestamp.
+  const minHorizontalComfortableW = Math.max(44, input.label.length * 6 + 18);
+  const orientation: TimestampOrientation =
+    safeHeight > safeWidth &&
+    maxBoxW < minHorizontalComfortableW &&
+    maxBoxH > maxBoxW * 1.5
+      ? "vertical"
+      : "horizontal";
+
+  const availableLength = orientation === "vertical" ? maxBoxH : maxBoxW;
+  const availableThickness = orientation === "vertical" ? maxBoxW : maxBoxH;
+
+  let fontSize = Math.min(
+    Math.max(8, Math.round(unit * 19)),
+    Math.max(6, Math.floor(availableThickness * 0.56)),
   );
+  let padY = Math.max(
+    1,
+    Math.min(
+      Math.round(fontSize * 0.45),
+      Math.floor(Math.max(0, availableThickness - fontSize) / 2),
+    ),
+  );
+  let padX = Math.max(2, Math.round(fontSize * 0.72));
+  let dotRadius = Math.max(
+    1.5,
+    Math.min(
+      Math.round(fontSize * 0.25),
+      Math.max(1.5, availableThickness / 5),
+    ),
+  );
+  let dotGap = Math.max(2, Math.round(fontSize * 0.45));
+
   const approxTextWidth =
     input.measuredTextWidth ?? input.label.length * fontSize * 0.62;
-  const pillWidth = Math.min(
-    safeWidth - margin * 2,
-    padX * 2 + dotRadius * 2 + dotGap + approxTextWidth,
+  const neededLength = padX * 2 + dotRadius * 2 + dotGap + approxTextWidth;
+
+  if (neededLength > availableLength && neededLength > 0) {
+    const shrink = availableLength / neededLength;
+    fontSize = Math.max(5, Math.floor(fontSize * shrink));
+    padX = Math.max(1, Math.floor(padX * shrink));
+    dotRadius = Math.max(1, Math.floor(dotRadius * shrink));
+    dotGap = Math.max(1, Math.floor(dotGap * shrink));
+    padY = Math.max(
+      1,
+      Math.min(
+        Math.round(fontSize * 0.42),
+        Math.floor(Math.max(0, availableThickness - fontSize) / 2),
+      ),
+    );
+  }
+
+  const chromeLength = padX * 2 + dotRadius * 2 + dotGap;
+  const maxTextWidth = Math.max(1, availableLength - chromeLength);
+  const fittedTextWidth = Math.min(
+    maxTextWidth,
+    Math.ceil(
+      input.measuredTextWidth !== undefined && neededLength <= availableLength
+        ? input.measuredTextWidth
+        : input.label.length * fontSize * 0.62,
+    ),
   );
-  const pillHeight = Math.min(safeHeight - margin * 2, fontSize + padY * 2);
+  const pillLength = Math.min(
+    availableLength,
+    Math.max(1, chromeLength + fittedTextWidth),
+  );
+  const pillThickness = Math.min(
+    availableThickness,
+    Math.max(1, fontSize + padY * 2),
+  );
+
+  const pillWidth = orientation === "vertical" ? pillThickness : pillLength;
+  const pillHeight = orientation === "vertical" ? pillLength : pillThickness;
 
   const pins = input.annotations.filter(
     (item): item is PinAnnotation => item.kind === "pin",
@@ -344,27 +600,28 @@ export function resolveTimestampBadgePlacement(input: {
     }),
   ];
 
+  const rightX = clamp(
+    safeWidth - margin - pillWidth,
+    0,
+    Math.max(0, safeWidth - pillWidth),
+  );
+  const bottomY = clamp(
+    safeHeight - margin - pillHeight,
+    0,
+    Math.max(0, safeHeight - pillHeight),
+  );
+  const leftX = clamp(margin, 0, Math.max(0, safeWidth - pillWidth));
+  const topY = clamp(margin, 0, Math.max(0, safeHeight - pillHeight));
+
   const corners: readonly {
     readonly corner: TimestampCorner;
     readonly x: number;
     readonly y: number;
   }[] = [
-    { corner: "top-left", x: margin, y: margin },
-    {
-      corner: "top-right",
-      x: Math.max(margin, safeWidth - margin - pillWidth),
-      y: margin,
-    },
-    {
-      corner: "bottom-left",
-      x: margin,
-      y: Math.max(margin, safeHeight - margin - pillHeight),
-    },
-    {
-      corner: "bottom-right",
-      x: Math.max(margin, safeWidth - margin - pillWidth),
-      y: Math.max(margin, safeHeight - margin - pillHeight),
-    },
+    { corner: "top-left", x: leftX, y: topY },
+    { corner: "top-right", x: rightX, y: topY },
+    { corner: "bottom-left", x: leftX, y: bottomY },
+    { corner: "bottom-right", x: rightX, y: bottomY },
   ];
 
   let best = corners[0]!;
@@ -396,6 +653,8 @@ export function resolveTimestampBadgePlacement(input: {
     dotRadius,
     fontSize,
     height: pillHeight,
+    maxTextWidth,
+    orientation,
     padX,
     padY,
     width: pillWidth,

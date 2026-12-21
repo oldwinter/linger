@@ -72,6 +72,7 @@ function createFake2dContext(
     moveTo: vi.fn(),
     quadraticCurveTo: vi.fn(),
     restore: vi.fn(),
+    rotate: vi.fn(),
     save: vi.fn(),
     shadowBlur: 0,
     shadowColor: "",
@@ -81,6 +82,7 @@ function createFake2dContext(
     strokeStyle: "",
     textAlign: "left" as CanvasTextAlign,
     textBaseline: "alphabetic" as CanvasTextBaseline,
+    translate: vi.fn(),
     ...overrides,
   } as unknown as CanvasRenderingContext2D;
 }
@@ -223,6 +225,147 @@ describe("shared marker geometry, edge callouts, ultra-flat bounds, and timestam
     }
   });
 
+  it("separates dual same-edge pins on all 4 edges in both forward and reverse order and keeps single edge callouts outside badge circles", () => {
+    const edgeCases: readonly {
+      readonly label: string;
+      readonly pair: readonly [
+        { readonly x: number; readonly y: number },
+        { readonly x: number; readonly y: number },
+      ];
+    }[] = [
+      {
+        label: "right-edge forward",
+        pair: [
+          { x: 0.982, y: 0.5 },
+          { x: 0.998, y: 0.5 },
+        ],
+      },
+      {
+        label: "right-edge reverse",
+        pair: [
+          { x: 0.998, y: 0.5 },
+          { x: 0.982, y: 0.5 },
+        ],
+      },
+      {
+        label: "left-edge forward",
+        pair: [
+          { x: 0.002, y: 0.5 },
+          { x: 0.018, y: 0.5 },
+        ],
+      },
+      {
+        label: "left-edge reverse",
+        pair: [
+          { x: 0.018, y: 0.5 },
+          { x: 0.002, y: 0.5 },
+        ],
+      },
+      {
+        label: "top-edge forward",
+        pair: [
+          { x: 0.5, y: 0.004 },
+          { x: 0.5, y: 0.022 },
+        ],
+      },
+      {
+        label: "top-edge reverse",
+        pair: [
+          { x: 0.5, y: 0.022 },
+          { x: 0.5, y: 0.004 },
+        ],
+      },
+      {
+        label: "bottom-edge forward",
+        pair: [
+          { x: 0.5, y: 0.978 },
+          { x: 0.5, y: 0.996 },
+        ],
+      },
+      {
+        label: "bottom-edge reverse",
+        pair: [
+          { x: 0.5, y: 0.996 },
+          { x: 0.5, y: 0.978 },
+        ],
+      },
+    ];
+
+    for (const dims of [
+      { height: 563, width: 1000 },
+      { height: 1152, width: 2048 },
+    ]) {
+      for (const testCase of edgeCases) {
+        const [a, b] = resolvePinPlacements(
+          [
+            {
+              id: "p1",
+              kind: "pin",
+              note: "First",
+              number: 1,
+              x: testCase.pair[0].x,
+              y: testCase.pair[0].y,
+            },
+            {
+              id: "p2",
+              kind: "pin",
+              note: "Second",
+              number: 2,
+              x: testCase.pair[1].x,
+              y: testCase.pair[1].y,
+            },
+          ],
+          dims.width,
+          dims.height,
+        );
+        expect(a, testCase.label).toBeDefined();
+        expect(b, testCase.label).toBeDefined();
+        const separation = Math.hypot(
+          b!.badgeX - a!.badgeX,
+          b!.badgeY - a!.badgeY,
+        );
+        expect(separation, testCase.label).toBeGreaterThanOrEqual(
+          a!.radius * 2,
+        );
+        for (const pin of [a!, b!]) {
+          expect(pin.badgeX - pin.radius).toBeGreaterThanOrEqual(0);
+          expect(pin.badgeY - pin.radius).toBeGreaterThanOrEqual(0);
+          expect(pin.badgeX + pin.radius).toBeLessThanOrEqual(dims.width);
+          expect(pin.badgeY + pin.radius).toBeLessThanOrEqual(dims.height);
+          const anchorDist = Math.hypot(
+            pin.badgeX - pin.anchorX,
+            pin.badgeY - pin.anchorY,
+          );
+          if (pin.hasCallout) {
+            expect(anchorDist, testCase.label).toBeGreaterThan(
+              pin.radius + pin.anchorDotRadius,
+            );
+          }
+        }
+      }
+    }
+
+    // Single pin near right edge (x=99%): callout stem & anchor dot must sit strictly outside badge circle.
+    const [singleEdge] = resolvePinPlacements(
+      [{ id: "p1", kind: "pin", note: "Edge", number: 1, x: 0.99, y: 0.5 }],
+      1000,
+      563,
+    );
+    expect(singleEdge!.hasCallout).toBe(true);
+    const badgeToAnchor = Math.hypot(
+      singleEdge!.anchorX - singleEdge!.badgeX,
+      singleEdge!.anchorY - singleEdge!.badgeY,
+    );
+    expect(badgeToAnchor).toBeGreaterThan(
+      singleEdge!.radius + singleEdge!.anchorDotRadius,
+    );
+    const exposedStem = Math.hypot(
+      singleEdge!.anchorX - singleEdge!.calloutStartX,
+      singleEdge!.anchorY - singleEdge!.calloutStartY,
+    );
+    expect(exposedStem).toBeGreaterThan(singleEdge!.anchorDotRadius);
+  });
+
   it("clamps badge radii and coordinates strictly inside ultra-flat 2048x32 images", () => {
     const metrics = computeMarkerMetrics(2048, 32);
     expect(metrics.pinRadius * 2).toBeLessThanOrEqual(32);
@@ -283,6 +426,40 @@ describe("shared marker geometry, edge callouts, ultra-flat bounds, and timestam
       width: 1280,
     });
     expect(topRowBusy.corner).toBe("bottom-left");
+  });
+
+  it("keeps timestamp pills strictly inside both ultra-narrow 32x2048 and ultra-flat 2048x32 frames", () => {
+    const narrowPortrait = resolveTimestampBadgePlacement({
+      annotations: [],
+      height: 2048,
+      label: "00:14",
+      measuredTextWidth: 50,
+      width: 32,
+    });
+    expect(narrowPortrait.orientation).toBe("vertical");
+    expect(narrowPortrait.width).toBeGreaterThan(0);
+    expect(narrowPortrait.height).toBeGreaterThan(0);
+    expect(narrowPortrait.maxTextWidth).toBeGreaterThan(0);
+    expect(narrowPortrait.x).toBeGreaterThanOrEqual(0);
+    expect(narrowPortrait.y).toBeGreaterThanOrEqual(0);
+    expect(narrowPortrait.x + narrowPortrait.width).toBeLessThanOrEqual(32);
+    expect(narrowPortrait.y + narrowPortrait.height).toBeLessThanOrEqual(2048);
+
+    const ultraFlat = resolveTimestampBadgePlacement({
+      annotations: [],
+      height: 32,
+      label: "00:14",
+      measuredTextWidth: 50,
+      width: 2048,
+    });
+    expect(ultraFlat.orientation).toBe("horizontal");
+    expect(ultraFlat.width).toBeGreaterThan(0);
+    expect(ultraFlat.height).toBeGreaterThan(0);
+    expect(ultraFlat.maxTextWidth).toBeGreaterThan(0);
+    expect(ultraFlat.x).toBeGreaterThanOrEqual(0);
+    expect(ultraFlat.y).toBeGreaterThanOrEqual(0);
+    expect(ultraFlat.x + ultraFlat.width).toBeLessThanOrEqual(2048);
+    expect(ultraFlat.y + ultraFlat.height).toBeLessThanOrEqual(32);
   });
 });
 
@@ -464,6 +641,43 @@ describe("media-annotation reducer state machine", () => {
     expect(Object.keys(state.mediaPool).length).toBeLessThanOrEqual(10);
   });
 
+  it("prunes mediaPool to <= 10 even when re-capturing an 11th frame after deleting all active frames", () => {
+    let state = createInitialVideoAnnotationState(
+      makeFrame(1, { dataUrl: "data:image/png;base64,POOL_1" }),
+    );
+    for (let sec = 2; sec <= 10; sec += 1) {
+      state = mediaAnnotationReducer(state, {
+        frame: makeFrame(sec, {
+          dataUrl: `data:image/png;base64,POOL_${sec}`,
+        }),
+        type: "add_video_frame",
+      });
+      if (state.frames.length >= MAX_VIDEO_FRAMES) {
+        state = mediaAnnotationReducer(state, {
+          frameId: state.frames[0]!.id,
+          type: "delete_video_frame",
+        });
+      }
+    }
+    // Delete every remaining active frame so frames.length === 0 while past still holds 10 unique media keys.
+    while (state.frames.length > 0) {
+      state = mediaAnnotationReducer(state, {
+        frameId: state.frames[0]!.id,
+        type: "delete_video_frame",
+      });
+    }
+    expect(state.frames).toHaveLength(0);
+    expect(Object.keys(state.mediaPool).length).toBeLessThanOrEqual(10);
+
+    // Capturing an 11th unique frame from empty frames must still prune mediaPool <= 10.
+    state = mediaAnnotationReducer(state, {
+      frame: makeFrame(11, { dataUrl: "data:image/png;base64,POOL_11" }),
+      type: "add_video_frame",
+    });
+    expect(state.frames).toHaveLength(1);
+    expect(Object.keys(state.mediaPool).length).toBeLessThanOrEqual(10);
+  });
+
   it("sorts multi-frame video annotations ascending by timestamp, enforces frame cap, and handles frame deletion", () => {
     let state = createInitialVideoAnnotationState(makeFrame(28));
     const frame28Id = state.activeFrameId;
@@ -616,8 +830,83 @@ describe("canvas compositing export and structured SecurityError classification"
       "00:14",
       expect.any(Number),
       expect.any(Number),
+      expect.any(Number),
     );
     expect(ANNOTATION_MARKER_FILL).toBe("#c81e2c");
+  });
+
+  it("exports non-overlapping right-edge dual pins (98.2% & 99.8%) and keeps 32x2048 / 2048x32 timestamps in bounds", async () => {
+    const fakeCtx = createFake2dContext();
+    spyCanvas2dContext(fakeCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob(["png-data"], { type: "image/png" }));
+    });
+
+    const dualEdge = await renderAnnotatedImageFile({
+      annotations: [
+        { id: "p1", kind: "pin", note: "Inner", number: 1, x: 0.982, y: 0.5 },
+        { id: "p2", kind: "pin", note: "Outer", number: 2, x: 0.998, y: 0.5 },
+      ],
+      filename: "dual-right-edge.png",
+      naturalHeight: 2160,
+      naturalWidth: 3840,
+      source: document.createElement("img"),
+    });
+    expect(dualEdge.ok).toBe(true);
+    const fillCalls = vi.mocked(fakeCtx.fillText).mock.calls;
+    const pin1Call = fillCalls.find(([label]) => label === "1");
+    const pin2Call = fillCalls.find(([label]) => label === "2");
+    expect(pin1Call).toBeDefined();
+    expect(pin2Call).toBeDefined();
+    expect(
+      Math.hypot(
+        Number(pin2Call![1]) - Number(pin1Call![1]),
+        Number(pin2Call![2]) - Number(pin1Call![2]),
+      ),
+    ).toBeGreaterThanOrEqual(60);
+
+    // 32x2048 narrow portrait video rotates timestamp vertically inside [0..32] x [0..2048]
+    const narrowCtx = createFake2dContext();
+    spyCanvas2dContext(narrowCtx);
+    const narrowRes = await renderAnnotatedImageFile({
+      annotations: [],
+      filename: "narrow-00-14-annotated.png",
+      naturalHeight: 2048,
+      naturalWidth: 32,
+      source: document.createElement("img"),
+      timestampLabel: "00:14",
+    });
+    expect(narrowRes.ok).toBe(true);
+    expect(narrowCtx.rotate).toHaveBeenCalledWith(Math.PI / 2);
+    const [tx, ty] = vi.mocked(narrowCtx.translate).mock.calls[0]!;
+    expect(tx).toBeGreaterThan(0);
+    expect(tx).toBeLessThan(32);
+    expect(ty).toBeGreaterThan(0);
+    const narrowTextCall = vi.mocked(narrowCtx.fillText).mock.calls[0]!;
+    expect(narrowTextCall[0]).toBe("00:14");
+    expect(ty + Number(narrowTextCall[3])).toBeLessThanOrEqual(2048);
+
+    // 2048x32 ultra-flat video renders horizontal timestamp strictly inside [0..2048] x [0..32]
+    const flatCtx = createFake2dContext();
+    spyCanvas2dContext(flatCtx);
+    const flatRes = await renderAnnotatedImageFile({
+      annotations: [],
+      filename: "flat-00-14-annotated.png",
+      naturalHeight: 32,
+      naturalWidth: 2048,
+      source: document.createElement("img"),
+      timestampLabel: "00:14",
+    });
+    expect(flatRes.ok).toBe(true);
+    expect(flatCtx.rotate).not.toHaveBeenCalled();
+    const flatTextCall = vi.mocked(flatCtx.fillText).mock.calls[0]!;
+    expect(flatTextCall[0]).toBe("00:14");
+    expect(Number(flatTextCall[1])).toBeGreaterThan(0);
+    expect(
+      Number(flatTextCall[1]) + Number(flatTextCall[3]),
+    ).toBeLessThanOrEqual(2048);
+    expect(Number(flatTextCall[2])).toBeGreaterThan(0);
+    expect(Number(flatTextCall[2])).toBeLessThan(32);
   });
 
   it("classifies CORS restrictions strictly via structured SecurityError/code rather than English message prose", async () => {

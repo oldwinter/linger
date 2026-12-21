@@ -459,7 +459,74 @@ describe("MediaAnnotationStudio interactions", () => {
     });
   });
 
-  it("blocks Ctrl/Cmd+Alt+Arrow sidebar shortcuts while open so focus cannot switch tabs underneath", async () => {
+  it("preserves exact horizontal anchor x when dragging an edge-offset pin purely vertically", async () => {
+    stubStageBounds({ height: 563, width: 1000 }, { height: 700, width: 1100 });
+    const renderSpy = stubCanvasExportSuccess();
+    const onSubmit = vi.fn(() => ({ ok: true as const }));
+
+    render(
+      <MediaAnnotationStudio
+        onClose={vi.fn()}
+        onSubmit={onSubmit}
+        request={{
+          filename: "edge-drag.png",
+          kind: "image",
+          src: "blob:edge-drag",
+        }}
+        sessionId={1}
+      />,
+    );
+
+    const stage = screen.getByTestId("media-annotation-stage");
+    // Drop pin at x = 998 / 1000 = 0.998, y = 281.5 / 563 = 0.5
+    fireEvent.pointerDown(stage, {
+      button: 0,
+      clientX: 998,
+      clientY: 281.5,
+      pointerId: 1,
+    });
+    const noteInput = await screen.findByTestId("media-annotation-note-input");
+    fireEvent.change(noteInput, { target: { value: "Edge detail" } });
+    fireEvent.keyDown(noteInput, { key: "Enter" });
+
+    // Grab the inward-offset badge center (well left of 998) and drag straight down by 5px.
+    const pinButton = screen.getByTestId("annotation-pin-1");
+    const badgeLeftPct = Number.parseFloat(pinButton.style.left);
+    const badgeCenterX = (badgeLeftPct / 100) * 1000;
+    expect(badgeCenterX).toBeLessThan(980);
+
+    fireEvent.pointerDown(pinButton, {
+      button: 0,
+      clientX: badgeCenterX,
+      clientY: 281.5,
+      pointerId: 2,
+    });
+    fireEvent.pointerMove(stage, {
+      button: 0,
+      clientX: badgeCenterX,
+      clientY: 286.5,
+      pointerId: 2,
+    });
+    fireEvent.pointerUp(stage, {
+      button: 0,
+      clientX: badgeCenterX,
+      clientY: 286.5,
+      pointerId: 2,
+    });
+
+    fireEvent.click(screen.getByTestId("media-annotation-submit"));
+    await waitFor(() => {
+      expect(renderSpy).toHaveBeenCalledOnce();
+    });
+    const exportedPin = renderSpy.mock.calls[0]![0].annotations[0]!;
+    expect(exportedPin.kind).toBe("pin");
+    if (exportedPin.kind === "pin") {
+      expect(exportedPin.x).toBeCloseTo(0.998, 4);
+      expect(exportedPin.y).toBeCloseTo(286.5 / 563, 4);
+    }
+  });
+
+  it("blocks Ctrl/Cmd+Alt+Arrow and Ctrl/Cmd+Shift+T sidebar shortcuts (including extra modifiers) while open", async () => {
     stubStageBounds();
     const outerSidebarShortcut = vi.fn();
     window.addEventListener("keydown", outerSidebarShortcut);
@@ -489,6 +556,23 @@ describe("MediaAnnotationStudio interactions", () => {
         altKey: true,
         key: "ArrowLeft",
         metaKey: true,
+      });
+      fireEvent.keyDown(pinTool, {
+        altKey: true,
+        ctrlKey: true,
+        key: "ArrowRight",
+        shiftKey: true,
+      });
+      fireEvent.keyDown(pinTool, {
+        altKey: true,
+        ctrlKey: true,
+        key: "t",
+        shiftKey: true,
+      });
+      fireEvent.keyDown(pinTool, {
+        key: "T",
+        metaKey: true,
+        shiftKey: true,
       });
       expect(outerSidebarShortcut).not.toHaveBeenCalled();
     } finally {
@@ -940,6 +1024,53 @@ describe("async export cancellation, session isolation, and chat media integrati
       "[00:14.1] #1 Top nav flickers\n[00:14.9] #1 Button click gives no feedback",
     );
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("renders an independent inline alert on video frame annotation failure without opening the lazy studio", async () => {
+    stubObjectUrls();
+    const runtime = createDocumentTestRuntime();
+    const videoDoc = await seedRoomUpload(runtime, "chat-video-error", {
+      file: new File(["mp4-bytes"], "offline-clip.mp4", { type: "video/mp4" }),
+      representationFormat: "mp4",
+    });
+    vi.spyOn(videoCaptureModule, "captureVideoElementFrame").mockImplementation(
+      () => {
+        throw new Error("Chunk load failed");
+      },
+    );
+
+    function VideoErrorHarness() {
+      const composerRef = useRef<MessageComposerHandle>(null);
+      return (
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MediaAnnotationHost composerRef={composerRef} enabled>
+            <MessageFileAttachment
+              documentId={videoDoc.id}
+              filename="offline-clip.mp4"
+              mediaType="video/mp4"
+              onOpen={vi.fn()}
+              versionId={videoDoc.current_version!.id}
+            />
+          </MediaAnnotationHost>
+        </TeamHubRuntimeProvider>
+      );
+    }
+
+    render(<VideoErrorHarness />);
+    const videoEl =
+      await screen.findByLabelText<HTMLVideoElement>("offline-clip.mp4");
+    vi.spyOn(videoEl, "pause").mockImplementation(() => {});
+
+    fireEvent.click(await screen.findByTestId("message-video-annotate-frame"));
+
+    const alert = await screen.findByTestId("message-video-annotate-error");
+    expect(alert).toHaveRole("alert");
+    expect(alert).toHaveTextContent(
+      "Could not open video frame annotation. Please try again.",
+    );
+    expect(
+      screen.queryByTestId("media-annotation-stage"),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps all user-facing EN and zh-CN annotation copy free of developer jargon", () => {

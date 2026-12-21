@@ -858,11 +858,17 @@ export function mediaAnnotationReducer(
         },
       };
 
-      // Establishing the very first video frame sets the initial baseline so
-      // an immediate Undo never empties the session into a dead loading screen.
+      // Establishing a frame from empty state sets the baseline without pushing
+      // an empty undo snapshot, while still pruning retained mediaPool entries
+      // when prior frame deletions remain in `past`.
       const history =
         state.frames.length === 0
-          ? { mediaPool: nextMediaPool, past: state.past }
+          ? pruneHistoryAndMedia(
+              sorted,
+              nextFrameMediaKeys,
+              state.past,
+              nextMediaPool,
+            )
           : appendHistory(state, sorted, nextFrameMediaKeys, nextMediaPool);
 
       return {
