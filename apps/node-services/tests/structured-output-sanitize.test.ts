@@ -98,6 +98,19 @@ describe("structured-output-sanitize", () => {
       '    <tool_call>{"name":"demo"}',
       "    </arg_value></tool_call><tool_call>{",
       '\t<tool_call>{"x":1}',
+      // Valid JSON string literals and paired quotes/brackets containing literal tags.
+      '- Example JSON {"token":"</tool_call>"}',
+      '- Example JSON {"token":"</arg_value></tool_call>"}',
+      '- Example JSON {"token":"<tool_call>{\\"x\\":1}"}',
+      '{\n  "token": "</arg_value></tool_call>"\n}',
+      'Required literal "</tool_call>"',
+      "Required literal '</tool_call>'",
+      'Required literal "</arg_value></tool_call>"',
+      "Required literal (</tool_call>)",
+      "Required literal [</tool_call>]",
+      "Required literal {</tool_call>}",
+      'Required literal ("</tool_call>")',
+      'Compare (<tool_call>{"x":1}) with v2',
       // Fenced code blocks, inline backticks, mid-sentence prose, normal HTML.
       "Parser handles </tool_call> tags cleanly without dropping prose.",
       "Documented `</arg_value></tool_call><tool_call>{` in the postmortem.",
@@ -114,25 +127,75 @@ describe("structured-output-sanitize", () => {
       expect(result.removedBytes).toBe(0);
       expect(result.text).toBe(sample);
     }
+
+    // Real outer leaks appended AFTER valid JSON strings, contractions, or
+    // unclosed quotes must still be stripped cleanly without eating the JSON.
+    expect(
+      sanitizeToolCallLeakText(
+        '- Example JSON {"token":"</tool_call>"}</arg_value></tool_call><tool_call>{"',
+      ).text,
+    ).toBe('- Example JSON {"token":"</tool_call>"}');
+    expect(
+      sanitizeToolCallLeakText(
+        "Don't use eval</arg_value></tool_call><tool_call>{\"",
+      ).text,
+    ).toBe("Don't use eval");
+    expect(
+      sanitizeToolCallLeakText(
+        'Note: "unclosed quote </arg_value></tool_call><tool_call>{"name":"x"}',
+      ).text,
+    ).toBe('Note: "unclosed quote');
+    expect(
+      sanitizeToolCallLeakText(
+        'Note: "unclosed quote </arg_value></tool_call><tool_call>{"',
+      ).text,
+    ).toBe('Note: "unclosed quote');
   });
 
-  it("runs in linear O(n) time on 650+ repeated protocol tags without cubic blowup", () => {
-    const cases = [
+  it("runs in linear O(n) time on 650+ repeated protocol tags, 32k spaces, unclosed attributes, and mismatched close tags", () => {
+    const repeatedCases = [
       `${"<tool_call>".repeat(700)} trailing prose`,
       `${"</tool_call>".repeat(700)} trailing prose`,
       `${'<tool_call>{"a":"'.repeat(700)}\ntrailing prose`,
       `Done.${"<tool_call>".repeat(700)}{"x":1}`,
     ];
-    const start = performance.now();
-    const results = cases.map((sample) => sanitizeToolCallLeakText(sample));
-    const elapsedMs = performance.now() - start;
+    const startRepeated = performance.now();
+    const repeatedResults = repeatedCases.map((sample) =>
+      sanitizeToolCallLeakText(sample),
+    );
+    expect(performance.now() - startRepeated).toBeLessThan(50);
 
-    expect(results[0]!.stripped).toBe(false);
-    expect(results[1]!.stripped).toBe(false);
-    expect(results[2]!.stripped).toBe(false);
-    expect(results[3]!.stripped).toBe(true);
-    expect(results[3]!.text).toBe("Done.");
-    expect(elapsedMs).toBeLessThan(50);
+    expect(repeatedResults[0]!.stripped).toBe(false);
+    expect(repeatedResults[1]!.stripped).toBe(false);
+    expect(repeatedResults[2]!.stripped).toBe(false);
+    expect(repeatedResults[3]!.stripped).toBe(true);
+    expect(repeatedResults[3]!.text).toBe("Done.");
+
+    // P2-2: 32k interior spaces before a leak must not trigger O(n^2) trailing-space regex backtracking.
+    const wideSpacesPrefix = `x${" ".repeat(32_768)}x`;
+    const startSpaces = performance.now();
+    const wideSpacesResult = sanitizeToolCallLeakText(
+      `${wideSpacesPrefix}</arg_value></tool_call>`,
+    );
+    expect(performance.now() - startSpaces).toBeLessThan(30);
+    expect(wideSpacesResult.stripped).toBe(true);
+    expect(wideSpacesResult.text).toBe(wideSpacesPrefix);
+
+    // P2-2: 1,000+ unclosed attributes must scan each character at most once.
+    const unclosedAttrs = `${'<tool_call attr="foo" '.repeat(1_000)}tail`;
+    const startAttrs = performance.now();
+    const unclosedAttrsResult = sanitizeToolCallLeakText(unclosedAttrs);
+    expect(performance.now() - startAttrs).toBeLessThan(30);
+    expect(unclosedAttrsResult.stripped).toBe(false);
+    expect(unclosedAttrsResult.text).toBe(unclosedAttrs);
+
+    // P2-2: 1,000+ mismatched open/close tag names must use O(1) per-pairKey counts.
+    const mismatchedTags = `${"<tool_call>".repeat(1_000)}${"</arg_value>".repeat(1_000)} tail`;
+    const startMismatch = performance.now();
+    const mismatchedResult = sanitizeToolCallLeakText(mismatchedTags);
+    expect(performance.now() - startMismatch).toBeLessThan(30);
+    expect(mismatchedResult.stripped).toBe(false);
+    expect(mismatchedResult.text).toBe(mismatchedTags);
   });
 
   it("redacts tag attributes from matchedTags diagnostics (recording only fixed tag names and counts)", () => {

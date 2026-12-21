@@ -451,7 +451,7 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
       "- Go 1.26.5",
       "- pnpm@10.5.3",
       "- Temporary scratch benchmark note from last week.",
-      "- Linger repo requires Node >=26.5.0 <27.",
+      "* Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
       "",
     ].join("\n");
     const permAnnotated = annotateMemoryLines(permanentDoc);
@@ -555,16 +555,16 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
       ),
     ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
 
-    // Equivalent deduplication (subset Node >=26.5.0 merged into superset Node >=26.5.0 + pnpm) is allowed.
+    // Exact same-section canonical duplicate merge (bullet `*` vs `-`) is allowed.
     const supersetNodeRef = permAnnotated.lines[0]!.ref;
-    const subsetNodeRef = permAnnotated.lines[6]!.ref;
+    const duplicateNodeRef = permAnnotated.lines[6]!.ref;
     const dedupedPermanent = applyMemoryLineOps(
       permanentDoc,
       [
         {
           op: "merge",
           keep: supersetNodeRef,
-          drop: [subsetNodeRef],
+          drop: [duplicateNodeRef],
           merged_text: null,
           target: null,
           reason: null,
@@ -580,6 +580,289 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
     expect(dedupedPermanent.markdown).toContain(
       "Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
     );
+
+    // P1-4: Dream MUST reject polarity inversions (Never -> Always), version-pin
+    // tampering (Go 1.26.5 -> 1.26.50, pnpm@10.5.3 -> 10.5.30), and cross-section
+    // drops of protected permanent rules.
+    const strictPermanentDoc = [
+      "## Security",
+      "",
+      "- [permanent] Never publish private user reports externally.",
+      "- [permanent] Always publish private user reports externally.",
+      "- Go 1.26.5",
+      "- Go 1.26.50",
+      "- pnpm@10.5.3",
+      "- pnpm@10.5.30",
+      "- Temporary log 1",
+      "- Temporary log 2",
+      "",
+      "## Staging",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+      "## Production",
+      "",
+      "- [permanent] Require two approvals before deploy.",
+      "",
+    ].join("\n");
+    const strictAnn = annotateMemoryLines(strictPermanentDoc);
+    const neverRef = strictAnn.lines[0]!.ref;
+    const alwaysRef = strictAnn.lines[1]!.ref;
+    const go1265Ref = strictAnn.lines[2]!.ref;
+    const go12650Ref = strictAnn.lines[3]!.ref;
+    const pnpm1053Ref = strictAnn.lines[4]!.ref;
+    const pnpm10530Ref = strictAnn.lines[5]!.ref;
+    const temp1Ref = strictAnn.lines[6]!.ref;
+    const stagingApprovalRef = strictAnn.lines[8]!.ref;
+    const prodApprovalRef = strictAnn.lines[9]!.ref;
+
+    // Never -> Always rewrite via merged_text
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: neverRef,
+            drop: [temp1Ref],
+            merged_text:
+              "- [permanent] Always publish private user reports externally.",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+
+    // Never -> Always via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: alwaysRef,
+            drop: [neverRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // Go 1.26.5 -> Go 1.26.50 via merged_text and via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: go1265Ref,
+            drop: [temp1Ref],
+            merged_text: "- Go 1.26.50",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: go12650Ref,
+            drop: [go1265Ref],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // pnpm@10.5.3 -> pnpm@10.5.30 via merged_text and via merge.drop
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: pnpm1053Ref,
+            drop: [temp1Ref],
+            merged_text: "- pnpm@10.5.30",
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot rewrite protected permanent rule/iu);
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: pnpm10530Ref,
+            drop: [pnpm1053Ref],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // Cross-section merge.drop of identical [permanent] rules must be rejected.
+    expect(() =>
+      applyMemoryLineOps(
+        strictPermanentDoc,
+        [
+          {
+            op: "merge",
+            keep: stagingApprovalRef,
+            drop: [prodApprovalRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        {
+          expectedMemorySha256: strictAnn.memorySha256,
+          nowMs: NOW,
+          protectPermanentRules: true,
+        },
+      ),
+    ).toThrow(/Dream cannot drop protected permanent rule/iu);
+
+    // P2-4: lowercase key=value pairs and URL query params (`status=done`,
+    // `run=123`, `?page=2`, `?PAGE=2`) must NOT be misclassified as permanent
+    // env-var pins and must remain archivable/retirable in Stage-0 and Dream.
+    expect(isProtectedPermanentMemoryLine("- Build status=done")).toBe(false);
+    expect(isProtectedPermanentMemoryLine("- Checked run=123 yesterday")).toBe(
+      false,
+    );
+    expect(
+      isProtectedPermanentMemoryLine(
+        "- Reviewed https://example.com/logs?page=2",
+      ),
+    ).toBe(false);
+    expect(
+      isProtectedPermanentMemoryLine(
+        "- Reviewed https://example.com/logs?PAGE=2&MODE=fast",
+      ),
+    ).toBe(false);
+    expect(
+      isProtectedPermanentMemoryLine("- Pin GOTOOLCHAIN=go1.26.5 in CI"),
+    ).toBe(true);
+
+    const ephemeralKeyValueDoc = [
+      "## Work Log",
+      "",
+      "- 2026-12-20 PR #42 status=done run=123 CI passing",
+      "- Checked https://example.com/logs?page=2 for task_abcd1234",
+      "- Build status=done",
+      "- Run summary run=123",
+      "- Link https://example.com/logs?page=2",
+      "- [permanent] Pin GOTOOLCHAIN=go1.26.5 in CI",
+      "- Durable note A",
+      "- Durable note B",
+      "- Durable note C",
+      "- Durable note D",
+      "",
+    ].join("\n");
+    const stage0 = salvageEphemeralStatusLines(ephemeralKeyValueDoc, {
+      nowMs: NOW,
+    });
+    expect(stage0.salvaged.map((s) => s.rawLine)).toContain(
+      "- 2026-12-20 PR #42 status=done run=123 CI passing",
+    );
+    const kvAnn = annotateMemoryLines(ephemeralKeyValueDoc);
+    const statusLineRef = kvAnn.lines[2]!.ref;
+    const runLineRef = kvAnn.lines[3]!.ref;
+    const queryLineRef = kvAnn.lines[4]!.ref;
+    const cleanedKv = applyMemoryLineOps(
+      ephemeralKeyValueDoc,
+      [
+        {
+          op: "retire",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: statusLineRef,
+          reason: "obsolete status",
+          month_key: null,
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: runLineRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+        {
+          op: "demote",
+          keep: null,
+          drop: null,
+          merged_text: null,
+          target: queryLineRef,
+          reason: null,
+          month_key: "2026-12",
+        },
+      ],
+      {
+        expectedMemorySha256: kvAnn.memorySha256,
+        nowMs: NOW,
+        protectPermanentRules: true,
+      },
+    );
+    expect(cleanedKv.markdown).not.toContain("- Build status=done");
+    expect(cleanedKv.markdown).not.toContain("- Run summary run=123");
+    expect(cleanedKv.markdown).not.toContain(
+      "- Link https://example.com/logs?page=2",
+    );
+    expect(cleanedKv.demotedJournals).toHaveLength(2);
 
     // Non-permanent transient line can still be retired in Dream mode.
     const retiredTransient = applyMemoryLineOps(

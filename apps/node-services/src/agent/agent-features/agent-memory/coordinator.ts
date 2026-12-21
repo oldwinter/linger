@@ -299,18 +299,72 @@ function snapBeforeSurrogate(value: string, index: number): number {
     : index;
 }
 
+interface RawMemorySliceMeta {
+  /** Inclusive UTF-16 start offset in the source session's `raw_memory`. */
+  readonly start: number;
+  /** Exclusive UTF-16 end offset in the source session's `raw_memory`. */
+  readonly end: number;
+  /** SHA-256 of `waiting.slice(start, end)` to verify source alignment on commit. */
+  readonly slice_sha256: string;
+  /** Opening fence line used to re-open a synthetically closed fenced slice. */
+  readonly reopen_fence?: string;
+  /** Fence marker (` ``` ` / `~~~`) used to detect the original closing fence line. */
+  readonly fence_marker?: string;
+  /** True when `end` split inside a line (neither side of `end` is `\n` or `\r`). */
+  readonly mid_line_split?: boolean;
+  /** Active `## <heading>` at `end` (outside code fences) so sliced remainders retain section context. */
+  readonly active_section?: string;
+}
+
+const SLICE_SECTION_HEADING = /^## +(.*\S)\s*$/u;
+
+function trailingActiveSectionHeading(text: string): string | undefined {
+  let fence: string | undefined;
+  let section: string | undefined;
+  for (const line of text.split("\n")) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (!state.isFenceLine && fence === undefined) {
+      const match = SLICE_SECTION_HEADING.exec(line);
+      if (match?.[1]) section = match[1].trim();
+    }
+  }
+  return section;
+}
+
 interface RawMemorySplit {
   readonly head: string;
   readonly remaining: string;
+  readonly sliceMeta: RawMemorySliceMeta;
 }
 
 function stripLeadingNewlines(value: string): string {
   return value.replace(/^(?:\r?\n)+/u, "");
 }
 
+function trimTrailingNewlinesEndOffset(value: string, limit: number): number {
+  let end = limit;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code === 0x0a || code === 0x0d) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return end;
+}
+
+function isMidLineCut(value: string, end: number): boolean {
+  if (end <= 0 || end >= value.length) return false;
+  const before = value.charCodeAt(end - 1);
+  const after = value.charCodeAt(end);
+  return before !== 0x0a && before !== 0x0d && after !== 0x0a && after !== 0x0d;
+}
+
 /**
  * Inspects fence state across `text` and returns the opening fence line +
- * marker and byte offset of any still-open fence at the end of `text`.
+ * marker and UTF-16 offset of any still-open fence at the end of `text`.
  */
 function trailingOpenFence(text: string):
   | {
@@ -336,21 +390,82 @@ function trailingOpenFence(text: string):
 }
 
 /**
+ * Finds the exclusive UTF-16 offset immediately after the matching closing
+ * fence line in `value` for an opening fence that ends at `openLineEnd`.
+ */
+function findClosingFenceEndOffset(
+  value: string,
+  openLineEnd: number,
+  fenceMarker: string,
+): number | undefined {
+  let pos = openLineEnd;
+  if (pos < value.length && value[pos] === "\n") pos += 1;
+  else return undefined;
+  while (pos <= value.length) {
+    const nextNl = value.indexOf("\n", pos);
+    const lineEnd = nextNl >= 0 ? nextNl : value.length;
+    const line = value.slice(pos, lineEnd);
+    if (nextFenceState(line, fenceMarker).fence === undefined) {
+      return lineEnd;
+    }
+    if (nextNl < 0) break;
+    pos = nextNl + 1;
+  }
+  return undefined;
+}
+
+/**
+ * Rebuilds the unsent tail after a synthetically closed fenced slice: if the
+ * next line in source is the original closing fence, drops ONLY that closing
+ * fence line and preserves everything after it; otherwise re-opens the fence
+ * with `reopenFence`.
+ */
+function buildReopenedFenceTail(
+  rawTail: string,
+  reopenFence: string,
+  fenceMarker: string,
+): string {
+  const afterLeadingNl = stripLeadingNewlines(rawTail);
+  if (!afterLeadingNl) return "";
+  const firstNl = afterLeadingNl.indexOf("\n");
+  const firstLine =
+    firstNl >= 0 ? afterLeadingNl.slice(0, firstNl) : afterLeadingNl;
+  if (nextFenceState(firstLine, fenceMarker).fence === undefined) {
+    return firstNl >= 0
+      ? stripLeadingNewlines(afterLeadingNl.slice(firstNl + 1))
+      : "";
+  }
+  return `${reopenFence}\n${afterLeadingNl}`;
+}
+
+/**
  * Splits `value` into a head prefix whose JSON representation fits within
- * `maxJsonBytes` and the unconsumed tail for the next consolidation. Prefers
- * paragraph (`\n\n`) and line (`\n`) boundaries without breaking UTF-16
- * surrogate pairs, preserves leading indentation on remaining lines, and keeps
- * fenced code blocks cleanly closed on both halves.
+ * `maxJsonBytes`, the unconsumed tail for the next consolidation, and exact
+ * source slice metadata `[start, end)` so commit never has to reverse-engineer
+ * cut points from synthetic fence strings.
  */
 function splitRawMemoryToJsonBytes(
   value: string,
   maxJsonBytes: number,
 ): RawMemorySplit {
   if (bytes(JSON.stringify(value)) <= maxJsonBytes) {
-    return { head: value, remaining: "" };
+    return {
+      head: value,
+      remaining: "",
+      sliceMeta: {
+        start: 0,
+        end: value.length,
+        slice_sha256: sha256Hex(value),
+      },
+    };
   }
+  const unfittableResult = (): RawMemorySplit => ({
+    head: "",
+    remaining: value,
+    sliceMeta: { start: 0, end: 0, slice_sha256: sha256Hex("") },
+  });
   if (maxJsonBytes <= 2) {
-    return { head: "", remaining: value };
+    return unfittableResult();
   }
   const findMaxEndForBudget = (limit: number): number => {
     let low = 0;
@@ -410,47 +525,167 @@ function splitRawMemoryToJsonBytes(
 
   const maxEnd = findMaxEndForBudget(maxJsonBytes);
   if (maxEnd <= 0) {
-    return { head: "", remaining: value };
+    return unfittableResult();
   }
   const end = snapEndToCleanBoundary(maxEnd);
   const head = value.slice(0, end);
   const open = trailingOpenFence(head);
   if (!open) {
+    const midLine = isMidLineCut(value, end);
+    const activeSection = trailingActiveSectionHeading(head);
     return {
       head,
-      remaining: stripLeadingNewlines(value.slice(end)),
+      remaining: midLine
+        ? value.slice(end)
+        : stripLeadingNewlines(value.slice(end)),
+      sliceMeta: {
+        start: 0,
+        end,
+        slice_sha256: sha256Hex(head),
+        ...(midLine ? { mid_line_split: true } : {}),
+        ...(activeSection ? { active_section: activeSection } : {}),
+      },
     };
   }
 
-  // Case 1: there is non-empty content before the opening fence -> end cleanly
-  // right before the fence so the entire fenced code block stays intact.
-  const beforeFence = value
-    .slice(0, open.openLineStart)
-    .replace(/(?:\r?\n)+$/u, "");
-  if (beforeFence.length > 0) {
+  // Case 1: there is real non-whitespace content before the opening fence ->
+  // end cleanly right before the fence so the entire fenced code block stays intact.
+  const beforeFenceEnd = trimTrailingNewlinesEndOffset(
+    value,
+    open.openLineStart,
+  );
+  const beforeFence = value.slice(0, beforeFenceEnd);
+  if (beforeFence.trim().length > 0) {
+    const activeSection = trailingActiveSectionHeading(beforeFence);
     return {
       head: beforeFence,
       remaining: value.slice(open.openLineStart),
+      sliceMeta: {
+        start: 0,
+        end: beforeFenceEnd,
+        slice_sha256: sha256Hex(beforeFence),
+        ...(activeSection ? { active_section: activeSection } : {}),
+      },
     };
   }
 
-  // Case 2: the oversized fenced block begins at offset 0 -> reserve room for
-  // a synthetic closing fence `\n<fence>` on `head` and re-open `<openLine>\n`
-  // on `remaining` so both slices have valid closed Markdown fences.
+  // Case 2: the oversized fenced block starts at offset 0 (or after leading
+  // blank lines only, e.g. `\n~~~sh\n...`). Inspect the FULL opening fence line
+  // in `value` (even if `end` cut mid-header), shorten oversized fence info
+  // lines for display when needed, and record exact source offsets `[openLineStart, fenceEnd)`.
+  const fullOpenLineNl = value.indexOf("\n", open.openLineStart);
+  const openLineEnd = fullOpenLineNl >= 0 ? fullOpenLineNl : value.length;
+  const fullOpenLine = value.slice(open.openLineStart, openLineEnd);
   const closeSuffix = `\n${open.fence}`;
-  const closeSuffixJsonExtra =
-    bytes(JSON.stringify(`x${closeSuffix}`)) - bytes(JSON.stringify("x"));
-  const innerBudget = maxJsonBytes - closeSuffixJsonExtra;
-  const openLineEnd = open.openLineStart + open.openLine.length;
-  if (innerBudget <= bytes(JSON.stringify(open.openLine))) {
-    return { head: "", remaining: value };
+  let displayOpenLine = fullOpenLine;
+  const trimmedOpenLine = fullOpenLine.trimEnd();
+  if (
+    trimmedOpenLine !== displayOpenLine &&
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) + 16 >
+      maxJsonBytes
+  ) {
+    displayOpenLine = trimmedOpenLine;
   }
-  const maxFenceEnd = findMaxEndForBudget(innerBudget);
+  if (
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) + 16 >
+    maxJsonBytes
+  ) {
+    displayOpenLine = open.fence;
+  }
+  if (
+    bytes(JSON.stringify(`${displayOpenLine}${closeSuffix}`)) > maxJsonBytes
+  ) {
+    return unfittableResult();
+  }
+
+  // If shortening an oversized fence info line lets the entire remainder fit,
+  // send the whole fenced block (and any trailing content) with exact offsets.
+  const fullShortened = `${displayOpenLine}${value.slice(openLineEnd)}`;
+  if (bytes(JSON.stringify(fullShortened)) <= maxJsonBytes) {
+    const stillOpen = trailingOpenFence(fullShortened);
+    if (!stillOpen) {
+      return {
+        head: fullShortened,
+        remaining: "",
+        sliceMeta: {
+          start: open.openLineStart,
+          end: value.length,
+          slice_sha256: sha256Hex(value.slice(open.openLineStart)),
+        },
+      };
+    }
+    const closedFull = `${fullShortened}${closeSuffix}`;
+    if (bytes(JSON.stringify(closedFull)) <= maxJsonBytes) {
+      return {
+        head: closedFull,
+        remaining: "",
+        sliceMeta: {
+          start: open.openLineStart,
+          end: value.length,
+          slice_sha256: sha256Hex(value.slice(open.openLineStart)),
+        },
+      };
+    }
+  }
+
+  // If the entire fenced block itself (up to its original closing fence) fits
+  // with the shortened display header, send the whole block without a synthetic close.
+  const closingFenceEnd = findClosingFenceEndOffset(
+    value,
+    openLineEnd,
+    open.fence,
+  );
+  if (closingFenceEnd !== undefined) {
+    const wholeBlock = `${displayOpenLine}${value.slice(openLineEnd, closingFenceEnd)}`;
+    if (bytes(JSON.stringify(wholeBlock)) <= maxJsonBytes) {
+      return {
+        head: wholeBlock,
+        remaining: stripLeadingNewlines(value.slice(closingFenceEnd)),
+        sliceMeta: {
+          start: open.openLineStart,
+          end: closingFenceEnd,
+          slice_sha256: sha256Hex(
+            value.slice(open.openLineStart, closingFenceEnd),
+          ),
+        },
+      };
+    }
+  }
+
+  // Binary search the maximum slice inside the fence body that fits alongside
+  // `displayOpenLine` and the synthetic `closeSuffix`.
+  const fenceSearchUpper = closingFenceEnd ?? value.length;
+  let low = openLineEnd;
+  let high = fenceSearchUpper;
+  while (low < high) {
+    let mid = Math.ceil((low + high) / 2);
+    let step = 1;
+    if (
+      mid > openLineEnd &&
+      mid < fenceSearchUpper &&
+      isHighSurrogate(value.charCodeAt(mid - 1)) &&
+      isLowSurrogate(value.charCodeAt(mid))
+    ) {
+      if (mid - 1 > low) {
+        mid -= 1;
+      } else {
+        mid += 1;
+        step = 2;
+      }
+    }
+    const candidate = `${displayOpenLine}${value.slice(openLineEnd, mid)}${closeSuffix}`;
+    if (bytes(JSON.stringify(candidate)) <= maxJsonBytes) {
+      low = mid;
+    } else {
+      high = Math.max(openLineEnd, snapBeforeSurrogate(value, mid - step));
+    }
+  }
+  const maxFenceEnd = low;
   if (maxFenceEnd <= openLineEnd) {
-    return { head: "", remaining: value };
+    return unfittableResult();
   }
   let fenceEnd = maxFenceEnd;
-  if (!value.startsWith("\n", maxFenceEnd)) {
+  if (maxFenceEnd < value.length && !value.startsWith("\n", maxFenceEnd)) {
     const lineIdx = value.lastIndexOf("\n", maxFenceEnd - 1);
     if (lineIdx > openLineEnd) {
       fenceEnd =
@@ -459,71 +694,104 @@ function splitRawMemoryToJsonBytes(
           : lineIdx;
     }
   }
-  const rawHead = value.slice(0, fenceEnd);
-  if (rawHead.length <= openLineEnd || !rawHead.slice(openLineEnd).trim()) {
-    return { head: "", remaining: value };
+  const bodySlice = value.slice(openLineEnd, fenceEnd);
+  if (fenceEnd <= openLineEnd || !bodySlice.trim()) {
+    return unfittableResult();
   }
-  const closedHead = `${rawHead}${closeSuffix}`;
+  const closedHead = `${displayOpenLine}${bodySlice}${closeSuffix}`;
   if (bytes(JSON.stringify(closedHead)) > maxJsonBytes) {
-    return { head: "", remaining: value };
+    return unfittableResult();
   }
-  const rawTail = stripLeadingNewlines(value.slice(fenceEnd));
-  const tailIsJustCloser =
-    rawTail.length === 0 ||
-    nextFenceState(rawTail.trim(), open.fence).fence === undefined;
+  const remaining = buildReopenedFenceTail(
+    value.slice(fenceEnd),
+    displayOpenLine,
+    open.fence,
+  );
   return {
     head: closedHead,
-    remaining: tailIsJustCloser ? "" : `${open.openLine}\n${rawTail}`,
+    remaining,
+    sliceMeta: {
+      start: open.openLineStart,
+      end: fenceEnd,
+      slice_sha256: sha256Hex(value.slice(open.openLineStart, fenceEnd)),
+      reopen_fence: displayOpenLine,
+      fence_marker: open.fence,
+    },
   };
 }
 
 /**
- * Computes the verbatim unsent portion of `waiting` after a `sent` prefix
- * (preserving original separators and leading indentation, and handling
- * synthetic closed-fence heads produced by `splitRawMemoryToJsonBytes`).
+ * Computes the verbatim unsent portion of `waiting` using exact persisted
+ * source-offset metadata `[start, end)` + SHA-256 verification (falling back
+ * to strict prefix matching for legacy checkpoints without `_slice_meta`).
+ * Never guesses cut points from synthetic fence strings and returns
+ * `matched: false` on mismatch so waiting candidates are conservatively kept.
  */
 function extractUnsentWaitingSlice(
   waiting: string,
   sent: string,
-): { readonly rawTail: string; readonly syntheticFenceTail: boolean } {
-  if (sent.length < waiting.length && waiting.startsWith(sent)) {
-    return { rawTail: waiting.slice(sent.length), syntheticFenceTail: false };
-  }
-  // Check whether `sent` was a synthetic closed-fence slice (`openLine\n...\ncloseFence`).
-  const firstNl = sent.indexOf("\n");
-  if (firstNl > 0) {
-    const openLine = sent.slice(0, firstNl);
-    const openState = nextFenceState(openLine, undefined);
-    if (openState.isFenceLine && openState.fence) {
-      const closeSuffix = `\n${openState.fence}`;
-      if (sent.endsWith(closeSuffix)) {
-        const prefixWithoutClose = sent.slice(
-          0,
-          sent.length - closeSuffix.length,
-        );
-        if (
-          prefixWithoutClose.length > openLine.length &&
-          prefixWithoutClose.length < waiting.length &&
-          waiting.startsWith(prefixWithoutClose)
-        ) {
-          const rest = stripLeadingNewlines(
-            waiting.slice(prefixWithoutClose.length),
-          );
-          if (
-            !rest ||
-            nextFenceState(rest.trim(), openState.fence).fence === undefined
-          ) {
-            return { rawTail: "", syntheticFenceTail: true };
-          }
-          return {
-            rawTail: `${openLine}\n${rest}`,
-            syntheticFenceTail: true,
-          };
-        }
-      }
+  sliceMeta: RawMemorySliceMeta | undefined,
+): {
+  readonly matched: boolean;
+  readonly rawTail: string;
+  readonly syntheticFenceTail: boolean;
+  readonly midLineSplit: boolean;
+} {
+  if (
+    sliceMeta &&
+    Number.isInteger(sliceMeta.start) &&
+    Number.isInteger(sliceMeta.end) &&
+    sliceMeta.start >= 0 &&
+    sliceMeta.end >= sliceMeta.start &&
+    sliceMeta.end <= waiting.length &&
+    sha256Hex(waiting.slice(sliceMeta.start, sliceMeta.end)) ===
+      sliceMeta.slice_sha256
+  ) {
+    const rawTail = waiting.slice(sliceMeta.end);
+    if (sliceMeta.reopen_fence && sliceMeta.fence_marker) {
+      return {
+        matched: true,
+        rawTail: buildReopenedFenceTail(
+          rawTail,
+          sliceMeta.reopen_fence,
+          sliceMeta.fence_marker,
+        ),
+        syntheticFenceTail: true,
+        midLineSplit: false,
+      };
     }
+    return {
+      matched: true,
+      rawTail,
+      syntheticFenceTail: false,
+      midLineSplit: sliceMeta.mid_line_split === true,
+    };
   }
-  return { rawTail: "", syntheticFenceTail: false };
+  // Legacy checkpoint compatibility (no `_slice_meta` recorded):
+  if (sent === waiting) {
+    return {
+      matched: true,
+      rawTail: "",
+      syntheticFenceTail: false,
+      midLineSplit: false,
+    };
+  }
+  if (sent.length < waiting.length && waiting.startsWith(sent)) {
+    const rawTail = waiting.slice(sent.length);
+    return {
+      matched: true,
+      rawTail,
+      syntheticFenceTail: false,
+      midLineSplit: isMidLineCut(waiting, sent.length),
+    };
+  }
+  // Mismatch: conservatively retain `waiting` intact rather than wiping it.
+  return {
+    matched: false,
+    rawTail: waiting,
+    syntheticFenceTail: false,
+    midLineSplit: false,
+  };
 }
 
 function isConstrainedExtractBudget(
@@ -553,6 +821,7 @@ interface FittedExtraction {
   readonly beforeBytes: number;
   readonly afterBytes: number;
   readonly remainingBytes: number;
+  readonly sliceMeta: RawMemorySliceMeta;
 }
 
 function fitExtractionToBytes(
@@ -568,6 +837,11 @@ function fitExtractionToBytes(
       beforeBytes,
       afterBytes: beforeBytes,
       remainingBytes: 0,
+      sliceMeta: {
+        start: 0,
+        end: extraction.raw_memory.length,
+        slice_sha256: sha256Hex(extraction.raw_memory),
+      },
     };
   }
   const emptyShell = bytes(
@@ -587,6 +861,7 @@ function fitExtractionToBytes(
       beforeBytes,
       afterBytes: emptyShell,
       remainingBytes: hasRaw ? bytes(extraction.raw_memory) : 0,
+      sliceMeta: { start: 0, end: 0, slice_sha256: sha256Hex("") },
     };
   }
   const contentBudget = maxBytes - emptyShell;
@@ -626,6 +901,7 @@ function fitExtractionToBytes(
     remainingBytes: unfittable
       ? bytes(extraction.raw_memory)
       : bytes(split.remaining),
+    sliceMeta: split.sliceMeta,
   };
 }
 
@@ -1376,11 +1652,11 @@ export class AgentMemoryCoordinator {
             });
           let size = initialSize;
           // Sessions least recently extracted go first. Those that do not fit
-          // wait for the next consolidation of this pass. A consolidation
-          // always takes at least one session; when a sole extraction exceeds
-          // the current input budget, its raw_memory is sliced to fit and the
-          // unconsumed tail stays in the session for the next consolidation.
+          // wait for the next consolidation of this pass. If the oldest session
+          // is currently unslicable within this window, retain it untouched and
+          // continue checking subsequent sessions so it never starves later ones.
           const extractions: ConsolidateExtraction[] = [];
+          const sliceMetaByKey: Record<string, RawMemorySliceMeta> = {};
           for (const [key, session] of sortedWaiting) {
             let extraction: ConsolidateExtraction = {
               key,
@@ -1396,6 +1672,11 @@ export class AgentMemoryCoordinator {
             )
               break;
             let clipped = false;
+            let sliceMeta: RawMemorySliceMeta = {
+              start: 0,
+              end: session.raw_memory.length,
+              slice_sha256: sha256Hex(session.raw_memory),
+            };
             if (
               !extractions.length &&
               size + extractionBytes > currentBudget.input
@@ -1417,10 +1698,11 @@ export class AgentMemoryCoordinator {
                     raw_memory_bytes: bytes(session.raw_memory),
                   },
                 );
-                return false;
+                continue;
               }
               extraction = fitted.extraction;
               clipped = fitted.clipped;
+              sliceMeta = fitted.sliceMeta;
               if (fitted.clipped) {
                 this.options.logger.log(
                   "warn",
@@ -1436,14 +1718,23 @@ export class AgentMemoryCoordinator {
               }
             }
             extractions.push(extraction);
+            if (session.raw_memory.length > 0) {
+              sliceMetaByKey[key] = sliceMeta;
+            }
             size +=
               bytes(JSON.stringify(extraction)) +
               (extractions.length > 1 ? 1 : 0);
             if (clipped) break;
           }
+          if (extractions.length === 0) {
+            return false;
+          }
           const prompt = JSON.stringify({
             ...baseConsolidateShell,
             extractions,
+            ...(Object.keys(sliceMetaByKey).length > 0
+              ? { _slice_meta: sliceMetaByKey }
+              : {}),
           });
           document = await memory.commit(
             agentId,
@@ -1953,8 +2244,11 @@ export class AgentMemoryCoordinator {
           );
           continue;
         }
-        const { extractions } = JSON.parse(pending.prompt) as {
+        const { extractions, _slice_meta: sliceMetaByKey } = JSON.parse(
+          pending.prompt,
+        ) as {
           extractions: readonly { key: string; raw_memory?: string }[];
+          _slice_meta?: Record<string, RawMemorySliceMeta>;
         };
         const sessions = { ...document.sessions };
         for (const { key, raw_memory: sent } of extractions) {
@@ -1965,22 +2259,56 @@ export class AgentMemoryCoordinator {
             // Never clear waiting candidates when an empty raw_memory slice was sent.
             continue;
           }
-          const { rawTail, syntheticFenceTail } = extractUnsentWaitingSlice(
-            waiting,
-            sent,
-          );
+          const sliceMeta = sliceMetaByKey?.[key];
+          const { matched, rawTail, syntheticFenceTail, midLineSplit } =
+            extractUnsentWaitingSlice(waiting, sent, sliceMeta);
+          if (!matched) {
+            // Conservative guard: never wipe waiting text if sent slice cannot be aligned.
+            continue;
+          }
+          const activeSection = sliceMeta?.active_section;
+          const tailNeedsSectionPrefix = (tail: string): boolean => {
+            if (!activeSection || midLineSplit) return false;
+            const trimmed = stripLeadingNewlines(tail);
+            return (
+              trimmed.length > 0 &&
+              !SLICE_SECTION_HEADING.test(trimmed.split("\n", 1)[0] ?? "")
+            );
+          };
           const unconsumed = fallbackUnconsumedBySession?.get(key) ?? "";
           let remaining: string;
           if (!unconsumed) {
-            remaining = syntheticFenceTail
-              ? rawTail
-              : stripLeadingNewlines(rawTail);
+            const baseTail =
+              syntheticFenceTail || midLineSplit
+                ? rawTail
+                : stripLeadingNewlines(rawTail);
+            remaining = tailNeedsSectionPrefix(baseTail)
+              ? `## ${activeSection}\n${baseTail}`
+              : baseTail;
           } else if (!rawTail) {
             remaining = unconsumed;
           } else if (!syntheticFenceTail && unconsumed === sent) {
             // Nothing from the sent slice was consumed -> keep verbatim original waiting text.
             remaining = waiting;
-          } else if (!syntheticFenceTail && rawTail.startsWith("\n")) {
+          } else if (midLineSplit) {
+            const lastNlInSent = sent.lastIndexOf("\n");
+            const lastLineOfSent =
+              lastNlInSent >= 0 ? sent.slice(lastNlInSent + 1) : sent;
+            // Rejoin a mid-line split without inserting a phantom newline when
+            // the unconsumed tail ends with the exact split line prefix.
+            remaining =
+              lastLineOfSent.length > 0 && unconsumed.endsWith(lastLineOfSent)
+                ? `${unconsumed}${rawTail}`
+                : `${unconsumed}\n${rawTail}`;
+          } else if (
+            tailNeedsSectionPrefix(rawTail) &&
+            trailingActiveSectionHeading(unconsumed) !== activeSection
+          ) {
+            remaining = `${unconsumed}\n## ${activeSection}\n${stripLeadingNewlines(rawTail)}`;
+          } else if (
+            !syntheticFenceTail &&
+            (rawTail.startsWith("\n") || rawTail.startsWith("\r\n"))
+          ) {
             // Preserve the exact original newline separator and leading indentation of rawTail.
             remaining = `${unconsumed}${rawTail}`;
           } else {

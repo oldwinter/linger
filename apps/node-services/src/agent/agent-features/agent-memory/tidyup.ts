@@ -47,11 +47,22 @@ const EXPLICIT_PERMANENT_TAG_PATTERN =
 const EXPLICIT_PERMANENT_TAG_GLOBAL =
   /\[(?:permanent|pinned?|protected|keep|locked|immutable)\]|<!--\s*(?:permanent|pinned?|protected)\s*-->/giu;
 
-const TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN =
-  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?|\b[A-Z][A-Z0-9_]{2,}=[^\s]+|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?\b|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?\b)/iu;
+// Case-insensitive toolchain version constraints with strict right-hand version
+// boundaries so `1.26.5` never partially matches `1.26.50`.
+const TOOLCHAIN_VERSION_PIN_PATTERN =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?(?![\d.]))/iu;
 
-const TOOLCHAIN_VERSION_OR_ENV_PIN_GLOBAL =
-  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?|\b[A-Z][A-Z0-9_]{2,}=[^\s]+|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?\b|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?\b)/giu;
+const TOOLCHAIN_VERSION_PIN_GLOBAL =
+  /(?:(?:>=|<=|==|~=|\^)\s*v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b[a-z][a-z0-9._-]{1,30}@v?\d+\.\d+(?:\.\d+)?(?![\d.])|\b(?:node(?:\.js)?|go(?:lang)?|pnpm|npm|yarn|bun|python|rust|cargo|java|jdk|postgres(?:ql)?|sqlite|swift|xcode|docker|kubectl|terraform|golangci-lint|typescript|vitest|eslint)\s+v?\d+\.\d+(?:\.\d+)?(?![\d.]))/giu;
+
+// Case-sensitive ALL-CAPS environment variable pins (e.g. `GOTOOLCHAIN=go1.26.5`,
+// `NODE_ENV=production`). Deliberately excludes lowercase `status=done`/`run=123`
+// and URL query/fragment parameters (`?page=2`, `&PAGE=2`, `#PAGE=2`).
+const ENV_VAR_PIN_PATTERN =
+  /(?<![A-Za-z0-9_?&/#])\b[A-Z][A-Z0-9_]{2,}=[^\s,;)`"'<>|&]+/u;
+
+const ENV_VAR_PIN_GLOBAL =
+  /(?<![A-Za-z0-9_?&/#])\b[A-Z][A-Z0-9_]{2,}=[^\s,;)`"'<>|&]+/gu;
 
 // Structural ephemeral work-state markers inspired by Orca's Stage-0 salvage
 // detector. A line must match at least 2 distinct markers and carry no
@@ -190,80 +201,67 @@ export function isProtectedPermanentMemoryLine(line: string): boolean {
   if (!trimmed) return false;
   return (
     EXPLICIT_PERMANENT_TAG_PATTERN.test(trimmed) ||
-    TOOLCHAIN_VERSION_OR_ENV_PIN_PATTERN.test(trimmed) ||
+    TOOLCHAIN_VERSION_PIN_PATTERN.test(trimmed) ||
+    ENV_VAR_PIN_PATTERN.test(trimmed) ||
     SALVAGE_EXEMPTION_PATTERN.test(trimmed)
   );
 }
 
-function normalizeProtectedToken(token: string): string {
-  return token.trim().replace(/\s+/gu, " ").toLowerCase();
+function canonicalProtectedPermanentLine(line: string): string {
+  return line
+    .normalize("NFKC")
+    .trim()
+    .replace(/^[-*]\s+/u, "")
+    .replace(/\s+/gu, " ");
 }
 
-function extractProtectedStructuralTokens(line: string): string[] {
+function extractProtectedStructuralTokenSet(line: string): Set<string> {
   const tokens = new Set<string>();
   for (const match of line.matchAll(EXPLICIT_PERMANENT_TAG_GLOBAL)) {
-    tokens.add(normalizeProtectedToken(match[0]));
+    tokens.add(`tag:${match[0].trim().replace(/\s+/gu, " ").toLowerCase()}`);
   }
-  for (const match of line.matchAll(TOOLCHAIN_VERSION_OR_ENV_PIN_GLOBAL)) {
-    tokens.add(normalizeProtectedToken(match[0]));
+  for (const match of line.matchAll(TOOLCHAIN_VERSION_PIN_GLOBAL)) {
+    tokens.add(`ver:${match[0].trim().replace(/\s+/gu, " ").toLowerCase()}`);
   }
-  return [...tokens];
-}
-
-function extractProtectedContentTokens(line: string): string[] {
-  const stripped = line
-    .replace(EXPLICIT_PERMANENT_TAG_GLOBAL, " ")
-    .toLowerCase();
-  const tokens: string[] = [];
-  for (const match of stripped.matchAll(/[\p{L}\p{N}]+/gu)) {
-    const word = match[0];
-    // Split contiguous CJK runs into bigrams so non-English rules cannot be
-    // silently merged into unrelated lines.
-    if (
-      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
-        word,
-      )
-    ) {
-      const chars = [...word];
-      if (chars.length <= 2) {
-        tokens.push(word);
-      } else {
-        for (let i = 0; i < chars.length - 1; i += 1) {
-          tokens.push(`${chars[i]}${chars[i + 1]}`);
-        }
-      }
-    } else if (word.length >= 2) {
-      tokens.push(word);
-    }
+  for (const match of line.matchAll(ENV_VAR_PIN_GLOBAL)) {
+    tokens.add(`env:${match[0].replace(/\.+$/u, "")}`);
   }
   return tokens;
 }
 
+function equalStringSets(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
+
 /**
- * Reports whether `targetLine` provably preserves the permanent protection
- * markers, toolchain/version/env pins, and core semantics of `sourceLine`
- * (allowing true equivalent deduplication in Dream `merge` while blocking
- * silent removal or semantic erosion of permanent rules).
+ * Reports whether `targetLine` is a strict canonical equivalent of a protected
+ * permanent `sourceLine` (forbidding free rewrites, polarity inversions such
+ * as `Never` -> `Always`, and version-pin tampering such as `1.26.5` ->
+ * `1.26.50` or `10.5.3` -> `10.5.30`). Only exact normalized full-text and
+ * exact structural pin equality qualify for Dream `merge` deduplication.
  */
 export function preservesProtectedRuleSemantics(
   sourceLine: string,
   targetLine: string,
 ): boolean {
   if (!isProtectedPermanentMemoryLine(targetLine)) return false;
-  const targetNormalized = normalizeProtectedToken(targetLine);
-  for (const requiredToken of extractProtectedStructuralTokens(sourceLine)) {
-    if (!targetNormalized.includes(requiredToken)) {
-      return false;
-    }
+  if (
+    canonicalProtectedPermanentLine(sourceLine) !==
+    canonicalProtectedPermanentLine(targetLine)
+  ) {
+    return false;
   }
-  const srcTokens = extractProtectedContentTokens(sourceLine);
-  if (srcTokens.length === 0) return true;
-  const dstTokenSet = new Set(extractProtectedContentTokens(targetLine));
-  let matched = 0;
-  for (const token of srcTokens) {
-    if (dstTokenSet.has(token)) matched += 1;
-  }
-  return matched / srcTokens.length >= 0.8;
+  return equalStringSets(
+    extractProtectedStructuralTokenSet(sourceLine),
+    extractProtectedStructuralTokenSet(targetLine),
+  );
 }
 
 /** Reports whether a line qualifies for zero-LLM Stage-0 status-line salvage. */
@@ -797,13 +795,14 @@ export function applyMemoryLineOps(
         if (
           protectPermanent &&
           isProtectedPermanentMemoryLine(dropEntry.normalizedLine) &&
-          !preservesProtectedRuleSemantics(
-            dropEntry.normalizedLine,
-            resultingKeepLine,
-          )
+          (dropEntry.section !== keepEntry.section ||
+            !preservesProtectedRuleSemantics(
+              dropEntry.normalizedLine,
+              resultingKeepLine,
+            ))
         ) {
           throw new InvalidMemoryOutputError(
-            `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless the kept line provably preserves its protection markers, version pins, and core rule semantics`,
+            `ops[${opIndex}]: Dream cannot drop protected permanent rule (${dropEntry.ref}) via merge unless keep is in the same section with exact canonical full-text equality`,
           );
         }
         claim(dropEntry, "merge.drop");

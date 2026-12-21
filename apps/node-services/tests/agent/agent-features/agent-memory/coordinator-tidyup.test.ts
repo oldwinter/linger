@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "@linger/service-kit/node";
 import {
   AgentMemoryCoordinator,
   type AgentMemoryHost,
 } from "../../../../src/agent/agent-features/agent-memory/coordinator.js";
+import { salvageConservativeConsolidate } from "../../../../src/agent/agent-features/agent-memory/coordinator-tidyup.js";
 import type {
   MemoryClient,
   MemoryDocument,
@@ -1802,5 +1804,622 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
         await f.coordinator.close();
       }
     }
+  });
+
+  it("preserves ## section headings on unconsumed candidates across two fallback rounds and Strategy 2 overflow", () => {
+    // P1-1: `staging` already contains `Require two approvals`; candidate under
+    // `## production` contains both `Require two approvals` and `Block direct publish`.
+    // Round 1 (`safe_edits_only`) persists only `Block direct publish`; the unconsumed
+    // remainder MUST retain `## production` so Round 2 writes `Require two approvals`
+    // under `## production` instead of matching `## staging` globally and dropping it.
+    const initialMemory = [
+      "## staging",
+      "",
+      "- Require two approvals",
+      "",
+    ].join("\n");
+    const prodCandidate = [
+      "## production",
+      "- Require two approvals",
+      "- Block direct publish",
+    ].join("\n");
+    const round1 = salvageConservativeConsolidate({
+      previous: initialMemory,
+      previousSummary: "Initial",
+      candidate: {
+        summary: "Partial production edit",
+        edits: [
+          {
+            op: "add",
+            heading: "production",
+            content: "- Block direct publish",
+          },
+        ],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(initialMemory),
+        evidenceTexts: [prodCandidate],
+        rawMemoryTexts: [prodCandidate],
+        extractions: [{ key: "sess_prod", rawMemory: prodCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 1_000,
+    });
+    expect(round1).toBeDefined();
+    expect(round1!.strategy).toBe("safe_edits_only");
+    expect(round1!.hasUnconsumedCandidates).toBe(true);
+    expect(round1!.unconsumedBySession?.get("sess_prod")).toBe(
+      "## production\n- Require two approvals",
+    );
+
+    const remainingAfterRound1 = round1!.unconsumedBySession!.get("sess_prod")!;
+    const round2 = salvageConservativeConsolidate({
+      previous: round1!.markdown,
+      previousSummary: round1!.summary,
+      candidate: {
+        summary: "Broken ops only",
+        edits: [],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(round1!.markdown),
+        evidenceTexts: [remainingAfterRound1],
+        rawMemoryTexts: [remainingAfterRound1],
+        extractions: [{ key: "sess_prod", rawMemory: remainingAfterRound1 }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 2_000,
+    });
+    expect(round2).toBeDefined();
+    expect(round2!.strategy).toBe("append_extractions");
+    expect(round2!.hasUnconsumedCandidates).toBe(false);
+    expect(round2!.unconsumedBySession?.get("sess_prod")).toBe("");
+    // Both `staging` and `production` now have `Require two approvals`.
+    const prodSectionStart = round2!.markdown.indexOf("## production");
+    expect(prodSectionStart).toBeGreaterThan(-1);
+    const prodBody = round2!.markdown.slice(prodSectionStart);
+    expect(prodBody).toContain("- Block direct publish");
+    expect(prodBody).toContain("- Require two approvals");
+
+    // Strategy 2 budget overflow must ALSO preserve `## production` on unconsumed items.
+    const overflowCandidate = [
+      "## production",
+      "- Rule one fits",
+      "- Rule two overflows tight memory limit for production",
+    ].join("\n");
+    const overflowLimit =
+      Buffer.byteLength(initialMemory, "utf8") +
+      Buffer.byteLength("\n## production\n\n- Rule one fits\n", "utf8") +
+      8;
+    const overflowRes = salvageConservativeConsolidate({
+      previous: initialMemory,
+      previousSummary: "Initial",
+      candidate: { summary: "Broken", edits: [], ops: [] },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(initialMemory),
+        evidenceTexts: [overflowCandidate],
+        rawMemoryTexts: [overflowCandidate],
+        extractions: [{ key: "sess_ov", rawMemory: overflowCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: overflowLimit,
+      nowMs: 3_000,
+    });
+    expect(overflowRes).toBeDefined();
+    expect(overflowRes!.strategy).toBe("append_extractions");
+    expect(overflowRes!.hasUnconsumedCandidates).toBe(true);
+    expect(overflowRes!.unconsumedBySession?.get("sess_ov")).toBe(
+      "## production\n- Rule two overflows tight memory limit for production",
+    );
+  });
+
+  it("preserves unsent tail and trailing permanent rule for leading-blank-line long fences in normal and fallback paths", async () => {
+    // P1-2: leading `\n~~~sh\n` + 45 echo lines + closing `~~~` + `[permanent]` rule
+    // under a 4096-token window must never drop lines 25..45 or the permanent rule.
+    const longLeadingNewlineFence = [
+      "",
+      "~~~sh",
+      ...Array.from(
+        { length: 45 },
+        (_, i) => `echo "step_${String(i + 1).padStart(2, "0")}"`,
+      ),
+      "~~~",
+      "[permanent] Never release drafts",
+    ].join("\n");
+
+    // 1. Normal add path across multiple slices until fully drained.
+    {
+      const f = createTidyupFixture();
+      const sessionKey = "f".repeat(64);
+      let callCount = 0;
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            callCount += 1;
+            const parsed = JSON.parse(req.input) as {
+              extractions: { raw_memory: string }[];
+            };
+            const slice = parsed.extractions[0]!.raw_memory;
+            // Internal `_slice_meta` must be stripped before reaching the LLM.
+            expect(parsed).not.toHaveProperty("_slice_meta");
+            return {
+              output: {
+                summary: `Part ${callCount}`,
+                edits: [
+                  {
+                    op: "add",
+                    heading: `Part ${callCount}`,
+                    content: slice,
+                  },
+                ],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 1,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [sessionKey]: waitingSession(longLeadingNewlineFence, 1),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(callCount).toBeGreaterThanOrEqual(2);
+        const finalDoc = f.documents.get("A")!;
+        expect(finalDoc.sessions[sessionKey]!.raw_memory).toBe("");
+        expect(finalDoc.memory).toContain('echo "step_01"');
+        expect(finalDoc.memory).toContain('echo "step_45"');
+        expect(finalDoc.memory).toContain("[permanent] Never release drafts");
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+
+    // 2. Conservative fallback path: invalid ops on every attempt must preserve
+    //    the unsent remainder (lines 25..45 + permanent rule) rather than clearing it.
+    {
+      const f = createTidyupFixture();
+      const sessionKey = "g".repeat(64);
+      let nowMs = 1_000;
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const bad = {
+              summary: "Broken",
+              edits: [],
+              ops: [
+                {
+                  op: "merge",
+                  keep: null,
+                  drop: [],
+                  merged_text: null,
+                  target: null,
+                  reason: null,
+                  month_key: null,
+                },
+              ],
+            };
+            const err = await req.validate?.(bad);
+            throw new ModelCallError("invalid_output", err ?? "invalid");
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => nowMs,
+      });
+      f.documents.set("A", {
+        revision: 1,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [sessionKey]: waitingSession(longLeadingNewlineFence, 1),
+        },
+      });
+      try {
+        // First 3 wakes (advancing past retry backoff) trigger fallback for slice 1.
+        for (let i = 0; i < 3; i += 1) {
+          nowMs += 2 * 60 * 60_000;
+          await coord.wake("A");
+        }
+        const midRemaining =
+          f.documents.get("A")!.sessions[sessionKey]!.raw_memory;
+        expect(midRemaining.length).toBeGreaterThan(0);
+        expect(midRemaining).toContain('echo "step_45"');
+        expect(midRemaining).toContain("[permanent] Never release drafts");
+
+        // Additional wakes drain the remaining slices all the way to the permanent rule.
+        for (let w = 0; w < 15; w += 1) {
+          if (!f.documents.get("A")!.sessions[sessionKey]!.raw_memory) break;
+          nowMs += 2 * 60 * 60_000;
+          await coord.wake("A");
+        }
+        const finalDoc = f.documents.get("A")!;
+        expect(finalDoc.sessions[sessionKey]!.raw_memory).toBe("");
+        expect(finalDoc.memory).toContain('echo "step_01"');
+        expect(finalDoc.memory).toContain('echo "step_45"');
+        expect(finalDoc.memory).toContain("[permanent] Never release drafts");
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+  });
+
+  it("rejoins mid-line split unconsumed remainders without inserting a phantom newline (P2-1)", async () => {
+    const f = createTidyupFixture();
+    const sessionKey = "h".repeat(64);
+    const firstLine = "- Keep rule 1"; // 13 chars
+    const longSecondLine = `- ${"x".repeat(1_134)}`; // 1,136 chars
+    const fullCandidate = `${firstLine}\n${longSecondLine}`; // 1,150 chars total
+    expect(fullCandidate.length).toBe(1_150);
+    expect(longSecondLine.length).toBe(1_136);
+    let nowMs = 1_000;
+
+    const coord = new AgentMemoryCoordinator({
+      host: {
+        getGhost: vi.fn(async () => ({
+          runtime: {
+            type: "local",
+            placement: {
+              ...OWNER,
+              computerId: "computer-1",
+              runtimeType: "pi",
+            },
+          },
+        })),
+        inspectDebugContextHistory: vi.fn(),
+      } as unknown as AgentMemoryHost,
+      runtimeState: {
+        listContexts: async () => [],
+        getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+      } as unknown as TeamHubRuntimeStateClient,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 4_096,
+        call: async (req) => {
+          // Return safe edit consuming ONLY `firstLine` + broken op so
+          // conservative fallback Strategy 1 leaves the mid-line-sliced
+          // prefix of `longSecondLine` in `unconsumedBySession`.
+          const bad = {
+            summary: "Partial",
+            edits: [{ op: "add", heading: "Rules", content: firstLine }],
+            ops: [
+              {
+                op: "merge",
+                keep: null,
+                drop: [],
+                merged_text: null,
+                target: null,
+                reason: null,
+                month_key: null,
+              },
+            ],
+          };
+          const err = await req.validate?.(bad);
+          throw new ModelCallError("invalid_output", err ?? "invalid");
+        },
+      }),
+      logger: f.logger,
+      canReadHistory: () => false,
+      now: () => nowMs,
+    });
+    f.documents.set("A", {
+      revision: 1,
+      summary: "",
+      memory: "",
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(fullCandidate, 1),
+      },
+    });
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        nowMs += 2 * 60 * 60_000;
+        await coord.wake("A");
+      }
+      const doc = f.documents.get("A")!;
+      expect(doc.memory).toContain(firstLine);
+      const remaining = doc.sessions[sessionKey]!.raw_memory;
+      // Exact 1,136-char match with zero phantom newline inserted at the split offset.
+      expect(remaining.length).toBe(1_136);
+      expect(remaining).toBe(longSecondLine);
+    } finally {
+      await coord.close();
+      await f.coordinator.close();
+    }
+  });
+
+  it("does not let an unslicable first session starve subsequent fittable sessions and shortens oversized fence headers (P2-3)", async () => {
+    // Case A: Session 1 starts with `~~~sh\n` + 270 leading spaces + `echo hi\n~~~`
+    // (unslicable body under a tight 4096 window); Session 2 has a short durable
+    // rule that fits easily. Session 2 MUST be consolidated instead of 0 calls.
+    {
+      const f = createTidyupFixture();
+      const s1 = "1".repeat(64);
+      const s2 = "2".repeat(64);
+      const unslicableFence = `~~~sh\n${" ".repeat(270)}echo hi\n~~~`;
+      const shortRule = "- Always run vitest before push.";
+      const calledSessionKeys: string[] = [];
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const parsed = JSON.parse(req.input) as {
+              extractions: { key: string; raw_memory: string }[];
+            };
+            calledSessionKeys.push(...parsed.extractions.map((e) => e.key));
+            return {
+              output: {
+                summary: "Consolidated session 2",
+                edits: [{ op: "add", heading: "Testing", content: shortRule }],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 2,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [s1]: waitingSession(unslicableFence, 1),
+          [s2]: waitingSession(shortRule, 2),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(calledSessionKeys).toEqual([s2]);
+        const doc = f.documents.get("A")!;
+        expect(doc.memory).toContain(shortRule);
+        expect(doc.sessions[s2]!.raw_memory).toBe("");
+        // Unfittable session 1 stays intact (never wiped).
+        expect(doc.sessions[s1]!.raw_memory).toBe(unslicableFence);
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+
+    // Case B: Session 1 has an oversized fence info header (`~~~` + 400 chars);
+    // display header is shortened cleanly to `~~~` while keeping exact offsets.
+    {
+      const f = createTidyupFixture();
+      const s1 = "3".repeat(64);
+      const s2 = "4".repeat(64);
+      const oversizedHeaderFence = `~~~${"x".repeat(400)}\necho ok\n~~~`;
+      const shortRule = "- Keep pnpm lockfile clean.";
+      const sentRaws: string[] = [];
+      const coord = new AgentMemoryCoordinator({
+        host: {
+          getGhost: vi.fn(async () => ({
+            runtime: {
+              type: "local",
+              placement: {
+                ...OWNER,
+                computerId: "computer-1",
+                runtimeType: "pi",
+              },
+            },
+          })),
+          inspectDebugContextHistory: vi.fn(),
+        } as unknown as AgentMemoryHost,
+        runtimeState: {
+          listContexts: async () => [],
+          getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+        } as unknown as TeamHubRuntimeStateClient,
+        memory: f.memory,
+        modelCall: stubModelCall({
+          contextWindow: async () => 4_096,
+          call: async (req) => {
+            const parsed = JSON.parse(req.input) as {
+              extractions: { key: string; raw_memory: string }[];
+            };
+            sentRaws.push(...parsed.extractions.map((e) => e.raw_memory));
+            return {
+              output: {
+                summary: `Batch ${sentRaws.length}`,
+                edits: [
+                  {
+                    op: "add",
+                    heading: `Batch ${sentRaws.length}`,
+                    content: parsed.extractions
+                      .map((e) => e.raw_memory)
+                      .join("\n"),
+                  },
+                ],
+                ops: [],
+              },
+              model: "local-4k",
+            };
+          },
+        }),
+        logger: f.logger,
+        canReadHistory: () => false,
+        now: () => 1_000,
+      });
+      f.documents.set("A", {
+        revision: 2,
+        summary: "",
+        memory: "",
+        cursors: {},
+        sessions: {
+          [s1]: waitingSession(oversizedHeaderFence, 1),
+          [s2]: waitingSession(shortRule, 2),
+        },
+      });
+      try {
+        await coord.wake("A");
+        expect(sentRaws).toContain("~~~\necho ok\n~~~");
+        expect(sentRaws).toContain(shortRule);
+        const doc = f.documents.get("A")!;
+        expect(doc.sessions[s1]!.raw_memory).toBe("");
+        expect(doc.sessions[s2]!.raw_memory).toBe("");
+        expect(doc.memory).toContain("echo ok");
+        expect(doc.memory).toContain(shortRule);
+      } finally {
+        await coord.close();
+        await f.coordinator.close();
+      }
+    }
+  });
+
+  it("unifies dedup and coverage keys for unbulleted candidates like `Use Go modules.` (P2-5)", () => {
+    const previous = "## Existing\n\n- Keep CI green.\n";
+    const rawCandidate = "Use Go modules.";
+    const round1 = salvageConservativeConsolidate({
+      previous,
+      previousSummary: "Initial",
+      candidate: {
+        summary: "Added Build section",
+        edits: [
+          {
+            op: "add",
+            heading: "Build",
+            content: "Use Go modules.",
+          },
+        ],
+        ops: [
+          {
+            op: "merge",
+            keep: null,
+            drop: [],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+      },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(previous),
+        evidenceTexts: [rawCandidate],
+        rawMemoryTexts: [rawCandidate],
+        extractions: [{ key: "sess_go", rawMemory: rawCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 1_000,
+    });
+    expect(round1).toBeDefined();
+    expect(round1!.strategy).toBe("safe_edits_only");
+    expect(round1!.markdown).toContain("## Build\n\nUse Go modules.");
+    // Coverage check recognizes unbulleted `Use Go modules.` as consumed -> empty unconsumed.
+    expect(round1!.hasUnconsumedCandidates).toBe(false);
+    expect(round1!.unconsumedBySession?.get("sess_go")).toBe("");
+
+    // Even if re-submitted to Strategy 2, `Use Go modules.` must NOT be
+    // duplicated into `## Recent Notes`.
+    const duplicateAttempt = salvageConservativeConsolidate({
+      previous: round1!.markdown,
+      previousSummary: round1!.summary,
+      candidate: { summary: "Broken", edits: [], ops: [] },
+      promptMeta: {
+        baseMemorySha256: sha256Hex(round1!.markdown),
+        evidenceTexts: [rawCandidate],
+        rawMemoryTexts: [rawCandidate],
+        extractions: [{ key: "sess_go", rawMemory: rawCandidate }],
+      },
+      retiredEntries: undefined,
+      memoryLimit: 24_576,
+      nowMs: 2_000,
+    });
+    // Zero new items -> conservatively returns undefined instead of duplicating into Recent Notes.
+    expect(duplicateAttempt).toBeUndefined();
   });
 });

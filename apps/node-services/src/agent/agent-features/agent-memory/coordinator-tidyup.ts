@@ -41,7 +41,11 @@ export function withConsolidateMemoryLimit(
   try {
     const parsed: unknown = JSON.parse(prompt);
     if (isRecord(parsed)) {
-      const { max_memory_bytes: _previous, ...rest } = parsed;
+      const {
+        max_memory_bytes: _previous,
+        _slice_meta: _internalSliceMeta,
+        ...rest
+      } = parsed;
       return JSON.stringify({ ...rest, max_memory_bytes: memoryLimit });
     }
   } catch {
@@ -486,6 +490,48 @@ function normalizeFenceBlockKey(text: string): string {
   return text.replace(/\r\n/gu, "\n").trim();
 }
 
+/**
+ * Unified comparison key for non-fenced lines across Strategy 1, Strategy 2,
+ * and coverage verification: preserves 4-space/tab indented code lines verbatim
+ * and normalizes optional leading list bullets (`- ` / `* `) on regular lines
+ * so `Use Go modules.` and `- Use Go modules.` match identically within a section.
+ */
+function canonicalBlockLineKey(line: string): string {
+  const isIndentedCode = /^(?: {4,}|\t)/u.test(line);
+  if (isIndentedCode) {
+    return `code:${line.replace(/\r$/u, "")}`;
+  }
+  const normalized = normalizeMemoryLine(line).replace(/^[-*]\s+/u, "");
+  return normalized ? `line:${normalized}` : "";
+}
+
+/**
+ * Reconstructs per-session unconsumed raw text while strictly preserving each
+ * block's original `## <section>` heading context (so headed items never
+ * degrade into unheaded global matching on a subsequent consolidation pass).
+ */
+function formatUnconsumedBlocksWithSections(
+  blocks: readonly { readonly section: string; readonly rawText: string }[],
+): string {
+  if (blocks.length === 0) return "";
+  const unheaded: string[] = [];
+  const headed: { readonly section: string; readonly rawText: string }[] = [];
+  for (const block of blocks) {
+    if (block.section === "") unheaded.push(block.rawText);
+    else headed.push(block);
+  }
+  const out: string[] = [...unheaded];
+  let currentSection = "";
+  for (const block of headed) {
+    if (block.section !== currentSection) {
+      out.push(`## ${block.section}`);
+      currentSection = block.section;
+    }
+    out.push(block.rawText);
+  }
+  return out.join("\n");
+}
+
 function parseAtomicMarkdownBlocks(
   content: string,
   options: {
@@ -537,14 +583,14 @@ function parseAtomicMarkdownBlocks(
         : isIndentedCode
           ? line
           : trimmed;
-    const norm = normalizeMemoryLine(text);
-    if (!norm) continue;
+    const dedupKey = canonicalBlockLineKey(line);
+    if (!dedupKey) continue;
     blocks.push({
       kind: "line",
       text,
       rawText: line,
       section,
-      dedupKey: `line:${norm}`,
+      dedupKey,
     });
   }
   if (fencedLines.length > 0 && fence !== undefined) {
@@ -732,31 +778,42 @@ function computeUnconsumedExtractionsAfterPersisted(
   const afterBySection = collectBlockKeysBySection(afterMarkdown);
   const afterAllKeys = collectAllBlockKeys(afterMarkdown);
   const blockedKeys = new Set(
-    blockedLines.map((b) => `line:${normalizeMemoryLine(b.line)}`),
+    blockedLines
+      .map((b) => canonicalBlockLineKey(b.line))
+      .filter((key) => key.length > 0),
   );
-  const unconsumedBySession = new Map<string, string>();
-  let hasUnconsumedCandidates = false;
+  const missingBySession = new Map<
+    string,
+    { readonly section: string; readonly rawText: string }[]
+  >();
 
   for (const ext of promptExtractions) {
+    let sessionMissing = missingBySession.get(ext.key);
+    if (!sessionMissing) {
+      sessionMissing = [];
+      missingBySession.set(ext.key, sessionMissing);
+    }
     const blocks = parseAtomicMarkdownBlocks(ext.rawMemory, {
       dropEphemeral: true,
       bulletize: true,
     });
-    const missingRaw: string[] = [];
     for (const block of blocks) {
       if (blockedKeys.has(block.dedupKey)) continue;
       const covered = block.section
         ? afterBySection.get(block.section)?.has(block.dedupKey) === true
         : afterAllKeys.has(block.dedupKey);
       if (!covered) {
-        missingRaw.push(block.rawText);
+        sessionMissing.push({ section: block.section, rawText: block.rawText });
       }
     }
-    const prev = unconsumedBySession.get(ext.key) ?? "";
-    const joined = missingRaw.join("\n");
-    const combined = prev && joined ? `${prev}\n${joined}` : prev || joined;
-    unconsumedBySession.set(ext.key, combined);
-    if (combined.length > 0) hasUnconsumedCandidates = true;
+  }
+
+  const unconsumedBySession = new Map<string, string>();
+  let hasUnconsumedCandidates = false;
+  for (const [sessionKey, missing] of missingBySession.entries()) {
+    const formatted = formatUnconsumedBlocksWithSections(missing);
+    unconsumedBySession.set(sessionKey, formatted);
+    if (formatted.length > 0) hasUnconsumedCandidates = true;
   }
 
   return { unconsumedBySession, hasUnconsumedCandidates };
@@ -1052,6 +1109,7 @@ export function salvageConservativeConsolidate(options: {
   interface SessionAppendItem {
     readonly sessionKey: string;
     readonly heading: string;
+    readonly sourceSection: string;
     readonly text: string;
     readonly rawText: string;
   }
@@ -1079,6 +1137,7 @@ export function salvageConservativeConsolidate(options: {
       sessionItems.push({
         sessionKey: ext.key,
         heading: targetHeading,
+        sourceSection: block.section,
         text: block.text,
         rawText: block.rawText,
       });
@@ -1090,7 +1149,10 @@ export function salvageConservativeConsolidate(options: {
   }
 
   const keptByHeading = new Map<string, string[]>();
-  const unconsumedLists = new Map<string, string[]>();
+  const unconsumedLists = new Map<
+    string,
+    { readonly section: string; readonly rawText: string }[]
+  >();
   for (const ext of promptExtractions) {
     if (!unconsumedLists.has(ext.key)) {
       unconsumedLists.set(ext.key, []);
@@ -1102,7 +1164,9 @@ export function salvageConservativeConsolidate(options: {
 
   for (const item of sessionItems) {
     if (budgetExhausted) {
-      unconsumedLists.get(item.sessionKey)!.push(item.rawText);
+      unconsumedLists
+        .get(item.sessionKey)!
+        .push({ section: item.sourceSection, rawText: item.rawText });
       continue;
     }
     const trialByHeading = new Map<string, string[]>();
@@ -1124,14 +1188,18 @@ export function salvageConservativeConsolidate(options: {
       );
       if (utf8Bytes(antiRes.markdown) > memoryLimit) {
         budgetExhausted = true;
-        unconsumedLists.get(item.sessionKey)!.push(item.rawText);
+        unconsumedLists
+          .get(item.sessionKey)!
+          .push({ section: item.sourceSection, rawText: item.rawText });
         continue;
       }
       keptByHeading.set(item.heading, list);
       bestMarkdown = antiRes.markdown;
       bestBlocked = antiRes.blocked;
     } catch {
-      unconsumedLists.get(item.sessionKey)!.push(item.rawText);
+      unconsumedLists
+        .get(item.sessionKey)!
+        .push({ section: item.sourceSection, rawText: item.rawText });
     }
   }
 
@@ -1148,7 +1216,7 @@ export function salvageConservativeConsolidate(options: {
   const unconsumedBySession = new Map<string, string>();
   let hasUnconsumedCandidates = false;
   for (const [sessionKey, items] of unconsumedLists.entries()) {
-    const joined = items.join("\n");
+    const joined = formatUnconsumedBlocksWithSections(items);
     unconsumedBySession.set(sessionKey, joined);
     if (joined.length > 0) hasUnconsumedCandidates = true;
   }
