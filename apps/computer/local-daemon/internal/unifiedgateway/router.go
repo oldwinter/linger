@@ -104,6 +104,24 @@ func (s *Service) buildGatewayHandler() http.Handler {
 				return
 			}
 			s.handleAnthropicCountTokens(w, r, boundary)
+		case r.URL.Path == "/v1/embeddings":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleEmbeddings(w, r, boundary)
+		case r.URL.Path == "/v1/audio/transcriptions":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleAudioTranscriptions(w, r, boundary)
+		case r.URL.Path == "/v1/audio/speech":
+			if r.Method != http.MethodPost {
+				writeProtocolError(w, protoOpenAIChat, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
+				return
+			}
+			s.handleAudioSpeech(w, r, boundary)
 		default:
 			writeProtocolError(w, proto, http.StatusNotFound, "invalid_request_error", "not_found", fmt.Sprintf("Unknown gateway endpoint %q.", r.URL.Path))
 		}
@@ -124,7 +142,7 @@ func protocolForPath(path string) apiProtocol {
 func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
 	cfg := s.Config()
-	all := s.listCatalogModels(r.Context())
+	all := s.listAllModels(r.Context())
 	created := s.now().Unix()
 	data := make([]map[string]any, 0, len(all))
 	for _, m := range all {
@@ -163,12 +181,13 @@ func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 	cfg := s.Config()
-	if s.catalog == nil {
+	all := s.listAllModels(r.Context())
+	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
 		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
-	model, ok, ambiguous := ResolveUniqueModel(s.listCatalogModels(r.Context()), requestedID)
+	model, ok, ambiguous := ResolveUniqueModel(all, requestedID)
 	if ambiguous {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "ambiguous_model", "Model identifier matches multiple installed models; use the canonical model ID.")
 		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
@@ -208,20 +227,33 @@ func openAIModelObject(m ModelInfo, created int64) map[string]any {
 		"created":  created,
 		"owned_by": "linger-local",
 	}
+	effCaps := m.EffectiveCapabilities()
 	caps := map[string]any{
-		"chat":      true,
-		"vision":    m.Vision,
-		"reasoning": m.Reasoning,
+		"chat":                m.HasCapability(CapabilityChat),
+		"vision":              m.HasCapability(CapabilityVision),
+		"reasoning":           m.HasCapability(CapabilityReasoning),
+		"embedding":           m.HasCapability(CapabilityEmbedding),
+		"audio_transcription": m.HasCapability(CapabilityAudioTranscription),
+		"audio_speech":        m.HasCapability(CapabilityAudioSpeech),
 	}
 	if m.ContextTokens > 0 {
 		caps["context_tokens"] = m.ContextTokens
 	}
-	obj["linger"] = map[string]any{
+	lingerMeta := map[string]any{
 		"name":            m.Name,
+		"kind":            m.EffectiveKind(),
 		"state":           m.State,
 		"engine":          m.Engine,
 		"max_concurrency": m.EffectiveMaxConcurrency(),
 		"capabilities":    caps,
+		"capability_list": effCaps,
 	}
+	if len(m.Voices) > 0 {
+		lingerMeta["voices"] = m.Voices
+	}
+	if m.DefaultVoice != "" {
+		lingerMeta["default_voice"] = m.DefaultVoice
+	}
+	obj["linger"] = lingerMeta
 	return obj
 }

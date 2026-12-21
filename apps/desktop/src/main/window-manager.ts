@@ -23,6 +23,8 @@ import { shellGeistFontResponse } from "./shell-font.js";
 
 import iconPng from "../../resources/icon.png";
 import { localizePage } from "../i18n/page.js";
+import gatewayHtml from "../shell/gateway.html";
+import { gatewayMessages } from "../shell/gateway.messages.js";
 import messagesHtml from "../shell/messages.html";
 import offlineHtml from "../shell/offline.html";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -34,7 +36,11 @@ import {
   type ShellPlatform,
   type TitlebarState,
 } from "../shared/shell.js";
-import { IPC, type VoiceWindowBoundsResult } from "../shared/api.js";
+import {
+  IPC,
+  type DesktopInterfaceMode,
+  type VoiceWindowBoundsResult,
+} from "../shared/api.js";
 import { attachContentContextMenu } from "./context-menu.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
@@ -95,6 +101,8 @@ export interface MicrophoneAccessApi {
 export interface WindowManagerOptions {
   readonly preload: string;
   readonly shellPreload: string;
+  readonly gatewayPreload?: string;
+  readonly initialGatewayMode?: () => boolean;
   readonly background: boolean;
   readonly localServerManaged?: (serverUrl: string) => Promise<boolean>;
   readonly localServerResumable?: (serverUrl: string) => Promise<boolean>;
@@ -413,6 +421,12 @@ export class WindowManagerModule implements Module {
   #window: BaseWindow | undefined;
   #titlebar: WebContentsView | undefined;
   #content: WebContentsView | undefined;
+  #gatewayView: WebContentsView | undefined;
+  #gatewayModeActive = false;
+  #gatewayModeExplicitlySet = false;
+  #pendingPreferredInterfaceMode: DesktopInterfaceMode | undefined;
+  #relayout: (() => void) | undefined;
+  #setHtmlFullScreen: ((active: boolean) => void) | undefined;
   #quitting = false;
   #handlingClose = false;
   #openFromSetupAt: number | undefined;
@@ -502,13 +516,22 @@ export class WindowManagerModule implements Module {
         }
       },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
-      // The title bar's button labels are filled in when it loads.
+      // The title bar and gateway console labels are filled in when they load.
       ctx.bus.on("language.changed", () => {
         if (this.#titlebar && !this.#titlebar.webContents.isDestroyed()) {
           this.#titlebar.webContents.reload();
         }
+        if (this.#gatewayView && !this.#gatewayView.webContents.isDestroyed()) {
+          this.#gatewayView.webContents.reload();
+        }
       }),
     );
+    if (
+      !this.#gatewayModeExplicitlySet &&
+      this.#options.initialGatewayMode?.()
+    ) {
+      this.#gatewayModeActive = true;
+    }
     const shouldShow =
       !this.#options.background || this.#pendingShowBeforeStart;
     this.#pendingShowBeforeStart = false;
@@ -537,6 +560,9 @@ export class WindowManagerModule implements Module {
     this.#window = undefined;
     this.#titlebar = undefined;
     this.#content = undefined;
+    this.#gatewayView = undefined;
+    this.#relayout = undefined;
+    this.#setHtmlFullScreen = undefined;
     this.#cleanupWindow = undefined;
   }
 
@@ -555,6 +581,161 @@ export class WindowManagerModule implements Module {
 
   webContents(): WebContents | undefined {
     return this.#content?.webContents;
+  }
+
+  gatewayWebContents(): WebContents | undefined {
+    const wc = this.#gatewayView?.webContents;
+    return wc && !wc.isDestroyed() ? wc : undefined;
+  }
+
+  isGatewayConsoleActive(): boolean {
+    return this.#gatewayModeActive;
+  }
+
+  showGatewayConsole(options?: { readonly respectBackground?: boolean }): void {
+    if (this.#quitting) return;
+    this.#gatewayModeActive = true;
+    this.#gatewayModeExplicitlySet = true;
+    if (!this.#ctx) {
+      if (!options?.respectBackground || !this.#options.background) {
+        this.#pendingShowBeforeStart = true;
+      }
+      return;
+    }
+    if (
+      options?.respectBackground &&
+      this.#options.background &&
+      !this.#window &&
+      !this.#pendingShowBeforeStart
+    ) {
+      return;
+    }
+    const createdNow = !this.#window;
+    this.#ensureWindow();
+    const window = this.#window;
+    if (!window || window.isDestroyed()) return;
+
+    this.#voiceWindow?.close();
+    this.#previews.closeAll();
+
+    // Immediately destroy the full Web SPA WebContentsView to reclaim Chromium renderer RAM.
+    if (this.#content) {
+      const oldContent = this.#content;
+      this.#content = undefined;
+      try {
+        window.contentView.removeChildView(oldContent);
+      } catch {
+        // Best-effort detach if already removed.
+      }
+      if (!oldContent.webContents.isDestroyed()) {
+        oldContent.webContents.close();
+      }
+    }
+    this.#pendingTargetOrigin = undefined;
+    this.#showingShellPage = "none";
+    this.#shellPageMode = "none";
+    this.#shellPageContent = undefined;
+    this.#offlineActionToken = undefined;
+    this.#loadFailed = false;
+    this.#awaitingFailedLoadCommit = false;
+
+    if (!this.#gatewayView || this.#gatewayView.webContents.isDestroyed()) {
+      const colors = currentShellColors();
+      const gatewayView = new WebContentsView({
+        webPreferences: {
+          ...(this.#options.gatewayPreload
+            ? { preload: this.#options.gatewayPreload }
+            : {}),
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          webSecurity: true,
+          spellcheck: false,
+          backgroundThrottling: false,
+        },
+      });
+      gatewayView.setBackgroundColor(colors.content);
+      window.contentView.addChildView(gatewayView);
+      this.#gatewayView = gatewayView;
+      this.#guardGatewayView(gatewayView.webContents);
+      this.#relayout?.();
+      this.#pendingShow = createdNow || this.#isWindowHidden(window);
+      if (this.#pendingShow) this.#scheduleRevealFallback();
+      void gatewayView.webContents
+        .loadURL(`${SHELL_ORIGIN}/gateway.html`)
+        .catch(() => undefined);
+    } else {
+      this.#relayout?.();
+    }
+
+    if (!this.#pendingShow) {
+      const wasMinimized = window.isMinimized();
+      if (wasMinimized) window.restore();
+      this.#ensureWindowOnScreen({ allowWhileMinimized: wasMinimized });
+      if (process.env.LINGER_NO_FOCUS === "1") {
+        window.showInactive();
+      } else {
+        window.show();
+        window.focus();
+      }
+    }
+    if (
+      process.env.LINGER_NO_FOCUS !== "1" &&
+      this.#gatewayView &&
+      !this.#gatewayView.webContents.isDestroyed()
+    ) {
+      this.#gatewayView.webContents.focus();
+    }
+  }
+
+  exitGatewayConsole(options?: {
+    readonly preferredInterfaceMode?: DesktopInterfaceMode;
+  }): void {
+    if (options?.preferredInterfaceMode) {
+      this.#pendingPreferredInterfaceMode = options.preferredInterfaceMode;
+    }
+    const wasGateway = this.#gatewayModeActive;
+    this.#gatewayModeActive = false;
+    this.#gatewayModeExplicitlySet = true;
+    if (this.#quitting || !this.#ctx) return;
+
+    const window = this.#window;
+    if (window && !window.isDestroyed() && this.#gatewayView) {
+      const oldGateway = this.#gatewayView;
+      this.#gatewayView = undefined;
+      try {
+        window.contentView.removeChildView(oldGateway);
+      } catch {
+        // Best-effort detach.
+      }
+      if (!oldGateway.webContents.isDestroyed()) {
+        oldGateway.webContents.close();
+      }
+    }
+
+    if (window && !window.isDestroyed()) {
+      if (!this.#content || this.#content.webContents.isDestroyed()) {
+        this.#attachFullContentView(window);
+        this.#relayout?.();
+      }
+      if (wasGateway) {
+        this.#loadConfiguredServer("retry");
+      } else {
+        const contents = this.#content?.webContents;
+        if (
+          this.#pendingPreferredInterfaceMode &&
+          this.#canDeliverNavigation(contents)
+        ) {
+          contents.send(
+            IPC.interfaceModeSetEvent,
+            this.#pendingPreferredInterfaceMode,
+          );
+        }
+      }
+      this.show();
+      return;
+    }
+    this.show();
   }
 
   openDevTools(): boolean {
@@ -601,10 +782,27 @@ export class WindowManagerModule implements Module {
     return Boolean(serverUrl && sameOrigin(currentUrl, serverUrl));
   }
 
+  peekPendingPreferredInterfaceMode(): DesktopInterfaceMode | null {
+    return this.#pendingPreferredInterfaceMode ?? null;
+  }
+
+  ackPendingPreferredInterfaceMode(mode: DesktopInterfaceMode): void {
+    if (this.#pendingPreferredInterfaceMode === mode) {
+      this.#pendingPreferredInterfaceMode = undefined;
+    }
+  }
+
+  consumePendingPreferredInterfaceMode(): DesktopInterfaceMode | null {
+    const mode = this.#pendingPreferredInterfaceMode;
+    this.#pendingPreferredInterfaceMode = undefined;
+    return mode ?? null;
+  }
+
   #flushPendingNavigation(contents: WebContents, loadedUrl: string): void {
-    if (!this.#pendingNavigatePath || contents.isDestroyed()) return;
+    if (contents.isDestroyed()) return;
     const serverUrl = this.#serverUrl();
     if (!serverUrl || !sameOrigin(loadedUrl, serverUrl)) return;
+    if (!this.#pendingNavigatePath) return;
     const targetPath = this.#pendingNavigatePath;
     this.#pendingNavigatePath = undefined;
     contents.send(IPC.windowNavigate, targetPath);
@@ -762,7 +960,17 @@ export class WindowManagerModule implements Module {
       this.#pendingShowBeforeStart = true;
       return;
     }
+    if (this.#gatewayModeActive) {
+      this.showGatewayConsole();
+      return;
+    }
     if (this.#window) {
+      if (!this.#content || this.#content.webContents.isDestroyed()) {
+        this.#attachFullContentView(this.#window);
+        this.#relayout?.();
+        this.#reloadForShow(this.#isWindowHidden(this.#window));
+        return;
+      }
       if (
         this.#isWindowHidden(this.#window) &&
         this.#serverUrl() &&
@@ -870,6 +1078,7 @@ export class WindowManagerModule implements Module {
   // Creates the hidden window and loads the enrolled server in the background
   // so opening the main window reveals an already-rendered SPA immediately.
   preloadAuthenticated(origin: string): void {
+    if (this.#gatewayModeActive) return;
     const serverUrl = this.#serverUrl();
     if (
       !serverUrl ||
@@ -953,30 +1162,16 @@ export class WindowManagerModule implements Module {
           })
         : undefined;
     titlebar?.setBackgroundColor(colors.canvas);
-    const content = new WebContentsView({
-      webPreferences: {
-        preload: this.#options.preload,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        spellcheck: false,
-        // Keep Room SSE updates, unread badges, and local model progress
-        // flowing while the window is hidden in the tray or occluded.
-        backgroundThrottling: false,
-      },
-    });
-    content.setBackgroundColor(colors.content);
     if (titlebar) window.contentView.addChildView(titlebar);
-    window.contentView.addChildView(content);
     this.#window = window;
     this.#titlebar = titlebar;
-    this.#content = content;
 
     let lastLayoutWidth = -1;
     let lastLayoutHeight = -1;
     let htmlFullScreen = false;
     let lastLayoutHtmlFullScreen = false;
+    const activeView = (): WebContentsView | undefined =>
+      this.#gatewayModeActive ? this.#gatewayView : this.#content;
     const layout = (): void => {
       if (window.isDestroyed()) return;
       const viewBounds =
@@ -1026,7 +1221,7 @@ export class WindowManagerModule implements Module {
           ? { x: 0, y: 0, width: 0, height: 0 }
           : { x: 0, y: 0, width, height: top },
       );
-      content.setBounds({
+      activeView()?.setBounds({
         x: 0,
         y: top,
         width,
@@ -1065,30 +1260,22 @@ export class WindowManagerModule implements Module {
         layoutTimers.add(timer);
       }
     };
-    layout();
-    content.webContents.on("did-finish-load", () => {
-      if (!this.backendUpgrade.repaint.delete(content.webContents)) return;
-      // Reapply bounds even when a background WebContentsView hasn't resized.
+    this.#relayout = () => {
       lastLayoutWidth = -1;
       layout();
-      content.webContents.invalidate?.();
-    });
+    };
+    this.#setHtmlFullScreen = setHtmlFullScreen;
+    if (!this.#gatewayModeActive) {
+      this.#attachFullContentView(window);
+    }
+    layout();
     window.contentView.on?.("bounds-changed", layout);
-    content.webContents.on("enter-html-full-screen", () =>
-      setHtmlFullScreen(true),
-    );
-    content.webContents.on("leave-html-full-screen", () =>
-      setHtmlFullScreen(false),
-    );
-    content.webContents.on("did-navigate", () => setHtmlFullScreen(false));
-    content.webContents.on("render-process-gone", () =>
-      setHtmlFullScreen(false),
-    );
     window.on("leave-full-screen", () => {
       // BaseWindow + WebContentsView does not automatically exit DOM fullscreen
       // when OS fullscreen is exited via Ctrl+Cmd+F / F11 / menu bar.
-      if (htmlFullScreen && !content.webContents.isDestroyed()) {
-        void content.webContents
+      const currentContents = this.#content?.webContents;
+      if (htmlFullScreen && currentContents && !currentContents.isDestroyed()) {
+        void currentContents
           .executeJavaScript(
             "if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});",
           )
@@ -1123,7 +1310,8 @@ export class WindowManagerModule implements Module {
     // previews) keep their keyboard focus across window switches.
     if (titlebar) {
       const focusContent = (): void => {
-        if (!content.webContents.isDestroyed()) content.webContents.focus();
+        const target = activeView()?.webContents;
+        if (target && !target.isDestroyed()) target.focus();
       };
       window.on("focus", () => {
         if (
@@ -1136,7 +1324,6 @@ export class WindowManagerModule implements Module {
     }
 
     if (titlebar) this.#guardTitlebar(titlebar.webContents);
-    this.#guardContent(content.webContents);
     window.on("close", (event) => {
       this.#pendingShow = false;
       this.#clearRevealTimer();
@@ -1180,12 +1367,18 @@ export class WindowManagerModule implements Module {
       this.#previews.closeAll();
       if (titlebar && !titlebar.webContents.isDestroyed())
         titlebar.webContents.close();
-      if (!content.webContents.isDestroyed()) content.webContents.close();
+      if (this.#content && !this.#content.webContents.isDestroyed())
+        this.#content.webContents.close();
+      if (this.#gatewayView && !this.#gatewayView.webContents.isDestroyed())
+        this.#gatewayView.webContents.close();
       if (this.#window === window) {
         this.#clearRevealTimer();
         this.#window = undefined;
         this.#titlebar = undefined;
         this.#content = undefined;
+        this.#gatewayView = undefined;
+        this.#relayout = undefined;
+        this.#setHtmlFullScreen = undefined;
         this.#cleanupWindow = undefined;
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
@@ -1208,12 +1401,67 @@ export class WindowManagerModule implements Module {
       .catch(() => undefined);
   }
 
+  #attachFullContentView(window: BaseWindow): void {
+    const colors = currentShellColors();
+    const content = new WebContentsView({
+      webPreferences: {
+        preload: this.#options.preload,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        spellcheck: false,
+        // Keep Room SSE updates, unread badges, and local model progress
+        // flowing while the window is hidden in the tray or occluded.
+        backgroundThrottling: false,
+      },
+    });
+    content.setBackgroundColor(colors.content);
+    window.contentView.addChildView(content);
+    this.#content = content;
+    content.webContents.on("did-finish-load", () => {
+      if (!this.backendUpgrade.repaint.delete(content.webContents)) return;
+      this.#relayout?.();
+      content.webContents.invalidate?.();
+    });
+    content.webContents.on("enter-html-full-screen", () =>
+      this.#setHtmlFullScreen?.(true),
+    );
+    content.webContents.on("leave-html-full-screen", () =>
+      this.#setHtmlFullScreen?.(false),
+    );
+    content.webContents.on("did-navigate", () =>
+      this.#setHtmlFullScreen?.(false),
+    );
+    content.webContents.on("render-process-gone", () =>
+      this.#setHtmlFullScreen?.(false),
+    );
+    this.#guardContent(content.webContents);
+  }
+
+  #guardGatewayView(contents: WebContents): void {
+    const isGatewayUrl = (url: string): boolean =>
+      url === `${SHELL_ORIGIN}/gateway.html` ||
+      url === `${SHELL_ORIGIN}/gateway`;
+    contents.on("will-navigate", (event, url) => {
+      if (!isGatewayUrl(url)) event.preventDefault();
+    });
+    contents.on("will-redirect", (event, url) => {
+      if (!isGatewayUrl(url)) event.preventDefault();
+    });
+    contents.on("will-frame-navigate", (event) => event.preventDefault());
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-attach-webview", (event) => event.preventDefault());
+    contents.on("did-finish-load", () => this.#revealIfPending());
+  }
+
   #applyThemeColors(colors: ShellColors): void {
     const window = this.#window;
     if (!window || window.isDestroyed()) return;
     window.setBackgroundColor(colors.canvas);
     this.#titlebar?.setBackgroundColor(colors.canvas);
     this.#content?.setBackgroundColor(colors.content);
+    this.#gatewayView?.setBackgroundColor(colors.content);
     if (process.platform === "win32") {
       window.setTitleBarOverlay?.(titleBarOverlayOptions(colors));
     }
@@ -2097,8 +2345,18 @@ export class WindowManagerModule implements Module {
 
   async #serveApp(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.host === "shell" && url.pathname === "/titlebar")
-      return html(this.#localize(titlebarHtml, titlebarMessages));
+    if (url.host === "shell") {
+      if (url.pathname === "/titlebar")
+        return html(this.#localize(titlebarHtml, titlebarMessages));
+      if (url.pathname === "/gateway.html" || url.pathname === "/gateway")
+        return html(this.#localize(gatewayHtml, gatewayMessages));
+      if (url.pathname === "/logo.png")
+        return new Response(Buffer.from(iconPng), {
+          headers: { "content-type": "image/png" },
+        });
+      if (url.pathname === "/geist.woff2") return shellGeistFontResponse();
+      return new Response(null, { status: 404 });
+    }
     if (url.host !== "offline") return new Response(null, { status: 404 });
     if (url.pathname === "/logo.png")
       return new Response(Buffer.from(iconPng), {

@@ -385,6 +385,7 @@ vi.mock("./tray-icon.js", () => ({
 vi.mock("../shell/messages.html", () => ({ default: "<script></script>" }));
 vi.mock("../shell/offline.html", () => ({ default: "<html>offline</html>" }));
 vi.mock("../shell/titlebar.html", () => ({ default: "<html>titlebar</html>" }));
+vi.mock("../shell/gateway.html", () => ({ default: "<html>gateway</html>" }));
 vi.mock("../shell/setup.html", () => ({ default: "<html>setup</html>" }));
 vi.mock("../shell/quick-note.html", () => ({ default: "<html>note</html>" }));
 vi.mock("../shell/point-chat-overlay.html", () => ({

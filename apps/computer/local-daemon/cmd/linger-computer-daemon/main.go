@@ -141,11 +141,17 @@ func main() {
 type daemonArgs struct {
 	configPath    string
 	desktopSocket string
+	gatewayOnly   bool
 }
 
 func parseDaemonArgs(args []string) (daemonArgs, error) {
 	var parsed daemonArgs
 	for rest := args; len(rest) > 0; {
+		if rest[0] == "--gateway-only" {
+			parsed.gatewayOnly = true
+			rest = rest[1:]
+			continue
+		}
 		if len(rest) < 2 {
 			return daemonArgs{}, errors.New("linger-computer-daemon requires --config <path>")
 		}
@@ -542,21 +548,51 @@ func run(args []string) (resultErr error) {
 		return localDaemon != nil && localDaemon.WindowsGitBashActive()
 	}
 	sharedWorktrees := daemon.NewSharedWorktreeManager(computer.StateDirectory)
-	webAccessBridge, err := webaccess.StartBridge(webaccess.BridgeOptions{
-		StateDirectory: computer.StateDirectory,
-		Environment:    providerEnvironment,
-		CLICredentials: cliCredentials,
-	})
-	if err != nil {
-		return err
+	var (
+		webAccessMu     sync.Mutex
+		webAccessBridge *webaccess.Bridge
+	)
+	webAccessConfigPath := filepath.Join(computer.StateDirectory, "web-access", "config.json")
+	ensureWebAccessBridge := func() error {
+		webAccessMu.Lock()
+		defer webAccessMu.Unlock()
+		if webAccessBridge != nil {
+			return nil
+		}
+		b, startErr := webaccess.StartBridge(webaccess.BridgeOptions{
+			StateDirectory: computer.StateDirectory,
+			Environment:    providerEnvironment,
+			CLICredentials: cliCredentials,
+		})
+		if startErr != nil {
+			return startErr
+		}
+		webAccessBridge = b
+		webAccessConfigPath = b.ConfigPath()
+		return nil
 	}
-	defer func() { resultErr = errors.Join(resultErr, webAccessBridge.Close()) }()
+	stopWebAccessBridge := func() error {
+		webAccessMu.Lock()
+		b := webAccessBridge
+		webAccessBridge = nil
+		webAccessMu.Unlock()
+		if b == nil {
+			return nil
+		}
+		return b.Close()
+	}
+	if !parsed.gatewayOnly {
+		if err := ensureWebAccessBridge(); err != nil {
+			return err
+		}
+	}
+	defer func() { resultErr = errors.Join(resultErr, stopWebAccessBridge()) }()
 	resolver := lingercontext.ExecutionResolver{
 		ServiceCommand:        serviceCommand,
 		TeamHubCLIBin:         teamhubBin,
 		TeamHubCLINodePath:    teamhubCLINodePath,
 		ToolsNodePath:         toolsNodePath,
-		WebAccessConfigPath:   webAccessBridge.ConfigPath(),
+		WebAccessConfigPath:   webAccessConfigPath,
 		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
 		WindowsGitBashEnabled: windowsGitBashEnabled,
 		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
@@ -914,7 +950,18 @@ func run(args []string) (resultErr error) {
 		daemonWindowsGitBash = &hasGitBash
 	}
 	desktopBridgeSocket := normalizeDesktopBridgeSocketArg(parsed.desktopSocket)
+	initialDaemonMode := daemon.DaemonModeFull
+	if parsed.gatewayOnly {
+		initialDaemonMode = daemon.DaemonModeGatewayOnly
+	}
+	var modeChangeHook atomic.Pointer[func(string)]
 	localDaemon, err = daemon.New(daemon.Options{
+		InitialMode: initialDaemonMode,
+		OnModeChange: func(mode string) {
+			if fn := modeChangeHook.Load(); fn != nil {
+				(*fn)(mode)
+			}
+		},
 		ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
@@ -1136,14 +1183,143 @@ func run(args []string) (resultErr error) {
 	}
 	go controller.monitorHealth(ctx, selectionChanged)
 	controller.queueHealth()
-	unifiedGateway, unifiedGatewayHandler := newDaemonUnifiedGateway(computer.StateDirectory, localModels)
+	unifiedGateway, unifiedGatewayHandler := newDaemonUnifiedGateway(
+		computer.StateDirectory,
+		localModels,
+		func() *localmodels.OMLXBackend {
+			omlxMu.Lock()
+			defer omlxMu.Unlock()
+			return omlxBackend
+		},
+		localModelsDir,
+		localSpeech,
+		localTts,
+	)
 	if unifiedGateway != nil {
 		defer func() {
-			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer closeCancel()
-			unifiedGateway.Close(closeCtx)
+			unifiedGateway.GracefulClose(closeCtx)
 		}()
 	}
+	var (
+		fullSubsystemsMu     sync.Mutex
+		fullSubsystemsCancel context.CancelFunc
+		fullSubsystemsWG     sync.WaitGroup
+		monitorErrMu         sync.Mutex
+		lastMonitorErr       error
+	)
+	startFullSubsystemsLocked := func() {
+		if fullSubsystemsCancel != nil || ctx.Err() != nil {
+			return
+		}
+		if err := ensureWebAccessBridge(); err != nil {
+			slog.Warn("web_access.resume_failed", "error", err)
+		}
+		subCtx, subCancel := context.WithCancel(ctx)
+		fullSubsystemsCancel = subCancel
+		if herdrClient != nil {
+			fullSubsystemsWG.Add(1)
+			go func() {
+				defer fullSubsystemsWG.Done()
+				_ = herdr.Watch(subCtx, herdrClient, localDaemon.PublishHerdrEvent)
+			}()
+		}
+		if herdrCoreClient != nil {
+			fullSubsystemsWG.Add(1)
+			go func() {
+				defer fullSubsystemsWG.Done()
+				_ = herdrcore.WatchWithOptions(
+					subCtx,
+					herdrCoreClient,
+					herdrcore.WatchOptions{EmitTerminalChanges: true},
+					localDaemon.PublishHerdrCoreEvent,
+				)
+			}()
+		}
+		fullSubsystemsWG.Add(1)
+		go func() {
+			defer fullSubsystemsWG.Done()
+			err := provider.MonitorRuntimeDiagnostics(subCtx, provider.RuntimeMonitorOptions{
+				Initial:               rawDiscovered,
+				InitialPublished:      &discovered,
+				BackfillRuntimes:      backfillRuntimes,
+				Discovery:             currentDiscoveryOptions(),
+				ResolveDiscovery:      currentDiscoveryOptions,
+				TerminalEnvironment:   terminalCache,
+				Shape:                 shapeDiscovered,
+				RefreshInterval:       runtimeMonitorRefreshInterval,
+				FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
+				ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
+				BeforePeriodicRefresh: modelSource.RefreshAutomaticByokWindow,
+				RefreshAllowed: func() bool {
+					return runtimeRefreshAllowed(localDaemon.GatewayState())
+				},
+				FullRefreshAllowed: func() bool {
+					return localDaemon.ActiveOperationCount() == 0
+				},
+				RuntimeBusy: func() bool {
+					return localDaemon.ActiveOperationCount() > 0
+				},
+				MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
+				QuotaCooldown:  localDaemon.QuotaCooldown(),
+				HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
+				Refresh:                       runtimeRefresh,
+				RefreshRuntime:                runtimeRefreshTarget,
+				CheckCredentials:              startAntigravityCredentialCheckChannel(subCtx, currentProviderEnvironment),
+				OnCredentialsChanged:          antigravityCredentialsChangedHandler(localDaemon, inventory),
+				OnAntigravityCredentialSwitch: antigravityCredentialSwitchHandler(localDaemon, inventory),
+				AntigravityRefreshGeneration:  localDaemon.AntigravityUrgentRefreshSeq,
+				OnAntigravityRefreshSettled:   localDaemon.SettleAntigravityUrgentRefresh,
+				OnCatalogObserved:             inventory.reconcileOffered,
+				OnChanged: func(next provider.DiscoveryResult) error {
+					return applyDiscovered(subCtx, next)
+				},
+				OnError: func(err error) {
+					slog.Warn("Runtime diagnostic refresh failed", "error", err)
+				},
+			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				monitorErrMu.Lock()
+				lastMonitorErr = err
+				monitorErrMu.Unlock()
+			}
+		}()
+	}
+	stopFullSubsystemsLocked := func() {
+		subCancel := fullSubsystemsCancel
+		fullSubsystemsCancel = nil
+		if subCancel != nil {
+			subCancel()
+		}
+		fullSubsystemsWG.Wait()
+		if err := stopWebAccessBridge(); err != nil {
+			slog.Warn("web_access.suspend_failed", "error", err)
+		}
+	}
+	stopFullSubsystems := func() {
+		fullSubsystemsMu.Lock()
+		defer fullSubsystemsMu.Unlock()
+		stopFullSubsystemsLocked()
+	}
+	reconcileFullSubsystems := func() {
+		fullSubsystemsMu.Lock()
+		defer fullSubsystemsMu.Unlock()
+		if ctx.Err() != nil || localDaemon.DaemonMode() == daemon.DaemonModeGatewayOnly {
+			stopFullSubsystemsLocked()
+			return
+		}
+		startFullSubsystemsLocked()
+	}
+	onModeChange := func(_ string) {
+		reconcileFullSubsystems()
+	}
+	// Install mode-change callback BEFORE exposing control.sock and
+	// desktopBridge so an early SetMode transition can never be dropped or
+	// overwritten by startup subsystem reconciliation.
+	modeChangeHook.Store(&onModeChange)
+	defer stopFullSubsystems()
+
 	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler(), newDaemonStorageManager(computer.StateDirectory, localDaemon, toolManager).HTTPHandler(), unifiedGatewayHandler)
 	if err != nil {
 		return err
@@ -1172,65 +1348,11 @@ func run(args []string) (resultErr error) {
 		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
 	}
 	inventory.start(ctx, localDaemon)
-	if herdrClient != nil {
-		go func() { _ = herdr.Watch(ctx, herdrClient, localDaemon.PublishHerdrEvent) }()
-	}
-	if herdrCoreClient != nil {
-		go func() {
-			_ = herdrcore.WatchWithOptions(
-				ctx,
-				herdrCoreClient,
-				herdrcore.WatchOptions{EmitTerminalChanges: true},
-				localDaemon.PublishHerdrCoreEvent,
-			)
-		}()
-	}
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
 	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
 	kitUpdater.Start(ctx)
 	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
-	monitorDone := make(chan error, 1)
-	go func() {
-		monitorDone <- provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{
-			Initial:               rawDiscovered,
-			InitialPublished:      &discovered,
-			BackfillRuntimes:      backfillRuntimes,
-			Discovery:             currentDiscoveryOptions(),
-			ResolveDiscovery:      currentDiscoveryOptions,
-			TerminalEnvironment:   terminalCache,
-			Shape:                 shapeDiscovered,
-			RefreshInterval:       runtimeMonitorRefreshInterval,
-			FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
-			ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
-			BeforePeriodicRefresh: modelSource.RefreshAutomaticByokWindow,
-			RefreshAllowed: func() bool {
-				return runtimeRefreshAllowed(localDaemon.GatewayState())
-			},
-			FullRefreshAllowed: func() bool {
-				return localDaemon.ActiveOperationCount() == 0
-			},
-			RuntimeBusy: func() bool {
-				return localDaemon.ActiveOperationCount() > 0
-			},
-			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
-			QuotaCooldown:  localDaemon.QuotaCooldown(),
-			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
-			Refresh:                       runtimeRefresh,
-			RefreshRuntime:                runtimeRefreshTarget,
-			CheckCredentials:              startAntigravityCredentialCheckChannel(ctx, currentProviderEnvironment),
-			OnCredentialsChanged:          antigravityCredentialsChangedHandler(localDaemon, inventory),
-			OnAntigravityCredentialSwitch: antigravityCredentialSwitchHandler(localDaemon, inventory),
-			AntigravityRefreshGeneration:  localDaemon.AntigravityUrgentRefreshSeq,
-			OnAntigravityRefreshSettled:   localDaemon.SettleAntigravityUrgentRefresh,
-			OnCatalogObserved:             inventory.reconcileOffered,
-			OnChanged: func(next provider.DiscoveryResult) error {
-				return applyDiscovered(ctx, next)
-			},
-			OnError: func(err error) {
-				slog.Warn("Runtime diagnostic refresh failed", "error", err)
-			},
-		})
-	}()
+	reconcileFullSubsystems()
 	daemonErr := localDaemon.Run(ctx)
 	localDaemon.Drain()
 	localDaemon.WaitForOperations()
@@ -1264,7 +1386,10 @@ func run(args []string) (resultErr error) {
 		stopCancel()
 	}
 	cancel()
-	monitorErr := <-monitorDone
+	stopFullSubsystems()
+	monitorErrMu.Lock()
+	monitorErr := lastMonitorErr
+	monitorErrMu.Unlock()
 	if errors.Is(monitorErr, context.Canceled) {
 		monitorErr = nil
 	}
@@ -1329,6 +1454,7 @@ func (c *controlController) Status(ctx context.Context) (map[string]any, error) 
 	}
 	result := map[string]any{
 		"pid": os.Getpid(), "computer_id": c.computerID, "state": "running", "daemon_version": transport.ReleaseVersion,
+		"daemon_mode":    c.daemon.DaemonMode(),
 		"gateway_state":  c.daemon.GatewayState(),
 		"reconciled":     c.daemon.Reconciled(),
 		"draining":       c.daemon.IsDraining(),
@@ -1755,10 +1881,10 @@ const (
 )
 
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in
-// a terminal Gateway state and will not reconnect until restarted.
+// a terminal Gateway state or intentionally slimmed in gateway-only mode.
 func runtimeRefreshAllowed(gatewayState string) bool {
 	switch gatewayState {
-	case "upgrade-required", "authentication-failed", "identity-conflict":
+	case "upgrade-required", "authentication-failed", "identity-conflict", daemon.GatewayStateGatewayOnly:
 		return false
 	default:
 		return true

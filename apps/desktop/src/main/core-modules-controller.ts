@@ -103,6 +103,8 @@ export class CoreModulesController implements Module {
     CoreModuleAvailabilityProvider
   >();
   readonly #disabled = new Set<CoreModuleId>();
+  #gatewayModeSuspended = false;
+  #gatewaySuspensionDirty = false;
   #ctx: ModuleContext | undefined;
   #updatedAt: string | undefined;
   #syncError: string | undefined;
@@ -143,7 +145,10 @@ export class CoreModulesController implements Module {
     }
     this.#updatedAt = saved?.updatedAt;
 
-    if (this.#disabled.size > 0) {
+    if (ctx.config.get().appMode === "gateway") {
+      this.#gatewayModeSuspended = true;
+      await this.#applyGatewayModeSuspension(true);
+    } else if (this.#disabled.size > 0) {
       await this.#applyAllLifecycles();
     }
 
@@ -153,11 +158,15 @@ export class CoreModulesController implements Module {
         ctx.bus.emit("core-modules.changed");
       } else {
         ctx.bus.emit("core-modules.changed");
-        void this.refreshExternalConnectorsStatus();
+        if (!this.#gatewayModeSuspended) {
+          void this.refreshExternalConnectorsStatus();
+        }
       }
     });
 
-    void this.refreshExternalConnectorsStatus();
+    if (!this.#gatewayModeSuspended) {
+      void this.refreshExternalConnectorsStatus();
+    }
   }
 
   async stop(): Promise<void> {
@@ -271,6 +280,42 @@ export class CoreModulesController implements Module {
     });
   }
 
+  /**
+   * Temporarily suspends or restores all non-model desktop Core Modules when
+   * entering/exiting Gateway Mode WITHOUT modifying `config.coreModules.disabledIds`.
+   */
+  setGatewayModeSuspended(suspended: boolean): Promise<void> {
+    const run = this.#syncChain.then(async () => {
+      if (
+        this.#gatewayModeSuspended === suspended &&
+        !this.#gatewaySuspensionDirty
+      ) {
+        return;
+      }
+      this.#gatewaySuspensionDirty = true;
+      await this.#applyGatewayModeSuspension(suspended);
+      this.#gatewayModeSuspended = suspended;
+      this.#gatewaySuspensionDirty = false;
+      this.#ctx?.bus.emit("core-modules.changed");
+    });
+    this.#syncChain = run.catch(() => undefined);
+    return run;
+  }
+
+  isGatewayModeSuspended(): boolean {
+    return this.#gatewayModeSuspended;
+  }
+
+  async #applyGatewayModeSuspension(suspended: boolean): Promise<void> {
+    for (const id of CORE_MODULE_IDS) {
+      if (suspended) {
+        await this.#applyModuleLifecycle(id, false);
+      } else if (!this.#disabled.has(id)) {
+        await this.#applyModuleLifecycle(id, true);
+      }
+    }
+  }
+
   async #applyAllLifecycles(): Promise<void> {
     for (const id of CORE_MODULE_IDS) {
       if (this.#disabled.has(id)) {
@@ -303,12 +348,19 @@ export class CoreModulesController implements Module {
           ?.setRuntimeModule("computer-automation", enabled)
           .catch(() => false);
         return;
-      case "companion-mesh":
-        await Promise.allSettled([
+      case "companion-mesh": {
+        const results = await Promise.allSettled([
           targets.mobileCompanion?.setModuleSuspended(!enabled),
           targets.tailscaleMesh?.setModuleSuspended(!enabled),
         ]);
+        const rejected = results.find(
+          (item): item is PromiseRejectedResult => item.status === "rejected",
+        );
+        if (rejected) {
+          throw rejected.reason;
+        }
         return;
+      }
       case "external-connectors":
         targets.imessage?.setModuleSuspended(!enabled);
         return;

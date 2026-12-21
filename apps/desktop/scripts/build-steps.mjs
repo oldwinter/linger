@@ -96,6 +96,12 @@ export function desktopEsbuildConfigs({
     },
     {
       ...common,
+      entryPoints: ["src/preload/gateway.ts"],
+      outfile: "dist/preload/gateway.cjs",
+      format: "cjs",
+    },
+    {
+      ...common,
       entryPoints: ["src/preload/setup.ts"],
       outfile: "dist/preload/setup.cjs",
       format: "cjs",

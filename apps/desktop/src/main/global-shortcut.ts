@@ -152,9 +152,11 @@ export class GlobalShortcutModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
-    this.#moduleSuspended = Boolean(
-      ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
-    );
+    this.#moduleSuspended =
+      ctx.config.get().appMode === "gateway" ||
+      Boolean(
+        ctx.config.get().coreModules?.disabledIds?.includes("quick-capture"),
+      );
     const saved = ctx.config.get().shortcuts;
     this.#quickNote.enabled = saved?.quickNoteEnabled ?? true;
     const noteCandidate = saved?.quickNoteAccelerator;

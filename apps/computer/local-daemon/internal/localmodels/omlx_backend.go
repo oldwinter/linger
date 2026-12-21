@@ -115,6 +115,19 @@ type PinnedModelBackend interface {
 	IsModelPinned(modelID string) bool
 }
 
+// OMLXEmbeddingModel describes one local embedding model discovered on an
+// oMLX instance so the Unified Gateway can expose it on /v1/models and serve
+// /v1/embeddings without altering the chat-only wire LocalModelsSnapshot.
+type OMLXEmbeddingModel struct {
+	ID          string
+	ServedModel string
+	BaseURL     string
+	APIKey      string
+	State       string
+	SizeBytes   uint64
+	VRAMBytes   uint64
+}
+
 // OMLXRuntimeDescriptor is the v1 runtime descriptor atomically persisted at
 // <stateDir>/local-models/omlx-runtime.json (0600) so sibling local services
 // (such as node-services retrieval/decision routing) share the active loopback
@@ -502,6 +515,7 @@ type OMLXBackend struct {
 	tunedA8Models         map[string]bool
 	lastDescriptor        OMLXRuntimeDescriptor
 	hasDescriptor         bool
+	embeddingModels       []OMLXEmbeddingModel
 	lastWrittenDescriptor OMLXRuntimeDescriptor
 	hasWrittenDescriptor  bool
 }
@@ -794,6 +808,17 @@ func (b *OMLXBackend) RuntimeDescriptor() (OMLXRuntimeDescriptor, bool) {
 	return b.lastDescriptor, b.hasDescriptor
 }
 
+// EmbeddingModels returns a snapshot of locally discovered oMLX embedding
+// models from the most recent Snapshot probe.
+func (b *OMLXBackend) EmbeddingModels() []OMLXEmbeddingModel {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.embeddingModels)
+}
+
 func (b *OMLXBackend) unloadPollInterval() time.Duration {
 	if b != nil && b.cfg.UnloadPollInterval > 0 {
 		return b.cfg.UnloadPollInterval
@@ -849,12 +874,38 @@ func (b *OMLXBackend) LoadModel(ctx context.Context, modelID string) error {
 		}
 	}
 	if statusCode == http.StatusAccepted {
-		return b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true)
+		if err := b.waitModelLoadedState(ctx, served, true, defaultOMLXLoadPollInterval, defaultOMLXLoadTimeout, true); err != nil {
+			return err
+		}
+		b.setCachedEmbeddingState(served, "loaded")
+		return nil
 	}
 	if statusCode < 200 || statusCode >= 300 {
 		return &omlxHTTPStatusError{op: "load", statusCode: statusCode}
 	}
+	b.setCachedEmbeddingState(served, "loaded")
 	return nil
+}
+
+func (b *OMLXBackend) setCachedEmbeddingState(served, state string) {
+	if b == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(served)
+	wireID := normalizeOMLXWireModelID(trimmed)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.embeddingModels {
+		em := &b.embeddingModels[i]
+		if em.ServedModel == trimmed || em.ID == trimmed || (wireID != "" && em.ID == wireID) {
+			em.State = state
+			if state == "idle" {
+				em.VRAMBytes = 0
+			} else if state == "loaded" && em.VRAMBytes == 0 && em.SizeBytes > 0 {
+				em.VRAMBytes = em.SizeBytes
+			}
+		}
+	}
 }
 
 func (b *OMLXBackend) postModelLifecycle(ctx context.Context, client *http.Client, endpoint string) (int, error) {
@@ -911,17 +962,24 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 	_ = resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode == http.StatusBadRequest && isOMLXAlreadyUnloadedBody(body) {
+		b.setCachedEmbeddingState(served, "idle")
 		return nil
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		return b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false)
+		if err := b.waitModelLoadedState(ctx, served, false, b.unloadPollInterval(), b.unloadDrainTimeout(), false); err != nil {
+			return err
+		}
+		b.setCachedEmbeddingState(served, "idle")
+		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &omlxHTTPStatusError{op: "unload", statusCode: resp.StatusCode}
 	}
+	b.setCachedEmbeddingState(served, "idle")
 	return nil
 }
 
@@ -1617,6 +1675,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		loadedRerankModel    string
 		firstDecisionModel   string
 		loadedDecisionModel  string
+		embeddingModels      []OMLXEmbeddingModel
 	)
 	type pinCandidate struct {
 		servedID  string
@@ -1654,6 +1713,34 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				if entry.Loaded && loadedEmbeddingModel == "" {
 					loadedEmbeddingModel = servedID
 				}
+				embState := "loaded"
+				if hasLoadedFlag {
+					switch {
+					case entry.Loaded:
+						embState = "loaded"
+					case entry.IsLoading:
+						embState = "loading"
+					default:
+						embState = "idle"
+					}
+				}
+				embWireID := wireID
+				if embWireID == "" {
+					embWireID = servedID
+				}
+				var embVRAM uint64
+				if !hasLoadedFlag || entry.Loaded {
+					embVRAM = entry.effectiveMemoryBytes(true)
+				}
+				embeddingModels = append(embeddingModels, OMLXEmbeddingModel{
+					ID:          embWireID,
+					ServedModel: servedID,
+					BaseURL:     v1URL,
+					APIKey:      b.apiKey,
+					State:       embState,
+					SizeBytes:   entry.effectiveMemoryBytes(false),
+					VRAMBytes:   embVRAM,
+				})
 			case "reranker":
 				if firstRerankModel == "" {
 					firstRerankModel = servedID
@@ -1923,6 +2010,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	b.servedModels = servedByWireID
 	b.configModelTypes = configTypes
 	b.pinnedModels = pinnedByID
+	b.embeddingModels = embeddingModels
 	b.lastDescriptor = descriptor
 	b.hasDescriptor = true
 	if descriptorPath != "" && (!b.hasWrittenDescriptor || !b.lastWrittenDescriptor.sameContent(descriptor)) {
@@ -2084,6 +2172,13 @@ func (b *OMLXBackend) listLegacyModels(ctx context.Context) ([]omlxCatalogEntry,
 		return nil, errors.New("decode omlx models response")
 	}
 	return entries, nil
+}
+
+// NormalizeOMLXModelID converts a raw served oMLX model name (e.g.
+// "team/sample-embedding") into its canonical wire/catalog ID
+// ("team--sample-embedding").
+func NormalizeOMLXModelID(servedID string) string {
+	return normalizeOMLXWireModelID(servedID)
 }
 
 func normalizeOMLXWireModelID(servedID string) string {

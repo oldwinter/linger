@@ -53,6 +53,8 @@ describe("ConfigStore", () => {
     expect(store.unreadable()).toBeUndefined();
     expect(store.get()).toEqual({
       workspaceGrants: [],
+      appMode: "full",
+      gatewayConsole: { autoStartGateway: true },
       preventSleep: false,
       permissionsAsked: [],
       updateChannel: "stable",
@@ -106,6 +108,8 @@ describe("ConfigStore", () => {
       expect(store.get()).toEqual({
         serverUrl: "http://127.0.0.1:3000",
         workspaceGrants: [],
+        appMode: "full",
+        gatewayConsole: { autoStartGateway: true },
         preventSleep: false,
         permissionsAsked: [],
         updateChannel: "stable",
