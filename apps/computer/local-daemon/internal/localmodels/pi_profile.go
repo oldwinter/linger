@@ -32,20 +32,20 @@ const (
 	byokPiProviderID            = "localmodels-byok"
 	byokCompatOverridesFileName = "byok-compat-overrides.json"
 	localPiProviderPrefix       = "localmodels-lib-"
-	legacyLocalPiPrefix     = "localmodels-library/"
-	defaultDirectAPIKey     = "localmodels-direct"
-	defaultLocalContext     = uint64(65536)
-	defaultPiMaxTokens      = uint64(8192)
-	unknownCtxPiMaxTokens   = uint64(16384)
-	maxAutoPiMaxTokens      = uint64(32768)
-	legacyMinPiMaxTokens    = uint64(4096)
-	maxPiModelsFileBytes    = 512 * 1024
-	maxManagedPiModelsBytes = maxPiModelsFileBytes
-	maxLocalAPIKeyBytes     = 64 << 10
-	piFileLockRetries       = 40
-	piFileLockRetryGap      = 25 * time.Millisecond
-	piFileLockStaleAge      = 30 * time.Second
-	windowsRenameRetryWait  = 25 * time.Millisecond
+	legacyLocalPiPrefix         = "localmodels-library/"
+	defaultDirectAPIKey         = "localmodels-direct"
+	defaultLocalContext         = uint64(65536)
+	defaultPiMaxTokens          = uint64(8192)
+	unknownCtxPiMaxTokens       = uint64(16384)
+	maxAutoPiMaxTokens          = uint64(32768)
+	legacyMinPiMaxTokens        = uint64(4096)
+	maxPiModelsFileBytes        = 512 * 1024
+	maxManagedPiModelsBytes     = maxPiModelsFileBytes
+	maxLocalAPIKeyBytes         = 64 << 10
+	piFileLockRetries           = 40
+	piFileLockRetryGap          = 25 * time.Millisecond
+	piFileLockStaleAge          = 30 * time.Second
+	windowsRenameRetryWait      = 25 * time.Millisecond
 )
 
 // NormalizeLocalPiModel strips the legacy Bifrost "localmodels-library/" prefix
