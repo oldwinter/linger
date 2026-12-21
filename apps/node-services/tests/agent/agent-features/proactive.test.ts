@@ -12,9 +12,11 @@ import {
 import { PROACTIVE_RULES } from "../../../src/agent/agent-features/proactive/prompt.js";
 import {
   createModelWindowTriage,
+  normalizeProactiveTriageOutput,
   parseProactiveTriageDecision,
   PROACTIVE_TRIAGE_SCHEMA,
 } from "../../../src/agent/agent-features/proactive/triage.js";
+import { schemaProblem } from "../../../src/runtime-model-call.js";
 import { reviewRoom } from "../../../src/agent/agent-features/proactive/review.js";
 import { makeTestFeatureContext } from "./fixtures.js";
 
@@ -356,6 +358,57 @@ describe("proactive reviewRoom", () => {
     expect(() =>
       parseProactiveTriageDecision({ action: "NO_REPLY", reason: "" }),
     ).toThrow();
+  });
+
+  it("sanitizes XML tool-call leaks and normalizes N/A placeholders in Stage-1 triage output", async () => {
+    const logger = { log: vi.fn() };
+    const call = vi.fn(async (req) => {
+      expect(req.instructions).toContain("zero prose, no XML tool tags");
+      const raw = {
+        action: "track",
+        reason: 'Follow up Friday."}</arg_value></tool_call>{',
+        tracking_title:
+          "Send Q4 plan to Mira}]}</arg_value></tool_call><tool_call>{",
+        summary: "N/A",
+      };
+      const normalized = req.normalize ? req.normalize(raw) : raw;
+      expect(schemaProblem(req.outputSchema, normalized)).toBeUndefined();
+      return { output: normalized, model: "local/spark-4b" };
+    });
+    const triage = createModelWindowTriage({ call }, { logger });
+    const decision = await triage({
+      owner: { tenantId: "t1", ownerActorId: "u1" },
+      roomId: "room_1",
+      window: window(40),
+      now: new Date("2026-10-23T08:00:00Z"),
+    });
+    expect(decision).toEqual({
+      action: "track",
+      reason: "Follow up Friday.",
+      trackingTitle: "Send Q4 plan to Mira",
+      model: "local/spark-4b",
+    });
+    expect(logger.log).toHaveBeenCalledWith(
+      "warn",
+      "proactive.triage_tool_call_leak_sanitized",
+      expect.objectContaining({
+        strippedCount: 2,
+        affectedFields: ["reason", "tracking_title"],
+      }),
+    );
+
+    const directNormalized = normalizeProactiveTriageOutput({
+      action: "NO_REPLY",
+      reason: "routine",
+      tracking_title: "null",
+      summary: "",
+    });
+    expect(directNormalized).toEqual({
+      action: "NO_REPLY",
+      reason: "routine",
+      tracking_title: null,
+      summary: null,
+    });
   });
 });
 

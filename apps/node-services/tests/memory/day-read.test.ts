@@ -348,4 +348,75 @@ describe("runDayRead", () => {
       expect.objectContaining({ text: "Moving to Berlin next month." }),
     ]);
   });
+
+  it("sanitizes leaked XML tool-call fragments from day-read proposals before applying", async ({
+    onTestFinished,
+  }) => {
+    const memoryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "day-read-"));
+    onTestFinished(() => fs.rm(memoryRoot, { recursive: true, force: true }));
+    const { store, saved } = memoryStore();
+    answerWith([
+      {
+        actions: [
+          {
+            tool: "propose",
+            object: "memory.md",
+            target: "memory.md",
+            payload: {
+              edits: [
+                {
+                  op: "add",
+                  section: "profile",
+                  old: "",
+                  text: 'Moving to Berlin next month."}</arg_value></tool_call>{',
+                  source_ref: "room-alpha",
+                  quote: "moving to Berlin next month",
+                },
+              ],
+              change_note: "Moving.</tool_call>",
+            },
+          },
+          {
+            tool: "propose",
+            object: "daily",
+            target: "daily",
+            payload: {
+              ...daily,
+              daily_work: [
+                {
+                  topic: "Move",
+                  text: "Planned the move to Berlin.}]}</arg_value></tool_call><tool_call>{",
+                },
+              ],
+            },
+          },
+          { tool: "finish", summary: "done" },
+        ],
+      },
+    ]);
+    const result = await runDayRead(
+      { date, memoryRoot, memorySubjectKey: subjectKey, subject } as never,
+      dayCollection(memoryRoot),
+      store,
+    );
+    expect(result.memory).toMatchObject({ changed: true, edits: 1 });
+    expect(saved[0]!.sections.profile).toContainEqual({
+      text: "Moving to Berlin next month.",
+      date,
+    });
+    const report = await fs.readFile(
+      path.join(
+        memoryRoot,
+        subjectKey,
+        "memory",
+        "timeline",
+        "daily",
+        `${date}.md`,
+      ),
+      "utf8",
+    );
+    expect(report).toContain("Planned the move to Berlin.");
+    expect(report).not.toContain("</arg_value>");
+    expect(report).not.toContain("<tool_call>");
+  });
 });

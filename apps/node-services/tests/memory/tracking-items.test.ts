@@ -1,6 +1,10 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { promptRoot } from "../../src/memory/paths.js";
 import { MAX_PART_CHARS } from "../../src/memory/session-parts.js";
 import {
+  normalizeTrackingOutput,
   refreshPocketNoteTrackingItems,
   trackingSessionPath,
   updateTrackingItems,
@@ -454,5 +458,89 @@ describe("daytime Pocket Note refresh", () => {
       },
     );
     expect(phases).toEqual(["extract", "reconcile"]);
+  });
+
+  it("sanitizes XML tool-call leaks, coerces N/A due fields to null, and validates tracking_extract", async () => {
+    const prompt = await fs.readFile(
+      path.join(promptRoot, "tracking", "tracking-items.md"),
+      "utf8",
+    );
+    expect(prompt).toContain("zero XML tool tags");
+    expect(prompt).toContain('{"create":[]}');
+
+    const normalized = normalizeTrackingOutput(
+      {
+        create: [
+          {
+            kind: "todo",
+            content:
+              'Send pricing to Alice."}</arg_value></tool_call><tool_call>{',
+            due_at: "N/A",
+            due_text: "N/A",
+            source_ref: "S1",
+          },
+        ],
+      },
+      "tracking_extract",
+    );
+    expect(normalized).toEqual({
+      create: [
+        {
+          kind: "todo",
+          content: "Send pricing to Alice.",
+          due_at: null,
+          due_text: null,
+          source_ref: "S1",
+        },
+      ],
+    });
+
+    const { store, apply } = setup();
+    let extractValidator:
+      | ((
+          output: Record<string, unknown>,
+        ) => string | undefined | Promise<string | undefined>)
+      | undefined;
+    await updateTrackingItems(
+      input,
+      store,
+      async ({ user, normalize, validate }) => {
+        const req = JSON.parse(user) as { phase: string };
+        if (req.phase === "extract") {
+          extractValidator = validate;
+          const raw = {
+            create: [
+              {
+                kind: "todo",
+                content: "Send pricing}</arg_value></tool_call>{",
+                due_at: "N/A",
+                due_text: "",
+                source_ref: "S1",
+              },
+            ],
+          };
+          return normalize ? normalize(raw) : raw;
+        }
+        return { matched: [], update: [] };
+      },
+    );
+    expect(extractValidator).toBeDefined();
+    expect(
+      await extractValidator!({
+        create: [{ ...fields, source_ref: "S9" }],
+      }),
+    ).toContain("Unknown Tracking Item source");
+    expect(apply).toHaveBeenCalledWith(
+      owner,
+      expect.objectContaining({
+        create: [
+          expect.objectContaining({
+            content: "Send pricing",
+            due_at: null,
+            due_text: null,
+          }),
+        ],
+      }),
+    );
   });
 });

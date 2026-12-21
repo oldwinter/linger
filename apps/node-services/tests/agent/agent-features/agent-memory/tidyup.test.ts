@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { memoryOutputSchema } from "../../../../src/agent/agent-features/agent-memory/prompts.js";
+import {
+  memoryDreamInstructions,
+  memoryInstructions,
+  memoryOutputSchema,
+} from "../../../../src/agent/agent-features/agent-memory/prompts.js";
 import { schemaProblem } from "../../../../src/runtime-model-call.js";
 import {
   annotateMemoryLines,
@@ -10,6 +14,7 @@ import {
   isEphemeralStatusLine,
   makeRetiredMemoryEntry,
   memoryLineSimilarity,
+  purifyExtractedMemory,
   salvageEphemeralStatusLines,
 } from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
 import {
@@ -255,6 +260,153 @@ describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
     expect(() =>
       applyMemoryLineOps(sampleMemory, [{ op: "retire", target: "L3#0000" }]),
     ).toThrow(InvalidMemoryOutputError);
+  });
+
+  it("rejects Spark-4B confused retire ops that put the same ref in keep and drop or set merge-only fields", () => {
+    const toolchainMemory = [
+      "## Environment & Tooling",
+      "",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+      "- Default mise Go 1.27.3 causes golangci-lint mismatch; pin GOTOOLCHAIN=go1.26.5.",
+      "- Always run pnpm typecheck before opening a PR.",
+      "- Keep secrets in ignored root .env.",
+      "",
+    ].join("\n");
+    const annotated = annotateMemoryLines(toolchainMemory);
+    const nodeRef = annotated.lines[0]!.ref;
+    const goRef = annotated.lines[1]!.ref;
+
+    // Exact Spark-4B Dream regression: op="retire" with keep=drop=[ref], merged_text, and target=ref.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: nodeRef,
+            drop: [nodeRef],
+            merged_text:
+              "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+            target: nodeRef,
+            reason: "stale",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(/same ref.*both keep and drop|both keep and drop/iu);
+
+    // Retire with distinct keep/drop/merged_text (deduplicate confusion) must also be rejected.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "retire",
+            keep: nodeRef,
+            drop: [goRef],
+            merged_text: "- Combined toolchain rule.",
+            target: nodeRef,
+            reason: "deduplicate",
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(/must not set keep, drop, or merged_text/iu);
+
+    // Merge putting keep inside drop must give an explicit ref-specific fix.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "merge",
+            keep: nodeRef,
+            drop: [nodeRef, goRef],
+            merged_text: null,
+            target: null,
+            reason: null,
+            month_key: null,
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(new RegExp(`${nodeRef}.*both keep and drop`, "iu"));
+
+    // Demote with merge-only fields must also be rejected cleanly.
+    expect(() =>
+      applyMemoryLineOps(
+        toolchainMemory,
+        [
+          {
+            op: "demote",
+            keep: nodeRef,
+            drop: null,
+            merged_text: null,
+            target: nodeRef,
+            reason: null,
+            month_key: "2026-12",
+          },
+        ],
+        { expectedMemorySha256: annotated.memorySha256, nowMs: NOW },
+      ),
+    ).toThrow(/must not set keep, drop, or merged_text/iu);
+  });
+
+  it("enforces extract purification prompt rules and Dream permanent-toolchain protections", () => {
+    const extractPrompt = memoryInstructions("extract");
+    expect(extractPrompt).toContain("<=1200 UTF-8 bytes");
+    expect(extractPrompt).toContain("<=12 reusable bullets");
+    expect(extractPrompt).toContain("NEVER copy exploration traces");
+    expect(extractPrompt).toContain("never emit XML tool tags");
+
+    const consolidatePrompt = memoryInstructions("consolidate");
+    expect(consolidatePrompt).toContain('use `"op": "replace"`');
+    expect(consolidatePrompt).toContain("NEVER put a `## ` heading");
+    expect(consolidatePrompt).toContain("`keep` MUST NOT appear in `drop`");
+
+    const dreamPrompt = memoryDreamInstructions();
+    expect(dreamPrompt).toContain('NEVER retire or mark as "stale" permanent');
+    expect(dreamPrompt).toContain("Node/Go/pnpm/runtime versions");
+    expect(dreamPrompt).toContain(
+      'NEVER set "keep", "drop", or "merged_text" on a "retire" op',
+    );
+  });
+
+  it("purifies extracted memory by deduplicating, stripping ephemeral churn, and prioritizing rules under tight budgets", () => {
+    const existingWaiting = "- Always run make check before opening a PR.\n";
+    const noisyRaw = [
+      "- Always run make check before opening a PR.",
+      "- 2026-12-21 PR #1968 commit 9f8a2b1 CI green and merged",
+      "- task_812c89a2 pending review in round 3",
+      "- Never force-push main; require CI green before merge.",
+      "- Never force-push main; require CI green before merge.",
+      `- Verbose detail: ${"x".repeat(400)}`,
+      `- Another verbose detail: ${"y".repeat(400)}`,
+    ].join("\n");
+
+    const purified = purifyExtractedMemory(
+      `Long cumulative summary ${"z".repeat(1_500)}`,
+      noisyRaw,
+      {
+        existingWaiting,
+        maxSessionSummaryBytes: 300,
+        maxRawMemoryBytes: 220,
+      },
+    );
+
+    expect(purified.dedupedLines).toBe(2);
+    expect(purified.droppedEphemeralLines).toBe(2);
+    expect(purified.cappedToBudget).toBe(true);
+    expect(purified.summaryAfterBytes).toBeLessThanOrEqual(300);
+    expect(purified.rawAfterBytes).toBeLessThanOrEqual(220);
+    // Standing rule survived budget compaction while ephemeral status lines were dropped.
+    expect(purified.rawMemory).toContain(
+      "- Never force-push main; require CI green before merge.",
+    );
+    expect(purified.rawMemory).not.toContain("PR #1968");
+    expect(purified.rawMemory).not.toContain("task_812c89a2");
   });
 });
 

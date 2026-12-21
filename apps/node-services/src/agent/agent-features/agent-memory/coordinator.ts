@@ -14,6 +14,7 @@ import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import { sanitizeStructuredOutput } from "../../../structured-output-sanitize.js";
 import {
   ExhaustedCheckpoints,
   checkpointResetReason,
@@ -45,6 +46,7 @@ import {
   parseConsolidatePromptMetadata,
   runStage0Salvage,
   runStage0SalvageWithStats,
+  salvageConservativeConsolidate,
   verifyConsolidateCandidate,
   verifyDreamCandidate,
   withConsolidateMemoryLimit,
@@ -58,9 +60,10 @@ import {
   type DreamTriggerReason,
 } from "./dream-schedule.js";
 export type { AgentMemoryDreamConfig, DreamRunSummary, DreamTriggerReason };
-import type {
-  ApplyMemoryLineOpsResult,
-  BlockedResurrection,
+import {
+  purifyExtractedMemory,
+  type ApplyMemoryLineOpsResult,
+  type BlockedResurrection,
 } from "./tidyup.js";
 import { sha256Hex } from "@linger/service-kit/node";
 
@@ -976,18 +979,38 @@ export class AgentMemoryCoordinator {
           // The records share the input with the instructions, schema, and the
           // previous summary.
           const currentBudget = await budgetOf();
+          const constrainedExtract =
+            (resolvedWindow?.value !== undefined &&
+              resolvedWindow.value <= CONSTRAINED_CONTEXT_WINDOW) ||
+            runtime === "pi";
           const extractOverhead =
             bytes(memoryInstructions("extract")) +
             bytes(JSON.stringify(memoryOutputSchema("extract")));
           const available = Math.max(0, currentBudget.input - extractOverhead);
+          const previousCap = constrainedExtract
+            ? Math.min(4_000, Math.floor(available / 3))
+            : Math.floor(available / 3);
           const clippedPrevious =
             previous === undefined
               ? null
-              : clipStringToBytes(previous, Math.floor(available / 3));
+              : clipStringToBytes(previous, previousCap);
+          const extractTargetHints = constrainedExtract
+            ? {
+                target_session_summary_bytes: Math.min(
+                  1_200,
+                  Math.max(512, Math.floor(currentBudget.input / 24)),
+                ),
+                target_raw_memory_bytes: Math.min(
+                  3_500,
+                  Math.max(1_024, Math.floor(currentBudget.input / 10)),
+                ),
+              }
+            : {};
           const wrapperBytes = bytes(
             JSON.stringify({
               source_context: context.context_key,
               previous: clippedPrevious,
+              ...extractTargetHints,
               records: [],
             }),
           );
@@ -1047,6 +1070,7 @@ export class AgentMemoryCoordinator {
           const prompt = JSON.stringify({
             source_context: context.context_key,
             previous: clippedPrevious,
+            ...extractTargetHints,
             records: batch,
           });
           document = await memory.commit(
@@ -1335,6 +1359,7 @@ export class AgentMemoryCoordinator {
             nowMs: this.#now(),
           });
         };
+        let lastCandidate: Record<string, unknown> | undefined;
         try {
           ({ output } = await this.options.modelCall.call({
             kind: "agent_memory",
@@ -1346,11 +1371,18 @@ export class AgentMemoryCoordinator {
             schemaName: `memory_${stage}`,
             outputSchema,
             timeoutMs: STAGE_TIMEOUT_MS[stage],
+            normalize: (raw) => this.#sanitizeStageOutput(agentId, stage, raw),
             // The call corrects an output these checks reject, so a stage
             // fails only past its kind's attempts.
             validate: (candidate) => {
+              const sanitized = this.#sanitizeStageOutput(
+                agentId,
+                stage,
+                candidate,
+              );
+              lastCandidate = sanitized;
               try {
-                checked(candidate);
+                checked(sanitized);
                 return undefined;
               } catch (error) {
                 if (error instanceof InvalidMemoryOutputError)
@@ -1360,6 +1392,7 @@ export class AgentMemoryCoordinator {
             },
             signal,
           }));
+          output = this.#sanitizeStageOutput(agentId, stage, output);
           const verified = checked(output);
           consolidated = verified.markdown;
           guardedResult = verified.guarded;
@@ -1367,144 +1400,186 @@ export class AgentMemoryCoordinator {
           blockedResurrections = verified.blocked ?? [];
           explicitForgetLines = verified.forgottenLines ?? [];
         } catch (error) {
-          if (
-            error instanceof ModelCallError &&
-            error.kind === "invalid_request"
-          ) {
-            const promptBytes = sendInputBytes;
-            const totalSentBytes =
-              bytes(instructions) +
-              bytes(JSON.stringify(outputSchema)) +
-              promptBytes;
-            const currentCap = currentBudget.input;
-            const nextCap = Math.max(
-              MIN_ADAPTIVE_INPUT_BYTES,
-              Math.min(
-                currentCap - 1,
-                Math.floor(Math.min(currentCap, totalSentBytes) / 2),
-              ),
-            );
-            const canRebuild = stage === "consolidate" || readable;
-            hadInvalidRequestShrink = true;
-            if (canRebuild && nextCap < currentCap) {
-              this.#adaptiveInputBytes.set(agentId, {
-                bytes: nextCap,
-                window: resolvedWindow?.value,
-              });
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+          const fallback =
+            stage === "consolidate" &&
+            attempt >= MAX_STAGE_ATTEMPTS - 1 &&
+            (error instanceof InvalidMemoryOutputError ||
+              (error instanceof ModelCallError &&
+                error.kind === "invalid_output"))
+              ? salvageConservativeConsolidate({
+                  previous,
+                  previousSummary: document.summary,
+                  candidate: lastCandidate,
+                  promptMeta: parsedConsolidatePrompt,
+                  retiredEntries: document.retired_entries,
+                  memoryLimit,
+                  nowMs: this.#now(),
+                })
+              : undefined;
+          if (fallback) {
+            this.options.logger.log(
+              "warn",
+              "agent_memory.consolidate_conservative_fallback",
+              {
                 agentId,
-                stage,
-                before_bytes: promptBytes,
-                target_input_bytes: nextCap,
-                reason: error.kind,
-              });
-              document = await memory.commit(agentId, rest, signal);
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              if (shrinkSteps < MAX_SHRINK_STEPS_PER_PASS) {
+                strategy: fallback.strategy,
+                restoredCount: fallback.restoredCount,
+                droppedOpsCount: fallback.droppedOpsCount,
+                droppedDestructiveEditsCount:
+                  fallback.droppedDestructiveEditsCount,
+                addedLinesCount: fallback.addedLinesCount,
+              },
+            );
+            output = { summary: fallback.summary, edits: [], ops: [] };
+            consolidated = fallback.markdown;
+            guardedResult = undefined;
+            opsResult = undefined;
+            blockedResurrections = fallback.blocked;
+            explicitForgetLines = [];
+          } else {
+            if (
+              error instanceof ModelCallError &&
+              error.kind === "invalid_request"
+            ) {
+              const promptBytes = sendInputBytes;
+              const totalSentBytes =
+                bytes(instructions) +
+                bytes(JSON.stringify(outputSchema)) +
+                promptBytes;
+              const currentCap = currentBudget.input;
+              const nextCap = Math.max(
+                MIN_ADAPTIVE_INPUT_BYTES,
+                Math.min(
+                  currentCap - 1,
+                  Math.floor(Math.min(currentCap, totalSentBytes) / 2),
+                ),
+              );
+              const canRebuild = stage === "consolidate" || readable;
+              hadInvalidRequestShrink = true;
+              if (canRebuild && nextCap < currentCap) {
+                this.#adaptiveInputBytes.set(agentId, {
+                  bytes: nextCap,
+                  window: resolvedWindow?.value,
+                });
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+                  agentId,
+                  stage,
+                  before_bytes: promptBytes,
+                  target_input_bytes: nextCap,
+                  reason: error.kind,
+                });
+                document = await memory.commit(agentId, rest, signal);
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                if (shrinkSteps < MAX_SHRINK_STEPS_PER_PASS) {
+                  shrinkSteps += 1;
+                  rebuildStage = stage;
+                  break;
+                }
+                throw error;
+              }
+              if (
+                canRebuild &&
+                stage === "extract" &&
+                lastBuiltExtract &&
+                lastBuiltExtract.recordCount > 1 &&
+                shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
+              ) {
                 shrinkSteps += 1;
+                maxRecordsInBatch = Math.max(
+                  1,
+                  Math.floor(lastBuiltExtract.recordCount / 2),
+                );
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log("warn", "agent_memory.batch_shrunk", {
+                  agentId,
+                  stage,
+                  before_bytes: promptBytes,
+                  target_input_bytes: currentCap,
+                  reason: error.kind,
+                });
+                document = await memory.commit(agentId, rest, signal);
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                rebuildStage = "extract";
+                break;
+              }
+              if (
+                canRebuild &&
+                !builtInPass &&
+                shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
+              ) {
+                shrinkSteps += 1;
+                this.#adaptiveInputBytes.set(agentId, {
+                  bytes: nextCap,
+                  window: resolvedWindow?.value,
+                });
+                const { pending: _dropped, ...rest } = document;
+                document = await memory.commit(agentId, rest, signal);
                 rebuildStage = stage;
                 break;
               }
-              throw error;
-            }
-            if (
-              canRebuild &&
-              stage === "extract" &&
-              lastBuiltExtract &&
-              lastBuiltExtract.recordCount > 1 &&
-              shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
-            ) {
-              shrinkSteps += 1;
-              maxRecordsInBatch = Math.max(
-                1,
-                Math.floor(lastBuiltExtract.recordCount / 2),
-              );
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log("warn", "agent_memory.batch_shrunk", {
-                agentId,
-                stage,
-                before_bytes: promptBytes,
-                target_input_bytes: currentCap,
-                reason: error.kind,
-              });
-              document = await memory.commit(agentId, rest, signal);
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              rebuildStage = "extract";
-              break;
-            }
-            if (
-              canRebuild &&
-              !builtInPass &&
-              shrinkSteps < MAX_SHRINK_STEPS_PER_PASS
-            ) {
-              shrinkSteps += 1;
-              this.#adaptiveInputBytes.set(agentId, {
-                bytes: nextCap,
-                window: resolvedWindow?.value,
-              });
-              const { pending: _dropped, ...rest } = document;
-              document = await memory.commit(agentId, rest, signal);
-              rebuildStage = stage;
-              break;
-            }
-            if (
-              stage === "extract" &&
-              lastBuiltExtract &&
-              lastBuiltExtract.recordCount === 1
-            ) {
-              const { pending: _dropped, ...rest } = document;
-              this.options.logger.log(
-                "warn",
-                "agent_memory.record_skipped_oversized",
-                {
+              if (
+                stage === "extract" &&
+                lastBuiltExtract &&
+                lastBuiltExtract.recordCount === 1
+              ) {
+                const { pending: _dropped, ...rest } = document;
+                this.options.logger.log(
+                  "warn",
+                  "agent_memory.record_skipped_oversized",
+                  {
+                    agentId,
+                    source_key: lastBuiltExtract.sourceKey,
+                    ordinal: lastBuiltExtract.firstOrdinal,
+                    prompt_bytes: promptBytes,
+                  },
+                );
+                document = await memory.commit(
                   agentId,
-                  source_key: lastBuiltExtract.sourceKey,
-                  ordinal: lastBuiltExtract.firstOrdinal,
-                  prompt_bytes: promptBytes,
-                },
-              );
-              document = await memory.commit(
-                agentId,
-                {
-                  ...rest,
-                  cursors: {
-                    ...document.cursors,
-                    [lastBuiltExtract.sourceKey]: {
-                      thread_id: lastBuiltExtract.threadId,
-                      through: lastBuiltExtract.firstOrdinal,
+                  {
+                    ...rest,
+                    cursors: {
+                      ...document.cursors,
+                      [lastBuiltExtract.sourceKey]: {
+                        thread_id: lastBuiltExtract.threadId,
+                        through: lastBuiltExtract.firstOrdinal,
+                      },
                     },
                   },
-                },
-                signal,
-              );
-              builtInPass = false;
-              lastBuiltExtract = undefined;
-              maxRecordsInBatch = undefined;
-              rebuildStage = "extract";
-              break;
-            }
-          } else if (
-            !(error instanceof InvalidMemoryOutputError) &&
-            !(
-              error instanceof ModelCallError &&
-              (error.kind === "invalid_output" ||
-                error.kind === "timed_out" ||
-                error.kind === "output_limited")
+                  signal,
+                );
+                builtInPass = false;
+                lastBuiltExtract = undefined;
+                maxRecordsInBatch = undefined;
+                rebuildStage = "extract";
+                break;
+              }
+            } else if (
+              !(error instanceof InvalidMemoryOutputError) &&
+              !(
+                error instanceof ModelCallError &&
+                (error.kind === "invalid_output" ||
+                  error.kind === "timed_out" ||
+                  error.kind === "output_limited")
+              )
             )
-          )
+              throw error;
+            await memory.commit(
+              agentId,
+              {
+                ...document,
+                pending: {
+                  ...pending,
+                  attempt: attempt + 1,
+                  target: targetKey,
+                },
+              },
+              signal,
+            );
             throw error;
-          await memory.commit(
-            agentId,
-            {
-              ...document,
-              pending: { ...pending, attempt: attempt + 1, target: targetKey },
-            },
-            signal,
-          );
-          throw error;
+          }
         }
         shrinkSteps = 0;
         builtInPass = false;
@@ -1524,13 +1599,56 @@ export class AgentMemoryCoordinator {
             source_context: string;
           };
           const waiting = document.sessions[key]?.raw_memory ?? "";
-          const found = outputText(output, "raw_memory", 32_000);
+          const rawSummary = outputText(output, "session_summary", 32_000);
+          const rawFound = outputText(output, "raw_memory", 32_000);
+          const constrainedExtract =
+            (resolvedWindow?.value !== undefined &&
+              resolvedWindow.value <= CONSTRAINED_CONTEXT_WINDOW) ||
+            runtime === "pi";
+          const approachesConsolidationBudget =
+            bytes(waiting) + bytes(rawFound) >
+            Math.floor(currentBudget.input / 2);
+          const purified = purifyExtractedMemory(rawSummary, rawFound, {
+            ...(constrainedExtract || approachesConsolidationBudget
+              ? { existingWaiting: waiting }
+              : {}),
+            ...(constrainedExtract
+              ? {
+                  maxSessionSummaryBytes: Math.min(
+                    3_000,
+                    Math.max(1_024, Math.floor(currentBudget.input / 12)),
+                  ),
+                  maxRawMemoryBytes: Math.min(
+                    6_000,
+                    Math.max(2_048, Math.floor(currentBudget.input / 6)),
+                  ),
+                }
+              : {}),
+          });
+          if (
+            purified.dedupedLines > 0 ||
+            purified.droppedEphemeralLines > 0 ||
+            purified.cappedToBudget
+          ) {
+            this.options.logger.log("info", "agent_memory.extract_purified", {
+              agentId,
+              source_key: key,
+              raw_before_bytes: purified.rawBeforeBytes,
+              raw_after_bytes: purified.rawAfterBytes,
+              summary_before_bytes: purified.summaryBeforeBytes,
+              summary_after_bytes: purified.summaryAfterBytes,
+              deduped_lines: purified.dedupedLines,
+              dropped_ephemeral_lines: purified.droppedEphemeralLines,
+              capped_to_budget: purified.cappedToBudget,
+            });
+          }
+          const found = purified.rawMemory;
           const sessions = { ...document.sessions };
           sessions[key] = {
             context_key: source.source_context,
             thread_id,
             through,
-            summary: outputText(output, "session_summary", 32_000),
+            summary: purified.sessionSummary,
             // Candidates wait here until the next consolidation merges them.
             raw_memory:
               waiting && found ? `${waiting}\n\n${found}` : waiting || found,
@@ -1784,9 +1902,15 @@ export class AgentMemoryCoordinator {
           schemaName: "memory_consolidate",
           outputSchema,
           timeoutMs: STAGE_TIMEOUT_MS.consolidate,
+          normalize: (raw) => this.#sanitizeStageOutput(agentId, "dream", raw),
           validate: (candidate) => {
+            const sanitized = this.#sanitizeStageOutput(
+              agentId,
+              "dream",
+              candidate,
+            );
             try {
-              checked(candidate);
+              checked(sanitized);
               return undefined;
             } catch (error) {
               if (error instanceof InvalidMemoryOutputError) {
@@ -1797,6 +1921,7 @@ export class AgentMemoryCoordinator {
           },
           signal,
         }));
+        output = this.#sanitizeStageOutput(agentId, "dream", output);
       } catch (error) {
         if (
           error instanceof ModelCallError &&
@@ -1906,6 +2031,25 @@ export class AgentMemoryCoordinator {
       });
       return true;
     }
+  }
+
+  #sanitizeStageOutput(
+    agentId: string,
+    stage: "extract" | "consolidate" | "dream",
+    raw: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const sanitized = sanitizeStructuredOutput(raw);
+    if (sanitized.strippedCount > 0) {
+      this.options.logger.log("warn", "agent_memory.tool_call_leak_sanitized", {
+        agentId,
+        stage,
+        strippedCount: sanitized.strippedCount,
+        removedBytes: sanitized.removedBytes,
+        affectedFields: sanitized.affectedFields,
+        matchedTags: sanitized.matchedTags,
+      });
+    }
+    return sanitized.value;
   }
 
   #now(): number {

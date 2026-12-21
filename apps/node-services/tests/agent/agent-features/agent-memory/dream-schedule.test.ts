@@ -518,4 +518,75 @@ describe("Orca-aligned daily Dream scheduling and pruning", () => {
       expect(bounded.annotated.byRef.has(ref)).toBe(true);
     }
   });
+
+  it("rejects Spark-4B Dream retire ops that set keep=drop on permanent toolchain rules and retries cleanly", async () => {
+    const start = new Date(2026, 11, 21, 15, 0, 0).getTime();
+    const f = createDreamFixture({ startNow: start });
+    const memory = [
+      "## Environment & Tooling",
+      "",
+      "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+      "- Pin GOTOOLCHAIN=go1.26.5 for golangci-lint.",
+      "- Always run pnpm typecheck before opening a PR.",
+      "- Keep secrets in ignored root .env.",
+      "",
+    ].join("\n");
+    f.documents.set("A", {
+      revision: 3,
+      summary: "Toolchain rules",
+      memory,
+      sessions: {},
+      cursors: {},
+    });
+
+    let calls = 0;
+    f.respond.mockImplementation(async (req) => {
+      calls += 1;
+      const parsed = JSON.parse(req.input) as { annotated_memory: string };
+      const refs = [
+        ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+      ].map((m) => m[1]!);
+      if (calls === 1) {
+        return {
+          summary: "Toolchain rules",
+          edits: [],
+          ops: [
+            {
+              op: "retire",
+              keep: refs[0]!,
+              drop: [refs[0]!],
+              merged_text:
+                "- Linger repo requires Node >=26.5.0 <27 and pnpm 11.7.0 via corepack.",
+              target: refs[0]!,
+              reason: "stale",
+              month_key: null,
+            },
+          ],
+        };
+      }
+      return {
+        summary: "Toolchain rules",
+        edits: [],
+        ops: [],
+      };
+    });
+
+    try {
+      const result = f.coordinator.tidy("A");
+      expect(result.status).toBe("started");
+      await vi.waitFor(() => expect(calls).toBe(2));
+      await vi.waitFor(() =>
+        expect(f.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.dream_completed",
+          expect.objectContaining({ agentId: "A", mergedOrRetiredCount: 0 }),
+        ),
+      );
+      expect(f.documents.get("A")!.memory).toContain(
+        "Linger repo requires Node >=26.5.0 <27",
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
 });

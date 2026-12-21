@@ -2,6 +2,7 @@ import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 import {
   nextFenceState,
+  normalizeMemoryLine,
   reconcileSilentMemoryDeletions,
   type ExplicitForgetOptions,
   type MemoryTurnGuard,
@@ -12,12 +13,14 @@ import {
   applyMemoryEdits,
   extractExplicitForgetsFromEdits,
   InvalidMemoryOutputError,
+  memorySectionHeadings,
 } from "./sections.js";
 import {
   activeRetiredEntries,
   applyMemoryLineOps,
   buildBoundedAnnotatedMemory,
   filterResurrectedMemoryLines,
+  isEphemeralStatusLine,
   makeRetiredMemoryEntry,
   salvageEphemeralStatusLines,
   type ApplyMemoryLineOpsResult,
@@ -119,6 +122,7 @@ function fitPreviousMemory(
 export interface ConsolidatePromptMetadata {
   readonly baseMemorySha256?: string;
   readonly evidenceTexts: readonly string[];
+  readonly rawMemoryTexts: readonly string[];
 }
 
 export interface VerifiedConsolidateOutput {
@@ -412,8 +416,11 @@ export function verifyConsolidateCandidate(options: {
     promptMeta?.evidenceTexts ?? [],
     { nowMs },
   );
-  if (utf8Bytes(antiRes.markdown) > memoryLimit) {
-    throw new InvalidMemoryOutputError("Memory exceeds its limit");
+  const actualBytes = utf8Bytes(antiRes.markdown);
+  if (actualBytes > memoryLimit) {
+    throw new InvalidMemoryOutputError(
+      `Memory exceeds its limit (${actualBytes} > ${memoryLimit} UTF-8 bytes; over by ${actualBytes - memoryLimit} bytes) — shorten newly added text or use ops (demote/merge) to stay within max_memory_bytes (${memoryLimit})`,
+    );
   }
   return {
     markdown: antiRes.markdown,
@@ -421,6 +428,319 @@ export function verifyConsolidateCandidate(options: {
     ops: appliedOps,
     blocked: antiRes.blocked,
     forgottenLines: collectExplicitForgottenTexts(explicitForgets),
+  };
+}
+
+export interface ConservativeConsolidateResult {
+  readonly markdown: string;
+  readonly summary: string;
+  readonly strategy:
+    | "safe_edits_only"
+    | "append_extractions"
+    | "preserve_existing";
+  readonly restoredCount: number;
+  readonly droppedOpsCount: number;
+  readonly droppedDestructiveEditsCount: number;
+  readonly addedLinesCount: number;
+  readonly blocked: readonly BlockedResurrection[];
+}
+
+function demoteNestedHeadingsOutsideFences(content: string): {
+  readonly content: string;
+  readonly hasUnclosedFence: boolean;
+} {
+  let fence: string | undefined;
+  const lines: string[] = [];
+  for (const line of content.split("\n")) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (
+      !state.isFenceLine &&
+      fence === undefined &&
+      MEMORY_SECTION_HEADING.test(line)
+    ) {
+      lines.push(`#${line}`);
+    } else {
+      lines.push(line);
+    }
+  }
+  return {
+    content: lines.join("\n"),
+    hasUnclosedFence: fence !== undefined,
+  };
+}
+
+function existingSectionBody(markdown: string, heading: string): string {
+  const lines = markdown.split("\n");
+  let fence: string | undefined;
+  let inTarget = false;
+  const collected: string[] = [];
+  for (const line of lines) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (!state.isFenceLine && fence === undefined) {
+      const match = MEMORY_SECTION_HEADING.exec(line);
+      if (match?.[1]) {
+        inTarget = match[1].trim() === heading;
+        continue;
+      }
+    }
+    if (inTarget) collected.push(line);
+  }
+  return collected.join("\n").trim();
+}
+
+function collectExistingNormalizedLines(markdown: string): Set<string> {
+  const seen = new Set<string>();
+  let fence: string | undefined;
+  for (const line of markdown.split("\n")) {
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    if (state.isFenceLine || fence !== undefined) continue;
+    const trimmed = line.trim();
+    if (!trimmed || MEMORY_SECTION_HEADING.test(line) || /^# +\S/u.test(line)) {
+      continue;
+    }
+    seen.add(normalizeMemoryLine(line));
+  }
+  return seen;
+}
+
+function extractAppendableLines(
+  previous: string,
+  rawMemoryTexts: readonly string[],
+): string[] {
+  const existing = collectExistingNormalizedLines(previous);
+  const additions: string[] = [];
+  for (const text of rawMemoryTexts) {
+    let fence: string | undefined;
+    for (const line of text.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) continue;
+      const trimmed = line.trim();
+      if (
+        !trimmed ||
+        MEMORY_SECTION_HEADING.test(line) ||
+        /^# +\S/u.test(line)
+      ) {
+        continue;
+      }
+      if (isEphemeralStatusLine(line)) continue;
+      const formatted = /^[-*]\s+/u.test(trimmed) ? trimmed : `- ${trimmed}`;
+      const norm = normalizeMemoryLine(formatted);
+      const rawNorm = normalizeMemoryLine(trimmed);
+      if (existing.has(norm) || existing.has(rawNorm)) continue;
+      existing.add(norm);
+      existing.add(rawNorm);
+      additions.push(formatted);
+    }
+  }
+  return additions;
+}
+
+/**
+ * Conservative no-loss fallback when consolidation exhausts retries due to
+ * invalid ops-diff or malformed edits from a small model:
+ * - Never executes `ops`, `delete`, or `forget` edits.
+ * - Guarantees 100% of existing durable lines in `previous` survive via
+ *   `reconcileSilentMemoryDeletions` with zero authorized forgets.
+ * - Prefers applying safe additive/replace edits from the last candidate;
+ *   otherwise appends non-duplicate durable extraction lines into
+ *   `## Recent Notes` while staying strictly within `memoryLimit`.
+ * Returns `undefined` if no safe in-budget consolidation is possible.
+ */
+export function salvageConservativeConsolidate(options: {
+  readonly previous: string;
+  readonly previousSummary: string;
+  readonly candidate: Record<string, unknown> | undefined;
+  readonly promptMeta: ConsolidatePromptMetadata | undefined;
+  readonly retiredEntries: readonly RetiredMemoryEntry[] | undefined;
+  readonly memoryLimit: number;
+  readonly nowMs: number;
+}): ConservativeConsolidateResult | undefined {
+  const {
+    previous,
+    previousSummary,
+    candidate,
+    promptMeta,
+    retiredEntries,
+    memoryLimit,
+    nowMs,
+  } = options;
+  if (
+    promptMeta?.baseMemorySha256 !== undefined &&
+    sha256Hex(previous) !== promptMeta.baseMemorySha256
+  ) {
+    return undefined;
+  }
+
+  const candidateSummary =
+    typeof candidate?.summary === "string" &&
+    candidate.summary.trim().length > 0 &&
+    utf8Bytes(candidate.summary) <= 8_000
+      ? candidate.summary
+      : previousSummary;
+  const droppedOpsCount = Array.isArray(candidate?.ops)
+    ? candidate.ops.length
+    : 0;
+  let droppedDestructiveEditsCount = 0;
+
+  // Strategy 1: keep only safe additive/replace edits (ignoring ops, delete, forget).
+  if (Array.isArray(candidate?.edits) && candidate.edits.length > 0) {
+    const existingHeadings = new Set(memorySectionHeadings(previous));
+    const mergedByHeading = new Map<
+      string,
+      { op: "add" | "replace"; content: string }
+    >();
+    for (const rawEdit of candidate.edits) {
+      if (!isRecord(rawEdit)) continue;
+      const op = rawEdit.op;
+      if (op === "delete" || op === "forget") {
+        droppedDestructiveEditsCount += 1;
+        continue;
+      }
+      if (op !== "add" && op !== "replace") continue;
+      if (
+        typeof rawEdit.heading !== "string" ||
+        typeof rawEdit.content !== "string"
+      ) {
+        continue;
+      }
+      const heading = rawEdit.heading
+        .trim()
+        .replace(/^#+\s*/u, "")
+        .trim();
+      if (!heading || heading.includes("\n")) continue;
+      const sanitized = demoteNestedHeadingsOutsideFences(rawEdit.content);
+      if (sanitized.hasUnclosedFence) continue;
+      const safeOp: "add" | "replace" = existingHeadings.has(heading)
+        ? "replace"
+        : "add";
+      const prev = mergedByHeading.get(heading);
+      let nextContent = sanitized.content;
+      if (op === "add" && safeOp === "replace" && !prev) {
+        const existingBody = existingSectionBody(previous, heading);
+        if (existingBody) {
+          nextContent = `${existingBody}\n${sanitized.content.trim()}`;
+        }
+      }
+      mergedByHeading.set(heading, {
+        op: safeOp,
+        content: prev
+          ? `${prev.content.trimEnd()}\n${nextContent.trim()}`
+          : nextContent,
+      });
+    }
+    if (mergedByHeading.size > 0) {
+      const safeEdits = [...mergedByHeading.entries()].map(
+        ([heading, { op, content }]) => ({ op, heading, content }),
+      );
+      try {
+        const edited = applyMemoryEdits(previous, safeEdits);
+        // Zero authorized forgets -> 100% of existing durable lines survive.
+        const guarded = reconcileSilentMemoryDeletions(previous, edited, {});
+        const antiRes = filterResurrectedMemoryLines(
+          previous,
+          guarded.markdown,
+          retiredEntries,
+          promptMeta?.evidenceTexts ?? [],
+          { nowMs },
+        );
+        if (utf8Bytes(antiRes.markdown) <= memoryLimit) {
+          const beforeCount = collectExistingNormalizedLines(previous).size;
+          const afterCount = collectExistingNormalizedLines(
+            antiRes.markdown,
+          ).size;
+          return {
+            markdown: antiRes.markdown,
+            summary: candidateSummary,
+            strategy: "safe_edits_only",
+            restoredCount: guarded.restoredEntries.length,
+            droppedOpsCount,
+            droppedDestructiveEditsCount,
+            addedLinesCount: Math.max(0, afterCount - beforeCount),
+            blocked: antiRes.blocked,
+          };
+        }
+      } catch {
+        // Fall through to Strategy 2 if safe edits still fail validation.
+      }
+    }
+  }
+
+  // Strategy 2: keep previous memory intact and safely append non-duplicate
+  // durable extraction lines into `## Recent Notes`.
+  const appendable = extractAppendableLines(
+    previous,
+    promptMeta?.rawMemoryTexts ?? [],
+  );
+  if (appendable.length === 0) {
+    if (utf8Bytes(previous) > memoryLimit) return undefined;
+    return {
+      markdown: previous,
+      summary: candidateSummary,
+      strategy: "preserve_existing",
+      restoredCount: 0,
+      droppedOpsCount,
+      droppedDestructiveEditsCount,
+      addedLinesCount: 0,
+      blocked: [],
+    };
+  }
+
+  const recentHeading = "Recent Notes";
+  const hasRecentSection =
+    memorySectionHeadings(previous).includes(recentHeading);
+  const existingRecentBody = hasRecentSection
+    ? existingSectionBody(previous, recentHeading)
+    : "";
+  const keptAdditions: string[] = [];
+  let bestMarkdown = previous;
+  let bestBlocked: readonly BlockedResurrection[] = [];
+
+  for (const line of appendable) {
+    const trialAdditions = [...keptAdditions, line];
+    const content = existingRecentBody
+      ? `${existingRecentBody}\n${trialAdditions.join("\n")}`
+      : trialAdditions.join("\n");
+    const edit = {
+      op: hasRecentSection ? ("replace" as const) : ("add" as const),
+      heading: recentHeading,
+      content,
+    };
+    const edited = applyMemoryEdits(previous, [edit]);
+    // Reconcile with zero forgets so every existing line in Recent Notes and
+    // every other section stays untouched.
+    const guarded = reconcileSilentMemoryDeletions(previous, edited, {});
+    const antiRes = filterResurrectedMemoryLines(
+      previous,
+      guarded.markdown,
+      retiredEntries,
+      promptMeta?.evidenceTexts ?? [],
+      { nowMs },
+    );
+    if (utf8Bytes(antiRes.markdown) > memoryLimit) break;
+    keptAdditions.push(line);
+    bestMarkdown = antiRes.markdown;
+    bestBlocked = antiRes.blocked;
+  }
+
+  if (keptAdditions.length === 0) {
+    return undefined;
+  }
+
+  const beforeCount = collectExistingNormalizedLines(previous).size;
+  const afterCount = collectExistingNormalizedLines(bestMarkdown).size;
+  return {
+    markdown: bestMarkdown,
+    summary: candidateSummary,
+    strategy: "append_extractions",
+    restoredCount: 0,
+    droppedOpsCount,
+    droppedDestructiveEditsCount,
+    addedLinesCount: Math.max(0, afterCount - beforeCount),
+    blocked: bestBlocked,
   };
 }
 
@@ -588,18 +908,20 @@ export function parseConsolidatePromptMetadata(
 ): ConsolidatePromptMetadata {
   try {
     const parsed: unknown = JSON.parse(prompt);
-    if (!isRecord(parsed)) return { evidenceTexts: [] };
+    if (!isRecord(parsed)) return { evidenceTexts: [], rawMemoryTexts: [] };
     const baseMemorySha256 =
       typeof parsed.base_memory_sha256 === "string" &&
       /^[a-f0-9]{64}$/u.test(parsed.base_memory_sha256)
         ? parsed.base_memory_sha256
         : undefined;
     const evidenceTexts: string[] = [];
+    const rawMemoryTexts: string[] = [];
     if (Array.isArray(parsed.extractions)) {
       for (const item of parsed.extractions) {
         if (!isRecord(item)) continue;
         if (typeof item.raw_memory === "string" && item.raw_memory.trim()) {
           evidenceTexts.push(item.raw_memory);
+          rawMemoryTexts.push(item.raw_memory);
         }
         if (typeof item.summary === "string" && item.summary.trim()) {
           evidenceTexts.push(item.summary);
@@ -609,9 +931,10 @@ export function parseConsolidatePromptMetadata(
     return {
       ...(baseMemorySha256 ? { baseMemorySha256 } : {}),
       evidenceTexts,
+      rawMemoryTexts,
     };
   } catch {
-    return { evidenceTexts: [] };
+    return { evidenceTexts: [], rawMemoryTexts: [] };
   }
 }
 

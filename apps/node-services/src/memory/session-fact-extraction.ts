@@ -13,9 +13,15 @@ import {
   type ModelOwner,
   type ModelChain,
 } from "../runtime-model-call.js";
+import {
+  normalizeNullableStringField,
+  sanitizeStructuredOutput,
+  sanitizeToolCallLeakText,
+} from "../structured-output-sanitize.js";
 import { runMemoryModelChain, type MemoryModelChainRunner } from "./llm.js";
 import { localIsoString, localTimeZone } from "./date.js";
 import { promptRoot } from "./paths.js";
+import { memoryLogger } from "./run-telemetry.js";
 import type { SourceChunk } from "./search/chunks.js";
 
 /** Hindsight's DEFAULT_RETAIN_CHUNK_SIZE in characters. */
@@ -43,6 +49,16 @@ export interface FactWindow {
 }
 
 const text = { type: "string" };
+/** ISO-8601 date or timestamp pattern compatible with Ajv, OpenAI/Codex strict
+ * JSON Schema, and llama.cpp GBNF grammar engines. */
+const ISO_8601_DATE_OR_TIMESTAMP_PATTERN =
+  "^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\\.[0-9]{1,9})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?)?$";
+const nullableIsoDateOrTimestamp = {
+  anyOf: [
+    { type: "string", pattern: ISO_8601_DATE_OR_TIMESTAMP_PATTERN },
+    { type: "null" },
+  ],
+};
 // Hindsight's FactExtractionResponseNoCausal; strict JSON schema mode needs
 // every field present, so the event dates are nullable instead of optional.
 const RESPONSE_SCHEMA = {
@@ -74,8 +90,8 @@ const RESPONSE_SCHEMA = {
           who: text,
           why: text,
           fact_kind: { type: "string", enum: ["event", "conversation"] },
-          occurred_start: { type: ["string", "null"] },
-          occurred_end: { type: ["string", "null"] },
+          occurred_start: nullableIsoDateOrTimestamp,
+          occurred_end: nullableIsoDateOrTimestamp,
           fact_type: { type: "string", enum: ["world", "assistant"] },
           entities: { type: "array", items: text },
         },
@@ -165,17 +181,27 @@ export function normalizeExtractedFacts(output: unknown): ExtractedFact[] {
   return facts.flatMap((value) => {
     if (!isRecord(value)) return [];
     const fact = value;
-    if (typeof fact.what !== "string" || !fact.what.trim()) return [];
-    const field = (key: string) =>
-      typeof fact[key] === "string" && fact[key].trim()
-        ? fact[key].trim()
-        : "N/A";
+    const rawWhat =
+      typeof fact.what === "string"
+        ? sanitizeToolCallLeakText(fact.what).text.trim()
+        : "";
+    if (!rawWhat) return [];
+    const field = (key: string) => {
+      if (typeof fact[key] !== "string") return "N/A";
+      const cleaned = sanitizeToolCallLeakText(fact[key]).text.trim();
+      return cleaned || "N/A";
+    };
     const kind = fact.fact_kind === "event" ? "event" : "conversation";
-    const start = kind === "event" ? isoDay(fact.occurred_start) : undefined;
-    const end = start ? isoDay(fact.occurred_end) : undefined;
+    const start =
+      kind === "event"
+        ? isoDay(normalizeNullableStringField(fact.occurred_start))
+        : undefined;
+    const end = start
+      ? isoDay(normalizeNullableStringField(fact.occurred_end))
+      : undefined;
     return [
       {
-        what: fact.what.trim(),
+        what: rawWhat,
         when: field("when"),
         where: field("where"),
         who: field("who"),
@@ -191,7 +217,7 @@ export function normalizeExtractedFacts(output: unknown): ExtractedFact[] {
         entities: Array.isArray(fact.entities)
           ? fact.entities
               .filter((entity): entity is string => typeof entity === "string")
-              .map((entity) => entity.trim())
+              .map((entity) => sanitizeToolCallLeakText(entity).text.trim())
               // The wire contract bounds entity names; longer ones are paths or prose.
               .filter((entity) => entity && entity.length <= MAX_ENTITY_CHARS)
               .slice(0, 10)
@@ -216,7 +242,7 @@ export const FACT_BATCH_WINDOWS = 16;
 
 /** Static batch response schema; window_sha256 membership is checked locally
  * so the schema prefix stays cacheable across batches. */
-const BATCH_RESPONSE_SCHEMA = {
+export const FACT_BATCH_RESPONSE_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["windows"],
@@ -236,6 +262,68 @@ const BATCH_RESPONSE_SCHEMA = {
     },
   },
 };
+
+/**
+ * Deterministic pre-schema normalizer for `memory.facts` batch output:
+ * 1. Strips leaked small-model XML tool-call fragments from all string fields.
+ * 2. Coerces invalid placeholder values (`"N/A"`, `"n/a"`, `"none"`, `"null"`,
+ *    `"unknown"`, `""`) on `occurred_start` / `occurred_end` to `null` while
+ *    preserving strict ISO-8601 schema validation for non-placeholder strings.
+ */
+export function normalizeFactBatchOutput(
+  output: Record<string, unknown>,
+): Record<string, unknown> {
+  const sanitized = sanitizeStructuredOutput(output);
+  if (sanitized.strippedCount > 0) {
+    memoryLogger().log("warn", "memory.tool_call_leak_sanitized", {
+      schemaName: "fact_extraction",
+      strippedCount: sanitized.strippedCount,
+      removedBytes: sanitized.removedBytes,
+      affectedFields: sanitized.affectedFields,
+      matchedTags: sanitized.matchedTags,
+    });
+  }
+  const cleaned = sanitized.value;
+  if (!Array.isArray(cleaned.windows)) return cleaned;
+  let changed = false;
+  const windows = cleaned.windows.map((entry) => {
+    if (!isRecord(entry) || !Array.isArray(entry.facts)) return entry;
+    let factsChanged = false;
+    const facts = entry.facts.map((rawFact) => {
+      if (!isRecord(rawFact)) return rawFact;
+      const nextStart = normalizeNullableStringField(rawFact.occurred_start);
+      const nextEnd = normalizeNullableStringField(rawFact.occurred_end);
+      const nextWhen = rawFact.when === null ? "N/A" : rawFact.when;
+      const nextWhere = rawFact.where === null ? "N/A" : rawFact.where;
+      const nextWho = rawFact.who === null ? "N/A" : rawFact.who;
+      const nextWhy = rawFact.why === null ? "N/A" : rawFact.why;
+      if (
+        nextStart === rawFact.occurred_start &&
+        nextEnd === rawFact.occurred_end &&
+        nextWhen === rawFact.when &&
+        nextWhere === rawFact.where &&
+        nextWho === rawFact.who &&
+        nextWhy === rawFact.why
+      ) {
+        return rawFact;
+      }
+      factsChanged = true;
+      return {
+        ...rawFact,
+        when: nextWhen,
+        where: nextWhere,
+        who: nextWho,
+        why: nextWhy,
+        occurred_start: nextStart,
+        occurred_end: nextEnd,
+      };
+    });
+    if (!factsChanged) return entry;
+    changed = true;
+    return { ...entry, facts };
+  });
+  return changed ? { ...cleaned, windows } : cleaned;
+}
 
 function escapeBatchWindowDelimiter(text: string): string {
   return text.replace(/^([ \t]*)(===[ \t]*window_sha256:)/gmu, "$1\\$2");
@@ -276,7 +364,8 @@ async function requestBatchFacts(
     instructions: await loadSystemPrompt(),
     input: factBatchMessage(distinct),
     schemaName: "fact_extraction",
-    outputSchema: BATCH_RESPONSE_SCHEMA,
+    outputSchema: FACT_BATCH_RESPONSE_SCHEMA,
+    normalize: (raw) => normalizeFactBatchOutput(raw),
     // Hindsight's evaluated retain runs at low reasoning effort.
     effort: "low",
     validate: (candidate) => {

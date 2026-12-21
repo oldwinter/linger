@@ -394,4 +394,351 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
       await fConcurrent.coordinator.close();
     }
   });
+
+  it("sanitizes leaked Spark-4B XML tool tags on extract and consolidate and logs diagnostics", async () => {
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 1,
+      summary: "Old summary",
+      memory: "## QA\n\n- Keep existing rule.\n",
+      cursors: {},
+      sessions: {
+        ["a".repeat(64)]: waitingSession(
+          "Capture screenshots across 1440x900.",
+          1,
+        ),
+      },
+    });
+    f.respond.mockResolvedValueOnce({
+      summary: "QA updated</tool_call>",
+      edits: [
+        {
+          op: "replace",
+          heading: "QA",
+          content:
+            "- Keep existing rule.\n- Capture screenshots across 1440x900. [session](session_summaries/abc123.md)}]}</arg_value></tool_call><tool_call>{",
+        },
+      ],
+      ops: [],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.summary).toBe("QA updated");
+      expect(doc.memory).toContain(
+        "- Capture screenshots across 1440x900. [session](session_summaries/abc123.md)",
+      );
+      expect(doc.memory).not.toContain("</arg_value>");
+      expect(doc.memory).not.toContain("<tool_call>");
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.tool_call_leak_sanitized",
+        expect.objectContaining({
+          agentId: "A",
+          stage: "consolidate",
+          strippedCount: 2,
+          affectedFields: ["summary", "edits[0].content"],
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("uses conservative no-loss fallback when consolidate exhausts retries on broken ops-diff or destructive edits", async () => {
+    const baseline = [
+      "## Governance",
+      "",
+      "- Always run make check before PRs.",
+      "- Never force-push main.",
+      "- Keep secrets in ignored root .env.",
+      "- Node >=26.5.0 <27 is required.",
+      "",
+    ].join("\n");
+    const sessionKey = "d".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 5,
+      summary: "Governance index",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(
+          "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+          5,
+        ),
+      },
+      // Simulate the 3rd and final stage pass (attempt 2 of MAX_STAGE_ATTEMPTS = 3).
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Governance index", memory: baseline },
+          memory_sections: ["Governance"],
+          extractions: [
+            {
+              key: sessionKey,
+              context_key: "source",
+              summary: "Go toolchain pin",
+              raw_memory:
+                "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+
+    // Model persistently emits an invalid `add` on an existing heading, a destructive
+    // `delete`, and a confused Spark-4B `retire` op with keep=drop.
+    f.respond.mockResolvedValue({
+      summary: "Updated governance index",
+      edits: [
+        {
+          op: "add",
+          heading: "Governance",
+          content: "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+        },
+        {
+          op: "delete",
+          heading: "Governance",
+          content: "",
+        },
+      ],
+      ops: [
+        {
+          op: "retire",
+          keep: "L3#0000",
+          drop: ["L3#0000"],
+          merged_text: "bad",
+          target: "L3#0000",
+          reason: "stale",
+          month_key: null,
+        },
+      ],
+    });
+
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.pending).toBeUndefined();
+      expect(doc.sessions[sessionKey]!.raw_memory).toBe("");
+      // 100% of existing durable lines survived (zero silent deletion!).
+      expect(doc.memory).toContain("- Always run make check before PRs.");
+      expect(doc.memory).toContain("- Never force-push main.");
+      expect(doc.memory).toContain("- Keep secrets in ignored root .env.");
+      expect(doc.memory).toContain("- Node >=26.5.0 <27 is required.");
+      // New extracted conclusion was safely preserved.
+      expect(doc.memory).toContain(
+        "- Pin GOTOOLCHAIN=go1.26.5 when running golangci-lint.",
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_conservative_fallback",
+        expect.objectContaining({
+          agentId: "A",
+          strategy: "safe_edits_only",
+          droppedOpsCount: 1,
+          droppedDestructiveEditsCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("falls back to appending durable extractions into Recent Notes when only broken ops are returned on final pass", async () => {
+    const baseline = "## Tooling\n\n- Node >=26.5.0 <27 is required.\n";
+    const sessionKey = "e".repeat(64);
+    const f = createTidyupFixture();
+    f.documents.set("A", {
+      revision: 3,
+      summary: "Tooling",
+      memory: baseline,
+      cursors: {},
+      sessions: {
+        [sessionKey]: waitingSession(
+          "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+          3,
+        ),
+      },
+      pending: {
+        stage: "consolidate",
+        attempt: 2,
+        prompt: JSON.stringify({
+          previous: { summary: "Tooling", memory: baseline },
+          memory_sections: ["Tooling"],
+          extractions: [
+            {
+              key: sessionKey,
+              context_key: "source",
+              summary: "Contracts check",
+              raw_memory:
+                "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+            },
+          ],
+          max_memory_bytes: 200_000,
+        }),
+      },
+    });
+    f.respond.mockResolvedValue({
+      summary: "Tooling",
+      edits: [],
+      ops: [
+        {
+          op: "merge",
+          keep: null,
+          drop: ["L3#aaaa"],
+          merged_text: null,
+          target: null,
+          reason: null,
+          month_key: null,
+        },
+      ],
+    });
+    try {
+      await f.coordinator.wake("A");
+      const doc = f.documents.get("A")!;
+      expect(doc.pending).toBeUndefined();
+      expect(doc.memory).toContain("- Node >=26.5.0 <27 is required.");
+      expect(doc.memory).toContain("## Recent Notes");
+      expect(doc.memory).toContain(
+        "- Always verify OpenAPI contracts with pnpm contracts:verify.",
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.consolidate_conservative_fallback",
+        expect.objectContaining({
+          agentId: "A",
+          strategy: "append_extractions",
+          droppedOpsCount: 1,
+        }),
+      );
+    } finally {
+      await f.coordinator.close();
+    }
+  });
+
+  it("purifies bloated extract output on constrained local Pi models to avoid extraction clipping", async () => {
+    const f = createTidyupFixture();
+    const historySpy = vi.fn(async () => ({
+      status: "available" as const,
+      snapshot: {
+        id: "snap-pi",
+        threadId: "thread-pi",
+        tailState: "clean" as const,
+        recordCount: 1,
+      },
+      records: [
+        {
+          ordinal: 1,
+          category: "message" as const,
+          nativeRecord: { role: "user", text: "Always use pnpm in Linger." },
+        },
+      ],
+    }));
+    // Configure local Pi runtime with a constrained 65K context window.
+    const host = {
+      getGhost: vi.fn(async () => ({
+        runtime: {
+          type: "local",
+          placement: {
+            ...OWNER,
+            computerId: "computer-1",
+            runtimeType: "pi",
+          },
+        },
+      })),
+      inspectDebugContextHistory: historySpy,
+    } as unknown as AgentMemoryHost;
+    const runtimeState = {
+      listContexts: async (id?: string) => [
+        {
+          ref: {
+            kind: "meta" as const,
+            agent_id: id ?? "A",
+            room_id: `room-${id ?? "A"}`,
+          },
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: id ?? "A",
+            roomId: `room-${id ?? "A"}`,
+          }),
+          next_input_sequence: "1",
+        },
+      ],
+      getWorkState: vi.fn(async () => ({ has_pending_work: false })),
+    } as unknown as TeamHubRuntimeStateClient;
+    const respond = vi.fn(async (req: ModelCallRequest) => {
+      if (req.schemaName === "memory_extract") {
+        const parsed = JSON.parse(req.input) as {
+          target_raw_memory_bytes?: number;
+          target_session_summary_bytes?: number;
+        };
+        expect(parsed.target_raw_memory_bytes).toBeLessThanOrEqual(3_500);
+        expect(parsed.target_session_summary_bytes).toBeLessThanOrEqual(1_200);
+        const bloatedLines = [
+          "- Always use pnpm instead of npm in Linger.",
+          "- 2026-12-21 PR #1968 commit 9f8a2b1 CI green and merged",
+          ...Array.from(
+            { length: 60 },
+            (_, idx) => `- Verbose trace ${idx}: ${"x".repeat(250)}`,
+          ),
+        ];
+        return {
+          session_summary: `Cumulative summary ${"s".repeat(5_000)}`,
+          raw_memory: `${bloatedLines.join("\n")}"}</arg_value></tool_call>{`,
+        };
+      }
+      return {
+        summary: "Compact summary",
+        edits: [
+          {
+            op: "add",
+            heading: "Tooling",
+            content: "- Always use pnpm instead of npm in Linger.",
+          },
+        ],
+        ops: [],
+      };
+    });
+    const coordinator = new AgentMemoryCoordinator({
+      host,
+      runtimeState,
+      memory: f.memory,
+      modelCall: stubModelCall({
+        contextWindow: async () => 65_536,
+        call: async (req) => ({ output: await respond(req), model: "pi" }),
+      }),
+      logger: f.logger,
+      canReadHistory: () => true,
+      now: () => 1_000,
+    });
+    try {
+      await coordinator.wake("A");
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.tool_call_leak_sanitized",
+        expect.objectContaining({ agentId: "A", stage: "extract" }),
+      );
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.extract_purified",
+        expect.objectContaining({
+          agentId: "A",
+          dropped_ephemeral_lines: 1,
+          capped_to_budget: true,
+        }),
+      );
+      // Because extraction was purified to budget, consolidation never triggered extraction_clipped.
+      expect(f.logger.log).not.toHaveBeenCalledWith(
+        "warn",
+        "agent_memory.extraction_clipped",
+        expect.anything(),
+      );
+    } finally {
+      await coordinator.close();
+      await f.coordinator.close();
+    }
+  });
 });

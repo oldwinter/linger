@@ -484,23 +484,50 @@ function resolveLineRef(
   label: string,
 ): AnnotatedMemoryLine {
   if (typeof rawRef !== "string") {
+    const hint =
+      label === "merge.keep"
+        ? ' — op="merge" requires keep="L<n>#<hash>" and drop=["L<m>#<hash>", ...] with distinct refs (or use op="retire" with target="L<n>#<hash>")'
+        : ` — copy an exact "L<n>#<hash>" ref from annotated_memory for ${label}`;
     throw new InvalidMemoryOutputError(
-      `Invalid memory line ref (${label}): ${String(rawRef)}`,
+      `Invalid memory line ref (${label}): ${String(rawRef)}${hint}`,
     );
   }
   const ref = normalizeLineRefToken(rawRef);
   if (!LINE_REF_PATTERN.test(ref)) {
     throw new InvalidMemoryOutputError(
-      `Invalid memory line ref (${label}): ${String(rawRef)}`,
+      `Invalid memory line ref (${label}): ${String(rawRef)} — expected "L<n>#<hash>" copied verbatim from annotated_memory`,
     );
   }
   const entry = annotated.byRef.get(ref);
   if (!entry) {
     throw new InvalidMemoryOutputError(
-      `Unknown or stale memory line ref (${label}): ${ref}`,
+      `Unknown or stale memory line ref (${label}): ${ref} — copy the exact "[L<n>#<hash>]" ref verbatim from annotated_memory, or remove this op`,
     );
   }
   return entry;
+}
+
+function hasPopulatedDropList(value: unknown): value is readonly unknown[] {
+  return Array.isArray(value) && value.length > 0;
+}
+
+function overlappingKeepDropRef(
+  keep: unknown,
+  drop: unknown,
+): string | undefined {
+  if (typeof keep !== "string" || !Array.isArray(drop)) return undefined;
+  const keepToken = normalizeLineRefToken(keep);
+  if (!keepToken) return undefined;
+  for (const item of drop) {
+    if (typeof item === "string" && normalizeLineRefToken(item) === keepToken) {
+      return keepToken;
+    }
+  }
+  return undefined;
+}
+
+function isNonNullField(value: unknown): boolean {
+  return value !== undefined && value !== null;
 }
 
 /**
@@ -508,6 +535,8 @@ function resolveLineRef(
  * `retire`, `demote`) against `markdown`, enforcing:
  * - exact `L<n>#<hash>` existence and hash integrity
  * - optional optimistic concurrency check against `expectedMemorySha256`
+ * - strict per-op field isolation (e.g. rejecting `retire` ops that set
+ *   `keep`/`drop`/`merged_text` or repeat the same ref in `keep` and `drop`)
  * - no duplicate/conflicting targets across ops
  * - strict <= 25% cap on `merge + retire` removals per pass (`demote` uncapped)
  */
@@ -583,30 +612,38 @@ export function applyMemoryLineOps(
   const claim = (entry: AnnotatedMemoryLine, label: string): void => {
     if (claimedLines.has(entry.lineNumber)) {
       throw new InvalidMemoryOutputError(
-        `Memory line targeted twice (${label}): ${entry.ref}`,
+        `Memory line targeted twice (${label}): ${entry.ref} — reference each line ref at most once across all ops`,
       );
     }
     claimedLines.add(entry.lineNumber);
   };
 
-  for (const rawOp of ops as unknown[]) {
+  for (let opIndex = 0; opIndex < ops.length; opIndex += 1) {
+    const rawOp = (ops as unknown[])[opIndex];
     if (!rawOp || typeof rawOp !== "object") {
-      throw new InvalidMemoryOutputError("Invalid memory line op");
+      throw new InvalidMemoryOutputError(
+        `ops[${opIndex}]: Invalid memory line op`,
+      );
     }
     const record = rawOp as Record<string, unknown>;
     const op = record.op;
     if (op === "merge") {
+      if (isNonNullField(record.target)) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid merge op: "merge" must set target=null (use keep and drop, not target)`,
+        );
+      }
       const keepEntry = resolveLineRef(annotated, record.keep, "merge.keep");
       claim(keepEntry, "merge.keep");
       if (!Array.isArray(record.drop) || record.drop.length === 0) {
         throw new InvalidMemoryOutputError(
-          `merge op requires at least one drop line ref: ${keepEntry.ref}`,
+          `ops[${opIndex}]: merge op requires at least one drop line ref distinct from keep: ${keepEntry.ref}`,
         );
       }
       if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
-            `merge.merged_text must be a string: ${keepEntry.ref}`,
+            `ops[${opIndex}]: merge.merged_text must be a string: ${keepEntry.ref}`,
           );
         }
         const cleaned = record.merged_text.trim();
@@ -617,7 +654,7 @@ export function applyMemoryLineOps(
           DOC_TITLE.test(cleaned)
         ) {
           throw new InvalidMemoryOutputError(
-            `merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
+            `ops[${opIndex}]: merge.merged_text must be a single non-heading line: ${keepEntry.ref}`,
           );
         }
         if (normalizeMemoryLine(cleaned) !== keepEntry.normalizedLine) {
@@ -630,6 +667,11 @@ export function applyMemoryLineOps(
       }
       for (const dropRef of record.drop) {
         const dropEntry = resolveLineRef(annotated, dropRef, "merge.drop");
+        if (dropEntry.lineNumber === keepEntry.lineNumber) {
+          throw new InvalidMemoryOutputError(
+            `ops[${opIndex}]: Invalid merge op: ref ${keepEntry.ref} appears in both keep and drop — remove ${keepEntry.ref} from drop so drop lists only redundant lines to remove`,
+          );
+        }
         claim(dropEntry, "merge.drop");
         removals.add(dropEntry.lineNumber);
         mergeAndRetireCount += 1;
@@ -641,6 +683,27 @@ export function applyMemoryLineOps(
       continue;
     }
     if (op === "retire") {
+      const overlap = overlappingKeepDropRef(record.keep, record.drop);
+      const hasMergeFields =
+        isNonNullField(record.keep) ||
+        hasPopulatedDropList(record.drop) ||
+        isNonNullField(record.merged_text);
+      if (overlap) {
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire op (${overlap}): "retire" placed ref ${overlap} in both keep and drop with merge-only fields — set keep=null, drop=null, merged_text=null, month_key=null on "retire" (only target + reason), or use op="merge" with distinct keep and drop refs to deduplicate lines`,
+        );
+      }
+      if (hasMergeFields) {
+        const refHint =
+          typeof record.target === "string"
+            ? ` (${normalizeLineRefToken(record.target)})`
+            : typeof record.keep === "string"
+              ? ` (${normalizeLineRefToken(record.keep)})`
+              : "";
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid retire op${refHint}: "retire" must not set keep, drop, or merged_text (set them to null; use op="merge" to deduplicate lines or op="retire" with only target + reason)`,
+        );
+      }
       const targetEntry = resolveLineRef(
         annotated,
         record.target,
@@ -663,6 +726,19 @@ export function applyMemoryLineOps(
       continue;
     }
     if (op === "demote") {
+      const hasMergeFields =
+        isNonNullField(record.keep) ||
+        hasPopulatedDropList(record.drop) ||
+        isNonNullField(record.merged_text);
+      if (hasMergeFields) {
+        const refHint =
+          typeof record.target === "string"
+            ? ` (${normalizeLineRefToken(record.target)})`
+            : "";
+        throw new InvalidMemoryOutputError(
+          `ops[${opIndex}]: Invalid demote op${refHint}: "demote" must not set keep, drop, or merged_text (set them to null; provide only target and optional month_key)`,
+        );
+      }
       const targetEntry = resolveLineRef(
         annotated,
         record.target,
@@ -680,7 +756,7 @@ export function applyMemoryLineOps(
               ? record.month_key
               : typeof record.month_key;
           throw new InvalidMemoryOutputError(
-            `Invalid demote month_key: ${detail}`,
+            `ops[${opIndex}]: Invalid demote month_key: ${detail} — use "YYYY-MM" or null`,
           );
         }
         monthKey = record.month_key.trim();
@@ -707,7 +783,9 @@ export function applyMemoryLineOps(
       });
       continue;
     }
-    throw new InvalidMemoryOutputError(`Unknown memory line op: ${String(op)}`);
+    throw new InvalidMemoryOutputError(
+      `ops[${opIndex}]: Unknown memory line op: ${String(op)}`,
+    );
   }
 
   // Enforce the <= 25% merge+retire cap per pass (demote is uncapped).
@@ -716,8 +794,11 @@ export function applyMemoryLineOps(
     (annotated.totalDurableLines === 0 ||
       mergeAndRetireCount / annotated.totalDurableLines > maxRatio + 1e-9)
   ) {
+    const maxAllowed = Math.floor(
+      annotated.totalDurableLines * maxRatio + 1e-9,
+    );
     throw new InvalidMemoryOutputError(
-      `Ops-diff merge+retire removed ${mergeAndRetireCount} of ${annotated.totalDurableLines} lines, exceeding the ${Math.round(maxRatio * 100)}% per-pass cap`,
+      `Ops-diff merge+retire removed ${mergeAndRetireCount} of ${annotated.totalDurableLines} lines, exceeding the ${Math.round(maxRatio * 100)}% per-pass cap (max ${maxAllowed} lines) — reduce merge+retire removals to <= ${maxAllowed} or use op="demote" for historical details`,
     );
   }
 
@@ -736,5 +817,245 @@ export function applyMemoryLineOps(
     authorizedRemovedSectionLines,
     mergeAndRetireCount,
     demoteCount,
+  };
+}
+
+export interface PurifyExtractedMemoryOptions {
+  readonly existingWaiting?: string;
+  readonly maxRawMemoryBytes?: number;
+  readonly maxSessionSummaryBytes?: number;
+}
+
+export interface PurifyExtractedMemoryResult {
+  readonly sessionSummary: string;
+  readonly rawMemory: string;
+  readonly rawBeforeBytes: number;
+  readonly rawAfterBytes: number;
+  readonly summaryBeforeBytes: number;
+  readonly summaryAfterBytes: number;
+  readonly dedupedLines: number;
+  readonly droppedEphemeralLines: number;
+  readonly cappedToBudget: boolean;
+}
+
+function utf8Length(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+
+function clipTextToUtf8Budget(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Length(value) <= maxBytes) return value;
+  const suffix = "…";
+  const suffixBytes = utf8Length(suffix);
+  if (maxBytes <= suffixBytes) return "";
+  const budget = maxBytes - suffixBytes;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (utf8Length(value.slice(0, mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  let end = low;
+  if (end > 0) {
+    const lastCode = value.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  }
+  return `${value.slice(0, end).trimEnd()}${suffix}`;
+}
+
+function compactRawMemoryToBudget(rawMemory: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8Length(rawMemory) <= maxBytes) return rawMemory;
+
+  // Group into atomic blocks (fenced blocks stay whole; headings attach to
+  // non-empty content lines) so we never split a code fence or orphan a heading.
+  const lines = rawMemory.split("\n");
+  interface Block {
+    readonly index: number;
+    readonly text: string;
+    readonly bytes: number;
+    readonly priority: number;
+  }
+  const blocks: Block[] = [];
+  let fence: string | undefined;
+  let fencedLines: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const state = nextFenceState(line, fence);
+    if (fence !== undefined || state.isFenceLine) {
+      fencedLines.push(line);
+      fence = state.fence;
+      if (fence === undefined) {
+        const text = fencedLines.join("\n");
+        blocks.push({
+          index: blocks.length,
+          text,
+          bytes: utf8Length(text),
+          priority: 0,
+        });
+        fencedLines = [];
+      }
+      continue;
+    }
+    if (!line.trim()) continue;
+    const isRule = SALVAGE_EXEMPTION_PATTERN.test(line);
+    const isHeading = HEADING.test(line) || DOC_TITLE.test(line);
+    blocks.push({
+      index: blocks.length,
+      text: line,
+      bytes: utf8Length(line),
+      priority: isRule ? 2 : isHeading ? 1 : 0,
+    });
+  }
+  if (fencedLines.length > 0) {
+    const text = fencedLines.join("\n");
+    blocks.push({
+      index: blocks.length,
+      text,
+      bytes: utf8Length(text),
+      priority: 0,
+    });
+  }
+
+  const chosen = new Set<number>();
+  let usedBytes = 0;
+  // Pass 1: retain high-signal rule/preference/policy lines first.
+  for (const block of blocks) {
+    if (block.priority < 2) continue;
+    const extra = chosen.size === 0 ? block.bytes : block.bytes + 1;
+    if (usedBytes + extra <= maxBytes) {
+      chosen.add(block.index);
+      usedBytes += extra;
+    }
+  }
+  // Pass 2: fill remaining budget in document order.
+  for (const block of blocks) {
+    if (chosen.has(block.index)) continue;
+    const extra = chosen.size === 0 ? block.bytes : block.bytes + 1;
+    if (usedBytes + extra <= maxBytes) {
+      chosen.add(block.index);
+      usedBytes += extra;
+    }
+  }
+
+  if (chosen.size === 0) {
+    return clipTextToUtf8Budget(rawMemory, maxBytes);
+  }
+  return blocks
+    .filter((block) => chosen.has(block.index))
+    .map((block) => block.text)
+    .join("\n");
+}
+
+/**
+ * Purifies `agent_memory:extract` output before persistence:
+ * 1. Removes exact duplicate durable lines within `rawMemory` and already
+ *    waiting in `existingWaiting` (preserving fenced code blocks intact).
+ * 2. Strips pure ephemeral work-state lines (>= 2 structural ephemeral markers
+ *    with no durable policy/preference exemption term).
+ * 3. When constrained budgets are given, compacts oversized summaries and raw
+ *    memories cleanly at line boundaries while prioritizing standing rules.
+ */
+export function purifyExtractedMemory(
+  sessionSummary: string,
+  rawMemory: string,
+  options: PurifyExtractedMemoryOptions = {},
+): PurifyExtractedMemoryResult {
+  const summaryBeforeBytes = utf8Length(sessionSummary);
+  const rawBeforeBytes = utf8Length(rawMemory);
+
+  const seenLines = new Set<string>();
+  if (options.existingWaiting) {
+    let fence: string | undefined;
+    for (const line of options.existingWaiting.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) continue;
+      if (isDurableLine(line, false)) {
+        seenLines.add(normalizeMemoryLine(line));
+      }
+    }
+  }
+
+  let dedupedLines = 0;
+  let droppedEphemeralLines = 0;
+  let nextRaw = rawMemory;
+  if (rawMemory.trim()) {
+    const kept: string[] = [];
+    let fence: string | undefined;
+    for (const line of rawMemory.split("\n")) {
+      const state = nextFenceState(line, fence);
+      fence = state.fence;
+      if (state.isFenceLine || fence !== undefined) {
+        kept.push(line);
+        continue;
+      }
+      if (isDurableLine(line, false)) {
+        const normalized = normalizeMemoryLine(line);
+        if (seenLines.has(normalized)) {
+          dedupedLines += 1;
+          continue;
+        }
+        if (isEphemeralStatusLine(line)) {
+          droppedEphemeralLines += 1;
+          continue;
+        }
+        seenLines.add(normalized);
+      }
+      kept.push(line);
+    }
+    if (dedupedLines > 0 || droppedEphemeralLines > 0) {
+      nextRaw = kept
+        .join("\n")
+        .replace(/\n{3,}/gu, "\n\n")
+        .trim();
+      // If only empty headings remained after stripping all bullets under them,
+      // drop orphan headings so empty boilerplate does not accumulate.
+      const nonEmptyLines = nextRaw
+        .split("\n")
+        .filter((line) => line.trim().length > 0);
+      if (
+        nonEmptyLines.length > 0 &&
+        nonEmptyLines.every(
+          (line) => HEADING.test(line) || DOC_TITLE.test(line),
+        )
+      ) {
+        nextRaw = "";
+      }
+    }
+  }
+
+  let cappedToBudget = false;
+  if (
+    options.maxRawMemoryBytes !== undefined &&
+    utf8Length(nextRaw) > options.maxRawMemoryBytes
+  ) {
+    nextRaw = compactRawMemoryToBudget(nextRaw, options.maxRawMemoryBytes);
+    cappedToBudget = true;
+  }
+
+  let nextSummary = sessionSummary;
+  if (
+    options.maxSessionSummaryBytes !== undefined &&
+    utf8Length(nextSummary) > options.maxSessionSummaryBytes
+  ) {
+    nextSummary = clipTextToUtf8Budget(
+      nextSummary,
+      options.maxSessionSummaryBytes,
+    );
+    cappedToBudget = true;
+  }
+
+  return {
+    sessionSummary: nextSummary,
+    rawMemory: nextRaw,
+    rawBeforeBytes,
+    rawAfterBytes: utf8Length(nextRaw),
+    summaryBeforeBytes,
+    summaryAfterBytes: utf8Length(nextSummary),
+    dedupedLines,
+    droppedEphemeralLines,
+    cappedToBudget,
   };
 }

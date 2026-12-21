@@ -5,16 +5,19 @@ import { promptRoot } from "../../src/memory/paths.js";
 import type { MemoryModelChainRunner } from "../../src/memory/llm.js";
 import {
   extractWindowBatch,
+  FACT_BATCH_RESPONSE_SCHEMA,
   FACT_BATCH_WINDOWS,
   factBatchKey,
   factUserMessage,
   factWindows,
   FACT_WINDOW_CHARS,
   normalizeExtractedFacts,
+  normalizeFactBatchOutput,
 } from "../../src/memory/session-fact-extraction.js";
 import { chunkSource } from "../../src/memory/search/chunks.js";
 import {
   ModelCallError,
+  schemaProblem,
   type ModelChain,
   type ModelChainSpec,
 } from "../../src/runtime-model-call.js";
@@ -463,5 +466,125 @@ describe("Session fact extraction", () => {
         }),
       ),
     ).rejects.toBe(offline);
+  });
+
+  it("locks occurred_start/occurred_end to ISO-8601 or null and normalizes Spark-4B N/A placeholders before schema validation", async () => {
+    const [window] = batchOf("New Agent runs on standard runtime.");
+    const sparkOutput = {
+      windows: [
+        {
+          window_sha256: window!.window.sha256,
+          facts: [
+            {
+              what: 'New Agent runs on standard runtime."}</arg_value></tool_call>{',
+              when: "N/A",
+              where: "N/A",
+              who: "New Agent",
+              why: "N/A",
+              fact_kind: "conversation",
+              occurred_start: "N/A",
+              occurred_end: "N/A",
+              fact_type: "world",
+              entities: ["New Agent"],
+            },
+            {
+              what: "R64 completed full-stack isolated chaos coverage.",
+              when: "2026-12-21",
+              where: "N/A",
+              who: "user",
+              why: "N/A",
+              fact_kind: "event",
+              occurred_start: "2026-12-21T19:59:19+08:00",
+              occurred_end: "n/a",
+              fact_type: "world",
+              entities: ["user", "R64"],
+            },
+            {
+              what: "Undated preference with empty placeholders.",
+              when: null,
+              where: null,
+              who: "user",
+              why: null,
+              fact_kind: "conversation",
+              occurred_start: "",
+              occurred_end: "unknown",
+              fact_type: "world",
+              entities: ["user"],
+            },
+          ],
+        },
+      ],
+    };
+
+    // Raw Spark-4B output with "N/A" violates the strict ISO-8601/null schema.
+    expect(
+      schemaProblem(FACT_BATCH_RESPONSE_SCHEMA, sparkOutput),
+    ).toBeDefined();
+
+    // Pre-schema normalization coerces "N/A"/"n/a"/"unknown"/"" -> null and strips XML tail leaks.
+    const normalized = normalizeFactBatchOutput(sparkOutput);
+    expect(
+      schemaProblem(FACT_BATCH_RESPONSE_SCHEMA, normalized),
+    ).toBeUndefined();
+
+    // Non-placeholder garbage timestamps are still rejected by strict schema validation.
+    const badTimestamp = {
+      windows: [
+        {
+          window_sha256: window!.window.sha256,
+          facts: [
+            {
+              ...fact("Meeting scheduled"),
+              fact_kind: "event",
+              occurred_start: "next Tuesday",
+              occurred_end: null,
+            },
+          ],
+        },
+      ],
+    };
+    expect(
+      schemaProblem(
+        FACT_BATCH_RESPONSE_SCHEMA,
+        normalizeFactBatchOutput(badTimestamp),
+      ),
+    ).toBeDefined();
+
+    // End-to-end through extractWindowBatch applying args.normalize + Ajv schemaProblem.
+    const facts = await extractWindowBatch([window!], owner, (_spec, body) =>
+      body({
+        signal: new AbortController().signal,
+        call: async (args) => {
+          const output = args.normalize
+            ? args.normalize(sparkOutput)
+            : sparkOutput;
+          const schemaErr = schemaProblem(args.outputSchema, output);
+          if (schemaErr) throw new ModelCallError("invalid_output", schemaErr);
+          const problem = await args.validate?.(output);
+          if (problem) throw new ModelCallError("invalid_output", problem);
+          return { output, model: "spark-4b" };
+        },
+        text: unused,
+        workspace: unused,
+      }),
+    );
+
+    const extracted = facts.get(window!.window.sha256)!;
+    expect(extracted).toHaveLength(3);
+    expect(extracted[0]!.what).toBe("New Agent runs on standard runtime.");
+    expect(extracted[0]).not.toHaveProperty("occurred_start");
+    expect(extracted[1]).toMatchObject({
+      occurred_start: "2026-12-21",
+      occurred_end: "2026-12-21",
+    });
+
+    // Prompt explicitly forbids N/A in occurred_start/end and excludes greeting chatter.
+    const prompt = await fs.readFile(
+      path.join(promptRoot, "facts", "fact-extraction.md"),
+      "utf8",
+    );
+    expect(prompt).toContain('NEVER put `"N/A"`');
+    expect(prompt).toContain('return `"facts": []`');
+    expect(prompt).toContain("User greeted the new Agent");
   });
 });
