@@ -238,6 +238,13 @@ const resizeSchema = z
   })
   .strict();
 
+const interactionStateReplySchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(128),
+    state: interactionStateSchema,
+  })
+  .strict();
+
 const externalUrlSchema = z.string().trim().min(1).max(2_048);
 
 export interface PointChatDesktopHost {
@@ -282,11 +289,19 @@ export interface PointChatWindowIpcHost {
   }): Promise<void>;
   setPinned(pinned: boolean): Promise<void>;
   setInteractionState(state: PointChatCardInteractionState): void;
+  resolveInteractionStateQuery?(
+    requestId: string,
+    state: PointChatCardInteractionState,
+  ): void;
   submit(input: {
     prompt: string;
     targetAgentActorId?: string;
     reasoningEffort?: PointChatReasoningEffort;
-  }): Promise<{ readonly ok: boolean; readonly error?: string }>;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
   runLocalAction(input: {
     kind: "local_copy" | "local_note";
   }): Promise<PointChatLocalActionResult>;
@@ -556,7 +571,7 @@ export function registerPointChatWindowIpc(
     POINT_CHAT_IPC.cardTranscribeWav,
     (event, rawInput: unknown) => {
       requireCard(event);
-      const parsed = transcribeWavSchema.safeParse(rawInput);
+      const parsed = safeParsePayload(transcribeWavSchema, rawInput);
       if (!parsed.success) {
         return { ok: false as const, error: "Invalid audio payload." };
       }
@@ -581,6 +596,18 @@ export function registerPointChatWindowIpc(
     if (!parsed.success) return;
     host.setInteractionState(parsed.data);
   };
+  const onCardInteractionStateReply = (
+    event: IpcMainEvent,
+    rawReply: unknown,
+  ): void => {
+    if (!host.isCardSender(event)) return;
+    const parsed = safeParsePayload(interactionStateReplySchema, rawReply);
+    if (!parsed.success) return;
+    host.resolveInteractionStateQuery?.(
+      parsed.data.requestId,
+      parsed.data.state,
+    );
+  };
   const onCardResize = (event: IpcMainEvent, rawSize: unknown): void => {
     if (!host.isCardSender(event)) return;
     const parsed = safeParsePayload(resizeSchema, rawSize);
@@ -595,6 +622,10 @@ export function registerPointChatWindowIpc(
   ipcMain.on(POINT_CHAT_IPC.cardSignIn, onCardSignIn);
   ipcMain.on(POINT_CHAT_IPC.cardOpenSettings, onCardOpenSettings);
   ipcMain.on(POINT_CHAT_IPC.cardSetInteractionState, onCardInteractionState);
+  ipcMain.on(
+    POINT_CHAT_IPC.cardInteractionStateReply,
+    onCardInteractionStateReply,
+  );
   ipcMain.on(POINT_CHAT_IPC.cardResize, onCardResize);
   ipcMain.on(POINT_CHAT_IPC.cardClose, onCardClose);
 
@@ -624,6 +655,10 @@ export function registerPointChatWindowIpc(
     ipcMain.removeListener(
       POINT_CHAT_IPC.cardSetInteractionState,
       onCardInteractionState,
+    );
+    ipcMain.removeListener(
+      POINT_CHAT_IPC.cardInteractionStateReply,
+      onCardInteractionStateReply,
     );
     ipcMain.removeListener(POINT_CHAT_IPC.cardResize, onCardResize);
     ipcMain.removeListener(POINT_CHAT_IPC.cardClose, onCardClose);

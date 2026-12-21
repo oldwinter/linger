@@ -23,12 +23,19 @@ import {
   type NativeExtractedContext,
   type NativeHoverResult,
   type NativePointRect,
+  type NativeVisibleWindowInfo,
+  type NativeVisibleWindowsResult,
   type NativeWindowCaptureInput,
   type NativeWindowCaptureResult,
   type PointNativeBridge as NativeAxBridge,
 } from "./native-ax.js";
 
-export type { NativeWindowCaptureInput, NativeWindowCaptureResult };
+export type {
+  NativeVisibleWindowInfo,
+  NativeVisibleWindowsResult,
+  NativeWindowCaptureInput,
+  NativeWindowCaptureResult,
+};
 
 export interface NativePointHit {
   readonly found: boolean;
@@ -109,6 +116,10 @@ export interface PointNativeBridge {
     y: number,
     options?: NativePointHitOptions,
   ): Promise<NativePointHit | null>;
+  listVisibleWindows?(
+    bounds: PointChatBounds,
+    options?: NativePointHitOptions,
+  ): Promise<NativeVisibleWindowsResult | null>;
   captureWindow?(
     input: NativeWindowCaptureInput,
   ): Promise<NativeWindowCaptureResult | null>;
@@ -552,6 +563,13 @@ export function adaptNativeAxBridge(
         : await axBridge.hoverAt(req);
       return res ? mapHoverToHit(res) : null;
     },
+    listVisibleWindows: async (bounds, opts) => {
+      if (!axBridge.listVisibleWindows) return null;
+      return axBridge.listVisibleWindows({
+        bounds,
+        excludePids: excludePidsFor(opts),
+      });
+    },
     captureWindow: async (input) => {
       if (!axBridge.captureWindow) return null;
       return axBridge.captureWindow(input);
@@ -573,6 +591,7 @@ export function createNoopPointNativeBridge(): PointNativeBridge {
     adjustScope: async () => null,
     inspect: async () => null,
     windowAt: async () => null,
+    listVisibleWindows: async () => null,
     captureWindow: async () => null,
     dispose: () => undefined,
   };

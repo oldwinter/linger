@@ -634,6 +634,19 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
         scopeDepth: 0,
         maxScopeDepth: 0,
       })),
+      listVisibleWindows: vi.fn(async () => ({
+        complete: true,
+        windows: [
+          {
+            windowId: 8801,
+            pid: 4242,
+            appName: "Safari",
+            bundleId: "com.apple.Safari",
+            bounds: { x: 0, y: 0, width: 1440, height: 900 },
+            isSecure: false,
+          },
+        ],
+      })),
       dispose: vi.fn(),
     };
 

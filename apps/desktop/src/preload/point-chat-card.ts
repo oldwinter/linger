@@ -59,9 +59,26 @@ const api: LingerPointChatCardApi = {
     ipcRenderer.invoke(POINT_CHAT_IPC.cardSetPinned, pinned) as Promise<void>,
   setInteractionState: (state) =>
     ipcRenderer.send(POINT_CHAT_IPC.cardSetInteractionState, state),
+  onQueryInteractionState: (cb) => {
+    const onQuery = (
+      _event: unknown,
+      payload: { readonly requestId?: string } | undefined,
+    ): void => {
+      const requestId = payload?.requestId;
+      if (!requestId) return;
+      ipcRenderer.send(POINT_CHAT_IPC.cardInteractionStateReply, {
+        requestId,
+        state: cb(),
+      });
+    };
+    ipcRenderer.on(POINT_CHAT_IPC.cardQueryInteractionState, onQuery);
+    return () =>
+      ipcRenderer.off(POINT_CHAT_IPC.cardQueryInteractionState, onQuery);
+  },
   submit: (input) =>
     ipcRenderer.invoke(POINT_CHAT_IPC.cardSubmit, input) as Promise<{
       readonly ok: boolean;
+      readonly code?: string;
       readonly error?: string;
     }>,
   runLocalAction: (input) =>

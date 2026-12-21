@@ -539,5 +539,34 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
     });
     fireEvent.keyDown(exclInput, { key: "Enter", keyCode: 229 });
     expect(bridge.updateSettings).not.toHaveBeenCalled();
+
+    // Round 2 P2-10: symbol-only patterns like "**" are rejected
+    fireEvent.change(exclInput, { target: { value: "**" } });
+    fireEvent.click(screen.getByTestId("point-chat-exclusion-add"));
+    expect(
+      screen.getByText(
+        "Enter at least 2 valid characters (bare .app or .exe suffixes are not allowed).",
+      ),
+    ).toBeVisible();
+
+    // Round 2 P2-18: failed exclusion add preserves input text; failed reset keeps confirm bar open
+    bridge.updateSettings.mockRejectedValueOnce(new Error("Disk full"));
+    fireEvent.change(exclInput, { target: { value: "KeepThisApp" } });
+    fireEvent.click(screen.getByTestId("point-chat-exclusion-add"));
+    await waitFor(() =>
+      expect(
+        screen.getByText("Could not update Point & Chat settings."),
+      ).toBeVisible(),
+    );
+    expect(exclInput).toHaveValue("KeepThisApp");
+
+    bridge.updateSettings.mockRejectedValueOnce(new Error("Reset failed"));
+    fireEvent.click(screen.getByTestId("point-chat-reset-actions"));
+    fireEvent.click(screen.getByTestId("point-chat-reset-actions-confirm"));
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("point-chat-reset-actions-confirm"),
+      ).toBeVisible(),
+    );
   });
 });

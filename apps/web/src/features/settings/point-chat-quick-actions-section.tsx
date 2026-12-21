@@ -261,15 +261,17 @@ export function PointChatQuickActionsSection({
     );
   }
 
-  function deleteAction(id: string) {
-    void onUpdateActions(actions.filter((item) => item.id !== id));
+  async function deleteAction(id: string) {
+    const ok = await onUpdateActions(actions.filter((item) => item.id !== id));
+    if (ok === false) return;
     if (editor?.actionId === id) setEditor(null);
   }
 
-  function handleResetDefaults() {
-    void onUpdateActions(
+  async function handleResetDefaults() {
+    const ok = await onUpdateActions(
       DEFAULT_POINT_CHAT_QUICK_ACTIONS.map((item) => ({ ...item })),
     );
+    if (ok === false) return;
     setConfirmingReset(false);
     setEditor(null);
     setValidationError(null);
@@ -285,7 +287,7 @@ export function PointChatQuickActionsSection({
                 data-testid="point-chat-reset-actions-confirm"
                 data-voice-risk="confirm"
                 disabled={saving}
-                onClick={handleResetDefaults}
+                onClick={() => void handleResetDefaults()}
                 size="compact"
                 tone="danger"
               >
@@ -472,7 +474,7 @@ export function PointChatQuickActionsSection({
                     className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-(--app-status-danger-surface) hover:text-app-danger disabled:opacity-35"
                     data-voice-risk="never"
                     disabled={saving}
-                    onClick={() => deleteAction(action.id)}
+                    onClick={() => void deleteAction(action.id)}
                     title={t(m.actionDelete)}
                     type="button"
                   >

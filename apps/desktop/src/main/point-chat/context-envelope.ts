@@ -200,7 +200,9 @@ export function matchCustomPrivacyExclusion(
         candidate === rawPattern ||
         candidate === pattern ||
         (!useExactOnly && candidate.includes(pattern)) ||
-        (bundleId !== "" && bundleId.startsWith(`${pattern}.`)),
+        (!useExactOnly &&
+          bundleId !== "" &&
+          bundleId.startsWith(`${pattern}.`)),
     );
     if (!isHit) continue;
     if (rule.policy === "block_all") return "block_all";

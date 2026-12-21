@@ -80,10 +80,17 @@ export const pointChatMessages = defineMessages("pointChat", {
   localActionPrivacyBlocked:
     "Protected content is blocked by local privacy guardrails.",
   localActionNoCopyable: "No text or screenshot is available to copy.",
+  localActionNoCapture: "Select a target on screen first.",
+  localActionCopyFailed: "Couldn't copy captured content. Try again.",
   localActionNoteUnavailable: "Pocket Notes are currently unavailable.",
   localActionNoteBusy: "Saving to Pocket Note is already in progress.",
+  localActionNoteSaveFailed: "Couldn't save to Pocket Note. Try again.",
+  protectedContentLabel: "Protected content",
+  protectedFieldLabel: "Protected field",
   privacyExclusionBlockedBanner:
     "This app is blocked by your privacy exclusion list. Re-point to another target to continue.",
+  draftTargetAgentUnavailable:
+    "The target Agent for this action is no longer available. Clear the override or choose another Agent.",
   draftOverrideEffortDefault: "Default effort",
   draftOverrideEffortLow: "Low effort",
   draftOverrideEffortMedium: "Medium effort",

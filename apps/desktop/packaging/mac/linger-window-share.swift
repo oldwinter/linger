@@ -3137,6 +3137,71 @@ private func pointWindowFallbackHoverPayload(
     ]
 }
 
+private func pointListVisibleWindows(
+    reqID: Any,
+    bounds: CGRect?,
+    excludePIDs: [Int],
+    state: PointQueryState
+) -> [String: Any] {
+    let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
+    let excludeSet = Set(excludePIDs)
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return ["id": reqID, "ok": true, "complete": false, "windows": []]
+    }
+    var out: [[String: Any]] = []
+    for w in list {
+        if (w[kCGWindowIsOnscreen as String] as? Bool) == false {
+            continue
+        }
+        let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue ?? 0
+        if ownerPID <= 0 || ownerPID == selfPID || excludeSet.contains(ownerPID) {
+            continue
+        }
+        let alpha = sanitizeFiniteDouble((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0, fallback: 1.0)
+        if alpha <= 0.01 {
+            continue
+        }
+        let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+        if layer < 0 {
+            continue
+        }
+        let boundsDict = w[kCGWindowBounds as String] as? [String: Any]
+        let wx = sanitizeFiniteDouble((boundsDict?["X"] as? NSNumber)?.doubleValue ?? 0.0)
+        let wy = sanitizeFiniteDouble((boundsDict?["Y"] as? NSNumber)?.doubleValue ?? 0.0)
+        let ww = sanitizeFiniteDouble((boundsDict?["Width"] as? NSNumber)?.doubleValue ?? 0.0)
+        let wh = sanitizeFiniteDouble((boundsDict?["Height"] as? NSNumber)?.doubleValue ?? 0.0)
+        if ww < 4.0 || wh < 4.0 {
+            continue
+        }
+        let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
+        if let filterRect = bounds, !rect.intersects(filterRect) {
+            continue
+        }
+        let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
+        let lowerOwner = ownerName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if pointExcludedWindowOwners.contains(lowerOwner) {
+            continue
+        }
+        let meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
+        let lowerBundle = meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if pointIsExcludedBundleID(lowerBundle) {
+            continue
+        }
+        let windowID = (w[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0
+        let windowTitle = (w[kCGWindowName as String] as? String) ?? ""
+        out.append([
+            "window_id": windowID,
+            "pid": ownerPID,
+            "app_name": meta.appName,
+            "bundle_id": meta.bundleID,
+            "app_path": meta.appPath,
+            "window_title": windowTitle,
+            "bounds": pointRectDict(rect),
+        ])
+    }
+    return ["id": reqID, "ok": true, "complete": true, "windows": out]
+}
+
 private func pointWindowAt(
     reqID: Any,
     x: Double,
@@ -3657,6 +3722,21 @@ private func runMacCGQueryDaemon(
             case "point_end_session":
                 pointState.endSession()
                 emitMacCGQueryJSON(["id": reqID, "ok": true])
+            case "point_list_windows":
+                let excludePIDs = (object["exclude_pids"] as? [NSNumber])?.map(\.intValue) ?? []
+                var filterBounds: CGRect? = nil
+                if let b = object["bounds"] as? [String: Any] {
+                    let bx = (b["x"] as? NSNumber)?.doubleValue ?? Double.nan
+                    let by = (b["y"] as? NSNumber)?.doubleValue ?? Double.nan
+                    let bw = (b["width"] as? NSNumber)?.doubleValue ?? Double.nan
+                    let bh = (b["height"] as? NSNumber)?.doubleValue ?? Double.nan
+                    if bx.isFinite, by.isFinite, bw.isFinite, bh.isFinite, bw > 0, bh > 0 {
+                        filterBounds = CGRect(x: bx, y: by, width: bw, height: bh)
+                    }
+                }
+                emitMacCGQueryJSON(
+                    pointListVisibleWindows(reqID: reqID, bounds: filterBounds, excludePIDs: excludePIDs, state: pointState)
+                )
             case "point_window_at":
                 let x = (object["x"] as? NSNumber)?.doubleValue ?? Double.nan
                 let y = (object["y"] as? NSNumber)?.doubleValue ?? Double.nan

@@ -398,7 +398,41 @@ export class PointChatService {
     }
   }
 
-  async resolveParentRoomId(actorId: string): Promise<
+  #resolveExecutionTarget(
+    context: PointChatAgentsContext,
+    requestedActorId: string,
+  ): {
+    readonly resolvedActorId: string;
+    readonly selectedAgent: PointChatAgentOption | undefined;
+  } {
+    if (requestedActorId === "another-me") {
+      if (context.anotherMeActorId) {
+        const resolvedActorId = context.anotherMeActorId;
+        const selectedAgent = context.agents.find(
+          (a) => a.actorId === resolvedActorId,
+        );
+        return { resolvedActorId, selectedAgent };
+      }
+      const selectedAgent =
+        context.agents.find((a) => a.isAnotherMe) ?? context.agents[0];
+      return {
+        resolvedActorId: selectedAgent?.actorId ?? "",
+        selectedAgent,
+      };
+    }
+    const selectedAgent = context.agents.find(
+      (a) => a.actorId === requestedActorId,
+    );
+    return {
+      resolvedActorId: requestedActorId,
+      selectedAgent,
+    };
+  }
+
+  async resolveParentRoomId(
+    actorId: string,
+    preResolvedContext?: PointChatAgentsContext,
+  ): Promise<
     | {
         readonly ok: true;
         readonly roomId: string;
@@ -411,11 +445,8 @@ export class PointChatService {
       return { ok: false, code: authResult.code, error: authResult.message };
     }
     const { auth } = authResult;
-    const context = await this.resolveAgents();
-    const resolvedActorId =
-      actorId === "another-me"
-        ? (context.anotherMeActorId ?? context.agents[0]?.actorId ?? "")
-        : actorId;
+    const context = preResolvedContext ?? (await this.resolveAgents());
+    const { resolvedActorId } = this.#resolveExecutionTarget(context, actorId);
     if (!resolvedActorId) {
       return {
         ok: false,
@@ -539,6 +570,15 @@ export class PointChatService {
     readonly attachment?: PointChatAttachmentPayload;
     readonly title?: string;
     readonly reasoningEffort?: PointChatReasoningEffort;
+    readonly beforeStep?: (
+      step: "create_side_chat" | "upload_attachment" | "post_message",
+    ) =>
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        };
   }): Promise<PointChatStartTurnResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
@@ -556,14 +596,22 @@ export class PointChatService {
         error: agentsContext.error?.message ?? "Sign in to LingerX first.",
       };
     }
-    const selectedAgent =
-      input.actorId === "another-me"
-        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
-          agentsContext.agents[0])
-        : agentsContext.agents.find((a) => a.actorId === input.actorId);
+    const { resolvedActorId, selectedAgent } = this.#resolveExecutionTarget(
+      agentsContext,
+      input.actorId,
+    );
+    if (!resolvedActorId) {
+      return {
+        ok: false,
+        code: "AGENT_UNAVAILABLE",
+        error: "No agent is available for Point & Chat.",
+      };
+    }
     if (
       agentsContext.airgapEnabled &&
-      (!selectedAgent || selectedAgent.blockedByAirgap)
+      (!selectedAgent ||
+        selectedAgent.blockedByAirgap ||
+        !selectedAgent.isLocal)
     ) {
       return {
         ok: false,
@@ -573,7 +621,10 @@ export class PointChatService {
       };
     }
 
-    const parentResult = await this.resolveParentRoomId(input.actorId);
+    const parentResult = await this.resolveParentRoomId(
+      resolvedActorId,
+      agentsContext,
+    );
     if (!parentResult.ok) {
       return { ok: false, code: parentResult.code, error: parentResult.error };
     }
@@ -584,6 +635,10 @@ export class PointChatService {
     const { auth } = authResult;
 
     try {
+      const preCreate = input.beforeStep?.("create_side_chat");
+      if (preCreate && !preCreate.allow) {
+        return { ok: false, code: preCreate.code, error: preCreate.error };
+      }
       // Create an ephemeral standard Side Chat WITHOUT initial_prompt so the
       // screenshot attachment can be uploaded before Turn 1 is posted. Standard
       // Direct Room Side Chats inherit their peer Agent from `parentResult.roomId`
@@ -633,6 +688,17 @@ export class PointChatService {
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
       if (input.attachment && selectedAgent?.supportsVision !== false) {
+        const preUpload = input.beforeStep?.("upload_attachment");
+        if (preUpload && !preUpload.allow) {
+          return {
+            ok: false,
+            sideChatId: created.id,
+            parentRoomId: parentResult.roomId,
+            resolvedActorId: parentResult.resolvedActorId,
+            code: preUpload.code,
+            error: preUpload.error,
+          };
+        }
         const uploaded = await this.uploadAttachment(
           created.id,
           input.attachment,
@@ -646,6 +712,18 @@ export class PointChatService {
             code: uploaded.code,
           });
         }
+      }
+
+      const prePost = input.beforeStep?.("post_message");
+      if (prePost && !prePost.allow) {
+        return {
+          ok: false,
+          sideChatId: created.id,
+          parentRoomId: parentResult.roomId,
+          resolvedActorId: parentResult.resolvedActorId,
+          code: prePost.code,
+          error: prePost.error,
+        };
       }
 
       const finalEnvelope: PointChatEnvelopeV1 = {
@@ -694,6 +772,13 @@ export class PointChatService {
     readonly prompt: string;
     readonly envelope?: PointChatEnvelopeV1;
     readonly attachment?: PointChatAttachmentPayload;
+    readonly beforeStep?: (step: "upload_attachment" | "post_message") =>
+      | { readonly allow: true }
+      | {
+          readonly allow: false;
+          readonly code: string;
+          readonly error: string;
+        };
   }): Promise<PointChatSendFollowUpResult> {
     const trimmedPrompt = input.prompt.trim();
     if (!trimmedPrompt) {
@@ -711,14 +796,15 @@ export class PointChatService {
         error: agentsContext.error?.message ?? "Sign in to LingerX first.",
       };
     }
-    const selectedAgent =
-      input.actorId === "another-me"
-        ? (agentsContext.agents.find((a) => a.isAnotherMe) ??
-          agentsContext.agents[0])
-        : agentsContext.agents.find((a) => a.actorId === input.actorId);
+    const { selectedAgent } = this.#resolveExecutionTarget(
+      agentsContext,
+      input.actorId,
+    );
     if (
       agentsContext.airgapEnabled &&
-      (!selectedAgent || selectedAgent.blockedByAirgap)
+      (!selectedAgent ||
+        selectedAgent.blockedByAirgap ||
+        !selectedAgent.isLocal)
     ) {
       return {
         ok: false,
@@ -736,6 +822,10 @@ export class PointChatService {
       const attachmentUploadIds: string[] = [];
       let screenshotAttached = false;
       if (input.attachment && selectedAgent?.supportsVision !== false) {
+        const preUpload = input.beforeStep?.("upload_attachment");
+        if (preUpload && !preUpload.allow) {
+          return { ok: false, code: preUpload.code, error: preUpload.error };
+        }
         const uploaded = await this.uploadAttachment(
           input.sideChatId,
           input.attachment,
@@ -744,6 +834,10 @@ export class PointChatService {
           attachmentUploadIds.push(uploaded.uploadId);
           screenshotAttached = true;
         }
+      }
+      const prePost = input.beforeStep?.("post_message");
+      if (prePost && !prePost.allow) {
+        return { ok: false, code: prePost.code, error: prePost.error };
       }
       const rawMessage = input.envelope
         ? formatPointChatTurnBody(

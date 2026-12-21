@@ -194,4 +194,62 @@ describe("resolveVerifiedLocalModelMatch (P1-7 Air-Gap BYOK isolation)", () => {
     expect(ollama.isLocal).toBe(true);
     expect(ollama.matchedLocal?.id).toBe("qwen3-8b");
   });
+
+  it("Round 2 P1-7: rejects ollama/lmstudio prefixes on empty or non-matching catalog, unresolved runtime defaults, and stale used_by mismatches", () => {
+    // Empty local catalog: ollama/distant and lmstudio/distant MUST NOT pass as local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "ollama/distant",
+        actorId: "actor-1",
+        localModels: [],
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "lmstudio/distant",
+        actorId: "actor-2",
+        localModels: [],
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Populated catalog without "distant": still rejected
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "ollama/distant",
+        actorId: "actor-1",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + pi-default resolved to BYOK -> MUST be non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "pi-default",
+        resolvedModelId: "localmodels-byok/gpt-5",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + unresolved pi-default -> fail-closed non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "pi-default",
+        runtimeType: "pi",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+
+    // Stale used_by + unrelated bare model -> fail-closed non-local
+    expect(
+      resolveVerifiedLocalModelMatch({
+        modelId: "claude-sonnet-4-5",
+        runtimeType: "claude",
+        actorId: "actor-bound-local",
+        localModels: localCatalog,
+      }),
+    ).toEqual({ isLocal: false, matchedLocal: undefined });
+  });
 });

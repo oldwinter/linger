@@ -1864,7 +1864,7 @@
       let localNoteInFlight = false;
       let draftRevision = 0;
       let draftOverride = null;
-      let draftUndoBackup = null;
+      let draftUndoSnapshot = null;
       let lastPrivacyRulesVersion = 0;
       let audioStream = null;
       let audioCtx = null;
@@ -2099,8 +2099,99 @@
         return list.find((a) => a.isLocal && !a.blockedByAirgap) || null;
       };
 
+      const resolveEffectiveTarget = (overrideTargetId) => {
+        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
+        const rawOverride =
+          overrideTargetId !== undefined
+            ? overrideTargetId
+            : draftOverride?.targetAgentActorId;
+        const targetId =
+          typeof rawOverride === "string" ? rawOverride.trim() : "";
+        if (targetId) {
+          if (targetId === "another-me") {
+            const found = list.find((a) => a.isAnotherMe) || list[0] || null;
+            return {
+              agent: found,
+              actorId: found?.actorId || targetId,
+              missingOverride: list.length > 0 && !found,
+            };
+          }
+          const found = list.find((a) => a.actorId === targetId) || null;
+          return {
+            agent: found,
+            actorId: targetId,
+            missingOverride: list.length > 0 && !found,
+          };
+        }
+        const fallback = selectedAgent();
+        return {
+          agent: fallback,
+          actorId: fallback?.actorId || cardState.selectedAgentActorId || "",
+          missingOverride: false,
+        };
+      };
+
+      const resolveEffectiveSubmitPlan = (options = {}) => {
+        const preserveDraft = Boolean(options.preserveDraft);
+        const overrideTargetId =
+          options.targetAgentActorId !== undefined
+            ? options.targetAgentActorId
+            : preserveDraft
+              ? ""
+              : draftOverride?.targetAgentActorId;
+        const requestedEffort =
+          options.reasoningEffort !== undefined
+            ? options.reasoningEffort
+            : preserveDraft
+              ? undefined
+              : draftOverride?.reasoningEffort;
+        const effectiveEffort = requestedEffort ?? cardState.reasoningEffort;
+        const target = resolveEffectiveTarget(overrideTargetId);
+        const willSwitchAgent = Boolean(
+          cardState.sideChatId &&
+          cardState.sideChatAgentActorId &&
+          target.actorId &&
+          target.actorId !== cardState.sideChatAgentActorId,
+        );
+        const willSwitchEffort = Boolean(
+          cardState.sideChatId &&
+          requestedEffort !== undefined &&
+          cardState.sideChatReasoningEffort &&
+          effectiveEffort !== cardState.sideChatReasoningEffort,
+        );
+        const willStartNewSideChat =
+          !cardState.sideChatId || willSwitchAgent || willSwitchEffort;
+        const willIncludeCapture =
+          willStartNewSideChat || Boolean(cardState.pendingTurnCapture);
+        const blockedByPrivacy = Boolean(
+          cardState.capture?.privacyExclusionPolicy === "block_all" &&
+          willIncludeCapture,
+        );
+        const blockedByAirgap = Boolean(
+          (cardState.airgapEnabled &&
+            (!target.agent ||
+              target.agent.blockedByAirgap ||
+              !target.agent.isLocal)) ||
+          target.agent?.blockedByAirgap,
+        );
+        return {
+          target,
+          requestedEffort,
+          effectiveEffort,
+          willSwitchAgent,
+          willSwitchEffort,
+          willStartNewSideChat,
+          willIncludeCapture,
+          blockedByPrivacy,
+          blockedByAirgap,
+        };
+      };
+
       const privacyDescriptor = () => {
-        const agent = selectedAgent();
+        const { agent, missingOverride } = resolveEffectiveTarget();
+        if (missingOverride) {
+          return { tone: "danger", label: t("draftTargetAgentUnavailable") };
+        }
         if (cardState.airgapEnabled) {
           if (!agent || agent.blockedByAirgap || !agent.isLocal) {
             return { tone: "danger", label: t("privacyBlockedAirgap") };
@@ -2119,38 +2210,62 @@
         return { tone: "warn", label: t("privacyCloud") };
       };
 
-      const effectiveSubmitAgent = () => {
-        const list = Array.isArray(cardState.agents) ? cardState.agents : [];
-        if (draftOverride?.targetAgentActorId) {
-          const overrideId = draftOverride.targetAgentActorId;
-          if (overrideId === "another-me") {
-            return list.find((a) => a.isAnotherMe) || list[0] || null;
-          }
-          return list.find((a) => a.actorId === overrideId) || null;
-        }
-        return selectedAgent();
-      };
-
-      const canSubmitPrompt = () => {
-        const agent = effectiveSubmitAgent();
+      const canSubmitPrompt = (options = {}) => {
         if (submitting || isTranscribing) return false;
         if (cardState.signedIn === false || cardState.connected === false) {
           return false;
         }
-        if (
-          cardState.capture?.privacyExclusionPolicy === "block_all" &&
-          !cardState.sideChatId
-        ) {
-          return false;
-        }
-        if (
-          cardState.airgapEnabled &&
-          (!agent || agent.blockedByAirgap || !agent.isLocal)
-        ) {
-          return false;
-        }
-        if (agent?.blockedByAirgap) return false;
+        const plan = resolveEffectiveSubmitPlan(options);
+        if (plan.target.missingOverride) return false;
+        if (plan.blockedByPrivacy) return false;
+        if (plan.blockedByAirgap) return false;
         return true;
+      };
+
+      const cloneOverride = (ov) =>
+        ov && (ov.targetAgentActorId || ov.reasoningEffort)
+          ? {
+              ...(ov.targetAgentActorId
+                ? { targetAgentActorId: ov.targetAgentActorId }
+                : {}),
+              ...(ov.reasoningEffort
+                ? { reasoningEffort: ov.reasoningEffort }
+                : {}),
+            }
+          : null;
+
+      const mutateDraftText = (nextText, opts = {}) => {
+        const prevText = promptInput.value;
+        const prevOverride = cloneOverride(draftOverride);
+        if (!opts.alreadyAssigned) {
+          promptInput.value = nextText;
+        }
+        draftRevision += 1;
+        if (opts.fromFill) {
+          if (prevText.trim().length > 0 || prevOverride !== null) {
+            draftUndoSnapshot = {
+              text: prevText,
+              override: prevOverride,
+            };
+          } else {
+            draftUndoSnapshot = null;
+          }
+          draftOverride = cloneOverride(opts.nextOverride);
+        } else if (opts.fromUndo) {
+          draftOverride = cloneOverride(opts.nextOverride);
+          draftUndoSnapshot = null;
+        } else if (opts.clearAfterSubmit) {
+          draftOverride = null;
+          draftUndoSnapshot = null;
+        } else {
+          // Any direct user edit (typing, paste, voice transcript) invalidates
+          // the previous fill undo snapshot so clicking Undo can never erase
+          // newly entered text.
+          draftUndoSnapshot = null;
+          if (promptInput.value.trim().length === 0) {
+            draftOverride = null;
+          }
+        }
       };
 
       const showToast = (message) => {
@@ -2638,8 +2753,14 @@
                   : "";
           if (transcript.trim()) {
             const sep = promptInput.value.trim() ? " " : "";
-            promptInput.value = `${promptInput.value}${sep}${transcript.trim()}`;
+            mutateDraftText(`${promptInput.value}${sep}${transcript.trim()}`, {
+              fromUserEdit: true,
+            });
             syncTextareaHeight();
+            renderDraftMetaBar();
+            renderAgentIdentity();
+            renderTopStrip();
+            renderGuardBanner();
             updateSendEnabled();
             promptInput.focus();
           } else if (result && result.ok === false) {
@@ -2663,12 +2784,29 @@
         }
       };
 
+      const localizeProtectedLabel = (rawLabel, capture) => {
+        const label = String(rawLabel || "").trim();
+        if (
+          capture?.privacyExclusionPolicy === "block_all" ||
+          label === "Protected content"
+        ) {
+          return t("protectedContentLabel");
+        }
+        if (capture?.isSecure && (!label || label === "Protected field")) {
+          return t("protectedFieldLabel");
+        }
+        return label;
+      };
+
       // ── Context Inspector & Top Strip ──
       const buildContextSummaryText = (capture) => {
         if (!capture) return t("contextEmptyTarget");
         const app = capture.appName || "";
         const target =
-          capture.label || capture.windowTitle || capture.role || "";
+          localizeProtectedLabel(capture.label, capture) ||
+          capture.windowTitle ||
+          capture.role ||
+          "";
         if (app && target && target !== app) return `${app} · ${target}`;
         return app || target || t("contextEmptyTarget");
       };
@@ -2847,7 +2985,7 @@
         }
         stripContextLabel.textContent = buildContextSummaryText(cap);
 
-        const agent = selectedAgent();
+        const agent = resolveEffectiveTarget().agent;
         const textOnly = agent?.supportsVision === false;
         const isSecure = Boolean(cap?.isSecure);
         const isExclusionBlocked =
@@ -2897,7 +3035,7 @@
 
       const renderGuardBanner = () => {
         guardBanner.textContent = "";
-        const agent = effectiveSubmitAgent();
+        const plan = resolveEffectiveSubmitPlan();
 
         if (cardState.signedIn === false) {
           guardBanner.hidden = false;
@@ -2921,21 +3059,21 @@
           return;
         }
 
-        if (
-          cardState.capture?.privacyExclusionPolicy === "block_all" &&
-          !cardState.sideChatId
-        ) {
+        if (plan.blockedByPrivacy) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
           guardBanner.textContent = t("privacyExclusionBlockedBanner");
           return;
         }
 
-        if (
-          (cardState.airgapEnabled &&
-            (!agent || agent.blockedByAirgap || !agent.isLocal)) ||
-          agent?.blockedByAirgap
-        ) {
+        if (plan.target.missingOverride) {
+          guardBanner.hidden = false;
+          guardBanner.dataset.tone = "danger";
+          guardBanner.textContent = t("draftTargetAgentUnavailable");
+          return;
+        }
+
+        if (plan.blockedByAirgap) {
           guardBanner.hidden = false;
           guardBanner.dataset.tone = "danger";
           const local = availableLocalAgent();
@@ -2953,6 +3091,7 @@
             });
             btn.addEventListener("click", () => {
               draftOverride = null;
+              draftUndoSnapshot = null;
               api()?.selectAgent?.(local.actorId);
             });
             guardBanner.appendChild(btn);
@@ -2960,12 +3099,26 @@
           return;
         }
 
-        const stateErr =
+        const stateErrCode =
+          cardState.error &&
+          typeof cardState.error === "object" &&
+          typeof cardState.error.code === "string"
+            ? cardState.error.code
+            : "";
+        const stateErrMsg =
           typeof cardState.error === "string"
             ? cardState.error
             : cardState.error && typeof cardState.error === "object"
               ? cardState.error.message || cardState.error.code || ""
               : "";
+        const stateErr =
+          stateErrCode || stateErrMsg
+            ? resolveStructuredErrorText(
+                stateErrCode,
+                stateErrMsg,
+                "submitFailed",
+              )
+            : "";
         const errText = localError || stateErr;
         if (errText) {
           guardBanner.hidden = false;
@@ -3095,12 +3248,62 @@
         const code = res?.errorCode;
         if (code === "PRIVACY_BLOCKED") return t("localActionPrivacyBlocked");
         if (code === "NO_COPYABLE_CONTENT") return t("localActionNoCopyable");
+        if (code === "NO_CAPTURE") return t("localActionNoCapture");
+        if (code === "COPY_FAILED") return t("localActionCopyFailed");
         if (code === "NOTE_UNAVAILABLE") return t("localActionNoteUnavailable");
         if (code === "NOTE_IN_FLIGHT") return t("localActionNoteBusy");
+        if (code === "NOTE_SAVE_FAILED") return t("localActionNoteSaveFailed");
         if (typeof res?.error === "string" && res.error.trim()) {
           return res.error.trim();
         }
         return t("localActionFailed");
+      };
+
+      const resolveStructuredErrorText = (
+        code,
+        fallbackMessage,
+        defaultKey,
+      ) => {
+        if (code === "PRIVACY_EXCLUSION_BLOCKED") {
+          return t("privacyExclusionBlockedBanner");
+        }
+        if (code === "AIRGAP_CLOUD_BLOCKED") {
+          return t("airgapBlockedBanner");
+        }
+        if (code === "AGENT_UNAVAILABLE") {
+          return t("draftTargetAgentUnavailable");
+        }
+        if (code === "NO_CAPTURE") {
+          return t("localActionNoCapture");
+        }
+        if (typeof fallbackMessage === "string" && fallbackMessage.trim()) {
+          return fallbackMessage.trim();
+        }
+        return t(defaultKey);
+      };
+
+      const resolveSubmitErrorText = (res) => {
+        const resCode =
+          res && typeof res === "object" && typeof res.code === "string"
+            ? res.code
+            : "";
+        const stateCode =
+          cardState.error &&
+          typeof cardState.error === "object" &&
+          typeof cardState.error.code === "string"
+            ? cardState.error.code
+            : "";
+        const errMsg =
+          typeof res?.error === "string"
+            ? res.error.trim()
+            : res?.error && typeof res.error === "object"
+              ? String(res.error.message || res.error.code || "").trim()
+              : "";
+        return resolveStructuredErrorText(
+          resCode || stateCode,
+          errMsg,
+          "submitFailed",
+        );
       };
 
       const renderDraftMetaBar = () => {
@@ -3109,7 +3312,7 @@
           draftOverride &&
           (draftOverride.targetAgentActorId || draftOverride.reasoningEffort),
         );
-        const hasUndo = draftUndoBackup !== null;
+        const hasUndo = draftUndoSnapshot !== null;
         draftMetaBar.hidden = !hasOverride && !hasUndo;
         if (draftMetaBar.hidden) return;
         draftMetaBar.textContent = "";
@@ -3156,6 +3359,8 @@
           clearBtn.addEventListener("click", () => {
             draftOverride = null;
             renderDraftMetaBar();
+            renderTopStrip();
+            renderAgentIdentity();
             renderGuardBanner();
             updateSendEnabled();
             scheduleResize();
@@ -3171,13 +3376,16 @@
           undoBtn.id = "btn-undo-draft-fill";
           undoBtn.textContent = t("undoDraftFill");
           undoBtn.addEventListener("click", () => {
-            if (draftUndoBackup === null) return;
-            promptInput.value = draftUndoBackup;
-            draftUndoBackup = null;
-            draftOverride = null;
-            draftRevision += 1;
+            if (draftUndoSnapshot === null) return;
+            const snap = draftUndoSnapshot;
+            mutateDraftText(snap.text, {
+              fromUndo: true,
+              nextOverride: snap.override,
+            });
             syncTextareaHeight();
             renderDraftMetaBar();
+            renderTopStrip();
+            renderAgentIdentity();
             renderGuardBanner();
             updateSendEnabled();
             pushInteractionState();
@@ -3270,7 +3478,17 @@
               cardState.connected === false;
           } else {
             chip.disabled =
-              action.submitMode === "fill" ? false : promptDisabled;
+              action.submitMode === "fill"
+                ? false
+                : !canSubmitPrompt({
+                    preserveDraft: true,
+                    ...(action.targetAgentActorId
+                      ? { targetAgentActorId: action.targetAgentActorId }
+                      : {}),
+                    ...(action.reasoningEffort
+                      ? { reasoningEffort: action.reasoningEffort }
+                      : {}),
+                  });
           }
 
           if (isCompact || isLocalTool || action.icon) {
@@ -3298,8 +3516,9 @@
             if (!promptText) return;
             if (action.submitMode === "fill") {
               const existing = promptInput.value;
+              let nextValue = promptText;
+              let nextCursor = null;
               if (existing.trim().length > 0) {
-                draftUndoBackup = existing;
                 const start = promptInput.selectionStart;
                 const end = promptInput.selectionEnd;
                 const hasSelectionRange =
@@ -3307,18 +3526,13 @@
                   typeof start === "number" &&
                   typeof end === "number";
                 if (hasSelectionRange) {
-                  promptInput.value = `${existing.slice(0, start)}${promptText}${existing.slice(end)}`;
-                  const nextCursor = start + promptText.length;
-                  promptInput.setSelectionRange?.(nextCursor, nextCursor);
+                  nextValue = `${existing.slice(0, start)}${promptText}${existing.slice(end)}`;
+                  nextCursor = start + promptText.length;
                 } else {
-                  promptInput.value = `${existing}\n${promptText}`;
+                  nextValue = `${existing}\n${promptText}`;
                 }
-              } else {
-                draftUndoBackup = null;
-                promptInput.value = promptText;
               }
-              draftRevision += 1;
-              draftOverride =
+              const nextOverride =
                 action.targetAgentActorId || action.reasoningEffort
                   ? {
                       ...(action.targetAgentActorId
@@ -3329,8 +3543,17 @@
                         : {}),
                     }
                   : null;
+              mutateDraftText(nextValue, {
+                fromFill: true,
+                nextOverride,
+              });
+              if (nextCursor !== null) {
+                promptInput.setSelectionRange?.(nextCursor, nextCursor);
+              }
               syncTextareaHeight();
               renderDraftMetaBar();
+              renderTopStrip();
+              renderAgentIdentity();
               renderGuardBanner();
               updateSendEnabled();
               pushInteractionState();
@@ -3803,18 +4026,20 @@
         }
       };
 
+      const readCurrentInteractionState = () => ({
+        hasDraft: promptInput.value.trim().length > 0,
+        popoverOpen: Boolean(
+          inspectorOpen || agentPopoverOpen || morePopoverOpen,
+        ),
+        recording: Boolean(isRecording || isStartingVoice || isTranscribing),
+        hovered: isHovered,
+        focused: isWindowFocused,
+      });
+
       const pushInteractionState = () => {
         const fn = api()?.setInteractionState;
         if (typeof fn !== "function") return;
-        const state = {
-          hasDraft: promptInput.value.trim().length > 0,
-          popoverOpen: Boolean(
-            inspectorOpen || agentPopoverOpen || morePopoverOpen,
-          ),
-          recording: Boolean(isRecording || isStartingVoice || isTranscribing),
-          hovered: isHovered,
-          focused: isWindowFocused,
-        };
+        const state = readCurrentInteractionState();
         const key = `${state.hasDraft ? 1 : 0}${state.popoverOpen ? 1 : 0}${state.recording ? 1 : 0}${state.hovered ? 1 : 0}${state.focused ? 1 : 0}`;
         if (key === lastInteractionKey) return;
         lastInteractionKey = key;
@@ -3946,9 +4171,10 @@
 
       const submitPromptText = async (rawText, options = {}) => {
         const prompt = String(rawText || "").trim();
-        if (!prompt || !canSubmitPrompt()) return;
+        if (!prompt || !canSubmitPrompt(options)) return;
         const preserveDraft = Boolean(options.preserveDraft);
         const sentRevision = draftRevision;
+        const sentInputValue = promptInput.value;
         const effectiveTargetAgent =
           options.targetAgentActorId ??
           (!preserveDraft ? draftOverride?.targetAgentActorId : undefined);
@@ -3971,19 +4197,13 @@
           };
           const result = await api()?.submit?.(payload);
           if (result && result.ok === false) {
-            const errMsg =
-              typeof result.error === "string"
-                ? result.error.trim()
-                : result.error && typeof result.error === "object"
-                  ? String(
-                      result.error.message || result.error.code || "",
-                    ).trim()
-                  : "";
-            localError = errMsg || t("submitFailed");
-          } else if (!preserveDraft && draftRevision === sentRevision) {
-            promptInput.value = "";
-            draftOverride = null;
-            draftUndoBackup = null;
+            localError = resolveSubmitErrorText(result);
+          } else if (
+            !preserveDraft &&
+            draftRevision === sentRevision &&
+            promptInput.value === sentInputValue
+          ) {
+            mutateDraftText("", { clearAfterSubmit: true });
             syncTextareaHeight();
           }
         } catch {
@@ -4147,13 +4367,14 @@
       });
 
       promptInput.addEventListener("input", () => {
-        draftRevision += 1;
-        if (promptInput.value.trim().length === 0) {
-          draftOverride = null;
-          draftUndoBackup = null;
-          renderDraftMetaBar();
-          renderGuardBanner();
-        }
+        mutateDraftText(promptInput.value, {
+          fromUserEdit: true,
+          alreadyAssigned: true,
+        });
+        renderDraftMetaBar();
+        renderTopStrip();
+        renderAgentIdentity();
+        renderGuardBanner();
         syncTextareaHeight();
         updateSendEnabled();
         pushInteractionState();
@@ -4292,9 +4513,15 @@
           cardState.stage !== prevStage ||
           cardState.sideChatId !== prevSideChatId ||
           nextCaptureId !== prevCaptureId;
-        if (sessionChanged && nextCaptureId !== prevCaptureId) {
+        if (cardState.stage === "idle") {
+          mutateDraftText("", { clearAfterSubmit: true });
+        } else if (
+          sessionChanged &&
+          nextCaptureId !== prevCaptureId &&
+          promptInput.value.trim().length === 0
+        ) {
           draftOverride = null;
-          draftUndoBackup = null;
+          draftUndoSnapshot = null;
         }
         if (
           sessionChanged ||
@@ -4340,6 +4567,7 @@
 
       api()?.onState?.(applyState);
       api()?.onLanguageChanged?.(applyLanguagePayload);
+      api()?.onQueryInteractionState?.(readCurrentInteractionState);
       applySurfaceAndTheme();
       renderAll();
       void api()

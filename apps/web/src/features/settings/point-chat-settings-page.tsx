@@ -7,7 +7,10 @@ import {
   Shield01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { resolveVerifiedLocalModelMatch } from "@linger/service-kit/local-pi-model";
+import {
+  findRuntimeModelMatch,
+  resolveVerifiedLocalModelMatch,
+} from "@linger/service-kit/local-pi-model";
 import { useCallback, useEffect, useState } from "react";
 import { Link, useInRouterContext, useParams } from "react-router";
 
@@ -146,12 +149,15 @@ function EnrichedTenantAgentsLoader({
           }
         }
 
-        const localModels: {
-          readonly id: string;
-          readonly name: string;
-          readonly vision: boolean;
-          readonly usedByAgentIds: readonly string[];
-        }[] = [];
+        const modelsByComputer = new Map<
+          string,
+          {
+            readonly id: string;
+            readonly name: string;
+            readonly vision: boolean;
+            readonly usedByAgentIds: readonly string[];
+          }[]
+        >();
 
         await Promise.all(
           [...computerIds].map(async (computerId) => {
@@ -164,9 +170,15 @@ function EnrichedTenantAgentsLoader({
                   },
                 ),
               );
+              const list: {
+                readonly id: string;
+                readonly name: string;
+                readonly vision: boolean;
+                readonly usedByAgentIds: readonly string[];
+              }[] = [];
               for (const entry of view.models ?? []) {
                 if (!entry.model?.id) continue;
-                localModels.push({
+                list.push({
                   id: entry.model.id,
                   name: entry.model.name || entry.model.id,
                   vision: Boolean(entry.model.vision),
@@ -175,6 +187,7 @@ function EnrichedTenantAgentsLoader({
                     .filter((id): id is string => Boolean(id)),
                 });
               }
+              modelsByComputer.set(computerId, list);
             } catch {
               // Optional local model catalog enrichment.
             }
@@ -185,18 +198,59 @@ function EnrichedTenantAgentsLoader({
         const mapped: PointChatAgentOption[] = rawAgents
           .map((item) => {
             const modelId = item.runtime?.model?.trim() || undefined;
+            const computerId = item.runtime?.placement?.computer_id;
+            const runtimeType = item.runtime?.placement?.runtime_type;
+            const matchedComputer = computerId
+              ? computers.find((c) => c.computer_id === computerId)
+              : computers.length === 1
+                ? computers[0]
+                : undefined;
+            const matchedRuntime = runtimeType
+              ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
+              : undefined;
+            const matchedRuntimeModel =
+              modelId && runtimeType
+                ? findRuntimeModelMatch(
+                    matchedRuntime?.models,
+                    runtimeType,
+                    modelId,
+                  )
+                : undefined;
+            let computerLocalModels: readonly {
+              readonly id: string;
+              readonly name: string;
+              readonly vision: boolean;
+              readonly usedByAgentIds: readonly string[];
+            }[] = [];
+            if (computerId) {
+              computerLocalModels = modelsByComputer.get(computerId) ?? [];
+            } else if (computers.length === 1 && computers[0]?.computer_id) {
+              computerLocalModels =
+                modelsByComputer.get(computers[0].computer_id) ?? [];
+            } else if (computers.length === 0 && modelsByComputer.size === 1) {
+              computerLocalModels = [...modelsByComputer.values()][0] ?? [];
+            }
             const resolvedLocal = resolveVerifiedLocalModelMatch({
               modelId,
+              ...(matchedRuntimeModel?.id
+                ? { resolvedModelId: matchedRuntimeModel.id }
+                : {}),
+              ...(runtimeType ? { runtimeType } : {}),
               actorId: item.actor.id,
               agentManagementId: item.agent_management_id,
-              localModels,
+              localModels: computerLocalModels,
             });
             const matchedLocal = resolvedLocal.matchedLocal;
             const looksLocal = resolvedLocal.isLocal;
             const supportsVision: boolean | "unknown" = matchedLocal
               ? matchedLocal.vision
               : "unknown";
-            const modelLabel = matchedLocal?.name || modelId || undefined;
+            const modelLabel =
+              matchedLocal?.name ||
+              matchedRuntimeModel?.label ||
+              matchedRuntimeModel?.id ||
+              modelId ||
+              undefined;
             return {
               actorId: item.actor.id,
               displayName: item.actor.display_name,
@@ -1105,9 +1159,7 @@ export function PointChatSettingsPage({
       <PointChatPrivacySection
         airgapEnabled={airgapEnabled}
         exclusions={normalized.privacyExclusions}
-        onUpdateExclusions={(next) =>
-          void applyPatch({ privacyExclusions: next })
-        }
+        onUpdateExclusions={(next) => applyPatch({ privacyExclusions: next })}
         privacyAirlockHref={
           inRouter ? `${settingsBasePath}/privacy-router` : undefined
         }

@@ -792,4 +792,175 @@ describe("PointChatService", () => {
     expect(snap?.activeRun).toBeNull();
     expect(snap?.error).toBeNull();
   });
+
+  it("Round 2 P1-7 + P1-4: blocks another-me when absent from /agents under Air-Gap, rejects pi-default resolving to BYOK, and honors beforeStep abort mid-submit", async () => {
+    const postUrls: string[] = [];
+    let airgap = true;
+
+    const fetcher = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = init?.method ?? "GET";
+        if (method === "POST") postUrls.push(url);
+
+        if (url.endsWith("/another-me")) {
+          // another-me points to actor_missing_am (NOT in /agents!)
+          return jsonResponse({
+            agent_actor_id: "actor_missing_am",
+            room_id: "room_missing_am",
+          });
+        }
+        if (url.endsWith("/agents")) {
+          return jsonResponse({
+            items: [
+              {
+                actor: {
+                  id: "actor_local_only",
+                  display_name: "Local Only",
+                  kind: "agent",
+                },
+                agent_management_id: "mgmt_local",
+                runtime: {
+                  model: "localmodels-lib-qwen/qwen3-8b",
+                  placement: {
+                    type: "local",
+                    computer_id: "comp_1",
+                    runtime_type: "pi",
+                  },
+                },
+              },
+              {
+                actor: {
+                  id: "actor_pi_byok",
+                  display_name: "Pi Default BYOK",
+                  kind: "agent",
+                },
+                agent_management_id: "mgmt_pi_byok",
+                runtime: {
+                  model: "pi-default",
+                  placement: {
+                    type: "local",
+                    computer_id: "comp_1",
+                    runtime_type: "pi",
+                  },
+                },
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers")) {
+          return jsonResponse({
+            items: [
+              {
+                computer_id: "comp_1",
+                display_name: "Mac",
+                status: "online",
+                runtimes: [
+                  {
+                    type: "pi",
+                    status: "ready",
+                    models: [
+                      { id: "localmodels-byok/gpt-5", is_default: true },
+                      {
+                        id: "localmodels-lib-qwen/qwen3-8b",
+                        is_default: false,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/local-computers/comp_1/local-models")) {
+          return jsonResponse({
+            available: true,
+            models: [
+              {
+                model: { id: "qwen3-8b", name: "Qwen3 8B", vision: true },
+                // Stale used_by still includes actor_pi_byok
+                used_by: [{ agent_id: "actor_pi_byok", name: "Pi Default" }],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/direct-rooms")) {
+          return jsonResponse({ id: "room_direct_local" });
+        }
+        if (url.endsWith("/side-chats")) {
+          return jsonResponse({ id: "sc_abort_test" }, 201);
+        }
+        if (url.endsWith("/message-attachment-uploads")) {
+          return jsonResponse({ id: "upl_1" }, 201);
+        }
+        if (url.endsWith("/messages")) {
+          return jsonResponse({ id: "msg_1" }, 201);
+        }
+        return jsonResponse({}, 404);
+      },
+    ) as unknown as typeof fetch;
+
+    const service = new PointChatService({
+      resolveConfig: () => ({
+        serverUrl: "http://127.0.0.1:4100",
+        tenantId: "t_1",
+      }),
+      sessionCookie: async () => "teamhub_session=tok",
+      isAirgapEnabled: () => airgap,
+      fetcher,
+    });
+
+    // 1. another-me is absent from /agents -> MUST NOT pass Air-Gap using agents[0]
+    const amRes = await service.startSideChatTurn({
+      actorId: "another-me",
+      prompt: "Hello",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(amRes.ok).toBe(false);
+    expect(amRes.code).toBe("AIRGAP_CLOUD_BLOCKED");
+    expect(postUrls).toEqual([]);
+
+    // 2. actor_pi_byok has pi-default resolving to localmodels-byok/gpt-5 despite stale used_by -> BLOCKED
+    const byokRes = await service.startSideChatTurn({
+      actorId: "actor_pi_byok",
+      prompt: "Hello",
+      envelope: SAMPLE_ENVELOPE,
+    });
+    expect(byokRes.ok).toBe(false);
+    expect(byokRes.code).toBe("AIRGAP_CLOUD_BLOCKED");
+    expect(postUrls).toEqual([]);
+
+    // 3. P1-4: beforeStep returning allow:false after create_side_chat prevents attachment upload AND message POST
+    airgap = false;
+    service.invalidateCache();
+    const aborted = await service.startSideChatTurn({
+      actorId: "actor_local_only",
+      prompt: "Send it",
+      envelope: SAMPLE_ENVELOPE,
+      attachment: {
+        bytes: new Uint8Array([137, 80, 78, 71]),
+        filename: "cap.png",
+        mediaType: "image/png",
+      },
+      beforeStep: (step) =>
+        step === "upload_attachment"
+          ? {
+              allow: false,
+              code: "PRIVACY_EXCLUSION_BLOCKED",
+              error: "Blocked mid-flight",
+            }
+          : { allow: true },
+    });
+    expect(aborted.ok).toBe(false);
+    expect(aborted.code).toBe("PRIVACY_EXCLUSION_BLOCKED");
+    expect(
+      postUrls.some((u) => u.endsWith("/message-attachment-uploads")),
+    ).toBe(false);
+    expect(postUrls.some((u) => u.endsWith("/messages"))).toBe(false);
+  });
 });

@@ -398,8 +398,8 @@ export function normalizeAndValidateExclusionPattern(raw: string):
   const rawNormalized = trimmed.toLowerCase();
   const normalized = rawNormalized.replace(/\.(?:app|exe)$/u, "").trim();
   if (!normalized) return { ok: false, reason: "empty" };
-  const stripped = normalized.replace(/[\s._-]+/gu, "");
-  if (Array.from(stripped).length < 2) {
+  const meaningful = normalized.replace(/[^\p{L}\p{N}]+/gu, "");
+  if (Array.from(meaningful).length < 2) {
     return { ok: false, reason: "too_short" };
   }
   return { ok: true, rawNormalized, normalized };

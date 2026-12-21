@@ -536,6 +536,19 @@ describe("Point & Chat full wired integration round-trip", () => {
         truncated: false,
       };
     });
+    const listVisibleWindows = vi.fn(async () => ({
+      complete: true,
+      windows: [
+        {
+          windowId: 4242,
+          pid: 4242,
+          appName: "VS Code",
+          bundleId: "com.microsoft.VSCode",
+          bounds: { x: 0, y: 0, width: 1440, height: 900 },
+          isSecure: false,
+        },
+      ],
+    }));
     const dispose = vi.fn();
 
     const nativeBridge = adaptNativeAxBridge({
@@ -543,6 +556,7 @@ describe("Point & Chat full wired integration round-trip", () => {
       hoverAt,
       adjustDepth,
       extractContext,
+      listVisibleWindows,
       dispose,
     });
 

@@ -201,9 +201,10 @@ export function normalizeAndValidatePointChatExclusionPattern(raw: string):
   const rawNormalized = trimmed.toLowerCase();
   const normalized = rawNormalized.replace(/\.(?:app|exe)$/u, "").trim();
   if (!normalized) return { ok: false, reason: "empty" };
-  // Reject bare punctuation or single-character tokens that would over-match apps.
-  const stripped = normalized.replace(/[\s._-]+/gu, "");
-  if (Array.from(stripped).length < 2) {
+  // Reject bare punctuation, symbol-only patterns (`**`, `!!`), or
+  // single-character tokens that would over-match apps.
+  const meaningful = normalized.replace(/[^\p{L}\p{N}]+/gu, "");
+  if (Array.from(meaningful).length < 2) {
     return { ok: false, reason: "too_short" };
   }
   return { ok: true, rawNormalized, normalized };
@@ -583,6 +584,9 @@ export interface PointChatCardState {
   readonly agents: readonly PointChatAgentOption[];
   readonly selectedAgentActorId: string;
   readonly sideChatId: string | null;
+  readonly sideChatAgentActorId?: string | null;
+  readonly sideChatReasoningEffort?: PointChatReasoningEffort | null;
+  readonly pendingTurnCapture?: boolean;
   readonly messages: readonly PointChatTurnMessage[];
   readonly activeRun: {
     readonly runId: string;
@@ -672,11 +676,16 @@ export interface LingerPointChatCardApi {
   }): Promise<void>;
   setPinned(pinned: boolean): Promise<void>;
   setInteractionState(state: PointChatCardInteractionState): void;
+  onQueryInteractionState?(cb: () => PointChatCardInteractionState): () => void;
   submit(input: {
     prompt: string;
     targetAgentActorId?: string;
     reasoningEffort?: PointChatReasoningEffort;
-  }): Promise<{ readonly ok: boolean; readonly error?: string }>;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly code?: string;
+    readonly error?: string;
+  }>;
   runLocalAction(input: {
     kind: "local_copy" | "local_note";
   }): Promise<PointChatLocalActionResult>;
@@ -722,6 +731,8 @@ export const POINT_CHAT_IPC = {
   cardToggleOption: "point-chat.card.toggle-option",
   cardSetPinned: "point-chat.card.set-pinned",
   cardSetInteractionState: "point-chat.card.set-interaction-state",
+  cardQueryInteractionState: "point-chat.card.query-interaction-state",
+  cardInteractionStateReply: "point-chat.card.interaction-state-reply",
   cardSubmit: "point-chat.card.submit",
   cardRunLocalAction: "point-chat.card.run-local-action",
   cardCancelRun: "point-chat.card.cancel-run",

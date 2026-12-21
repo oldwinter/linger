@@ -145,16 +145,24 @@ export function toPointChatTurnMessage(msg: Message): PointChatTurnMessage {
 
 function resolveLocalModelForAgent(
   agent: TenantAgent,
+  computers: readonly LocalComputer[],
   modelsByComputer: ReadonlyMap<string, readonly LocalModelView[]>,
+  resolvedRuntimeModelId?: string,
 ): {
   readonly isLocal: boolean;
   readonly matchedLocalView: LocalModelView | undefined;
 } {
   const computerId = agent.runtime?.placement?.computer_id;
+  const runtimeType = agent.runtime?.placement?.runtime_type;
   const modelId = agent.runtime?.model?.trim() ?? "";
-  const candidates: readonly LocalModelView[] = computerId
-    ? (modelsByComputer.get(computerId) ?? [])
-    : [...modelsByComputer.values()].flat();
+  let candidates: readonly LocalModelView[] = [];
+  if (computerId) {
+    candidates = modelsByComputer.get(computerId) ?? [];
+  } else if (computers.length === 1 && computers[0]?.computer_id) {
+    candidates = modelsByComputer.get(computers[0].computer_id) ?? [];
+  } else if (computers.length === 0 && modelsByComputer.size === 1) {
+    candidates = [...modelsByComputer.values()][0] ?? [];
+  }
 
   const mapped = candidates.flatMap((entry) => {
     const id = entry.model?.id?.trim();
@@ -174,6 +182,10 @@ function resolveLocalModelForAgent(
 
   const resolved = resolveVerifiedLocalModelMatch({
     modelId,
+    ...(resolvedRuntimeModelId
+      ? { resolvedModelId: resolvedRuntimeModelId }
+      : {}),
+    ...(runtimeType ? { runtimeType } : {}),
     actorId: agent.actor.id,
     agentManagementId: agent.agent_management_id,
     localModels: mapped,
@@ -197,7 +209,9 @@ export function resolveAgentOption(
   const computerId = agent.runtime?.placement?.computer_id;
   const matchedComputer = computerId
     ? computers.find((c) => c.computer_id === computerId)
-    : computers[0];
+    : computers.length === 1
+      ? computers[0]
+      : undefined;
   const matchedRuntime = runtimeType
     ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
     : undefined;
@@ -208,7 +222,9 @@ export function resolveAgentOption(
 
   const { isLocal, matchedLocalView } = resolveLocalModelForAgent(
     agent,
+    computers,
     modelsByComputer,
+    matchedRuntimeModel?.id,
   );
   const supportsVision: boolean | "unknown" =
     matchedLocalView?.model !== undefined
@@ -217,6 +233,7 @@ export function resolveAgentOption(
   const modelLabel =
     matchedLocalView?.model?.name ||
     matchedRuntimeModel?.label ||
+    matchedRuntimeModel?.id ||
     modelId ||
     "Default";
 

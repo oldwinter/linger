@@ -381,7 +381,51 @@ function createHarness(
     getFileIcon: async () => makeFakeImage(),
   });
 
-  const windowAt = vi.fn(async () => null);
+  const windowAt = vi.fn(async (_x?: number, _y?: number) => null);
+  const listVisibleWindows = vi.fn(
+    async (bounds: { x: number; y: number; width: number; height: number }) => {
+      const hit = (await windowAt(
+        Math.round(bounds.x + bounds.width / 2),
+        Math.round(bounds.y + bounds.height / 2),
+      )) as {
+        found?: boolean;
+        appName?: string;
+        bundleId?: string;
+        appPath?: string;
+        windowTitle?: string;
+        bounds?: { x: number; y: number; width: number; height: number };
+        isSecure?: boolean;
+      } | null;
+      if (hit?.found) {
+        return {
+          complete: true,
+          windows: [
+            {
+              appName: hit.appName ?? "App",
+              ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
+              ...(hit.appPath ? { appPath: hit.appPath } : {}),
+              ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+              bounds: hit.bounds ?? bounds,
+              isSecure: Boolean(hit.isSecure),
+            },
+          ],
+        };
+      }
+      return {
+        complete: true,
+        windows: [
+          {
+            windowId: 101,
+            pid: 900,
+            appName: "VS Code",
+            bundleId: "com.microsoft.VSCode",
+            bounds: { x: 0, y: 0, width: 1440, height: 900 },
+            isSecure: false,
+          },
+        ],
+      };
+    },
+  );
   const captureWindow = vi.fn(async () => null);
   const controller = new PointChatController({
     overlayPreload: "/fake/overlay.cjs",
@@ -400,6 +444,7 @@ function createHarness(
       adjustScope,
       inspect,
       windowAt,
+      listVisibleWindows,
       captureWindow,
       dispose: vi.fn(),
     },

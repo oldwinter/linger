@@ -653,6 +653,8 @@ export class ConfigStore {
   readonly #unreadable: UnreadableConfig | undefined;
   #pointChatPrivacyExclusionsCorrupted = false;
   #pointChatQuickActionsCorrupted = false;
+  #rawCorruptedPrivacyExclusions: unknown = undefined;
+  #rawCorruptedQuickActions: unknown = undefined;
   #value: DesktopConfig;
 
   constructor(file: string, defaults: Partial<DesktopConfig> = {}) {
@@ -674,13 +676,18 @@ export class ConfigStore {
         ? (stored.pointChat as Record<string, unknown>)
         : undefined;
     if (rawPointChat) {
-      this.#pointChatPrivacyExclusionsCorrupted =
-        parseResilientPrivacyExclusions(
-          rawPointChat.privacyExclusions,
-        ).corrupted;
-      this.#pointChatQuickActionsCorrupted = parseResilientQuickActions(
-        rawPointChat.quickActions,
-      ).corrupted;
+      const exclRes = parseResilientPrivacyExclusions(
+        rawPointChat.privacyExclusions,
+      );
+      this.#pointChatPrivacyExclusionsCorrupted = exclRes.corrupted;
+      if (exclRes.corrupted) {
+        this.#rawCorruptedPrivacyExclusions = rawPointChat.privacyExclusions;
+      }
+      const actionsRes = parseResilientQuickActions(rawPointChat.quickActions);
+      this.#pointChatQuickActionsCorrupted = actionsRes.corrupted;
+      if (actionsRes.corrupted) {
+        this.#rawCorruptedQuickActions = rawPointChat.quickActions;
+      }
     }
     const parsed = desktopConfig.safeParse({ ...defaults, ...stored });
     if (!reason && !parsed.success)
@@ -723,19 +730,49 @@ export class ConfigStore {
     return installId;
   }
 
-  update(patch: Partial<DesktopConfig>): DesktopConfig {
+  update(
+    patch: Partial<DesktopConfig>,
+    options?: {
+      readonly clearPointChatPrivacyExclusionsCorrupted?: boolean;
+      readonly clearPointChatQuickActionsCorrupted?: boolean;
+    },
+  ): DesktopConfig {
     this.#value = desktopConfig.parse({ ...this.#value, ...patch });
-    if (patch.pointChat?.privacyExclusions !== undefined) {
+    if (options?.clearPointChatPrivacyExclusionsCorrupted) {
       this.#pointChatPrivacyExclusionsCorrupted = false;
+      this.#rawCorruptedPrivacyExclusions = undefined;
     }
-    if (patch.pointChat?.quickActions !== undefined) {
+    if (options?.clearPointChatQuickActionsCorrupted) {
       this.#pointChatQuickActionsCorrupted = false;
+      this.#rawCorruptedQuickActions = undefined;
     }
     // Defaults must never replace settings that could not be read.
     if (this.#unreadable) return this.#value;
+    // Preserve damaged raw exclusion/action arrays on disk across unrelated
+    // writes (e.g. opacity or cardSize) so fail-closed protection survives
+    // restarts until the user explicitly saves a clean list.
+    let toPersist: Record<string, unknown> = this.#value;
+    if (
+      (this.#pointChatPrivacyExclusionsCorrupted ||
+        this.#pointChatQuickActionsCorrupted) &&
+      this.#value.pointChat
+    ) {
+      toPersist = {
+        ...this.#value,
+        pointChat: {
+          ...this.#value.pointChat,
+          ...(this.#pointChatPrivacyExclusionsCorrupted
+            ? { privacyExclusions: this.#rawCorruptedPrivacyExclusions }
+            : {}),
+          ...(this.#pointChatQuickActionsCorrupted
+            ? { quickActions: this.#rawCorruptedQuickActions }
+            : {}),
+        },
+      };
+    }
     mkdirSync(path.dirname(this.#file), { recursive: true, mode: 0o700 });
     const staged = `${this.#file}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, `${JSON.stringify(this.#value, null, 2)}\n`, {
+    writeFileSync(staged, `${JSON.stringify(toPersist, null, 2)}\n`, {
       mode: 0o600,
     });
     renameSync(staged, this.#file);

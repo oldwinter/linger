@@ -135,7 +135,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   // Quick Actions
   quickActionsSectionTitle: "Quick actions",
   quickActionsSectionHint:
-    "Customize one-click prompt chips and zero-token local tools shown in Stage 1. Custom prompts always run through the 4-layer local privacy pipeline and Air-Gap checks.",
+    "Customize one-click prompt chips and zero-token actions (local clipboard copy and workspace Pocket Note) shown in Stage 1. Custom prompts always run through the 4-layer local privacy pipeline and Air-Gap checks.",
   smartOrderingLabel: "Smart order by target",
   smartOrderingDescription:
     "Automatically bubble the most relevant actions to the front for terminals/code editors, box-selected visuals, or browser articles.",
@@ -210,7 +210,7 @@ export const pointChatSettingsMessages = defineMessages("pointChatSettings", {
   privacyOpenAirlock: "Privacy Airlock",
   privacyExclusionsTitle: "Custom sensitive app exclusions",
   privacyExclusionsDescription:
-    "Enforced inside Layer 1 alongside built-in password manager rules. Matches app name, bundle ID, or process name on macOS/Windows, and window or app display name on Linux.",
+    "Enforced inside Layer 1 alongside built-in password manager rules. Matches app name, bundle ID, or process name on macOS/Windows, and app name on Linux.",
   privacyExclusionPlaceholder:
     "App name or bundle ID (e.g. Banking, com.apple.mail, Slack)",
   privacyExclusionInvalidPattern:

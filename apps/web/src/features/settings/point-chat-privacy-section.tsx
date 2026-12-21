@@ -34,7 +34,7 @@ export interface PointChatPrivacySectionProps {
   readonly saving: boolean;
   readonly onUpdateExclusions: (
     next: readonly DesktopPointChatPrivacyExclusion[],
-  ) => void;
+  ) => Promise<boolean> | boolean | void;
 }
 
 export function PointChatPrivacySection({
@@ -59,7 +59,7 @@ export function PointChatPrivacySection({
     { title: t(m.privacyLayer4Title), desc: t(m.privacyLayer4Desc) },
   ];
 
-  function handleAddExclusion() {
+  async function handleAddExclusion() {
     const trimmed = pattern
       .trim()
       .slice(0, POINT_CHAT_MAX_EXCLUSION_PATTERN_CHARS);
@@ -89,7 +89,7 @@ export function PointChatPrivacySection({
       return;
     }
     setError(null);
-    onUpdateExclusions([
+    const ok = await onUpdateExclusions([
       ...exclusions,
       {
         id: createSafeItemId("excl"),
@@ -97,6 +97,7 @@ export function PointChatPrivacySection({
         policy,
       },
     ]);
+    if (ok === false) return;
     setPattern("");
   }
 
@@ -104,7 +105,7 @@ export function PointChatPrivacySection({
     id: string,
     nextPolicy: DesktopPointChatPrivacyExclusionPolicy,
   ) {
-    onUpdateExclusions(
+    void onUpdateExclusions(
       exclusions.map((item) =>
         item.id === id ? { ...item, policy: nextPolicy } : item,
       ),
@@ -113,7 +114,7 @@ export function PointChatPrivacySection({
 
   function handleRemove(id: string) {
     setError(null);
-    onUpdateExclusions(exclusions.filter((item) => item.id !== id));
+    void onUpdateExclusions(exclusions.filter((item) => item.id !== id));
   }
 
   return (
@@ -213,7 +214,7 @@ export function PointChatPrivacySection({
               }
               if (ev.key === "Enter") {
                 ev.preventDefault();
-                handleAddExclusion();
+                void handleAddExclusion();
               }
             }}
             placeholder={t(m.privacyExclusionPlaceholder)}
@@ -240,7 +241,7 @@ export function PointChatPrivacySection({
           <Button
             data-testid="point-chat-exclusion-add"
             disabled={saving || atLimit || !pattern.trim()}
-            onClick={handleAddExclusion}
+            onClick={() => void handleAddExclusion()}
             size="compact"
             tone="secondary"
           >

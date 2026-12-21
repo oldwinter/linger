@@ -85,6 +85,22 @@ export interface NativeWindowCaptureResult {
   readonly height: number;
 }
 
+export interface NativeVisibleWindowInfo {
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly appName: string;
+  readonly bundleId?: string;
+  readonly appPath?: string;
+  readonly windowTitle?: string;
+  readonly bounds: NativePointRect;
+  readonly isSecure: boolean;
+}
+
+export interface NativeVisibleWindowsResult {
+  readonly complete: boolean;
+  readonly windows: readonly NativeVisibleWindowInfo[];
+}
+
 const SECURE_ROLES = new Set([
   "axsecuretextfield",
   "axsecuretextarea",
@@ -320,4 +336,50 @@ export function parseWindowCaptureResult(
     width,
     height,
   };
+}
+
+export function parseVisibleWindowsResult(
+  raw: Record<string, unknown>,
+  physicalToDipRect?: (rect: NativePointRect) => NativePointRect,
+): NativeVisibleWindowsResult {
+  if (raw.complete !== true || !Array.isArray(raw.windows)) {
+    return { complete: false, windows: [] };
+  }
+  let complete = true;
+  const windows: NativeVisibleWindowInfo[] = [];
+  for (const item of raw.windows) {
+    if (!item || typeof item !== "object") {
+      complete = false;
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const bounds = parseRect(rec.bounds, physicalToDipRect);
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      complete = false;
+      continue;
+    }
+    const appName = (readOptionalString(rec.app_name) ?? "").trim();
+    const bundleId = readOptionalNonEmptyString(rec.bundle_id);
+    const appPath = readOptionalNonEmptyString(rec.app_path);
+    const windowTitle = readOptionalNonEmptyString(rec.window_title);
+    if (!appName && !bundleId && !appPath) {
+      complete = false;
+    }
+    const isSecure = isSecureMetadata(rec);
+    windows.push({
+      ...(readOptionalFiniteNumber(rec.window_id) !== undefined
+        ? { windowId: readOptionalFiniteNumber(rec.window_id) }
+        : {}),
+      ...(readOptionalFiniteNumber(rec.pid) !== undefined
+        ? { pid: readOptionalFiniteNumber(rec.pid) }
+        : {}),
+      appName,
+      ...(bundleId ? { bundleId } : {}),
+      ...(appPath ? { appPath } : {}),
+      ...(!isSecure && windowTitle ? { windowTitle } : {}),
+      bounds,
+      isSecure,
+    });
+  }
+  return { complete, windows };
 }

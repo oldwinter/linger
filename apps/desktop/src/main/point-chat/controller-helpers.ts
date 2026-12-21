@@ -61,6 +61,7 @@ import {
 import type {
   NativePointHit,
   NativePointInspectResult,
+  NativeVisibleWindowsResult,
   NativeWindowCaptureInput,
   NativeWindowCaptureResult,
 } from "./native-bridge-types.js";
@@ -404,6 +405,7 @@ export function createPointChatCardWindow(params: {
   readonly getCardState: () => PointChatCardState;
   readonly onShown?: (win: BrowserWindow) => void;
   readonly onBlur?: (win: BrowserWindow) => void;
+  readonly onMove?: (win: BrowserWindow) => void;
   readonly onResize?: (win: BrowserWindow) => void;
   readonly onClosed: (win: BrowserWindow) => void;
 }): BrowserWindow {
@@ -461,6 +463,9 @@ export function createPointChatCardWindow(params: {
   });
   if (params.onBlur) {
     win.on("blur", () => params.onBlur?.(win));
+  }
+  if (params.onMove) {
+    win.on("move", () => params.onMove?.(win));
   }
   if (params.onResize) {
     win.on("resize", () => params.onResize?.(win));
@@ -691,69 +696,58 @@ export function buildHoverIdentityRecord(
   };
 }
 
-/**
- * Computes deduplicated probe points across a bounding rectangle (center first,
- * then inset corners and edge midpoints) so region capture and desktop-crop
- * fallbacks inspect every visible window intersecting the crop rectangle.
- */
-export function buildRegionProbePoints(
-  bounds: PointChatBounds,
-): readonly { readonly x: number; readonly y: number }[] {
-  const x0 = Math.round(bounds.x);
-  const y0 = Math.round(bounds.y);
-  const w = Math.max(1, Math.round(bounds.width));
-  const h = Math.max(1, Math.round(bounds.height));
-  const insetX = Math.min(4, Math.floor((w - 1) / 4));
-  const insetY = Math.min(4, Math.floor((h - 1) / 4));
-  const left = x0 + insetX;
-  const right = x0 + Math.max(insetX, w - 1 - insetX);
-  const top = y0 + insetY;
-  const bottom = y0 + Math.max(insetY, h - 1 - insetY);
-  const cx = x0 + Math.floor(w / 2);
-  const cy = y0 + Math.floor(h / 2);
+function rectsIntersect(a: PointChatBounds, b: PointChatBounds): boolean {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
 
-  // Center first (preserves primary focus window and single-probe test fixtures),
-  // followed by all four corners and edge midpoints.
-  const raw = [
-    { x: cx, y: cy },
-    { x: left, y: top },
-    { x: right, y: top },
-    { x: left, y: bottom },
-    { x: right, y: bottom },
-    { x: cx, y: top },
-    { x: cx, y: bottom },
-    { x: left, y: cy },
-    { x: right, y: cy },
-  ];
-  const seen = new Set<string>();
-  const out: { readonly x: number; readonly y: number }[] = [];
-  for (const pt of raw) {
-    const key = `${pt.x},${pt.y}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(pt);
-  }
-  return out;
+function rectContainsPoint(
+  rect: PointChatBounds,
+  x: number,
+  y: number,
+): boolean {
+  return (
+    x >= rect.x &&
+    x < rect.x + rect.width &&
+    y >= rect.y &&
+    y < rect.y + rect.height
+  );
 }
 
 export interface RegionPrivacyProbeResult {
   readonly primaryHit: NativePointHit | null;
-  readonly probedCount: number;
-  readonly resolvedCount: number;
+  readonly intersectingIdentities: readonly HoverIdentityRecord[];
+  readonly snapshotFingerprint: string | null;
   readonly anySecure: boolean;
   readonly strictestPolicy: PointChatPrivacyExclusionPolicy | null;
   readonly unverified: boolean;
 }
 
 /**
- * Shared fail-closed multi-point window privacy probe for marquee regions,
- * on-demand screenshot retries, and desktop-crop fallbacks. Any intersecting
- * sensitive or excluded window upgrades the verdict to the strictest policy;
- * when window identity cannot be verified at all (empty/null probe responses
- * or corrupted exclusion config), `unverified` is true so callers fail closed.
+ * Shared fail-closed same-frame visible-window privacy verifier for marquee
+ * regions, on-demand screenshot retries, and desktop-crop fallbacks.
+ *
+ * Requires a complete atomic visible-window list (`listVisibleWindows`) and
+ * inspects EVERY window intersecting `bounds` against both built-in sensitive
+ * app / private-window rules and custom privacy exclusions. Never falls back
+ * to sparse point sampling to authorize a desktop crop: whenever complete
+ * visible-window coverage is unavailable, any intersecting window lacks
+ * verifiable owner identity, or exclusion config is corrupted, `unverified`
+ * is `true` so callers fail closed regardless of custom rules.
  */
 export async function probeRegionWindowPrivacy(params: {
   readonly bounds: PointChatBounds;
+  readonly listVisibleWindows?: (
+    bounds: PointChatBounds,
+    opts?: {
+      readonly excludePid?: number;
+      readonly excludePids?: readonly number[];
+    },
+  ) => Promise<NativeVisibleWindowsResult | null>;
   readonly windowAt?: (
     x: number,
     y: number,
@@ -767,28 +761,6 @@ export async function probeRegionWindowPrivacy(params: {
   readonly excludePid?: number;
   readonly excludePids?: readonly number[];
 }): Promise<RegionPrivacyProbeResult> {
-  if (params.exclusionsCorrupted) {
-    return {
-      primaryHit: null,
-      probedCount: 0,
-      resolvedCount: 0,
-      anySecure: false,
-      strictestPolicy: "no_screenshot",
-      unverified: true,
-    };
-  }
-  if (!params.windowAt) {
-    return {
-      primaryHit: null,
-      probedCount: 0,
-      resolvedCount: 0,
-      anySecure: false,
-      strictestPolicy: null,
-      unverified: true,
-    };
-  }
-
-  const points = buildRegionProbePoints(params.bounds);
   const opts = {
     ...(params.excludePid !== undefined
       ? { excludePid: params.excludePid }
@@ -796,26 +768,93 @@ export async function probeRegionWindowPrivacy(params: {
     ...(params.excludePids ? { excludePids: params.excludePids } : {}),
   };
 
+  if (params.exclusionsCorrupted) {
+    return {
+      primaryHit: null,
+      intersectingIdentities: [],
+      snapshotFingerprint: null,
+      anySecure: false,
+      strictestPolicy: "no_screenshot",
+      unverified: true,
+    };
+  }
+
+  if (!params.listVisibleWindows) {
+    // Without complete visible-window enumeration we MUST fail closed on
+    // desktop crops (`unverified: true`), but still probe center via windowAt
+    // strictly to label/block_all if a restricted window is directly targeted.
+    let centerHit: NativePointHit | null = null;
+    if (params.windowAt) {
+      const cx = Math.round(params.bounds.x + params.bounds.width / 2);
+      const cy = Math.round(params.bounds.y + params.bounds.height / 2);
+      try {
+        centerHit = await params.windowAt(cx, cy, opts);
+      } catch {
+        centerHit = null;
+      }
+    }
+    if (!centerHit?.found) {
+      return {
+        primaryHit: null,
+        intersectingIdentities: [],
+        snapshotFingerprint: null,
+        anySecure: false,
+        strictestPolicy: null,
+        unverified: true,
+      };
+    }
+    const id = buildHoverIdentityRecord(centerHit, params.privacyExclusions);
+    return {
+      primaryHit: centerHit,
+      intersectingIdentities: [id],
+      snapshotFingerprint: null,
+      anySecure: id.isSecure,
+      strictestPolicy: id.exclusionPolicy,
+      unverified: true,
+    };
+  }
+
+  let listed: NativeVisibleWindowsResult | null;
+  try {
+    listed = await params.listVisibleWindows(params.bounds, opts);
+  } catch {
+    listed = null;
+  }
+
+  if (!listed || !Array.isArray(listed.windows)) {
+    return {
+      primaryHit: null,
+      intersectingIdentities: [],
+      snapshotFingerprint: null,
+      anySecure: false,
+      strictestPolicy: null,
+      unverified: true,
+    };
+  }
+
+  let unverified = listed.complete !== true;
+  const cx = params.bounds.x + params.bounds.width / 2;
+  const cy = params.bounds.y + params.bounds.height / 2;
   let primaryHit: NativePointHit | null = null;
-  let resolvedCount = 0;
+  let primaryCoversCenter = false;
   let anySecure = false;
   let strictestPolicy: PointChatPrivacyExclusionPolicy | null = null;
+  const intersectingIdentities: HoverIdentityRecord[] = [];
+  const fingerprintParts: string[] = [];
 
-  for (const pt of points) {
-    let hit: NativePointHit | null;
-    try {
-      hit = await params.windowAt(pt.x, pt.y, opts);
-    } catch {
-      hit = null;
+  for (const win of listed.windows) {
+    if (!rectsIntersect(win.bounds, params.bounds)) continue;
+    const hasIdentity = Boolean(
+      win.appName.trim() || win.bundleId?.trim() || win.appPath?.trim(),
+    );
+    if (!hasIdentity) {
+      unverified = true;
     }
-    if (!hit || !hit.found) continue;
-    resolvedCount += 1;
-    if (!primaryHit) primaryHit = hit;
     const hitPolicy = matchCustomPrivacyExclusion(
       {
-        appName: hit.appName,
-        ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
-        ...(hit.appPath ? { appPath: hit.appPath } : {}),
+        appName: win.appName,
+        ...(win.bundleId ? { bundleId: win.bundleId } : {}),
+        ...(win.appPath ? { appPath: win.appPath } : {}),
       },
       params.privacyExclusions,
     );
@@ -826,35 +865,76 @@ export async function probeRegionWindowPrivacy(params: {
     const hitSecure =
       hitPolicy === "block_all" ||
       isSecureFieldIndicator({
-        isSecure: hit.isSecure,
-        ...(hit.role ? { role: hit.role } : {}),
-        ...(hit.subrole ? { subrole: hit.subrole } : {}),
-        appName: hit.appName,
-        ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
-        ...(hit.windowTitle ? { windowTitle: hit.windowTitle } : {}),
+        isSecure: win.isSecure,
+        appName: win.appName,
+        ...(win.bundleId ? { bundleId: win.bundleId } : {}),
+        ...(win.windowTitle ? { windowTitle: win.windowTitle } : {}),
       });
+    const identity: HoverIdentityRecord = {
+      appName: win.appName || "Screen",
+      ...(win.bundleId ? { bundleId: win.bundleId } : {}),
+      ...(win.appPath ? { appPath: win.appPath } : {}),
+      ...(win.windowTitle ? { windowTitle: win.windowTitle } : {}),
+      ...(win.windowId !== undefined ? { windowId: win.windowId } : {}),
+      ...(win.pid !== undefined ? { pid: win.pid } : {}),
+      isSecure: hitSecure,
+      exclusionPolicy: hitPolicy,
+    };
+    intersectingIdentities.push(identity);
+    fingerprintParts.push(
+      [
+        win.windowId ?? "",
+        win.pid ?? "",
+        win.appName,
+        win.bundleId ?? "",
+        Math.round(win.bounds.x),
+        Math.round(win.bounds.y),
+        Math.round(win.bounds.width),
+        Math.round(win.bounds.height),
+      ].join(":"),
+    );
+
+    const hit: NativePointHit = {
+      found: true,
+      mode: "window",
+      ...(win.windowId !== undefined ? { windowId: win.windowId } : {}),
+      ...(win.pid !== undefined ? { pid: win.pid } : {}),
+      bounds: win.bounds,
+      appName: win.appName || "Screen",
+      ...(win.bundleId ? { bundleId: win.bundleId } : {}),
+      ...(win.appPath ? { appPath: win.appPath } : {}),
+      ...(win.windowTitle ? { windowTitle: win.windowTitle } : {}),
+      label: win.windowTitle || win.appName || "Window",
+      isSecure: hitSecure,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    };
+
     if (hitSecure) {
       anySecure = true;
       if (hitPolicy === "block_all") {
-        // Short-circuit: block_all is the strictest possible verdict.
         primaryHit = hit;
-        break;
-      }
-      if (!primaryHit || !primaryHit.isSecure) {
+      } else if (!primaryHit || !primaryHit.isSecure) {
         primaryHit = hit;
       }
     } else if (hitPolicy === "no_screenshot" && !anySecure) {
       primaryHit = hit;
+    } else if (!anySecure && strictestPolicy !== "no_screenshot") {
+      const coversCenter = rectContainsPoint(win.bounds, cx, cy);
+      if (!primaryHit || (coversCenter && !primaryCoversCenter)) {
+        primaryHit = hit;
+        primaryCoversCenter = coversCenter;
+      }
     }
   }
 
   return {
     primaryHit,
-    probedCount: points.length,
-    resolvedCount,
+    intersectingIdentities,
+    snapshotFingerprint: unverified ? null : fingerprintParts.join("|"),
     anySecure,
     strictestPolicy,
-    unverified: resolvedCount === 0,
+    unverified,
   };
 }
 
@@ -1257,7 +1337,7 @@ export async function captureCommitScreenshot(params: {
   readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
   readonly verifyDesktopFallback?: () => Promise<
-    | { readonly safe: true }
+    | { readonly safe: true; readonly fingerprint: string }
     | {
         readonly safe: false;
         readonly reason:
@@ -1301,6 +1381,7 @@ export async function captureCommitScreenshot(params: {
   if (nativeShot) {
     return { screenshot: nativeShot };
   }
+  let preFingerprint: string | undefined;
   if (params.verifyDesktopFallback) {
     const verdict = await params.verifyDesktopFallback();
     if (params.isAborted()) {
@@ -1309,6 +1390,7 @@ export async function captureCommitScreenshot(params: {
     if (!verdict.safe) {
       return { screenshot: null, unavailableReason: verdict.reason };
     }
+    preFingerprint = verdict.fingerprint;
   }
   const screenshot = await captureScreenRegionHidingWindows({
     bounds: params.bounds,
@@ -1317,9 +1399,25 @@ export async function captureCommitScreenshot(params: {
     deps: params.deps,
     isAborted: params.isAborted,
   });
-  return screenshot
-    ? { screenshot }
-    : { screenshot: null, unavailableReason: "capture_failed" };
+  if (!screenshot) {
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+  if (params.verifyDesktopFallback) {
+    const postVerdict = await params.verifyDesktopFallback();
+    if (params.isAborted()) {
+      return { screenshot: null, unavailableReason: "capture_failed" };
+    }
+    if (!postVerdict.safe) {
+      return { screenshot: null, unavailableReason: postVerdict.reason };
+    }
+    if (
+      preFingerprint !== undefined &&
+      postVerdict.fingerprint !== preFingerprint
+    ) {
+      return { screenshot: null, unavailableReason: "capture_failed" };
+    }
+  }
+  return { screenshot };
 }
 
 export function prepareSubmitPayload(params: {
@@ -1565,6 +1663,9 @@ export function buildPointChatCardState(params: {
   readonly agents: readonly PointChatAgentOption[];
   readonly selectedAgentActorId: string;
   readonly sideChatId: string | null;
+  readonly sideChatAgentActorId?: string | null;
+  readonly sideChatReasoningEffort?: PointChatReasoningEffort | null;
+  readonly pendingTurnCapture?: boolean;
   readonly messages: readonly PointChatTurnMessage[];
   readonly activeRun: PointChatActiveRunInfo | null;
   readonly error: { readonly code: string; readonly message: string } | null;
@@ -1618,6 +1719,15 @@ export function buildPointChatCardState(params: {
     agents: params.agents,
     selectedAgentActorId: params.selectedAgentActorId,
     sideChatId: params.sideChatId,
+    ...(params.sideChatAgentActorId !== undefined
+      ? { sideChatAgentActorId: params.sideChatAgentActorId }
+      : {}),
+    ...(params.sideChatReasoningEffort !== undefined
+      ? { sideChatReasoningEffort: params.sideChatReasoningEffort }
+      : {}),
+    ...(params.pendingTurnCapture !== undefined
+      ? { pendingTurnCapture: params.pendingTurnCapture }
+      : {}),
     messages: params.messages,
     activeRun: params.activeRun,
     error: params.error,
@@ -1635,9 +1745,14 @@ export function resolveAnchoredCardLayout(params: {
   readonly bounds: PointChatBounds;
   readonly placement: PointChatAnchorPlacement;
 } {
+  const shadowInset = pointChatCardShadowInset(params.platform);
   const chatSize =
     params.stage === "chat" && params.rememberedChatSize
-      ? clampResizableChatCardSize(params.rememberedChatSize, params.workArea)
+      ? clampResizableChatCardSize(
+          params.rememberedChatSize,
+          params.workArea,
+          shadowInset,
+        )
       : undefined;
   return computeAnchoredCardBounds({
     target: params.target,
@@ -1821,7 +1936,7 @@ export async function captureScreenshotOnDemandForCard(params: {
   readonly deps?: ScreenCropDeps;
   readonly nativeWindowTarget?: NativeWindowCaptureTarget;
   readonly verifyDesktopFallback?: () => Promise<
-    | { readonly safe: true }
+    | { readonly safe: true; readonly fingerprint: string }
     | {
         readonly safe: false;
         readonly reason:
@@ -1864,6 +1979,7 @@ export async function captureScreenshotOnDemandForCard(params: {
   if (nativeShot) {
     return { kind: "captured", shot: nativeShot };
   }
+  let preFingerprint: string | undefined;
   if (params.verifyDesktopFallback) {
     const verdict = await params.verifyDesktopFallback();
     if (params.isAborted()) {
@@ -1872,6 +1988,7 @@ export async function captureScreenshotOnDemandForCard(params: {
     if (!verdict.safe) {
       return { kind: "blocked_by_policy", reason: verdict.reason };
     }
+    preFingerprint = verdict.fingerprint;
   }
   const shot = await captureScreenRegionHidingWindows({
     bounds: params.capture.bounds,
@@ -1885,5 +2002,23 @@ export async function captureScreenshotOnDemandForCard(params: {
     isAborted: params.isAborted,
     restoreAfter: true,
   });
+  if (!shot) {
+    return { kind: "captured", shot: null };
+  }
+  if (params.verifyDesktopFallback) {
+    const postVerdict = await params.verifyDesktopFallback();
+    if (params.isAborted()) {
+      return { kind: "captured", shot: null };
+    }
+    if (!postVerdict.safe) {
+      return { kind: "blocked_by_policy", reason: postVerdict.reason };
+    }
+    if (
+      preFingerprint !== undefined &&
+      postVerdict.fingerprint !== preFingerprint
+    ) {
+      return { kind: "blocked_by_policy", reason: "capture_failed" };
+    }
+  }
   return { kind: "captured", shot };
 }

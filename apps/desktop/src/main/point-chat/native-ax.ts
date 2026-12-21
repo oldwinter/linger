@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   parseExtractedContext,
   parseHoverResult,
+  parseVisibleWindowsResult,
   parseWindowCaptureResult,
   readFiniteNumber,
   type NativeExtractedContext,
@@ -13,6 +14,8 @@ import {
   type NativeMatchQuality,
   type NativePointRect,
   type NativeSurroundingItem,
+  type NativeVisibleWindowInfo,
+  type NativeVisibleWindowsResult,
   type NativeWindowCaptureInput,
   type NativeWindowCaptureResult,
 } from "./native-ax-protocol.js";
@@ -23,6 +26,8 @@ export type {
   NativeMatchQuality,
   NativePointRect,
   NativeSurroundingItem,
+  NativeVisibleWindowInfo,
+  NativeVisibleWindowsResult,
   NativeWindowCaptureInput,
   NativeWindowCaptureResult,
 };
@@ -41,6 +46,10 @@ export interface PointNativeBridge {
     y: number;
     excludePids: readonly number[];
   }): Promise<NativeHoverResult | null>;
+  listVisibleWindows?(input: {
+    bounds: NativePointRect;
+    excludePids: readonly number[];
+  }): Promise<NativeVisibleWindowsResult | null>;
   adjustDepth(input: {
     token: string;
     delta: -1 | 1;
@@ -122,6 +131,7 @@ const OPTIONAL_POINT_OPS = new Set([
   "point_begin_session",
   "point_end_session",
   "point_window_at",
+  "point_list_windows",
   "point_capture_window",
 ]);
 
@@ -192,6 +202,36 @@ public static class LingerPointUIA {
       return false;
     }, IntPtr.Zero);
     return found;
+  }
+  public static Dictionary<string, object> ListVisibleWindows(object id, double x, double y, double width, double height, int[] excludePids) {
+    var ex = new HashSet<int>(excludePids ?? new int[0]);
+    int selfPid = Process.GetCurrentProcess().Id;
+    var windows = new List<Dictionary<string, object>>();
+    bool complete = true;
+    double rx2 = x + width; double ry2 = y + height;
+    bool hasFilter = width > 0 && height > 0;
+    EnumWindows((hwnd, lp) => {
+      if (!IsWindowVisible(hwnd)) return true;
+      int cloaked = 0;
+      try { if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) == 0 && cloaked != 0) return true; } catch {}
+      uint pidRaw; GetWindowThreadProcessId(hwnd, out pidRaw); int pid = (int)pidRaw;
+      if (pid <= 0 || pid == selfPid || ex.Contains(pid)) return true;
+      RECT rc; if (!GetWindowRect(hwnd, out rc)) return true;
+      int w = rc.Right - rc.Left; int h = rc.Bottom - rc.Top;
+      if (w <= 4 || h <= 4) return true;
+      if (hasFilter && (rc.Right <= x || rc.Left >= rx2 || rc.Bottom <= y || rc.Top >= ry2)) return true;
+      var sb = new StringBuilder(512); GetWindowText(hwnd, sb, sb.Capacity);
+      string appName = ""; string appPath = "";
+      try { var p = Process.GetProcessById(pid); appName = p.ProcessName ?? ""; try { appPath = p.MainModule.FileName ?? ""; } catch {} } catch { complete = false; }
+      if (string.IsNullOrWhiteSpace(appName) && string.IsNullOrWhiteSpace(appPath)) complete = false;
+      windows.Add(new Dictionary<string, object> {
+        {"window_id", hwnd.ToInt64()}, {"pid", pid}, {"app_name", appName},
+        {"app_path", appPath}, {"window_title", sb.ToString()},
+        {"bounds", RectMap(new Rect(rc.Left, rc.Top, w, h))}
+      });
+      return true;
+    }, IntPtr.Zero);
+    return new Dictionary<string, object> { {"id", id}, {"ok", true}, {"complete", complete}, {"windows", windows.ToArray()} };
   }
   private static AutomationElement FindDeepestAt(AutomationElement root, double x, double y, int maxNodes, int budgetMs) {
     if (root == null) return null;
@@ -428,6 +468,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     if ($null -ne $req.exclude_pids) { $ex = [int[]]@($req.exclude_pids) }
     if ($op -eq 'point_element_at') {
       $res = [LingerPointUIA]::ElementAt($id, [double]$req.x, [double]$req.y, $ex)
+    } elseif ($op -eq 'point_list_windows') {
+      $bx = if ($null -ne $req.bounds) { [double]$req.bounds.x } else { 0.0 }
+      $by = if ($null -ne $req.bounds) { [double]$req.bounds.y } else { 0.0 }
+      $bw = if ($null -ne $req.bounds) { [double]$req.bounds.width } else { 0.0 }
+      $bh = if ($null -ne $req.bounds) { [double]$req.bounds.height } else { 0.0 }
+      $res = [LingerPointUIA]::ListVisibleWindows($id, $bx, $by, $bw, $bh, $ex)
     } elseif ($op -eq 'point_adjust_depth') {
       $res = [LingerPointUIA]::AdjustDepth($id, [string]$req.token, [int]$req.delta)
     } elseif ($op -eq 'point_extract_context') {
@@ -591,6 +637,10 @@ for line in sys.stdin:
                 out = {"id": rid, "ok": True, "found": False}
             else:
                 out = hover_payload(rid, store_entry(*hit))
+        elif op == "point_list_windows":
+            # AT-SPI cannot enumerate non-accessible X11/Wayland windows; report
+            # complete=False so desktop-crop fallback fails closed safely.
+            out = {"id": rid, "ok": True, "complete": False, "windows": []}
         elif op == "point_adjust_depth":
             e = lookup_entry(req.get("token", ""))
             if e is None:
@@ -847,6 +897,47 @@ class JsonLinePointBridge implements PointNativeBridge {
       return this.hoverAt(input);
     }
     return raw ? parseHoverResult(raw, this.physicalToDipRect) : null;
+  }
+
+  async listVisibleWindows(input: {
+    bounds: NativePointRect;
+    excludePids: readonly number[];
+  }): Promise<NativeVisibleWindowsResult | null> {
+    if (
+      this.disposed ||
+      this.disabled ||
+      this.unsupportedOptionalOps.has("point_list_windows") ||
+      !Number.isFinite(input.bounds.x) ||
+      !Number.isFinite(input.bounds.y) ||
+      !Number.isFinite(input.bounds.width) ||
+      !Number.isFinite(input.bounds.height) ||
+      input.bounds.width <= 0 ||
+      input.bounds.height <= 0
+    ) {
+      return null;
+    }
+    const tl = this.toPhysicalPoint(input.bounds.x, input.bounds.y);
+    const br = this.toPhysicalPoint(
+      input.bounds.x + input.bounds.width,
+      input.bounds.y + input.bounds.height,
+    );
+    const raw = await this.sendRequest(
+      {
+        op: "point_list_windows",
+        bounds: {
+          x: Math.min(tl.x, br.x),
+          y: Math.min(tl.y, br.y),
+          width: Math.max(1, Math.abs(br.x - tl.x)),
+          height: Math.max(1, Math.abs(br.y - tl.y)),
+        },
+        exclude_pids: input.excludePids,
+      },
+      this.hoverTimeoutMs,
+    );
+    if (!raw || raw[UNSUPPORTED_OPTIONAL_OP_KEY] === true) {
+      return null;
+    }
+    return parseVisibleWindowsResult(raw, this.physicalToDipRect);
   }
 
   async captureWindow(
@@ -1387,6 +1478,7 @@ const NOOP_BRIDGE: PointNativeBridge = {
   endSession: () => Promise.resolve(),
   hoverAt: () => Promise.resolve(null),
   windowAt: () => Promise.resolve(null),
+  listVisibleWindows: () => Promise.resolve(null),
   adjustDepth: () => Promise.resolve(null),
   extractContext: () => Promise.resolve(null),
   captureWindow: () => Promise.resolve(null),

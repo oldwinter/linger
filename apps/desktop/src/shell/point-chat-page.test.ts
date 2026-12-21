@@ -1988,4 +1988,304 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       "privacy exclusion list",
     );
   });
+
+  it("Round 2 P1-1/P1-6/P1-8/P2-11/P2-17: disables switch-agent block_all, preserves draft override across re-point & Fill->Fill->Undo, syncs top privacy badge to override target, invalidates undo on typing, preserves voice transcript during in-flight submit, answers blur query, and localizes zh-CN placeholders/errors", async () => {
+    const submitGate: { resolve?: (val: { ok: boolean }) => void } = {};
+    const submit = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          submitGate.resolve = resolve;
+        }),
+    );
+    const runLocalAction = vi.fn(async () => ({
+      ok: false,
+      errorCode: "COPY_FAILED",
+      error: "Could not copy captured text.",
+    }));
+    let stateCb: ((s: Record<string, unknown>) => void) | undefined;
+    let queryCb: (() => Record<string, unknown>) | undefined;
+
+    const baseState: Record<string, unknown> = {
+      stage: "composer",
+      theme: "light",
+      platform: "darwin",
+      surface: "solid",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: false,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: true,
+      compactMode: false,
+      pinned: true,
+      opacity: 1,
+      opaqueOnHover: true,
+      opacitySupported: true,
+      reasoningEffort: "low",
+      smartActionOrdering: false,
+      privacyRulesVersion: 1,
+      quickActions: [
+        {
+          id: "fill-local",
+          kind: "prompt",
+          label: "Local Deep",
+          icon: "code",
+          enabled: true,
+          prompt: "Inspect locally:",
+          submitMode: "fill",
+          targetAgentActorId: "agent-local",
+          reasoningEffort: "high",
+        },
+        {
+          id: "fill-cloud",
+          kind: "prompt",
+          label: "Cloud Quick",
+          icon: "sparkles",
+          enabled: true,
+          prompt: "Cloud hint:",
+          submitMode: "fill",
+          targetAgentActorId: "agent-cloud",
+          reasoningEffort: "low",
+        },
+        {
+          id: "copy_capture",
+          kind: "local_copy",
+          label: "",
+          icon: "copy",
+          enabled: true,
+          builtIn: true,
+        },
+      ],
+      capture: {
+        captureId: "cap-r2-1",
+        capturedAt: "2026-12-21T00:00:00Z",
+        mode: "element",
+        bounds: { x: 0, y: 0, width: 200, height: 80 },
+        displayId: "1",
+        displayBounds: { x: 0, y: 0, width: 1440, height: 900 },
+        appName: "Ghostty",
+        label: "Output",
+        text: "some text",
+        scopeDepth: 0,
+        maxScopeDepth: 0,
+        isSecure: false,
+        redactedFieldCount: 0,
+        secretPatternsRedacted: 0,
+      },
+      includeScreenshot: false,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "GPT-5",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+        {
+          actorId: "agent-local",
+          displayName: "Local Qwen",
+          isAnotherMe: false,
+          modelLabel: "Qwen3-8B",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-cloud",
+      sideChatId: null,
+      sideChatAgentActorId: null,
+      sideChatReasoningEffort: null,
+      pendingTurnCapture: true,
+      messages: [],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "solid",
+        shadowInset: 0,
+        getState: async () => baseState,
+        onState: (cb: (s: Record<string, unknown>) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        onQueryInteractionState: (cb: () => Record<string, unknown>) => {
+          queryCb = cb;
+          return () => undefined;
+        },
+        selectAgent: vi.fn(),
+        toggleOption: vi.fn(),
+        setPinned: vi.fn(),
+        setInteractionState: vi.fn(),
+        submit,
+        runLocalAction,
+        cancelRun: vi.fn(),
+        repoint: vi.fn(),
+        openInMain: vi.fn(),
+        openSettings: vi.fn(),
+        signIn: vi.fn(),
+        openPermission: vi.fn(),
+        armDictation: vi.fn(async () => true),
+        openExternalUrl: vi.fn(),
+        transcribeWav: vi.fn(async () => ({
+          ok: true,
+          transcript: "voice tail",
+        })),
+        resize: vi.fn(),
+        close: vi.fn(),
+      },
+    });
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+    mountShellHtml(rawCard, "zh-CN");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const input = document.getElementById(
+      "prompt-input",
+    ) as HTMLTextAreaElement;
+
+    // P1-6: Fill 1 (Local + high) -> privacy dot switches to Local (ok); Fill 2 (Cloud + low) -> privacy dot switches to Cloud (warn); Undo -> restores BOTH text AND Local + high!
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-local"]',
+      )!
+      .click();
+    expect(document.getElementById("composer-privacy-dot")?.dataset.tone).toBe(
+      "ok",
+    );
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-cloud"]',
+      )!
+      .click();
+    expect(document.getElementById("composer-privacy-dot")?.dataset.tone).toBe(
+      "warn",
+    );
+    document.getElementById("btn-undo-draft-fill")!.click();
+    expect(input.value).toBe("Inspect locally:");
+    expect(document.getElementById("composer-privacy-dot")?.dataset.tone).toBe(
+      "ok",
+    );
+    expect(document.getElementById("draft-meta-bar")?.textContent).toContain(
+      "Local Qwen",
+    );
+
+    // P1-6: Re-point (new captureId) preserves BOTH draft text AND draftOverride!
+    stateCb?.({
+      ...baseState,
+      capture: {
+        ...(baseState.capture as Record<string, unknown>),
+        captureId: "cap-r2-repointed",
+      },
+    });
+    expect(input.value).toBe("Inspect locally:");
+    expect(document.getElementById("draft-meta-bar")?.textContent).toContain(
+      "Local Qwen",
+    );
+
+    // P2-11: onQueryInteractionState reports live hasDraft: true
+    expect(queryCb?.()).toMatchObject({ hasDraft: true });
+
+    // P1-8: Fill then type new words -> Undo button disappears so Undo cannot wipe typed words!
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-cloud"]',
+      )!
+      .click();
+    expect(document.getElementById("btn-undo-draft-fill")).not.toBeNull();
+    input.value = `${input.value} + user typed words`;
+    input.dispatchEvent(new Event("input"));
+    expect(document.getElementById("btn-undo-draft-fill")).toBeNull();
+
+    // P1-1: Existing Side Chat on agent-cloud, draft override targets agent-local, hot-add block_all -> Send disabled & banner visible!
+    stateCb?.({
+      ...baseState,
+      stage: "chat",
+      sideChatId: "sc-cloud",
+      sideChatAgentActorId: "agent-cloud",
+      pendingTurnCapture: false,
+      privacyRulesVersion: 2,
+      capture: {
+        ...(baseState.capture as Record<string, unknown>),
+        label: "Protected content",
+        isSecure: true,
+        privacyExclusionPolicy: "block_all",
+      },
+    });
+    // Re-bind draft override to agent-local on existing cloud Side Chat
+    // (draft currently targets agent-cloud, switch via fill-local in composer first or verify switch check)
+    stateCb?.({
+      ...baseState,
+      stage: "composer",
+      sideChatId: "sc-cloud",
+      sideChatAgentActorId: "agent-cloud",
+      pendingTurnCapture: false,
+      privacyRulesVersion: 3,
+      capture: {
+        ...(baseState.capture as Record<string, unknown>),
+        label: "Protected content",
+        isSecure: true,
+        privacyExclusionPolicy: "block_all",
+      },
+    });
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill-local"]',
+      )!
+      .click();
+    expect(
+      (document.getElementById("btn-send") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(document.getElementById("guard-banner")?.hidden).toBe(false);
+
+    // P2-17: zh-CN card localizes "Protected content" (never English!) and COPY_FAILED errorCode!
+    expect(
+      document.getElementById("strip-context-label")?.textContent,
+    ).toContain("\u53d7\u4fdd\u62a4\u5185\u5bb9");
+    expect(
+      document.getElementById("strip-context-label")?.textContent,
+    ).not.toContain("Protected content");
+
+    // Reset to normal capture and trigger local_copy returning COPY_FAILED -> localized Chinese error
+    stateCb?.({
+      ...baseState,
+      privacyRulesVersion: 4,
+    });
+    document
+      .querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="copy_capture"]',
+      )!
+      .click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(document.getElementById("guard-banner")?.textContent).toContain(
+      "\u590d\u5236\u6355\u83b7\u5185\u5bb9\u5931\u8d25",
+    );
+    expect(document.getElementById("guard-banner")?.textContent).not.toContain(
+      "Could not copy",
+    );
+
+    // P1-8: submit in-flight, user edits text -> submit resolve MUST NOT clear newly added text
+    input.value = "Draft A";
+    input.dispatchEvent(new Event("input"));
+    document.getElementById("btn-send")!.click();
+    input.value = "Draft A + late transcript";
+    input.dispatchEvent(new Event("input"));
+    submitGate.resolve?.({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(input.value).toBe("Draft A + late transcript");
+  });
 });
