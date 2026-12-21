@@ -592,6 +592,7 @@ export class PocketHandoffModule implements Module {
   #refreshInFlight: Promise<void> | undefined;
   #refreshInFlightEpoch = -1;
   #refreshInFlightVerifyEpoch = -1;
+  #refreshInFlightSkipTargets = false;
   #remoteSyncEpoch = 0;
   #roomActivityRefreshSeq = 0;
   #refreshAbortController: AbortController | undefined;
@@ -1201,7 +1202,13 @@ export class PocketHandoffModule implements Module {
       this.#lastTargetsSyncAt === undefined ||
       this.#now() - this.#lastTargetsSyncAt > DROP_TARGETS_TTL_MS;
     if (this.#dropTargets.length === 0 || stale) {
-      await this.#fetchDropTargets();
+      const syncEpoch = this.#remoteSyncEpoch;
+      await this.#fetchDropTargets({
+        isCurrent: () =>
+          !this.#stopped &&
+          syncEpoch === this.#remoteSyncEpoch &&
+          this.#isOnline(),
+      });
     }
     return [...this.#dropTargets];
   }
@@ -1324,10 +1331,12 @@ export class PocketHandoffModule implements Module {
     if (this.#stopped || !this.#ctx) return Promise.resolve();
     const syncEpoch = this.#remoteSyncEpoch;
     const verifyEpoch = this.#powerAwakeVerifyEpoch;
+    const skipTargets = options.skipTargets ?? false;
     if (
       this.#refreshInFlight &&
       this.#refreshInFlightEpoch === syncEpoch &&
-      this.#refreshInFlightVerifyEpoch === verifyEpoch
+      this.#refreshInFlightVerifyEpoch === verifyEpoch &&
+      (!this.#refreshInFlightSkipTargets || skipTargets)
     ) {
       return this.#refreshInFlight;
     }
@@ -1345,9 +1354,10 @@ export class PocketHandoffModule implements Module {
     this.#refreshAbortController = refreshAbort;
     this.#refreshInFlightEpoch = syncEpoch;
     this.#refreshInFlightVerifyEpoch = verifyEpoch;
+    this.#refreshInFlightSkipTargets = skipTargets;
     const task = this.#refreshState(
       options.timeoutMs ?? this.#inboxTimeoutMs,
-      options.skipTargets ?? false,
+      skipTargets,
       syncEpoch,
       verifyEpoch,
       refreshSeq,
@@ -1360,6 +1370,7 @@ export class PocketHandoffModule implements Module {
         this.#refreshInFlight = undefined;
         this.#refreshInFlightEpoch = -1;
         this.#refreshInFlightVerifyEpoch = -1;
+        this.#refreshInFlightSkipTargets = false;
       }
     });
     this.#refreshInFlight = task;
@@ -1377,15 +1388,19 @@ export class PocketHandoffModule implements Module {
     const ctx = this.#ctx;
     if (!ctx || this.#stopped) return;
 
-    const isCurrentRefresh = (): boolean =>
+    const isCurrentLocalRefresh = (): boolean =>
       !this.#stopped &&
       !refreshAbort.signal.aborted &&
       refreshSeq === this.#roomActivityRefreshSeq &&
-      syncEpoch === this.#remoteSyncEpoch &&
-      this.#isOnline();
+      syncEpoch === this.#remoteSyncEpoch;
+
+    const isCurrentRefresh = (): boolean =>
+      isCurrentLocalRefresh() && this.#isOnline();
 
     const herdr = await this.#readHerdrActivity();
-    if (this.#stopped) return;
+    if (!isCurrentLocalRefresh()) {
+      return;
+    }
     this.#herdrAvailable = Boolean(herdr.available);
     this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
     this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
@@ -1395,15 +1410,6 @@ export class PocketHandoffModule implements Module {
       this.#lastHerdrSyncAt = this.#now();
     }
     this.#updateBurstProgress();
-
-    if (
-      refreshSeq !== this.#roomActivityRefreshSeq ||
-      syncEpoch !== this.#remoteSyncEpoch ||
-      refreshAbort.signal.aborted
-    ) {
-      this.#emitUpdated();
-      return;
-    }
 
     if (!this.#canQueryServer()) {
       if (!this.#isOnline()) {
@@ -1670,7 +1676,12 @@ export class PocketHandoffModule implements Module {
     }
 
     if (isLocalServer) {
-      await this.#updateNetworkPrivacy(networkSettled, daemonNetwork);
+      await this.#updateNetworkPrivacy(
+        networkSettled,
+        daemonNetwork,
+        isCurrentRefresh,
+        refreshAbort.signal,
+      );
       if (!isCurrentRefresh()) return;
     } else {
       this.#networkPrivacy = EMPTY_NETWORK_PRIVACY;
@@ -1689,7 +1700,10 @@ export class PocketHandoffModule implements Module {
       (this.#lastTargetsSyncAt === undefined ||
         this.#now() - this.#lastTargetsSyncAt > DROP_TARGETS_TTL_MS)
     ) {
-      await this.#fetchDropTargets();
+      await this.#fetchDropTargets({
+        isCurrent: isCurrentRefresh,
+        signal: refreshAbort.signal,
+      });
     }
 
     if (!isCurrentRefresh()) return;
@@ -1996,16 +2010,30 @@ export class PocketHandoffModule implements Module {
       | { readonly ok: false; readonly error: unknown }
       | undefined,
     daemonEvents: unknown[] | null,
+    isCurrent: () => boolean,
+    signal: AbortSignal,
   ): Promise<void> {
+    if (!isCurrent()) {
+      if (serverSettled?.ok) void cancelResponseBody(serverSettled.res);
+      return;
+    }
     let serverBody: Partial<NetworkActivitySnapshot> | undefined;
-    if (serverSettled?.ok && serverSettled.res.ok) {
-      try {
-        serverBody =
-          (await serverSettled.res.json()) as Partial<NetworkActivitySnapshot>;
-      } catch {
-        serverBody = undefined;
+    if (serverSettled?.ok) {
+      if (serverSettled.res.ok) {
+        const jsonResult = await raceWithAbort(
+          serverSettled.res.json() as Promise<Partial<NetworkActivitySnapshot>>,
+          signal,
+        );
+        if (jsonResult.aborted || !isCurrent()) {
+          await cancelResponseBody(serverSettled.res);
+          return;
+        }
+        serverBody = jsonResult.ok ? jsonResult.value : undefined;
+      } else {
+        await cancelResponseBody(serverSettled.res);
       }
     }
+    if (!isCurrent()) return;
     this.#networkPrivacy = summarizeNetworkPrivacy(
       serverBody,
       daemonEvents,
@@ -2013,83 +2041,200 @@ export class PocketHandoffModule implements Module {
     );
   }
 
-  async #fetchDropTargets(): Promise<void> {
+  async #fetchDropTargets(options?: {
+    readonly isCurrent?: () => boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<void> {
     const ctx = this.#ctx;
     if (!ctx || this.#stopped || !this.#canQueryServer()) return;
     const { serverUrl, tenantId } = ctx.config.get();
     if (!serverUrl || !tenantId) return;
+
+    const baseCurrent = options?.isCurrent ?? (() => !this.#stopped);
+    const parentSignal = options?.signal;
+    const isCurrent = (): boolean =>
+      !this.#stopped &&
+      !(parentSignal?.aborted ?? false) &&
+      baseCurrent() &&
+      this.#ctx?.config.get().serverUrl === serverUrl &&
+      this.#ctx?.config.get().tenantId === tenantId;
+
+    if (!isCurrent()) return;
+
     let cookie: string | undefined;
     try {
       cookie = await this.#options.sessionCookie(serverUrl);
     } catch {
       return;
     }
-    if (!cookie || this.#stopped) return;
+    if (!cookie || !isCurrent()) return;
 
     const headers = { accept: "application/json", cookie };
+    const fetchWithSignal = (pathname: string): Promise<Response> => {
+      const perRequestTimeout = AbortSignal.timeout(DEFAULT_INBOX_TIMEOUT_MS);
+      const signal =
+        parentSignal && typeof AbortSignal.any === "function"
+          ? AbortSignal.any([perRequestTimeout, parentSignal])
+          : (parentSignal ?? perRequestTimeout);
+      return this.#fetch(new URL(pathname, serverUrl), {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal,
+      });
+    };
+
+    // Collect all results into local temporaries; commit instance fields ONLY
+    // after all awaits finish and isCurrent() still holds.
     const targets: HudDropTarget[] = [];
     const seen = new Set<string>();
-    let anotherMeRoomId: string | undefined;
+    const discoveredRoomNames = new Map<string, string>();
+    let nextAnotherMeRoomId: string | undefined;
+    let nextAnotherMeName: string | undefined;
+    const fallbackAnotherMeName = this.#anotherMeName;
+    const fallbackAnotherMeRoomId = this.#anotherMeRoomId;
 
-    try {
-      const anotherMeResponse = await this.#fetch(
-        new URL(
+    const anotherMeFetch = parentSignal
+      ? await raceWithAbort(
+          fetchWithSignal(
+            `/v0/tenants/${encodeURIComponent(tenantId)}/another-me`,
+          ),
+          parentSignal,
+          (lateRes) => {
+            void cancelResponseBody(lateRes);
+          },
+        )
+      : await fetchWithSignal(
           `/v0/tenants/${encodeURIComponent(tenantId)}/another-me`,
-          serverUrl,
-        ),
-        {
-          method: "GET",
-          headers,
-          redirect: "error",
-          signal: AbortSignal.timeout(DEFAULT_INBOX_TIMEOUT_MS),
-        },
-      );
-      if (anotherMeResponse.ok) {
-        const anotherMe = (await anotherMeResponse.json()) as AnotherMe;
-        if (anotherMe.room_id) {
-          anotherMeRoomId = anotherMe.room_id;
-          this.#anotherMeRoomId = anotherMe.room_id;
-          seen.add(anotherMe.room_id);
+        ).then(
+          (value) => ({ aborted: false as const, ok: true as const, value }),
+          (error: unknown) => ({
+            aborted: false as const,
+            ok: false as const,
+            error,
+          }),
+        );
+    if (anotherMeFetch.aborted || !isCurrent()) {
+      if (!anotherMeFetch.aborted && anotherMeFetch.ok) {
+        await cancelResponseBody(anotherMeFetch.value);
+      }
+      return;
+    }
+    if (anotherMeFetch.ok) {
+      if (anotherMeFetch.value.ok) {
+        const jsonResult = parentSignal
+          ? await raceWithAbort(
+              anotherMeFetch.value.json() as Promise<AnotherMe>,
+              parentSignal,
+            )
+          : await (anotherMeFetch.value.json() as Promise<AnotherMe>).then(
+              (value) => ({
+                aborted: false as const,
+                ok: true as const,
+                value,
+              }),
+              (error: unknown) => ({
+                aborted: false as const,
+                ok: false as const,
+                error,
+              }),
+            );
+        if (jsonResult.aborted || !isCurrent()) {
+          await cancelResponseBody(anotherMeFetch.value);
+          return;
+        }
+        if (jsonResult.ok && jsonResult.value.room_id) {
+          nextAnotherMeRoomId = jsonResult.value.room_id;
+          seen.add(jsonResult.value.room_id);
           targets.push({
-            roomId: anotherMe.room_id,
-            label: this.#anotherMeName || DEFAULT_AGENT_LABEL,
+            roomId: jsonResult.value.room_id,
+            label: fallbackAnotherMeName || DEFAULT_AGENT_LABEL,
             isDefault: true,
           });
         }
+      } else {
+        await cancelResponseBody(anotherMeFetch.value);
       }
-    } catch {
-      // Fall through to rooms list if another-me is temporarily unavailable.
     }
 
-    try {
-      const roomsResponse = await this.#fetch(
-        new URL(
+    if (!isCurrent()) return;
+
+    const roomsFetch = parentSignal
+      ? await raceWithAbort(
+          fetchWithSignal(
+            `/v0/tenants/${encodeURIComponent(tenantId)}/rooms?limit=50`,
+          ),
+          parentSignal,
+          (lateRes) => {
+            void cancelResponseBody(lateRes);
+          },
+        )
+      : await fetchWithSignal(
           `/v0/tenants/${encodeURIComponent(tenantId)}/rooms?limit=50`,
-          serverUrl,
-        ),
-        {
-          method: "GET",
-          headers,
-          redirect: "error",
-          signal: AbortSignal.timeout(DEFAULT_INBOX_TIMEOUT_MS),
-        },
-      );
-      if (roomsResponse.ok) {
-        const page = (await roomsResponse.json()) as Partial<RoomPage>;
-        const resolved = applyRoomsPageToDropTargets({
-          page,
-          targets,
-          seen,
-          roomDisplayNames: this.#roomDisplayNames,
-          anotherMeRoomId: anotherMeRoomId ?? this.#anotherMeRoomId,
-        });
-        if (resolved) this.#anotherMeName = resolved;
+        ).then(
+          (value) => ({ aborted: false as const, ok: true as const, value }),
+          (error: unknown) => ({
+            aborted: false as const,
+            ok: false as const,
+            error,
+          }),
+        );
+    if (roomsFetch.aborted || !isCurrent()) {
+      if (!roomsFetch.aborted && roomsFetch.ok) {
+        await cancelResponseBody(roomsFetch.value);
       }
-    } catch {
-      // Keep any targets collected so far.
+      return;
+    }
+    if (roomsFetch.ok) {
+      if (roomsFetch.value.ok) {
+        const jsonResult = parentSignal
+          ? await raceWithAbort(
+              roomsFetch.value.json() as Promise<Partial<RoomPage>>,
+              parentSignal,
+            )
+          : await (roomsFetch.value.json() as Promise<Partial<RoomPage>>).then(
+              (value) => ({
+                aborted: false as const,
+                ok: true as const,
+                value,
+              }),
+              (error: unknown) => ({
+                aborted: false as const,
+                ok: false as const,
+                error,
+              }),
+            );
+        if (jsonResult.aborted || !isCurrent()) {
+          await cancelResponseBody(roomsFetch.value);
+          return;
+        }
+        if (jsonResult.ok) {
+          const resolved = applyRoomsPageToDropTargets({
+            page: jsonResult.value,
+            targets,
+            seen,
+            roomDisplayNames: discoveredRoomNames,
+            anotherMeRoomId: nextAnotherMeRoomId ?? fallbackAnotherMeRoomId,
+          });
+          if (resolved) nextAnotherMeName = resolved;
+        }
+      } else {
+        await cancelResponseBody(roomsFetch.value);
+      }
     }
 
-    if (!this.#stopped && targets.length > 0) {
+    if (!isCurrent()) return;
+
+    if (nextAnotherMeRoomId) {
+      this.#anotherMeRoomId = nextAnotherMeRoomId;
+    }
+    if (nextAnotherMeName) {
+      this.#anotherMeName = nextAnotherMeName;
+    }
+    for (const [roomId, displayName] of discoveredRoomNames) {
+      this.#roomDisplayNames.set(roomId, displayName);
+    }
+    if (targets.length > 0) {
       this.#dropTargets = targets;
       this.#lastTargetsSyncAt = this.#now();
     }
@@ -2116,11 +2261,25 @@ export class PocketHandoffModule implements Module {
           skipTargets: true,
         });
       } else {
+        const lockRefreshSeq = this.#roomActivityRefreshSeq;
+        const lockSyncEpoch = this.#remoteSyncEpoch;
         const herdr = await this.#readHerdrActivity();
+        if (
+          this.#stopped ||
+          !this.#screenLocked ||
+          lockRefreshSeq !== this.#roomActivityRefreshSeq ||
+          lockSyncEpoch !== this.#remoteSyncEpoch
+        ) {
+          return;
+        }
+        this.#herdrAvailable = Boolean(herdr.available);
         this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
         this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
         this.#herdrPrimaryLabel = herdr.primaryLabel;
         this.#herdrTerminals = herdr.terminals ?? [];
+        if (this.#herdrAvailable) {
+          this.#lastHerdrSyncAt = this.#now();
+        }
       }
 
       if (this.#stopped || !this.#screenLocked) return;

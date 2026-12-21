@@ -4356,4 +4356,502 @@ describe("registerPowerAwakeIpc", () => {
       await host.stop("quit");
     }
   });
+
+  it("R7 P1: gates #readHerdrActivity() commits on refreshSeq/syncEpoch/abort (blocking bidirectional stale overwrites) while preserving current-generation offline sampling", async () => {
+    const emptyHerdr = {
+      available: true,
+      workingCount: 0,
+      blockedCount: 0,
+      terminals: [],
+    };
+    const workingA7 = {
+      available: true,
+      workingCount: 1,
+      blockedCount: 0,
+      terminals: [
+        {
+          address: "A7",
+          label: "Agent A7",
+          status: "working" as const,
+          isRemote: false,
+        },
+      ],
+    };
+
+    const runHerdrRaceScenario = async (
+      mode:
+        | "stale-empty-over-working"
+        | "stale-empty-while-paused"
+        | "stale-working-over-idle",
+    ) => {
+      let nowMs = 1_700_000_000_000;
+      let herdrCall = 0;
+      let resolveFirstHerdr!: (
+        summary: typeof emptyHerdr | typeof workingA7,
+      ) => void;
+      const blocker = createFakeBlocker();
+
+      const pocket = new PocketHandoffModule({
+        screenLock: { onLockChange: () => () => {} },
+        sessionCookie: async () => "linger_session=test",
+        now: () => nowMs,
+        pollIntervalMs: 0,
+        minRefreshGapMs: 0,
+        readHerdrActivity: () => {
+          herdrCall += 1;
+          if (herdrCall === 1) {
+            return new Promise((resolve) => {
+              resolveFirstHerdr = resolve;
+            });
+          }
+          return Promise.resolve(
+            mode === "stale-working-over-idle" ? emptyHerdr : workingA7,
+          );
+        },
+        fetcher: async () =>
+          new Response(
+            JSON.stringify({
+              decisions: [],
+              running_room_ids: [],
+              running_tasks: [],
+              failed_rooms: [],
+            }),
+            { status: 200 },
+          ),
+      });
+
+      const guard = new PowerAwakeLingerxModule({
+        host: { blocker: blocker.api },
+        releaseDebounceMs: 4_000,
+        reconcileIntervalMs: 0,
+        now: () => nowMs,
+      });
+
+      const host = testHost(
+        [
+          stubModule("Config"),
+          {
+            ...stubModule("ComputerDaemon"),
+            running: () => 0,
+            executingOperations: () => 0,
+            reportsExecutingOperations: () => true,
+            modelInvokes: () => 0,
+            state: () => "ready",
+            connection: () => "connected",
+          } as never,
+          {
+            ...stubModule("Status"),
+            current: () => ({ tone: "online", label: "Online", running: 0 }),
+          } as never,
+          stubModule("Language"),
+          pocket,
+          guard,
+        ],
+        {
+          serverUrl: "http://127.0.0.1:8080",
+          tenantId: "tenant-1",
+          hudIsland: { enabled: true, anchor: "top-center" },
+        },
+      );
+
+      await host.start();
+      await vi.waitFor(() => expect(herdrCall).toBe(1));
+
+      // Trigger a newer refresh (#2) via off -> on + hud-island.changed while #1 hangs!
+      guard.updatePreferences({ mode: "off" });
+      guard.updatePreferences({ mode: "prevent-app-suspension" });
+      host.ctx.bus.emit("hud-island.changed");
+
+      if (mode === "stale-working-over-idle") {
+        await vi.waitFor(() => expect(herdrCall).toBeGreaterThanOrEqual(2));
+        await new Promise((r) => setTimeout(r, 20));
+        expect(guard.activeRunIds()).toEqual([]);
+        expect(guard.snapshot().blocking).toBe(false);
+
+        // Late stale #1 resolves with working A7 -> MUST be discarded (no false lock)!
+        resolveFirstHerdr(workingA7);
+        await new Promise((r) => setTimeout(r, 25));
+        await guard.reconcileNow();
+        expect(pocket.powerAwakeActivity().localTerminalRunIds).toEqual([]);
+        expect(guard.activeRunIds()).toEqual([]);
+        expect(guard.snapshot().blocking).toBe(false);
+        expect(blocker.startedHistory).toHaveLength(0);
+      } else {
+        await vi.waitFor(() => {
+          expect(guard.activeRunIds()).toEqual(["pocket:terminal:A7"]);
+          expect(guard.snapshot().blocking).toBe(true);
+        });
+        expect(blocker.startedHistory).toHaveLength(1);
+
+        if (mode === "stale-empty-while-paused") {
+          guard.setTemporaryPause(true);
+          expect(guard.snapshot()).toMatchObject({
+            effectiveState: "paused_manual",
+            temporarilyPaused: true,
+            blocking: false,
+          });
+        }
+
+        // Late stale #1 resolves with empty herdr -> MUST NOT wipe A7, stop lock, or reset paused_manual!
+        resolveFirstHerdr(emptyHerdr);
+        await new Promise((r) => setTimeout(r, 25));
+        expect(pocket.powerAwakeActivity().localTerminalRunIds).toEqual([
+          "pocket:terminal:A7",
+        ]);
+        expect(guard.activeRunIds()).toEqual(["pocket:terminal:A7"]);
+
+        if (mode === "stale-empty-while-paused") {
+          expect(guard.snapshot()).toMatchObject({
+            effectiveState: "paused_manual",
+            temporarilyPaused: true,
+            blocking: false,
+          });
+          // Subsequent refresh still sees A7 and keeps start count at 1!
+          nowMs += 5_000;
+          await pocket.refreshNow();
+          expect(guard.snapshot().effectiveState).toBe("paused_manual");
+          expect(blocker.startedHistory).toHaveLength(1);
+        } else {
+          expect(guard.snapshot().blocking).toBe(true);
+          expect(guard.snapshot().debouncingRelease).toBe(false);
+          expect(blocker.active.size).toBe(1);
+        }
+      }
+
+      await host.stop("quit");
+    };
+
+    // 1. Old empty late arrival does not clear working A7 or drop lock.
+    await runHerdrRaceScenario("stale-empty-over-working");
+    // 2. Old empty late arrival after pause does not reset paused_manual or re-lock (start=1).
+    await runHerdrRaceScenario("stale-empty-while-paused");
+    // 3. Reverse order: old working A7 late arrival does not lock idle machine.
+    await runHerdrRaceScenario("stale-working-over-idle");
+
+    // 4. Offline current-generation local Herdr sampling still commits cleanly!
+    const offlineBlocker = createFakeBlocker();
+    const offlinePocket = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => undefined,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      readHerdrActivity: async () => workingA7,
+      fetcher: async () => {
+        throw new Error("should not fetch while offline");
+      },
+    });
+    const offlineGuard = new PowerAwakeLingerxModule({
+      host: { blocker: offlineBlocker.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+    });
+    const offlineHost = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "disconnected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "offline", label: "Offline", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        offlinePocket,
+        offlineGuard,
+      ],
+      { serverUrl: "http://127.0.0.1:8080", tenantId: "tenant-1" },
+    );
+    await offlineHost.start();
+    await offlinePocket.refreshNow();
+    expect(offlinePocket.powerAwakeActivity().localTerminalRunIds).toEqual([
+      "pocket:terminal:A7",
+    ]);
+    expect(offlineGuard.activeRunIds()).toEqual(["pocket:terminal:A7"]);
+    expect(offlineGuard.snapshot().blocking).toBe(true);
+    await offlineHost.stop("quit");
+  });
+
+  it("R7 P2 (real loopback HTTP): prevents stale /rooms and delayed network-activity bodies from overwriting newer drop targets, 60s cache TTL, or pendingApprovals", async () => {
+    let nowMs = 1_700_000_000_000;
+    let roomsServerCall = 0;
+    let networkServerCall = 0;
+
+    const server = http.createServer((req, res) => {
+      const pathname = req.url ?? "";
+      if (pathname.includes("/another-me")) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+      if (pathname.includes("/rooms")) {
+        roomsServerCall += 1;
+        const roomId = roomsServerCall === 1 ? "rold" : "rnew";
+        const roomName = roomsServerCall === 1 ? "Old Room" : "New Room";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            items: [{ id: roomId, name: roomName, kind: "group" }],
+          }),
+        );
+        return;
+      }
+      if (pathname.includes("/v0/local/network-activity")) {
+        networkServerCall += 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            networkServerCall === 1
+              ? { pending: [], events: [] }
+              : { pending: [{ id: "approval-1" }], events: [] },
+          ),
+        );
+        return;
+      }
+      if (pathname.includes("/room-activity")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            running_room_ids: [],
+            running_tasks: [],
+            failed_rooms: [],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ decisions: [] }));
+    });
+
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    const serverUrl = `http://127.0.0.1:${String(port)}`;
+
+    // Sub-test 1: Old /rooms response hangs (ignoring abort) while refresh #2 commits `rnew`.
+    let firstRoomsIntercepted = false;
+    let releaseFirstRooms!: () => void;
+    const firstRoomsGate = new Promise<void>((resolve) => {
+      releaseFirstRooms = resolve;
+    });
+    const roomsWrappedFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("/rooms") && !firstRoomsIntercepted) {
+        firstRoomsIntercepted = true;
+        const realRes = await fetch(input, {
+          method: init?.method,
+          headers: init?.headers,
+          redirect: init?.redirect,
+        });
+        await firstRoomsGate;
+        return realRes;
+      }
+      return fetch(input, init);
+    };
+
+    const blocker1 = createFakeBlocker();
+    const pocket1 = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      fetcher: roomsWrappedFetch,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+    });
+    const guard1 = new PowerAwakeLingerxModule({
+      host: { blocker: blocker1.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+    const host1 = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket1,
+        guard1,
+      ],
+      {
+        serverUrl,
+        tenantId: "tenant-1",
+        hudIsland: { enabled: true, anchor: "top-center" },
+      },
+    );
+
+    try {
+      await host1.start();
+      await vi.waitFor(() => expect(firstRoomsIntercepted).toBe(true));
+
+      // Trigger refresh #2 at tNew: writes `rnew` and stamps #lastTargetsSyncAt = tNew.
+      const tNew = nowMs + 1_000;
+      nowMs = tNew;
+      guard1.updatePreferences({ mode: "off" });
+      guard1.updatePreferences({ mode: "prevent-app-suspension" });
+      host1.ctx.bus.emit("hud-island.changed");
+      await vi.waitFor(() => {
+        expect(pocket1.snapshot().dropTargets[0]?.roomId).toBe("rnew");
+      });
+
+      // Advance clock by 30s and release stale /rooms (`rold`) -> MUST NOT overwrite `rnew` or refresh 60s TTL!
+      nowMs = tNew + 30_000;
+      releaseFirstRooms();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(pocket1.snapshot().dropTargets[0]?.roomId).toBe("rnew");
+
+      // Advance to tNew + 60_001ms: if stale /rooms had refreshed the 60s TTL at
+      // tNew + 30_000, ensureDropTargets() would NOT re-fetch here!
+      const callsBeforeExpiry = roomsServerCall;
+      nowMs = tNew + 60_001;
+      await pocket1.ensureDropTargets();
+      expect(roomsServerCall).toBeGreaterThan(callsBeforeExpiry);
+    } finally {
+      releaseFirstRooms();
+      await host1.stop("quit");
+    }
+
+    // Sub-test 2: Delayed /v0/local/network-activity body (ignoring abort) MUST NOT
+    // overwrite newer pendingApprovals=1 back to 0!
+    networkServerCall = 0;
+    let firstNetworkBodyIntercepted = false;
+    let releaseFirstNetworkBody!: () => void;
+    const firstNetworkBodyGate = new Promise<void>((resolve) => {
+      releaseFirstNetworkBody = resolve;
+    });
+    const networkWrappedFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (
+        url.includes("/v0/local/network-activity") &&
+        !firstNetworkBodyIntercepted
+      ) {
+        firstNetworkBodyIntercepted = true;
+        const realRes = await fetch(input, {
+          method: init?.method,
+          headers: init?.headers,
+          redirect: init?.redirect,
+        });
+        const payload = await realRes.json();
+        // Return a Response-like object whose .json() resolves late after refresh #2
+        // even if the parent AbortSignal fired.
+        return {
+          ok: true,
+          status: 200,
+          body: null,
+          bodyUsed: false,
+          json: async () => {
+            await firstNetworkBodyGate;
+            return payload;
+          },
+        } as unknown as Response;
+      }
+      return fetch(input, init);
+    };
+
+    const blocker2 = createFakeBlocker();
+    const pocket2 = new PocketHandoffModule({
+      screenLock: { onLockChange: () => () => {} },
+      sessionCookie: async () => "linger_session=test",
+      now: () => nowMs,
+      pollIntervalMs: 0,
+      minRefreshGapMs: 0,
+      fetcher: networkWrappedFetch,
+      readHerdrActivity: async () => ({
+        available: false,
+        workingCount: 0,
+        blockedCount: 0,
+      }),
+    });
+    const guard2 = new PowerAwakeLingerxModule({
+      host: { blocker: blocker2.api },
+      releaseDebounceMs: 0,
+      reconcileIntervalMs: 0,
+      now: () => nowMs,
+    });
+    const host2 = testHost(
+      [
+        stubModule("Config"),
+        {
+          ...stubModule("ComputerDaemon"),
+          running: () => 0,
+          executingOperations: () => 0,
+          reportsExecutingOperations: () => true,
+          modelInvokes: () => 0,
+          state: () => "ready",
+          connection: () => "connected",
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({ tone: "online", label: "Online", running: 0 }),
+        } as never,
+        stubModule("Language"),
+        pocket2,
+        guard2,
+      ],
+      {
+        serverUrl,
+        tenantId: "tenant-1",
+        hudIsland: { enabled: true, anchor: "top-center" },
+      },
+    );
+
+    try {
+      await host2.start();
+      await vi.waitFor(() => expect(firstNetworkBodyIntercepted).toBe(true));
+
+      // Trigger refresh #2 -> sets pendingApprovals = 1.
+      guard2.updatePreferences({ mode: "off" });
+      guard2.updatePreferences({ mode: "prevent-app-suspension" });
+      host2.ctx.bus.emit("hud-island.changed");
+      await vi.waitFor(() => {
+        expect(
+          pocket2.snapshot().trayActivity.networkPrivacy?.pendingApprovals,
+        ).toBe(1);
+      });
+
+      // Release delayed stale network-activity body (pending: []) -> MUST NOT overwrite 1 -> 0!
+      releaseFirstNetworkBody();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(
+        pocket2.snapshot().trayActivity.networkPrivacy?.pendingApprovals,
+      ).toBe(1);
+    } finally {
+      releaseFirstNetworkBody();
+      await host2.stop("quit");
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
