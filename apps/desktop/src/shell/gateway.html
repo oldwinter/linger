@@ -2222,15 +2222,24 @@
           // ownership could not be verified, never claim services are stopped
           // based on an unverified fallback instance directory!
           const reconcileUnverified = gm?.serviceReconcileVerified === false;
-          // When a direct controller refresh (refreshResourceState) has already
-          // advanced past the renderer's cached resource snapshot, never trust
-          // stale stopped rows that are absent from controller.stoppedServices.
-          const snapOlderThanController =
-            typeof snap?.snapshotSeq === "number" &&
+          const hasVerifiedControllerStats =
+            !reconcileUnverified &&
             typeof gm?.resourceSnapshotSeq === "number" &&
-            snap.snapshotSeq < gm.resourceSnapshotSeq;
+            Number.isFinite(gm.resourceSnapshotSeq) &&
+            gm.resourceSnapshotSeq > 0 &&
+            Array.isArray(gm?.stoppedServices);
+          // When a direct controller refresh or cold-boot snapshot has already
+          // advanced past the renderer's cached resource snapshot (or arrived
+          // before the first IPC snapshot populated state.resources), trust the
+          // verified controller stoppedServices instead of stale/empty cache.
+          const snapMissingOrOlderThanController =
+            (!snap && hasVerifiedControllerStats) ||
+            (typeof snap?.snapshotSeq === "number" &&
+              typeof gm?.resourceSnapshotSeq === "number" &&
+              snap.snapshotSeq < gm.resourceSnapshotSeq);
           const controllerStoppedSet =
-            snapOlderThanController && Array.isArray(gm?.stoppedServices)
+            snapMissingOrOlderThanController &&
+            Array.isArray(gm?.stoppedServices)
               ? new Set(gm.stoppedServices)
               : null;
           let stoppedCount = 0;
@@ -2300,7 +2309,7 @@
               : 0;
           const svcStatus = computeServiceStopStatus(res, gm);
           const saved = computeEstimatedSavedBytes(svcStatus, gm);
-          if (!res && !state.resourcesAttempted) {
+          if (!res && !state.resourcesAttempted && !svcStatus.known) {
             $("memory-capsule-text").textContent = t("memoryCapsuleLoading");
           } else if (!svcStatus.known) {
             $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
@@ -3136,6 +3145,7 @@
         let latestAppliedResourceSeq = 0;
         let latestAppliedServerSeq = 0;
         let latestControllerSnapshotSeq = 0;
+        let staleEmptyBackfillTriggered = false;
 
         function syncControllerSnapshotSeq(gm) {
           if (
@@ -3161,6 +3171,10 @@
                 serverSeq <= latestAppliedServerSeq ||
                 serverSeq < latestControllerSnapshotSeq
               ) {
+                if (!state.resources && !staleEmptyBackfillTriggered) {
+                  staleEmptyBackfillTriggered = true;
+                  void refreshResources();
+                }
                 return;
               }
               latestAppliedServerSeq = serverSeq;
@@ -3169,9 +3183,16 @@
                 localSeq,
               );
             } else {
-              if (localSeq <= latestAppliedResourceSeq) return;
+              if (localSeq <= latestAppliedResourceSeq) {
+                if (!state.resources && !staleEmptyBackfillTriggered) {
+                  staleEmptyBackfillTriggered = true;
+                  void refreshResources();
+                }
+                return;
+              }
               latestAppliedResourceSeq = localSeq;
             }
+            staleEmptyBackfillTriggered = false;
             state.resources = snapshot;
             state.resourcesAttempted = true;
           } catch {

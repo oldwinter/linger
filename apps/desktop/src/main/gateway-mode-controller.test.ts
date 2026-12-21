@@ -1868,4 +1868,89 @@ describe("GatewayModeController", () => {
     expect(ctrl3.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
     expect(ctrl3.getState().resourceSnapshotSeq).toBe(inflightIpcSeq);
   });
+
+  it("retains valid IPC seq=1 completed BEFORE start() and adopts it when cold-boot probe rejects or times out (Round-8 P1)", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "linger-gw-r8-prestart-"));
+    tempDirs.push(root);
+    const home = path.join(root, "home");
+    const instRoot = instanceRoot({ name: "desktop", home });
+    mkdirSync(path.join(instRoot, "native", "processes"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    writeFileSync(
+      path.join(instRoot, "instance.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        name: "desktop",
+        mode: "source-native",
+        root: instRoot,
+        project: composeProject(instRoot, "desktop"),
+        origin: "http://localhost:3000",
+        port: 3000,
+        releaseDir: "/source",
+        computerConfig: path.join(instRoot, "computer", "config.json"),
+        computerExecutable: "linger-computer",
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+    writeFileSync(
+      path.join(instRoot, "native", "processes", "teamhub.json"),
+      "",
+      { mode: 0o600 },
+    );
+
+    const realBridge = new ResourceManagerBridge({
+      requestDaemon: async () => ({ status: 200, body: {} }),
+      getAppMetrics: () => [],
+      resolveLocalServerHome: () => home,
+      homeDir: home,
+    });
+    const preStartSnap = await realBridge.getSnapshot();
+
+    // Case A: IPC seq=1 completes BEFORE start() is called, then cold-boot probe rejects.
+    const { ctx: ctxReject } = createTestContext("gateway");
+    const fakeReject = createFakeTargets();
+    const ctrlReject = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => Promise.reject(new Error("cold boot probe failed")),
+      },
+      resolveTargets: () => fakeReject.targets,
+      now: () => "2026-12-22T02:25:00.000Z",
+    });
+
+    const seqBeforeStartA = ctrlReject.beginResourceSnapshotSync();
+    expect(seqBeforeStartA).toBe(1);
+    ctrlReject.syncResourceSnapshot(preStartSnap, seqBeforeStartA);
+
+    await ctrlReject.start(ctxReject);
+    expect(ctrlReject.getState().phase).toBe("gateway");
+    expect(ctrlReject.getState().stoppedServicesCount).toBe(5);
+    expect(ctrlReject.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrlReject.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrlReject.getState().resourceSnapshotSeq).toBe(1);
+
+    // Case B: IPC seq=1 completes BEFORE start() is called, then cold-boot probe times out (1500ms).
+    const { ctx: ctxTimeout } = createTestContext("gateway");
+    const fakeTimeout = createFakeTargets();
+    const ctrlTimeout = new GatewayModeController({
+      resourceManager: {
+        getSnapshot: () => new Promise<never>(() => {}),
+      },
+      resolveTargets: () => fakeTimeout.targets,
+      now: () => "2026-12-22T02:26:00.000Z",
+    });
+
+    const seqBeforeStartB = ctrlTimeout.beginResourceSnapshotSync();
+    expect(seqBeforeStartB).toBe(1);
+    ctrlTimeout.syncResourceSnapshot(preStartSnap, seqBeforeStartB);
+
+    await ctrlTimeout.start(ctxTimeout);
+    expect(ctrlTimeout.getState().phase).toBe("gateway");
+    expect(ctrlTimeout.getState().stoppedServicesCount).toBe(5);
+    expect(ctrlTimeout.getState().stoppedServices).not.toContain("teamhub");
+    expect(ctrlTimeout.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
+    expect(ctrlTimeout.getState().resourceSnapshotSeq).toBe(1);
+  });
 });

@@ -136,8 +136,7 @@ export class GatewayModeController implements Module {
   #spaSavedBaselineBytes = 0;
   #nextResourceSnapshotSeq = 0;
   #latestAppliedResourceSnapshotSeq = 0;
-  #coldBootingGateway = false;
-  #pendingColdBootSnapshot:
+  #pendingGatewaySnapshot:
     | {
         readonly snapshot: GatewayModeResourceSnapshot;
         readonly seq: number;
@@ -173,148 +172,141 @@ export class GatewayModeController implements Module {
     this.#degradedDaemonModePendingFull = false;
     this.#serviceBaselineBytes = undefined;
     this.#spaSavedBaselineBytes = 0;
-    this.#coldBootingGateway = false;
-    this.#pendingColdBootSnapshot = undefined;
     if (this.#stopping) return;
     const savedAppMode = ctx.config.get().appMode ?? "full";
     if (savedAppMode === "gateway") {
-      this.#coldBootingGateway = true;
+      const targets = this.#resolveTargets();
+      const coldBootErrors: string[] = [];
+      let servicesVerifiedStopped = true;
       try {
-        const targets = this.#resolveTargets();
-        const coldBootErrors: string[] = [];
-        let servicesVerifiedStopped = true;
+        this.#releaseRecoveryHold =
+          await targets.localServer?.suspendRecovery("gateway_mode");
+      } catch (error) {
+        servicesVerifiedStopped = false;
+        const msg = error instanceof Error ? error.message : String(error);
+        coldBootErrors.push(`Recovery hold failed: ${msg}`);
+        ctx.log.warn("gateway_mode.cold_boot_recovery_hold_failed", {
+          error: msg,
+        });
+      }
+      targets.windows?.showGatewayConsole({ respectBackground: true });
+      try {
+        await targets.coreModules?.setGatewayModeSuspended(true);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        coldBootErrors.push(`Core modules suspend failed: ${msg}`);
+        ctx.log.warn("gateway_mode.cold_boot_modules_suspend_failed", {
+          error: msg,
+        });
+      }
+      if (targets.localServer?.reconcileGatewayModeStrayServices) {
         try {
-          this.#releaseRecoveryHold =
-            await targets.localServer?.suspendRecovery("gateway_mode");
+          await targets.localServer.reconcileGatewayModeStrayServices();
         } catch (error) {
           servicesVerifiedStopped = false;
           const msg = error instanceof Error ? error.message : String(error);
-          coldBootErrors.push(`Recovery hold failed: ${msg}`);
-          ctx.log.warn("gateway_mode.cold_boot_recovery_hold_failed", {
+          coldBootErrors.push(`Service reconciliation failed: ${msg}`);
+          ctx.log.warn("gateway_mode.cold_boot_reconcile_failed", {
             error: msg,
           });
         }
-        targets.windows?.showGatewayConsole({ respectBackground: true });
+      }
+      if (targets.daemon) {
         try {
-          await targets.coreModules?.setGatewayModeSuspended(true);
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          coldBootErrors.push(`Core modules suspend failed: ${msg}`);
-          ctx.log.warn("gateway_mode.cold_boot_modules_suspend_failed", {
-            error: msg,
-          });
-        }
-        if (targets.localServer?.reconcileGatewayModeStrayServices) {
-          try {
-            await targets.localServer.reconcileGatewayModeStrayServices();
-          } catch (error) {
-            servicesVerifiedStopped = false;
-            const msg = error instanceof Error ? error.message : String(error);
-            coldBootErrors.push(`Service reconciliation failed: ${msg}`);
-            ctx.log.warn("gateway_mode.cold_boot_reconcile_failed", {
-              error: msg,
-            });
-          }
-        }
-        if (targets.daemon) {
-          try {
-            const modeRes = await this.#setDaemonModeWithReadback(
-              targets,
-              "gateway_only",
-            );
-            if (!modeRes.ok) {
-              const msg =
-                modeRes.error ??
-                "Failed to switch Local Computer Daemon to gateway_only mode.";
-              coldBootErrors.push(`Daemon mode failed: ${msg}`);
-              ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
-                error: msg,
-                ...(modeRes.actualMode
-                  ? { actual_mode: modeRes.actualMode }
-                  : {}),
-              });
-            }
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
+          const modeRes = await this.#setDaemonModeWithReadback(
+            targets,
+            "gateway_only",
+          );
+          if (!modeRes.ok) {
+            const msg =
+              modeRes.error ??
+              "Failed to switch Local Computer Daemon to gateway_only mode.";
             coldBootErrors.push(`Daemon mode failed: ${msg}`);
             ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
               error: msg,
+              ...(modeRes.actualMode
+                ? { actual_mode: modeRes.actualMode }
+                : {}),
             });
           }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          coldBootErrors.push(`Daemon mode failed: ${msg}`);
+          ctx.log.warn("gateway_mode.cold_boot_daemon_mode_failed", {
+            error: msg,
+          });
         }
-
-        let gatewayAutoStartError: string | undefined;
-        if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
-          gatewayAutoStartError = await this.#ensureGatewayRunning();
-        }
-        let stoppedServices: string[] = servicesVerifiedStopped
-          ? [...GATEWAY_STOPPED_SERVICES]
-          : [];
-        let estimatedSavedBytes = servicesVerifiedStopped
-          ? DEFAULT_ESTIMATED_SAVED_BYTES
-          : 0;
-        let coldBootCandidate:
-          | {
-              readonly snapshot: GatewayModeResourceSnapshot;
-              readonly seq: number;
-            }
-          | undefined;
-        if (servicesVerifiedStopped && this.#options.resourceManager) {
-          const coldBootSeq = this.beginResourceSnapshotSync();
-          const snap = await this.#probeResourceSnapshot();
-          const hasManagedServiceRows = Boolean(
-            snap?.coreServices?.some((svc) =>
-              (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id),
-            ),
-          );
-          // Only promote the cold-boot probe as an applied snapshot when it
-          // actually succeeded with managed service rows; timed-out or failed
-          // probes MUST NEVER advance latestAppliedResourceSnapshotSeq.
-          if (snap && hasManagedServiceRows) {
-            coldBootCandidate = { snapshot: snap, seq: coldBootSeq };
-          }
-        }
-        const pendingSnapshot = this.#takePendingColdBootSnapshot();
-        let winningCandidate = coldBootCandidate;
-        if (
-          pendingSnapshot &&
-          (!winningCandidate || pendingSnapshot.seq > winningCandidate.seq)
-        ) {
-          winningCandidate = pendingSnapshot;
-        }
-        if (servicesVerifiedStopped && winningCandidate) {
-          stoppedServices = this.#extractVerifiedStoppedServices(
-            winningCandidate.snapshot.coreServices,
-          );
-          estimatedSavedBytes =
-            this.#computeSavingsForStoppedServices(stoppedServices);
-          this.#latestAppliedResourceSnapshotSeq = Math.max(
-            this.#latestAppliedResourceSnapshotSeq,
-            winningCandidate.seq,
-          );
-        }
-        const coldBootError =
-          coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
-        const appliedSeq = this.#latestAppliedResourceSnapshotSeq;
-        this.#setState({
-          appMode: "gateway",
-          phase: "gateway",
-          stoppedServicesCount: stoppedServices.length,
-          stoppedServices,
-          serviceReconcileVerified: servicesVerifiedStopped,
-          ...(appliedSeq > 0 ? { resourceSnapshotSeq: appliedSeq } : {}),
-          estimatedSavedBytes,
-          ...(coldBootError ? { lastError: coldBootError } : {}),
-          ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
-          updatedAt: this.#now(),
-        });
-        return;
-      } finally {
-        this.#coldBootingGateway = false;
-        this.#pendingColdBootSnapshot = undefined;
       }
+
+      let gatewayAutoStartError: string | undefined;
+      if (ctx.config.get().gatewayConsole?.autoStartGateway !== false) {
+        gatewayAutoStartError = await this.#ensureGatewayRunning();
+      }
+      let stoppedServices: string[] = servicesVerifiedStopped
+        ? [...GATEWAY_STOPPED_SERVICES]
+        : [];
+      let estimatedSavedBytes = servicesVerifiedStopped
+        ? DEFAULT_ESTIMATED_SAVED_BYTES
+        : 0;
+      let coldBootCandidate:
+        | {
+            readonly snapshot: GatewayModeResourceSnapshot;
+            readonly seq: number;
+          }
+        | undefined;
+      if (servicesVerifiedStopped && this.#options.resourceManager) {
+        const coldBootSeq = this.beginResourceSnapshotSync();
+        const snap = await this.#probeResourceSnapshot();
+        const hasManagedServiceRows = Boolean(
+          snap?.coreServices?.some((svc) =>
+            (GATEWAY_STOPPED_SERVICES as readonly string[]).includes(svc.id),
+          ),
+        );
+        // Only promote the cold-boot probe as an applied snapshot when it
+        // actually succeeded with managed service rows; timed-out or failed
+        // probes MUST NEVER advance latestAppliedResourceSnapshotSeq.
+        if (snap && hasManagedServiceRows) {
+          coldBootCandidate = { snapshot: snap, seq: coldBootSeq };
+        }
+      }
+      const pendingSnapshot = this.#takePendingGatewaySnapshot();
+      let winningCandidate = coldBootCandidate;
+      if (
+        pendingSnapshot &&
+        (!winningCandidate || pendingSnapshot.seq > winningCandidate.seq)
+      ) {
+        winningCandidate = pendingSnapshot;
+      }
+      if (servicesVerifiedStopped && winningCandidate) {
+        stoppedServices = this.#extractVerifiedStoppedServices(
+          winningCandidate.snapshot.coreServices,
+        );
+        estimatedSavedBytes =
+          this.#computeSavingsForStoppedServices(stoppedServices);
+        this.#latestAppliedResourceSnapshotSeq = Math.max(
+          this.#latestAppliedResourceSnapshotSeq,
+          winningCandidate.seq,
+        );
+      }
+      const coldBootError =
+        coldBootErrors.length > 0 ? coldBootErrors.join("; ") : undefined;
+      const appliedSeq = this.#latestAppliedResourceSnapshotSeq;
+      this.#setState({
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: stoppedServices.length,
+        stoppedServices,
+        serviceReconcileVerified: servicesVerifiedStopped,
+        ...(appliedSeq > 0 ? { resourceSnapshotSeq: appliedSeq } : {}),
+        estimatedSavedBytes,
+        ...(coldBootError ? { lastError: coldBootError } : {}),
+        ...(gatewayAutoStartError ? { gatewayAutoStartError } : {}),
+        updatedAt: this.#now(),
+      });
+      return;
     }
 
+    this.#pendingGatewaySnapshot = undefined;
     this.#setState({
       appMode: "full",
       phase: "full",
@@ -370,11 +362,10 @@ export class GatewayModeController implements Module {
     }
     if (this.#state.phase !== "gateway") {
       if (
-        this.#coldBootingGateway &&
-        (!this.#pendingColdBootSnapshot ||
-          effectiveSeq > this.#pendingColdBootSnapshot.seq)
+        !this.#pendingGatewaySnapshot ||
+        effectiveSeq > this.#pendingGatewaySnapshot.seq
       ) {
-        this.#pendingColdBootSnapshot = { snapshot, seq: effectiveSeq };
+        this.#pendingGatewaySnapshot = { snapshot, seq: effectiveSeq };
       }
       return this.#state;
     }
@@ -723,6 +714,7 @@ export class GatewayModeController implements Module {
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = baseline.perServiceBytes;
       this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+      this.#pendingGatewaySnapshot = undefined;
       this.#latestAppliedResourceSnapshotSeq = this.beginResourceSnapshotSync();
 
       this.#setState({
@@ -870,6 +862,7 @@ export class GatewayModeController implements Module {
         this.#degradedDaemonModePendingFull = true;
         this.#serviceBaselineBytes = baseline.perServiceBytes;
         this.#spaSavedBaselineBytes = baseline.spaSavedBytes;
+        this.#pendingGatewaySnapshot = undefined;
         this.#latestAppliedResourceSnapshotSeq =
           this.beginResourceSnapshotSync();
         this.#setState({
@@ -891,6 +884,7 @@ export class GatewayModeController implements Module {
         } else if (daemonRollbackUnconfirmed) {
           this.#degradedDaemonModePendingFull = true;
         }
+        this.#pendingGatewaySnapshot = undefined;
         this.#setState({
           appMode: "full",
           phase: "full",
@@ -1037,6 +1031,7 @@ export class GatewayModeController implements Module {
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
       this.#spaSavedBaselineBytes = 0;
+      this.#pendingGatewaySnapshot = undefined;
 
       this.#setState({
         appMode: "full",
@@ -1196,6 +1191,7 @@ export class GatewayModeController implements Module {
         this.#degradedDaemonModePendingFull = false;
         this.#serviceBaselineBytes = undefined;
         this.#spaSavedBaselineBytes = 0;
+        this.#pendingGatewaySnapshot = undefined;
         this.#setState({
           appMode: "full",
           phase: "full",
@@ -1288,6 +1284,7 @@ export class GatewayModeController implements Module {
       this.#degradedDaemonModePendingFull = false;
       this.#serviceBaselineBytes = undefined;
       this.#spaSavedBaselineBytes = 0;
+      this.#pendingGatewaySnapshot = undefined;
       this.#setState({
         appMode: "full",
         phase: "full",
@@ -1344,14 +1341,14 @@ export class GatewayModeController implements Module {
     }
   }
 
-  #takePendingColdBootSnapshot():
+  #takePendingGatewaySnapshot():
     | {
         readonly snapshot: GatewayModeResourceSnapshot;
         readonly seq: number;
       }
     | undefined {
-    const pending = this.#pendingColdBootSnapshot;
-    this.#pendingColdBootSnapshot = undefined;
+    const pending = this.#pendingGatewaySnapshot;
+    this.#pendingGatewaySnapshot = undefined;
     return pending;
   }
 

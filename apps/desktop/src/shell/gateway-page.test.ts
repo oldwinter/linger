@@ -1710,4 +1710,197 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("uses verified broadcast stats immediately before first IPC resolves and triggers single-shot backfill when stale initial IPC A is dropped while state.resources is empty (Round-8 P2)", async () => {
+    let callCount = 0;
+    let releaseFirstIpcA!: () => void;
+    const firstIpcAGate = new Promise<void>((resolve) => {
+      releaseFirstIpcA = resolve;
+    });
+
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeState: {
+        appMode: "gateway",
+        phase: "gateway",
+        stoppedServicesCount: 6,
+        stoppedServices: [
+          "postgres",
+          "teamhub",
+          "node-services",
+          "web",
+          "livekit",
+          "rustxng",
+        ],
+        serviceReconcileVerified: true,
+        estimatedSavedBytes: 720 * 1024 * 1024,
+      },
+      resourcesSnapshot: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          // Hold initial IPC A (seq=1, stale healthy 6/6) until after broadcast B (seq=2).
+          await firstIpcAGate;
+          return {
+            snapshotSeq: 1,
+            host: {
+              ramUsedBytes: 8 * 1024 ** 3,
+              ramTotalBytes: 32 * 1024 ** 3,
+              loadAvg: [1.0],
+              cpuCores: 8,
+              memoryPressure: "normal",
+            },
+            summary: {
+              totalLingerXMemoryBytes: 350 * 1024 ** 2,
+              totalProcessCount: 6,
+            },
+            coreServices: [
+              {
+                id: "postgres",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "teamhub",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "node-services",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+              {
+                id: "livekit",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+              {
+                id: "rustxng",
+                running: false,
+                status: "stopped",
+                memoryBytes: 0,
+              },
+            ],
+            processes: [],
+          };
+        }
+        // Single-shot backfill snapshot (seq=3) returns live 5/6 + 1 unknown & non-zero RSS/RAM.
+        return {
+          snapshotSeq: 3,
+          host: {
+            ramUsedBytes: 9 * 1024 ** 3,
+            ramTotalBytes: 32 * 1024 ** 3,
+            loadAvg: [0.8],
+            cpuCores: 8,
+            memoryPressure: "normal",
+          },
+          summary: {
+            totalLingerXMemoryBytes: 280 * 1024 ** 2,
+            totalProcessCount: 4,
+          },
+          coreServices: [
+            {
+              id: "postgres",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            {
+              id: "teamhub",
+              running: false,
+              status: "unknown",
+              inspectionError: "Invalid native process identity record",
+              memoryBytes: null,
+            },
+            {
+              id: "node-services",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            { id: "web", running: false, status: "stopped", memoryBytes: 0 },
+            {
+              id: "livekit",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+            {
+              id: "rustxng",
+              running: false,
+              status: "stopped",
+              memoryBytes: 0,
+            },
+          ],
+          processes: [],
+        };
+      },
+    });
+
+    // 1. Initial IPC A is still pending (state.resources === null), so topbar is still loading.
+    expect(callCount).toBe(1);
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsuleLoading,
+    );
+
+    // 2. Controller pushes newer verified state broadcast B (seq=2, 5/6, 600 MB) BEFORE IPC A returns.
+    // Topbar capsule MUST immediately stop showing "loading" and display verified 5/6 + 600 MB!
+    mounted.emitGatewayModeState({
+      appMode: "gateway",
+      phase: "gateway",
+      stoppedServicesCount: 5,
+      stoppedServices: [
+        "postgres",
+        "node-services",
+        "web",
+        "livekit",
+        "rustxng",
+      ],
+      serviceReconcileVerified: true,
+      resourceSnapshotSeq: 2,
+      estimatedSavedBytes: 600 * 1024 * 1024,
+      updatedAt: "2026-12-22T02:25:00Z",
+    });
+
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toBe(
+      zhCN.gatewayConsole.memoryCapsuleLoading,
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsulePartial
+        .replace("{used}", "0 B")
+        .replace("{saved}", "600 MB")
+        .replace("{stopped}", "5")
+        .replace("{total}", "6"),
+    );
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+
+    // 3. Release stale IPC A (seq=1 < 2): A is dropped, AND because state.resources
+    // was still empty, a single-shot backfill (call #2, seq=3) fires and fills live
+    // non-0 B RSS / Host RAM while keeping 5/6 + 600 MB!
+    releaseFirstIpcA();
+    await vi.waitFor(() => {
+      expect(callCount).toBe(2);
+      expect(mounted.byId.get("res-app-rss")!.textContent).toBe("280 MB");
+    });
+
+    expect(mounted.byId.get("res-host-ram")!.textContent).toBe(
+      "9.0 GB / 32.0 GB",
+    );
+    expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+      zhCN.gatewayConsole.memoryCapsulePartial
+        .replace("{used}", "280 MB")
+        .replace("{saved}", "600 MB")
+        .replace("{stopped}", "5")
+        .replace("{total}", "6"),
+    );
+    expect(mounted.byId.get("memory-capsule-text")!.textContent).not.toContain(
+      "720 MB",
+    );
+  });
 });
