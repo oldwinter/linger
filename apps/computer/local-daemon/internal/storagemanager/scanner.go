@@ -395,23 +395,23 @@ func (a activeTracker) matchesPathOrName(dirPath, name string) bool {
 	return false
 }
 
-func scanOperationTmp(ctx context.Context, root string, active activeTracker) (StorageDirectoryStat, error) {
+func scanOperationTmp(ctx context.Context, root string, active activeTracker) StorageDirectoryStat {
 	stat := StorageDirectoryStat{
 		Key:  "operation_tmp",
 		Path: root,
 	}
 	rootInfo, err := os.Lstat(root)
 	if err != nil {
-		return stat, nil
+		return stat
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 		stat.Exists = true
-		return stat, nil
+		return stat
 	}
 	stat.Exists = true
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return stat, nil
+		return stat
 	}
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -452,7 +452,7 @@ func scanOperationTmp(ctx context.Context, root string, active activeTracker) (S
 		}
 		stat.ReclaimableBytes += sub.Bytes
 	}
-	return stat, nil
+	return stat
 }
 
 func scanRuntimeHomes(ctx context.Context, root string, active activeTracker) (StorageDirectoryStat, []ContextUsageItem) {
