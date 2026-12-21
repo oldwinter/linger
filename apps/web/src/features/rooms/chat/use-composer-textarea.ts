@@ -31,6 +31,7 @@ export function useComposerTextarea({
     addFiles,
     attachmentIntentKeyRef,
     canAcceptFiles,
+    replaceAttachment,
     setAttachmentError,
     updateSelectedFiles,
   },
@@ -91,6 +92,7 @@ export function useComposerTextarea({
     insertMention: insertMentionAtCursor,
     insertMentionQuietly: (actor) =>
       insertMentionAtCursor(actor, { focus: false }),
+    replaceAttachment,
     replaceBody: (nextBody) => {
       closePicker();
       pendingCaretRef.current = nextBody.length;

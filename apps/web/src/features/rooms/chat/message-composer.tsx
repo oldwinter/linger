@@ -22,6 +22,7 @@ import {
   LinkSquare02Icon,
   Loading03Icon,
   Pdf02Icon,
+  PencilEdit02Icon,
   Ppt02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -92,6 +93,8 @@ import {
 } from "./message-composer-lazy";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
+import { mediaAnnotationEntryMessages } from "../media-annotation-lingerx/media-annotation-entry.messages";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { MentionOption } from "./composer-mention-option";
 import {
@@ -199,6 +202,7 @@ export interface MessageComposerHandle {
   /** Places a mention without moving focus into the composer. */
   insertMentionQuietly: (actor: TeamHubActorRef) => void;
   focus: (options?: FocusOptions) => void;
+  replaceAttachment: (clientId: string, file: File) => boolean;
   replaceBody: (body: string) => void;
   restoreDraft: (draft: {
     body: string;
@@ -2021,6 +2025,7 @@ function AttachmentPreview({
   onRetry: () => void;
 }) {
   const t = useT();
+  const mediaAnnotation = useOptionalMediaAnnotationHost();
   const { file } = attachment;
   const [previewOpen, setPreviewOpen] = useState(false);
   const [objectUrl, setObjectUrl] = useState<string>();
@@ -2051,6 +2056,15 @@ function AttachmentPreview({
   }
 
   if (isImage && objectUrl && attachment.status === "ready") {
+    const handleAnnotatePending = mediaAnnotation?.canAnnotate
+      ? () => {
+          mediaAnnotation.openImageAnnotation({
+            filename: file.name,
+            replaceAttachmentClientId: attachment.clientId,
+            src: objectUrl,
+          });
+        }
+      : undefined;
     return (
       <div className="group flex h-10 shrink-0 items-stretch [@media(pointer:coarse)]:h-11">
         <button
@@ -2068,6 +2082,21 @@ function AttachmentPreview({
             src={objectUrl}
           />
         </button>
+        {handleAnnotatePending ? (
+          <button
+            aria-label={t(mediaAnnotationEntryMessages.annotateFile, {
+              name: file.name,
+            })}
+            className="ml-0.5 flex w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:w-11"
+            data-testid="composer-pending-image-annotate"
+            data-voice-risk="never"
+            onClick={handleAnnotatePending}
+            title={t(mediaAnnotationEntryMessages.annotate)}
+            type="button"
+          >
+            <Icon icon={PencilEdit02Icon} size={14} />
+          </button>
+        ) : null}
         <button
           data-voice-risk="never"
           aria-label={t(composerMessages.removeFile, { name: file.name })}
@@ -2082,6 +2111,7 @@ function AttachmentPreview({
             <LazyImageAttachmentDialog
               file={file}
               objectUrl={objectUrl}
+              onAnnotate={handleAnnotatePending}
               onClose={() => setPreviewOpen(false)}
             />
           </Suspense>

@@ -18,6 +18,7 @@ import { useRoomChatConversationState } from "./use-room-chat-conversation-state
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+import { MediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
 import type { DecisionDraftSelection } from "@/features/helpers/helper-selection-control";
 
 const LazyAnotherMeIntro = lazy(async () => ({
@@ -156,124 +157,139 @@ export function RoomChatImpl() {
     markedRoomIdRef.current = roomId;
     performance.mark("room.chat_ready");
   }, [roomId]);
+  const canAnnotateMedia = Boolean(
+    !room.channel &&
+    !room.archived_at &&
+    !room.direct_peer_archived &&
+    room.participation !== "left",
+  );
   return (
-    <div
-      className={`room-chat-layout flex min-h-0 min-w-0 flex-1 ${initialChat ? "first-chat flex-col overflow-x-hidden overflow-y-auto" : ""}`}
+    <MediaAnnotationHost
+      composerRef={interactions.composerRef}
+      enabled={canAnnotateMedia}
     >
-      {onboarding.introPlaying && onboarding.agent ? (
-        <Suspense fallback={null}>
-          <LazyAnotherMeIntro
-            agent={onboarding.agent}
-            humanName={currentActor?.display_name ?? ""}
-            onDone={onboarding.finishIntro}
-          />
-        </Suspense>
-      ) : null}
-      {actions.arrivedTask ? (
-        <Suspense fallback={null}>
-          <TaskConversationDialog
-            onClose={actions.clearArrivedTask}
-            originRoomId={roomId}
-            taskId={actions.arrivedTask.id}
-            tenantId={tenantId}
-            title={actions.arrivedTask.title}
-          />
-        </Suspense>
-      ) : null}
-      <FileDropTarget
-        canAccept={() =>
-          interactions.composerRef.current?.canAcceptFiles() ?? false
-        }
-        className={`room-chat-column relative flex min-w-0 flex-col ${initialChat ? "my-auto w-full shrink-0 pt-5" : "min-h-0 flex-1"}`}
-        key={`${tenantId}/${roomId}`}
-        onFiles={(files) => {
-          interactions.composerRef.current?.addFiles(files);
-        }}
-        subtitle={t(composerMessages.dropFilesLimit)}
-        testId="room-chat-file-drop-target"
-        title={t(composerMessages.dropFilesTitle)}
+      <div
+        className={`room-chat-layout flex min-h-0 min-w-0 flex-1 ${initialChat ? "first-chat flex-col overflow-x-hidden overflow-y-auto" : ""}`}
       >
-        {simpleAgentChat && !initialChat && state.orderedMessages.length > 0 ? (
+        {onboarding.introPlaying && onboarding.agent ? (
           <Suspense fallback={null}>
-            <LazySimpleChatActionStrip tenantId={tenantId} />
+            <LazyAnotherMeIntro
+              agent={onboarding.agent}
+              humanName={currentActor?.display_name ?? ""}
+              onDone={onboarding.finishIntro}
+            />
           </Suspense>
         ) : null}
-        <div className={initialChat ? "hidden" : "contents"}>
-          <RoomChatTimelineSection
-            canStart={canStart}
+        {actions.arrivedTask ? (
+          <Suspense fallback={null}>
+            <TaskConversationDialog
+              onClose={actions.clearArrivedTask}
+              originRoomId={roomId}
+              taskId={actions.arrivedTask.id}
+              tenantId={tenantId}
+              title={actions.arrivedTask.title}
+            />
+          </Suspense>
+        ) : null}
+        <FileDropTarget
+          canAccept={() =>
+            interactions.composerRef.current?.canAcceptFiles() ?? false
+          }
+          className={`room-chat-column relative flex min-w-0 flex-col ${initialChat ? "my-auto w-full shrink-0 pt-5" : "min-h-0 flex-1"}`}
+          key={`${tenantId}/${roomId}`}
+          onFiles={(files) => {
+            interactions.composerRef.current?.addFiles(files);
+          }}
+          subtitle={t(composerMessages.dropFilesLimit)}
+          testId="room-chat-file-drop-target"
+          title={t(composerMessages.dropFilesTitle)}
+        >
+          {simpleAgentChat &&
+          !initialChat &&
+          state.orderedMessages.length > 0 ? (
+            <Suspense fallback={null}>
+              <LazySimpleChatActionStrip tenantId={tenantId} />
+            </Suspense>
+          ) : null}
+          <div className={initialChat ? "hidden" : "contents"}>
+            <RoomChatTimelineSection
+              canStart={canStart}
+              actions={actions}
+              data={data}
+              showHelperIntro={simpleAgentChat && !anotherMe}
+              state={state}
+            />
+          </div>
+          {forwardMessage ? (
+            <Suspense fallback={null}>
+              <MessageForwardDialog
+                client={client}
+                message={forwardMessage}
+                onClose={() => setForwardMessage(null)}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          ) : null}
+          {createIssueMessage ? (
+            <Suspense fallback={null}>
+              <WorkItemCreateDialog
+                initial={messageWorkItemDraft({
+                  authorName:
+                    actions.actorDisplayNames[createIssueMessage.author.id] ??
+                    createIssueMessage.author.display_name,
+                  createdAt: createIssueMessage.created_at,
+                  message: createIssueMessage.raw_message,
+                  roomId: createIssueMessage.room_id,
+                })}
+                onClose={() => setCreateIssueMessage(null)}
+                rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          ) : null}
+          {voiceMaterialsActive ? (
+            <Suspense fallback={null}>
+              <LazyMessageVoiceSelectionControl
+                root={timeline.timelineElement}
+              />
+            </Suspense>
+          ) : null}
+          {!room.archived_at &&
+          !room.direct_peer_archived &&
+          !voiceSelectionActive ? (
+            <Suspense fallback={null}>
+              <LazyHelperMessageSelectionControl
+                enabled
+                onCreateDecisionDraft={setDecisionDraftSelection}
+                onSaveSelection={onSaveHelperSnippet}
+                roomId={roomId}
+                root={timeline.timelineElement}
+              />
+            </Suspense>
+          ) : null}
+          {decisionDraftSelection ? (
+            <Suspense fallback={null}>
+              <LazyDecisionDraftDialog
+                initialSelection={decisionDraftSelection}
+                onClose={() => setDecisionDraftSelection(null)}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          ) : null}
+          <RoomChatComposerSection
+            onStarterAvailabilityChange={setCanStart}
             actions={actions}
             data={data}
-            showHelperIntro={simpleAgentChat && !anotherMe}
             state={state}
+            initialChat={initialChat}
           />
-        </div>
-        {forwardMessage ? (
-          <Suspense fallback={null}>
-            <MessageForwardDialog
-              client={client}
-              message={forwardMessage}
-              onClose={() => setForwardMessage(null)}
-              tenantId={tenantId}
-            />
-          </Suspense>
-        ) : null}
-        {createIssueMessage ? (
-          <Suspense fallback={null}>
-            <WorkItemCreateDialog
-              initial={messageWorkItemDraft({
-                authorName:
-                  actions.actorDisplayNames[createIssueMessage.author.id] ??
-                  createIssueMessage.author.display_name,
-                createdAt: createIssueMessage.created_at,
-                message: createIssueMessage.raw_message,
-                roomId: createIssueMessage.room_id,
-              })}
-              onClose={() => setCreateIssueMessage(null)}
-              rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
-              tenantId={tenantId}
-            />
-          </Suspense>
-        ) : null}
-        {voiceMaterialsActive ? (
-          <Suspense fallback={null}>
-            <LazyMessageVoiceSelectionControl root={timeline.timelineElement} />
-          </Suspense>
-        ) : null}
-        {!room.archived_at &&
-        !room.direct_peer_archived &&
-        !voiceSelectionActive ? (
-          <Suspense fallback={null}>
-            <LazyHelperMessageSelectionControl
-              enabled
-              onCreateDecisionDraft={setDecisionDraftSelection}
-              onSaveSelection={onSaveHelperSnippet}
-              roomId={roomId}
-              root={timeline.timelineElement}
-            />
-          </Suspense>
-        ) : null}
-        {decisionDraftSelection ? (
-          <Suspense fallback={null}>
-            <LazyDecisionDraftDialog
-              initialSelection={decisionDraftSelection}
-              onClose={() => setDecisionDraftSelection(null)}
-              tenantId={tenantId}
-            />
-          </Suspense>
-        ) : null}
-        <RoomChatComposerSection
-          onStarterAvailabilityChange={setCanStart}
-          actions={actions}
-          data={data}
-          state={state}
-          initialChat={initialChat}
-        />
-        <RoomReadStateSync
-          roomId={roomId}
-          tenantId={tenantId}
-          throughRoomSeq={data.lastAppliedRoomSeq}
-        />
-      </FileDropTarget>
-    </div>
+          <RoomReadStateSync
+            roomId={roomId}
+            tenantId={tenantId}
+            throughRoomSeq={data.lastAppliedRoomSeq}
+          />
+        </FileDropTarget>
+      </div>
+    </MediaAnnotationHost>
   );
 }
