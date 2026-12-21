@@ -423,6 +423,7 @@ export class WindowManagerModule implements Module {
   #content: WebContentsView | undefined;
   #gatewayView: WebContentsView | undefined;
   #gatewayModeActive = false;
+  #gatewayModeExplicitlySet = false;
   #pendingPreferredInterfaceMode: DesktopInterfaceMode | undefined;
   #relayout: (() => void) | undefined;
   #setHtmlFullScreen: ((active: boolean) => void) | undefined;
@@ -525,7 +526,10 @@ export class WindowManagerModule implements Module {
         }
       }),
     );
-    if (this.#options.initialGatewayMode?.()) {
+    if (
+      !this.#gatewayModeExplicitlySet &&
+      this.#options.initialGatewayMode?.()
+    ) {
       this.#gatewayModeActive = true;
     }
     const shouldShow =
@@ -591,6 +595,7 @@ export class WindowManagerModule implements Module {
   showGatewayConsole(options?: { readonly respectBackground?: boolean }): void {
     if (this.#quitting) return;
     this.#gatewayModeActive = true;
+    this.#gatewayModeExplicitlySet = true;
     if (!this.#ctx) {
       if (!options?.respectBackground || !this.#options.background) {
         this.#pendingShowBeforeStart = true;
@@ -691,6 +696,7 @@ export class WindowManagerModule implements Module {
     }
     const wasGateway = this.#gatewayModeActive;
     this.#gatewayModeActive = false;
+    this.#gatewayModeExplicitlySet = true;
     if (this.#quitting || !this.#ctx) return;
 
     const window = this.#window;
@@ -720,9 +726,10 @@ export class WindowManagerModule implements Module {
           this.#pendingPreferredInterfaceMode &&
           this.#canDeliverNavigation(contents)
         ) {
-          const mode = this.#pendingPreferredInterfaceMode;
-          this.#pendingPreferredInterfaceMode = undefined;
-          contents.send(IPC.interfaceModeSetEvent, mode);
+          contents.send(
+            IPC.interfaceModeSetEvent,
+            this.#pendingPreferredInterfaceMode,
+          );
         }
       }
       this.show();
@@ -773,6 +780,16 @@ export class WindowManagerModule implements Module {
     if (!currentUrl || isOfflineOrigin(currentUrl)) return false;
     const serverUrl = this.#serverUrl();
     return Boolean(serverUrl && sameOrigin(currentUrl, serverUrl));
+  }
+
+  peekPendingPreferredInterfaceMode(): DesktopInterfaceMode | null {
+    return this.#pendingPreferredInterfaceMode ?? null;
+  }
+
+  ackPendingPreferredInterfaceMode(mode: DesktopInterfaceMode): void {
+    if (this.#pendingPreferredInterfaceMode === mode) {
+      this.#pendingPreferredInterfaceMode = undefined;
+    }
   }
 
   consumePendingPreferredInterfaceMode(): DesktopInterfaceMode | null {
@@ -943,10 +960,7 @@ export class WindowManagerModule implements Module {
       this.#pendingShowBeforeStart = true;
       return;
     }
-    if (
-      this.#gatewayModeActive ||
-      (!this.#window && this.#options.initialGatewayMode?.())
-    ) {
+    if (this.#gatewayModeActive) {
       this.showGatewayConsole();
       return;
     }

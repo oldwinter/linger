@@ -322,6 +322,7 @@ function setup(
   configPatch: Record<string, unknown> = {},
   options: {
     background?: boolean;
+    initialGatewayMode?: () => boolean;
     localServerResumable?: (serverUrl: string) => Promise<boolean>;
     microphoneAccess?: MicrophoneAccessApi;
     hideOnClose?: () => boolean | Promise<boolean>;
@@ -351,6 +352,9 @@ function setup(
     preload: "/preload.cjs",
     shellPreload: "/shell.cjs",
     background: options.background ?? false,
+    ...(options.initialGatewayMode
+      ? { initialGatewayMode: options.initialGatewayMode }
+      : {}),
     ...(options.hideOnClose ? { hideOnClose: options.hideOnClose } : {}),
     ...(options.requestQuit ? { requestQuit: options.requestQuit } : {}),
     ...(options.openMobileCompanion
@@ -3474,11 +3478,17 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     await host.stop("quit");
   });
 
-  it("honors background launch in Gateway Mode and retains preferredInterfaceMode until renderer consumes it", async () => {
-    const { manager, host } = setup(
+  it("honors background launch in Gateway Mode, opens full SPA when exiting before config commits, and retains preferredInterfaceMode until acknowledged (P1-A & P2-4)", async () => {
+    const configRef: { current?: ConfigStore } = {};
+    const { manager, host, config } = setup(
       { serverUrl: "http://127.0.0.1:3000", appMode: "gateway" },
-      { background: true },
+      {
+        background: true,
+        initialGatewayMode: () =>
+          configRef.current?.get().appMode === "gateway",
+      },
     );
+    configRef.current = config;
     await host.start();
     try {
       // Cold boot with --background must NOT pop open a visible window.
@@ -3486,19 +3496,33 @@ describe("WindowManagerModule macOS microphone permissions", () => {
       expect(manager.isGatewayConsoleActive()).toBe(true);
       expect(manager.window()).toBeUndefined();
 
-      // Explicit exitGatewayConsole queues preferredInterfaceMode and opens main window.
+      // Explicit exitGatewayConsole while config.appMode is STILL "gateway"
+      // MUST open the full SPA window, NOT re-open gateway.html!
       manager.exitGatewayConsole({ preferredInterfaceMode: "simple" });
       expect(manager.isGatewayConsoleActive()).toBe(false);
+      expect(manager.gatewayWebContents()).toBeUndefined();
       expect(manager.window()).toBeDefined();
-
-      // did-finish-load fires before React mounts: pending mode MUST NOT be dropped.
       const content = manager.webContents() as unknown as {
         emit: (event: string) => void;
         getURL: () => string;
+        loadURL: ReturnType<typeof vi.fn>;
       };
+      expect(content).toBeDefined();
+      expect(content.loadURL).toHaveBeenCalledWith("http://127.0.0.1:3000");
+      expect(content.loadURL).not.toHaveBeenCalledWith(
+        "app://shell/gateway.html",
+      );
+
+      // did-finish-load fires before React mounts: pending mode MUST NOT be dropped.
       content.emit("did-finish-load");
-      expect(manager.consumePendingPreferredInterfaceMode()).toBe("simple");
-      expect(manager.consumePendingPreferredInterfaceMode()).toBeNull();
+      expect(manager.peekPendingPreferredInterfaceMode()).toBe("simple");
+      // Peeking is non-destructive; wrong-mode ack must NOT clear it.
+      expect(manager.peekPendingPreferredInterfaceMode()).toBe("simple");
+      manager.ackPendingPreferredInterfaceMode("expert");
+      expect(manager.peekPendingPreferredInterfaceMode()).toBe("simple");
+      // Matching renderer ack clears it cleanly.
+      manager.ackPendingPreferredInterfaceMode("simple");
+      expect(manager.peekPendingPreferredInterfaceMode()).toBeNull();
     } finally {
       await host.stop("quit");
     }

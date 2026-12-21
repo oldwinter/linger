@@ -41,6 +41,23 @@ export interface GatewayModeBusyDetails {
   readonly updateTransitioning: boolean;
 }
 
+/**
+ * Counts active blocking items (tasks, model invokes, voice window, update)
+ * shown in the Gateway Mode confirmation prompt. Always returns at least 1.
+ */
+export function countGatewayModeBusyItems(
+  details?: GatewayModeBusyDetails,
+): number {
+  if (!details) return 1;
+  return Math.max(
+    1,
+    details.activeOperations +
+      details.activeModelInvokes +
+      (details.voiceActive ? 1 : 0) +
+      (details.updateTransitioning ? 1 : 0),
+  );
+}
+
 export interface DesktopGatewayModeState {
   readonly appMode: DesktopAppMode;
   readonly phase: GatewayModePhase;

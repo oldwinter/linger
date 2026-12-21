@@ -22,6 +22,7 @@ import {
   type DesktopAppMode,
   type DesktopInterfaceMode,
 } from "../shared/api.js";
+import { countGatewayModeBusyItems } from "../shared/gateway-mode-api.js";
 import { DEFAULT_POINT_CHAT_ACCELERATOR } from "../shared/point-chat.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
@@ -892,13 +893,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     if (!controller) return;
     const busy = controller.checkBusy();
     if (busy.busy) {
-      const count = Math.max(
-        1,
-        busy.activeOperations +
-          busy.activeModelInvokes +
-          (busy.voiceActive ? 1 : 0) +
-          (busy.updateTransitioning ? 1 : 0),
-      );
+      const count = countGatewayModeBusyItems(busy);
       const win =
         this.#optional<WindowManagerModule>("WindowManager")?.window();
       const confirmOptions = {

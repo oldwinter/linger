@@ -713,17 +713,21 @@ export class MobileCompanionModule implements Module {
 
   setModuleSuspended(suspended: boolean): Promise<void> {
     if (this.#moduleSuspended === suspended) return Promise.resolve();
+    const previous = this.#moduleSuspended;
     this.#moduleSuspended = suspended;
-    if (!suspended) {
-      return this.#enqueueReconcile(async () => {
-        await this.#bootstrapInBackground();
-      }).finally(() => {
+    const run = !suspended
+      ? this.#enqueueReconcile(async () => {
+          await this.#bootstrapInBackground();
+        })
+      : this.#reconcileGateway();
+    return run
+      .catch((error) => {
+        this.#moduleSuspended = previous;
+        throw error;
+      })
+      .finally(() => {
         this.#pushState();
       });
-    }
-    return this.#reconcileGateway().finally(() => {
-      this.#pushState();
-    });
   }
 
   isRunning(): boolean {

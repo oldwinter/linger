@@ -104,6 +104,7 @@ export class CoreModulesController implements Module {
   >();
   readonly #disabled = new Set<CoreModuleId>();
   #gatewayModeSuspended = false;
+  #gatewaySuspensionDirty = false;
   #ctx: ModuleContext | undefined;
   #updatedAt: string | undefined;
   #syncError: string | undefined;
@@ -285,9 +286,16 @@ export class CoreModulesController implements Module {
    */
   setGatewayModeSuspended(suspended: boolean): Promise<void> {
     const run = this.#syncChain.then(async () => {
-      if (this.#gatewayModeSuspended === suspended) return;
-      this.#gatewayModeSuspended = suspended;
+      if (
+        this.#gatewayModeSuspended === suspended &&
+        !this.#gatewaySuspensionDirty
+      ) {
+        return;
+      }
+      this.#gatewaySuspensionDirty = true;
       await this.#applyGatewayModeSuspension(suspended);
+      this.#gatewayModeSuspended = suspended;
+      this.#gatewaySuspensionDirty = false;
       this.#ctx?.bus.emit("core-modules.changed");
     });
     this.#syncChain = run.catch(() => undefined);
@@ -340,12 +348,19 @@ export class CoreModulesController implements Module {
           ?.setRuntimeModule("computer-automation", enabled)
           .catch(() => false);
         return;
-      case "companion-mesh":
-        await Promise.allSettled([
+      case "companion-mesh": {
+        const results = await Promise.allSettled([
           targets.mobileCompanion?.setModuleSuspended(!enabled),
           targets.tailscaleMesh?.setModuleSuspended(!enabled),
         ]);
+        const rejected = results.find(
+          (item): item is PromiseRejectedResult => item.status === "rejected",
+        );
+        if (rejected) {
+          throw rejected.reason;
+        }
         return;
+      }
       case "external-connectors":
         targets.imessage?.setModuleSuspended(!enabled);
         return;

@@ -125,6 +125,7 @@ function collectText(el: FakeElement): string {
 
 async function mountGatewayConsoleScript(options: {
   language?: "en" | "zh-CN";
+  gatewayModeState?: Record<string, unknown>;
   networkSnapshot?: () => Promise<unknown[]>;
   resourcesSnapshot?: () => Promise<unknown>;
   exitGateway?: () => Promise<unknown>;
@@ -188,6 +189,7 @@ async function mountGatewayConsoleScript(options: {
         ],
         estimatedSavedBytes: 720 * 1024 * 1024,
         updatedAt: "2026-12-21T00:00:00Z",
+        ...options.gatewayModeState,
       })),
       exit: vi.fn(
         options.exitGateway ??
@@ -511,6 +513,86 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(partial.byId.get("res-stopped-sub")!.textContent).toBe(
       "4 / 6 services stopped (2 running)",
     );
+
+    // 3. Missing rows in coreServices (e.g. livekit & rustxng omitted) MUST show
+    // "Status unknown" on those tiles and NEVER falsely claim "6 services stopped"!
+    const missingRows = await mountGatewayConsoleScript({
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.0],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 320 * 1024 ** 2,
+          totalProcessCount: 4,
+        },
+        coreServices: [
+          { id: "postgres", running: false, memoryBytes: 0 },
+          { id: "teamhub", running: false, memoryBytes: 0 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+        ],
+        processes: [],
+      }),
+    });
+    expect(missingRows.byId.get("res-stopped-sub")!.textContent).toBe(
+      "4 / 6 services stopped (2 unknown)",
+    );
+    expect(missingRows.byId.get("memory-capsule-text")!.textContent).toContain(
+      "4/6",
+    );
+    const tiles = missingRows.byId.get("stopped-services-grid")!.children;
+    const livekitTile = tiles.find((el) =>
+      collectText(el).includes("LiveKit Voice"),
+    );
+    const rustxngTile = tiles.find((el) =>
+      collectText(el).includes("RustXNG Search"),
+    );
+    expect(collectText(livekitTile!)).toContain("Status unknown");
+    expect(collectText(livekitTile!)).not.toContain("Stopped · 0 MB");
+    expect(collectText(rustxngTile!)).toContain("Status unknown");
+    expect(collectText(rustxngTile!)).not.toContain("Stopped · 0 MB");
+
+    // 4. Cold-boot reconcile failure with no verified service rows surfaces banner
+    // and never displays bogus "6 services stopped".
+    const coldBootFailed = await mountGatewayConsoleScript({
+      gatewayModeState: {
+        stoppedServicesCount: 0,
+        stoppedServices: [],
+        estimatedSavedBytes: 0,
+        lastError: "Service reconciliation failed: missing record",
+      },
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [0.5],
+          cpuCores: 8,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 240 * 1024 ** 2,
+          totalProcessCount: 3,
+        },
+        coreServices: [],
+        processes: [],
+      }),
+    });
+    expect(coldBootFailed.byId.get("global-banner")!.className).toBe(
+      "banner danger",
+    );
+    expect(coldBootFailed.byId.get("global-banner")!.textContent).toContain(
+      "Service reconciliation failed: missing record",
+    );
+    expect(coldBootFailed.byId.get("res-stopped-sub")!.textContent).toBe(
+      "Service status unavailable",
+    );
+    expect(
+      collectText(coldBootFailed.byId.get("stopped-services-grid")!),
+    ).not.toContain("Stopped · 0 MB");
   });
 
   it("re-enables the Return to Full LingerX button and shows a danger toast when exit() throws", async () => {
@@ -530,8 +612,62 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     expect(toast.classList.contains("danger")).toBe(true);
   });
 
-  it("renders zh-CN dynamic resource and sidebar strings with zero hardcoded English fragments", async () => {
-    const zhMounted = await mountGatewayConsoleScript({ language: "zh-CN" });
+  it("renders zh-CN dynamic resource, network, service, preset, and sidebar strings with zero residual English fragments (P2-8)", async () => {
+    const zhDoc = localizePage(
+      gatewayHtml,
+      messagesHtml,
+      gatewayMessages,
+      "zh-CN",
+    );
+    expect(zhDoc).toContain('data-t="docsPresetCurlAll"');
+    expect(zhDoc).toContain(zhCN.gatewayConsole.docsPresetCurlAll);
+
+    const zhMounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      networkSnapshot: async () => [
+        {
+          id: "ev-zh-1",
+          at: 1700000000000,
+          source: "daemon",
+          kind: "http",
+          target: "api.example.com",
+          boundary: "internet",
+          sent: 2048,
+          received: 1024,
+          state: "complete",
+        },
+      ],
+      resourcesSnapshot: async () => ({
+        host: {
+          ramUsedBytes: 8 * 1024 ** 3,
+          ramTotalBytes: 32 * 1024 ** 3,
+          loadAvg: [1.25],
+          cpuCores: 10,
+          memoryPressure: "normal",
+        },
+        summary: {
+          totalLingerXMemoryBytes: 350 * 1024 ** 2,
+          totalProcessCount: 5,
+        },
+        coreServices: [
+          { id: "postgres", running: false, memoryBytes: 0 },
+          { id: "teamhub", running: false, memoryBytes: 0 },
+          { id: "node-services", running: false, memoryBytes: 0 },
+          { id: "web", running: false, memoryBytes: 0 },
+          { id: "livekit", running: false, memoryBytes: 0 },
+          { id: "rustxng", running: false, memoryBytes: 0 },
+        ],
+        processes: [
+          {
+            name: "linger-computer-daemon",
+            role: "core",
+            pid: 1234,
+            memoryBytes: 64 * 1024 ** 2,
+            cpuPct: 0.4,
+          },
+        ],
+      }),
+    });
     expect(zhMounted.byId.get("res-stopped-sub")!.textContent).toBe(
       zhCN.gatewayConsole.resourcesStoppedSummary.replace("{count}", "6"),
     );
@@ -545,7 +681,25 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       zhCN.gatewayConsole.resourcesHostCpu
         .replace("{load}", "1.25")
         .replace("{cores}", "10")
-        .replace("{pressure}", "normal"),
+        .replace("{pressure}", zhCN.gatewayConsole.pressureNormal),
     );
+    const servicesText = collectText(
+      zhMounted.byId.get("stopped-services-grid")!,
+    );
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceWebStaticHost);
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceLivekit);
+    expect(servicesText).toContain(zhCN.gatewayConsole.serviceRustxng);
+    expect(servicesText).not.toContain("Web Static Host");
+
+    const networkText = collectText(zhMounted.byId.get("network-tbody")!);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkBoundaryInternet);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkStateComplete);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkSourceDaemon);
+    expect(networkText).toContain(zhCN.gatewayConsole.networkKindHttp);
+    expect(networkText).not.toMatch(/\binternet\b/i);
+    expect(networkText).not.toMatch(/\bcomplete\b/i);
+
+    const procText = collectText(zhMounted.byId.get("resources-tbody")!);
+    expect(procText).toContain(zhCN.gatewayConsole.processRoleCore);
   });
 });

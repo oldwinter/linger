@@ -250,4 +250,55 @@ describe("LocalServerModule Gateway Mode fail-closed stop & resume", () => {
       await manualBlock.host.stop("quit");
     }
   });
+
+  it("never stops stale local records when connected to a remote server, and fails closed when managed local record is missing on stop/reconcile (P1-4)", async () => {
+    // 1. Remote server with stale local-server.json on disk: MUST NOT invoke installer --stop!
+    const markerFile = path.join(tempDirectory(), "remote-stop-marker.txt");
+    const remote = createGatewayLocalServerFixture({
+      withRecord: true,
+      installerScript: `
+        const fs = require("node:fs");
+        fs.writeFileSync(${JSON.stringify(markerFile)}, "INVOKED");
+        process.exit(0);
+      `,
+      initialConfig: {
+        serverUrl: "https://team.example.com",
+        localServer: false,
+      },
+    });
+    await remote.host.start();
+    try {
+      await remote.module.stopLocalServicesForGatewayMode({ timeoutMs: 2_000 });
+      await remote.module.reconcileGatewayModeStrayServices({
+        timeoutMs: 2_000,
+      });
+      expect(existsSync(markerFile)).toBe(false);
+    } finally {
+      await remote.host.stop("quit");
+    }
+
+    // 2. Managed local server with missing local-server.json: MUST fail closed on stop AND reconcile!
+    const missingRecord = createGatewayLocalServerFixture({
+      withRecord: false,
+      initialConfig: {
+        serverUrl: "http://localhost:3000",
+        localServer: true,
+      },
+    });
+    await missingRecord.host.start();
+    try {
+      await expect(
+        missingRecord.module.stopLocalServicesForGatewayMode({
+          timeoutMs: 2_000,
+        }),
+      ).rejects.toThrow(/missing/i);
+      await expect(
+        missingRecord.module.reconcileGatewayModeStrayServices({
+          timeoutMs: 2_000,
+        }),
+      ).rejects.toThrow(/missing/i);
+    } finally {
+      await missingRecord.host.stop("quit");
+    }
+  });
 });

@@ -948,6 +948,8 @@ export interface LingerDesktopApi {
   readonly interfaceMode?: {
     report(mode: DesktopInterfaceMode | null): Promise<void>;
     onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+    peekPending?(): Promise<DesktopInterfaceMode | null>;
+    ackPending?(mode: DesktopInterfaceMode): Promise<void>;
     consumePending?(): Promise<DesktopInterfaceMode | null>;
   };
   // Local LAN/Tailscale Mobile Companion pairing and device management bridge.
@@ -1444,6 +1446,8 @@ export const IPC = {
   themeSet: "theme.set",
   interfaceModeReport: "interface-mode.report",
   interfaceModeSetEvent: "interface-mode.set.event",
+  interfaceModePeekPending: "interface-mode.peek-pending",
+  interfaceModeAckPending: "interface-mode.ack-pending",
   interfaceModeConsumePending: "interface-mode.consume-pending",
   mobileCompanionState: "desktop.mobile-companion.state",
   mobileCompanionStateEvent: "desktop.mobile-companion.state.event",

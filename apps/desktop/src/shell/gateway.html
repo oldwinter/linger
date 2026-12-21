@@ -1773,7 +1773,7 @@
                 SDK
               </button>
               <button type="button" class="seg-btn" data-preset="curl">
-                curl (All 7)
+                <span data-t="docsPresetCurlAll">curl (All 7)</span>
               </button>
             </div>
             <div style="display: flex; align-items: center; gap: 6px">
@@ -1842,12 +1842,12 @@
 
         const PLACEHOLDER_KEY = "sk-lx-YOUR_API_KEY";
         const FULL_MODE_SERVICES = [
-          { id: "postgres", label: "PostgreSQL 17" },
-          { id: "teamhub", label: "TeamHub API" },
-          { id: "node-services", label: "Node Services" },
-          { id: "web", label: "Web Static Host" },
-          { id: "livekit", label: "LiveKit Voice" },
-          { id: "rustxng", label: "RustXNG Search" },
+          { id: "postgres", labelKey: "servicePostgres" },
+          { id: "teamhub", labelKey: "serviceTeamhub" },
+          { id: "node-services", labelKey: "serviceNodeServices" },
+          { id: "web", labelKey: "serviceWebStaticHost" },
+          { id: "livekit", labelKey: "serviceLivekit" },
+          { id: "rustxng", labelKey: "serviceRustxng" },
         ];
 
         const state = {
@@ -1968,44 +1968,158 @@
           if (nextTab === "models") void refreshGatewayData();
         }
 
+        function formatNetworkBoundary(boundary) {
+          switch (boundary) {
+            case "local":
+              return t("networkBoundaryLocal");
+            case "lan":
+              return t("networkBoundaryLan");
+            case "proxy":
+              return t("networkBoundaryProxy");
+            case "internet":
+              return t("networkBoundaryInternet");
+            default:
+              return t("networkBoundaryUnknown");
+          }
+        }
+
+        function formatNetworkState(val) {
+          switch (val) {
+            case "complete":
+              return t("networkStateComplete");
+            case "failed":
+              return t("networkStateFailed");
+            case "blocked":
+              return t("networkStateBlocked");
+            case "cancelled":
+              return t("networkStateCancelled");
+            case "started":
+            case "pending":
+            case "active":
+              return t("networkStateActive");
+            default:
+              return String(val || "—");
+          }
+        }
+
+        function formatNetworkSource(val) {
+          switch (val) {
+            case "daemon":
+              return t("networkSourceDaemon");
+            case "unified_gateway":
+            case "gateway":
+              return t("networkSourceGateway");
+            default:
+              return String(val || "—");
+          }
+        }
+
+        function formatNetworkKind(val) {
+          switch (val) {
+            case "chat":
+            case "chat_completions":
+              return t("networkKindChat");
+            case "responses":
+              return t("networkKindResponses");
+            case "anthropic":
+            case "messages":
+              return t("networkKindAnthropic");
+            case "embeddings":
+              return t("networkKindEmbeddings");
+            case "transcriptions":
+            case "audio_transcriptions":
+              return t("networkKindTranscriptions");
+            case "speech":
+            case "audio_speech":
+              return t("networkKindSpeech");
+            case "models":
+              return t("networkKindModels");
+            case "http":
+              return t("networkKindHttp");
+            default:
+              return String(val || "—");
+          }
+        }
+
+        function formatMemoryPressure(pressure) {
+          switch (pressure) {
+            case "critical":
+              return t("pressureCritical");
+            case "warning":
+              return t("pressureWarning");
+            default:
+              return t("pressureNormal");
+          }
+        }
+
+        function formatProcessRole(role) {
+          switch (role) {
+            case "core":
+              return t("processRoleCore");
+            case "electron_main":
+              return t("processRoleElectronMain");
+            case "electron_gpu":
+              return t("processRoleElectronGpu");
+            case "electron_renderer":
+              return t("processRoleElectronRenderer");
+            case "electron_utility":
+              return t("processRoleElectronUtility");
+            case "local_model":
+              return t("processRoleLocalModel");
+            case "active_task":
+              return t("processRoleActiveTask");
+            case "orphan":
+              return t("processRoleOrphan");
+            case "resident":
+              return t("processRoleResident");
+            default:
+              return String(role || "—");
+          }
+        }
+
         function computeServiceStopStatus(snap) {
-          if (!snap || !Array.isArray(snap.coreServices)) {
-            return {
-              known: false,
-              stoppedCount: 0,
-              runningCount: 0,
-              total: FULL_MODE_SERVICES.length,
-              coreMap: new Map(),
-            };
-          }
           const coreMap = new Map();
-          for (const svc of snap.coreServices) {
-            coreMap.set(svc.id, svc);
-          }
-          let runningCount = 0;
-          let knownEntries = 0;
-          for (const svc of FULL_MODE_SERVICES) {
-            const live = coreMap.get(svc.id);
-            if (live) {
-              knownEntries += 1;
-              if (live.running) runningCount += 1;
+          if (snap && Array.isArray(snap.coreServices)) {
+            for (const svc of snap.coreServices) {
+              coreMap.set(svc.id, svc);
             }
           }
-          if (knownEntries === 0 && snap.coreServices.length === 0) {
-            return {
-              known: false,
-              stoppedCount: 0,
-              runningCount: 0,
-              total: FULL_MODE_SERVICES.length,
-              coreMap,
-            };
+          let stoppedCount = 0;
+          let runningCount = 0;
+          let unknownCount = 0;
+          const perService = new Map();
+          for (const svc of FULL_MODE_SERVICES) {
+            const live = coreMap.get(svc.id);
+            if (!live) {
+              // Missing row in process inspection MUST remain unknown rather
+              // than being treated as stopped.
+              unknownCount += 1;
+              perService.set(svc.id, { status: "unknown", memoryBytes: 0 });
+            } else if (live.running) {
+              runningCount += 1;
+              perService.set(svc.id, {
+                status: "running",
+                memoryBytes: live.memoryBytes ?? 0,
+              });
+            } else {
+              stoppedCount += 1;
+              perService.set(svc.id, { status: "stopped", memoryBytes: 0 });
+            }
           }
+          const known = stoppedCount + runningCount > 0;
+          const allVerifiedStopped =
+            stoppedCount === FULL_MODE_SERVICES.length &&
+            runningCount === 0 &&
+            unknownCount === 0;
           return {
-            known: true,
-            stoppedCount: FULL_MODE_SERVICES.length - runningCount,
+            known,
+            allVerifiedStopped,
+            stoppedCount,
             runningCount,
+            unknownCount,
             total: FULL_MODE_SERVICES.length,
             coreMap,
+            perService,
           };
         }
 
@@ -2013,14 +2127,17 @@
           const gm = state.gatewayMode;
           const res = state.resources;
           const appRss = res?.summary?.totalLingerXMemoryBytes ?? 0;
-          const saved = gm?.estimatedSavedBytes ?? 720 * 1024 * 1024;
+          const saved =
+            typeof gm?.estimatedSavedBytes === "number"
+              ? gm.estimatedSavedBytes
+              : 0;
           const svcStatus = computeServiceStopStatus(res);
           if (appRss > 0) {
             if (!svcStatus.known) {
               $("memory-capsule-text").textContent = t("memoryCapsuleUnknown", {
                 used: formatBytes(appRss),
               });
-            } else if (svcStatus.runningCount > 0) {
+            } else if (!svcStatus.allVerifiedStopped) {
               $("memory-capsule-text").textContent = t("memoryCapsulePartial", {
                 used: formatBytes(appRss),
                 stopped: svcStatus.stoppedCount,
@@ -2064,7 +2181,9 @@
           const banner = $("global-banner");
           if (gm?.lastError) {
             banner.className = "banner danger";
-            banner.textContent = t("exitErrorBanner", { error: gm.lastError });
+            banner.textContent = t("gatewayErrorBanner", {
+              error: gm.lastError,
+            });
           } else if (gm?.gatewayAutoStartError && !state.gwStatus?.running) {
             banner.className = "banner";
             banner.textContent = t("gatewayAutoStartBanner", {
@@ -2580,12 +2699,12 @@
                 : "unknown";
             const cells = [
               formatTime(ev.at),
-              ev.source,
-              ev.kind,
+              formatNetworkSource(ev.source),
+              formatNetworkKind(ev.kind),
               ev.target,
               boundary,
               `${formatBytes(ev.received)} / ${formatBytes(ev.sent)}`,
-              ev.state,
+              formatNetworkState(ev.state),
             ];
             cells.forEach((val, idx) => {
               const td = document.createElement("td");
@@ -2598,7 +2717,7 @@
                         (boundary !== "local" && boundary !== "lan")
                       ? "chip warn"
                       : "chip";
-                chip.textContent = boundary;
+                chip.textContent = formatNetworkBoundary(boundary);
                 td.appendChild(chip);
               } else {
                 td.textContent = String(val || "—");
@@ -2623,7 +2742,7 @@
             $("res-host-cpu").textContent = t("resourcesHostCpu", {
               load: load1m,
               cores: snap.host.cpuCores || 0,
-              pressure: snap.host.memoryPressure,
+              pressure: formatMemoryPressure(snap.host.memoryPressure),
             });
             $("res-app-rss").textContent = formatBytes(
               snap.summary.totalLingerXMemoryBytes,
@@ -2633,16 +2752,37 @@
             });
           }
           $("res-saved-mem").textContent = formatBytes(
-            gm?.estimatedSavedBytes ?? 720 * 1024 * 1024,
+            typeof gm?.estimatedSavedBytes === "number"
+              ? gm.estimatedSavedBytes
+              : 0,
           );
           if (!svcStatus.known) {
             $("res-stopped-sub").textContent = t("resourcesStoppedUnknown");
+          } else if (svcStatus.runningCount > 0 && svcStatus.unknownCount > 0) {
+            $("res-stopped-sub").textContent = t(
+              "resourcesStoppedPartialUnknown",
+              {
+                stopped: svcStatus.stoppedCount,
+                total: svcStatus.total,
+                running: svcStatus.runningCount,
+                unknown: svcStatus.unknownCount,
+              },
+            );
           } else if (svcStatus.runningCount > 0) {
             $("res-stopped-sub").textContent = t("resourcesStoppedPartial", {
               stopped: svcStatus.stoppedCount,
               total: svcStatus.total,
               running: svcStatus.runningCount,
             });
+          } else if (svcStatus.unknownCount > 0) {
+            $("res-stopped-sub").textContent = t(
+              "resourcesStoppedWithUnknown",
+              {
+                stopped: svcStatus.stoppedCount,
+                total: svcStatus.total,
+                unknown: svcStatus.unknownCount,
+              },
+            );
           } else {
             $("res-stopped-sub").textContent = t("resourcesStoppedSummary", {
               count: svcStatus.stoppedCount,
@@ -2652,19 +2792,19 @@
           const grid = $("stopped-services-grid");
           grid.replaceChildren();
           for (const svc of FULL_MODE_SERVICES) {
-            const live = svcStatus.coreMap.get(svc.id);
+            const entry = svcStatus.perService.get(svc.id);
             const tile = document.createElement("div");
             tile.className = "service-tile";
             const nameEl = document.createElement("span");
             nameEl.className = "service-name";
-            nameEl.textContent = svc.label;
+            nameEl.textContent = t(svc.labelKey);
             const chip = document.createElement("span");
-            if (!svcStatus.known) {
+            if (!entry || entry.status === "unknown") {
               chip.className = "chip";
               chip.textContent = t("resourcesUnknownBadge");
-            } else if (live?.running) {
+            } else if (entry.status === "running") {
               chip.className = "chip warn";
-              chip.textContent = `${t("resourcesRunningBadge")} · ${formatBytes(live?.memoryBytes ?? 0)}`;
+              chip.textContent = `${t("resourcesRunningBadge")} · ${formatBytes(entry.memoryBytes)}`;
             } else {
               chip.className = "chip ok";
               chip.textContent = t("resourcesStoppedBadge");
@@ -2688,7 +2828,7 @@
             const tr = document.createElement("tr");
             const vals = [
               proc.name,
-              proc.role,
+              formatProcessRole(proc.role),
               String(proc.pid),
               formatBytes(proc.memoryBytes || 0),
               `${(proc.cpuPct || 0).toFixed(1)}%`,

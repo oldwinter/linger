@@ -60,6 +60,8 @@ const NATIVE_SERVICES = [
   "teamhub",
   "node-services",
   "web",
+  "livekit",
+  "rustxng",
 ] as const;
 const RESTARTABLE_LOCAL_SERVICES = new Set<string>([
   "node-services",
@@ -95,6 +97,16 @@ const NATIVE_SERVICE_META: Readonly<
     binaryName: "node",
     label: "web",
     labelKey: "core_service.web",
+  },
+  livekit: {
+    binaryName: "livekit-server",
+    label: "livekit",
+    labelKey: "core_service.livekit",
+  },
+  rustxng: {
+    binaryName: "rustxng",
+    label: "rustxng",
+    labelKey: "core_service.rustxng",
   },
 };
 

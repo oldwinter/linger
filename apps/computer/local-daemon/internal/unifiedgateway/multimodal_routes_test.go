@@ -790,18 +790,33 @@ func TestEmbeddingsResponseValidationIndicesDimensionsAndBase64(t *testing.T) {
 	nanB64 := encodeFloat32Base64(float32(math.NaN()), 0.2)
 	nonMultipleB64 := base64.StdEncoding.EncodeToString([]byte{1, 2, 3})
 
-	// Valid base64 batch passes
+	// Valid base64 batch passes (both without and with matching requested dimensions)
+	dim2 := 2
+	dim4 := 4
 	if _, _, err := validateAndNormalizeEmbeddingsResponse(
 		[]byte(`{"object":"list","data":[{"index":1,"embedding":"`+validB64B+`"},{"index":0,"embedding":"`+validB64A+`"}],"usage":{"prompt_tokens":3,"total_tokens":3}}`),
-		"emb-model", 2, "base64",
+		"emb-model", 2, "base64", nil,
 	); err != nil {
 		t.Fatalf("valid base64 embeddings unexpectedly failed: %v", err)
+	}
+	if _, _, err := validateAndNormalizeEmbeddingsResponse(
+		[]byte(`{"object":"list","data":[{"index":0,"embedding":"`+validB64A+`"}],"usage":{"prompt_tokens":1,"total_tokens":1}}`),
+		"emb-model", 1, "base64", &dim2,
+	); err != nil {
+		t.Fatalf("matching base64 requested dimensions unexpectedly failed: %v", err)
+	}
+	if _, _, err := validateAndNormalizeEmbeddingsResponse(
+		[]byte(`{"object":"list","data":[{"index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`),
+		"emb-model", 1, "float", &dim2,
+	); err != nil {
+		t.Fatalf("matching float requested dimensions unexpectedly failed: %v", err)
 	}
 
 	badCases := []struct {
 		name   string
 		format string
 		count  int
+		dim    *int
 		raw    string
 	}{
 		{
@@ -815,6 +830,10 @@ func TestEmbeddingsResponseValidationIndicesDimensionsAndBase64(t *testing.T) {
 		{
 			name: "mismatched_float_dimensions", format: "float", count: 2,
 			raw: `{"data":[{"index":0,"embedding":[0.1,0.2]},{"index":1,"embedding":[0.3]}]}`,
+		},
+		{
+			name: "requested_float_dimensions_mismatch", format: "float", count: 1, dim: &dim4,
+			raw: `{"data":[{"index":0,"embedding":[0.1,0.2]}]}`,
 		},
 		{
 			name: "invalid_base64", format: "base64", count: 1,
@@ -832,11 +851,78 @@ func TestEmbeddingsResponseValidationIndicesDimensionsAndBase64(t *testing.T) {
 			name: "mismatched_base64_dimensions", format: "base64", count: 2,
 			raw: `{"data":[{"index":0,"embedding":"` + validB64A + `"},{"index":1,"embedding":"` + shortB64 + `"}]}`,
 		},
+		{
+			name: "requested_base64_dimensions_mismatch", format: "base64", count: 1, dim: &dim4,
+			raw: `{"data":[{"index":0,"embedding":"` + validB64A + `"}]}`,
+		},
 	}
 	for _, tc := range badCases {
-		if _, _, err := validateAndNormalizeEmbeddingsResponse([]byte(tc.raw), "emb-model", tc.count, tc.format); err == nil {
+		if _, _, err := validateAndNormalizeEmbeddingsResponse([]byte(tc.raw), "emb-model", tc.count, tc.format, tc.dim); err == nil {
 			t.Fatalf("case %s: expected validation error, got nil", tc.name)
 		}
+	}
+}
+
+func TestEmbeddingsRequestedDimensionsHTTPRejection(t *testing.T) {
+	b64Dim2 := encodeFloat32Base64(0.25, 0.75)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model          string   `json:"model"`
+			Input          []string `json:"input"`
+			EncodingFormat string   `json:"encoding_format"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		var emb any = []float64{0.1, 0.2, 0.3}
+		if body.EncodingFormat == "base64" {
+			emb = b64Dim2
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"data": []map[string]any{
+				{"object": "embedding", "index": 0, "embedding": emb},
+			},
+			"model": body.Model,
+			"usage": map[string]any{"prompt_tokens": 4, "total_tokens": 4},
+		})
+	}))
+	defer upstream.Close()
+
+	cat := &fakeCatalog{
+		models: []ModelInfo{
+			{
+				ID: "qwen3-embedding-0.6b", Name: "Qwen3 Embed", Kind: ModelKindEmbedding,
+				Capabilities: []string{CapabilityEmbedding},
+				PiModel:      "omlx-embed:qwen3-embedding-0.6b", State: "loaded", Engine: "omlx",
+				BaseURL: upstream.URL, ServedModel: "Qwen3-Embedding-0.6B-8bit", Installed: true,
+			},
+		},
+	}
+	_, baseURL, apiKey, _, _ := newMultimodalTestService(t, cat, nil, nil)
+
+	doPost := func(payload string) int {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/embeddings", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/embeddings: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := doPost(`{"model":"qwen3-embedding-0.6b","input":"hello","dimensions":3}`); got != http.StatusOK {
+		t.Fatalf("float matching dimensions=3: status=%d, want 200", got)
+	}
+	if got := doPost(`{"model":"qwen3-embedding-0.6b","input":"hello","dimensions":4}`); got != http.StatusBadGateway {
+		t.Fatalf("float mismatched dimensions=4: status=%d, want 502", got)
+	}
+	if got := doPost(`{"model":"qwen3-embedding-0.6b","input":"hello","encoding_format":"base64","dimensions":2}`); got != http.StatusOK {
+		t.Fatalf("base64 matching dimensions=2: status=%d, want 200", got)
+	}
+	if got := doPost(`{"model":"qwen3-embedding-0.6b","input":"hello","encoding_format":"base64","dimensions":4}`); got != http.StatusBadGateway {
+		t.Fatalf("base64 mismatched dimensions=4: status=%d, want 502", got)
 	}
 }
 

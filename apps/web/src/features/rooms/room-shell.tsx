@@ -613,8 +613,24 @@ function RoomShellContent({
     let cancelled = false;
     const unsubscribe = api.onSet((mode) => {
       chooseInterfaceMode(mode);
+      if (typeof api.ackPending === "function") {
+        void Promise.resolve(api.ackPending(mode)).catch(() => undefined);
+      }
     });
-    if (typeof api.consumePending === "function") {
+    if (
+      typeof api.peekPending === "function" &&
+      typeof api.ackPending === "function"
+    ) {
+      const ackPending = api.ackPending;
+      void Promise.resolve(api.peekPending())
+        .then((pending) => {
+          if (!cancelled && (pending === "simple" || pending === "expert")) {
+            chooseInterfaceMode(pending);
+            void Promise.resolve(ackPending(pending)).catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    } else if (typeof api.consumePending === "function") {
       void Promise.resolve(api.consumePending())
         .then((pending) => {
           if (!cancelled && (pending === "simple" || pending === "expert")) {

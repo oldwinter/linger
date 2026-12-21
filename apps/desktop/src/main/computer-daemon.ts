@@ -1376,9 +1376,10 @@ export class ComputerDaemonModule implements Module {
     readonly error?: string;
   }> {
     if (!this.#child) {
-      // Daemon is not running yet (for example un-enrolled or mid-startup);
-      // treat as non-fatal since next spawn reads initialGatewayOnly().
-      return { ok: true, mode };
+      return {
+        ok: false,
+        error: "Local Computer Daemon is not running.",
+      };
     }
     const id = randomBytes(8).toString("hex");
     return new Promise((resolve) => {

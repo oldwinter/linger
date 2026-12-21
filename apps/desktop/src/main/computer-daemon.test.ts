@@ -3996,4 +3996,28 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it("fails closed in setDaemonMode when no daemon child process is running (P1-6)", async () => {
+    const directory = mkdtempSync(
+      path.join(os.tmpdir(), "linger-daemon-mode-failclosed-"),
+    );
+    try {
+      const credentials = new CredentialStore(
+        path.join(directory, "cred.json"),
+      );
+      const daemon = new ComputerDaemonModule({
+        spawn: () => {
+          throw new Error("should not spawn");
+        },
+        credentials,
+        directory,
+        platform: "darwin",
+      });
+      const res = await daemon.setDaemonMode("gateway_only");
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("not running");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

@@ -1356,16 +1356,49 @@ export class LocalServerModule implements Module {
     });
   }
 
+  async #resolveGatewayModeLocalServerScope(): Promise<
+    | { readonly kind: "not_managed" }
+    | { readonly kind: "missing_record" }
+    | { readonly kind: "managed"; readonly record: LocalRecord }
+  > {
+    const config = this.#ctx?.config.get();
+    const managedLocal = config ? isManagedLocalServerConfig(config) : true;
+    if (!managedLocal) {
+      return { kind: "not_managed" };
+    }
+    const record = await this.#readRecord();
+    if (!record) {
+      return { kind: "missing_record" };
+    }
+    if (
+      config?.serverUrl &&
+      !sameOrigin(config.serverUrl, record.origin) &&
+      !config.localServer
+    ) {
+      return { kind: "not_managed" };
+    }
+    return { kind: "managed", record };
+  }
+
   // Stops local backend services (`web`, `node-services`, `teamhub`, `livekit`,
   // `rustxng`, `postgres`) via the verified `--stop --skip-localmodels` path
   // when entering Gateway Mode while preserving loaded local model engines and
-  // persisted installation records. Fail-closed: missing installer, spawn
-  // failure, non-zero exit, or timeout kills the helper tree and throws so
-  // GatewayModeController can cleanly roll back without racing a lingering
-  // stop child.
+  // persisted installation records. Strict ownership: remote or external servers
+  // are never touched even if a stale local-server.json remains on disk, while
+  // managed local servers fail closed if their installation record is missing.
+  // Missing installer, spawn failure, non-zero exit, or timeout kills the
+  // helper tree and throws so GatewayModeController can cleanly roll back
+  // without racing a lingering stop child.
   async stopLocalServicesForGatewayMode(options?: {
     readonly timeoutMs?: number;
   }): Promise<void> {
+    const scope = await this.#resolveGatewayModeLocalServerScope();
+    if (scope.kind === "not_managed") return;
+    if (scope.kind === "missing_record") {
+      throw new Error(
+        "Managed local server installation record is missing; cannot stop local backend services.",
+      );
+    }
     const startedAt = Date.now();
     const totalWaitMs =
       options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
@@ -1394,19 +1427,28 @@ export class LocalServerModule implements Module {
   // Lightweight cold-boot reconciliation when LingerX starts directly in
   // Gateway Mode: if any stray full-mode native process is still alive from an
   // unclean shutdown, stops it via `--stop --skip-localmodels` without
-  // touching loaded local model engines.
+  // touching loaded local model engines. Throws on missing managed metadata or
+  // inspection failures so GatewayModeController surfaces degraded state
+  // instead of reporting unverified stopped counts.
   async reconcileGatewayModeStrayServices(options?: {
     readonly timeoutMs?: number;
   }): Promise<void> {
-    const config = this.#ctx?.config.get();
-    if (config && !isManagedLocalServerConfig(config)) return;
-    const record = await this.#readRecord();
-    if (!record) return;
+    const scope = await this.#resolveGatewayModeLocalServerScope();
+    if (scope.kind === "not_managed") return;
+    if (scope.kind === "missing_record") {
+      throw new Error(
+        "Managed local server installation record is missing; cannot verify local backend services.",
+      );
+    }
     const instance = await loadInstance({
       name: LOCAL_INSTANCE,
-      home: record.home,
-    }).catch(() => undefined);
-    if (!instance?.root) return;
+      home: scope.record.home,
+    });
+    if (!instance?.root) {
+      throw new Error(
+        "Managed local server instance metadata is missing; cannot verify local backend services.",
+      );
+    }
     const services: readonly NativeService[] = [
       "postgres",
       "teamhub",
@@ -1415,12 +1457,10 @@ export class LocalServerModule implements Module {
       "livekit",
       "rustxng",
     ];
-    const states = await inspectNativeProcesses(instance.root, services).catch(
-      () => [],
-    );
+    const states = await inspectNativeProcesses(instance.root, services);
     if (!states.some((s) => s.running)) return;
     this.#ctx?.log.info("local_server.gateway_mode_reconciling_stray", {
-      home: record.home,
+      home: scope.record.home,
       running_count: states.filter((s) => s.running).length,
     });
     await this.stopLocalServicesForGatewayMode({
@@ -1435,25 +1475,17 @@ export class LocalServerModule implements Module {
   // `beforeResume` and manual-recovery blocks, and fails closed on startup
   // errors so GatewayModeController never falsely transitions to Full Mode.
   async resumeLocalServicesFromGatewayMode(): Promise<boolean> {
-    const config = this.#ctx?.config.get();
-    const managedLocal = config ? isManagedLocalServerConfig(config) : true;
-    const record = await this.#readRecord();
-    if (!managedLocal) {
+    const scope = await this.#resolveGatewayModeLocalServerScope();
+    if (scope.kind === "not_managed") {
       // Remote team server or external developer server: nothing local to start.
       return true;
     }
-    if (!record) {
+    if (scope.kind === "missing_record") {
       throw new Error(
         "Managed local server installation record is missing; cannot resume local services.",
       );
     }
-    if (
-      config?.serverUrl &&
-      !sameOrigin(config.serverUrl, record.origin) &&
-      !config.localServer
-    ) {
-      return true;
-    }
+    const { record } = scope;
     if (this.#options.beforeResume) {
       try {
         await this.#options.beforeResume();

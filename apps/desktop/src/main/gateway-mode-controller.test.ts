@@ -1,15 +1,19 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ConfigStore } from "./config.js";
+import { CoreModulesController } from "./core-modules-controller.js";
 import {
   GATEWAY_STOPPED_SERVICES,
   GatewayModeController,
   type GatewayModeTargets,
 } from "./gateway-mode-controller.js";
+import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import { EventBus, type ModuleContext } from "./modules.js";
+import { UnifiedGatewayBridge } from "./unified-gateway.js";
 
 const tempDirs: string[] = [];
 
@@ -301,6 +305,7 @@ describe("GatewayModeController", () => {
     expect(config.get().appMode).toBe("full");
     expect(ctrl.getState().phase).toBe("full");
     expect(fake.getRecoveryHeld()).toBe(0);
+    expect(fake.events).toContain("resume-services");
     expect(fake.events).toContain("daemon:full");
     expect(fake.events).toContain("modules:restore");
     expect(fake.events).toContain("win:full:keep");
@@ -393,6 +398,7 @@ describe("GatewayModeController", () => {
     expect(config.get().appMode).toBe("gateway");
     expect(ctrl.getState().phase).toBe("gateway");
     expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toContain("stop-services");
     expect(fake.events).not.toContain("daemon:full");
     expect(fake.events).not.toContain("win:full:keep");
   });
@@ -482,5 +488,330 @@ describe("GatewayModeController", () => {
     await stopPromise;
     expect(enterRes.ok).toBe(true);
     expect(fake.getRecoveryHeld()).toBe(0);
+  });
+
+  it("invokes real UnifiedGatewayBridge.getDaemonMode() with bound this and surfaces compensation failures honestly (P1-6)", async () => {
+    const { ctx, config } = createTestContext("full");
+    let daemonMode: "full" | "gateway_only" = "full";
+    let getDaemonModeCalls = 0;
+    const bridge = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          getDaemonModeCalls += 1;
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemonMode } },
+          };
+        }
+        return {
+          status: 200,
+          body: { ok: true, data: { running: true } },
+        };
+      },
+    });
+
+    const fake = createFakeTargets();
+    // Remove targets.daemon.getDaemonMode so GatewayModeController MUST invoke
+    // options.unifiedGateway.getDaemonMode() on the real class instance (with #requestDaemon).
+    const daemonWithoutReader: NonNullable<GatewayModeTargets["daemon"]> = {
+      running: fake.targets.daemon!.running,
+      modelInvokes: fake.targets.daemon!.modelInvokes,
+      setDaemonMode: vi.fn(async (mode) => {
+        fake.events.push(`daemon:${mode}`);
+        return { ok: false, error: "bridge ACK lost" };
+      }),
+    };
+    const targets: GatewayModeTargets = {
+      ...fake.targets,
+      daemon: daemonWithoutReader,
+    };
+
+    const ctrl = new GatewayModeController({
+      unifiedGateway: bridge,
+      resolveTargets: () => targets,
+    });
+    await ctrl.start(ctx);
+
+    // 1. Enter ACK lost, but daemon actually switched to gateway_only -> real GET readback recovers!
+    daemonMode = "gateway_only";
+    const enterRes = await ctrl.enter();
+    expect(enterRes.ok).toBe(true);
+    expect(getDaemonModeCalls).toBe(1);
+    expect(config.get().appMode).toBe("gateway");
+
+    // 2. Exit ACK lost while daemon stayed gateway_only -> real GET readback sees gateway_only and compensates!
+    fake.events.length = 0;
+    const exitRes = await ctrl.exit();
+    expect(exitRes.ok).toBe(false);
+    expect(getDaemonModeCalls).toBe(2);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.events).toContain("stop-services");
+
+    // 3. Enter rollback where daemon stays gateway_only and refuses rollback to full ->
+    // MUST surface rollback error AND keep config/state aligned with gateway_only (never write "full").
+    const { ctx: ctx2, config: config2 } = createTestContext("full");
+    let daemon2Mode: "full" | "gateway_only" = "full";
+    const bridge2 = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemon2Mode } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake2 = createFakeTargets();
+    fake2.setStopServicesErr(new Error("stop-services failed"));
+    const targets2: GatewayModeTargets = {
+      ...fake2.targets,
+      daemon: {
+        running: () => 0,
+        modelInvokes: () => 0,
+        setDaemonMode: vi.fn(async (mode) => {
+          fake2.events.push(`daemon:${mode}`);
+          if (mode === "gateway_only") {
+            daemon2Mode = "gateway_only";
+            return { ok: true, mode };
+          }
+          // Rollback to "full" fails while daemon remains in gateway_only!
+          return { ok: false, error: "daemon stuck in gateway_only" };
+        }),
+      },
+    };
+    const ctrl2 = new GatewayModeController({
+      unifiedGateway: bridge2,
+      resolveTargets: () => targets2,
+    });
+    await ctrl2.start(ctx2);
+
+    const enterRollbackFailed = await ctrl2.enter();
+    expect(enterRollbackFailed.ok).toBe(false);
+    if (!enterRollbackFailed.ok) {
+      expect(enterRollbackFailed.message).toContain("Rollback incomplete");
+      expect(enterRollbackFailed.message).toContain(
+        "daemon stuck in gateway_only",
+      );
+    }
+    expect(ctrl2.getState().lastError).toContain("Rollback incomplete");
+    expect(ctrl2.getState().phase).toBe("gateway");
+    expect(ctrl2.getState().appMode).toBe("gateway");
+    expect(config2.get().appMode).toBe("gateway");
+    expect(fake2.events).not.toContain("win:full:keep");
+
+    // 4. Exit rollback where daemon switches to "full", coreModules throws, and
+    // rollback back to "gateway_only" fails while daemon remains in "full" ->
+    // MUST surface rollback error in both return value and controller state!
+    const { ctx: ctx3 } = createTestContext("gateway");
+    let daemon3Mode: "full" | "gateway_only" = "gateway_only";
+    const bridge3 = new UnifiedGatewayBridge({
+      requestDaemon: async (method, reqPath) => {
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: daemon3Mode } },
+          };
+        }
+        return { status: 200, body: { ok: true, data: { running: true } } };
+      },
+    });
+    const fake3 = createFakeTargets();
+    vi.mocked(
+      fake3.targets.coreModules!.setGatewayModeSuspended,
+    ).mockImplementation(async (suspended) => {
+      if (!suspended) throw new Error("core module bind failed");
+    });
+    const targets3: GatewayModeTargets = {
+      ...fake3.targets,
+      daemon: {
+        running: () => 0,
+        modelInvokes: () => 0,
+        setDaemonMode: vi.fn(async (mode) => {
+          fake3.events.push(`daemon:${mode}`);
+          if (mode === "full") {
+            daemon3Mode = "full";
+            return { ok: true, mode };
+          }
+          if (daemon3Mode === "gateway_only") {
+            return { ok: true, mode };
+          }
+          return { ok: false, error: "daemon stuck in full" };
+        }),
+      },
+    };
+    const ctrl3 = new GatewayModeController({
+      unifiedGateway: bridge3,
+      resolveTargets: () => targets3,
+    });
+    await ctrl3.start(ctx3);
+
+    const exitRollbackFailed = await ctrl3.exit();
+    expect(exitRollbackFailed.ok).toBe(false);
+    if (!exitRollbackFailed.ok) {
+      expect(exitRollbackFailed.message).toContain("core module bind failed");
+      expect(exitRollbackFailed.message).toContain("Rollback incomplete");
+      expect(exitRollbackFailed.message).toContain("daemon stuck in full");
+    }
+    expect(ctrl3.getState().lastError).toContain("Rollback incomplete");
+    expect(ctrl3.getState().lastError).toContain("daemon stuck in full");
+  });
+
+  it("re-suspends partially restored modules on HerdrCore listen failure and retries cleanly on next exit (P1-B)", async () => {
+    const { ctx, config } = createTestContext("full");
+    const fake = createFakeTargets();
+
+    // Reserve a free loopback port, release it for initial Full Mode boot, then
+    // occupy it while in Gateway Mode so the first exit genuinely fails EADDRINUSE.
+    const probe = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = probe.address();
+    if (!addr || typeof addr === "string") {
+      probe.close();
+      throw new Error("Expected numeric TCP address");
+    }
+    const contestedPort = addr.port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+    let blocker: net.Server | undefined;
+    let shortcutsSuspended = false;
+    let mobileSuspended = false;
+    const herdr = new HerdrCoreBridgeModule({
+      port: contestedPort,
+    });
+    await herdr.start(ctx);
+    expect(herdr.isRunning()).toBe(true);
+
+    const coreModules = new CoreModulesController({
+      resolveTargets: () => ({
+        globalShortcut: {
+          setModuleSuspended(s) {
+            shortcutsSuspended = s;
+          },
+          isModuleSuspended: () => shortcutsSuspended,
+        },
+        herdrCore: herdr,
+        mobileCompanion: {
+          async setModuleSuspended(s) {
+            mobileSuspended = s;
+          },
+          isRunning: () => !mobileSuspended,
+        },
+      }),
+    });
+    await coreModules.start(ctx);
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => ({
+        ...fake.targets,
+        coreModules,
+      }),
+    });
+    await ctrl.start(ctx);
+
+    try {
+      // Enter Gateway Mode: shortcuts, herdr, mobileCompanion all suspended.
+      const enterRes = await ctrl.enter();
+      expect(enterRes.ok).toBe(true);
+      expect(shortcutsSuspended).toBe(true);
+      expect(mobileSuspended).toBe(true);
+      expect(herdr.isRunning()).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(true);
+
+      // Occupy contestedPort while in Gateway Mode so first exit fails EADDRINUSE.
+      blocker = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        blocker!.once("error", reject);
+        blocker!.listen(contestedPort, "127.0.0.1", () => resolve());
+      });
+
+      // First exit: shortcuts re-enable, then herdr.setModuleSuspended(false)
+      // fails with EADDRINUSE on contestedPort before mobileCompanion is reached!
+      const failedExit = await ctrl.exit();
+      expect(failedExit.ok).toBe(false);
+      expect(ctrl.getState().phase).toBe("gateway");
+      expect(config.get().appMode).toBe("gateway");
+      // Rollback MUST re-suspend shortcuts so they aren't left active in Gateway Mode.
+      expect(shortcutsSuspended).toBe(true);
+      expect(mobileSuspended).toBe(true);
+      expect(herdr.isRunning()).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(true);
+
+      // Release contested port so retry can bind HerdrCoreBridge.
+      const activeBlocker = blocker;
+      blocker = undefined;
+      await new Promise<void>((resolve) =>
+        activeBlocker.close(() => resolve()),
+      );
+
+      // Second exit MUST genuinely retry herdr AND restore mobileCompanion!
+      const retryExit = await ctrl.exit();
+      expect(retryExit.ok).toBe(true);
+      expect(ctrl.getState().phase).toBe("full");
+      expect(config.get().appMode).toBe("full");
+      expect(shortcutsSuspended).toBe(false);
+      expect(herdr.isRunning()).toBe(true);
+      expect(mobileSuspended).toBe(false);
+      expect(coreModules.isGatewayModeSuspended()).toBe(false);
+    } finally {
+      if (blocker) {
+        const b = blocker;
+        await new Promise<void>((resolve) => b.close(() => resolve()));
+      }
+      await herdr.stop();
+    }
+  });
+
+  it("surfaces cold-boot reconcile and daemon-mode errors honestly instead of claiming 6 services stopped (P1-4)", async () => {
+    const { ctx } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    vi.mocked(
+      fake.targets.localServer!.reconcileGatewayModeStrayServices!,
+    ).mockRejectedValue(new Error("missing installation record"));
+    fake.setDaemonModeResult({ ok: false, error: "daemon bridge offline" });
+    fake.setActualDaemonMode("full");
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+
+    const state = ctrl.getState();
+    expect(state.phase).toBe("gateway");
+    expect(state.stoppedServicesCount).toBe(0);
+    expect(state.stoppedServices).toEqual([]);
+    expect(state.estimatedSavedBytes).toBe(0);
+    expect(state.lastError).toContain("missing installation record");
+    expect(state.lastError).toContain("daemon bridge offline");
+  });
+
+  it("re-stops partially started services when resumeLocalServicesFromGatewayMode throws mid-exit (P1-5)", async () => {
+    const { ctx, config } = createTestContext("gateway");
+    const fake = createFakeTargets();
+    fake.setResumeServicesErr(
+      new Error("node-services failed after postgres started"),
+    );
+
+    const ctrl = new GatewayModeController({
+      resolveTargets: () => fake.targets,
+    });
+    await ctrl.start(ctx);
+    fake.events.length = 0;
+
+    const res = await ctrl.exit();
+    expect(res.ok).toBe(false);
+    expect(config.get().appMode).toBe("gateway");
+    expect(ctrl.getState().phase).toBe("gateway");
+    expect(fake.getRecoveryHeld()).toBe(1);
+    expect(fake.events).toEqual([
+      "release-recovery",
+      "resume-services",
+      "suspend:gateway_mode",
+      "stop-services",
+    ]);
   });
 });

@@ -199,6 +199,7 @@ const badgeCountInput = z.number().int().min(0).max(1_000_000);
 const languageInput = z.enum(LANGUAGES);
 const themePreferenceInput = z.enum(THEME_PREFERENCES);
 const interfaceModeInput = z.enum(["simple", "expert"]).nullable();
+const interfaceModeValueInput = z.enum(["simple", "expert"]);
 const channelInput = z.enum(CONFIGURED_UPDATE_CHANNELS);
 const desktopReleaseChannelInput = z.enum(DESKTOP_RELEASE_CHANNELS);
 const updateCheckIntervalMinutesInput = z.union([
@@ -878,6 +879,14 @@ export class DesktopIpcModule implements Module {
     });
     handle(IPC.interfaceModeReport, (mode) => {
       this.#tray?.setInterfaceMode?.(interfaceModeInput.parse(mode));
+    });
+    handle(IPC.interfaceModePeekPending, () => {
+      return windows.peekPendingPreferredInterfaceMode?.() ?? null;
+    });
+    handle(IPC.interfaceModeAckPending, (mode) => {
+      windows.ackPendingPreferredInterfaceMode?.(
+        interfaceModeValueInput.parse(mode),
+      );
     });
     handle(IPC.interfaceModeConsumePending, () => {
       return windows.consumePendingPreferredInterfaceMode?.() ?? null;

@@ -215,7 +215,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	normalized, promptTok, normErr := validateAndNormalizeEmbeddingsResponse(rawResp, model.ID, len(inputs), encodingFormat)
+	normalized, promptTok, normErr := validateAndNormalizeEmbeddingsResponse(rawResp, model.ID, len(inputs), encodingFormat, req.Dimensions)
 	if normErr != nil {
 		var uErr *upstreamStreamError
 		if errors.As(normErr, &uErr) {
@@ -296,7 +296,7 @@ func parseEmbeddingsInput(raw json.RawMessage) ([]string, error) {
 	}
 }
 
-func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string, expectedCount int, encodingFormat string) ([]byte, int, error) {
+func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string, expectedCount int, encodingFormat string, requestedDimensions *int) ([]byte, int, error) {
 	if err := validateStrictUpstreamJSONObject(raw); err != nil {
 		return nil, 0, errUpstreamMalformedJSON
 	}
@@ -321,6 +321,9 @@ func validateAndNormalizeEmbeddingsResponse(raw []byte, canonicalModelID string,
 	normalizedItems := make([]map[string]any, len(rawItems))
 	seenIndices := make([]bool, expectedCount)
 	expectedDim := 0
+	if requestedDimensions != nil && *requestedDimensions > 0 {
+		expectedDim = *requestedDimensions
+	}
 	for i, elem := range rawItems {
 		itemMap, ok := elem.(map[string]any)
 		if !ok || itemMap == nil {

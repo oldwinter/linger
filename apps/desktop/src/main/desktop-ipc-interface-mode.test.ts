@@ -32,6 +32,12 @@ describe("DesktopIpcModule interface mode", () => {
   it("forwards valid interface mode reports to the tray, consumes pending preferred mode reliably, rejects invalid inputs and foreign origins, and resets on stop", async () => {
     const setInterfaceMode = vi.fn();
     let pendingMode: "simple" | "expert" | null = "simple";
+    const peekPendingPreferredInterfaceMode = vi.fn(() => pendingMode);
+    const ackPendingPreferredInterfaceMode = vi.fn(
+      (mode: "simple" | "expert") => {
+        if (pendingMode === mode) pendingMode = null;
+      },
+    );
     const consumePendingPreferredInterfaceMode = vi.fn(() => {
       const value = pendingMode;
       pendingMode = null;
@@ -59,6 +65,8 @@ describe("DesktopIpcModule interface mode", () => {
         {
           ...stubModule("WindowManager"),
           webContents: () => webContents,
+          peekPendingPreferredInterfaceMode,
+          ackPendingPreferredInterfaceMode,
           consumePendingPreferredInterfaceMode,
           show: vi.fn(),
         } as never,
@@ -105,12 +113,40 @@ describe("DesktopIpcModule interface mode", () => {
       "Not allowed",
     );
 
+    const peek = (origin: string) =>
+      handlers.get(IPC.interfaceModePeekPending)!({
+        sender: webContents,
+        senderFrame: origin === SERVER ? mainFrame : { origin },
+      });
+    const ack = (origin: string, mode: unknown) =>
+      handlers.get(IPC.interfaceModeAckPending)!(
+        {
+          sender: webContents,
+          senderFrame: origin === SERVER ? mainFrame : { origin },
+        },
+        mode,
+      );
+    // Peek is non-destructive; mismatched ack does not clear; matching ack clears.
+    expect(peek(SERVER)).toBe("simple");
+    expect(peek(SERVER)).toBe("simple");
+    ack(SERVER, "expert");
+    expect(peek(SERVER)).toBe("simple");
+    ack(SERVER, "simple");
+    expect(peek(SERVER)).toBeNull();
+    expect(() => peek("https://evil.example.com")).toThrow("Not allowed");
+    expect(() => ack("https://evil.example.com", "simple")).toThrow(
+      "Not allowed",
+    );
+    expect(() => ack(SERVER, "invalid")).toThrow();
+
+    // Legacy consumePending still works for backward compatibility.
+    pendingMode = "expert";
     const consume = (origin: string) =>
       handlers.get(IPC.interfaceModeConsumePending)!({
         sender: webContents,
         senderFrame: origin === SERVER ? mainFrame : { origin },
       });
-    expect(consume(SERVER)).toBe("simple");
+    expect(consume(SERVER)).toBe("expert");
     expect(consume(SERVER)).toBeNull();
     expect(() => consume("https://evil.example.com")).toThrow("Not allowed");
 

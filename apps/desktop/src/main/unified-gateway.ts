@@ -571,28 +571,22 @@ export class UnifiedGatewayBridge implements DesktopUnifiedGatewayApi {
   }
 
   async getDaemonMode(): Promise<"full" | "gateway_only" | undefined> {
-    try {
-      const res = await this.#requestDaemon(
-        "GET",
-        "/v1/daemon-mode",
-        undefined,
-        {
-          timeoutMs: 3_000,
-        },
-      );
-      const env = res.body as ControlEnvelope<{
-        readonly mode?: unknown;
-      }> | null;
-      if (res.status >= 200 && res.status < 300 && env?.ok === true) {
-        const mode = asString(env.data?.mode);
-        if (mode === "full" || mode === "gateway_only") {
-          return mode;
-        }
+    const res = await this.#requestDaemon("GET", "/v1/daemon-mode", undefined, {
+      timeoutMs: 3_000,
+    });
+    const env = res.body as ControlEnvelope<{
+      readonly mode?: unknown;
+    }> | null;
+    if (res.status >= 200 && res.status < 300 && env?.ok === true) {
+      const mode = asString(env.data?.mode);
+      if (mode === "full" || mode === "gateway_only") {
+        return mode;
       }
-      return undefined;
-    } catch {
-      return undefined;
     }
+    const errMsg = asString(env?.error?.message);
+    throw new Error(
+      errMsg ?? `Failed to read daemon mode (HTTP ${String(res.status)}).`,
+    );
   }
 
   async getNetworkActivity(): Promise<readonly GatewayConsoleNetworkEvent[]> {

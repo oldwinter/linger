@@ -791,6 +791,8 @@ export type DesktopInterfaceMode = "simple" | "expert";
 export interface DesktopInterfaceModeApi {
   report(mode: DesktopInterfaceMode | null): Promise<void>;
   onSet(callback: (mode: DesktopInterfaceMode) => void): () => void;
+  peekPending?(): Promise<DesktopInterfaceMode | null>;
+  ackPending?(mode: DesktopInterfaceMode): Promise<void>;
   consumePending?(): Promise<DesktopInterfaceMode | null>;
 }
 

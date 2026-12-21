@@ -428,12 +428,6 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     let mode: "ok" | "http_error" | "throw" = "ok";
     const bridge = new UnifiedGatewayBridge({
       requestDaemon: async (method, reqPath) => {
-        if (method === "GET" && reqPath === "/v1/daemon-mode") {
-          return {
-            status: 200,
-            body: { ok: true, data: { mode: "gateway_only" } },
-          };
-        }
         if (mode === "throw") {
           throw new Error("control.sock disconnected");
         }
@@ -444,6 +438,12 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
               ok: false,
               error: { code: "DAEMON_UNAVAILABLE", message: "daemon offline" },
             },
+          };
+        }
+        if (method === "GET" && reqPath === "/v1/daemon-mode") {
+          return {
+            status: 200,
+            body: { ok: true, data: { mode: "gateway_only" } },
           };
         }
         return {
@@ -478,9 +478,13 @@ describe("Unified Gateway IPC validation & diagnostics protection", () => {
     expect(events[0]?.received).toBe(1024);
 
     mode = "http_error";
+    await expect(bridge.getDaemonMode()).rejects.toThrow("daemon offline");
     await expect(bridge.getNetworkActivity()).rejects.toThrow("daemon offline");
 
     mode = "throw";
+    await expect(bridge.getDaemonMode()).rejects.toThrow(
+      "control.sock disconnected",
+    );
     await expect(bridge.getNetworkActivity()).rejects.toThrow(
       "control.sock disconnected",
     );
