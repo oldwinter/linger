@@ -833,11 +833,11 @@ func redactMessageActivityInstructionText(text string) string {
 }
 
 func redactMessageActivityInstructionTextDepth(text string, depth int) string {
-	if processed, done := redactEmbeddedInstructionJSONFragments(text, depth); done {
+	processed, done := redactEmbeddedInstructionJSONFragments(text, depth)
+	if done {
 		return processed
-	} else {
-		return redactPlainInstructionText(processed)
 	}
+	return redactPlainInstructionText(processed)
 }
 
 func truncateUTF8Bytes(value string, maxBytes int) (string, bool) {

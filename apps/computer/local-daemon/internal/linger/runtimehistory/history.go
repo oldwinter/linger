@@ -883,11 +883,11 @@ func sanitizePlainTextOnlyWithRoots(value string, roots []string) string {
 }
 
 func sanitizePlainStringWithRoots(value string, roots []string, jsonDepth int) string {
-	if processed, done := sanitizeEmbeddedJSONFragments(value, roots, jsonDepth); done {
+	processed, done := sanitizeEmbeddedJSONFragments(value, roots, jsonDepth)
+	if done {
 		return processed
-	} else {
-		return sanitizePlainTextOnlyWithRoots(processed, roots)
 	}
+	return sanitizePlainTextOnlyWithRoots(processed, roots)
 }
 
 func sanitizeStringWithRoots(value string, roots []string, pointer string, redactions *[]RedactedField) string {
